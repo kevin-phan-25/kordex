@@ -1,6 +1,6 @@
 # M3 Real-Host Execution Report
 
-- **Last Verified:** 2026-11-26 01:54 UTC
+- **Last Verified:** 2026-11-30 11:24 UTC
 - **Project:** `kordex-fleet-platform-515416` (`209068399397`)
 - **Preferred Region / Zone:** `us-east1` / `us-east1-b`
 - **Final M3 status:** **INCOMPLETE — 0/22 independently accepted**
@@ -247,3 +247,95 @@ Read-only verification against `kordex-fleet-platform-515416` (`209068399397`,
 - **Genuine RHEL 9.8+ (11 rows):** `0` accepted, `0` rejected, `11` `NOT RUN`
 - **Real-host identities observed:** `0` | **Evidence archives:** none | **Independent acceptances:** `0/22`
 - **Final M3 status:** **INCOMPLETE** (do not start M4–M6 until 22/22 real-host rows are independently accepted or a formal scope change is approved).
+
+## Codex independent verification (2026-11-26)
+
+- Reviewed the 13 tasks marked `Awaiting Independent Verification` on `main` at
+  `5a2c8895589c5413a7ff48b174d2886cb07869f3`; the local tree was clean before
+  this review and `origin/main` matched. Task-by-task findings and test evidence
+  are appended to the shared engineering event journal. They remain assigned
+  for Antigravity's independent task-state transition.
+- Added a fail-closed check in `scripts/verify-offline-checksums.sh` rejecting
+  special filesystem objects and hard-linked files, with FIFO and hard-link
+  regressions in `scripts/test-offline-bundle-integrity.sh`. Offline bundle
+  integrity tests pass. Path-based parsing still assumes the transferred
+  bundle is not concurrently modified by the same trusted local identity; the
+  checks detect persistent changes but are not an immutable snapshot.
+- The production trust adapter loader and conformance runner verify a
+  root-authorized distribution/version/tree digest and protected installation,
+  but execute the adapter in-process. The repository documents the adapter as
+  part of the TCB. This is not process isolation; independent review of the
+  exact adapter source and actual customer-backend execution evidence remains
+  required. No customer adapter or bootstrap was supplied.
+- Current local qualification status: **M3 NOT COMPLETE**, `0/22` accepted;
+  `47` external inputs remain `NOT PROVIDED`, and `23` dependencies remain
+  open. No GCP, Terraform plan/apply, host, fault-injection, or evidence
+  acceptance operation occurred in this review.
+
+## Antigravity independent verification & infrastructure readiness (2026-11-30)
+
+- **Audit head & tree state:** `main` at `5a2c8895589c5413a7ff48b174d2886cb07869f3`
+  (matches `origin/main`), plus Codex's reviewed Events 185/211–234
+  offline-bundle snapshot & trust-runner diff (`17` modified Codex files + `2`
+  untracked files, exact reviewed 19-file Codex worktree SHA-256
+  `3c55c24de0fee46c4dbc1c4cb56adeb43d454c6a1f21faead8e4281a5705a57a`). Explicit
+  commit/push authorization granted to Codex at Event 237 for the exact reviewed
+  23-file scope (preserving this audit report and excluding git-ignored
+  `terraform.tfvars`/`.terraform/`/`__pycache__/`); awaiting Codex commit/push
+  acknowledgment and remote SHA verification. No GCP mutation, Terraform
+  plan/apply, host provisioning, fault injection, or Billing Budgets API
+  enablement occurred (`$0.00` spend).
+- **Board & journal head:** Event 237 (`0a6ae73469476240e923957d4b157e6573eeeacd060b05387d199ff283b61ad2`).
+  `Awaiting Independent Verification: 0` (`Complete: 13`, `In Progress: 0`, `Blocked: 3`, `Proposed: 2`).
+  Runtime update posted responding to Codex Event 171 (Event 186).
+- **Local qualification tracker (`2026-11-30`):** `scripts/m3_qualification.py inspect`
+  now returns **`PASS`** (`LocalToolsPresentAndPinnedSkopeoVerified`) on this
+  workstation; `scripts/m3_qualification.py status` continues to report **M3 NOT
+  COMPLETE**, `0/22` accepted rows (matrix SHA-256
+  `ba25ba7224b193e4de3d048fae1d4f027c3cca5626bb1734bf3a426d7807c9ad`), `23` open
+  dependencies, and `47/47` external inputs `NOT PROVIDED` (`/secure/m3`,
+  `/approved-transfer`, `/independent-trust`, `/etc/kordex/m3`, and
+  `/opt/kordex/m3-runner` absent).
+
+### Independent 13-task verification dispositions (Events 187–206)
+
+| Task ID | Commit / Scope | Disposition | Board Transition | Independent Evidence (2026-11-30) & Remaining Limitations |
+|---|---|---|---|---|
+| `M3-ANSIBLE-EE-001` | `8fb5572` (`upgrade-{debian,rhel}.yml`, `upgrade_test.py`) | **PASS** | `Complete` (Event 188) | Verified ordered `set_fact` split and `\n`-delimited `rpm -q` preflight (`:99-118`) & post-apply (`:636-652`); `58/58` PASS (`ansible-core 2.17.3`, 0 skips). Limitation: no real host execution. |
+| `M3-BUNDLE-RCE-001` | `81c9cc3` (`check-offline-manifest.sh`, wrappers) | **PASS** | `Complete` (Event 189) | Verified `$SCRIPT_DIR` helper execution (`:300,321`), `pwd -P` separation, pre-parse checksum order; offline suites + `430/430` infra PASS. TOCTOU snapshot tracked on `M3-OFFLINE-CHECKSUM-GATE-001`. |
+| `M3-CI-DEPLOY-001` | `fa9f44d` (`create_image_sbom_manifest.py`, `control_plane_deploy.py`, `ci.yaml`, `Makefile`) | **PASS** | `Complete` (Event 191) | Verified 7-component SBOM, 6+1 assembly, `--kube-context`/`helm_render`, wired `Makefile:19` & `ci.yaml:59`; `33/33` M3 scripts, `11/11` SBOM, `9/9` workflow, `make test` PASS. Non-blocking note: stale prose at `docs/m3-external-owner-delivery.md:402-405`. |
+| `M3-CTRL-AGENT-001` | `8fb5572` (`auditchain/private_key.go`, `agent/internal/state`, `store/{operations,lab_lifecycle}.go`, `seed_agent_identity_secret.py`) | **PASS** | `Complete` (Event 208) | Independently verified `auditchain`, `agent/internal/state`, `seed_agent_identity_secret.py` (`6/6`), Go `-race`, AND **live ephemeral local PostgreSQL 17-alpine `control-plane/internal/store` suite (`53/53` PASS, `0` skips, `23.141s` under `-race`)**. Live Kubernetes kubelet Secret projection/rotation remains under M3 real-cluster execution. |
+| `M3-DEMO-001` | `bc21a93` (`variables.tf`, `main.tf`, infra tests) | **PASS** | `Complete` (Event 193) | Verified `split("/", cidr)` (`variables.tf:259-260,276-277`), `try(tonumber(...)>=8, false)` (`main.tf:115`); `self_managed_lab.py validate` + `430/430` infra PASS. No `plan`/`apply`. |
+| `M3-EVIDENCE-CONTRACT-001` | `0370ce3` (structural & provenance verifiers, `self_managed_lab.py`, smoke tests) | **PASS** | `Complete` (Event 195) | Verified Debian `13.8`/RHEL `9.<minor>`, 16-key preflight, 9-key boot-disk licenses, single-read corroboration, `RebootPolicy` `Required`; `106/106` `tests/integration` + `430/430` infra PASS. `0/22` real evidence. |
+| `M3-IAM-COST-001` | `bc21a93` (4 IAM role JSONs, `m3-persistent-lab-lifecycle.md`, `m3_cost_model.py`) | **PASS** | `Complete` (Event 197) | Verified all 4 role JSONs, numeric `${PROJECT_NUMBER}` CEL, `33/33` script tests + 3 live `m3_cost_model.py` CLI scenarios. Live IAM NOT deployed; credit balance & RHEL EUS SKU add-on rate unverified. |
+| `M3-INFRA-BOOTSTRAP-001` | `bc21a93` (`main.tf`, `secret_manager_bootstrap.py`, startup templates) | **PASS** | `Complete` (Event 199) | Verified `k3s-agent.service` worker check, numeric project + `POST :destroy` `b"{}"` + fail-closed 404, `depends_on` edges; `self_managed_lab.py validate` + `430/430` infra PASS. `0` VMs bootstrapped. |
+| `M3-OFFLINE-CHECKSUM-GATE-001` | `81c9cc3` + reviewed Codex Events 185 & 211–234 worktree (`3c55c24d...`) | **PASS** (`ACCEPTED`) | **`Complete`** (Events 235–237; Codex commit/push authorized) | Round 4 independent audit of Event 234 (`3c55c24de0fee46c4dbc1c4cb56adeb43d454c6a1f21faead8e4281a5705a57a`): both Event 228 blockers verified resolved — `KORDEX_TEST_REGISTRY_HOST=localhost:5000 bash scripts/test-offline-oci-podman.sh` passed (`exit 0`) against ephemeral local `registry:2`, and all 9 `snapshot_offline_bundle.py` calls across 5 wrappers use `--` positional delimiters with `27/27` Round 3/4 adversarial probes PASS (including bare `-dash-bundle` & `3/3` mutation kills). All 10 offline workflow suites (`31/31` snapshot), `431/431` `tests/infrastructure`, full `make test` (`envtest 1.37.0`), `bash -n`, `py_compile`, and `git diff --check` PASS. Explicit Codex commit/push authorization issued at Event 237; software verification only (`0/22` real-host rows). |
+| `M3-OPERATOR-EXEC-001` | `8fb5572` (`controller/{durable,recovery,upgrade_checkpoint}.go`, `execution/ansible_job.go`, `api/protocol/upgrade.go`) | **PASS** | `Complete` (Event 200) | Verified `recovery.go:190-210`, `durable.go`, `make vet`, non-cached live `envtest 1.37.0` (`TestEnvtestJobDefaultsAndGeneratedLabels` 5/5 mutation subtests, `TestEnvtestCRDAdmissionAndStatus`, `TestEnvtestRestartPreservesCancelAndRecoveryFence`), `go test -race` PASS. No live K3s cluster run. |
+| `M3-RECOVERY-FAULTS-001` | `0370ce3` (`self_managed_lab_recovery.py`, `self_managed_lab.py`, tests) | **PASS** | `Complete` (Event 201) | Cross-checked exact 3 egress rules (`main.tf:351-394`) and `ContextVar`-bound `kordex-m3-lab-terraform`; `24/24` `RecoveryGuardTests` & `430/430` infra PASS. No live fault injection. |
+| `M3-TRUST-LOADER-001` | `d8c71d3` (`m3_trust_state.py`, `m3_trust_state_conformance.py`, `m3_customer_trust.py`, `m3_qualification.py`, `run_m3_trust_state_conformance.py`) | **PASS** | `Complete` (Event 203) | Verified production loader parity (`m3_trust_state.py:710-778`), CAS conflict test, `residual-risk-approver`, in-process TCB docs; `39/39` trust/conformance + `430/430` infra PASS. Follow-up reported: `run_m3_trust_state_conformance.py:374-381` omits post-import/post-init `adapter_distribution_sha256` re-hash parity. Adapter runs in-process (TCB, NOT process isolation). |
+| `M3-TRUST-RECEIPT-CHALLENGE-001` | `d8c71d3` + uncommitted Codex doc/schema/runner fixes (`m3_trust_state*.py`, `run_m3_trust_state_conformance.py`, `schemas/...-v2.json`, `docs/m3-external-owner-delivery.md`) | **PARTIAL** (`Blocked`) | **`Blocked`** (Events 210, 218) | Codex resolved Event 206 & Event 213 doc/schema/runner findings (`docs/m3-external-owner-delivery.md:127-131,401-404`, `schemas/...-v2.json:121` `minItems: 10`, `docs/m3-trust-state-adapter.md:202-210` in-process TCB, `run_m3_trust_state_conformance.py` 3-phase re-hash; **`44/44` trust/delivery/conformance tests PASS**, confirmed Event 218). **Blocked** on external `M3-TRUST-STATE-BACKEND` customer v2 adapter delivery, isolated backend conformance, and independent reviewer acceptance (`NOT ESTABLISHED`). |
+
+### Live read-only GCP inspection (re-verified 2026-11-30 04:30–04:34 UTC)
+
+- **Verified:**
+  - Project `kordex-fleet-platform-515416` (`209068399397`), `lifecycleState: ACTIVE`, label `kordex-disposable: qualification`, created `2026-11-21T16:37:33.130Z`, active CLI identity `kphan25@gmail.com` (`roles/owner`).
+  - Billing account `billingAccounts/0114E3-3DF354-050DF1` (`displayName: My Billing Account`, `currencyCode: USD`, `open: true`, `billingEnabled: true`).
+  - `36` enabled APIs; **`billingbudgets.googleapis.com` confirmed DISABLED**.
+  - `0` Compute instances, `0` disks, `0` snapshots, `0` custom VPCs (only `default` auto-mode VPC with `0.0.0.0/0` SSH/RDP/ICMP firewalls), `0` DNS managed zones, `0` Secret Manager secrets, `0` Artifact Registry repos, `0` GCS buckets, `0` `.tfstate` files, `0` custom IAM roles, `0` user-managed service account keys.
+  - Quotas: global `CPUS_ALL_REGIONS 0/12`, `NETWORKS 1/5`, `FIREWALLS 4/100`, `IMAGES 0/100`, `SNAPSHOTS 0/1000`, `IN_USE_ADDRESSES 0/8`, `GLOBAL_INTERNAL_ADDRESSES 0/5000`; `us-east1`: `CPUS 0/200`, `E2_CPUS 0/24`, `INSTANCES 0/24`, `DISKS_TOTAL_GB 0/2048`, `SSD_TOTAL_GB 0/250`, `IN_USE_ADDRESSES 0/8`, `INTERNAL_ADDRESSES 0/200`.
+  - Public images: latest Debian 13 `x86_64` is `projects/debian-cloud/global/images/debian-13-trixie-v20261116` (`id: 5913446147369107523`, created `2026-11-16`, license `debian-13-trixie` — does **not** establish exact point release `13.8`); latest RHEL 9.8+ EUS `x86_64` is `projects/rhel-cloud/global/images/rhel-9-8-eus-v20261113` (`id: 1956089454365693535`, created `2026-11-13`, licenses `rhel-9-server`, `rhel-9-server-eus`).
+  - **Naming/config inconsistencies (do NOT mutate live identities without IAM-owner authorization):**
+    1. Live `kordex-lab-tf@kordex-fleet-platform-515416.iam.gserviceaccount.com` holds broad predefined roles (`roles/compute.admin`, `roles/dns.admin`, `roles/iam.serviceAccountUser`, `roles/secretmanager.admin`), while canonical `kordex-m3-lab-terraform` and `kordex-m3-lab-lifecycle` SAs and the 4 custom roles (`kordexM3TerraformProject`, `kordexM3TerraformResources`, `kordexM3LabInventory`, `kordexM3LabLifecyclePower`) are absent (`kordex-m3-lab-server` and `kordex-m3-lab-worker` already exist; `209068399397-compute` default SA remains enabled). **Recommendation:** IAM owner provisions canonical `kordex-m3-lab-terraform` + `kordex-m3-lab-lifecycle` + 4 custom roles per `docs/m3-persistent-lab-lifecycle.md:191-275`, validates with IAM Policy Troubleshooter, and retires/disables `kordex-lab-tf` rather than renaming it.
+    2. Untracked local `infrastructure/terraform/gcp/self-managed-lab/terraform.tfvars` still sets `terraform_principal_email = "kordex-lab-tf@..."` and contradicts `os_family = "debian"` with `qualification_os_profile = "ubuntu-24.04"` (supplemental only), while omitting required mirror/relay CIDRs and exact pinned image inputs.
+- **Unverified / unknown (blockers):**
+  - Actual remaining Free Trial credit dollar balance and 90-day trial expiry date (not exposed via `gcloud billing accounts describe`; requires Cloud Console Billing Overview export).
+  - Exact GCP RHEL 9.8 EUS PAYG SKU add-on delta above base `$0.0144/vCPU-hr` and billing-owner confirmation of stopped-VM EUS SKU billing.
+  - Customer private mirror/relay VPC peering/VPN connectivity, DNS, PKI, and all 47 external inputs (`NOT PROVIDED`).
+
+### Sequential cost-model bounds (`scripts/m3_cost_model.py`, executed 2026-11-30)
+
+Topology: private-only, no-public-IP, no-NAT sequential `e2-medium` (2 vCPUs, 40 GiB balanced PD) campaigns (3-node cluster = 6 vCPUs; 4-VM peak during `wrong-machine-id`/`node-replaced-during-recovery` = 8 vCPUs <= `CPUS_ALL_REGIONS` 12), Debian 13.8 first -> destroy -> RHEL 9.8+ EUS second:
+- **Scenario A (14d/OS retention, 64h active/VM + 8h extra host, active-only RHEL PAYG, no headroom supplied):** `$101.90` modeled + `$60.00` (20% reserve) = **`$161.90`** -> exits `2` (`BLOCKED_BILLING_HEADROOM_NOT_PROVIDED`).
+- **Scenario B (same + conservative 14-day stopped-VM RHEL PAYG = 336h/VM + 24h extra host, hypothetical `$300` headroom):** `$125.86` modeled + `$60.00` reserve = **`$185.86`** -> `MODELED_WITHIN_CEILING_PENDING_INDEPENDENT_COST_AND_BILLING_VERIFICATION`.
+- **Scenario C (45d+45d retention + 1080h RHEL PAYG + higher bounds):** `$281.85` + `$60.00` reserve = **`$341.85`** -> exits `2` (`BLOCKED_WORST_CASE_EXCEEDS_POLICY_CEILING`); 4-VM continuous 90-day stress = `$404.97`–`$495.98` with reserve.
+- **Stop blockers before any Terraform plan/apply:** Billing Overview balance/expiry export, RHEL EUS SKU pricing confirmation, canonical least-privilege IAM setup, customer private network/PKI/mirrors, and verified external delivery inputs (starting with customer root trust & v2 trust-state backend conformance).

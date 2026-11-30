@@ -202,8 +202,12 @@ dirty. Before importing, it verifies every package and submodule component
 resolves to a file inside the digest-pinned distribution and rejects unpinned
 bytecode caches, then rechecks loaded module paths after import. A same-named
 module earlier on `sys.path` is rejected. The pinned adapter still runs
-in-process, so its output remains candidate evidence that needs independent
-review. The adapter is installed into the protected system
+in-process with the runner's effective privileges; it is trusted code in the
+runner's TCB, not a sandboxed child process. The installed distribution tree is
+re-hashed after import, after factory initialization, and after the contract
+suite returns. These checks detect persistent tree changes at those checkpoints
+but do not isolate or constrain adapter code while it runs. Its output remains
+candidate evidence that needs independent review. The adapter is installed into the protected system
 Python environment from the owner-approved distribution; isolated Python mode
 ignores caller `PYTHONPATH` and user-site packages. The output directory must
 already be mode `0700`; reports are created exclusively as mode `0600`.

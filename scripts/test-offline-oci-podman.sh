@@ -210,12 +210,21 @@ if [[ -n "${KORDEX_TEST_REGISTRY_HOST:-}" ]]; then
   fi
   STAGE="publishing and digest-verifying OCI archives against the temporary test registry"
   MIRROR_BUNDLE="$TMP/mirror-bundle"
-  mkdir -p "$MIRROR_BUNDLE/images" "$MIRROR_BUNDLE/scripts"
+  mkdir -p "$MIRROR_BUNDLE/images"
   printf 'control-plane\tlocalhost/kordex/control-plane:0.8.0\nagent\tlocalhost/kordex/agent:0.8.0\noperator\tlocalhost/kordex/operator:0.8.0\ndashboard\tlocalhost/kordex/dashboard:0.8.0\nansible-ee\tlocalhost/kordex/ansible-ee:0.8.0\npostgres\tlocalhost/kordex/postgres:17-alpine\n' > "$MIRROR_BUNDLE/images.txt"
   cat > "$TMP/trusted-bundle-verifier.sh" <<'EOF_VERIFIER'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ -f "$1/images.txt" && -r "$2" ]]
+[[ $# -eq 3 && "$1" == --staged ]] || {
+  echo "trusted verifier requires --staged BUNDLE KEY" >&2
+  exit 2
+}
+staged_bundle="$2"
+public_key="$3"
+[[ -f "$staged_bundle/images.txt" && -r "$staged_bundle/images.txt" && -r "$public_key" ]]
+openssl pkeyutl -verify -pubin -inkey "$public_key" -rawin \
+  -in "$staged_bundle/SHA256SUMS" -sigfile "$staged_bundle/SHA256SUMS.sig" >/dev/null
+(cd "$staged_bundle" && sha256sum -c -- SHA256SUMS >/dev/null)
 EOF_VERIFIER
   chmod 0555 "$TMP/trusted-bundle-verifier.sh"
   for image in control-plane agent operator dashboard ansible-ee postgres; do
@@ -231,6 +240,18 @@ EOF_VERIFIER
     run_podman manifest push --all --format oci --digestfile "$TMP/$image.digest" \
       "$source_tag" "oci-archive:$image_archive"
   done
+  cp "$ROOT/scripts/snapshot_offline_bundle.py" "$TMP/snapshot_offline_bundle.py"
+  [[ -f "$TMP/snapshot_offline_bundle.py" && ! -L "$TMP/snapshot_offline_bundle.py" ]]
+  openssl genpkey -algorithm ED25519 -out "$TMP/mirror-private.pem"
+  openssl pkey -in "$TMP/mirror-private.pem" -pubout -out "$TMP/mirror-public.pem"
+  (
+    cd "$MIRROR_BUNDLE"
+    find . -type f ! -name SHA256SUMS ! -name SHA256SUMS.sig -printf '%P\n' \
+      | LC_ALL=C sort \
+      | while IFS= read -r path; do sha256sum -- "$path"; done > SHA256SUMS
+  )
+  openssl pkeyutl -sign -rawin -inkey "$TMP/mirror-private.pem" \
+    -in "$MIRROR_BUNDLE/SHA256SUMS" -out "$MIRROR_BUNDLE/SHA256SUMS.sig"
   if [[ "$USE_SUDO" == true ]]; then
     cat > "$TMP/podman-engine" <<'EOF_ENGINE'
 #!/usr/bin/env bash
@@ -244,8 +265,6 @@ EOF_ENGINE
     } > "$TMP/podman-engine"
   fi
   chmod 0555 "$TMP/podman-engine"
-  openssl genpkey -algorithm ED25519 -out "$TMP/mirror-private.pem"
-  openssl pkey -in "$TMP/mirror-private.pem" -pubout -out "$TMP/mirror-public.pem"
   KORDEX_CONTAINER_ENGINE="$TMP/podman-engine" \
     KORDEX_REGISTRY_TLS_VERIFY=false \
     KORDEX_RELEASE_PUBLIC_KEY="$TMP/mirror-public.pem" \

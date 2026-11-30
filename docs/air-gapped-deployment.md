@@ -249,7 +249,82 @@ through a separately authenticated channel or from an already trusted Kordex
 checkout. Do not run `verify-offline-bundle.sh` or
 `check-offline-manifest.sh` from the bundle being verified; a verifier inside
 an untrusted bundle cannot establish that bundle's authenticity. The verifier
-also rejects symbolic links and files omitted from the signed manifest.
+also rejects symbolic links, hard links, special files, observed device-ID
+crossings, and files omitted from the signed manifest. The trusted preflight opens bundle
+directories by descriptor, uses no-follow opens for descendants, and hashes
+each regular file from the same descriptor whose bytes it copies into a private
+temporary staging tree. It checks file and directory identity/metadata before
+and after reads, verifies the exact staged file and directory inventory against
+`SHA256SUMS`, and performs signature and structural checks against that staged
+tree. Unlisted files, empty unlisted directories, special objects, hard links,
+oversized detached signatures, and observed device-ID crossings are rejected
+before payload copying. The staging parent and tree must be owned by the
+effective user and inaccessible to group/other users. Signature publication
+also requires the bundle root to be owned by the effective user and not
+group/other writable; the detached Ed25519 signature must be exactly 64 bytes.
+Snapshot failures,
+including write errors such as `ENOSPC`, remove the known files and directories
+created by the helper; cleanup checks recorded device/inode identities before
+unlinking known children and checks the root identity again before `rmdir`.
+It refuses objects whose replacement is observed at those checks and fails
+closed on unknown entries. POSIX `unlink` and `rmdir` do not provide an atomic
+inode-conditional removal, so a hostile same-UID process can still race a
+pathname replacement between the final check and removal. Cleanup is therefore
+best-effort against accidental or already-observable replacement, not an
+isolation boundary against a hostile same-UID process. The registry-push
+wrapper records the temporary parent device/inode and checks it before its
+`rm -rf` cleanup, preserving a path whose identity has changed. That check and
+recursive removal are still separate path operations; a same-UID writer can
+race between them. Other shell wrappers use path-based temporary-directory
+cleanup and do not record a parent identity.
+A process killed with `SIGKILL`, a crash, or power loss cannot run cleanup and
+may leave a private staging directory for an administrator to remove. The
+offline signer may also leave a root-level `.SHA256SUMS.sig.tmp.*` entry if it
+is killed after creating its temporary signature; this is not accepted as a
+bundle file and makes the next inventory check fail closed until an operator
+inspects and removes the orphan.
+
+This detects ordinary concurrent replacement or mutation while acquiring the
+source and hashes bytes from the same opened descriptor whose bytes are copied.
+The supported implementation requires a POSIX-like Python runtime with
+descriptor-relative `open/stat/mkdir/unlink/rmdir/rename`, `stat(...,
+follow_symlinks=False)`, `O_NOFOLLOW`,
+`O_DIRECTORY`, `O_NONBLOCK`, and `fstatvfs`; it fails closed when those
+interfaces are unavailable. Staging is created on the validated private
+parent's filesystem, but the helper does not establish that the filesystem is
+local or provide filesystem-specific snapshot semantics. File sizes are
+rounded to the reported allocation unit for the free-space precheck, with a
+directory allowance and a free-inode check when available. Sparse inputs are
+copied as ordinary bytes and may use their full logical size. `fstatvfs`
+remains an estimate: quotas, filesystem metadata overhead, or competing writes
+can still exhaust space, in which case the wrapper fails and cleans up its
+known partial tree.
+
+The helper rejects crossings that report a different `st_dev`; portable Python
+`stat` cannot reliably detect every same-device bind mount, nor can it assert
+mount-namespace stability. The private staging directory protects against
+other UIDs, **not a hostile process running as the same UID**: that process can
+change permissions or rewrite staged files between snapshot completion and a
+consumer's path-based checks. No same-UID isolation or immutable filesystem
+snapshot is claimed. The signer checks staged content, prepares a private
+signature temporary file, then revalidates source content immediately before
+the atomic signature rename. That narrows the publication window but cannot
+lock out a same-UID writer after revalidation; later verification still
+rejects a manifest/content mismatch. Keep the signer, validator, and temporary
+directory within one controlled host security boundary. Each verify or sign
+invocation keeps one full staged bundle copy at a time, and needs temporary
+free space at least equal to the bundle's logical size; choose a private
+filesystem with adequate capacity before verifying large bundles.
+
+The registry mirror command also creates one private staged copy, asks the
+trusted verifier to validate it with `--staged`, revalidates the staged
+inventory, and reads `images.txt` and OCI archives from that staged path. It
+does not switch back to the original bundle after verification. This protects
+against changes to the original source bundle after snapshot acquisition; it
+does not prevent a hostile same-UID process from changing the staged files
+after the last validation and while the container engine reads them. The
+mirror workflow therefore still requires a controlled single-user execution
+environment for the duration of verification and image loading.
 After transfer, verify signature and all file checksums before loading images:
 
 ```sh
@@ -327,16 +402,29 @@ export KORDEX_TRUSTED_BUNDLE_VERIFIER=/opt/kordex-release-tools/verify-offline-b
 export KORDEX_REGISTRY_PULL_SECRET=kordex-registry
 export KORDEX_UPGRADE_IMAGE_PULL_SECRETS=kordex-ee-registry
 BUNDLE=/media/kordex-offline-0.8.0
-"$BUNDLE/scripts/push-offline-bundle.sh" "$BUNDLE" registry.dc.example/platform
+/opt/kordex-release-tools/push-offline-bundle.sh "$BUNDLE" registry.dc.example/platform
 ```
+
+Install `push-offline-bundle.sh`, `snapshot_offline_bundle.py`, and the trusted
+`verify-offline-bundle.sh` together in the protected
+`/opt/kordex-release-tools/` directory, outside the candidate bundle. Set
+`KORDEX_TRUSTED_BUNDLE_VERIFIER` to that installed verifier. The push wrapper
+resolves its own physical path and the verifier/helper paths, then rejects a
+wrapper, verifier, helper, image lock, or lock signature whose physical path
+is equal to or below the candidate bundle. Never execute the push wrapper from
+`$BUNDLE/scripts/`: bundle-supplied tools are candidate input, not the trusted
+tool installation.
 
 The registry argument is a lowercase host with an optional port and repository
 path, without `https://`; authenticate the container engine separately before
 running the helper.
 
-The script invokes the independently trusted verifier path in
-`KORDEX_TRUSTED_BUNDLE_VERIFIER` before reading any archive; it never trusts a
-verifier copied from the bundle. It imports each multi-platform OCI archive
+The script first copies and checks bundle bytes into its private staged tree,
+then invokes the independently trusted verifier path in
+`KORDEX_TRUSTED_BUNDLE_VERIFIER` before parsing the staged image list or giving
+an OCI archive to the container engine. It runs the snapshot helper from that
+verifier's physical installation directory and never trusts a verifier or
+helper copied from the bundle. It imports each multi-platform OCI archive
 directly into a local manifest list, pushes that list, and captures the
 registry's returned manifest digest (not a local image ID). It
 writes `kordex-offline-0.8.0-image-digests.tsv` beside the bundle by default;

@@ -6,11 +6,35 @@ if [[ $# -ne 2 ]]; then
   echo "Example: $0 ./kordex-offline-0.8.0 registry.dc.example/platform" >&2
   exit 2
 fi
-BUNDLE="$(cd "$1" && pwd)"
+BUNDLE_INPUT="$1"
+BUNDLE_SOURCE="$(cd -- "$BUNDLE_INPUT" && pwd -P)"
+SCRIPT_PATH="$(readlink -f -- "$0")"
+SCRIPT_DIR="$(cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd -P)"
+SCRIPT_PATH="$SCRIPT_DIR/$(basename -- "$SCRIPT_PATH")"
 REGISTRY="${2%/}"
 ENGINE="${KORDEX_CONTAINER_ENGINE:-podman}"
 REGISTRY_TLS_VERIFY="${KORDEX_REGISTRY_TLS_VERIFY:-true}"
-LOCK_FILE="${KORDEX_IMAGE_LOCK_FILE:-$(dirname "$BUNDLE")/$(basename "$BUNDLE")-image-digests.tsv}"
+LOCK_FILE_INPUT="${KORDEX_IMAGE_LOCK_FILE:-$(dirname -- "$BUNDLE_SOURCE")/$(basename -- "$BUNDLE_SOURCE")-image-digests.tsv}"
+TRUSTED_VERIFIER_INPUT="${KORDEX_TRUSTED_BUNDLE_VERIFIER:?set path to independently trusted verify-offline-bundle.sh}"
+
+is_in_bundle_source() {
+  local candidate="$1"
+  if [[ "$BUNDLE_SOURCE" == / ]]; then
+    [[ "$candidate" == /* ]]
+  else
+    [[ "$candidate" == "$BUNDLE_SOURCE" || "$candidate" == "$BUNDLE_SOURCE/"* ]]
+  fi
+}
+require_outside_bundle_source() {
+  local candidate="$1" label="$2"
+  if is_in_bundle_source "$candidate"; then
+    echo "$label must resolve outside the candidate bundle: $candidate" >&2
+    return 1
+  fi
+}
+
+[[ -f "$SCRIPT_PATH" && ! -L "$SCRIPT_PATH" ]] || { echo "push wrapper must resolve to a regular non-symlink file" >&2; exit 2; }
+require_outside_bundle_source "$SCRIPT_PATH" "trusted push wrapper"
 command -v "$ENGINE" >/dev/null || { echo "container engine not found: $ENGINE" >&2; exit 2; }
 case "$REGISTRY_TLS_VERIFY" in
   true|false) ;;
@@ -30,26 +54,65 @@ if [[ "$registry_port" == *:* ]]; then
 fi
 : "${KORDEX_RELEASE_PUBLIC_KEY:?set path to trusted Ed25519 release public key}"
 : "${KORDEX_RELEASE_PRIVATE_KEY:?set path to the protected Ed25519 release private key for signing the mirror lock}"
-: "${KORDEX_TRUSTED_BUNDLE_VERIFIER:?set path to independently trusted verify-offline-bundle.sh}"
-[[ -d "$(dirname "$LOCK_FILE")" ]] || { echo "image lock parent directory must already exist" >&2; exit 2; }
-LOCK_FILE="$(cd "$(dirname "$LOCK_FILE")" && pwd)/$(basename "$LOCK_FILE")"
+LOCK_PARENT_INPUT="$(dirname -- "$LOCK_FILE_INPUT")"
+LOCK_BASENAME="$(basename -- "$LOCK_FILE_INPUT")"
+[[ -n "$LOCK_BASENAME" && "$LOCK_BASENAME" != . && "$LOCK_BASENAME" != .. ]] || {
+  echo "image lock path must name a file" >&2; exit 2;
+}
+[[ -d "$LOCK_PARENT_INPUT" ]] || { echo "image lock parent directory must already exist" >&2; exit 2; }
+LOCK_PARENT="$(cd -- "$LOCK_PARENT_INPUT" && pwd -P)"
+LOCK_FILE="$LOCK_PARENT/$LOCK_BASENAME"
 LOCK_SIGNATURE="${LOCK_FILE}.sig"
-case "$LOCK_FILE" in
-  "$BUNDLE"/*) echo "image lock file must be outside the signed bundle" >&2; exit 2 ;;
-esac
-case "$LOCK_SIGNATURE" in
-  "$BUNDLE"/*) echo "image lock signature must be outside the signed bundle" >&2; exit 2 ;;
-esac
+require_outside_bundle_source "$LOCK_FILE" "image lock file"
+require_outside_bundle_source "$LOCK_SIGNATURE" "image lock signature"
 [[ ! -L "$LOCK_FILE" && ! -L "$LOCK_SIGNATURE" ]] || { echo "image lock and signature cannot be symlinks" >&2; exit 2; }
 [[ -r "$KORDEX_RELEASE_PRIVATE_KEY" ]] || { echo "release private signing key is not readable" >&2; exit 2; }
-[[ -f "$KORDEX_TRUSTED_BUNDLE_VERIFIER" && -x "$KORDEX_TRUSTED_BUNDLE_VERIFIER" && ! -L "$KORDEX_TRUSTED_BUNDLE_VERIFIER" ]] || {
+[[ -f "$TRUSTED_VERIFIER_INPUT" && -x "$TRUSTED_VERIFIER_INPUT" && ! -L "$TRUSTED_VERIFIER_INPUT" ]] || {
   echo "trusted bundle verifier must be an executable, regular file" >&2; exit 2;
 }
-TRUSTED_VERIFIER="$(cd "$(dirname "$KORDEX_TRUSTED_BUNDLE_VERIFIER")" && pwd)/$(basename "$KORDEX_TRUSTED_BUNDLE_VERIFIER")"
-case "$TRUSTED_VERIFIER" in
-  "$BUNDLE"/*) echo "trusted bundle verifier must be outside the bundle" >&2; exit 2 ;;
-esac
-"$TRUSTED_VERIFIER" "$BUNDLE" "$KORDEX_RELEASE_PUBLIC_KEY"
+TRUSTED_VERIFIER="$(readlink -f -- "$TRUSTED_VERIFIER_INPUT")"
+TRUSTED_VERIFIER_DIR="$(cd -- "$(dirname -- "$TRUSTED_VERIFIER")" && pwd -P)"
+TRUSTED_VERIFIER="$TRUSTED_VERIFIER_DIR/$(basename -- "$TRUSTED_VERIFIER")"
+require_outside_bundle_source "$TRUSTED_VERIFIER" "trusted bundle verifier"
+: "${TMPDIR:=/tmp}"
+TMP_DIR="$(mktemp -d "$TMPDIR/kordex-offline-push.XXXXXXXX")"
+TMP_DIR_ID=""
+cleanup_staging_dir() {
+  [[ -n "${TMP_DIR:-}" ]] || return 0
+  if [[ -z "${TMP_DIR_ID:-}" || -L "$TMP_DIR" || ! -d "$TMP_DIR" ]]; then
+    echo "warning: preserving temporary path whose identity cannot be verified: $TMP_DIR" >&2
+    return 0
+  fi
+  local current_id
+  current_id="$(python3 -I -c 'import os,sys; s=os.stat(sys.argv[1], follow_symlinks=False); print(f"{s.st_dev}:{s.st_ino}")' "$TMP_DIR")" || {
+    echo "warning: preserving temporary path whose identity could not be read: $TMP_DIR" >&2
+    return 0
+  }
+  if [[ "$current_id" != "$TMP_DIR_ID" ]]; then
+    echo "warning: preserving temporary path replaced since creation: $TMP_DIR" >&2
+    return 0
+  fi
+  rm -rf -- "$TMP_DIR"
+  TMP_DIR=""
+}
+trap cleanup_staging_dir EXIT
+TMP_DIR_ID="$(python3 -I -c 'import os,sys; s=os.stat(sys.argv[1], follow_symlinks=False); print(f"{s.st_dev}:{s.st_ino}")' "$TMP_DIR")" || {
+  echo "cannot record private staging directory identity" >&2
+  exit 2
+}
+BUNDLE="$TMP_DIR/bundle"
+SNAPSHOT_HELPER="$TRUSTED_VERIFIER_DIR/snapshot_offline_bundle.py"
+[[ -f "$SNAPSHOT_HELPER" && -r "$SNAPSHOT_HELPER" && ! -L "$SNAPSHOT_HELPER" ]] || {
+  echo "trusted offline snapshot helper must be installed beside the trusted verifier as a regular non-symlink file" >&2; exit 2;
+}
+SNAPSHOT_HELPER="$(readlink -f -- "$SNAPSHOT_HELPER")"
+require_outside_bundle_source "$SNAPSHOT_HELPER" "trusted snapshot helper"
+python3 -I "$SNAPSHOT_HELPER" snapshot -- "$BUNDLE_INPUT" "$BUNDLE"
+# The verifier must accept the staged-input contract. It validates and checks
+# this private snapshot; the mirror reads archives from that same tree rather
+# than reopening mutable paths in the original bundle after verification.
+"$TRUSTED_VERIFIER" --staged "$BUNDLE" "$KORDEX_RELEASE_PUBLIC_KEY"
+python3 -I "$SNAPSHOT_HELPER" validate-staged -- "$BUNDLE"
 LOCK_TMP="$(mktemp "${LOCK_FILE}.tmp.XXXXXX")"
 SIGNATURE_TMP="$(mktemp "${LOCK_SIGNATURE}.tmp.XXXXXX")"
 digest_file=""
@@ -58,6 +121,7 @@ cleanup() {
   [[ -z "$digest_file" ]] || rm -f "$digest_file"
   rm -f "$LOCK_TMP"
   rm -f "$SIGNATURE_TMP"
+  cleanup_staging_dir
   for manifest_tag in "${manifest_tags[@]}"; do
     "$ENGINE" manifest rm "$manifest_tag" >/dev/null 2>&1 || true
   done
@@ -105,6 +169,7 @@ openssl pkeyutl -sign -rawin -inkey "$KORDEX_RELEASE_PRIVATE_KEY" -in "$LOCK_TMP
 chmod 0444 "$SIGNATURE_TMP"
 mv "$SIGNATURE_TMP" "$LOCK_SIGNATURE"
 mv "$LOCK_TMP" "$LOCK_FILE"
+cleanup_staging_dir
 trap - EXIT
 
 echo "Push complete. Signed registry digest lock written to $LOCK_FILE and $LOCK_SIGNATURE"

@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "$0")/.." && pwd)"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
+python3 "$ROOT/scripts/test_offline_bundle_snapshot.py"
 BUNDLE="$TMP/bundle"
 mkdir -p "$BUNDLE/images" "$BUNDLE/bin/linux-amd64" "$BUNDLE/bin/linux-arm64" \
   "$BUNDLE/bin/tools/linux-amd64" "$BUNDLE/bin/tools/linux-arm64" "$BUNDLE/bin/tools/LICENSES" \
@@ -194,6 +195,7 @@ for asset in build-offline-bundle.sh push-offline-bundle.sh configure-offline-ku
   printf '#!/bin/sh\nexit 0\n' > "$BUNDLE/scripts/$asset"
 done
 cp "$ROOT/scripts/verify-offline-tools-lock.sh" "$BUNDLE/scripts/verify-offline-tools-lock.sh"
+cp "$ROOT/scripts/snapshot_offline_bundle.py" "$BUNDLE/scripts/snapshot_offline_bundle.py"
 cp "$ROOT/scripts/acquire-offline-tools.sh" "$BUNDLE/scripts/acquire-offline-tools.sh"
 cp "$ROOT/scripts/build-offline-package-artifacts.py" \
   "$ROOT/scripts/install-offline-package-artifacts.py" \
@@ -216,6 +218,27 @@ resign_bundle() {
 }
 
 "$ROOT/scripts/verify-offline-bundle.sh" "$BUNDLE" "$TMP/public.pem" >/dev/null
+STAGED_PARENT="$TMP/staged-verification"
+mkdir -m 0700 "$STAGED_PARENT"
+python3 -I "$ROOT/scripts/snapshot_offline_bundle.py" snapshot -- "$BUNDLE" "$STAGED_PARENT/bundle"
+"$ROOT/scripts/verify-offline-bundle.sh" --staged "$STAGED_PARENT/bundle" "$TMP/public.pem" >/dev/null
+
+# Bare relative paths beginning with '-' must remain positional arguments to
+# argparse across every shell wrapper that invokes the snapshot helper.
+DASH_PARENT="$TMP/dash-paths"
+DASH_BUNDLE="$DASH_PARENT/-dash-bundle"
+mkdir -m 0700 "$DASH_PARENT"
+cp -a "$BUNDLE" "$DASH_BUNDLE"
+chmod 0700 "$DASH_BUNDLE"
+(
+  cd -- "$DASH_PARENT"
+  bash "$ROOT/scripts/verify-offline-checksums.sh" -dash-bundle >/dev/null
+  bash "$ROOT/scripts/check-offline-manifest.sh" -dash-bundle >/dev/null
+  bash "$ROOT/scripts/verify-offline-bundle.sh" -dash-bundle "$TMP/public.pem" >/dev/null
+  bash "$ROOT/scripts/sign-offline-bundle.sh" -dash-bundle "$TMP/private.pem" >/dev/null
+  bash "$ROOT/scripts/check-offline-manifest.sh" --staged -dash-bundle >/dev/null
+  bash "$ROOT/scripts/verify-offline-bundle.sh" --staged -dash-bundle "$TMP/public.pem" >/dev/null
+)
 
 # Candidate-provided helper scripts are data, never code. Exercise both the
 # signer and verifier with marker scripts in the bundle and a valid signed
@@ -290,7 +313,7 @@ if bash "$ROOT/scripts/check-offline-manifest.sh" "$CHECKSUM_ORDER" \
   echo "bundle with stale archive checksum was accepted" >&2
   exit 1
 fi
-grep -Fq 'images/agent-0.8.0.oci.tar: FAILED' "$TMP/checksum-order.log" || {
+grep -Eq 'checksum mismatch: images/agent-0.8.0.oci.tar|images/agent-0.8.0.oci.tar: FAILED' "$TMP/checksum-order.log" || {
   cat "$TMP/checksum-order.log" >&2
   echo "stale archive checksum was not rejected before deep archive parsing" >&2
   exit 1
@@ -370,6 +393,24 @@ fi
   echo "sha256sum -c ran before symlink validation" >&2
   exit 1
 }
+
+# Special filesystem objects and hard-linked files are not valid bundle
+# assets: they are not represented safely by the canonical checksum manifest
+# and can alias mutable files outside the transferred bundle directory.
+SPECIAL_OBJECT="$TMP/special-object"
+cp -a "$BUNDLE" "$SPECIAL_OBJECT"
+mkfifo "$SPECIAL_OBJECT/unlisted.fifo"
+if bash "$ROOT/scripts/verify-offline-checksums.sh" "$SPECIAL_OBJECT" >/dev/null 2>&1; then
+  echo "checksum preflight accepted an unlisted FIFO" >&2
+  exit 1
+fi
+HARDLINK_OBJECT="$TMP/hardlink-object"
+cp -a "$BUNDLE" "$HARDLINK_OBJECT"
+ln "$HARDLINK_OBJECT/README.md" "$HARDLINK_OBJECT/unlisted-alias"
+if bash "$ROOT/scripts/verify-offline-checksums.sh" "$HARDLINK_OBJECT" >/dev/null 2>&1; then
+  echo "checksum preflight accepted a hard-linked bundle asset" >&2
+  exit 1
+fi
 
 # Podman may emit a valid OCI root index without the optional root mediaType.
 # This synthetic direct multi-platform archive matches the reported shape and
@@ -680,17 +721,16 @@ if "$ROOT/scripts/verify-offline-bundle.sh" "$TAMPERED_TOOL" "$TMP/public.pem" >
 fi
 
 # Both entrypoints must reject changed bytes before invoking the structural
-# checker. Removing a required file creates a competing later failure, so the
-# observed checksum error proves which gate ran first.
+# checker. Keep the inventory exact so the snapshot can distinguish the
+# intended checksum failure from an earlier unlisted/missing-path rejection.
 ORDER_GUARD="$TMP/checksum-order-guard"
 cp -a "$BUNDLE" "$ORDER_GUARD"
 printf 'tampered bytes before structural inspection\n' >> "$ORDER_GUARD/docs/install.md"
-printf 'unexpected content\n' > "$ORDER_GUARD/images/unlisted.oci.tar"
 if "$ROOT/scripts/verify-offline-bundle.sh" "$ORDER_GUARD" "$TMP/public.pem" >"$TMP/verify-checksum-order.log" 2>&1; then
   echo "verifier accepted a bundle with a checksum mismatch" >&2
   exit 1
 fi
-grep -Fq 'docs/install.md: FAILED' "$TMP/verify-checksum-order.log" || {
+grep -Eq 'checksum mismatch: docs/install.md|docs/install.md: FAILED' "$TMP/verify-checksum-order.log" || {
   cat "$TMP/verify-checksum-order.log" >&2
   echo "verifier did not perform checksum validation before structural inspection" >&2
   exit 1
@@ -703,7 +743,7 @@ if "$ROOT/scripts/sign-offline-bundle.sh" "$ORDER_GUARD" "$TMP/private.pem" >"$T
   echo "signer accepted a bundle with a checksum mismatch" >&2
   exit 1
 fi
-grep -Fq 'docs/install.md: FAILED' "$TMP/sign-checksum-order.log" || {
+grep -Eq 'checksum mismatch: docs/install.md|docs/install.md: FAILED' "$TMP/sign-checksum-order.log" || {
   cat "$TMP/sign-checksum-order.log" >&2
   echo "signer did not perform checksum validation before structural inspection" >&2
   exit 1

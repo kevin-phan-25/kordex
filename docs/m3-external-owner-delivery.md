@@ -124,11 +124,11 @@ Acceptance uses the exact test names from the report's suite hash:
 | `root-authorized-test-generation`, `valid-consecutive-generation` | Signed CAS receipts bind consecutive sequence, canonical configuration digest, root fingerprint and root-signature digest. |
 | `concurrent-identical-cas` | Concurrent calls converge on one durable sequence/digest; backend audit records show no divergent commit. |
 | `restart-durability` | A newly initialized adapter/process reads the same committed sequence/digest with a signed receipt and backend restart record. |
-| `generation-rollback`, `sequence-digest-conflict`, `unauthorized-stale-cas-conflict` | Rollback, skipped sequence and same-sequence/different-digest attempts fail or conflict; before/after state is unchanged. |
-| `backend-unavailable-fail-closed`, `stale-state-fail-closed`, `corrupt-receipt-fail-closed` | Client rejects the failure and emits no trusted snapshot; retain the backend fault and audit evidence. |
+| `generation-rollback`, `sequence-digest-conflict`, `request-challenge-replay-rejected`, `stale-generation-rollback-rejected`, `unauthorized-stale-cas-conflict` | Rollback, skipped sequence, replayed request challenge, stale generation, and same-sequence/different-digest attempts fail or conflict; before/after state is unchanged. |
+| `backend-unavailable-fail-closed`, `corrupt-receipt-fail-closed` | Client rejects the failure and emits no trusted snapshot; retain the backend fault and audit evidence. |
 | `lost-ack-reconciliation` | One-shot lost acknowledgement is resolved by one signed read of the exact transition; no blind mutation retry occurs. |
 | `signed-audit-receipts` | Read/update receipts verify; audit IDs are unique and bind customer/backend/namespace/transition/sequence/digest/time/root authorization. |
-| `root-signed-policy-accepted`, `invalid-root-signature-rejected`, `expired-trust-configuration-rejected`, `expired-role-rejected`, `revoked-role-rejected`, `duplicate-role-identity-rejected`, `signer-verifier-conflict-rejected`, `reviewer-signer-conflict-rejected`, `expired-conformance-review-rejected`, `missing-trust-state-rejected` | The valid policy verifies and each altered policy is rejected by the trust validator. Preserve the signed input and per-case output. |
+| `root-signed-policy-accepted`, `invalid-root-signature-rejected`, `expired-trust-configuration-rejected`, `expired-role-rejected`, `revoked-role-rejected`, `duplicate-role-identity-rejected`, `signer-verifier-conflict-rejected`, `reviewer-signer-conflict-rejected`, `expired-conformance-review-rejected`, `missing-trust-state-rejected` | The valid policy verifies and each altered policy is rejected by the trust validator. Preserve the signed input and per-case output. The v2 report schema requires all ten policy checks. |
 
 Independent acceptance requires a canonical `decision: accepted` report and
 detached signature from the distinct root-authorized reviewer, binding the
@@ -399,10 +399,9 @@ bash scripts/test_prepare_release_image_build_args.sh
 ```
 
 Those commands check repository source and test-only build references; they do
-not run the release. The source matrix in this worktree covers the six M3
-components plus supplemental `agent-relay`; the committed baseline still lacks
-the two added components until these changes are reviewed and committed. No
-release was dispatched and no published image/SBOM/provenance was verified.
+not run the release. The committed source matrix covers the six M3 components
+plus supplemental `agent-relay`. No release was dispatched and no published
+image/SBOM/provenance was verified.
 The actual per-OS cryptographic coverage command is the artifact preflight
 shown in sections A and B: its signed-lock parser requires exactly the six M3
 components and the attestation verifier checks every component against the

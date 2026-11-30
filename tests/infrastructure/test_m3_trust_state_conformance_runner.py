@@ -39,6 +39,7 @@ class TrustStateConformanceRunnerTests(unittest.TestCase):
         self.assertEqual(schema["properties"]["schemaVersion"], {"const": 2})
         self.assertEqual(execution["properties"]["protocolVersion"],
                          {"const": "kordex-m3-trust-state-v2"})
+        self.assertEqual(execution["properties"]["trustPolicyTests"]["minItems"], 10)
         self.assertIn("requestId", audit_event["required"])
         self.assertEqual(audit_event["properties"]["requestId"], {"$ref": "#/$defs/requestId"})
 
@@ -73,13 +74,13 @@ class TrustStateConformanceRunnerTests(unittest.TestCase):
             "protocolVersion": "kordex-m3-trust-state-v2", "customerId": "customer-1",
             "backendIdentity": "backend-1", "endpointReference": "https://trust.example.test",
             "namespace": "kordex-conformance-run-1", "tests": [f"case-{i}" for i in range(17)],
-            "auditEvents": [audit], "trustPolicyTests": [f"policy-{i}" for i in range(8)],
+            "auditEvents": [audit], "trustPolicyTests": [f"policy-{i}" for i in range(10)],
             "resultsSha256": "c" * 64, "conformanceRootFingerprint": "f" * 64,
             "conformanceReportCandidate": candidate, "backendContractChecks": "EXECUTED",
             "customerAdapterConformance": "NOT ESTABLISHED", "unitOrFixtureExecution": False,
             "productionTrustAccepted": False, "requiresIndependentReview": True,
         }
-        entry = SimpleNamespace(load=lambda: (lambda _: {
+        entry = SimpleNamespace(dist=SimpleNamespace(name="customer-adapter", version="2.4.1"), load=lambda: (lambda _: {
             "transportFactory": lambda _namespace: None,
             "signConformanceConfiguration": lambda _document: b"signature",
         }))
@@ -90,10 +91,12 @@ class TrustStateConformanceRunnerTests(unittest.TestCase):
                  patch.object(runner, "select_entry_point", return_value=entry), \
                  patch.object(runner, "verify_entry_module_origin", return_value=("mod", set())), \
                  patch.object(runner, "verify_loaded_module_origin", return_value=None), \
+                 patch.object(runner.trust_state, "adapter_distribution_sha256", return_value="e" * 64) as adapter_digest, \
                  patch.object(runner.customer_trust, "fingerprint", return_value="f" * 64), \
                  patch.object(runner.conformance, "run_conformance", return_value=result):
                 report = runner.run(Path("bootstrap.json"), Path("bootstrap.sig"), out_path)
             report_mode = out_path.stat().st_mode & 0o777
+            self.assertEqual(adapter_digest.call_count, 3)
         self.assertEqual(report["schemaVersion"], 2)
         self.assertFalse(report["productionTrustAccepted"])
         self.assertEqual(report["qualificationRowsAdvanced"], 0)
@@ -338,7 +341,7 @@ class TrustStateConformanceRunnerTests(unittest.TestCase):
             "conformanceRootPublicKeyPem": "test-root", "trustPolicyDocument": {},
             "trustPolicySignatureHex": "00" * 64,
         }
-        entry = SimpleNamespace(load=lambda: (lambda _: {
+        entry = SimpleNamespace(dist=SimpleNamespace(name="customer-adapter", version="2.4.1"), load=lambda: (lambda _: {
             "transportFactory": lambda ns: None, "signConformanceConfiguration": lambda doc: b"x" * 64}))
         with tempfile.TemporaryDirectory() as out_dir:
             out_path = Path(out_dir) / "report.json"
@@ -347,6 +350,7 @@ class TrustStateConformanceRunnerTests(unittest.TestCase):
                  patch.object(runner, "select_entry_point", return_value=entry), \
                  patch.object(runner, "verify_entry_module_origin", return_value=("mod", set())), \
                  patch.object(runner, "verify_loaded_module_origin", return_value=None), \
+                 patch.object(runner.trust_state, "adapter_distribution_sha256", return_value="e" * 64), \
                  patch.object(runner.conformance, "run_conformance", side_effect=RuntimeError("backend boom")):
                 with self.assertRaisesRegex(runner.RunnerError, "conformance execution failed"):
                     runner.run(Path("b.json"), Path("b.sig"), out_path)
@@ -367,10 +371,21 @@ class TrustStateConformanceRunnerTests(unittest.TestCase):
                  patch.object(runner, "select_entry_point", return_value=entry), \
                  patch.object(runner, "verify_entry_module_origin", return_value=("mod", set())), \
                  patch.object(runner, "verify_loaded_module_origin", return_value=None), \
+                 patch.object(runner.trust_state, "adapter_distribution_sha256", return_value="e" * 64), \
                  patch.object(runner.customer_trust, "fingerprint", return_value="c" * 64), \
                  patch.object(runner.conformance, "run_conformance", return_value=mismatched):
                 with self.assertRaisesRegex(runner.RunnerError, "mismatched"):
                     runner.run(Path("b.json"), Path("b.sig"), out_path)
+
+    def test_adapter_tree_rehash_rejects_change_after_import_and_initialization(self):
+        entry = SimpleNamespace(dist=object())
+        with patch.object(runner.trust_state, "adapter_distribution_sha256", return_value="b" * 64):
+            with self.assertRaisesRegex(runner.RunnerError, "changed after import"):
+                runner.verify_adapter_distribution_digest(entry, "a" * 64, "after import")
+        with patch.object(runner.trust_state, "adapter_distribution_sha256", side_effect=["a" * 64, "b" * 64]):
+            runner.verify_adapter_distribution_digest(entry, "a" * 64, "after import")
+            with self.assertRaisesRegex(runner.RunnerError, "changed during initialization"):
+                runner.verify_adapter_distribution_digest(entry, "a" * 64, "during initialization")
 
 
 if __name__ == "__main__":

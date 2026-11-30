@@ -4,6 +4,8 @@
 This runner deliberately has no module-path, PYTHONPATH, import-name, or
 transport-factory override. The external adapter is imported only after a
 customer-root-signed bootstrap pins its installed distribution tree digest.
+The adapter executes in-process with this runner's effective privileges; it is
+trusted code in the runner's TCB, not an isolated or sandboxed plugin.
 """
 
 from __future__ import annotations
@@ -360,6 +362,17 @@ def select_entry_point(entries, expected_distribution: str, expected_version: st
     return entry
 
 
+def verify_adapter_distribution_digest(entry, expected_tree_digest: str, phase: str) -> None:
+    """Re-hash pinned installed files after adapter-controlled code runs."""
+    distribution = getattr(entry, "dist", None)
+    try:
+        observed = trust_state.adapter_distribution_sha256(distribution)
+    except Exception as error:
+        raise RunnerError(f"installed conformance adapter digest could not be checked {phase}") from error
+    if observed != expected_tree_digest:
+        raise RunnerError(f"installed conformance adapter changed {phase}")
+
+
 def run(bootstrap_path: Path, signature_path: Path, output_path: Path,
         *, root_path: Path | None = None, repository: Path | None = None) -> dict:
     repository = repository or Path(__file__).resolve().parents[1]
@@ -374,11 +387,13 @@ def run(bootstrap_path: Path, signature_path: Path, output_path: Path,
         module, allowed = verify_entry_module_origin(entry)
         adapter_factory = entry.load()
         verify_loaded_module_origin(module, allowed)
+        verify_adapter_distribution_digest(entry, bootstrap["adapterTreeSha256"], "after import")
         adapter = adapter_factory({
             "customerId": bootstrap["customerId"], "backendIdentity": bootstrap["backendIdentity"],
             "endpointReference": bootstrap["endpointReference"],
             "evidenceReference": bootstrap["evidenceReference"],
         })
+        verify_adapter_distribution_digest(entry, bootstrap["adapterTreeSha256"], "during initialization")
     except RunnerError:
         raise
     except Exception as error:
@@ -400,6 +415,7 @@ def run(bootstrap_path: Path, signature_path: Path, output_path: Path,
             trust_policy_signature=bytes.fromhex(bootstrap["trustPolicySignatureHex"]),
             trust_policy_root_public_key=root_public_key,
         )
+        verify_adapter_distribution_digest(entry, bootstrap["adapterTreeSha256"], "during conformance execution")
     except RunnerError:
         raise
     except Exception as error:

@@ -1,24 +1,35 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -ne 1 ]]; then
-  echo "Usage: $0 BUNDLE_DIRECTORY" >&2
+STAGED_INPUT=0
+if [[ $# -eq 2 && "$1" == "--staged" ]]; then
+  STAGED_INPUT=1
+  BUNDLE_SOURCE="$2"
+elif [[ $# -eq 1 ]]; then
+  BUNDLE_SOURCE="$1"
+else
+  echo "Usage: $0 [--staged] BUNDLE_DIRECTORY" >&2
   exit 2
 fi
-BUNDLE="$(cd "$1" && pwd -P)"
 SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd -P)"
+SOURCE_CANONICAL="$(cd -- "$BUNDLE_SOURCE" && pwd -P)"
 case "$SCRIPT_DIR/" in
-  "$BUNDLE/"*)
+  "$SOURCE_CANONICAL/"*)
     echo "offline bundle validation must use trusted scripts outside the candidate bundle" >&2
     exit 1
     ;;
 esac
+if (( STAGED_INPUT )); then
+  python3 -I "$SCRIPT_DIR/snapshot_offline_bundle.py" validate-staged -- "$BUNDLE_SOURCE"
+  BUNDLE="$SOURCE_CANONICAL"
+else
+  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kordex-offline-manifest.XXXXXXXX")"
+  trap 'rm -rf -- "$TMP_DIR"' EXIT
+  BUNDLE="$TMP_DIR/bundle"
+  python3 -I "$SCRIPT_DIR/snapshot_offline_bundle.py" snapshot -- "$BUNDLE_SOURCE" "$BUNDLE"
+fi
 MANIFEST="$BUNDLE/SHA256SUMS"
 [[ -f "$MANIFEST" && ! -L "$MANIFEST" ]] || { echo "SHA256SUMS must be a regular file" >&2; exit 1; }
-if find "$BUNDLE" -type l -print -quit | grep -q .; then
-  echo "offline bundle must not contain symbolic links" >&2
-  exit 1
-fi
 
 declare -A listed=()
 while IFS= read -r line || [[ -n "$line" ]]; do
@@ -53,6 +64,15 @@ while IFS= read -r -d '' path; do
   [[ -n "${listed[$relative]:-}" ]] || { echo "unlisted file in offline bundle: $relative" >&2; exit 1; }
 done < <(find "$BUNDLE" -type f -print0)
 
+if find "$BUNDLE" ! -type d ! -type f -print -quit | grep -q .; then
+  echo "offline bundle may contain only regular files and directories" >&2
+  exit 1
+fi
+if find "$BUNDLE" -type f -links +1 -print -quit | grep -q .; then
+  echo "offline bundle files must not have hard-link aliases" >&2
+  exit 1
+fi
+
 require_file() {
   local relative="$1"
   [[ -f "$BUNDLE/$relative" && ! -L "$BUNDLE/$relative" && -n "${listed[$relative]:-}" ]] || {
@@ -79,6 +99,7 @@ for relative in README.md images.txt images/platforms.txt images/image-metadata.
   scripts/test-configure-offline-kustomize.sh scripts/test-configure-offline-helm.sh \
   scripts/sign-offline-bundle.sh \
   scripts/verify-offline-bundle.sh scripts/verify-offline-checksums.sh \
+  scripts/snapshot_offline_bundle.py \
   scripts/check-offline-manifest.sh scripts/verify-offline-tools-lock.sh \
   qualification/self_managed_upgrade_smoke.py qualification/debian_upgrade_smoke.py \
   qualification/host_upgrade_failure_matrix.json \
@@ -99,7 +120,7 @@ done
 # files, and symlinks. Verify all listed bytes before parsing archives or other
 # deep bundle content. The caller repeats this check after validation to detect
 # concurrent bundle changes during inspection.
-(cd "$BUNDLE" && sha256sum -c SHA256SUMS)
+(cd "$BUNDLE" && sha256sum -c -- SHA256SUMS)
 
 PLATFORMS="$(tr -d '\r\n' < "$BUNDLE/images/platforms.txt")"
 [[ "$PLATFORMS" =~ ^linux/(amd64|arm64)(,linux/(amd64|arm64))*$ ]] || {

@@ -275,7 +275,8 @@ cp "$ROOT/scripts/build-offline-bundle.sh" "$ROOT/scripts/acquire-offline-tools.
   "$ROOT/scripts/test-generate-offline-upgrade-policy.sh" \
   "$ROOT/scripts/verify-offline-tools-lock.sh" \
   "$ROOT/scripts/sign-offline-bundle.sh" "$ROOT/scripts/verify-offline-bundle.sh" \
-  "$ROOT/scripts/verify-offline-checksums.sh" "$ROOT/scripts/check-offline-manifest.sh" "$OUT/scripts/"
+  "$ROOT/scripts/verify-offline-checksums.sh" "$ROOT/scripts/check-offline-manifest.sh" \
+  "$ROOT/scripts/snapshot_offline_bundle.py" "$OUT/scripts/"
 cp -a "$ROOT/docs/air-gapped-deployment.md" "$ROOT/docs/architecture.md" "$ROOT/docs/security.md" \
   "$ROOT/docs/production-upgrade-requirements.md" "$ROOT/docs/kustomize-hub.md" "$OUT/docs/"
 cp "$ROOT/tests/integration/self_managed_upgrade_smoke.py" \
@@ -316,4 +317,4 @@ fi
 mv "$BUILD_DIR" "$OUT_FINAL"
 BUILD_DIR=""
 trap - EXIT
-printf 'Built offline bundle at %s\nVerify with: (cd %s && sha256sum -c SHA256SUMS)\n' "$OUT_FINAL" "$OUT_FINAL"
+printf 'Built offline bundle at %s\nVerify with: (cd %s && sha256sum -c -- SHA256SUMS)\n' "$OUT_FINAL" "$OUT_FINAL"
