@@ -29,6 +29,7 @@ class M3ExternalDeliveryManifestTests(unittest.TestCase):
     def test_schema_and_manifest_validate(self) -> None:
         Draft202012Validator.check_schema(self.schema)
         Draft202012Validator(self.schema).validate(self.manifest)
+        self.assertEqual(self.manifest["sourceInventory"], "scripts/m3_qualification.py::INPUTS")
         self.assertEqual(self.manifest["statusValues"],
                          ["NOT PROVIDED", "RECEIVED", "VERIFIED", "APPROVED", "REJECTED"])
 
@@ -41,6 +42,7 @@ class M3ExternalDeliveryManifestTests(unittest.TestCase):
         for row in rows:
             with self.subTest(input_id=row["inputId"]):
                 self.assertEqual(row["campaigns"], m3_qualification.INPUTS[row["inputId"]]["platforms"])
+                self.assertEqual(row["ownerRole"], m3_qualification.INPUTS[row["inputId"]]["owner"])
                 self.assertEqual(row["status"], "NOT PROVIDED")
                 self.assertTrue(row["blockedGates"])
                 self.assertEqual(row["deliveryReference"],
@@ -51,6 +53,21 @@ class M3ExternalDeliveryManifestTests(unittest.TestCase):
                 )
                 self.assertIn("RECEIVED", row["validator"]["inventoryEffect"])
                 self.assertNotIn("scripts/m3-artifact-review.py schema", row["expectedFormatAndSchema"])
+
+    def test_internal_ownership_ledger_preserves_all_old_labels_without_advancing_inputs(self) -> None:
+        ledger = json.loads((ROOT / "docs/m3-internal-ownership-reclassification-v1.json").read_text())
+        entries = ledger["inputReclassifications"]
+        self.assertEqual(len(entries), 47)
+        self.assertEqual({row["inputId"] for row in entries}, set(m3_qualification.INPUTS))
+        current = {row["inputId"]: row for row in self.manifest["inputs"]}
+        for entry in entries:
+            row = current[entry["inputId"]]
+            self.assertEqual(entry["currentOwnerRole"], row["ownerRole"])
+            self.assertEqual(entry["statusBefore"], "NOT PROVIDED")
+            self.assertEqual(entry["statusAfter"], row["status"])
+            self.assertTrue(entry["previousOwnerRole"])
+            self.assertTrue(entry["rationale"])
+        self.assertTrue(any(row["thirdPartySources"] for row in entries))
 
     def test_roles_are_role_names_and_six_build_owners_are_explicit(self) -> None:
         rows = {row["inputId"]: row for row in self.manifest["inputs"]}
@@ -66,7 +83,7 @@ class M3ExternalDeliveryManifestTests(unittest.TestCase):
         self.assertIn("reviewer", rows["reviewerIdentity"]["ownerRole"].lower())
         self.assertIn("billing", rows["gcpBillingBudget"]["ownerRole"].lower())
         self.assertIn("custodian", rows["maintenanceTrustConfiguration"]["ownerRole"].lower())
-        self.assertIn("customer trust loading", rows["trustStateBackendConformance"]["blockedGates"])
+        self.assertIn("lab trust loading", rows["trustStateBackendConformance"]["blockedGates"])
         role_ids = {role["roleId"] for role in self.manifest["requiredOwnerRoles"]}
         self.assertTrue({
             "lab-security-custodian", "kiqt-artifact-signer",

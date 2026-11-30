@@ -1,4 +1,12 @@
-# M3 external-owner delivery instructions
+# M3 internal qualification owner delivery instructions
+
+The initial M3 qualification environment is owned and operated by Kordex. The
+legacy manifest and input-map names retain `customer` for schema/API
+compatibility; they do not make these inputs customer-owned. Current owners and
+the preserved prior owner labels are recorded in
+[`m3-internal-ownership-reclassification-v1.json`](m3-internal-ownership-reclassification-v1.json).
+This internal-lab ownership statement does not change Kordex's trust contract
+for future customer deployments.
 
 M3 remains **NOT COMPLETE, 0/22 accepted**. This packet gives the owner roles,
 required files, real validation commands, and delivery boundaries. The canonical
@@ -11,7 +19,8 @@ delivery location, domain validator, and approval authority. The exact payload
 filename is the unique relative `reference` in the 47-slot customer input map;
 its bytes and SHA-256 are bound there.
 
-Deliver owner material outside Git under `/secure/m3`, with directories mode
+Kordex owners deliver material outside Git under the protected Kordex lab path
+`/secure/m3`, with directories mode
 `0700` and files mode `0600` or stricter. Preserve original deliveries in the
 owner-controlled archive. The read-only intake command validates exact slot
 coverage, unique safe relative paths, file mode, expiry, and SHA-256; it writes
@@ -38,20 +47,21 @@ existing controller's inventory remains available separately:
 python3 scripts/m3_qualification.py inputs --manifest /secure/m3/customer-inputs.json
 ```
 
-No person is designated by this packet. The
-security custodian, artifact signer, six build-owner roles, image approvers,
-OS repository custodians, and independent reviewers must be designated through
-the lab's approved trust process. A reviewer must not be the signer or any
-owner of the artifacts under review.
+No person is designated by this packet. The Kordex security custodian, artifact
+signer, six build owners, image approvers, OS repository custodians, collector,
+and independent reviewers require explicit company designation through the
+lab's approved trust process. A reviewer must not be the signer or any owner
+of the artifacts under review. The separate reviewer is an internal human
+independence requirement, not a customer delivery dependency.
 
 ## A0. Trust backend owner and security custodian
 
-The customer security custodian and backend owner deliver a canonical,
-customer-root-signed adapter bootstrap at
+The Kordex security custodian and trust-backend owner deliver a canonical,
+Kordex-root-signed adapter bootstrap at
 `/secure/m3/trust-state-adapter-bootstrap.json` and its detached raw Ed25519
 signature at `.sig`. The required schema is
 [`m3-trust-state-conformance-bootstrap-v1.json`](../schemas/m3-trust-state-conformance-bootstrap-v1.json).
-The bootstrap expires within 30 days and binds the customer ID, backend HTTPS
+The bootstrap expires within 30 days and binds the legacy customer ID field, backend HTTPS
 identity/endpoint, evidence reference, approved Kordex runner commit, adapter
 distribution/version/installed-tree SHA-256, attestor public key/fingerprint,
 isolated conformance-root public key, and root-signed trust-policy test
@@ -60,7 +70,7 @@ protected path `/etc/kordex/m3/qualification-root.pub`. Do not send private
 keys, passwords, tokens, service credentials, subscription keys, or registry
 auth.
 
-Install the adapter through the customer's protected runtime supply chain. It
+Install the adapter through Kordex's protected lab runtime supply chain. It
 must expose exactly one entry point named
 `customer` in group `kordex.m3.trust_state.conformance`; its factory receives
 only customer/backend/endpoint/evidence settings and returns exactly
@@ -138,11 +148,11 @@ Retain stdout/stderr, exit status, backend receipts and audit logs. The runner
 does not produce the review signature; the backend operator, attestor,
 security custodian, and artifact signer cannot self-approve.
 
-The customer-rooted production trust document must later pin the adapter's
+The Kordex lab trust configuration must pin the internal adapter's
 distribution/version/tree digest and accepted conformance report digest. The
-production loader remains `m3_trust_state.load_production_customer_trust`; the
+production-compatible loader remains `m3_trust_state.load_production_customer_trust`; the
 conformance runner cannot install or accept production trust. This package
-blocks production trust loading and artifact preflight until independently
+blocks internal lab trust loading and artifact preflight until independently
 reviewed and root-authorized.
 
 The trust transport is protocol v2. The adapter must implement
@@ -550,7 +560,7 @@ python3 scripts/m3_cost_model.py \
   --output /secure/m3/cost-estimate.json
 ```
 
-For PAYG, the selected estimate uses separate customer-supplied billable-hour
+For PAYG, the selected estimate uses separate Kordex billing-owner supplied billable-hour
 bounds for the three RHEL cluster VMs and the extra wrong-machine-ID host. It
 also reports a continuous 90-day, four-VM stress scenario. The current
 Terraform profile requires the Google Cloud RHEL 9 EUS PAYG image; BYOS is not
@@ -566,8 +576,8 @@ private CIDR(s), certificate chain and expiry, digest-preserving source-to-
 destination map for all eight K3s and six Kordex images, and a read-only
 destination verification report. Include exact immutable digests and
 architecture; importing an archive is not proof that the destination has the
-approved content. Keep credentials in the customer-protected auth file (for
-example `/run/customer-secrets/skopeo-auth.json`), never in the input map or
+approved content. Keep credentials in a Kordex-protected auth file (for
+example `/run/kordex-secrets/skopeo-auth.json`), never in the input map or
 report. Use the manifest's `privateRegistryVerification` command after the
 signed locks and private registry are available.
 
@@ -639,7 +649,7 @@ python3 scripts/m3_deployment_readiness.py \
 ```
 
 This is local readiness validation; it is not a Terraform plan or apply. After
-the customer-input manifest has references and hashes for all required
+the Kordex lab input manifest has references and hashes for all required
 evidence, the supported combined stage/matrix status command is:
 
 ```sh

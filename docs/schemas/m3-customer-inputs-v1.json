@@ -1929,7 +1929,7 @@
   "x-kordex-input-contract": {
     "applyApproval": {
       "kind": "separate signed authorization for the exact saved plan",
-      "owner": "Separate infrastructure approver",
+      "owner": "Separate Kordex infrastructure approver",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
@@ -1937,7 +1937,7 @@
     },
     "collectorIdentity": {
       "kind": "root-authorized collector identity and public key",
-      "owner": "Customer security custodian",
+      "owner": "Kordex evidence custodian and collector identity authority",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
@@ -1945,7 +1945,7 @@
     },
     "connectivityEvidence": {
       "kind": "signed live private-route connectivity and recovery test evidence",
-      "owner": "Customer network operator",
+      "owner": "Kordex network operator",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
@@ -1953,56 +1953,56 @@
     },
     "debianAptMetadata": {
       "kind": "signed immutable Trixie and security repository metadata",
-      "owner": "Debian package repository owner",
+      "owner": "Kordex Debian mirror and repository custodian",
       "platforms": [
         "debian-13"
       ]
     },
     "debianArtifactPreflightInputs": {
-      "kind": "customer-local M3 artifact preflight path map for the exact Debian 13 profile",
-      "owner": "Debian artifact operator",
+      "kind": "Kordex-local M3 artifact preflight path map for the exact Debian 13 profile",
+      "owner": "Kordex Debian qualification operator",
       "platforms": [
         "debian-13"
       ]
     },
     "debianArtifactPreflightReport": {
       "kind": "fresh M3 artifact preflight report bound to the Debian 13 policy and artifacts",
-      "owner": "Debian artifact operator",
+      "owner": "Kordex Debian qualification operator",
       "platforms": [
         "debian-13"
       ]
     },
     "debianImageApproval": {
       "kind": "signed exact project/self-link/image-ID/OS-release/architecture approval",
-      "owner": "Debian image owner",
+      "owner": "Kordex qualification image approval authority",
       "platforms": [
         "debian-13"
       ]
     },
     "debianImageIdentityEvidence": {
       "kind": "independent evidence of installed Debian 13 point release and image provenance",
-      "owner": "Independent Debian image reviewer",
+      "owner": "Independent Kordex Debian image reviewer",
       "platforms": [
         "debian-13"
       ]
     },
     "debianPackageArtifacts": {
       "kind": "approved .deb artifacts with package/version/architecture/SHA-256 inventory",
-      "owner": "Debian package repository owner",
+      "owner": "Kordex Debian mirror and repository custodian",
       "platforms": [
         "debian-13"
       ]
     },
     "debianPackagePolicy": {
       "kind": "approved exact package baseline/target/kernel/reboot policy",
-      "owner": "Customer change approver",
+      "owner": "Kordex Debian package change approver",
       "platforms": [
         "debian-13"
       ]
     },
     "evidenceCustody": {
-      "kind": "customer-controlled immutable evidence location and retention record",
-      "owner": "Customer evidence custodian",
+      "kind": "Kordex-controlled immutable evidence location and retention record",
+      "owner": "Kordex evidence custodian",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
@@ -2010,7 +2010,7 @@
     },
     "executionWindow": {
       "kind": "approved execution window with recovery owner and escalation contact",
-      "owner": "Customer maintenance owner",
+      "owner": "Kordex maintenance owner",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
@@ -2018,7 +2018,7 @@
     },
     "faultInjectionApprovals": {
       "kind": "scenario-specific bounded fault approval and restoration mechanism",
-      "owner": "Customer safety and platform owners",
+      "owner": "Kordex safety owner with affected infrastructure owners",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
@@ -2026,7 +2026,7 @@
     },
     "gcpApiIamReview": {
       "kind": "approved API and least-privilege IAM review",
-      "owner": "GCP security administrator",
+      "owner": "Kordex cloud security administrator",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
@@ -2034,15 +2034,15 @@
     },
     "gcpBillingBudget": {
       "kind": "current billing headroom and itemized spend estimate under hard USD 300 ceiling",
-      "owner": "GCP billing owner",
+      "owner": "Kordex billing owner",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
       ]
     },
     "gcpDisposableLabDesignation": {
-      "kind": "customer-approved disposable qualification designation and project labels",
-      "owner": "GCP project owner",
+      "kind": "Kordex-approved disposable qualification designation and project labels",
+      "owner": "Kordex GCP project owner",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
@@ -2050,7 +2050,7 @@
     },
     "gcpIapOsLoginSerial": {
       "kind": "IAP/OS Login and serial recovery review",
-      "owner": "GCP access administrator",
+      "owner": "Kordex cloud access administrator",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
@@ -2058,7 +2058,7 @@
     },
     "gcpPrincipalAttestation": {
       "kind": "signed live authenticated-principal and impersonation attestation",
-      "owner": "GCP identity administrator",
+      "owner": "Kordex cloud identity administrator",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
@@ -2066,7 +2066,7 @@
     },
     "gcpProjectOwnership": {
       "kind": "independent project ID/number/ownership and designation evidence",
-      "owner": "GCP project owner",
+      "owner": "Kordex GCP project owner (identity already established; evidence still required)",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
@@ -2074,7 +2074,7 @@
     },
     "gcpQuotaCapacity": {
       "kind": "regional quota, image availability and capacity review",
-      "owner": "GCP project owner",
+      "owner": "Kordex GCP project operator",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
@@ -2082,7 +2082,7 @@
     },
     "helmSignerAllowlist": {
       "kind": "approved Helm signer identity allowlist",
-      "owner": "Customer platform security owner",
+      "owner": "Kordex platform security custodian",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
@@ -2090,7 +2090,7 @@
     },
     "hostInventory": {
       "kind": "approved host/machine-ID/Kubernetes-Node identity inventory",
-      "owner": "Customer cluster administrator",
+      "owner": "Kordex cluster administrator",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
@@ -2098,7 +2098,7 @@
     },
     "k3sBinaryLockAndSignature": {
       "kind": "approved K3s binary, signed lock, signature and trust",
-      "owner": "K3s artifact approver",
+      "owner": "Kordex K3s artifact approver",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
@@ -2106,7 +2106,7 @@
     },
     "k3sSystemImagesAndLock": {
       "kind": "verified K3s system-image archive, signed lock and signature",
-      "owner": "K3s artifact approver",
+      "owner": "Kordex K3s artifact approver",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
@@ -2114,7 +2114,7 @@
     },
     "kordexOciDigestLock": {
       "kind": "signed lock for all required Kordex OCI image digests",
-      "owner": "Kordex release owner",
+      "owner": "Kordex release engineering owner",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
@@ -2122,7 +2122,7 @@
     },
     "labDesignApproval": {
       "kind": "explicit confirmation of designated project, region, zone, lab topology and no-public-IP/no-NAT design",
-      "owner": "Customer platform owner",
+      "owner": "Kordex platform owner",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
@@ -2130,15 +2130,15 @@
     },
     "maintenanceApproval": {
       "kind": "signed host/operation/package/window approval",
-      "owner": "Customer maintenance owner",
+      "owner": "Kordex maintenance owner",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
       ]
     },
     "maintenanceTrustConfiguration": {
-      "kind": "root-signed customer trust configuration and detached signature",
-      "owner": "Customer security custodian",
+      "kind": "root-signed Kordex lab trust configuration and detached signature",
+      "owner": "Kordex lab security custodian",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
@@ -2146,15 +2146,15 @@
     },
     "networkApproval": {
       "kind": "approved private CIDRs/routes/firewall/DNS/ports review",
-      "owner": "Customer network administrator",
+      "owner": "Kordex network security approver",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
       ]
     },
     "networkConfiguration": {
-      "kind": "exact customer network inputs consumed by guarded lab readiness",
-      "owner": "Customer network administrator",
+      "kind": "exact internal lab network inputs consumed by guarded readiness",
+      "owner": "Kordex network operator",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
@@ -2162,7 +2162,7 @@
     },
     "planReviewApproval": {
       "kind": "signed approval binding exact plan digest and execution context",
-      "owner": "Independent deployment approver",
+      "owner": "Independent Kordex deployment approver",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
@@ -2170,7 +2170,7 @@
     },
     "postCreationImageEvidence": {
       "kind": "created VM and boot-disk source self-link/image-ID verification",
-      "owner": "Independent infrastructure reviewer",
+      "owner": "Independent Kordex infrastructure reviewer",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
@@ -2178,7 +2178,7 @@
     },
     "privateRegistryVerification": {
       "kind": "read-only destination digest and architecture verification report",
-      "owner": "Private registry administrator",
+      "owner": "Kordex private registry operator",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
@@ -2186,15 +2186,15 @@
     },
     "relayPkiEvidence": {
       "kind": "public CA/certificate chain/SAN-to-cluster and rotation evidence; never private keys",
-      "owner": "Customer PKI/network administrator",
+      "owner": "Kordex PKI and network custodian",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
       ]
     },
     "replayRegistryConformance": {
-      "kind": "customer-operated durable replay registry conformance report and signed receipt trust",
-      "owner": "Customer security/platform team",
+      "kind": "Kordex-operated durable replay registry conformance report and signed receipt trust",
+      "owner": "Kordex evidence and replay platform owner",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
@@ -2202,71 +2202,71 @@
     },
     "reviewerIdentity": {
       "kind": "distinct root-authorized reviewer identity and public key",
-      "owner": "Independent customer reviewer",
+      "owner": "Independent Kordex security reviewer (separate authorized human)",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
       ]
     },
     "rhelArtifactPreflightInputs": {
-      "kind": "customer-local M3 artifact preflight path map for the exact RHEL 9 profile",
-      "owner": "RHEL artifact operator",
+      "kind": "Kordex-local M3 artifact preflight path map for the exact RHEL 9 profile",
+      "owner": "Kordex RHEL qualification operator",
       "platforms": [
         "rhel-9.8+"
       ]
     },
     "rhelArtifactPreflightReport": {
       "kind": "fresh M3 artifact preflight report bound to the RHEL 9 policy and artifacts",
-      "owner": "RHEL artifact operator",
+      "owner": "Kordex RHEL qualification operator",
       "platforms": [
         "rhel-9.8+"
       ]
     },
     "rhelEntitlement": {
       "kind": "non-secret entitlement/subscription status evidence",
-      "owner": "Customer RHEL subscription owner",
+      "owner": "Kordex RHEL subscription custodian",
       "platforms": [
         "rhel-9.8+"
       ]
     },
     "rhelImageApproval": {
       "kind": "signed exact project/self-link/image-ID/RHEL-minor/architecture approval",
-      "owner": "RHEL image owner",
+      "owner": "Kordex RHEL qualification image approval authority",
       "platforms": [
         "rhel-9.8+"
       ]
     },
     "rhelImageIdentityEvidence": {
       "kind": "independent evidence of installed genuine RHEL release and provenance",
-      "owner": "Independent RHEL image reviewer",
+      "owner": "Independent Kordex RHEL image reviewer",
       "platforms": [
         "rhel-9.8+"
       ]
     },
     "rhelPackageArtifacts": {
       "kind": "approved RPM artifacts with NEVRA/architecture/SHA-256 inventory",
-      "owner": "RHEL package repository owner",
+      "owner": "Kordex RHEL repository custodian",
       "platforms": [
         "rhel-9.8+"
       ]
     },
     "rhelPackagePolicy": {
       "kind": "approved exact package baseline/target/kernel/reboot/SELinux policy",
-      "owner": "Customer change approver",
+      "owner": "Kordex RHEL package change approver",
       "platforms": [
         "rhel-9.8+"
       ]
     },
     "rhelRpmMetadata": {
       "kind": "signed private RPM repository metadata and signing-key identity",
-      "owner": "RHEL package repository owner",
+      "owner": "Kordex RHEL repository custodian",
       "platforms": [
         "rhel-9.8+"
       ]
     },
     "signedReleaseBundle": {
       "kind": "signed release bundle, detached signature, image digest lock",
-      "owner": "Kordex release owner",
+      "owner": "Kordex release engineering owner",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
@@ -2274,7 +2274,7 @@
     },
     "toolProvenance": {
       "kind": "tool provenance public trust and signed provenance lock",
-      "owner": "Kordex build/security owner",
+      "owner": "Kordex build and supply-chain security owner",
       "platforms": [
         "debian-13",
         "rhel-9.8+"
@@ -2282,7 +2282,7 @@
     },
     "trustStateBackendConformance": {
       "kind": "durable monotonic trust-state backend conformance report",
-      "owner": "Customer security/platform team",
+      "owner": "Kordex trust platform and backend owner",
       "platforms": [
         "debian-13",
         "rhel-9.8+"

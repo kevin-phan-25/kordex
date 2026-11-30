@@ -1,0 +1,734 @@
+package truststate
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"math"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func TestCanonicalJSONMatchesPythonRules(t *testing.T) {
+	input := map[string]any{
+		"z":      1,
+		"a":      "https://example.internal/v2?x=1&y=<tag>",
+		"nested": map[string]any{"b": true, "a": nil, "u": "café"},
+		"list":   []any{json.Number("0"), json.Number("42"), "ok"},
+	}
+	got, err := CanonicalJSON(input)
+	if err != nil {
+		t.Fatalf("CanonicalJSON failed: %v", err)
+	}
+	want := `{"a":"https://example.internal/v2?x=1&y=<tag>","list":[0,42,"ok"],"nested":{"a":null,"b":true,"u":"café"},"z":1}` + "\n"
+	if string(got) != want {
+		t.Fatalf("canonical mismatch:\ngot:  %s\nwant: %s", string(got), want)
+	}
+
+	if _, err := CanonicalJSON(math.NaN()); err == nil {
+		t.Fatal("expected error for NaN")
+	}
+	if _, err := CanonicalJSON(math.Inf(1)); err == nil {
+		t.Fatal("expected error for +Inf")
+	}
+	if _, err := ParseStrictJSON([]byte(`{"a":1,"a":2}`)); err == nil {
+		t.Fatal("expected duplicate key error")
+	}
+	if _, err := ParseStrictJSON([]byte(`{"a":1} trailing`)); err == nil {
+		t.Fatal("expected trailing token error")
+	}
+}
+
+func TestCryptoSPKIFingerprintAndProtectedFiles(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ed25519 key: %v", err)
+	}
+	fp, err := SPKIFingerprint(pub)
+	if err != nil {
+		t.Fatalf("SPKIFingerprint: %v", err)
+	}
+	pubDER, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		t.Fatalf("marshal pub: %v", err)
+	}
+	pubPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER})
+	privDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatalf("marshal priv: %v", err)
+	}
+	privPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privDER})
+
+	tmp := t.TempDir()
+	pubPath := filepath.Join(tmp, "pub.pem")
+	if err := os.WriteFile(pubPath, pubPEM, 0o644); err != nil {
+		t.Fatalf("write pub: %v", err)
+	}
+	if _, err := exec.LookPath("openssl"); err == nil {
+		out, err := exec.Command("openssl", "pkey", "-pubin", "-in", pubPath, "-outform", "DER").Output()
+		if err != nil {
+			t.Fatalf("openssl pkey failed: %v", err)
+		}
+		if got := SHA256Hex(out); got != fp {
+			t.Fatalf("SPKIFingerprint %s != openssl DER sha256 %s", fp, got)
+		}
+	}
+
+	// Valid 0600 PKCS#8 PEM private key.
+	privPath := filepath.Join(tmp, "priv.pem")
+	if err := os.WriteFile(privPath, privPEM, 0o600); err != nil {
+		t.Fatalf("write priv: %v", err)
+	}
+	loadedPriv, loadedFP, err := LoadPrivateKeyFile(privPath, false)
+	if err != nil {
+		t.Fatalf("LoadPrivateKeyFile PEM: %v", err)
+	}
+	if loadedFP != fp || !bytes.Equal(loadedPriv, priv) {
+		t.Fatal("loaded PEM private key mismatch")
+	}
+
+	// Valid 0600 base64 seed private key.
+	seedPath := filepath.Join(tmp, "seed.b64")
+	if err := os.WriteFile(seedPath, []byte(base64.StdEncoding.EncodeToString(priv.Seed())+"\n"), 0o600); err != nil {
+		t.Fatalf("write seed: %v", err)
+	}
+	loadedSeedPriv, loadedSeedFP, err := LoadPrivateKeyFile(seedPath, false)
+	if err != nil {
+		t.Fatalf("LoadPrivateKeyFile seed: %v", err)
+	}
+	if loadedSeedFP != fp || !bytes.Equal(loadedSeedPriv, priv) {
+		t.Fatal("loaded seed private key mismatch")
+	}
+
+	// Overly permissive mode must be rejected.
+	loosePath := filepath.Join(tmp, "loose.pem")
+	if err := os.WriteFile(loosePath, privPEM, 0o644); err != nil {
+		t.Fatalf("write loose: %v", err)
+	}
+	if _, _, err := LoadPrivateKeyFile(loosePath, false); err == nil {
+		t.Fatal("expected error for 0644 private key")
+	}
+
+	// Symlink must be rejected when allowProjectedSecret is false.
+	linkPath := filepath.Join(tmp, "link.pem")
+	if err := os.Symlink(privPath, linkPath); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if _, _, err := LoadPrivateKeyFile(linkPath, false); err == nil {
+		t.Fatal("expected symlink rejection without projected secret flag")
+	}
+
+	// Kubernetes projected Secret layout (..data -> ..ts/key.pem, mode 0440) succeeds when allowed.
+	mountDir := filepath.Join(tmp, "secret-mount")
+	dataDir := filepath.Join(mountDir, "..2026_11_30_12_00_00")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatalf("mkdir dataDir: %v", err)
+	}
+	realKey := filepath.Join(dataDir, "attestor.pem")
+	if err := os.WriteFile(realKey, privPEM, 0o440); err != nil {
+		t.Fatalf("write projected key: %v", err)
+	}
+	if err := os.Symlink("..2026_11_30_12_00_00", filepath.Join(mountDir, "..data")); err != nil {
+		t.Fatalf("symlink ..data: %v", err)
+	}
+	projectedKey := filepath.Join(mountDir, "attestor.pem")
+	if err := os.Symlink("..data/attestor.pem", projectedKey); err != nil {
+		t.Fatalf("symlink projectedKey: %v", err)
+	}
+	if _, projFP, err := LoadPrivateKeyFile(projectedKey, true); err != nil || projFP != fp {
+		t.Fatalf("expected projected secret load success, got fp=%s err=%v", projFP, err)
+	}
+
+	// Escaping symlink must STILL fail even when allowProjectedSecret is true.
+	escapeLink := filepath.Join(mountDir, "escape.pem")
+	if err := os.Symlink("../priv.pem", escapeLink); err != nil {
+		t.Fatalf("symlink escape: %v", err)
+	}
+	if _, _, err := LoadPrivateKeyFile(escapeLink, true); err == nil {
+		t.Fatal("expected escaping projected secret symlink rejection")
+	}
+}
+
+func TestPostgresEndToEndProtocolV2(t *testing.T) {
+	dbURL := strings.TrimSpace(os.Getenv("KORDEX_TEST_DATABASE_URL"))
+	if dbURL == "" {
+		t.Skip("KORDEX_TEST_DATABASE_URL not set; skipping real PostgreSQL integration tests")
+	}
+
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, dbURL)
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	defer pool.Close()
+
+	// Clean any prior test tables in isolated test DB.
+	for _, stmt := range []string{
+		`DROP TABLE IF EXISTS trust_state_audit_log`,
+		`DROP TABLE IF EXISTS trust_state_generations`,
+		`DROP TABLE IF EXISTS trust_state_heads`,
+		`DROP TABLE IF EXISTS trust_state_schema_migrations`,
+	} {
+		if _, err := pool.Exec(ctx, stmt); err != nil {
+			t.Fatalf("cleanup %s: %v", stmt, err)
+		}
+	}
+
+	attestorPub, attestorPriv, _ := ed25519.GenerateKey(rand.Reader)
+	prodRootPub, prodRootPriv, _ := ed25519.GenerateKey(rand.Reader)
+	confRootPub, confRootPriv, _ := ed25519.GenerateKey(rand.Reader)
+	attestorFP, _ := SPKIFingerprint(attestorPub)
+	prodRootFP, _ := SPKIFingerprint(prodRootPub)
+	confRootFP, _ := SPKIFingerprint(confRootPub)
+
+	store, err := NewStore(pool, "kiqt-trust-state-ref-v1", attestorPriv, attestorFP)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	// Apply migrations twice to prove idempotency.
+	if err := store.ApplyMigrations(ctx); err != nil {
+		t.Fatalf("ApplyMigrations #1: %v", err)
+	}
+	if err := store.ApplyMigrations(ctx); err != nil {
+		t.Fatalf("ApplyMigrations #2: %v", err)
+	}
+
+	const (
+		customerID = "kordex-internal-qualification"
+		backendID  = "kiqt-trust-state-ref-v1"
+		prodNS     = "kordex-prod-trust"
+		confNS     = "kordex-conformance-integration-test"
+		token      = "kordex-test-bearer-token-0123456789abcdef"
+	)
+
+	// Generate real mTLS PKI (CA + server + authorized client + unauthorized client).
+	pki := generateTestPKI(t, "kordex-trust-client")
+
+	srvHandler, err := NewServer(store, ServerConfig{
+		CustomerID:            customerID,
+		BackendIdentity:       backendID,
+		AllowedNamespaces:     []string{prodNS},
+		ProductionRootPubKey:  prodRootPub,
+		ConformanceRootPubKey: confRootPub,
+		BearerToken:           token,
+		RequireClientCert:     true,
+		AllowedClientSubjects: []string{"kordex-trust-client"},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	startServer := func(h http.Handler) *httptest.Server {
+		ts := httptest.NewUnstartedServer(h)
+		ts.TLS = &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{pki.serverCert},
+			ClientCAs:    pki.caPool,
+			ClientAuth:   tls.VerifyClientCertIfGiven,
+		}
+		ts.StartTLS()
+		return ts
+	}
+
+	ts := startServer(srvHandler)
+	defer ts.Close()
+
+	authClient := &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				RootCAs:      pki.caPool,
+				Certificates: []tls.Certificate{pki.clientCert},
+			},
+		},
+	}
+	noCertClient := &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: pki.caPool},
+		},
+	}
+	wrongSubjClient := &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				RootCAs:      pki.caPool,
+				Certificates: []tls.Certificate{pki.otherClientCert},
+			},
+		},
+	}
+
+	postJSON := func(c *http.Client, path string, bearer string, body map[string]any) (int, []byte) {
+		t.Helper()
+		raw, err := CanonicalJSON(body)
+		if err != nil {
+			t.Fatalf("marshal body: %v", err)
+		}
+		req, err := http.NewRequest(http.MethodPost, ts.URL+path, bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		out, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, out
+	}
+
+	verifySignedReceipt := func(raw []byte, expectedAction, expectedNS, expectedReqID string) map[string]any {
+		t.Helper()
+		val, err := ParseStrictJSON(raw)
+		if err != nil {
+			t.Fatalf("parse receipt: %v (raw=%s)", err, string(raw))
+		}
+		obj := val.(map[string]any)
+		sigHex, _ := obj["signature"].(string)
+		sigBytes, err := hex.DecodeString(sigHex)
+		if err != nil || len(sigBytes) != ed25519.SignatureSize {
+			t.Fatalf("invalid receipt signature hex: %q", sigHex)
+		}
+		unsigned := make(map[string]any, len(obj)-1)
+		for k, v := range obj {
+			if k != "signature" {
+				unsigned[k] = v
+			}
+		}
+		canon, err := CanonicalJSON(unsigned)
+		if err != nil {
+			t.Fatalf("canonicalize unsigned receipt: %v", err)
+		}
+		if !ed25519.Verify(attestorPub, canon, sigBytes) {
+			t.Fatalf("receipt Ed25519 signature verification failed")
+		}
+		if obj["action"] != expectedAction || obj["namespace"] != expectedNS || obj["requestId"] != expectedReqID {
+			t.Fatalf("receipt field mismatch: %v", obj)
+		}
+		if obj["durable"] != true || obj["attestationFingerprint"] != attestorFP {
+			t.Fatalf("receipt durability/attestation mismatch: %v", obj)
+		}
+		return obj
+	}
+
+	randomHex32 := func() string {
+		var b [32]byte
+		_, _ = rand.Read(b[:])
+		return hex.EncodeToString(b[:])
+	}
+
+	makeDoc := func(ns string, seq int64, payload string) (map[string]any, string) {
+		doc := map[string]any{
+			"schemaVersion": 1,
+			"customerId":    customerID,
+			"sequence":      seq,
+			"trustState": map[string]any{
+				"backendIdentity": backendID,
+				"namespace":       ns,
+			},
+			"payload": payload,
+		}
+		raw, err := CanonicalJSON(doc)
+		if err != nil {
+			t.Fatalf("CanonicalJSON doc: %v", err)
+		}
+		return doc, SHA256Hex(raw)
+	}
+
+	makeCASReq := func(ns string, expSeq int64, expDigest string, newSeq int64, doc map[string]any, rootPriv ed25519.PrivateKey, rootFP string) (map[string]any, string, string) {
+		raw, _ := CanonicalJSON(doc)
+		digest := SHA256Hex(raw)
+		sig := ed25519.Sign(rootPriv, raw)
+		reqID := randomHex32()
+		transID := SHA256Hex([]byte(fmt.Sprintf("%s:%d:%s", ns, newSeq, digest)))[:32]
+		return map[string]any{
+			"schemaVersion":               1,
+			"protocolVersion":             ProtocolVersion,
+			"action":                      "compare-and-swap",
+			"customerId":                  customerID,
+			"backendIdentity":             backendID,
+			"namespace":                   ns,
+			"transitionId":                transID,
+			"requestId":                   reqID,
+			"expectedSequence":            expSeq,
+			"expectedConfigurationSha256": expDigest,
+			"newSequence":                 newSeq,
+			"newConfigurationSha256":      digest,
+			"configuration":               doc,
+			"rootFingerprint":             rootFP,
+			"rootSignatureSha256":         SHA256Hex(sig),
+			"rootSignature":               hex.EncodeToString(sig),
+		}, reqID, digest
+	}
+
+	// 1. Health & readiness work without client cert (kubelet probe compatibility).
+	resp, err := noCertClient.Get(ts.URL + "/healthz")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("/healthz failed: err=%v status=%v", err, resp)
+	}
+	resp.Body.Close()
+	resp, err = noCertClient.Get(ts.URL + "/readyz")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("/readyz failed: err=%v status=%v", err, resp)
+	}
+	resp.Body.Close()
+
+	// 2. Authentication failures (missing mTLS cert, unauthorized mTLS CN, missing/wrong Bearer token).
+	readReq := func(ns, reqID string) map[string]any {
+		return map[string]any{
+			"schemaVersion":   1,
+			"protocolVersion": ProtocolVersion,
+			"action":          "read-state",
+			"customerId":      customerID,
+			"backendIdentity": backendID,
+			"namespace":       ns,
+			"transitionId":    "trans-init-0001",
+			"requestId":       reqID,
+		}
+	}
+	if code, _ := postJSON(noCertClient, "/v2/trust-state/read", token, readReq(prodNS, randomHex32())); code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without mTLS cert, got %d", code)
+	}
+	if code, _ := postJSON(wrongSubjClient, "/v2/trust-state/read", token, readReq(prodNS, randomHex32())); code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 with unauthorized client subject, got %d", code)
+	}
+	if code, _ := postJSON(authClient, "/v2/trust-state/read", "", readReq(prodNS, randomHex32())); code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without Bearer token, got %d", code)
+	}
+	if code, _ := postJSON(authClient, "/v2/trust-state/read", "wrong-token-0123456789abcdef", readReq(prodNS, randomHex32())); code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 with wrong Bearer token, got %d", code)
+	}
+
+	// 3. Initial empty read returns sequence=0 and valid Ed25519 signature.
+	reqID0 := randomHex32()
+	code, raw := postJSON(authClient, "/v2/trust-state/read", token, readReq(prodNS, reqID0))
+	if code != http.StatusOK {
+		t.Fatalf("initial read failed: %d %s", code, string(raw))
+	}
+	r0 := verifySignedReceipt(raw, "read-state", prodNS, reqID0)
+	if seq, _ := asInt64(r0["sequence"]); seq != 0 || r0["configurationSha256"] != EmptyDigest {
+		t.Fatalf("expected empty sequence 0, got %v", r0)
+	}
+
+	// 4. Namespace isolation and cross-root signature rejection.
+	if code, _ := postJSON(authClient, "/v2/trust-state/read", token, readReq("unconfigured-ns", randomHex32())); code != http.StatusForbidden {
+		t.Fatalf("expected 403 for unconfigured namespace, got %d", code)
+	}
+	doc1, digest1 := makeDoc(prodNS, 1, "gen-1-prod")
+	crossRootCAS, _, _ := makeCASReq(prodNS, 0, EmptyDigest, 1, doc1, confRootPriv, confRootFP)
+	if code, _ := postJSON(authClient, "/v2/trust-state/cas", token, crossRootCAS); code != http.StatusForbidden {
+		t.Fatalf("expected 403 when signing prod namespace with conformance root, got %d", code)
+	}
+	confDoc1, _ := makeDoc(confNS, 1, "gen-1-conf")
+	prodOnConfCAS, _, _ := makeCASReq(confNS, 0, EmptyDigest, 1, confDoc1, prodRootPriv, prodRootFP)
+	if code, _ := postJSON(authClient, "/v2/trust-state/cas", token, prodOnConfCAS); code != http.StatusForbidden {
+		t.Fatalf("expected 403 when signing conformance namespace with production root, got %d", code)
+	}
+	badSigCAS, _, _ := makeCASReq(prodNS, 0, EmptyDigest, 1, doc1, prodRootPriv, prodRootFP)
+	badSig := make([]byte, 64)
+	badSigCAS["rootSignature"] = hex.EncodeToString(badSig)
+	badSigCAS["rootSignatureSha256"] = SHA256Hex(badSig)
+	if code, _ := postJSON(authClient, "/v2/trust-state/cas", token, badSigCAS); code != http.StatusForbidden {
+		t.Fatalf("expected 403 for invalid root signature, got %d", code)
+	}
+
+	// 5. Concurrent CAS (12 goroutines racing 0 -> 1): exactly 1 committed, 11 conflict, all unique auditIds.
+	var (
+		wg        sync.WaitGroup
+		mu        sync.Mutex
+		committed int
+		conflicts int
+		auditIDs  = map[string]bool{}
+	)
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			casReq, casReqID, _ := makeCASReq(prodNS, 0, EmptyDigest, 1, doc1, prodRootPriv, prodRootFP)
+			status, body := postJSON(authClient, "/v2/trust-state/cas", token, casReq)
+			if status != http.StatusOK {
+				t.Errorf("concurrent CAS HTTP %d: %s", status, string(body))
+				return
+			}
+			rec := verifySignedReceipt(body, "compare-and-swap", prodNS, casReqID)
+			mu.Lock()
+			defer mu.Unlock()
+			aid := rec["auditId"].(string)
+			if auditIDs[aid] {
+				t.Errorf("duplicate auditId: %s", aid)
+			}
+			auditIDs[aid] = true
+			if rec["configurationSha256"] != digest1 {
+				t.Errorf("unexpected digest %v != %s", rec["configurationSha256"], digest1)
+			}
+			switch rec["status"] {
+			case "committed":
+				committed++
+			case "conflict":
+				conflicts++
+			default:
+				t.Errorf("unexpected CAS status: %v", rec["status"])
+			}
+		}()
+	}
+	wg.Wait()
+	if committed != 1 || conflicts != 11 {
+		t.Fatalf("expected 1 committed and 11 conflicts, got committed=%d conflicts=%d", committed, conflicts)
+	}
+
+	// 6. Conflicting same-sequence different-digest CAS returns signed conflict without mutating state.
+	altDoc1, _ := makeDoc(prodNS, 1, "gen-1-conflict")
+	altCAS, altReqID, _ := makeCASReq(prodNS, 1, digest1, 1, altDoc1, prodRootPriv, prodRootFP)
+	code, raw = postJSON(authClient, "/v2/trust-state/cas", token, altCAS)
+	if code != http.StatusOK {
+		t.Fatalf("same-seq conflict CAS HTTP %d: %s", code, string(raw))
+	}
+	rc := verifySignedReceipt(raw, "compare-and-swap", prodNS, altReqID)
+	if rc["status"] != "conflict" || rc["configurationSha256"] != digest1 {
+		t.Fatalf("expected conflict preserving digest1, got %v", rc)
+	}
+
+	// 7. Sequence skip (1 -> 3) returns signed conflict without mutating state.
+	doc3Skip, _ := makeDoc(prodNS, 3, "gen-3-skip")
+	skipCAS, skipReqID, _ := makeCASReq(prodNS, 1, digest1, 3, doc3Skip, prodRootPriv, prodRootFP)
+	code, raw = postJSON(authClient, "/v2/trust-state/cas", token, skipCAS)
+	if code != http.StatusOK {
+		t.Fatalf("skip CAS HTTP %d: %s", code, string(raw))
+	}
+	rs := verifySignedReceipt(raw, "compare-and-swap", prodNS, skipReqID)
+	if rs["status"] != "conflict" {
+		t.Fatalf("expected conflict on sequence skip, got %v", rs)
+	}
+
+	// 8. Valid advance 1 -> 2, and isolated conformance namespace stays independent at 0 -> 1.
+	doc2, digest2 := makeDoc(prodNS, 2, "gen-2-prod")
+	cas2, cas2ReqID, _ := makeCASReq(prodNS, 1, digest1, 2, doc2, prodRootPriv, prodRootFP)
+	code, raw = postJSON(authClient, "/v2/trust-state/cas", token, cas2)
+	if code != http.StatusOK {
+		t.Fatalf("CAS 1->2 HTTP %d: %s", code, string(raw))
+	}
+	r2 := verifySignedReceipt(raw, "compare-and-swap", prodNS, cas2ReqID)
+	if r2["status"] != "committed" || r2["configurationSha256"] != digest2 {
+		t.Fatalf("expected committed seq 2, got %v", r2)
+	}
+	confCAS1, confReqID, confDigest1 := makeCASReq(confNS, 0, EmptyDigest, 1, confDoc1, confRootPriv, confRootFP)
+	code, raw = postJSON(authClient, "/v2/trust-state/cas", token, confCAS1)
+	if code != http.StatusOK {
+		t.Fatalf("conformance CAS 0->1 HTTP %d: %s", code, string(raw))
+	}
+	rConf := verifySignedReceipt(raw, "compare-and-swap", confNS, confReqID)
+	if rConf["status"] != "committed" || rConf["configurationSha256"] != confDigest1 {
+		t.Fatalf("expected conformance committed seq 1, got %v", rConf)
+	}
+
+	// 9. Sequence rollback (attempting 2 -> 1) returns conflict and leaves head at 2.
+	rbCAS, rbReqID, _ := makeCASReq(prodNS, 2, digest2, 1, doc1, prodRootPriv, prodRootFP)
+	code, raw = postJSON(authClient, "/v2/trust-state/cas", token, rbCAS)
+	if code != http.StatusOK {
+		t.Fatalf("rollback CAS HTTP %d: %s", code, string(raw))
+	}
+	rRb := verifySignedReceipt(raw, "compare-and-swap", prodNS, rbReqID)
+	if seq, _ := asInt64(rRb["sequence"]); rRb["status"] != "conflict" || seq != 2 {
+		t.Fatalf("expected conflict at seq 2 on rollback, got %v", rRb)
+	}
+
+	// 10. Service restart durability: tear down server and pool, reconnect fresh, verify seq 2 + audit log intact.
+	ts.Close()
+	pool.Close()
+
+	pool2, err := pgxpool.New(ctx, dbURL)
+	if err != nil {
+		t.Fatalf("reconnect pgxpool: %v", err)
+	}
+	defer pool2.Close()
+	store2, err := NewStore(pool2, backendID, attestorPriv, attestorFP)
+	if err != nil {
+		t.Fatalf("NewStore after restart: %v", err)
+	}
+	floors := []RecoveryFloor{{
+		CustomerID:                  customerID,
+		Namespace:                   prodNS,
+		MinSequence:                 2,
+		ExpectedConfigurationSHA256: digest2,
+		ExpectedRootFingerprint:     prodRootFP,
+	}}
+	if err := store2.SetRecoveryFloors(floors); err != nil {
+		t.Fatalf("SetRecoveryFloors: %v", err)
+	}
+	if err := store2.VerifyRecoveryFloors(ctx, floors); err != nil {
+		t.Fatalf("VerifyRecoveryFloors should pass at seq 2: %v", err)
+	}
+	srv2, err := NewServer(store2, ServerConfig{
+		CustomerID:            customerID,
+		BackendIdentity:       backendID,
+		AllowedNamespaces:     []string{prodNS},
+		ProductionRootPubKey:  prodRootPub,
+		ConformanceRootPubKey: confRootPub,
+		BearerToken:           token,
+		RequireClientCert:     true,
+		AllowedClientSubjects: []string{"kordex-trust-client"},
+		RecoveryFloors:        floors,
+	})
+	if err != nil {
+		t.Fatalf("NewServer after restart: %v", err)
+	}
+	ts = startServer(srv2)
+	defer ts.Close()
+
+	afterRestartReqID := randomHex32()
+	code, raw = postJSON(authClient, "/v2/trust-state/read", token, readReq(prodNS, afterRestartReqID))
+	if code != http.StatusOK {
+		t.Fatalf("read after restart failed: %d %s", code, string(raw))
+	}
+	rRestart := verifySignedReceipt(raw, "read-state", prodNS, afterRestartReqID)
+	if seq, _ := asInt64(rRestart["sequence"]); seq != 2 || rRestart["configurationSha256"] != digest2 {
+		t.Fatalf("expected seq 2 after restart, got %v", rRestart)
+	}
+	var auditCount int
+	if err := pool2.QueryRow(ctx, `SELECT COUNT(*) FROM trust_state_audit_log WHERE namespace = $1`, prodNS).Scan(&auditCount); err != nil {
+		t.Fatalf("count audit rows: %v", err)
+	}
+	if auditCount < 16 {
+		t.Fatalf("expected durable audit rows >= 16, got %d", auditCount)
+	}
+
+	// 11. Stale backup restoration rollback detection via external recovery floor:
+	// Simulate restoring PostgreSQL to an older backup at sequence 1 while external recovery floor is 2.
+	if _, err := pool2.Exec(ctx, `
+		UPDATE trust_state_heads
+		SET sequence = 1, configuration_sha256 = $1
+		WHERE customer_id = $2 AND namespace = $3
+	`, digest1, customerID, prodNS); err != nil {
+		t.Fatalf("simulate stale backup restore: %v", err)
+	}
+	if err := store2.VerifyRecoveryFloors(ctx, floors); err == nil {
+		t.Fatal("expected VerifyRecoveryFloors to detect rollback below sequence 2")
+	}
+	resp, err = noCertClient.Get(ts.URL + "/readyz")
+	if err != nil || resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected /readyz 503 on rollback, got err=%v status=%v", err, resp)
+	}
+	resp.Body.Close()
+	if code, _ := postJSON(authClient, "/v2/trust-state/read", token, readReq(prodNS, randomHex32())); code != http.StatusServiceUnavailable {
+		t.Fatalf("expected /v2/trust-state/read 503 on rollback below floor, got %d", code)
+	}
+
+	// 12. Database outage fail-closed: closing pool forces 503 on /readyz and /v2/* and increments metrics.
+	pool2.Close()
+	resp, err = noCertClient.Get(ts.URL + "/readyz")
+	if err != nil || resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected /readyz 503 on DB outage, got err=%v status=%v", err, resp)
+	}
+	resp.Body.Close()
+	if code, _ := postJSON(authClient, "/v2/trust-state/read", token, readReq(prodNS, randomHex32())); code != http.StatusServiceUnavailable {
+		t.Fatalf("expected /v2/trust-state/read 503 on DB outage, got %d", code)
+	}
+	resp, err = noCertClient.Get(ts.URL + "/metrics")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected /metrics 200, got err=%v status=%v", err, resp)
+	}
+	metricsBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(metricsBody), "kordex_trust_state_db_errors_total") {
+		t.Fatalf("metrics missing db_errors_total:\n%s", string(metricsBody))
+	}
+}
+
+type testPKI struct {
+	caPool          *x509.CertPool
+	serverCert      tls.Certificate
+	clientCert      tls.Certificate
+	otherClientCert tls.Certificate
+}
+
+func generateTestPKI(t *testing.T, allowedCN string) testPKI {
+	t.Helper()
+	now := time.Now().Add(-time.Minute)
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ca key: %v", err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "kordex-test-ca"},
+		NotBefore:             now,
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create ca cert: %v", err)
+	}
+	caCert, _ := x509.ParseCertificate(caDER)
+	caPool := x509.NewCertPool()
+	caPool.AddCert(caCert)
+
+	signLeaf := func(serial int64, cn string, isServer bool) tls.Certificate {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatalf("leaf key: %v", err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serial),
+			Subject:      pkix.Name{CommonName: cn},
+			NotBefore:    now,
+			NotAfter:     now.Add(24 * time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+		}
+		if isServer {
+			tmpl.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+			tmpl.IPAddresses = []net.IP{net.ParseIP("127.0.0.1")}
+			tmpl.DNSNames = []string{"localhost"}
+		} else {
+			tmpl.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &key.PublicKey, caKey)
+		if err != nil {
+			t.Fatalf("create leaf cert: %v", err)
+		}
+		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+		keyDER, _ := x509.MarshalECPrivateKey(key)
+		keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+		tlsCert, err := tls.X509KeyPair(certPEM, keyPEM)
+		if err != nil {
+			t.Fatalf("X509KeyPair: %v", err)
+		}
+		return tlsCert
+	}
+
+	return testPKI{
+		caPool:          caPool,
+		serverCert:      signLeaf(2, "localhost", true),
+		clientCert:      signLeaf(3, allowedCN, false),
+		otherClientCert: signLeaf(4, "unauthorized-client", false),
+	}
+}

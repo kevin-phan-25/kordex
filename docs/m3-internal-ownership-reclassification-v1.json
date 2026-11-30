@@ -1,0 +1,817 @@
+{
+  "schemaVersion": 1,
+  "title": "M3 internal ownership reclassification history",
+  "scope": "Initial Kordex-controlled disposable qualification lab only; this does not change the product contract for future external customers.",
+  "recordedAt": "2026-11-30",
+  "sourceFiles": [
+    "docs/m3-external-delivery-manifest.json",
+    "scripts/m3_qualification.py::INPUTS",
+    "docs/m3-qualification-dependencies.json"
+  ],
+  "ownershipPrinciple": "Kordex is accountable for internally controlled product and lab inputs. Third-party providers are listed as sources of artifacts or service facts, not as owners of Kordex decisions or approvals. Independent-review roles remain separate authorized humans.",
+  "statusPolicy": "Every input and dependency keeps its pre-reclassification status. No file presence, documentation, or local fixture changes VERIFIED/APPROVED status or qualification rows.",
+  "inputReclassifications": [
+    {
+      "inputId": "maintenanceTrustConfiguration",
+      "previousOwnerRole": "Lab security custodian",
+      "currentOwnerRole": "Kordex lab security custodian",
+      "responsibilityClass": "company-decision",
+      "thirdPartySources": [],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial lab is internally controlled; this requires a Kordex owner designation or security decision, not customer delivery. No identity or approval is inferred."
+    },
+    {
+      "inputId": "trustStateBackendConformance",
+      "previousOwnerRole": "Customer security/platform team",
+      "currentOwnerRole": "Kordex trust platform and backend owner",
+      "responsibilityClass": "company-capability",
+      "thirdPartySources": [],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "signedReleaseBundle",
+      "previousOwnerRole": "Kordex release owner",
+      "currentOwnerRole": "Kordex release engineering owner",
+      "responsibilityClass": "company-artifact",
+      "thirdPartySources": [],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "toolProvenance",
+      "previousOwnerRole": "Kordex build/security owner",
+      "currentOwnerRole": "Kordex build and supply-chain security owner",
+      "responsibilityClass": "company-artifact",
+      "thirdPartySources": [],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "collectorIdentity",
+      "previousOwnerRole": "Customer security custodian",
+      "currentOwnerRole": "Kordex evidence custodian and collector identity authority",
+      "responsibilityClass": "company-decision",
+      "thirdPartySources": [],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial lab is internally controlled; this requires a Kordex owner designation or security decision, not customer delivery. No identity or approval is inferred."
+    },
+    {
+      "inputId": "reviewerIdentity",
+      "previousOwnerRole": "Independent artifact and qualification evidence reviewer; identity distinct from artifact signer and all six build owners",
+      "currentOwnerRole": "Independent Kordex security reviewer (separate authorized human)",
+      "responsibilityClass": "independent-review",
+      "thirdPartySources": [],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial lab is internally controlled; this input is owned by a separate authorized human reviewer, who must not be the signer, artifact owner, or executor as applicable."
+    },
+    {
+      "inputId": "replayRegistryConformance",
+      "previousOwnerRole": "Customer security/platform team",
+      "currentOwnerRole": "Kordex evidence and replay platform owner",
+      "responsibilityClass": "company-capability",
+      "thirdPartySources": [],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "debianImageApproval",
+      "previousOwnerRole": "Debian image owner",
+      "currentOwnerRole": "Kordex qualification image approval authority",
+      "responsibilityClass": "company-approval",
+      "thirdPartySources": [
+        "Google Cloud Debian image catalog",
+        "Debian Project release metadata"
+      ],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "debianImageIdentityEvidence",
+      "previousOwnerRole": "Independent Debian image reviewer",
+      "currentOwnerRole": "Independent Kordex Debian image reviewer",
+      "responsibilityClass": "independent-review",
+      "thirdPartySources": [
+        "Google Cloud Debian image catalog",
+        "Debian Project release metadata"
+      ],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial lab is internally controlled; this input is owned by a separate authorized human reviewer, who must not be the signer, artifact owner, or executor as applicable."
+    },
+    {
+      "inputId": "debianArtifactPreflightInputs",
+      "previousOwnerRole": "Debian artifact operator",
+      "currentOwnerRole": "Kordex Debian qualification operator",
+      "responsibilityClass": "company-operation",
+      "thirdPartySources": [],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "debianArtifactPreflightReport",
+      "previousOwnerRole": "Debian artifact operator",
+      "currentOwnerRole": "Kordex Debian qualification operator",
+      "responsibilityClass": "company-operation",
+      "thirdPartySources": [],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "debianAptMetadata",
+      "previousOwnerRole": "Debian package repository owner",
+      "currentOwnerRole": "Kordex Debian mirror and repository custodian",
+      "responsibilityClass": "company-artifact",
+      "thirdPartySources": [
+        "Debian Project Trixie and security archives"
+      ],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "debianPackagePolicy",
+      "previousOwnerRole": "Customer change approver",
+      "currentOwnerRole": "Kordex Debian package change approver",
+      "responsibilityClass": "company-approval",
+      "thirdPartySources": [],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "debianPackageArtifacts",
+      "previousOwnerRole": "Debian package repository owner",
+      "currentOwnerRole": "Kordex Debian mirror and repository custodian",
+      "responsibilityClass": "company-artifact",
+      "thirdPartySources": [
+        "Debian Project Trixie and security archives"
+      ],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "rhelImageApproval",
+      "previousOwnerRole": "RHEL image owner",
+      "currentOwnerRole": "Kordex RHEL qualification image approval authority",
+      "responsibilityClass": "company-approval",
+      "thirdPartySources": [
+        "Google Cloud RHEL image catalog",
+        "Red Hat"
+      ],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "rhelImageIdentityEvidence",
+      "previousOwnerRole": "Independent RHEL image reviewer",
+      "currentOwnerRole": "Independent Kordex RHEL image reviewer",
+      "responsibilityClass": "independent-review",
+      "thirdPartySources": [
+        "Google Cloud RHEL image catalog",
+        "Red Hat"
+      ],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial lab is internally controlled; this input is owned by a separate authorized human reviewer, who must not be the signer, artifact owner, or executor as applicable."
+    },
+    {
+      "inputId": "rhelArtifactPreflightInputs",
+      "previousOwnerRole": "RHEL artifact operator",
+      "currentOwnerRole": "Kordex RHEL qualification operator",
+      "responsibilityClass": "company-operation",
+      "thirdPartySources": [],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "rhelArtifactPreflightReport",
+      "previousOwnerRole": "RHEL artifact operator",
+      "currentOwnerRole": "Kordex RHEL qualification operator",
+      "responsibilityClass": "company-operation",
+      "thirdPartySources": [],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "rhelEntitlement",
+      "previousOwnerRole": "Customer RHEL subscription owner",
+      "currentOwnerRole": "Kordex RHEL subscription custodian",
+      "responsibilityClass": "company-operation",
+      "thirdPartySources": [
+        "Red Hat subscription services",
+        "Google Cloud RHUI/PAYG licensing where selected"
+      ],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "rhelRpmMetadata",
+      "previousOwnerRole": "RHEL package repository owner",
+      "currentOwnerRole": "Kordex RHEL repository custodian",
+      "responsibilityClass": "company-artifact",
+      "thirdPartySources": [
+        "Red Hat repositories or Google Cloud RHUI, as approved"
+      ],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "rhelPackagePolicy",
+      "previousOwnerRole": "Customer change approver",
+      "currentOwnerRole": "Kordex RHEL package change approver",
+      "responsibilityClass": "company-approval",
+      "thirdPartySources": [],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "rhelPackageArtifacts",
+      "previousOwnerRole": "RHEL package repository owner",
+      "currentOwnerRole": "Kordex RHEL repository custodian",
+      "responsibilityClass": "company-artifact",
+      "thirdPartySources": [
+        "Red Hat repositories or Google Cloud RHUI, as approved"
+      ],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "k3sBinaryLockAndSignature",
+      "previousOwnerRole": "K3s artifact approver",
+      "currentOwnerRole": "Kordex K3s artifact approver",
+      "responsibilityClass": "company-artifact",
+      "thirdPartySources": [
+        "SUSE/Rancher K3s release distribution"
+      ],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "k3sSystemImagesAndLock",
+      "previousOwnerRole": "K3s artifact approver",
+      "currentOwnerRole": "Kordex K3s artifact approver",
+      "responsibilityClass": "company-artifact",
+      "thirdPartySources": [
+        "SUSE/Rancher K3s release distribution"
+      ],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "kordexOciDigestLock",
+      "previousOwnerRole": "Kordex release owner",
+      "currentOwnerRole": "Kordex release engineering owner",
+      "responsibilityClass": "company-artifact",
+      "thirdPartySources": [],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "privateRegistryVerification",
+      "previousOwnerRole": "Private registry administrator",
+      "currentOwnerRole": "Kordex private registry operator",
+      "responsibilityClass": "company-operation",
+      "thirdPartySources": [
+        "Google Artifact Registry only if selected as the private registry"
+      ],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "helmSignerAllowlist",
+      "previousOwnerRole": "Customer platform security owner",
+      "currentOwnerRole": "Kordex platform security custodian",
+      "responsibilityClass": "company-decision",
+      "thirdPartySources": [],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial lab is internally controlled; this requires a Kordex owner designation or security decision, not customer delivery. No identity or approval is inferred."
+    },
+    {
+      "inputId": "gcpProjectOwnership",
+      "previousOwnerRole": "GCP project owner",
+      "currentOwnerRole": "Kordex GCP project owner (identity already established; evidence still required)",
+      "responsibilityClass": "company-operation",
+      "thirdPartySources": [
+        "Google Cloud Resource Manager/IAM"
+      ],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "gcpDisposableLabDesignation",
+      "previousOwnerRole": "GCP project owner",
+      "currentOwnerRole": "Kordex GCP project owner",
+      "responsibilityClass": "company-decision",
+      "thirdPartySources": [
+        "Google Cloud Resource Manager"
+      ],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial lab is internally controlled; this requires a Kordex owner designation or security decision, not customer delivery. No identity or approval is inferred."
+    },
+    {
+      "inputId": "labDesignApproval",
+      "previousOwnerRole": "Customer platform owner",
+      "currentOwnerRole": "Kordex platform owner",
+      "responsibilityClass": "company-decision",
+      "thirdPartySources": [],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial lab is internally controlled; this requires a Kordex owner designation or security decision, not customer delivery. No identity or approval is inferred."
+    },
+    {
+      "inputId": "gcpPrincipalAttestation",
+      "previousOwnerRole": "GCP identity administrator",
+      "currentOwnerRole": "Kordex cloud identity administrator",
+      "responsibilityClass": "company-operation",
+      "thirdPartySources": [
+        "Google Cloud IAM"
+      ],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "gcpApiIamReview",
+      "previousOwnerRole": "GCP security administrator",
+      "currentOwnerRole": "Kordex cloud security administrator",
+      "responsibilityClass": "company-approval",
+      "thirdPartySources": [
+        "Google Cloud APIs and IAM"
+      ],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "gcpBillingBudget",
+      "previousOwnerRole": "Billing owner",
+      "currentOwnerRole": "Kordex billing owner",
+      "responsibilityClass": "company-operation",
+      "thirdPartySources": [
+        "Google Cloud billing and Free Trial account records"
+      ],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "gcpQuotaCapacity",
+      "previousOwnerRole": "GCP project owner",
+      "currentOwnerRole": "Kordex GCP project operator",
+      "responsibilityClass": "company-operation",
+      "thirdPartySources": [
+        "Google Cloud Compute quotas and image catalog"
+      ],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "gcpIapOsLoginSerial",
+      "previousOwnerRole": "GCP access administrator",
+      "currentOwnerRole": "Kordex cloud access administrator",
+      "responsibilityClass": "company-operation",
+      "thirdPartySources": [
+        "Google Cloud IAP, OS Login, and serial console services"
+      ],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "networkApproval",
+      "previousOwnerRole": "Customer network administrator",
+      "currentOwnerRole": "Kordex network security approver",
+      "responsibilityClass": "company-approval",
+      "thirdPartySources": [],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "networkConfiguration",
+      "previousOwnerRole": "Customer network administrator",
+      "currentOwnerRole": "Kordex network operator",
+      "responsibilityClass": "company-operation",
+      "thirdPartySources": [],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "relayPkiEvidence",
+      "previousOwnerRole": "Customer PKI/network administrator",
+      "currentOwnerRole": "Kordex PKI and network custodian",
+      "responsibilityClass": "company-operation",
+      "thirdPartySources": [],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "connectivityEvidence",
+      "previousOwnerRole": "Customer network operator",
+      "currentOwnerRole": "Kordex network operator",
+      "responsibilityClass": "company-operation",
+      "thirdPartySources": [],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "planReviewApproval",
+      "previousOwnerRole": "Independent deployment approver",
+      "currentOwnerRole": "Independent Kordex deployment approver",
+      "responsibilityClass": "independent-review",
+      "thirdPartySources": [],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial lab is internally controlled; this input is owned by a separate authorized human reviewer, who must not be the signer, artifact owner, or executor as applicable."
+    },
+    {
+      "inputId": "applyApproval",
+      "previousOwnerRole": "Separate infrastructure approver",
+      "currentOwnerRole": "Separate Kordex infrastructure approver",
+      "responsibilityClass": "company-approval",
+      "thirdPartySources": [],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "postCreationImageEvidence",
+      "previousOwnerRole": "Independent infrastructure reviewer",
+      "currentOwnerRole": "Independent Kordex infrastructure reviewer",
+      "responsibilityClass": "independent-review",
+      "thirdPartySources": [],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial lab is internally controlled; this input is owned by a separate authorized human reviewer, who must not be the signer, artifact owner, or executor as applicable."
+    },
+    {
+      "inputId": "maintenanceApproval",
+      "previousOwnerRole": "Customer maintenance owner",
+      "currentOwnerRole": "Kordex maintenance owner",
+      "responsibilityClass": "company-approval",
+      "thirdPartySources": [],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "faultInjectionApprovals",
+      "previousOwnerRole": "Customer safety and platform owners",
+      "currentOwnerRole": "Kordex safety owner with affected infrastructure owners",
+      "responsibilityClass": "company-approval",
+      "thirdPartySources": [],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "hostInventory",
+      "previousOwnerRole": "Customer cluster administrator",
+      "currentOwnerRole": "Kordex cluster administrator",
+      "responsibilityClass": "company-operation",
+      "thirdPartySources": [],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "evidenceCustody",
+      "previousOwnerRole": "Customer evidence custodian",
+      "currentOwnerRole": "Kordex evidence custodian",
+      "responsibilityClass": "company-operation",
+      "thirdPartySources": [],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    },
+    {
+      "inputId": "executionWindow",
+      "previousOwnerRole": "Customer maintenance owner",
+      "currentOwnerRole": "Kordex maintenance owner",
+      "responsibilityClass": "company-approval",
+      "thirdPartySources": [],
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 qualification lab is internally controlled by Kordex; Kordex is accountable for producing and validating this input. Third-party sources, where listed, provide source facts/artifacts but do not own Kordex approval."
+    }
+  ],
+  "dependencyReclassifications": [
+    {
+      "dependencyId": "M3-TRUST-ROOTS",
+      "previousClassification": "customer-artifact",
+      "currentClassification": "company-artifact",
+      "previousOwner": "Customer security and trust custodian",
+      "currentOwner": "Kordex lab security custodian and trust root authority (designation required)",
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 lab and product are Kordex-owned. This changes accountability labels only; it does not assert that inputs, decisions, provider evidence, or execution have been supplied.",
+      "thirdPartySources": []
+    },
+    {
+      "dependencyId": "M3-TRUST-STATE-BACKEND",
+      "previousClassification": "external-integration",
+      "currentClassification": "company-capability",
+      "previousOwner": "Customer security/platform team",
+      "currentOwner": "Kordex trust platform owner",
+      "statusBefore": "BLOCKED",
+      "statusAfter": "BLOCKED",
+      "rationale": "The initial M3 lab and product are Kordex-owned. This changes accountability labels only; it does not assert that inputs, decisions, provider evidence, or execution have been supplied.",
+      "thirdPartySources": []
+    },
+    {
+      "dependencyId": "M3-REPLAY-REGISTRY",
+      "previousClassification": "external-integration",
+      "currentClassification": "company-capability",
+      "previousOwner": "Customer security/platform team",
+      "currentOwner": "Kordex replay and evidence platform owner",
+      "statusBefore": "BLOCKED",
+      "statusAfter": "BLOCKED",
+      "rationale": "The initial M3 lab and product are Kordex-owned. This changes accountability labels only; it does not assert that inputs, decisions, provider evidence, or execution have been supplied.",
+      "thirdPartySources": []
+    },
+    {
+      "dependencyId": "M3-IDENTITIES",
+      "previousClassification": "customer-artifact",
+      "currentClassification": "company-decision",
+      "previousOwner": "Customer security custodian and independent reviewer",
+      "currentOwner": "Kordex security custodian; separate reviewer and signer designations required",
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 lab and product are Kordex-owned. This changes accountability labels only; it does not assert that inputs, decisions, provider evidence, or execution have been supplied.",
+      "thirdPartySources": []
+    },
+    {
+      "dependencyId": "M3-DEBIAN-IMAGE",
+      "previousClassification": "customer-artifact",
+      "currentClassification": "company-artifact",
+      "previousOwner": "Debian image owner and independent image reviewer",
+      "currentOwner": "Kordex Debian qualification image owner; Debian/Google are source providers",
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 lab and product are Kordex-owned. This changes accountability labels only; it does not assert that inputs, decisions, provider evidence, or execution have been supplied.",
+      "thirdPartySources": [
+        "Google Cloud Debian image catalog",
+        "Debian Project release metadata"
+      ]
+    },
+    {
+      "dependencyId": "M3-RHEL-IMAGE",
+      "previousClassification": "customer-artifact",
+      "currentClassification": "company-artifact",
+      "previousOwner": "RHEL image/subscription owner and independent image reviewer",
+      "currentOwner": "Kordex RHEL qualification image and subscription owner; Red Hat/Google are providers",
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 lab and product are Kordex-owned. This changes accountability labels only; it does not assert that inputs, decisions, provider evidence, or execution have been supplied.",
+      "thirdPartySources": [
+        "Google Cloud RHEL image catalog",
+        "Red Hat image and subscription services"
+      ]
+    },
+    {
+      "dependencyId": "M3-PACKAGE-ARTIFACTS",
+      "previousClassification": "customer-artifact",
+      "currentClassification": "company-artifact",
+      "previousOwner": "Debian/RHEL repository owners and customer change approver",
+      "currentOwner": "Kordex Debian and RHEL repository custodians and package approvers",
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 lab and product are Kordex-owned. This changes accountability labels only; it does not assert that inputs, decisions, provider evidence, or execution have been supplied.",
+      "thirdPartySources": [
+        "Debian Project Trixie/security archives",
+        "Red Hat repositories or Google Cloud RHUI, as selected"
+      ]
+    },
+    {
+      "dependencyId": "M3-K3S-ARTIFACTS",
+      "previousClassification": "customer-artifact",
+      "currentClassification": "company-artifact",
+      "previousOwner": "K3s artifact approver",
+      "currentOwner": "Kordex K3s artifact approver; SUSE/Rancher is release source",
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 lab and product are Kordex-owned. This changes accountability labels only; it does not assert that inputs, decisions, provider evidence, or execution have been supplied.",
+      "thirdPartySources": [
+        "SUSE/Rancher K3s release distribution"
+      ]
+    },
+    {
+      "dependencyId": "M3-KORDEX-ARTIFACTS",
+      "previousClassification": "customer-artifact",
+      "currentClassification": "company-artifact",
+      "previousOwner": "Kordex release/build owners and customer security custodian",
+      "currentOwner": "Kordex release engineering and build owners",
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 lab and product are Kordex-owned. This changes accountability labels only; it does not assert that inputs, decisions, provider evidence, or execution have been supplied.",
+      "thirdPartySources": [
+        "Upstream base-image publishers identified by actual build provenance; exact sources not yet provided"
+      ]
+    },
+    {
+      "dependencyId": "M3-PRIVATE-REGISTRY",
+      "previousClassification": "external-integration",
+      "currentClassification": "company-operation",
+      "previousOwner": "Private registry administrator",
+      "currentOwner": "Kordex private registry operator",
+      "statusBefore": "BLOCKED",
+      "statusAfter": "BLOCKED",
+      "rationale": "The initial M3 lab and product are Kordex-owned. This changes accountability labels only; it does not assert that inputs, decisions, provider evidence, or execution have been supplied.",
+      "thirdPartySources": [
+        "Google Artifact Registry only if selected as the private registry service"
+      ]
+    },
+    {
+      "dependencyId": "M3-LAB-DESIGN",
+      "previousClassification": "customer-decision",
+      "currentClassification": "company-decision",
+      "previousOwner": "Customer platform/GCP project owner",
+      "currentOwner": "Kordex platform owner and GCP project owner",
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 lab and product are Kordex-owned. This changes accountability labels only; it does not assert that inputs, decisions, provider evidence, or execution have been supplied.",
+      "thirdPartySources": [
+        "Google Cloud project/resource catalog facts"
+      ]
+    },
+    {
+      "dependencyId": "M3-GCP-IDENTITY",
+      "previousClassification": "gcp-approval",
+      "currentClassification": "company-operation",
+      "previousOwner": "GCP identity, security, access, and project owners",
+      "currentOwner": "Kordex cloud identity, security, access, and project owners",
+      "statusBefore": "BLOCKED",
+      "statusAfter": "BLOCKED",
+      "rationale": "The initial M3 lab and product are Kordex-owned. This changes accountability labels only; it does not assert that inputs, decisions, provider evidence, or execution have been supplied.",
+      "thirdPartySources": [
+        "Google Cloud IAM and API services"
+      ]
+    },
+    {
+      "dependencyId": "M3-BILLING-COST",
+      "previousClassification": "gcp-approval",
+      "currentClassification": "company-operation",
+      "previousOwner": "GCP billing owner and customer budget approver",
+      "currentOwner": "Kordex billing owner; Google Cloud supplies billing records and price inputs",
+      "statusBefore": "BLOCKED",
+      "statusAfter": "BLOCKED",
+      "rationale": "The initial M3 lab and product are Kordex-owned. This changes accountability labels only; it does not assert that inputs, decisions, provider evidence, or execution have been supplied.",
+      "thirdPartySources": [
+        "Google Cloud billing, Free Trial credit, and pricing records"
+      ]
+    },
+    {
+      "dependencyId": "M3-NETWORK-PKI",
+      "previousClassification": "external-integration",
+      "currentClassification": "company-operation",
+      "previousOwner": "Customer network and PKI administrators",
+      "currentOwner": "Kordex network and PKI administrators",
+      "statusBefore": "BLOCKED",
+      "statusAfter": "BLOCKED",
+      "rationale": "The initial M3 lab and product are Kordex-owned. This changes accountability labels only; it does not assert that inputs, decisions, provider evidence, or execution have been supplied.",
+      "thirdPartySources": []
+    },
+    {
+      "dependencyId": "M3-PLAN-APPLY-AUTH",
+      "previousClassification": "gcp-approval",
+      "currentClassification": "company-approval",
+      "previousOwner": "Independent deployment approver and separate apply approver",
+      "currentOwner": "Independent Kordex plan reviewer and distinct apply approver",
+      "statusBefore": "BLOCKED",
+      "statusAfter": "BLOCKED",
+      "rationale": "The initial M3 lab and product are Kordex-owned. This changes accountability labels only; it does not assert that inputs, decisions, provider evidence, or execution have been supplied.",
+      "thirdPartySources": []
+    },
+    {
+      "dependencyId": "M3-IMAGE-RISK-ACCEPTANCE",
+      "previousClassification": "customer-artifact",
+      "currentClassification": "company-approval",
+      "previousOwner": "Customer infrastructure risk owner and independent security reviewer",
+      "currentOwner": "Kordex infrastructure risk owner and independent security reviewer",
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 lab and product are Kordex-owned. This changes accountability labels only; it does not assert that inputs, decisions, provider evidence, or execution have been supplied.",
+      "thirdPartySources": [
+        "Google Cloud Compute Engine image/boot-disk identity semantics"
+      ]
+    },
+    {
+      "dependencyId": "M3-POSTCREATE-IDENTITY",
+      "previousClassification": "gcp-approval",
+      "currentClassification": "independent-review",
+      "previousOwner": "Customer infrastructure operator and independent lab reviewer",
+      "currentOwner": "Kordex infrastructure operator and separate independent lab reviewer",
+      "statusBefore": "NOT RUN",
+      "statusAfter": "NOT RUN",
+      "rationale": "The initial M3 lab and product are Kordex-owned. This changes accountability labels only; it does not assert that inputs, decisions, provider evidence, or execution have been supplied.",
+      "thirdPartySources": [
+        "Google Cloud Compute Engine source-image records",
+        "Debian Project and Red Hat guest-release identity sources"
+      ]
+    },
+    {
+      "dependencyId": "M3-CONNECTIVITY-RECOVERY",
+      "previousClassification": "external-integration",
+      "currentClassification": "company-operation",
+      "previousOwner": "Customer network operator and Kordex operator",
+      "currentOwner": "Kordex network operator and lab operator",
+      "statusBefore": "NOT RUN",
+      "statusAfter": "NOT RUN",
+      "rationale": "The initial M3 lab and product are Kordex-owned. This changes accountability labels only; it does not assert that inputs, decisions, provider evidence, or execution have been supplied.",
+      "thirdPartySources": [
+        "Google Cloud IAP, OS Login, networking, and serial-console services"
+      ]
+    },
+    {
+      "dependencyId": "M3-QUAL-PREFLIGHT",
+      "previousClassification": "real-host-execution",
+      "currentClassification": "company-operation",
+      "previousOwner": "Customer lab operator and safety owner",
+      "currentOwner": "Kordex lab operator and safety owner",
+      "statusBefore": "NOT RUN",
+      "statusAfter": "NOT RUN",
+      "rationale": "The initial M3 lab and product are Kordex-owned. This changes accountability labels only; it does not assert that inputs, decisions, provider evidence, or execution have been supplied.",
+      "thirdPartySources": []
+    },
+    {
+      "dependencyId": "M3-FAULT-MECHANISMS",
+      "previousClassification": "customer-decision",
+      "currentClassification": "company-decision",
+      "previousOwner": "Customer safety owner and infrastructure/network/package owners",
+      "currentOwner": "Kordex safety owner with infrastructure, network, and package owners",
+      "statusBefore": "NOT PROVIDED",
+      "statusAfter": "NOT PROVIDED",
+      "rationale": "The initial M3 lab and product are Kordex-owned. This changes accountability labels only; it does not assert that inputs, decisions, provider evidence, or execution have been supplied.",
+      "thirdPartySources": [
+        "Google Cloud Compute/Network APIs only for approved lab fault mechanisms"
+      ]
+    },
+    {
+      "dependencyId": "M3-22-REAL-HOST-ROWS",
+      "previousClassification": "real-host-execution",
+      "currentClassification": "real-host-execution",
+      "previousOwner": "Customer maintenance operator and independent safety observer",
+      "currentOwner": "Kordex maintenance operator and separate independent safety observer",
+      "statusBefore": "NOT RUN",
+      "statusAfter": "NOT RUN",
+      "rationale": "The initial M3 lab and product are Kordex-owned. This changes accountability labels only; it does not assert that inputs, decisions, provider evidence, or execution have been supplied.",
+      "thirdPartySources": [
+        "Debian Project release identity",
+        "Red Hat RHEL release identity",
+        "SUSE/Rancher K3s release identity"
+      ]
+    },
+    {
+      "dependencyId": "M3-EVIDENCE-ACCEPTANCE",
+      "previousClassification": "evidence-acceptance",
+      "currentClassification": "evidence-acceptance",
+      "previousOwner": "Customer evidence custodian, distinct corroborator, independent reviewer",
+      "currentOwner": "Kordex evidence custodian, distinct corroborator, and independent reviewer",
+      "statusBefore": "NOT RUN",
+      "statusAfter": "NOT RUN",
+      "rationale": "The initial M3 lab and product are Kordex-owned. This changes accountability labels only; it does not assert that inputs, decisions, provider evidence, or execution have been supplied.",
+      "thirdPartySources": []
+    },
+    {
+      "dependencyId": "M3-FINAL-SIGNOFF",
+      "previousClassification": "evidence-acceptance",
+      "currentClassification": "evidence-acceptance",
+      "previousOwner": "Customer M3 authority and independent security reviewer",
+      "currentOwner": "Kordex M3 authority and independent security reviewer",
+      "statusBefore": "NOT RUN",
+      "statusAfter": "NOT RUN",
+      "rationale": "The initial M3 lab and product are Kordex-owned. This changes accountability labels only; it does not assert that inputs, decisions, provider evidence, or execution have been supplied.",
+      "thirdPartySources": []
+    }
+  ]
+}

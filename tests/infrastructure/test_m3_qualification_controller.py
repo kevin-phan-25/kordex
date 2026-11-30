@@ -183,6 +183,9 @@ class QualificationControllerTests(unittest.TestCase):
         self.assertEqual(report["operationsPerformed"], {"gcp": "NONE", "terraform": "NONE",
                                                          "customerSystems": "NONE", "hostMaintenance": "NONE",
                                                          "faultInjection": "NONE"})
+        self.assertIn("Kordex-rooted lab trust", report["stages"][7]["reason"])
+        self.assertIn("Kordex replay registry", report["stages"][7]["reason"])
+        self.assertIn("Kordex lab private route", report["stages"][5]["reason"])
         expected_pairs = {(scenario, f"{family}-13" if family == "debian" else "rhel-9.8+")
                           for scenario in [case["id"] for case in json.loads(
                               (ROOT / "tests/integration/host_upgrade_failure_matrix.json").read_text())["cases"]]
@@ -190,6 +193,8 @@ class QualificationControllerTests(unittest.TestCase):
         observed_pairs = {(row["scenarioId"], row["platformId"]) for row in report["canonicalRows"]}
         self.assertEqual(observed_pairs, expected_pairs)
         for row in report["canonicalRows"]:
+            self.assertIn("Kordex", row["owner"])
+            self.assertNotIn("customer", row["owner"].lower())
             self.assertIsNone(row["hostIdentity"])
             self.assertIsNone(row["operationId"])
             self.assertEqual(row["evidenceReferences"], [])
@@ -247,6 +252,34 @@ class QualificationControllerTests(unittest.TestCase):
         self.assertEqual(dependency["currentStatus"], "LOCALLY VERIFIED")
         self.assertIn("pinned skopeo acquisition", dependency["description"].lower())
         self.assertNotIn("environment is missing", dependency["description"].lower())
+
+    def test_internal_ownership_ledger_preserves_dependency_history_and_open_statuses(self):
+        graph = controller.read_json(ROOT / "docs/m3-qualification-dependencies.json")
+        ledger = controller.read_json(ROOT / "docs/m3-internal-ownership-reclassification-v1.json")
+        open_rows = [row for row in graph["dependencies"]
+                     if row["currentStatus"] not in {"IMPLEMENTED", "LOCALLY VERIFIED"}]
+        changes = ledger["dependencyReclassifications"]
+        self.assertEqual(len(open_rows), 23)
+        self.assertEqual({row["dependencyId"] for row in changes}, {row["id"] for row in open_rows})
+        for change in changes:
+            row = next(item for item in open_rows if item["id"] == change["dependencyId"])
+            self.assertEqual(change["currentOwner"], row["owner"])
+            self.assertEqual(change["currentClassification"], row["classification"])
+            self.assertEqual(change["thirdPartySources"], row["thirdPartySources"])
+            self.assertEqual(change["statusBefore"], change["statusAfter"])
+            self.assertEqual(change["statusAfter"], row["currentStatus"])
+            self.assertTrue(change["previousOwner"])
+            self.assertTrue(change["previousClassification"])
+            self.assertTrue(change["rationale"])
+            self.assertNotIn("customer", row["owner"].lower())
+            self.assertIsInstance(row["thirdPartySources"], list)
+        self.assertEqual(sum(row["currentStatus"] == "LOCALLY VERIFIED"
+                             for row in graph["dependencies"]), 2)
+        for row in graph["dependencies"]:
+            self.assertNotIn("customer credentials", row["nextAction"].lower())
+            self.assertNotIn("customer registry verification", row["failureBehavior"].lower())
+            if row["id"] == "M3-REPO-CONTROLLER":
+                self.assertNotIn("customer qualification", row["description"].lower())
 
     def test_platform_targets_require_exact_supported_os_and_policy_binding(self):
         self.document["inputs"]["debianPackagePolicy"] = {"reference": "policy.json", "sha256": "a" * 64,

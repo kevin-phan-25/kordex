@@ -1,0 +1,6 @@
+apiVersion: v2
+name: kordex-trust-state
+description: Portable HTTPS+PostgreSQL reference monotonic trust-state v2 service for Kordex M3
+type: application
+version: 0.1.0
+appVersion: 0.1.0

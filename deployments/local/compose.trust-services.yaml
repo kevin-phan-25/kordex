@@ -1,0 +1,52 @@
+name: kordex-trust-services
+# Portable local/lab Podman or Docker Compose stack for Kordex M3 reference trust services.
+# Vendor-neutral: relies solely on PostgreSQL 17 and HTTPS/mTLS mounted files.
+# Configure host secret/certificate directory via KORDEX_TRUST_SECRETS_DIR (default ./trust-secrets).
+services:
+  trust-postgres:
+    image: ${KORDEX_POSTGRES_IMAGE:-docker.io/library/postgres:17-alpine}
+    environment:
+      POSTGRES_DB: ${KORDEX_TRUST_DB:-kordex_trust}
+      POSTGRES_USER: ${KORDEX_TRUST_DB_USER:-kordex}
+      POSTGRES_PASSWORD: ${KORDEX_TRUST_DB_PASSWORD:?Set KORDEX_TRUST_DB_PASSWORD}
+    volumes:
+      - trust-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${KORDEX_TRUST_DB_USER:-kordex} -d ${KORDEX_TRUST_DB:-kordex_trust}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  kordex-trust-state:
+    build:
+      context: ../..
+      dockerfile: control-plane/Dockerfile.trust-state
+    command:
+      - "--listen=:8443"
+      - "--probe-listen=:8081"
+      - "--database-url-file=/var/run/kordex-trust-state/db-url"
+      - "--customer-id=${KORDEX_CUSTOMER_ID:?Set KORDEX_CUSTOMER_ID}"
+      - "--backend-identity=${KORDEX_TRUST_BACKEND_ID:-kiqt-trust-state-ref-v1}"
+      - "--allowed-namespaces=${KORDEX_TRUST_NAMESPACES:-kordex-prod-trust}"
+      - "--attestor-key-file=/var/run/kordex-trust-state/attestor.key.pem"
+      - "--production-root-pub-file=/var/run/kordex-trust-state/qualification-root.pub.pem"
+      - "--tls-cert-file=/var/run/kordex-trust-state/server.crt"
+      - "--tls-key-file=/var/run/kordex-trust-state/server.key"
+      - "--client-ca-file=/var/run/kordex-trust-state/client-ca.crt"
+      - "--allow-projected-secret-key"
+    ports:
+      - "127.0.0.1:8444:8443"
+      - "127.0.0.1:8084:8081"
+    volumes:
+      - "${KORDEX_TRUST_SECRETS_DIR:-./trust-secrets}:/var/run/kordex-trust-state:ro,Z"
+    depends_on:
+      trust-postgres:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+
+volumes:
+  trust-postgres-data:

@@ -1,0 +1,49 @@
+image:
+  repository: kordex/trust-state
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+replicas: 2
+service:
+  port: 8443
+  probePort: 8081
+config:
+  customerId: ""
+  backendIdentity: ""
+  allowedNamespaces: []
+  allowedClientSubjects: []
+  enableConformanceRoot: false
+  enableRecoveryFloors: false
+secrets:
+  databaseUrlSecretName: ""
+  databaseUrlKey: database-url
+  attestorKeySecretName: ""
+  attestorKeyKey: attestor.key.pem
+  tlsSecretName: ""
+  clientCASecretName: ""
+  clientCAKey: ca.crt
+  authTokenSecretName: ""
+  authTokenKey: bearer.token
+  rootKeysConfigMapName: ""
+  productionRootKey: qualification-root.pub.pem
+  conformanceRootKey: conformance-root.pub.pem
+  recoveryFloorConfigMapName: ""
+  recoveryFloorKey: recovery-floors.json
+networkPolicy:
+  allowedIngressCIDRs: []
+  postgresCIDRs: []
+  postgresPort: 5432
+  dnsNamespaceSelector:
+    kubernetes.io/metadata.name: kube-system
+  dnsPodSelector:
+    k8s-app: kube-dns
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi

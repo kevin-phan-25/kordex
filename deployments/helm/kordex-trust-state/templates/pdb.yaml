@@ -1,0 +1,15 @@
+{{- if .Values.podDisruptionBudget.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "kordex-trust-state.name" . }}
+  labels:
+    app.kubernetes.io/name: kordex-trust-state
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kordex-trust-state
+      app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}

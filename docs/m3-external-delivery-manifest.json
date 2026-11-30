@@ -13,7 +13,7 @@
   "inputCount": 47,
   "inputs": [
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
@@ -26,11 +26,11 @@
         "ansible-ee",
         "postgres"
       ],
-      "deliverable": "root-signed customer trust configuration and detached signature",
+      "deliverable": "root-signed Kordex lab trust configuration and detached signature",
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Root-signed canonical JSON trust configuration plus detached Ed25519 signature; public root delivered separately. Schema/contract: trust configuration consumed by scripts/m3_customer_trust.py::load_trust; this is distinct from the artifact-review record schema.",
       "inputId": "maintenanceTrustConfiguration",
-      "ownerRole": "Lab security custodian",
+      "ownerRole": "Kordex lab security custodian",
       "secureDeliveryDestination": "/secure/m3/incoming/maintenanceTrustConfiguration/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -40,39 +40,39 @@
         "statusTransitionAuthority": "Only the named domain verifier can mark VERIFIED; an authorized role signs approval separately."
       },
       "blockedGates": [
-        "customer trust loading",
+        "lab trust loading",
         "artifact preflight"
       ],
       "deliveryReference": "customer-inputs.json inputs.maintenanceTrustConfiguration.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
       ],
       "components": [],
-      "deliverable": "Root-authorized pinned customer adapter bootstrap, protected installed distribution evidence, isolated backend conformance report and separate signed reviewer acceptance",
+      "deliverable": "Root-authorized pinned internal reference-adapter bootstrap, protected installed distribution evidence, isolated backend conformance report and separate signed reviewer acceptance",
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Root-signed canonical bootstrap JSON plus detached raw Ed25519 signature conforming to schemas/m3-trust-state-conformance-bootstrap-v1.json; pinned adapter package exposes kordex.m3.trust_state.conformance:customer; run report conforms to the documented runner output contract and remains pending independent review.",
       "inputId": "trustStateBackendConformance",
-      "ownerRole": "Customer security/platform team",
+      "ownerRole": "Kordex trust platform and backend owner",
       "secureDeliveryDestination": "/secure/m3/trust-state-adapter-bootstrap.json, .sig, /secure/m3/evidence/trust-state-conformance-<unique-id>.json, and independently stored reviewer report/signature",
       "status": "NOT PROVIDED",
       "validator": {
-        "domainValidator": "sudo /usr/bin/python3 -I /opt/kordex/m3-runner/scripts/run_m3_trust_state_conformance.py --bootstrap /secure/m3/trust-state-adapter-bootstrap.json --signature /secure/m3/trust-state-adapter-bootstrap.json.sig --output /secure/m3/evidence/trust-state-conformance-YYYYMMDDTHHMMSSZ.json; root signature and pinned clean runner verification are shown in docs/m3-external-owner-delivery.md.",
+        "domainValidator": "sudo /usr/bin/python3 -I /opt/kordex/m3-runner/scripts/run_m3_trust_state_conformance.py --bootstrap /secure/m3/trust-state-adapter-bootstrap.json --signature /secure/m3/trust-state-adapter-bootstrap.json.sig --output /secure/m3/evidence/trust-state-conformance-<run-id>.json",
         "inventoryCommand": "python3 scripts/m3_external_intake.py --inputs /secure/m3/customer-inputs.json --report /secure/m3/intake-YYYYMMDDTHHMMSSZ.json",
         "inventoryEffect": "Validates exact 47-slot coverage, safe unique references, file mode/path, expiry and SHA-256. A matching payload is RECEIVED only; domain verification and independent approval remain pending.",
         "statusTransitionAuthority": "Domain runner may establish backend contract execution only; separate authorized independent reviewer signs acceptance and security custodian root-pins the accepted report."
       },
       "blockedGates": [
-        "customer trust loading",
+        "lab trust loading",
         "artifact preflight"
       ],
       "deliveryReference": "customer-inputs.json inputs.trustStateBackendConformance.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
@@ -115,7 +115,7 @@
       "digestSignatureAndBindingRequirements": "Detached signature or Sigstore attestation verified against independently distributed trust; immutable SHA-256/OCI digest, source, version, architecture, signer/builder and expiry/material bindings must match.",
       "expectedFormatAndSchema": "Offline release archive, checksum manifest, detached signature, public release key and independent fingerprint record. Contract: scripts/verify-offline-bundle.sh and scripts/verify-image-lock.sh.",
       "inputId": "signedReleaseBundle",
-      "ownerRole": "Kordex release owner",
+      "ownerRole": "Kordex release engineering owner",
       "secureDeliveryDestination": "/secure/m3/incoming/signedReleaseBundle/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -131,7 +131,7 @@
       "deliveryReference": "customer-inputs.json inputs.signedReleaseBundle.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
@@ -141,7 +141,7 @@
       "digestSignatureAndBindingRequirements": "Detached signature or Sigstore attestation verified against independently distributed trust; immutable SHA-256/OCI digest, source, version, architecture, signer/builder and expiry/material bindings must match.",
       "expectedFormatAndSchema": "Signed offline-tools.tsv lock, detached signature, public key/fingerprint, tool provenance records and Helm allowlist. Contract: scripts/verify-offline-tools-lock.sh.",
       "inputId": "toolProvenance",
-      "ownerRole": "Kordex build/security owner",
+      "ownerRole": "Kordex build and supply-chain security owner",
       "secureDeliveryDestination": "/secure/m3/incoming/toolProvenance/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -157,7 +157,7 @@
       "deliveryReference": "customer-inputs.json inputs.toolProvenance.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
@@ -167,7 +167,7 @@
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Public Ed25519 identity record authorized by the root-signed trust configuration; no private key. Contract: scripts/m3_customer_trust.py::load_trust and scripts/verify-m3-evidence-provenance.py.",
       "inputId": "collectorIdentity",
-      "ownerRole": "Customer security custodian",
+      "ownerRole": "Kordex evidence custodian and collector identity authority",
       "secureDeliveryDestination": "/secure/m3/incoming/collectorIdentity/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -183,7 +183,7 @@
       "deliveryReference": "customer-inputs.json inputs.collectorIdentity.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
@@ -200,7 +200,7 @@
       "digestSignatureAndBindingRequirements": "Reviewer must differ from every artifact signer and build owner. Each signature binds the exact campaign, six immutable image digests, signed repository metadata, SBOM/provenance, preflight report digest, trust identities and review time/expiry.",
       "expectedFormatAndSchema": "Public Ed25519 identity with reviewer role in the separately trusted KIQT configuration; canonical per-campaign review JSON conforming to schemas/m3-artifact-review-v1.json plus detached Ed25519 signature.",
       "inputId": "reviewerIdentity",
-      "ownerRole": "Independent artifact and qualification evidence reviewer; identity distinct from artifact signer and all six build owners",
+      "ownerRole": "Independent Kordex security reviewer (separate authorized human)",
       "secureDeliveryDestination": "/secure/m3/trust/reviewer-public-identity.json and /secure/m3/artifact-review.{debian,rhel}.json[.sig]; public material only, mode 0600 or stricter",
       "status": "NOT PROVIDED",
       "validator": {
@@ -216,21 +216,21 @@
       "deliveryReference": "customer-inputs.json inputs.reviewerIdentity.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
       ],
       "components": [],
-      "deliverable": "customer-operated durable replay registry conformance report and signed receipt trust",
+      "deliverable": "Kordex-operated durable replay registry conformance report and signed receipt trust",
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Signed canonical JSON conformance report, isolated backend identity, attestor/reviewer trust references and signed receipts. Contract: scripts/m3_replay_registry_conformance.py::run_conformance; no standalone CLI or JSON schema is defined in this checkout.",
       "inputId": "replayRegistryConformance",
-      "ownerRole": "Customer security/platform team",
+      "ownerRole": "Kordex evidence and replay platform owner",
       "secureDeliveryDestination": "/secure/m3/incoming/replayRegistryConformance/",
       "status": "NOT PROVIDED",
       "validator": {
-        "domainValidator": "scripts/m3_replay_registry_conformance.py::run_conformance(adapter); no standalone CLI exists",
+        "domainValidator": "Invoke scripts/m3_replay_registry_conformance.py::run_conformance with the pinned Kordex reference adapter against the isolated live backend; this module has no standalone CLI. Preserve backend receipts and obtain separate review.",
         "inventoryCommand": "python3 scripts/m3_external_intake.py --inputs /secure/m3/customer-inputs.json --report /secure/m3/intake-YYYYMMDDTHHMMSSZ.json",
         "inventoryEffect": "Validates exact 47-slot coverage, safe unique references, file mode/path, expiry and SHA-256. A matching payload is RECEIVED only; domain verification and independent approval remain pending.",
         "statusTransitionAuthority": "Only the named domain verifier can mark VERIFIED; an authorized role signs approval separately."
@@ -242,7 +242,7 @@
       "deliveryReference": "customer-inputs.json inputs.replayRegistryConformance.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13"
       ],
@@ -253,7 +253,7 @@
       "digestSignatureAndBindingRequirements": "Canonical record plus detached Ed25519 signature; signing identity and public trust must be independently established; bind exact scope, SHA-256 digests, issuedAt/expiresAt and decision. No unsigned assertion is accepted.",
       "expectedFormatAndSchema": "Signed image-approval JSON plus detached signature, independent review record/signature, image metadata export, package-policy digest. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "debianImageApproval",
-      "ownerRole": "Debian image owner",
+      "ownerRole": "Kordex qualification image approval authority",
       "secureDeliveryDestination": "/secure/m3/incoming/debianImageApproval/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -269,7 +269,7 @@
       "deliveryReference": "customer-inputs.json inputs.debianImageApproval.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13"
       ],
@@ -280,7 +280,7 @@
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Independent signed JSON/JSONL evidence binding Debian 13.8 guest identity, amd64, image self-link and numeric image ID. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "debianImageIdentityEvidence",
-      "ownerRole": "Independent Debian image reviewer",
+      "ownerRole": "Independent Kordex Debian image reviewer",
       "secureDeliveryDestination": "/secure/m3/incoming/debianImageIdentityEvidence/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -296,18 +296,18 @@
       "deliveryReference": "customer-inputs.json inputs.debianImageIdentityEvidence.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace; directory 0700 and file 0600; no credentials or private keys in the map/report.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace; directory 0700 and file 0600; no credentials or private keys in the map/report.",
       "campaigns": [
         "debian-13"
       ],
       "components": [
         "debian-packages"
       ],
-      "deliverable": "customer-local M3 artifact preflight path map for the exact Debian 13 profile",
+      "deliverable": "Kordex-local M3 artifact preflight path map for the exact Debian 13 profile",
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
-      "expectedFormatAndSchema": "Strict customer-local JSON path map; schema is scripts/m3_artifact_preflight.py::validate_input_schema and docs/m3-artifact-intake.md. Schema/contract: scripts/m3_artifact_preflight.py::validate_input_schema; docs/m3-artifact-intake.md.",
+      "expectedFormatAndSchema": "Strict Kordex-local JSON path map; schema is scripts/m3_artifact_preflight.py::validate_input_schema and docs/m3-artifact-intake.md. Schema/contract: scripts/m3_artifact_preflight.py::validate_input_schema; docs/m3-artifact-intake.md.",
       "inputId": "debianArtifactPreflightInputs",
-      "ownerRole": "Debian artifact operator",
+      "ownerRole": "Kordex Debian qualification operator",
       "secureDeliveryDestination": "/secure/m3/customer-artifact-inputs.debian.json",
       "status": "NOT PROVIDED",
       "validator": {
@@ -323,7 +323,7 @@
       "deliveryReference": "customer-inputs.json inputs.debianArtifactPreflightInputs.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace; directory 0700 and file 0600; no credentials or private keys in the map/report.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace; directory 0700 and file 0600; no credentials or private keys in the map/report.",
       "campaigns": [
         "debian-13"
       ],
@@ -334,7 +334,7 @@
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Deterministic canonical JSON report generated from exact Debian input map; not an owner approval. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "debianArtifactPreflightReport",
-      "ownerRole": "Debian artifact operator",
+      "ownerRole": "Kordex Debian qualification operator",
       "secureDeliveryDestination": "/secure/m3/artifact-preflight.debian.json",
       "status": "NOT PROVIDED",
       "validator": {
@@ -350,7 +350,7 @@
       "deliveryReference": "customer-inputs.json inputs.debianArtifactPreflightReport.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13"
       ],
@@ -361,7 +361,7 @@
       "digestSignatureAndBindingRequirements": "OpenPGP signature verified by independently delivered approved full fingerprint; immutable snapshot identity, metadata/index checksums, freshness and package identity must match.",
       "expectedFormatAndSchema": "APT InRelease or Release plus Release.gpg, independently delivered OpenPGP keyring, approved full fingerprints, immutable snapshot and authenticated index files. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "debianAptMetadata",
-      "ownerRole": "Debian package repository owner",
+      "ownerRole": "Kordex Debian mirror and repository custodian",
       "secureDeliveryDestination": "/secure/m3/incoming/debianAptMetadata/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -377,7 +377,7 @@
       "deliveryReference": "customer-inputs.json inputs.debianAptMetadata.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13"
       ],
@@ -388,7 +388,7 @@
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Canonical policy JSON; see packageArtifacts policy contract in docs/m3-artifact-intake.md. Bind Debian 13.8, amd64, exact package baseline/target, SHA-256, kernel and reboot rules. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "debianPackagePolicy",
-      "ownerRole": "Customer change approver",
+      "ownerRole": "Kordex Debian package change approver",
       "secureDeliveryDestination": "/secure/m3/incoming/debianPackagePolicy/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -404,7 +404,7 @@
       "deliveryReference": "customer-inputs.json inputs.debianPackagePolicy.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13"
       ],
@@ -415,7 +415,7 @@
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Archive containing exact .deb files plus hash/package inventory; no public fallback. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "debianPackageArtifacts",
-      "ownerRole": "Debian package repository owner",
+      "ownerRole": "Kordex Debian mirror and repository custodian",
       "secureDeliveryDestination": "/secure/m3/incoming/debianPackageArtifacts/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -431,7 +431,7 @@
       "deliveryReference": "customer-inputs.json inputs.debianPackageArtifacts.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "rhel-9.8+"
       ],
@@ -442,7 +442,7 @@
       "digestSignatureAndBindingRequirements": "Canonical record plus detached Ed25519 signature; signing identity and public trust must be independently established; bind exact scope, SHA-256 digests, issuedAt/expiresAt and decision. No unsigned assertion is accepted.",
       "expectedFormatAndSchema": "Signed image-approval JSON plus detached signature and independent review record/signature; exact genuine RHEL 9.8+ image self-link, numeric ID, architecture, minor, PAYG/EUS license identity. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "rhelImageApproval",
-      "ownerRole": "RHEL image owner",
+      "ownerRole": "Kordex RHEL qualification image approval authority",
       "secureDeliveryDestination": "/secure/m3/incoming/rhelImageApproval/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -458,7 +458,7 @@
       "deliveryReference": "customer-inputs.json inputs.rhelImageApproval.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "rhel-9.8+"
       ],
@@ -469,7 +469,7 @@
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Independent signed JSON/JSONL evidence binding genuine RHEL guest identity, exact 9.8+ minor, x86_64, image self-link/numeric ID, Red Hat vendor and entitlement. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "rhelImageIdentityEvidence",
-      "ownerRole": "Independent RHEL image reviewer",
+      "ownerRole": "Independent Kordex RHEL image reviewer",
       "secureDeliveryDestination": "/secure/m3/incoming/rhelImageIdentityEvidence/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -485,18 +485,18 @@
       "deliveryReference": "customer-inputs.json inputs.rhelImageIdentityEvidence.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace; directory 0700 and file 0600; no credentials or private keys in the map/report.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace; directory 0700 and file 0600; no credentials or private keys in the map/report.",
       "campaigns": [
         "rhel-9.8+"
       ],
       "components": [
         "rhel-packages"
       ],
-      "deliverable": "customer-local M3 artifact preflight path map for the exact RHEL 9 profile",
+      "deliverable": "Kordex-local M3 artifact preflight path map for the exact RHEL 9 profile",
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
-      "expectedFormatAndSchema": "Strict customer-local JSON path map; schema is scripts/m3_artifact_preflight.py::validate_input_schema and docs/m3-artifact-intake.md. Schema/contract: scripts/m3_artifact_preflight.py::validate_input_schema; docs/m3-artifact-intake.md.",
+      "expectedFormatAndSchema": "Strict Kordex-local JSON path map; schema is scripts/m3_artifact_preflight.py::validate_input_schema and docs/m3-artifact-intake.md. Schema/contract: scripts/m3_artifact_preflight.py::validate_input_schema; docs/m3-artifact-intake.md.",
       "inputId": "rhelArtifactPreflightInputs",
-      "ownerRole": "RHEL artifact operator",
+      "ownerRole": "Kordex RHEL qualification operator",
       "secureDeliveryDestination": "/secure/m3/customer-artifact-inputs.rhel.json",
       "status": "NOT PROVIDED",
       "validator": {
@@ -512,7 +512,7 @@
       "deliveryReference": "customer-inputs.json inputs.rhelArtifactPreflightInputs.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace; directory 0700 and file 0600; no credentials or private keys in the map/report.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace; directory 0700 and file 0600; no credentials or private keys in the map/report.",
       "campaigns": [
         "rhel-9.8+"
       ],
@@ -523,7 +523,7 @@
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Deterministic canonical JSON report generated from exact RHEL input map; not an owner approval. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "rhelArtifactPreflightReport",
-      "ownerRole": "RHEL artifact operator",
+      "ownerRole": "Kordex RHEL qualification operator",
       "secureDeliveryDestination": "/secure/m3/artifact-preflight.rhel.json",
       "status": "NOT PROVIDED",
       "validator": {
@@ -539,7 +539,7 @@
       "deliveryReference": "customer-inputs.json inputs.rhelArtifactPreflightReport.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "rhel-9.8+"
       ],
@@ -550,7 +550,7 @@
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Non-secret entitlement/RHUI subscription evidence and billing-owner treatment; no activation credentials. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "rhelEntitlement",
-      "ownerRole": "Customer RHEL subscription owner",
+      "ownerRole": "Kordex RHEL subscription custodian",
       "secureDeliveryDestination": "/secure/m3/incoming/rhelEntitlement/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -566,7 +566,7 @@
       "deliveryReference": "customer-inputs.json inputs.rhelEntitlement.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "rhel-9.8+"
       ],
@@ -577,7 +577,7 @@
       "digestSignatureAndBindingRequirements": "OpenPGP signature verified by independently delivered approved full fingerprint; immutable snapshot identity, metadata/index checksums, freshness and package identity must match.",
       "expectedFormatAndSchema": "Signed private repomd.xml plus detached signature, authenticated primary metadata, independent OpenPGP keyring/fingerprint, immutable snapshot ID. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "rhelRpmMetadata",
-      "ownerRole": "RHEL package repository owner",
+      "ownerRole": "Kordex RHEL repository custodian",
       "secureDeliveryDestination": "/secure/m3/incoming/rhelRpmMetadata/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -593,7 +593,7 @@
       "deliveryReference": "customer-inputs.json inputs.rhelRpmMetadata.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "rhel-9.8+"
       ],
@@ -604,7 +604,7 @@
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Canonical policy JSON binding genuine RHEL 9.8+ minor, amd64, package baseline/target, NEVRA/hash, kernel/reboot and SELinux rules. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "rhelPackagePolicy",
-      "ownerRole": "Customer change approver",
+      "ownerRole": "Kordex RHEL package change approver",
       "secureDeliveryDestination": "/secure/m3/incoming/rhelPackagePolicy/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -620,7 +620,7 @@
       "deliveryReference": "customer-inputs.json inputs.rhelPackagePolicy.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "rhel-9.8+"
       ],
@@ -631,7 +631,7 @@
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Archive containing exact RPM files plus NEVRA/architecture/SHA-256 inventory; no public fallback. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "rhelPackageArtifacts",
-      "ownerRole": "RHEL package repository owner",
+      "ownerRole": "Kordex RHEL repository custodian",
       "secureDeliveryDestination": "/secure/m3/incoming/rhelPackageArtifacts/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -647,7 +647,7 @@
       "deliveryReference": "customer-inputs.json inputs.rhelPackageArtifacts.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
@@ -659,7 +659,7 @@
       "digestSignatureAndBindingRequirements": "Detached signature or Sigstore attestation verified against independently distributed trust; immutable SHA-256/OCI digest, source, version, architecture, signer/builder and expiry/material bindings must match.",
       "expectedFormatAndSchema": "K3s binary, canonical signed artifact lock, detached signature and independently delivered public trust bundle; linux/amd64 and approved version. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "k3sBinaryLockAndSignature",
-      "ownerRole": "K3s artifact approver",
+      "ownerRole": "Kordex K3s artifact approver",
       "secureDeliveryDestination": "/secure/m3/incoming/k3sBinaryLockAndSignature/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -675,7 +675,7 @@
       "deliveryReference": "customer-inputs.json inputs.k3sBinaryLockAndSignature.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
@@ -687,7 +687,7 @@
       "digestSignatureAndBindingRequirements": "Detached signature or Sigstore attestation verified against independently distributed trust; immutable SHA-256/OCI digest, source, version, architecture, signer/builder and expiry/material bindings must match.",
       "expectedFormatAndSchema": "Air-gap OCI archive, exact eight-image signed lock and detached signature, separately delivered artifact trust. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "k3sSystemImagesAndLock",
-      "ownerRole": "K3s artifact approver",
+      "ownerRole": "Kordex K3s artifact approver",
       "secureDeliveryDestination": "/secure/m3/incoming/k3sSystemImagesAndLock/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -703,7 +703,7 @@
       "deliveryReference": "customer-inputs.json inputs.k3sSystemImagesAndLock.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
@@ -746,7 +746,7 @@
       "digestSignatureAndBindingRequirements": "Detached signature or Sigstore attestation verified against independently distributed trust; immutable SHA-256/OCI digest, source, version, architecture, signer/builder and expiry/material bindings must match.",
       "expectedFormatAndSchema": "Signed lock with exactly six immutable private OCI references/digests and detached signature. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "kordexOciDigestLock",
-      "ownerRole": "Kordex release owner",
+      "ownerRole": "Kordex release engineering owner",
       "secureDeliveryDestination": "/secure/m3/incoming/kordexOciDigestLock/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -762,7 +762,7 @@
       "deliveryReference": "customer-inputs.json inputs.kordexOciDigestLock.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
@@ -780,7 +780,7 @@
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Read-only JSON report for 8 K3s and 6 Kordex images with destination digest, linux/amd64 and TLS/private-route results; authentication file is external and never included. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "privateRegistryVerification",
-      "ownerRole": "Private registry administrator",
+      "ownerRole": "Kordex private registry operator",
       "secureDeliveryDestination": "/secure/m3/incoming/privateRegistryVerification/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -796,7 +796,7 @@
       "deliveryReference": "customer-inputs.json inputs.privateRegistryVerification.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
@@ -806,7 +806,7 @@
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Canonical allowlist JSON/text bound to verified Helm signer identities and signed tool provenance lock. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "helmSignerAllowlist",
-      "ownerRole": "Customer platform security owner",
+      "ownerRole": "Kordex platform security custodian",
       "secureDeliveryDestination": "/secure/m3/incoming/helmSignerAllowlist/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -822,7 +822,7 @@
       "deliveryReference": "customer-inputs.json inputs.helmSignerAllowlist.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
@@ -832,7 +832,7 @@
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Signed or independently corroborated project ID/number/parent/owner evidence with timestamp. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "gcpProjectOwnership",
-      "ownerRole": "GCP project owner",
+      "ownerRole": "Kordex GCP project owner (identity already established; evidence still required)",
       "secureDeliveryDestination": "/secure/m3/incoming/gcpProjectOwnership/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -848,17 +848,17 @@
       "deliveryReference": "customer-inputs.json inputs.gcpProjectOwnership.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
       ],
       "components": [],
-      "deliverable": "customer-approved disposable qualification designation and project labels",
+      "deliverable": "Kordex-approved disposable qualification designation and project labels",
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Owner-signed designation record and live project label evidence. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "gcpDisposableLabDesignation",
-      "ownerRole": "GCP project owner",
+      "ownerRole": "Kordex GCP project owner",
       "secureDeliveryDestination": "/secure/m3/incoming/gcpDisposableLabDesignation/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -874,7 +874,7 @@
       "deliveryReference": "customer-inputs.json inputs.gcpDisposableLabDesignation.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
@@ -884,7 +884,7 @@
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Signed exact project/region/zone/three-node/no-public-IP/no-NAT design record. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "labDesignApproval",
-      "ownerRole": "Customer platform owner",
+      "ownerRole": "Kordex platform owner",
       "secureDeliveryDestination": "/secure/m3/incoming/labDesignApproval/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -900,7 +900,7 @@
       "deliveryReference": "customer-inputs.json inputs.labDesignApproval.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
@@ -910,7 +910,7 @@
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Signed principal and impersonation attestation, audit corroboration, service-account and scope identities. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "gcpPrincipalAttestation",
-      "ownerRole": "GCP identity administrator",
+      "ownerRole": "Kordex cloud identity administrator",
       "secureDeliveryDestination": "/secure/m3/incoming/gcpPrincipalAttestation/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -926,7 +926,7 @@
       "deliveryReference": "customer-inputs.json inputs.gcpPrincipalAttestation.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
@@ -936,7 +936,7 @@
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Timestamped reviewed API/IAM export and scoped permission analysis; no key material. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "gcpApiIamReview",
-      "ownerRole": "GCP security administrator",
+      "ownerRole": "Kordex cloud security administrator",
       "secureDeliveryDestination": "/secure/m3/incoming/gcpApiIamReview/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -952,7 +952,7 @@
       "deliveryReference": "customer-inputs.json inputs.gcpApiIamReview.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
@@ -962,7 +962,7 @@
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Billing-owner signed evidence bundle: current spend/credits/headroom plus itemized bounded 90-day cost and RHEL stopped/running license treatment. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "gcpBillingBudget",
-      "ownerRole": "Billing owner",
+      "ownerRole": "Kordex billing owner",
       "secureDeliveryDestination": "/secure/m3/incoming/gcpBillingBudget/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -978,7 +978,7 @@
       "deliveryReference": "customer-inputs.json inputs.gcpBillingBudget.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
@@ -988,7 +988,7 @@
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Timestamped project/region/zonal quota and image-capacity evidence for three e2-medium nodes. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "gcpQuotaCapacity",
-      "ownerRole": "GCP project owner",
+      "ownerRole": "Kordex GCP project operator",
       "secureDeliveryDestination": "/secure/m3/incoming/gcpQuotaCapacity/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -1004,7 +1004,7 @@
       "deliveryReference": "customer-inputs.json inputs.gcpQuotaCapacity.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
@@ -1014,7 +1014,7 @@
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Reviewed IAP/OS Login and serial recovery IAM/configuration evidence, no broad public SSH. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "gcpIapOsLoginSerial",
-      "ownerRole": "GCP access administrator",
+      "ownerRole": "Kordex cloud access administrator",
       "secureDeliveryDestination": "/secure/m3/incoming/gcpIapOsLoginSerial/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -1030,7 +1030,7 @@
       "deliveryReference": "customer-inputs.json inputs.gcpIapOsLoginSerial.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
@@ -1040,7 +1040,7 @@
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Signed private CIDR, DNS, route, firewall and egress policy review. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "networkApproval",
-      "ownerRole": "Customer network administrator",
+      "ownerRole": "Kordex network security approver",
       "secureDeliveryDestination": "/secure/m3/incoming/networkApproval/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -1056,17 +1056,17 @@
       "deliveryReference": "customer-inputs.json inputs.networkApproval.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
       ],
       "components": [],
-      "deliverable": "exact customer network inputs consumed by guarded lab readiness",
+      "deliverable": "exact Kordex lab network inputs consumed by guarded lab readiness",
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Strict JSON matching m3_deployment_readiness.py::validate_network_inputs; project/zone/subnet/CIDRs/private DNS/no external IP/no NAT. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "networkConfiguration",
-      "ownerRole": "Customer network administrator",
+      "ownerRole": "Kordex network operator",
       "secureDeliveryDestination": "/secure/m3/incoming/networkConfiguration/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -1082,7 +1082,7 @@
       "deliveryReference": "customer-inputs.json inputs.networkConfiguration.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
@@ -1092,7 +1092,7 @@
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Public CA chain and signed service/client certificate identity/SAN/rotation evidence; private keys remain in secret custody. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "relayPkiEvidence",
-      "ownerRole": "Customer PKI/network administrator",
+      "ownerRole": "Kordex PKI and network custodian",
       "secureDeliveryDestination": "/secure/m3/incoming/relayPkiEvidence/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -1108,7 +1108,7 @@
       "deliveryReference": "customer-inputs.json inputs.relayPkiEvidence.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
@@ -1118,7 +1118,7 @@
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Fresh signed diagnostic report bound to private mirror/relay DNS, CIDRs, TLS peer and recovery path. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "connectivityEvidence",
-      "ownerRole": "Customer network operator",
+      "ownerRole": "Kordex network operator",
       "secureDeliveryDestination": "/secure/m3/incoming/connectivityEvidence/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -1134,7 +1134,7 @@
       "deliveryReference": "customer-inputs.json inputs.connectivityEvidence.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
@@ -1144,7 +1144,7 @@
       "digestSignatureAndBindingRequirements": "Canonical record plus detached Ed25519 signature; signing identity and public trust must be independently established; bind exact scope, SHA-256 digests, issuedAt/expiresAt and decision. No unsigned assertion is accepted.",
       "expectedFormatAndSchema": "Independent signed approval binding saved Terraform plan SHA-256, exact project, inputs, principal, cost and expiration. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "planReviewApproval",
-      "ownerRole": "Independent deployment approver",
+      "ownerRole": "Independent Kordex deployment approver",
       "secureDeliveryDestination": "/secure/m3/incoming/planReviewApproval/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -1160,7 +1160,7 @@
       "deliveryReference": "customer-inputs.json inputs.planReviewApproval.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
@@ -1170,7 +1170,7 @@
       "digestSignatureAndBindingRequirements": "Canonical record plus detached Ed25519 signature; signing identity and public trust must be independently established; bind exact scope, SHA-256 digests, issuedAt/expiresAt and decision. No unsigned assertion is accepted.",
       "expectedFormatAndSchema": "Separate signed authorization bound to the exact saved plan digest and plan-review record. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "applyApproval",
-      "ownerRole": "Separate infrastructure approver",
+      "ownerRole": "Separate Kordex infrastructure approver",
       "secureDeliveryDestination": "/secure/m3/incoming/applyApproval/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -1186,7 +1186,7 @@
       "deliveryReference": "customer-inputs.json inputs.applyApproval.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
@@ -1196,7 +1196,7 @@
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Signed post-create evidence binding each VM/boot disk to exact approved image self-link and numeric ID. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "postCreationImageEvidence",
-      "ownerRole": "Independent infrastructure reviewer",
+      "ownerRole": "Independent Kordex infrastructure reviewer",
       "secureDeliveryDestination": "/secure/m3/incoming/postCreationImageEvidence/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -1212,7 +1212,7 @@
       "deliveryReference": "customer-inputs.json inputs.postCreationImageEvidence.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
@@ -1222,7 +1222,7 @@
       "digestSignatureAndBindingRequirements": "Canonical record plus detached Ed25519 signature; signing identity and public trust must be independently established; bind exact scope, SHA-256 digests, issuedAt/expiresAt and decision. No unsigned assertion is accepted.",
       "expectedFormatAndSchema": "Signed operation/window record binding exact host identities, package policy, recovery owner and expiry. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "maintenanceApproval",
-      "ownerRole": "Customer maintenance owner",
+      "ownerRole": "Kordex maintenance owner",
       "secureDeliveryDestination": "/secure/m3/incoming/maintenanceApproval/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -1238,7 +1238,7 @@
       "deliveryReference": "customer-inputs.json inputs.maintenanceApproval.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
@@ -1248,7 +1248,7 @@
       "digestSignatureAndBindingRequirements": "Canonical record plus detached Ed25519 signature; signing identity and public trust must be independently established; bind exact scope, SHA-256 digests, issuedAt/expiresAt and decision. No unsigned assertion is accepted.",
       "expectedFormatAndSchema": "Separate signed bounded approval per scenario/OS with target, duration, restoration and escalation details. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "faultInjectionApprovals",
-      "ownerRole": "Customer safety and platform owners",
+      "ownerRole": "Kordex safety owner with affected infrastructure owners",
       "secureDeliveryDestination": "/secure/m3/incoming/faultInjectionApprovals/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -1264,7 +1264,7 @@
       "deliveryReference": "customer-inputs.json inputs.faultInjectionApprovals.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
@@ -1274,7 +1274,7 @@
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Signed live inventory binding machine IDs, OS/image/kernel, K3s node identity and three roles. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "hostInventory",
-      "ownerRole": "Customer cluster administrator",
+      "ownerRole": "Kordex cluster administrator",
       "secureDeliveryDestination": "/secure/m3/incoming/hostInventory/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -1290,17 +1290,17 @@
       "deliveryReference": "customer-inputs.json inputs.hostInventory.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
       ],
       "components": [],
-      "deliverable": "customer-controlled immutable evidence location and retention record",
+      "deliverable": "Kordex-controlled immutable evidence location and retention record",
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Signed archive, access-control, retention-lock, generation and audit configuration evidence. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "evidenceCustody",
-      "ownerRole": "Customer evidence custodian",
+      "ownerRole": "Kordex evidence custodian",
       "secureDeliveryDestination": "/secure/m3/incoming/evidenceCustody/",
       "status": "NOT PROVIDED",
       "validator": {
@@ -1316,7 +1316,7 @@
       "deliveryReference": "customer-inputs.json inputs.evidenceCustody.reference (the exact unique relative payload filename/path)"
     },
     {
-      "accessRestrictions": "Customer-controlled secure workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
+      "accessRestrictions": "Kordex-controlled protected lab workspace under /secure/m3; directory 0700, files 0600; never deliver private keys, tokens, passwords, registry auth, or cloud credentials.",
       "campaigns": [
         "debian-13",
         "rhel-9.8+"
@@ -1326,7 +1326,7 @@
       "digestSignatureAndBindingRequirements": "The input-manifest SHA-256 and expiry are integrity metadata only. Apply the named domain verifier and separate authorized approval; never infer cryptographic approval from file presence or a matching hash.",
       "expectedFormatAndSchema": "Signed time-bounded execution window, named recovery role and escalation contact. Contract: use the cited domain verifier and its linked input documentation; the M3 artifact-review schema applies only to an artifact-review record.",
       "inputId": "executionWindow",
-      "ownerRole": "Customer maintenance owner",
+      "ownerRole": "Kordex maintenance owner",
       "secureDeliveryDestination": "/secure/m3/incoming/executionWindow/",
       "status": "NOT PROVIDED",
       "validator": {

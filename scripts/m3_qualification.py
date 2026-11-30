@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Authoritative, read-only stage controller for M3 customer qualification.
+"""Authoritative, read-only stage controller for internal M3 qualification.
 
-This controller composes repository checks and inventories customer evidence.
-It never invokes Terraform, gcloud, a registry, a customer endpoint, or a host.
+This controller composes repository checks and inventories qualification
+evidence. Legacy customer-input field names remain part of the schema.
+It never invokes Terraform, gcloud, a registry, a provider endpoint, or a host.
 Evidence files are classified as PROVIDED/UNVERIFIED until their existing
 domain-specific verifier has actually accepted them. Stages never auto-advance.
 """
@@ -34,57 +35,59 @@ STATUSES = {"PASS", "FAIL", "PROVIDED", "NOT PROVIDED", "NOT_PROVIDED", "INVALID
 HEX = re.compile(r"^[a-f0-9]{64}$")
 MAX_INPUT = 16 * 1024 * 1024 * 1024
 
-# This is the authoritative customer-input contract. A null slot means no
-# input was supplied. References are relative to the manifest and are always
-# treated as untrusted evidence until the named verifier accepts them.
+# This is the authoritative M3 qualification-input contract. The external-input
+# field names are retained for compatibility with the existing schema; the
+# initial qualification lab is internally controlled by Kordex. A null slot
+# means no input was supplied, and delivered bytes remain untrusted until the
+# named verifier accepts them.
 INPUTS: dict[str, dict[str, Any]] = {
-    "maintenanceTrustConfiguration": {"owner": "Customer security custodian", "platforms": list(PLATFORMS), "kind": "root-signed customer trust configuration and detached signature"},
-    "trustStateBackendConformance": {"owner": "Customer security/platform team", "platforms": list(PLATFORMS), "kind": "durable monotonic trust-state backend conformance report"},
-    "signedReleaseBundle": {"owner": "Kordex release owner", "platforms": list(PLATFORMS), "kind": "signed release bundle, detached signature, image digest lock"},
-    "toolProvenance": {"owner": "Kordex build/security owner", "platforms": list(PLATFORMS), "kind": "tool provenance public trust and signed provenance lock"},
-    "collectorIdentity": {"owner": "Customer security custodian", "platforms": list(PLATFORMS), "kind": "root-authorized collector identity and public key"},
-    "reviewerIdentity": {"owner": "Independent customer reviewer", "platforms": list(PLATFORMS), "kind": "distinct root-authorized reviewer identity and public key"},
-    "replayRegistryConformance": {"owner": "Customer security/platform team", "platforms": list(PLATFORMS), "kind": "customer-operated durable replay registry conformance report and signed receipt trust"},
-    "debianImageApproval": {"owner": "Debian image owner", "platforms": ["debian-13"], "kind": "signed exact project/self-link/image-ID/OS-release/architecture approval"},
-    "debianImageIdentityEvidence": {"owner": "Independent Debian image reviewer", "platforms": ["debian-13"], "kind": "independent evidence of installed Debian 13 point release and image provenance"},
-    "debianArtifactPreflightInputs": {"owner": "Debian artifact operator", "platforms": ["debian-13"], "kind": "customer-local M3 artifact preflight path map for the exact Debian 13 profile"},
-    "debianArtifactPreflightReport": {"owner": "Debian artifact operator", "platforms": ["debian-13"], "kind": "fresh M3 artifact preflight report bound to the Debian 13 policy and artifacts"},
-    "debianAptMetadata": {"owner": "Debian package repository owner", "platforms": ["debian-13"], "kind": "signed immutable Trixie and security repository metadata"},
-    "debianPackagePolicy": {"owner": "Customer change approver", "platforms": ["debian-13"], "kind": "approved exact package baseline/target/kernel/reboot policy"},
-    "debianPackageArtifacts": {"owner": "Debian package repository owner", "platforms": ["debian-13"], "kind": "approved .deb artifacts with package/version/architecture/SHA-256 inventory"},
-    "rhelImageApproval": {"owner": "RHEL image owner", "platforms": ["rhel-9.8+"], "kind": "signed exact project/self-link/image-ID/RHEL-minor/architecture approval"},
-    "rhelImageIdentityEvidence": {"owner": "Independent RHEL image reviewer", "platforms": ["rhel-9.8+"], "kind": "independent evidence of installed genuine RHEL release and provenance"},
-    "rhelArtifactPreflightInputs": {"owner": "RHEL artifact operator", "platforms": ["rhel-9.8+"], "kind": "customer-local M3 artifact preflight path map for the exact RHEL 9 profile"},
-    "rhelArtifactPreflightReport": {"owner": "RHEL artifact operator", "platforms": ["rhel-9.8+"], "kind": "fresh M3 artifact preflight report bound to the RHEL 9 policy and artifacts"},
-    "rhelEntitlement": {"owner": "Customer RHEL subscription owner", "platforms": ["rhel-9.8+"], "kind": "non-secret entitlement/subscription status evidence"},
-    "rhelRpmMetadata": {"owner": "RHEL package repository owner", "platforms": ["rhel-9.8+"], "kind": "signed private RPM repository metadata and signing-key identity"},
-    "rhelPackagePolicy": {"owner": "Customer change approver", "platforms": ["rhel-9.8+"], "kind": "approved exact package baseline/target/kernel/reboot/SELinux policy"},
-    "rhelPackageArtifacts": {"owner": "RHEL package repository owner", "platforms": ["rhel-9.8+"], "kind": "approved RPM artifacts with NEVRA/architecture/SHA-256 inventory"},
-    "k3sBinaryLockAndSignature": {"owner": "K3s artifact approver", "platforms": list(PLATFORMS), "kind": "approved K3s binary, signed lock, signature and trust"},
-    "k3sSystemImagesAndLock": {"owner": "K3s artifact approver", "platforms": list(PLATFORMS), "kind": "verified K3s system-image archive, signed lock and signature"},
-    "kordexOciDigestLock": {"owner": "Kordex release owner", "platforms": list(PLATFORMS), "kind": "signed lock for all required Kordex OCI image digests"},
-    "privateRegistryVerification": {"owner": "Private registry administrator", "platforms": list(PLATFORMS), "kind": "read-only destination digest and architecture verification report"},
-    "helmSignerAllowlist": {"owner": "Customer platform security owner", "platforms": list(PLATFORMS), "kind": "approved Helm signer identity allowlist"},
-    "gcpProjectOwnership": {"owner": "GCP project owner", "platforms": list(PLATFORMS), "kind": "independent project ID/number/ownership and designation evidence"},
-    "gcpDisposableLabDesignation": {"owner": "GCP project owner", "platforms": list(PLATFORMS), "kind": "customer-approved disposable qualification designation and project labels"},
-    "labDesignApproval": {"owner": "Customer platform owner", "platforms": list(PLATFORMS), "kind": "explicit confirmation of designated project, region, zone, lab topology and no-public-IP/no-NAT design"},
-    "gcpPrincipalAttestation": {"owner": "GCP identity administrator", "platforms": list(PLATFORMS), "kind": "signed live authenticated-principal and impersonation attestation"},
-    "gcpApiIamReview": {"owner": "GCP security administrator", "platforms": list(PLATFORMS), "kind": "approved API and least-privilege IAM review"},
-    "gcpBillingBudget": {"owner": "GCP billing owner", "platforms": list(PLATFORMS), "kind": "current billing headroom and itemized spend estimate under hard USD 300 ceiling"},
-    "gcpQuotaCapacity": {"owner": "GCP project owner", "platforms": list(PLATFORMS), "kind": "regional quota, image availability and capacity review"},
-    "gcpIapOsLoginSerial": {"owner": "GCP access administrator", "platforms": list(PLATFORMS), "kind": "IAP/OS Login and serial recovery review"},
-    "networkApproval": {"owner": "Customer network administrator", "platforms": list(PLATFORMS), "kind": "approved private CIDRs/routes/firewall/DNS/ports review"},
-    "networkConfiguration": {"owner": "Customer network administrator", "platforms": list(PLATFORMS), "kind": "exact customer network inputs consumed by guarded lab readiness"},
-    "relayPkiEvidence": {"owner": "Customer PKI/network administrator", "platforms": list(PLATFORMS), "kind": "public CA/certificate chain/SAN-to-cluster and rotation evidence; never private keys"},
-    "connectivityEvidence": {"owner": "Customer network operator", "platforms": list(PLATFORMS), "kind": "signed live private-route connectivity and recovery test evidence"},
-    "planReviewApproval": {"owner": "Independent deployment approver", "platforms": list(PLATFORMS), "kind": "signed approval binding exact plan digest and execution context"},
-    "applyApproval": {"owner": "Separate infrastructure approver", "platforms": list(PLATFORMS), "kind": "separate signed authorization for the exact saved plan"},
-    "postCreationImageEvidence": {"owner": "Independent infrastructure reviewer", "platforms": list(PLATFORMS), "kind": "created VM and boot-disk source self-link/image-ID verification"},
-    "maintenanceApproval": {"owner": "Customer maintenance owner", "platforms": list(PLATFORMS), "kind": "signed host/operation/package/window approval"},
-    "faultInjectionApprovals": {"owner": "Customer safety and platform owners", "platforms": list(PLATFORMS), "kind": "scenario-specific bounded fault approval and restoration mechanism"},
-    "hostInventory": {"owner": "Customer cluster administrator", "platforms": list(PLATFORMS), "kind": "approved host/machine-ID/Kubernetes-Node identity inventory"},
-    "evidenceCustody": {"owner": "Customer evidence custodian", "platforms": list(PLATFORMS), "kind": "customer-controlled immutable evidence location and retention record"},
-    "executionWindow": {"owner": "Customer maintenance owner", "platforms": list(PLATFORMS), "kind": "approved execution window with recovery owner and escalation contact"},
+    "maintenanceTrustConfiguration": {"owner": "Kordex lab security custodian", "platforms": list(PLATFORMS), "kind": "root-signed Kordex lab trust configuration and detached signature"},
+    "trustStateBackendConformance": {"owner": "Kordex trust platform and backend owner", "platforms": list(PLATFORMS), "kind": "durable monotonic trust-state backend conformance report"},
+    "signedReleaseBundle": {"owner": "Kordex release engineering owner", "platforms": list(PLATFORMS), "kind": "signed release bundle, detached signature, image digest lock"},
+    "toolProvenance": {"owner": "Kordex build and supply-chain security owner", "platforms": list(PLATFORMS), "kind": "tool provenance public trust and signed provenance lock"},
+    "collectorIdentity": {"owner": "Kordex evidence custodian and collector identity authority", "platforms": list(PLATFORMS), "kind": "root-authorized collector identity and public key"},
+    "reviewerIdentity": {"owner": "Independent Kordex security reviewer (separate authorized human)", "platforms": list(PLATFORMS), "kind": "distinct root-authorized reviewer identity and public key"},
+    "replayRegistryConformance": {"owner": "Kordex evidence and replay platform owner", "platforms": list(PLATFORMS), "kind": "Kordex-operated durable replay registry conformance report and signed receipt trust"},
+    "debianImageApproval": {"owner": "Kordex qualification image approval authority", "platforms": ["debian-13"], "kind": "signed exact project/self-link/image-ID/OS-release/architecture approval"},
+    "debianImageIdentityEvidence": {"owner": "Independent Kordex Debian image reviewer", "platforms": ["debian-13"], "kind": "independent evidence of installed Debian 13 point release and image provenance"},
+    "debianArtifactPreflightInputs": {"owner": "Kordex Debian qualification operator", "platforms": ["debian-13"], "kind": "Kordex-local M3 artifact preflight path map for the exact Debian 13 profile"},
+    "debianArtifactPreflightReport": {"owner": "Kordex Debian qualification operator", "platforms": ["debian-13"], "kind": "fresh M3 artifact preflight report bound to the Debian 13 policy and artifacts"},
+    "debianAptMetadata": {"owner": "Kordex Debian mirror and repository custodian", "platforms": ["debian-13"], "kind": "signed immutable Trixie and security repository metadata"},
+    "debianPackagePolicy": {"owner": "Kordex Debian package change approver", "platforms": ["debian-13"], "kind": "approved exact package baseline/target/kernel/reboot policy"},
+    "debianPackageArtifacts": {"owner": "Kordex Debian mirror and repository custodian", "platforms": ["debian-13"], "kind": "approved .deb artifacts with package/version/architecture/SHA-256 inventory"},
+    "rhelImageApproval": {"owner": "Kordex RHEL qualification image approval authority", "platforms": ["rhel-9.8+"], "kind": "signed exact project/self-link/image-ID/RHEL-minor/architecture approval"},
+    "rhelImageIdentityEvidence": {"owner": "Independent Kordex RHEL image reviewer", "platforms": ["rhel-9.8+"], "kind": "independent evidence of installed genuine RHEL release and provenance"},
+    "rhelArtifactPreflightInputs": {"owner": "Kordex RHEL qualification operator", "platforms": ["rhel-9.8+"], "kind": "Kordex-local M3 artifact preflight path map for the exact RHEL 9 profile"},
+    "rhelArtifactPreflightReport": {"owner": "Kordex RHEL qualification operator", "platforms": ["rhel-9.8+"], "kind": "fresh M3 artifact preflight report bound to the RHEL 9 policy and artifacts"},
+    "rhelEntitlement": {"owner": "Kordex RHEL subscription custodian", "platforms": ["rhel-9.8+"], "kind": "non-secret entitlement/subscription status evidence"},
+    "rhelRpmMetadata": {"owner": "Kordex RHEL repository custodian", "platforms": ["rhel-9.8+"], "kind": "signed private RPM repository metadata and signing-key identity"},
+    "rhelPackagePolicy": {"owner": "Kordex RHEL package change approver", "platforms": ["rhel-9.8+"], "kind": "approved exact package baseline/target/kernel/reboot/SELinux policy"},
+    "rhelPackageArtifacts": {"owner": "Kordex RHEL repository custodian", "platforms": ["rhel-9.8+"], "kind": "approved RPM artifacts with NEVRA/architecture/SHA-256 inventory"},
+    "k3sBinaryLockAndSignature": {"owner": "Kordex K3s artifact approver", "platforms": list(PLATFORMS), "kind": "approved K3s binary, signed lock, signature and trust"},
+    "k3sSystemImagesAndLock": {"owner": "Kordex K3s artifact approver", "platforms": list(PLATFORMS), "kind": "verified K3s system-image archive, signed lock and signature"},
+    "kordexOciDigestLock": {"owner": "Kordex release engineering owner", "platforms": list(PLATFORMS), "kind": "signed lock for all required Kordex OCI image digests"},
+    "privateRegistryVerification": {"owner": "Kordex private registry operator", "platforms": list(PLATFORMS), "kind": "read-only destination digest and architecture verification report"},
+    "helmSignerAllowlist": {"owner": "Kordex platform security custodian", "platforms": list(PLATFORMS), "kind": "approved Helm signer identity allowlist"},
+    "gcpProjectOwnership": {"owner": "Kordex GCP project owner (identity already established; evidence still required)", "platforms": list(PLATFORMS), "kind": "independent project ID/number/ownership and designation evidence"},
+    "gcpDisposableLabDesignation": {"owner": "Kordex GCP project owner", "platforms": list(PLATFORMS), "kind": "Kordex-approved disposable qualification designation and project labels"},
+    "labDesignApproval": {"owner": "Kordex platform owner", "platforms": list(PLATFORMS), "kind": "explicit confirmation of designated project, region, zone, lab topology and no-public-IP/no-NAT design"},
+    "gcpPrincipalAttestation": {"owner": "Kordex cloud identity administrator", "platforms": list(PLATFORMS), "kind": "signed live authenticated-principal and impersonation attestation"},
+    "gcpApiIamReview": {"owner": "Kordex cloud security administrator", "platforms": list(PLATFORMS), "kind": "approved API and least-privilege IAM review"},
+    "gcpBillingBudget": {"owner": "Kordex billing owner", "platforms": list(PLATFORMS), "kind": "current billing headroom and itemized spend estimate under hard USD 300 ceiling"},
+    "gcpQuotaCapacity": {"owner": "Kordex GCP project operator", "platforms": list(PLATFORMS), "kind": "regional quota, image availability and capacity review"},
+    "gcpIapOsLoginSerial": {"owner": "Kordex cloud access administrator", "platforms": list(PLATFORMS), "kind": "IAP/OS Login and serial recovery review"},
+    "networkApproval": {"owner": "Kordex network security approver", "platforms": list(PLATFORMS), "kind": "approved private CIDRs/routes/firewall/DNS/ports review"},
+    "networkConfiguration": {"owner": "Kordex network operator", "platforms": list(PLATFORMS), "kind": "exact internal lab network inputs consumed by guarded readiness"},
+    "relayPkiEvidence": {"owner": "Kordex PKI and network custodian", "platforms": list(PLATFORMS), "kind": "public CA/certificate chain/SAN-to-cluster and rotation evidence; never private keys"},
+    "connectivityEvidence": {"owner": "Kordex network operator", "platforms": list(PLATFORMS), "kind": "signed live private-route connectivity and recovery test evidence"},
+    "planReviewApproval": {"owner": "Independent Kordex deployment approver", "platforms": list(PLATFORMS), "kind": "signed approval binding exact plan digest and execution context"},
+    "applyApproval": {"owner": "Separate Kordex infrastructure approver", "platforms": list(PLATFORMS), "kind": "separate signed authorization for the exact saved plan"},
+    "postCreationImageEvidence": {"owner": "Independent Kordex infrastructure reviewer", "platforms": list(PLATFORMS), "kind": "created VM and boot-disk source self-link/image-ID verification"},
+    "maintenanceApproval": {"owner": "Kordex maintenance owner", "platforms": list(PLATFORMS), "kind": "signed host/operation/package/window approval"},
+    "faultInjectionApprovals": {"owner": "Kordex safety owner with affected infrastructure owners", "platforms": list(PLATFORMS), "kind": "scenario-specific bounded fault approval and restoration mechanism"},
+    "hostInventory": {"owner": "Kordex cluster administrator", "platforms": list(PLATFORMS), "kind": "approved host/machine-ID/Kubernetes-Node identity inventory"},
+    "evidenceCustody": {"owner": "Kordex evidence custodian", "platforms": list(PLATFORMS), "kind": "Kordex-controlled immutable evidence location and retention record"},
+    "executionWindow": {"owner": "Kordex maintenance owner", "platforms": list(PLATFORMS), "kind": "approved execution window with recovery owner and escalation contact"},
 }
 
 
@@ -132,13 +135,13 @@ def validate_manifest(manifest: dict) -> None:
     required = {"schemaVersion", "customerId", "projectId", "region", "zone", "labId", "fixtureOnly",
                 "canonicalMatrixSha256", "k3sVersion", "platformTargets", "residualRiskAcceptance", "inputs"}
     if set(manifest) != required or manifest.get("schemaVersion") != 1 or type(manifest.get("schemaVersion")) is not int:
-        raise QualificationError("customer input manifest schema is incomplete or unsupported")
+        raise QualificationError("M3 qualification input manifest schema is incomplete or unsupported")
     if (not isinstance(manifest.get("customerId"), str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:@/-]{2,127}", manifest["customerId"])
             or manifest.get("projectId") != PROJECT or manifest.get("region") != REGION or manifest.get("zone") != ZONE
             or manifest.get("labId") != LAB_ID or manifest.get("canonicalMatrixSha256") != MATRIX_SHA256
             or manifest.get("k3sVersion") != K3S_VERSION
             or type(manifest.get("fixtureOnly")) is not bool):
-        raise QualificationError("customer or designated project/region/zone binding is invalid")
+        raise QualificationError("qualification owner or designated project/region/zone binding is invalid")
     entries = manifest.get("inputs")
     if not isinstance(entries, dict) or set(entries) != set(INPUTS):
         missing = sorted(set(INPUTS) - set(entries or {})) if isinstance(entries, dict) else sorted(INPUTS)
@@ -259,7 +262,7 @@ def parse_time(value: object) -> dt.datetime:
 
 
 def inspect_reference(manifest_path: Path, input_id: str, item: dict | None, now: dt.datetime) -> dict:
-    contract = INPUTS.get(input_id, {"owner": "Customer residual-risk approver",
+    contract = INPUTS.get(input_id, {"owner": "Kordex residual-risk approver",
                                      "platforms": [input_id.split(":", 1)[-1]],
                                      "kind": "signed image create-time identity race acceptance artifact"})
     common = {"inputId": input_id, "owner": contract["owner"],
@@ -304,7 +307,7 @@ def load_input_report(path: Path, now: dt.datetime | None = None) -> dict:
     for platform, acceptance in sorted(manifest["residualRiskAcceptance"].items()):
         if acceptance is None:
             residual[platform] = {"status": "NOT_PROVIDED", "riskId": "GCE-BOOT-DISK-IMAGE-CREATE-TOCTOU",
-                                  "owner": "Customer infrastructure risk owner",
+                                  "owner": "Kordex infrastructure risk owner",
                                   "reason": "signed, image-scoped residual-risk acceptance is missing"}
             continue
         record = inspect_reference(path, f"residualRiskAcceptance:{platform}",
@@ -318,14 +321,14 @@ def load_input_report(path: Path, now: dt.datetime | None = None) -> dict:
         state = "INVALID" if "INVALID" in {record["status"], signature["status"]} else (
             "EXPIRED" if "EXPIRED" in {record["status"], signature["status"]} else "UNVERIFIED")
         residual[platform] = {"status": "BLOCKED" if manifest["fixtureOnly"] else state,
-                              "riskId": acceptance["riskId"], "owner": "Customer infrastructure risk owner",
+                              "riskId": acceptance["riskId"], "owner": "Kordex infrastructure risk owner",
                               "organization": acceptance["organization"], "individual": acceptance["individual"],
                               "acceptedAt": acceptance["acceptedAt"], "expiresAt": acceptance["expiresAt"],
                               "projectId": acceptance["projectId"], "labId": acceptance["labId"],
                               "platform": platform, "imageSelfLink": acceptance["imageSelfLink"],
                               "imageId": acceptance["imageId"], "signerIdentity": acceptance["signerIdentity"],
                               "signatureVerified": False,
-                              "reason": "record hashes match at most; customer-rooted signer and independent approval are not verified"}
+                              "reason": "record hashes match at most; lab-rooted signer and independent approval are not verified"}
     if manifest["fixtureOnly"]:
         for item in items:
             if item["status"] == "UNVERIFIED":
@@ -583,11 +586,11 @@ def run_stage(stage: str, *, inputs_path: Path | None = None, evidence_path: Pat
                   "a local tool prerequisite is unavailable" if result_status == "BLOCKED" else
                   "a local repository safety check failed")
         return stage_result(stage, result_status, reason,
-                            next_action="python3 scripts/m3_qualification.py inputs --manifest <customer-manifest.json>",
+                            next_action="python3 scripts/m3_qualification.py inputs --manifest /secure/m3/customer-inputs.json",
                             details={"checks": local, "externalChecksPerformed": False})
     if stage == "inputs":
         if inputs_path is None:
-            return stage_result(stage, "NOT_PROVIDED", "customer input manifest not supplied", next_action="create all version-1 input slots from docs/schemas/m3-customer-inputs-v1.json")
+            return stage_result(stage, "NOT_PROVIDED", "Kordex internal lab input manifest not supplied", next_action="create the actual version-1 lab input slots from docs/schemas/m3-customer-inputs-v1.json")
         try:
             result = load_input_report(inputs_path)
             pending = sum(x["status"] not in {"VERIFIED", "APPROVED"} for x in result["inputs"])
@@ -597,13 +600,13 @@ def run_stage(stage: str, *, inputs_path: Path | None = None, evidence_path: Pat
             return stage_result(stage, "INVALID", str(error), next_action="correct the manifest and rerun inputs")
     if stage == "qualification":
         if inputs_path is None:
-            return stage_result(stage, "BLOCKED", "customer manifest and signed residual image-race acceptance are required before qualification",
-                                next_action="customer infrastructure owner supplies the exact-image signed acceptance for Debian and RHEL")
+            return stage_result(stage, "BLOCKED", "Kordex lab manifest and signed residual image-race acceptance are required before qualification",
+                                next_action="Kordex infrastructure risk owner supplies the exact-image signed acceptance for Debian and RHEL")
         try:
             input_report = load_input_report(inputs_path)
             if input_report["fixtureOnly"]:
                 return stage_result(stage, "BLOCKED", "synthetic input fixture cannot authorize qualification",
-                                    next_action="supply real customer inputs; fixture evidence is never accepted")
+                                    next_action="supply genuine Kordex lab inputs; fixture evidence is never accepted")
             incomplete = [item["inputId"] for item in input_report["inputs"]
                           if item["status"] not in {"VERIFIED", "APPROVED"}]
             unverified_targets = [platform for platform, target in input_report["platformTargets"].items()
@@ -612,7 +615,7 @@ def run_stage(stage: str, *, inputs_path: Path | None = None, evidence_path: Pat
                 unverified_risk = [platform for platform, item in input_report["residualRiskAcceptances"].items()
                                    if item.get("status") != "APPROVED"]
                 return stage_result(stage, "BLOCKED",
-                                    "all customer artifacts, trust results, exact images, and platform approvals must be verified before qualification",
+                                    "all Kordex lab artifacts, trust results, exact images, and platform approvals must be verified before qualification",
                                     next_action="finish each input's domain-specific independent verifier and attach the approved exact Debian/RHEL image evidence",
                                     details={"unverifiedInputs": incomplete, "unverifiedPlatformTargets": unverified_targets,
                                              "unverifiedResidualRiskAcceptances": unverified_risk,
@@ -628,12 +631,12 @@ def run_stage(stage: str, *, inputs_path: Path | None = None, evidence_path: Pat
             unapproved = [platform for platform, result in risk.items() if result.get("status") != "APPROVED"]
             if unapproved:
                 return stage_result(stage, "BLOCKED", "image create-time identity race acceptance is missing or not independently verified for every selected platform",
-                                    next_action="root-trust authorized residual-risk approver signs the exact lab/image scope; verify against customer-rooted trust",
+                                    next_action="root-authorized Kordex residual-risk approver signs the exact lab/image scope; verify against the approved lab trust root",
                                     details={"residualRiskAcceptances": risk,
                                              "residualRiskDescription": "GCE boot-disk source image is resolved by mutable self-link/name; post-create sourceImage/sourceImageId checks detect, but do not eliminate, substitution before disk creation"})
         except (QualificationError, OSError, ValueError, TypeError) as error:
             return stage_result(stage, "BLOCKED", f"qualification input or residual-risk acceptance is invalid: {error}",
-                                next_action="repair the customer manifest and obtain independently verifiable acceptance")
+                                next_action="repair the Kordex lab manifest and obtain independently verifiable acceptance")
         if evidence_path is None:
             return stage_result(stage, "NOT_PROVIDED", "real-host evidence directory not supplied", next_action="after approved deployment and preflight, run one approved canonical matrix scenario at a time")
         try:
@@ -645,13 +648,13 @@ def run_stage(stage: str, *, inputs_path: Path | None = None, evidence_path: Pat
             verifier.verify_pinned_matrix(matrix_path)
             verified = verifier.verify_directory(matrix_path, evidence_path)
             return stage_result(stage, "UNVERIFIED", "structural evidence checks passed; no host-origin, trust, or reviewer acceptance is implied",
-                                next_action="run the customer-rooted provenance verifier after all 22 rows exist",
+                                next_action="run the lab-rooted provenance verifier after all 22 rows exist",
                                 details={"structuralRows": len(verified), "realHostQualified": False})
         except Exception as error:
             return stage_result(stage, "INVALID", f"structural qualification evidence rejected: {error}", next_action="repair evidence without replaying mutations")
     if stage == "trust":
-        return stage_result(stage, "BLOCKED", "customer root-signed trust configuration requires durable customer-backed monotonic state; no production backend selected/configured",
-                            next_action="security owner selects and deploys a durable CAS trust-state backend, then supplies its independently reviewed conformance report",
+        return stage_result(stage, "BLOCKED", "Kordex root-signed lab trust configuration requires durable monotonic state; no internal reference backend has been selected/configured",
+                            next_action="Kordex security/platform owners select and implement the internal CAS trust-state backend, then run its pinned adapter conformance and obtain separate review",
                             details={"dependencies": stage_dependencies(stage)})
     if stage == "cloud-review":
         return stage_result(stage, "BLOCKED", "live project, authenticated principal, IAM/API, quota, recovery and billing evidence has not been independently verified",
@@ -662,12 +665,12 @@ def run_stage(stage: str, *, inputs_path: Path | None = None, evidence_path: Pat
                             next_action="after all preceding approvals, use the guarded lab plan command and obtain independent review; do not apply from this controller",
                             details={"dependencies": stage_dependencies(stage)})
     if stage == "connectivity":
-        return stage_result(stage, "BLOCKED", "live customer private route, DNS, PKI and recovery path have not been exercised",
-                            next_action="network/PKI owner runs the existing connectivity diagnostic on the customer route and provides signed evidence",
+        return stage_result(stage, "BLOCKED", "live Kordex lab private route, DNS, PKI and recovery path have not been exercised",
+                            next_action="Kordex network/PKI owner runs the existing connectivity diagnostic on the approved lab route and provides signed evidence",
                             details={"dependencies": stage_dependencies(stage)})
     if stage == "evidence":
-        return stage_result(stage, "BLOCKED", "final evidence verification requires customer-rooted trust and a durable customer replay registry; not contacted",
-                            next_action="after package review, explicitly run scripts/verify-m3-evidence-provenance.py verify with customer-approved package inputs",
+        return stage_result(stage, "BLOCKED", "final evidence verification requires Kordex-rooted lab trust and a durable Kordex replay registry; neither is configured",
+                            next_action="after internal trust and replay services are configured, explicitly run scripts/verify-m3-evidence-provenance.py verify with the approved lab package inputs",
                             details={"dependencies": stage_dependencies(stage)})
     raise QualificationError("unknown M3 qualification stage")
 
@@ -699,8 +702,8 @@ def status_report(*, inputs_path: Path | None = None, evidence_path: Path | None
     target_by_platform = (manifest or {}).get("platformTargets", {})
     input_by_name = (manifest or {}).get("inputs", {})
     owners = {
-        "debian": "Customer Debian qualification operator and independent reviewer",
-        "rhel": "Customer RHEL qualification operator and independent reviewer",
+        "debian": "Kordex Debian qualification operator and independent reviewer",
+        "rhel": "Kordex RHEL qualification operator and independent reviewer",
     }
     rows = []
     for case in matrix["cases"]:
@@ -775,9 +778,10 @@ def status_report(*, inputs_path: Path | None = None, evidence_path: Path | None
                                     "hostMaintenance": "NONE", "faultInjection": "NONE"}}
 
 
-DEPENDENCY_CLASSES = {"repo-complete", "repo-incomplete", "customer-decision", "customer-artifact",
-                      "external-integration", "gcp-approval", "real-host-execution", "evidence-acceptance"}
-DEPENDENCY_STATUSES = {"IMPLEMENTED", "LOCALLY VERIFIED", "CUSTOMER VERIFIED", "LIVE DEPLOYED",
+DEPENDENCY_CLASSES = {"repo-complete", "repo-incomplete", "company-artifact", "company-capability",
+                      "company-decision", "company-operation", "company-approval", "independent-review",
+                      "real-host-execution", "evidence-acceptance"}
+DEPENDENCY_STATUSES = {"IMPLEMENTED", "LOCALLY VERIFIED", "CUSTOMER VERIFIED", "LAB VERIFIED", "LIVE DEPLOYED",
                        "REAL-HOST QUALIFIED", "NOT PROVIDED", "BLOCKED", "NOT RUN"}
 
 
@@ -791,7 +795,7 @@ def validate_dependency_graph(graph: dict) -> None:
     if not isinstance(dependencies, list) or not dependencies:
         raise QualificationError("M3 dependency graph must contain dependencies")
     ids = set()
-    required = {"id", "classification", "description", "owner", "requiredInputOrDecision",
+    required = {"id", "classification", "description", "owner", "thirdPartySources", "requiredInputOrDecision",
                 "consumingStage", "validationCommand", "acceptanceCondition", "failureBehavior",
                 "currentStatus", "nextAction"}
     for item in dependencies:
@@ -801,8 +805,11 @@ def validate_dependency_graph(graph: dict) -> None:
                 or item["id"] in ids or not isinstance(item["classification"], str)
                 or item["classification"] not in DEPENDENCY_CLASSES
                 or not isinstance(item["currentStatus"], str) or item["currentStatus"] not in DEPENDENCY_STATUSES
+                or not isinstance(item["thirdPartySources"], list)
+                or any(not isinstance(source, str) or not source.strip()
+                       for source in item["thirdPartySources"])
                 or any(not isinstance(item[field], str) or not item[field].strip()
-                       for field in required - {"id", "classification", "currentStatus"})):
+                       for field in required - {"id", "classification", "currentStatus", "thirdPartySources"})):
             raise QualificationError("M3 dependency graph entry is invalid or duplicated")
         ids.add(item["id"])
     edges = graph.get("edges")

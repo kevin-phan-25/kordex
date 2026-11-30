@@ -1,0 +1,112 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kordex-trust-state
+  labels:
+    app.kubernetes.io/name: kordex-trust-state
+    app.kubernetes.io/component: trust-state
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kordex-trust-state
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kordex-trust-state
+        app.kubernetes.io/component: trust-state
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: trust-state
+          image: kordex/trust-state:REPLACE_WITH_PINNED_DIGEST
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--listen=:8443"
+            - "--probe-listen=:8081"
+            - "--database-url-file=/var/run/kordex-trust-state/db/database-url"
+            - "--customer-id=REPLACE_WITH_CUSTOMER_ID"
+            - "--backend-identity=REPLACE_WITH_BACKEND_IDENTITY"
+            - "--allowed-namespaces=kordex-prod-trust"
+            - "--attestor-key-file=/var/run/kordex-trust-state/attestor/attestor.key.pem"
+            - "--production-root-pub-file=/var/run/kordex-trust-state/roots/qualification-root.pub.pem"
+            - "--tls-cert-file=/var/run/kordex-trust-state/tls/tls.crt"
+            - "--tls-key-file=/var/run/kordex-trust-state/tls/tls.key"
+            - "--client-ca-file=/var/run/kordex-trust-state/client-ca/ca.crt"
+            - "--allow-projected-secret-key"
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          ports:
+            - name: https
+              containerPort: 8443
+              protocol: TCP
+            - name: probe
+              containerPort: 8081
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: probe
+            periodSeconds: 10
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: probe
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: db-url
+              mountPath: /var/run/kordex-trust-state/db
+              readOnly: true
+            - name: attestor-key
+              mountPath: /var/run/kordex-trust-state/attestor
+              readOnly: true
+            - name: server-tls
+              mountPath: /var/run/kordex-trust-state/tls
+              readOnly: true
+            - name: client-ca
+              mountPath: /var/run/kordex-trust-state/client-ca
+              readOnly: true
+            - name: root-keys
+              mountPath: /var/run/kordex-trust-state/roots
+              readOnly: true
+      volumes:
+        - name: db-url
+          secret:
+            secretName: kordex-trust-state-db
+            defaultMode: 0440
+        - name: attestor-key
+          secret:
+            secretName: kordex-trust-state-attestor-key
+            defaultMode: 0440
+        - name: server-tls
+          secret:
+            secretName: kordex-trust-state-tls
+            defaultMode: 0440
+        - name: client-ca
+          secret:
+            secretName: kordex-trust-state-client-ca
+            defaultMode: 0444
+        - name: root-keys
+          configMap:
+            name: kordex-trust-state-roots
+            defaultMode: 0444

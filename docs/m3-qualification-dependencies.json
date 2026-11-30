@@ -1,17 +1,18 @@
 {
   "dependencies": [
     {
-      "acceptanceCondition": "The controller, manifest schema, matrix digest, and dependency graph validate; status continues to report M3 NOT COMPLETE until all external and real-host exit criteria pass.",
+      "acceptanceCondition": "The controller, manifest schema, matrix digest, and dependency graph validate; status continues to report M3 NOT COMPLETE until all required inputs and real-host exit criteria pass.",
       "classification": "repo-complete",
       "consumingStage": "inspect, inputs, status",
       "currentStatus": "LOCALLY VERIFIED",
-      "description": "The read-only stage controller, customer-input manifest validator, matrix status report, and dependency graph are implemented. Local test evidence is recorded separately from customer qualification.",
+      "description": "The read-only stage controller, 47-slot input manifest validator, matrix status report, and dependency graph are implemented. Local test evidence is recorded separately from real-host qualification.",
       "failureBehavior": "Malformed manifests, schema drift, matrix digest drift, and fixture input fail closed; no external action is invoked.",
       "id": "M3-REPO-CONTROLLER",
       "nextAction": "Run the local controller tests and inspect the machine-readable status report.",
       "owner": "Kordex maintainer",
       "requiredInputOrDecision": "No external input for local use; keep controller validation and local fixtures explicitly non-production.",
-      "validationCommand": "python3 -m unittest tests.infrastructure.test_m3_qualification_controller"
+      "validationCommand": "python3 -m unittest tests.infrastructure.test_m3_qualification_controller",
+      "thirdPartySources": []
     },
     {
       "acceptanceCondition": "The pinned Skopeo package source, signer, package identity, executable path, version, and digest pass the local inspect check on the operator environment.",
@@ -19,272 +20,323 @@
       "consumingStage": "inspect, inputs",
       "currentStatus": "LOCALLY VERIFIED",
       "description": "Pinned Skopeo acquisition, provenance verification, installation, and runtime inspection are implemented; the current local environment passes the pinned executable check.",
-      "failureBehavior": "A different local environment without the pinned Skopeo package remains blocked by the inspect stage; this repository status does not establish customer registry verification.",
+      "failureBehavior": "A different local environment without the pinned Skopeo package remains blocked by the inspect stage; this repository status does not establish Kordex private-registry verification.",
       "id": "M3-LOCAL-SKOPEO",
-      "nextAction": "No repository action remains; use the inspect stage on each operator environment and keep private registry verification gated on customer credentials and evidence.",
+      "nextAction": "No repository action remains; use the inspect stage on each operator environment and keep Kordex private-registry verification gated on Kordex credentials and actual registry evidence.",
       "owner": "Kordex operator/tooling owner",
-      "requiredInputOrDecision": "No customer input is needed for the current local environment; any new environment must verify the repository-pinned Skopeo package before inspection.",
-      "validationCommand": "command -v skopeo; then python3 scripts/m3_qualification.py inspect"
+      "requiredInputOrDecision": "No additional Kordex input is needed for the current local environment; any new operator environment must verify the repository-pinned Skopeo package before inspection.",
+      "validationCommand": "command -v skopeo; then python3 scripts/m3_qualification.py inspect",
+      "thirdPartySources": []
     },
     {
-      "acceptanceCondition": "The customer root signature verifies against independently sourced root material, and every required public trust identity is authorized, valid, non-revoked, role-bound, and delivered without private key material.",
-      "classification": "customer-artifact",
+      "acceptanceCondition": "The Kordex root signature verifies against independently sourced root material, and every required public trust identity is authorized, valid, non-revoked, role-bound, and delivered without private key material.",
+      "classification": "company-artifact",
       "consumingStage": "trust",
       "currentStatus": "NOT PROVIDED",
-      "description": "Customer-rooted trust configuration for maintenance, release, artifact, collector, reviewer, image-risk approver, and trust-state attestor roles has not been supplied or independently verified.",
+      "description": "Kordex-rooted trust configuration for maintenance, release, artifact, collector, reviewer, image-risk approver, and trust-state attestor roles has not been supplied or independently verified.",
       "failureBehavior": "Unsigned, expired, revoked, unknown, substituted, caller-asserted, or rolled-back trust remains BLOCKED.",
       "id": "M3-TRUST-ROOTS",
-      "nextAction": "Customer security custodian supplies the root-signed trust configuration and independently sourced root verification material.",
-      "owner": "Customer security and trust custodian",
+      "nextAction": "Kordex security custodian supplies the root-signed trust configuration and independently sourced root verification material.",
+      "owner": "Kordex lab security custodian and trust root authority (designation required)",
       "requiredInputOrDecision": "Provide the root-authorized public trust configuration, detached root signature, generation, key provenance, validity/revocation status, and identity-role inventory through the approved secure channel; never provide private keys.",
-      "validationCommand": "python3 scripts/m3_qualification.py trust --manifest <customer-manifest.json>"
+      "validationCommand": "python3 scripts/m3_qualification.py trust --manifest /secure/m3/customer-inputs.json",
+      "thirdPartySources": []
     },
     {
-      "acceptanceCondition": "The customer backend passes the existing conformance suite and independent review for durable reads, atomic compare-and-swap, monotonic generations, rollback/conflict rejection, restart durability, and lost-ack reconciliation.",
-      "classification": "external-integration",
+      "acceptanceCondition": "The Kordex backend passes the existing conformance suite and independent review for durable reads, atomic compare-and-swap, monotonic generations, rollback/conflict rejection, restart durability, and lost-ack reconciliation.",
+      "classification": "company-capability",
       "consumingStage": "trust",
       "currentStatus": "BLOCKED",
-      "description": "The monotonic trust-state client contract exists, but no customer-selected durable backend has passed independent conformance or been configured for production.",
+      "description": "The pinned adapter loader and conformance harness exist, but Kordex has not selected or supplied an internally operated reference adapter and durable backend implementation.",
       "failureBehavior": "Unavailable, stale, conflicting, non-durable, or unreviewed monotonic state prevents trust acceptance; no local fallback exists.",
       "id": "M3-TRUST-STATE-BACKEND",
-      "nextAction": "Customer platform owner selects the backend and runs the conformance suite against its isolated customer endpoint.",
-      "owner": "Customer security/platform team",
-      "requiredInputOrDecision": "Select and operate a customer-controlled durable atomic compare-and-swap backend; provide root-bound backend identity, namespace, attestor identity, and independently reviewed conformance report.",
-      "validationCommand": "Customer adapter invokes scripts/m3_trust_state_conformance.py:run_conformance in an isolated namespace; synthetic unit tests are not customer conformance."
+      "nextAction": "Kordex platform owner decides the backend/authentication design; the implementation owner then supplies the pinned adapter package and operates isolated conformance.",
+      "owner": "Kordex trust platform owner",
+      "requiredInputOrDecision": "Select the internal reference backend and persistence/authentication design; deliver the root-authorized bootstrap, pinned adapter distribution, protected installation evidence, actual backend conformance output, and separate reviewer approval.",
+      "validationCommand": "Kordex adapter invokes scripts/m3_trust_state_conformance.py:run_conformance in an isolated namespace; synthetic unit tests are not Kordex conformance.",
+      "thirdPartySources": []
     },
     {
-      "acceptanceCondition": "The customer replay registry passes its conformance suite and independent signed review for atomic unique claims, durable replay rejection, identity binding, and lost-ack handling.",
-      "classification": "external-integration",
+      "acceptanceCondition": "The Kordex replay registry passes its conformance suite and independent signed review for atomic unique claims, durable replay rejection, identity binding, and lost-ack handling.",
+      "classification": "company-capability",
       "consumingStage": "evidence",
       "currentStatus": "BLOCKED",
-      "description": "A production customer-controlled replay registry and independently verified atomic/durable conformance evidence are absent.",
+      "description": "The replay protocol and conformance harness exist, but the internal lab has no selected or operated durable replay-registry service and no service-side conformance evidence.",
       "failureBehavior": "Registry outage, ambiguous response, duplicate claim, lost acknowledgement, or local/mock-only behavior blocks acceptance.",
       "id": "M3-REPLAY-REGISTRY",
-      "nextAction": "Customer platform owner selects and deploys the replay registry, then obtains independent protocol conformance review.",
-      "owner": "Customer security/platform team",
-      "requiredInputOrDecision": "Select a durable customer replay registry that authenticates identities and atomically binds customer, project, run ID, nonce, matrix digest, trust generation, manifest digest, and state; provide signed conformance evidence and receipts.",
-      "validationCommand": "Customer adapter invokes scripts/m3_replay_registry_conformance.py:run_conformance against its isolated customer endpoint; retain the independent signed review."
+      "nextAction": "Kordex platform owner selects the durable replay-store implementation; the implementation owner deploys it in the approved lab boundary and runs independent conformance.",
+      "owner": "Kordex replay and evidence platform owner",
+      "requiredInputOrDecision": "Select and operate a Kordex-controlled durable replay registry with atomic authenticated claims and receipts; preserve service-side conformance evidence and independent reviewer acceptance.",
+      "validationCommand": "Kordex adapter invokes scripts/m3_replay_registry_conformance.py:run_conformance against its isolated Kordex endpoint; retain the independent signed review.",
+      "thirdPartySources": []
     },
     {
       "acceptanceCondition": "The root-authorized identity records verify with independently confirmed fingerprints, current validity and revocation state, required roles, and distinct operator/corroborator/attestor/reviewer identities.",
-      "classification": "customer-artifact",
+      "classification": "company-decision",
       "consumingStage": "trust, evidence",
       "currentStatus": "NOT PROVIDED",
       "description": "Authorized and distinct collector, reviewer, corroborator, trust-state attestor, and image-risk approver identities have not been supplied.",
       "failureBehavior": "Unknown, duplicate, expired, revoked, caller-selected, or same-person/key reviewer identities are rejected.",
       "id": "M3-IDENTITIES",
-      "nextAction": "Customer security custodian assigns distinct authorized identities and supplies their public verification records.",
-      "owner": "Customer security custodian and independent reviewer",
+      "nextAction": "Kordex security custodian assigns distinct authorized identities and supplies their public verification records.",
+      "owner": "Kordex security custodian; separate reviewer and signer designations required",
       "requiredInputOrDecision": "Root-authorized public keys and identity records with calculated fingerprints, roles, validity, revocation, and separation-of-duty evidence.",
-      "validationCommand": "python3 scripts/verify-m3-evidence-provenance.py verify --help"
+      "validationCommand": "python3 scripts/verify-m3-evidence-provenance.py verify --help",
+      "thirdPartySources": []
     },
     {
       "acceptanceCondition": "The signed owner approval and independent evidence bind the exact project, image self-link and numeric ID to Debian 13, the approved point release, linux/amd64, and the installed guest identity.",
-      "classification": "customer-artifact",
+      "classification": "company-artifact",
       "consumingStage": "inputs, cloud-review, plan-review, qualification",
       "currentStatus": "NOT PROVIDED",
       "description": "No exact approved Debian 13 point release image, immutable image ID, owner approval, and independent installed-release evidence is supplied.",
       "failureBehavior": "A family name, claimed release, digest, or image ID without independently verified owner/release evidence remains UNVERIFIED or BLOCKED.",
       "id": "M3-DEBIAN-IMAGE",
       "nextAction": "Debian image owner provides the exact approved image record and independent OS-release evidence.",
-      "owner": "Debian image owner and independent image reviewer",
+      "owner": "Kordex Debian qualification image owner; Debian/Google are source providers",
       "requiredInputOrDecision": "Exact Debian 13 release, amd64 image project/self-link/server image ID, signed image approval, and independent evidence proving the installed OS identity.",
-      "validationCommand": "python3 scripts/m3_qualification.py inputs --manifest <customer-manifest.json>"
+      "validationCommand": "python3 scripts/m3_qualification.py inputs --manifest /secure/m3/customer-inputs.json",
+      "thirdPartySources": [
+        "Google Cloud Debian image catalog",
+        "Debian Project release metadata"
+      ]
     },
     {
       "acceptanceCondition": "The signed owner approval, entitlement evidence, and independent review bind a genuine Red Hat-supported RHEL 9.8-or-later image ID to its exact minor release and linux/amd64 guest identity.",
-      "classification": "customer-artifact",
+      "classification": "company-artifact",
       "consumingStage": "inputs, cloud-review, plan-review, qualification",
       "currentStatus": "NOT PROVIDED",
       "description": "No exact approved genuine RHEL 9.8-or-later image, entitlement basis, image owner approval, or independent release evidence is supplied.",
       "failureBehavior": "RHEL below 9.8, derivatives, unverified images, or missing entitlement and owner approval remain blocked.",
       "id": "M3-RHEL-IMAGE",
       "nextAction": "RHEL owner selects an approved image and provides the exact release and subscription evidence.",
-      "owner": "RHEL image/subscription owner and independent image reviewer",
+      "owner": "Kordex RHEL qualification image and subscription owner; Red Hat/Google are providers",
       "requiredInputOrDecision": "Exact RHEL 9 minor release, amd64 image project/self-link/server image ID, subscription/entitlement evidence, signed approval, and independent genuine-RHEL identity evidence.",
-      "validationCommand": "python3 scripts/m3_qualification.py inputs --manifest <customer-manifest.json>"
+      "validationCommand": "python3 scripts/m3_qualification.py inputs --manifest /secure/m3/customer-inputs.json",
+      "thirdPartySources": [
+        "Google Cloud RHEL image catalog",
+        "Red Hat image and subscription services"
+      ]
     },
     {
       "acceptanceCondition": "For each selected required OS, signed repository metadata and policy-bound package artifacts pass preflight with exact hashes, architecture, baseline delta, private mirror, kernel expectation, and reboot policy.",
-      "classification": "customer-artifact",
+      "classification": "company-artifact",
       "consumingStage": "inputs, qualification",
       "currentStatus": "NOT PROVIDED",
       "description": "Approved immutable Debian and RHEL repositories, signing identities, exact package policies, package archives, and kernel/reboot expectations are absent.",
       "failureBehavior": "Missing, unsigned, mutable, mismatched, or no-op package changes block host qualification.",
       "id": "M3-PACKAGE-ARTIFACTS",
       "nextAction": "Repository owners deliver package metadata and artifacts; change approver binds the real package change and reboot policy.",
-      "owner": "Debian/RHEL repository owners and customer change approver",
+      "owner": "Kordex Debian and RHEL repository custodians and package approvers",
       "requiredInputOrDecision": "Signed Trixie APT and RHEL RPM metadata, pinned repository snapshots, baseline/target package versions and architectures, package digests, expected kernel, and reboot policy. Include per-platform m3_artifact_preflight.py inputs and deterministic reports; controller rechecks local freshness and policy binding but never treats an unsigned report hash as independent approval.",
-      "validationCommand": "python3 scripts/m3_artifact_preflight.py --inputs <customer-artifact-inputs.json> --report <artifact-preflight.json>"
+      "validationCommand": "python3 scripts/m3_artifact_preflight.py --inputs /secure/m3/customer-artifact-inputs.json --report /secure/m3/artifact-preflight.json",
+      "thirdPartySources": [
+        "Debian Project Trixie/security archives",
+        "Red Hat repositories or Google Cloud RHUI, as selected"
+      ]
     },
     {
-      "acceptanceCondition": "The exact approved K3s binary and system-image archive pass separate signature-domain verification against independent customer trust, with pinned version, architecture, digest, acquisition record, and private mappings.",
-      "classification": "customer-artifact",
+      "acceptanceCondition": "The exact approved K3s binary and system-image archive pass separate signature-domain verification against independent Kordex trust, with pinned version, architecture, digest, acquisition record, and private mappings.",
+      "classification": "company-artifact",
       "consumingStage": "inputs, qualification",
       "currentStatus": "NOT PROVIDED",
       "description": "Approved K3s v1.36.6+k3s1 binary and system-image archive, locks, signatures, acquisition records, and trust are absent.",
       "failureBehavior": "Missing or mismatched signature, lock, version, architecture, or digest blocks bootstrap; no public fallback is allowed.",
       "id": "M3-K3S-ARTIFACTS",
-      "nextAction": "K3s approver supplies the signed, customer-approved binary and image archive package.",
-      "owner": "K3s artifact approver",
-      "requiredInputOrDecision": "Customer-approved amd64 binary, signed binary lock, system-image archive, separately domain-signed image lock, trust bundle, and acquisition/approval record.",
-      "validationCommand": "cd api && GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local go run ./cmd/kordex-artifact-lock system-images verify --help"
+      "nextAction": "K3s approver supplies the signed, Kordex-approved binary and image archive package.",
+      "owner": "Kordex K3s artifact approver; SUSE/Rancher is release source",
+      "requiredInputOrDecision": "Kordex-approved amd64 binary, signed binary lock, system-image archive, separately domain-signed image lock, trust bundle, and acquisition/approval record.",
+      "validationCommand": "cd api && GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local go run ./cmd/kordex-artifact-lock system-images verify --help",
+      "thirdPartySources": [
+        "SUSE/Rancher K3s release distribution"
+      ]
     },
     {
       "acceptanceCondition": "The release bundle, six-image digest lock, tool-provenance lock, signatures, public keys, and signer allowlist pass their existing verifiers with independently confirmed signer identities.",
-      "classification": "customer-artifact",
+      "classification": "company-artifact",
       "consumingStage": "inputs, qualification",
       "currentStatus": "NOT PROVIDED",
       "description": "Signed Kordex release bundle, detached signature, image digest lock, tool provenance, and Helm signer allowlist have not been supplied.",
       "failureBehavior": "Missing trust, signature, image mapping, architecture, or digest leaves artifact preflight blocked.",
       "id": "M3-KORDEX-ARTIFACTS",
       "nextAction": "Release and build owners provide the approved signed release and provenance package.",
-      "owner": "Kordex release/build owners and customer security custodian",
+      "owner": "Kordex release engineering and build owners",
       "requiredInputOrDecision": "Release bundle and detached signature, six-image immutable digest lock, tool provenance lock/signature/public key, and approved Helm signer identities.",
-      "validationCommand": "bash scripts/verify-offline-bundle.sh <verified-release-bundle> <release-public-key>"
+      "validationCommand": "bash scripts/verify-offline-bundle.sh <verified-release-bundle> <release-public-key>",
+      "thirdPartySources": [
+        "Upstream base-image publishers identified by actual build provenance; exact sources not yet provided"
+      ]
     },
     {
       "acceptanceCondition": "The read-only registry verifier reports PASS for all eight K3s and six Kordex images at the approved digests and linux/amd64 through the approved private route, with no public fallback.",
-      "classification": "external-integration",
+      "classification": "company-operation",
       "consumingStage": "inputs, qualification",
       "currentStatus": "BLOCKED",
-      "description": "The customer registry has not been populated with the approved eight K3s and six Kordex images and destination digests have not been verified.",
+      "description": "The Kordex registry has not been populated with the approved eight K3s and six Kordex images and destination digests have not been verified.",
       "failureBehavior": "Local archive staging does not imply registry population; any missing or changed destination blocks bootstrap.",
       "id": "M3-PRIVATE-REGISTRY",
       "nextAction": "Registry administrator publishes approved images and supplies the read-only destination verification report.",
-      "owner": "Private registry administrator",
-      "requiredInputOrDecision": "Customer-operated ingestion using approved mappings, followed by a read-only digest/architecture report and non-secret destination configuration.",
-      "validationCommand": "python3 scripts/verify-private-registry.py --help"
+      "owner": "Kordex private registry operator",
+      "requiredInputOrDecision": "Kordex-operated ingestion using approved mappings, followed by a read-only digest/architecture report and non-secret destination configuration.",
+      "validationCommand": "python3 scripts/verify-private-registry.py --help",
+      "thirdPartySources": [
+        "Google Artifact Registry only if selected as the private registry service"
+      ]
     },
     {
-      "acceptanceCondition": "The customer manifest and reviewed configuration bind the approved project, region/zone, disposable label, one-server/two-worker topology, private-only networking, e2-medium profile, and budget policy.",
-      "classification": "customer-decision",
+      "acceptanceCondition": "The Kordex manifest and reviewed configuration bind the approved project, region/zone, disposable label, one-server/two-worker topology, private-only networking, e2-medium profile, and budget policy.",
+      "classification": "company-decision",
       "consumingStage": "inputs, cloud-review",
       "currentStatus": "NOT PROVIDED",
-      "description": "The currently tracked project, region, zone, lab identity, topology, and design still require explicit customer confirmation; they are not live-state proof.",
+      "description": "The currently tracked project, region, zone, lab identity, topology, and design still require explicit Kordex confirmation; they are not live-state proof.",
       "failureBehavior": "Unconfirmed or conflicting values block project review and planning.",
       "id": "M3-LAB-DESIGN",
       "nextAction": "GCP project owner confirms the intended disposable project and deployment location in an approved record.",
-      "owner": "Customer platform/GCP project owner",
+      "owner": "Kordex platform owner and GCP project owner",
       "requiredInputOrDecision": "Confirm project kordex-fleet-platform-515416, region us-east1, zone us-east1-b, disposable lab label, one server/two workers, private-only VMs, no NAT, and cost ceiling policy.",
-      "validationCommand": "python3 scripts/m3_qualification.py inputs --manifest <customer-manifest.json>"
+      "validationCommand": "python3 scripts/m3_qualification.py inputs --manifest /secure/m3/customer-inputs.json",
+      "thirdPartySources": [
+        "Google Cloud project/resource catalog facts"
+      ]
     },
     {
       "acceptanceCondition": "An approved read-only review independently confirms the exact project identity/designation, effective principals and IAM, enabled APIs, relevant inventory, quotas, private-network safety, and absence of conflicting resources.",
-      "classification": "gcp-approval",
+      "classification": "company-operation",
       "consumingStage": "cloud-review",
       "currentStatus": "BLOCKED",
       "description": "Actual authenticated provider principal, impersonation target, project identity, API/IAM review, quota, image availability, IAP/OS Login, and serial recovery have not been verified.",
       "failureBehavior": "Caller-asserted principal, missing approval, inadequate permissions, or recovery gap blocks planning.",
       "id": "M3-GCP-IDENTITY",
       "nextAction": "After Phase B inputs are verified, request APPROVE_M3_PROJECT_REVIEW kordex-fleet-platform-515416. This phrase authorizes project review only.",
-      "owner": "GCP identity, security, access, and project owners",
-      "requiredInputOrDecision": "Independently sourced live identity/project attestation and customer-approved API, IAM, quota, IAP/OS Login, and serial-console review evidence.",
-      "validationCommand": "Customer-authorized read-only project review after APPROVE_M3_PROJECT_REVIEW <project_id>; Phase A runs no cloud command."
+      "owner": "Kordex cloud identity, security, access, and project owners",
+      "requiredInputOrDecision": "Independently sourced live identity/project attestation and Kordex-approved API, IAM, quota, IAP/OS Login, and serial-console review evidence.",
+      "validationCommand": "Kordex-authorized read-only project review after APPROVE_M3_PROJECT_REVIEW <project_id>; Phase A runs no cloud command.",
+      "thirdPartySources": [
+        "Google Cloud IAM and API services"
+      ]
     },
     {
       "acceptanceCondition": "The billing owner provides current headroom evidence and an itemized 90-day maximum, including stopped-instance licensing and cleanup, that fits under $300 with the approved reserve.",
-      "classification": "gcp-approval",
+      "classification": "company-operation",
       "consumingStage": "cloud-review, plan-review",
       "currentStatus": "BLOCKED",
       "description": "Current pricing, billing headroom, resource duration, and total expected spend have not been verified; USD 300 is only the hard ceiling.",
       "failureBehavior": "Missing headroom, uncertain estimate, or ceiling breach prevents apply authorization.",
       "id": "M3-BILLING-COST",
       "nextAction": "Billing owner verifies current headroom and approves an itemized maximum estimate; project review does not authorize plan or apply.",
-      "owner": "GCP billing owner and customer budget approver",
+      "owner": "Kordex billing owner; Google Cloud supplies billing records and price inputs",
       "requiredInputOrDecision": "Current regional price inputs and itemized maximum estimate for three VMs/disks, snapshots, artifacts/registry, logs, transfer, DNS, recovery, taxes, and cleanup under USD 300.",
-      "validationCommand": "Customer billing owner records current region pricing, actual headroom, duration and teardown; no billing command is run in Phase A."
+      "validationCommand": "Kordex billing owner records current region pricing, actual headroom, duration and teardown; no billing command is run in Phase A.",
+      "thirdPartySources": [
+        "Google Cloud billing, Free Trial credit, and pricing records"
+      ]
     },
     {
       "acceptanceCondition": "The approved configuration and live checks establish private DNS/routes, relay and mirror reachability, valid certificate chains/SAN mappings, IAP-only administration, serial recovery, and no public VM ingress or fallback.",
-      "classification": "external-integration",
+      "classification": "company-operation",
       "consumingStage": "connectivity",
       "currentStatus": "BLOCKED",
-      "description": "Customer private route, DNS pinning, relay mTLS certificates/SAN mapping, firewall rules, mirrors, and independent recovery path are not deployed or verified.",
+      "description": "Kordex private route, DNS pinning, relay mTLS certificates/SAN mapping, firewall rules, mirrors, and independent recovery path are not deployed or verified.",
       "failureBehavior": "Local simulation or certificate inspection cannot satisfy live route verification; any identity/routing mismatch blocks.",
       "id": "M3-NETWORK-PKI",
-      "nextAction": "Customer network/PKI owners implement and document the approved private route; run connectivity only after its exact approval.",
-      "owner": "Customer network and PKI administrators",
+      "nextAction": "Kordex network/PKI owners implement and document the approved private route; run connectivity only after its exact approval.",
+      "owner": "Kordex network and PKI administrators",
       "requiredInputOrDecision": "Approved relay/private CIDRs and routes, private DNS records, trusted certificate chains and URI SAN mapping, TCP/18443 relay and TCP/443 mirror access, IAP/serial recovery evidence.",
-      "validationCommand": "/kordex-agent connectivity-check --allowed-cidr <approved-private-cidr>"
+      "validationCommand": "/kordex-agent connectivity-check --allowed-cidr <approved-private-cidr>",
+      "thirdPartySources": []
     },
     {
       "acceptanceCondition": "The guarded plan is independently reviewed against its exact digest, inputs, identity, project, images, topology, and cost; apply receives its separate exact authorization.",
-      "classification": "gcp-approval",
+      "classification": "company-approval",
       "consumingStage": "plan-review",
       "currentStatus": "BLOCKED",
       "description": "No current reviewed Terraform plan, separate apply authorization, or cost-approved plan record exists.",
       "failureBehavior": "Stale or changed plan, missing review, expired approval, or context drift prevents apply.",
       "id": "M3-PLAN-APPLY-AUTH",
       "nextAction": "After project review, request APPROVE_M3_PLAN kordex-fleet-platform-515416 for plan only; after independent review, separately request APPROVE_M3_APPLY kordex-fleet-platform-515416.",
-      "owner": "Independent deployment approver and separate apply approver",
+      "owner": "Independent Kordex plan reviewer and distinct apply approver",
       "requiredInputOrDecision": "Exact plan digest bound to reviewed inputs, principal, project, images, executable/context, and cost; separate explicit apply approval.",
-      "validationCommand": "python3 scripts/self_managed_lab.py plan --project-id <approved-project-id> <approved-input-arguments>"
+      "validationCommand": "python3 scripts/self_managed_lab.py plan --project-id <approved-project-id> <approved-input-arguments>",
+      "thirdPartySources": []
     },
     {
-      "acceptanceCondition": "The customer-rooted, current, unexpired risk approval binds the exact organization, project, lab, OS, image self-link and ID, rationale, and independently accepted reviewer decision.",
-      "classification": "customer-artifact",
+      "acceptanceCondition": "The Kordex-rooted, current, unexpired risk approval binds the exact organization, project, lab, OS, image self-link and ID, rationale, and independently accepted reviewer decision.",
+      "classification": "company-approval",
       "consumingStage": "qualification",
       "currentStatus": "NOT PROVIDED",
-      "description": "The residual Compute Engine boot-disk image create-time TOCTOU risk has not been accepted by an independently authorized customer approver for each exact image.",
+      "description": "The residual Compute Engine boot-disk image create-time TOCTOU risk has not been accepted by an independently authorized Kordex approver for each exact image.",
       "failureBehavior": "Missing, invalid, expired, unsigned, caller-asserted, or wrong-image risk acceptance keeps qualification BLOCKED.",
       "id": "M3-IMAGE-RISK-ACCEPTANCE",
-      "nextAction": "Customer risk owner signs and obtains independent review of the exact image-scoped residual-risk record after trust is configured.",
-      "owner": "Customer infrastructure risk owner and independent security reviewer",
+      "nextAction": "Kordex risk owner signs and obtains independent review of the exact image-scoped residual-risk record after trust is configured.",
+      "owner": "Kordex infrastructure risk owner and independent security reviewer",
       "requiredInputOrDecision": "Root-signed exact-scope approval for organization/person/project/lab/platform/image self-link/image ID, timestamp, expiry, rationale, signature, and independent trust verification.",
-      "validationCommand": "python3 scripts/m3_qualification.py qualification --manifest <customer-manifest.json>"
+      "validationCommand": "python3 scripts/m3_qualification.py qualification --manifest /secure/m3/customer-inputs.json",
+      "thirdPartySources": [
+        "Google Cloud Compute Engine image/boot-disk identity semantics"
+      ]
     },
     {
       "acceptanceCondition": "Post-apply verification confirms exactly three expected VMs and boot disks in the approved project/zone, with matching source image IDs, roles, machine IDs, OS releases, architecture, and K3s node identities.",
-      "classification": "gcp-approval",
+      "classification": "independent-review",
       "consumingStage": "plan-review, qualification",
       "currentStatus": "NOT RUN",
       "description": "No lab has been deployed and post-create VM boot-disk source image, image ID, installed release, architecture, machine ID, and node-role evidence does not exist.",
       "failureBehavior": "Any missing or mismatched image/host identity blocks qualification and preserves the lab for investigation.",
       "id": "M3-POSTCREATE-IDENTITY",
       "nextAction": "Do not deploy in Phase A; perform the separately approved post-create identity check only after approved apply.",
-      "owner": "Customer infrastructure operator and independent lab reviewer",
+      "owner": "Kordex infrastructure operator and separate independent lab reviewer",
       "requiredInputOrDecision": "After separately approved deployment, identity evidence for every lab VM including sourceImage/sourceImageId and independently measured OS/machine/Node identity.",
-      "validationCommand": "python3 scripts/self_managed_lab.py apply --project-id <approved-project-id> <approved-input-arguments> (guarded apply; not authorized in Phase A)"
+      "validationCommand": "python3 scripts/self_managed_lab.py apply --project-id <approved-project-id> <approved-input-arguments> (guarded apply; not authorized in Phase A)",
+      "thirdPartySources": [
+        "Google Cloud Compute Engine source-image records",
+        "Debian Project and Red Hat guest-release identity sources"
+      ]
     },
     {
       "acceptanceCondition": "The approved live connectivity test verifies authenticated private management/relay/mirror paths and independently demonstrates IAP/serial recovery without public ingress or fallback.",
-      "classification": "external-integration",
+      "classification": "company-operation",
       "consumingStage": "connectivity",
       "currentStatus": "NOT RUN",
-      "description": "Live relay-to-workstation API and lab-agent mTLS connectivity, retry/recovery, IAP/OS Login, and serial-console paths have not been tested in the customer network.",
+      "description": "Live relay-to-workstation API and lab-agent mTLS connectivity, retry/recovery, IAP/OS Login, and serial-console paths have not been tested in the Kordex network.",
       "failureBehavior": "Loopback, mock, or synthetic cert tests remain local-only; live path failures block preflight.",
       "id": "M3-CONNECTIVITY-RECOVERY",
       "nextAction": "After deployment and network approval, request APPROVE_M3_CONNECTIVITY_TEST for a live route test only.",
-      "owner": "Customer network operator and Kordex operator",
+      "owner": "Kordex network operator and lab operator",
       "requiredInputOrDecision": "Approved private route evidence, live endpoint/certificate/mapping/request evidence, and independent recovery-path verification.",
-      "validationCommand": "/kordex-agent connectivity-check --allowed-cidr <approved-private-cidr>"
+      "validationCommand": "/kordex-agent connectivity-check --allowed-cidr <approved-private-cidr>",
+      "thirdPartySources": [
+        "Google Cloud IAP, OS Login, networking, and serial-console services"
+      ]
     },
     {
       "acceptanceCondition": "The existing read-only preflight passes for the approved three-node baseline, exact host/image identities, artifacts, trust, network, peer/workload health, recovery controls, and target confirmation.",
-      "classification": "real-host-execution",
+      "classification": "company-operation",
       "consumingStage": "qualification",
       "currentStatus": "NOT RUN",
       "description": "No per-platform live preflight has verified exact host, machine/Node identity, artifact locks, health, recovery, replay protection, and lab-only execution gate.",
       "failureBehavior": "Any missing/expired prerequisite or unsafe target blocks; preflight must not mutate hosts.",
       "id": "M3-QUAL-PREFLIGHT",
       "nextAction": "After connectivity, request APPROVE_M3_PREFLIGHT for read-only preflight only.",
-      "owner": "Customer lab operator and safety owner",
+      "owner": "Kordex lab operator and safety owner",
       "requiredInputOrDecision": "Approved disposable Debian 13 and RHEL 9.8+ hosts, complete trusted artifacts, recovery readiness, image risk acceptance, and exact target confirmations.",
-      "validationCommand": "python3 scripts/self_managed_lab.py preflight --evidence <preflight-evidence.json>"
+      "validationCommand": "python3 scripts/self_managed_lab.py preflight --evidence <preflight-evidence.json>",
+      "thirdPartySources": []
     },
     {
       "acceptanceCondition": "Every scenario-specific fault has an approved target, bounded mechanism and duration, abort criteria, restoration procedure, independent restoration check, and named approvers.",
-      "classification": "customer-decision",
+      "classification": "company-decision",
       "consumingStage": "qualification",
       "currentStatus": "NOT PROVIDED",
-      "description": "Customer-approved bounded injection and restoration mechanisms for seven manual failure scenarios are not supplied or tested.",
+      "description": "Kordex-approved bounded injection and restoration mechanisms for seven manual failure scenarios are not supplied or tested.",
       "failureBehavior": "Unbounded shutdown, network change, reboot suppression, or untested restoration keeps that row BLOCKED/NOT RUN.",
       "id": "M3-FAULT-MECHANISMS",
-      "nextAction": "Customer safety owner approves a bounded mechanism for each case; then request APPROVE_M3_FAULT_INJECT <scenario_id> <os_id> separately.",
-      "owner": "Customer safety owner and infrastructure/network/package owners",
+      "nextAction": "Kordex safety owner approves a bounded mechanism for each case; then request APPROVE_M3_FAULT_INJECT <scenario_id> <os_id> separately.",
+      "owner": "Kordex safety owner with infrastructure, network, and package owners",
       "requiredInputOrDecision": "Per-scenario target allowlist, exact mechanism, maximum duration, restoration timeout/action, independent restoration check, abort criteria, and named approvers.",
-      "validationCommand": "See docs/m3-manual-failure-procedures.md; per-scenario mechanism and restoration must be customer-approved."
+      "validationCommand": "See docs/m3-manual-failure-procedures.md; per-scenario mechanism and restoration must be Kordex-approved.",
+      "thirdPartySources": [
+        "Google Cloud Compute/Network APIs only for approved lab fault mechanisms"
+      ]
     },
     {
       "acceptanceCondition": "Each of the 22 distinct OS/scenario rows has genuine host execution, durable operation identity, verified recovery and baseline restoration, fresh signed evidence, and no unresolved failure or fence.",
@@ -295,22 +347,28 @@
       "failureBehavior": "No row can inherit another row's operation or evidence; uncertain mutation retains its safety fence and remains FAIL/NOT RUN.",
       "id": "M3-22-REAL-HOST-ROWS",
       "nextAction": "After preflight, request APPROVE_M3_EXECUTE <scenario_id> <os_id> for each row separately; no approval is implied across OSes or scenarios.",
-      "owner": "Customer maintenance operator and independent safety observer",
+      "owner": "Kordex maintenance operator and separate independent safety observer",
       "requiredInputOrDecision": "Eleven separately approved scenarios on each OS, unique host/operation identity, baseline restoration after every case, and genuine signed evidence.",
-      "validationCommand": "python3 scripts/self_managed_lab.py execute --help (each case requires a separate exact approval)"
+      "validationCommand": "python3 scripts/self_managed_lab.py execute --help (each case requires a separate exact approval)",
+      "thirdPartySources": [
+        "Debian Project release identity",
+        "Red Hat RHEL release identity",
+        "SUSE/Rancher K3s release identity"
+      ]
     },
     {
       "acceptanceCondition": "All 22 evidence packages pass signature, freshness, identity, integrity, replay, recovery, and baseline checks and have separate acceptance from an authorized independent reviewer.",
       "classification": "evidence-acceptance",
       "consumingStage": "evidence",
       "currentStatus": "NOT RUN",
-      "description": "No complete set of 22 fresh, customer-corroborated, signed, non-replayed evidence rows has been independently accepted.",
+      "description": "No complete set of 22 fresh, Kordex-corroborated, signed, non-replayed evidence rows has been independently accepted.",
       "failureBehavior": "Any missing, synthetic, stale, duplicate, unsigned, misbound, or unreplayed evidence prevents row PASS and M3 acceptance.",
       "id": "M3-EVIDENCE-ACCEPTANCE",
       "nextAction": "After evidence verification, request APPROVE_M3_EVIDENCE_ACCEPT <scenario_id> <os_id> for each row separately.",
-      "owner": "Customer evidence custodian, distinct corroborator, independent reviewer",
-      "requiredInputOrDecision": "All host records, hashes, collector signatures, customer-origin corroboration, reviewer decisions, durable replay receipts, and restoration evidence in customer custody.",
-      "validationCommand": "python3 scripts/verify-m3-evidence-provenance.py verify --help"
+      "owner": "Kordex evidence custodian, distinct corroborator, and independent reviewer",
+      "requiredInputOrDecision": "All host records, hashes, collector signatures, Kordex-origin corroboration, reviewer decisions, durable replay receipts, and restoration evidence in Kordex custody.",
+      "validationCommand": "python3 scripts/verify-m3-evidence-provenance.py verify --help",
+      "thirdPartySources": []
     },
     {
       "acceptanceCondition": "All official M3 exit criteria and 22 independent row acceptances are verified, the final independent review is recorded, and the exact final signoff authorization is present.",
@@ -321,9 +379,10 @@
       "failureBehavior": "Any row other than independently accepted PASS forces overall M3 NOT COMPLETE.",
       "id": "M3-FINAL-SIGNOFF",
       "nextAction": "Only after all 22 rows independently pass, request APPROVE_M3_SIGNOFF.",
-      "owner": "Customer M3 authority and independent security reviewer",
+      "owner": "Kordex M3 authority and independent security reviewer",
       "requiredInputOrDecision": "All 22 accepted rows, verified restoration/no unresolved fences, trust/replay/image-risk approvals, and final independent review.",
-      "validationCommand": "python3 scripts/m3_qualification.py status"
+      "validationCommand": "python3 scripts/m3_qualification.py status",
+      "thirdPartySources": []
     }
   ],
   "edges": [

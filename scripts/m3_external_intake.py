@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only intake inventory for the 47 M3 external delivery slots.
+"""Read-only intake inventory for the 47 M3 qualification input slots.
 
 This command verifies receipt integrity only. It never verifies signatures,
 approves an input, invokes a domain verifier, or advances qualification.
@@ -299,7 +299,7 @@ def write_report(path: Path, report: dict) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inputs", type=Path, required=True,
-                        help="customer-owned 47-slot inputs manifest; payloads stay in place")
+                        help="Kordex-controlled 47-slot qualification manifest; payloads stay in place")
     parser.add_argument("--report", type=Path, required=True,
                         help="new private report path; an existing report is never overwritten")
     args = parser.parse_args(argv)
