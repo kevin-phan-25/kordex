@@ -20,6 +20,7 @@ import threading
 from urllib.parse import urlsplit
 
 PROTOCOL_VERSION = "kordex-m3-trust-state-v2"
+OPERATION_PROTOCOL_VERSION = "kordex-m3-trust-state-operation-v1"
 CONFORMANCE_PREFIX = "kordex-conformance-"
 MAX_CONFIG_BYTES = 64 * 1024
 MAX_RESPONSE_BYTES = 256 * 1024
@@ -331,7 +332,7 @@ class HTTPSTrustStateTransport:
             "Content-Type": "application/json",
             "Accept": "application/json",
             "Connection": "close",
-            "User-Agent": "kordex-m3-trust-state-adapter/1.0.0",
+            "User-Agent": "kordex-m3-trust-state-adapter/1.1.0",
         }
         if self._runtime_config.bearer_token is not None:
             headers["Authorization"] = f"Bearer {self._runtime_config.bearer_token}"
@@ -400,6 +401,29 @@ class HTTPSTrustStateTransport:
         ):
             raise AdapterError("compare_and_swap request does not match transport binding")
         return self._post_json("/v2/trust-state/cas", request)
+
+    def resolve_operation(
+        self, operation_id: str, operation_sha256: str, request_id: str
+    ) -> dict[str, object]:
+        """Resolve one stable CAS operation using a fresh transport challenge."""
+        if not isinstance(operation_id, str) or not IDENTITY_RE.fullmatch(operation_id):
+            raise AdapterError("operation_id is malformed")
+        if not isinstance(operation_sha256, str) or not SHA256_RE.fullmatch(operation_sha256):
+            raise AdapterError("operation_sha256 is malformed")
+        if not isinstance(request_id, str) or not SHA256_RE.fullmatch(request_id):
+            raise AdapterError("request_id is malformed")
+        request = {
+            "schemaVersion": 1,
+            "protocolVersion": OPERATION_PROTOCOL_VERSION,
+            "action": "resolve-operation",
+            "customerId": self._customer_id,
+            "backendIdentity": self._backend_identity,
+            "namespace": self._namespace,
+            "operationId": operation_id,
+            "operationSha256": operation_sha256,
+            "requestId": request_id,
+        }
+        return self._post_json("/v1/trust-state/operation-result", request)
 
 
 class ConformanceTrustStateTransport(HTTPSTrustStateTransport):

@@ -209,11 +209,21 @@ def run_conformance(*, transport_factory, customer_id: str, backend_identity: st
             conflicting_raw, conflicting_signature, conformance_root_public_key)
     except trust_state.customer_trust.TrustError as error:
         raise ConformanceError("same-sequence conflict candidate is not root-authorized") from error
-    conflicting_transition = hashlib.sha256(trust_state.canonical_json({
-        "protocolVersion": trust_state.PROTOCOL_VERSION, "customerId": customer_id,
-        "backendIdentity": backend_identity, "namespace": namespace,
-        "targetSequence": 2, "targetDigest": conflicting_digest,
-    })).hexdigest()[:32]
+    conflicting_operation_seed = {
+        "protocolVersion": trust_state.OPERATION_PROTOCOL_VERSION,
+        "backendIdentity": backend_identity,
+        "customerId": customer_id,
+        "expectedConfigurationSha256": second_digest,
+        "expectedSequence": 2,
+        "namespace": namespace,
+        "newConfigurationSha256": conflicting_digest,
+        "newSequence": 2,
+        "rootFingerprint": trust_state.customer_trust.fingerprint(conformance_root_public_key),
+        "rootSignatureSha256": hashlib.sha256(conflicting_signature).hexdigest(),
+    }
+    conflicting_transition = hashlib.sha256(
+        trust_state.canonical_json(conflicting_operation_seed)
+    ).hexdigest()[:32]
     conflict_request = {
         "schemaVersion": 1, "protocolVersion": trust_state.PROTOCOL_VERSION,
         "action": "compare-and-swap", "customerId": customer_id,
@@ -238,16 +248,75 @@ def run_conformance(*, transport_factory, customer_id: str, backend_identity: st
     if unchanged["sequence"] != 2 or unchanged["configurationSha256"] != second_digest:
         raise ConformanceError("same-sequence/different-digest CAS changed durable trust state")
 
-    # The adapter must expose a one-shot lost-ack injection in its isolated
-    # test namespace. Do not infer production durability from a local mock.
-    _, transport = client()
+    # Commit operation A but deliberately drop its transport acknowledgement.
+    # Advance operation B before resolving A so the suite proves the result is
+    # historical and exact, rather than inferred from the current head.
+    lost_ack_client, transport = client()
     lose_ack = getattr(transport, "lose_next_ack", None)
     if not callable(lose_ack):
         raise ConformanceError("adapter lacks isolated lost-ack injection required by the contract")
     lose_ack()
     generation_three = candidate(3, secrets.token_hex(32))
-    recovered, _ = client()
-    advance(recovered, generation_three)
+    generation_three_raw = trust_state.customer_trust.canonical_json(generation_three)
+    generation_three_signature = sign_conformance_configuration(generation_three)
+    if not isinstance(generation_three_signature, bytes):
+        raise ConformanceError("conformance root signer must return detached signature bytes")
+    try:
+        trust_state.customer_trust.verify_signature(
+            generation_three_raw, generation_three_signature, conformance_root_public_key)
+    except trust_state.customer_trust.TrustError as error:
+        raise ConformanceError("lost-ack candidate is not signed by the isolated conformance root") from error
+    generation_three_digest = hashlib.sha256(generation_three_raw).hexdigest()
+    generation_three_signature_sha = hashlib.sha256(generation_three_signature).hexdigest()
+    operation_seed = {
+        "protocolVersion": trust_state.OPERATION_PROTOCOL_VERSION,
+        "backendIdentity": backend_identity,
+        "customerId": customer_id,
+        "expectedConfigurationSha256": second_digest,
+        "expectedSequence": 2,
+        "namespace": namespace,
+        "newConfigurationSha256": generation_three_digest,
+        "newSequence": 3,
+        "rootFingerprint": trust_state.customer_trust.fingerprint(conformance_root_public_key),
+        "rootSignatureSha256": generation_three_signature_sha,
+    }
+    operation_id = hashlib.sha256(trust_state.canonical_json(operation_seed)).hexdigest()[:32]
+    operation_payload = {key: value for key, value in operation_seed.items() if key != "protocolVersion"}
+    operation_payload["operationId"] = operation_id
+    operation_sha256 = hashlib.sha256(trust_state.canonical_json(operation_payload)).hexdigest()
+    lost_ack_request_id = secrets.token_hex(32)
+    lost_ack_request = {
+        "schemaVersion": 1, "protocolVersion": trust_state.PROTOCOL_VERSION,
+        "action": "compare-and-swap", "customerId": customer_id,
+        "backendIdentity": backend_identity, "namespace": namespace,
+        "transitionId": operation_id, "requestId": lost_ack_request_id,
+        "expectedSequence": 2, "expectedConfigurationSha256": second_digest,
+        "newSequence": 3, "newConfigurationSha256": generation_three_digest,
+        "configuration": generation_three,
+        "rootFingerprint": operation_seed["rootFingerprint"],
+        "rootSignatureSha256": generation_three_signature_sha,
+        "rootSignature": generation_three_signature.hex(),
+    }
+    try:
+        transport.compare_and_swap(lost_ack_request)
+    except Exception:
+        # The adapter's isolated one-shot hook may only raise after the
+        # backend durably commits; prove that below through a fresh receipt.
+        pass
+    else:
+        raise ConformanceError("isolated lost-ack hook did not drop operation A's acknowledgement")
+
+    generation_four = candidate(4, secrets.token_hex(32))
+    advanced_by_b = advance(client()[0], generation_four)
+    if advanced_by_b.get("sequence") != 4:
+        raise ConformanceError("operation B did not commit after operation A lost its acknowledgement")
+    resolved_a = lost_ack_client._resolve_operation(operation_id, operation_sha256)
+    if (resolved_a.get("outcome") != "committed" or resolved_a.get("targetSequence") != 3
+            or resolved_a.get("targetConfigurationSha256") != generation_three_digest
+            or resolved_a.get("resultSequence") != 3
+            or resolved_a.get("resultConfigurationSha256") != generation_three_digest
+            or resolved_a.get("originalRequestId") != lost_ack_request_id):
+        raise ConformanceError("operation A did not resolve to its exact historical commit after B advanced")
 
     # An invalid expected version must be an authenticated conflict and must
     # leave the durable generation unchanged.
@@ -256,9 +325,13 @@ def run_conformance(*, transport_factory, customer_id: str, backend_identity: st
     rejected_raw = trust_state.customer_trust.canonical_json(rejected_document)
     rejected_signature = sign_conformance_configuration(rejected_document)
     rejected_transition = hashlib.sha256(trust_state.canonical_json({
-        "protocolVersion": trust_state.PROTOCOL_VERSION, "customerId": customer_id,
-        "backendIdentity": backend_identity, "namespace": namespace,
-        "targetSequence": 2, "targetDigest": second_digest,
+        "protocolVersion": trust_state.OPERATION_PROTOCOL_VERSION,
+        "backendIdentity": backend_identity, "customerId": customer_id,
+        "expectedConfigurationSha256": trust_state.EMPTY_DIGEST, "expectedSequence": 0,
+        "namespace": namespace, "newConfigurationSha256": second_digest,
+        "newSequence": 2,
+        "rootFingerprint": trust_state.customer_trust.fingerprint(conformance_root_public_key),
+        "rootSignatureSha256": hashlib.sha256(rejected_signature).hexdigest(),
     })).hexdigest()[:32]
     rejected_request = {"schemaVersion": 1, "protocolVersion": trust_state.PROTOCOL_VERSION,
                         "action": "compare-and-swap", "customerId": customer_id,
@@ -286,15 +359,27 @@ def run_conformance(*, transport_factory, customer_id: str, backend_identity: st
                   "configuration-digest-mismatch",
                   "backend-unavailable-fail-closed", "stale-generation-rollback-rejected",
                   "corrupt-receipt-fail-closed",
-                  "unauthorized-stale-cas-conflict", "lost-ack-reconciliation", "signed-audit-receipts"]
+                  "unauthorized-stale-cas-conflict",
+                  "lost-ack-historical-operation-resolution-after-later-generation", "signed-audit-receipts"]
     audit_events = [event for current in clients_used for event in current.audit_events]
     audit_ids = [event["auditId"] for event in audit_events]
+    base_audit_fields = {"action", "backendIdentity", "customerId", "namespace", "transitionId", "sequence",
+                         "requestId", "configurationSha256", "auditId", "observedAt", "recordedAt",
+                         "attestationFingerprint", "rootFingerprint", "rootSignatureSha256"}
+    operation_audit_fields = {"operationId", "operationSha256", "outcome"}
     if (not audit_events or len(audit_ids) != len(set(audit_ids))
-            or any(set(event) != {"action", "backendIdentity", "customerId", "namespace", "transitionId", "requestId",
-                                  "sequence", "configurationSha256", "auditId", "observedAt", "recordedAt",
-                                  "attestationFingerprint", "rootFingerprint", "rootSignatureSha256"}
-                   for event in audit_events)):
+            or any(set(event) not in (base_audit_fields, base_audit_fields | operation_audit_fields)
+                   for event in audit_events)
+            or any((event["action"] == "resolve-operation") != ("operationId" in event)
+                   for event in audit_events)
+            or any(event.get("operationId") != event.get("transitionId")
+                   or not re.fullmatch(r"[a-f0-9]{64}", event.get("operationSha256", ""))
+                   or event.get("outcome") not in {"committed", "rejected"}
+                   for event in audit_events if "operationId" in event)):
         raise ConformanceError("signed trust-state audit events are missing, duplicated, or incomplete")
+    if not any(event.get("action") == "resolve-operation" and event.get("outcome") == "committed"
+               for event in audit_events):
+        raise ConformanceError("lost acknowledgement was not resolved with a signed historical operation receipt")
     result_document = {"passedTests": test_names, "trustPolicyTests": policy_tests,
                        "namespace": namespace,
                        "auditEvents": audit_events,

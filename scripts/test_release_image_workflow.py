@@ -32,7 +32,7 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         self.assertIn("  workflow_dispatch:\n", self.workflow)
         self.assertIn("      publish_images:\n", self.workflow)
         self.assertIn(
-            "        description: Explicitly authorize publishing six M3 images plus supplemental agent-relay\n",
+            "        description: Explicitly authorize publishing six M3 images, supplemental agent-relay, and the supporting trust-state service\n",
             self.workflow,
         )
         self.assertIn("        type: boolean\n", self.workflow)
@@ -57,11 +57,23 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
             "helm",
             "kustomize",
             "kind-registration",
+            "trust-state-postgres-integration",
         )
         needs = self.release.split("    runs-on:", maxsplit=1)[0]
         for job in required:
             with self.subTest(job=job):
                 self.assertRegex(needs, rf"(?m)^      - {re.escape(job)}$")
+
+    def test_required_postgres_trust_state_integration_gate_cannot_skip(self) -> None:
+        integration = self.workflow.split("  trust-state-postgres-integration:\n", maxsplit=1)[1]
+        integration = integration.split("\n  container:\n", maxsplit=1)[0]
+        self.assertIn("name: Trust-state PostgreSQL integration (required)", integration)
+        self.assertIn("image: postgres:17-alpine", integration)
+        self.assertIn("KORDEX_TEST_DATABASE_URL:", integration)
+        self.assertIn("go test -C control-plane -json -race -count=1", integration)
+        self.assertIn('required = "TestPostgresEndToEndProtocolV2"', integration)
+        self.assertIn("tests.infrastructure.test_m3_reference_trust_state_e2e", integration)
+        self.assertIn("grep -q 'test_installed_wheel_conformance_and_production_flow_against_real_go_and_postgres .* ok'", integration)
 
     def test_release_scans_and_attests_the_candidate_digest_before_tagging(self) -> None:
         digest_ref = "${{ env.IMAGE }}@${{ steps.build.outputs.digest }}"
@@ -73,7 +85,7 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         self.assertIn('docker buildx imagetools create \\\n', self.release)
         self.assertIn("published version tag does not resolve to the scanned and signed manifest digest", self.release)
         self.assertGreaterEqual(self.release.count("could not safely determine"), 2)
-        self.assertIn("component: [control-plane, agent, operator, dashboard, ansible-ee, postgres, agent-relay]", self.release)
+        self.assertIn("component: [control-plane, agent, operator, dashboard, ansible-ee, postgres, agent-relay, trust-state]", self.release)
         self.assertIn("integrations/Containerfile.agent-relay", self.release)
         self.assertIn("integrations/ansible-ee/Containerfile", self.release)
         self.assertIn("integrations/postgres/Containerfile", self.release)
@@ -141,17 +153,34 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         self.assertIsNotNone(matrix)
         components = set(matrix.group(1).replace(" ", "").split(","))
         self.assertTrue(required.issubset(components))
-        self.assertEqual(components - required, {"agent-relay"})
+        self.assertEqual(components - required, {"agent-relay", "trust-state"})
 
     def test_ci_container_job_builds_each_locked_component_with_its_real_context(self) -> None:
         container = self.workflow.split("  container:\n", maxsplit=1)[1].split("\n  dashboard:", maxsplit=1)[0]
-        self.assertIn("component: [control-plane, agent, operator, dashboard, ansible-ee, postgres, agent-relay]", container)
+        self.assertIn("component: [control-plane, agent, operator, dashboard, ansible-ee, postgres, agent-relay, trust-state]", container)
         self.assertIn("scripts/prepare-release-image-build-args.sh", container)
         self.assertIn("vars.KORDEX_ANSIBLE_EE_BASE", container)
         self.assertIn("vars.KORDEX_POSTGRES_BASE", container)
         self.assertIn("ansible-ee) file=integrations/ansible-ee/Containerfile; context=integrations/ansible-ee", container)
         self.assertIn("postgres) file=integrations/postgres/Containerfile; context=integrations/postgres", container)
+        self.assertIn("control-plane/Dockerfile.trust-state", container)
         self.assertIn('docker build "${build_args[@]}"', container)
+
+    def test_ansible_ee_base_build_arg_is_redeclared_after_from(self) -> None:
+        containerfile = (ROOT / "integrations/ansible-ee/Containerfile").read_text(encoding="utf-8")
+        lines = [line.strip() for line in containerfile.splitlines()]
+        from_index = next(i for i, line in enumerate(lines) if line.startswith("FROM "))
+        self.assertIn("ARG KORDEX_EE_BASE", lines[from_index + 1:])
+
+    def test_supporting_trust_state_release_evidence_is_separate_from_six_image_package(self) -> None:
+        component_source = (ROOT / "scripts/assemble_m3_release_evidence.py").read_text()
+        self.assertIn("SUPPORTING_COMPONENTS = (\"trust-state\",)", component_source)
+        self.assertIn("control-plane/Dockerfile.trust-state", self.release)
+        self.assertIn("kordex-supporting-image-evidence-trust-state", self.release)
+        self.assertIn("pattern: kordex-m3-image-evidence-*", self.release)
+        assembler = self.release.split("  assemble-m3-release-evidence:\n", maxsplit=1)[1]
+        self.assertNotIn("kordex-supporting-image-evidence", assembler)
+        self.assertIn("supporting trust-state service", self.workflow)
 
     def test_assemble_job_validates_and_excludes_supplemental_agent_relay(self) -> None:
         signer = self.release.split("  assemble-m3-release-evidence:\n", maxsplit=1)[1]

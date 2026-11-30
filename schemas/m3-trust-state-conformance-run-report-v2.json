@@ -154,6 +154,17 @@
     "auditEvent": {
       "type": "object",
       "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {"action": {"const": "resolve-operation"}},
+            "required": ["action"]
+          },
+          "then": {
+            "required": ["operationId", "operationSha256", "outcome"]
+          }
+        }
+      ],
       "required": [
         "action",
         "backendIdentity",
@@ -216,6 +227,15 @@
         },
         "requestId": {
           "$ref": "#/$defs/requestId"
+        },
+        "operationId": {
+          "$ref": "#/$defs/identity"
+        },
+        "operationSha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "outcome": {
+          "enum": ["committed", "rejected"]
         }
       }
     },

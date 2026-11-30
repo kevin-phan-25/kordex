@@ -203,7 +203,7 @@ class TestM3ReferenceTrustStateAdapterPackaging(unittest.TestCase):
             self.assertEqual(len(dists), 1)
             dist = dists[0]
             self.assertEqual(dist.name, "kordex-m3-trust-state-adapter")
-            self.assertEqual(dist.version, "1.0.0")
+            self.assertEqual(dist.version, "1.1.0")
             computed = trust_state.adapter_distribution_sha256(dist, owner_uid=os.getuid(), ancestor_stop=root)
             self.assertEqual(computed, out1["adapterTreeSha256"])
 
@@ -405,7 +405,7 @@ class TestM3ReferenceTrustStateRealPostgresE2E(unittest.TestCase):
                             "endpointReference": endpoint,
                             "attestorIdentity": "kiqt-attestor-01",
                             "adapterDistribution": "kordex-m3-trust-state-adapter",
-                            "adapterVersion": "1.0.0",
+                            "adapterVersion": "1.1.0",
                             "adapterTreeSha256": tree_sha,
                             "conformanceReportSha256": conf_report_sha,
                             "conformanceReviewerIdentity": "kiqt-reviewer-01",

@@ -34,4 +34,11 @@ grep -Fxq 'KORDEX_POSTGRES_BASE=docker.io/library/postgres:17-alpine@sha256:bbbb
 GITHUB_OUTPUT="$TMP/other" bash "$SCRIPT" control-plane
 grep -Fxq 'args<<KORDEX_BUILD_ARGS' "$TMP/other"
 grep -Fxq 'KORDEX_BUILD_ARGS' "$TMP/other"
+GITHUB_OUTPUT="$TMP/trust-state" bash "$SCRIPT" trust-state
+grep -Fxq 'args<<KORDEX_BUILD_ARGS' "$TMP/trust-state"
+grep -Fxq 'KORDEX_BUILD_ARGS' "$TMP/trust-state"
+if GITHUB_OUTPUT="$TMP/unknown" bash "$SCRIPT" replay-registry 2>/dev/null; then
+  echo 'unknown release image component was accepted' >&2
+  exit 1
+fi
 echo 'release image build-argument checks passed (test-only base references)'

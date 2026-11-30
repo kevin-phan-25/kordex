@@ -49,8 +49,8 @@ class ImageSBOMManifestTests(unittest.TestCase):
         self.assertEqual(result["sourceCommit"], "a" * 40)
         self.assertEqual(result["sbom"]["sha256"], hashlib.sha256(self.sbom.read_bytes()).hexdigest())
 
-    def test_accepts_all_six_m3_images_and_supplemental_agent_relay(self) -> None:
-        for component in ("agent", "operator", "control-plane", "dashboard", "ansible-ee", "postgres", "agent-relay"):
+    def test_accepts_six_m3_images_plus_supplemental_and_supporting_components(self) -> None:
+        for component in ("agent", "operator", "control-plane", "dashboard", "ansible-ee", "postgres", "agent-relay", "trust-state"):
             with self.subTest(component=component):
                 result = self.create(component=component)
                 self.assertEqual(result["component"], component)

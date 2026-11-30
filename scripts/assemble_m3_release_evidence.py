@@ -29,6 +29,9 @@ except ImportError:
 
 COMPONENTS = ("agent", "operator", "control-plane", "dashboard", "ansible-ee", "postgres")
 SUPPLEMENTAL = "agent-relay"
+# The supporting trust-state service follows the same release attestation path,
+# but remains outside the frozen six-image qualification lock.
+SUPPORTING_COMPONENTS = ("trust-state",)
 TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
 COMMIT_RE = re.compile(r"^(?:[a-f0-9]{40}|[a-f0-9]{64})$")
 SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
@@ -230,7 +233,7 @@ def _write_json(path: Path, value: object) -> bytes:
 
 
 def component_command(args: argparse.Namespace) -> None:
-    if args.component not in (*COMPONENTS, SUPPLEMENTAL):
+    if args.component not in (*COMPONENTS, SUPPLEMENTAL, *SUPPORTING_COMPONENTS):
         raise ReleaseEvidenceError("unsupported release component")
     if not TAG_RE.fullmatch(args.release_tag) or not COMMIT_RE.fullmatch(args.source_commit):
         raise ReleaseEvidenceError("release tag or full source commit is invalid")

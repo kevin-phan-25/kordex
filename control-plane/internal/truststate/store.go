@@ -15,14 +15,16 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	trustmigrations "kordex.local/control-plane/migrations/truststate"
 )
 
 const (
-	ProtocolVersion = "kordex-m3-trust-state-v2"
-	EmptyDigest     = "0000000000000000000000000000000000000000000000000000000000000000"
+	ProtocolVersion          = "kordex-m3-trust-state-v2"
+	OperationProtocolVersion = "kordex-m3-trust-state-operation-v1"
+	EmptyDigest              = "0000000000000000000000000000000000000000000000000000000000000000"
 )
 
 // RecoveryFloor defines an external monotonic recovery boundary checked after startup
@@ -84,6 +86,42 @@ type CASCommand struct {
 	RootSignatureHex            string
 	ClientSubject               string
 }
+
+// OperationReceipt is a fresh, signed response binding a transport challenge to
+// the durable outcome of a stable CAS operation identity.
+type OperationReceipt struct {
+	SchemaVersion             int    `json:"schemaVersion"`
+	ProtocolVersion           string `json:"protocolVersion"`
+	Action                    string `json:"action"`
+	BackendIdentity           string `json:"backendIdentity"`
+	CustomerID                string `json:"customerId"`
+	Namespace                 string `json:"namespace"`
+	OperationID               string `json:"operationId"`
+	OperationSHA256           string `json:"operationSha256"`
+	Outcome                   string `json:"outcome"`
+	TargetSequence            int64  `json:"targetSequence"`
+	TargetConfigurationSHA256 string `json:"targetConfigurationSha256"`
+	TargetRootFingerprint     string `json:"targetRootFingerprint"`
+	TargetRootSignatureSHA256 string `json:"targetRootSignatureSha256"`
+	ResultSequence            int64  `json:"resultSequence"`
+	ResultConfigurationSHA256 string `json:"resultConfigurationSha256"`
+	ResultRootFingerprint     string `json:"resultRootFingerprint"`
+	ResultRootSignatureSHA256 string `json:"resultRootSignatureSha256"`
+	OriginalRequestID         string `json:"originalRequestId"`
+	RequestID                 string `json:"requestId"`
+	ObservedAt                string `json:"observedAt"`
+	RecordedAt                string `json:"recordedAt"`
+	AuditID                   string `json:"auditId"`
+	AttestationFingerprint    string `json:"attestationFingerprint"`
+	Durable                   bool   `json:"durable"`
+	Signature                 string `json:"signature"`
+}
+
+var (
+	ErrOperationUnknown  = errors.New("trust-state operation outcome is unknown")
+	ErrOperationMismatch = errors.New("trust-state operation identity conflicts with another payload")
+	ErrRequestReplay     = errors.New("trust-state operation resolution challenge was already used")
+)
 
 // Store implements durable PostgreSQL storage for monotonic trust generations.
 type Store struct {
@@ -340,11 +378,35 @@ func (s *Store) CompareAndSwap(ctx context.Context, cmd CASCommand) (*Receipt, e
 		return nil, err
 	}
 
+	operationSHA256, err := CASOperationSHA256(s.backendIdentity, cmd)
+	if err != nil {
+		return nil, err
+	}
+	var priorOperationSHA string
+	err = tx.QueryRow(ctx, `
+		SELECT operation_sha256 FROM trust_state_operations
+		WHERE customer_id = $1 AND namespace = $2 AND operation_id = $3
+	`, cmd.CustomerID, cmd.Namespace, cmd.TransitionID).Scan(&priorOperationSHA)
+	if err == nil && priorOperationSHA != operationSHA256 {
+		return nil, ErrOperationMismatch
+	}
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, err
+	}
+	operationAlreadyRecorded := err == nil
+
 	var (
 		status string
 		result HeadRecord
 	)
-	if current.Sequence == cmd.ExpectedSequence &&
+	if operationAlreadyRecorded {
+		// A stable operation identity is terminal once an outcome has committed.
+		// Never re-evaluate an earlier rejection against a later head, and never
+		// present an old commit as a current head. The caller can resolve the
+		// immutable historical result through the signed operation endpoint.
+		status = "conflict"
+		result = current
+	} else if current.Sequence == cmd.ExpectedSequence &&
 		current.ConfigurationSHA256 == cmd.ExpectedConfigurationSHA256 &&
 		cmd.NewSequence == current.Sequence+1 {
 		status = "committed"
@@ -391,6 +453,25 @@ func (s *Store) CompareAndSwap(ctx context.Context, cmd CASCommand) (*Receipt, e
 		status = "conflict"
 		result = current
 	}
+	if !operationAlreadyRecorded {
+		outcome := "rejected"
+		if status == "committed" {
+			outcome = "committed"
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO trust_state_operations (
+				customer_id, namespace, operation_id, operation_sha256, outcome,
+				target_sequence, target_configuration_sha256, target_root_fingerprint,
+				target_root_signature_sha256, result_sequence, result_configuration_sha256,
+				result_root_fingerprint, result_root_signature_sha256, original_request_id, decided_at
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+		`, cmd.CustomerID, cmd.Namespace, cmd.TransitionID, operationSHA256, outcome,
+			cmd.NewSequence, cmd.NewConfigurationSHA256, cmd.RootFingerprint, cmd.RootSignatureSHA256,
+			result.Sequence, result.ConfigurationSHA256, result.RootFingerprint, result.RootSignatureSHA256,
+			cmd.RequestID, s.now().UTC().Truncate(time.Microsecond)); err != nil {
+			return nil, err
+		}
+	}
 
 	recordedAt := s.now().UTC().Truncate(time.Microsecond)
 	if recordedAt.Before(observedAt) {
@@ -408,6 +489,152 @@ func (s *Store) CompareAndSwap(ctx context.Context, cmd CASCommand) (*Receipt, e
 		return nil, err
 	}
 	return receipt, nil
+}
+
+// CASOperationSHA256 binds the stable operation identity to the full intended
+// transition. The per-request requestId is deliberately excluded: it is a
+// freshness challenge, not the durable idempotency identity.
+func CASOperationSHA256(backendIdentity string, cmd CASCommand) (string, error) {
+	raw, err := CanonicalJSON(map[string]any{
+		"backendIdentity":             backendIdentity,
+		"customerId":                  cmd.CustomerID,
+		"expectedConfigurationSha256": cmd.ExpectedConfigurationSHA256,
+		"expectedSequence":            cmd.ExpectedSequence,
+		"namespace":                   cmd.Namespace,
+		"newConfigurationSha256":      cmd.NewConfigurationSHA256,
+		"newSequence":                 cmd.NewSequence,
+		"operationId":                 cmd.TransitionID,
+		"rootFingerprint":             cmd.RootFingerprint,
+		"rootSignatureSha256":         cmd.RootSignatureSHA256,
+	})
+	if err != nil {
+		return "", err
+	}
+	return SHA256Hex(raw), nil
+}
+
+// ResolveOperation returns an authenticated historical result for one stable
+// CAS operation. The requestId is fresh for each resolution and is not the
+// operation identity. Unknown and payload-conflicting identities fail closed.
+func (s *Store) ResolveOperation(ctx context.Context, customerID, namespace, operationID,
+	operationSHA256, requestID, clientSubject string) (*OperationReceipt, error) {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var (
+		outcome, storedOperationSHA, originalRequestID string
+		row                                            OperationReceipt
+		decidedAt                                      time.Time
+	)
+	err = tx.QueryRow(ctx, `
+		SELECT operation_sha256, outcome, target_sequence, target_configuration_sha256,
+		       target_root_fingerprint, target_root_signature_sha256,
+		       result_sequence, result_configuration_sha256, result_root_fingerprint,
+		       result_root_signature_sha256, original_request_id, decided_at
+		FROM trust_state_operations
+		WHERE customer_id = $1 AND namespace = $2 AND operation_id = $3
+	`, customerID, namespace, operationID).Scan(
+		&storedOperationSHA, &outcome, &row.TargetSequence, &row.TargetConfigurationSHA256,
+		&row.TargetRootFingerprint, &row.TargetRootSignatureSHA256,
+		&row.ResultSequence, &row.ResultConfigurationSHA256, &row.ResultRootFingerprint,
+		&row.ResultRootSignatureSHA256, &originalRequestID, &decidedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrOperationUnknown
+	}
+	if err != nil {
+		return nil, err
+	}
+	if storedOperationSHA != operationSHA256 {
+		return nil, ErrOperationMismatch
+	}
+
+	currentHead, err := s.queryHead(ctx, tx, customerID, namespace)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.checkHeadAgainstFloor(currentHead); err != nil {
+		return nil, err
+	}
+
+	observedAt := s.now().UTC().Truncate(time.Microsecond)
+	recordedAt := observedAt
+	if decidedAt.After(recordedAt) {
+		recordedAt = decidedAt
+	}
+	auditID, err := newAuditID()
+	if err != nil {
+		return nil, err
+	}
+	row.SchemaVersion = 1
+	row.ProtocolVersion = OperationProtocolVersion
+	row.Action = "resolve-operation"
+	row.BackendIdentity = s.backendIdentity
+	row.CustomerID = customerID
+	row.Namespace = namespace
+	row.OperationID = operationID
+	row.OperationSHA256 = operationSHA256
+	row.Outcome = outcome
+	row.OriginalRequestID = originalRequestID
+	row.RequestID = requestID
+	row.ObservedAt = observedAt.Format("2006-01-02T15:04:05.000000Z")
+	row.RecordedAt = recordedAt.Format("2006-01-02T15:04:05.000000Z")
+	row.AuditID = auditID
+	row.AttestationFingerprint = s.attestationFingerprint
+	row.Durable = true
+
+	unsigned := map[string]any{
+		"schemaVersion":             row.SchemaVersion,
+		"protocolVersion":           row.ProtocolVersion,
+		"action":                    row.Action,
+		"backendIdentity":           row.BackendIdentity,
+		"customerId":                row.CustomerID,
+		"namespace":                 row.Namespace,
+		"operationId":               row.OperationID,
+		"operationSha256":           row.OperationSHA256,
+		"outcome":                   row.Outcome,
+		"targetSequence":            row.TargetSequence,
+		"targetConfigurationSha256": row.TargetConfigurationSHA256,
+		"targetRootFingerprint":     row.TargetRootFingerprint,
+		"targetRootSignatureSha256": row.TargetRootSignatureSHA256,
+		"resultSequence":            row.ResultSequence,
+		"resultConfigurationSha256": row.ResultConfigurationSHA256,
+		"resultRootFingerprint":     row.ResultRootFingerprint,
+		"resultRootSignatureSha256": row.ResultRootSignatureSHA256,
+		"originalRequestId":         row.OriginalRequestID,
+		"requestId":                 row.RequestID,
+		"observedAt":                row.ObservedAt,
+		"recordedAt":                row.RecordedAt,
+		"auditId":                   row.AuditID,
+		"attestationFingerprint":    row.AttestationFingerprint,
+		"durable":                   row.Durable,
+	}
+	canonical, err := CanonicalJSON(unsigned)
+	if err != nil {
+		return nil, err
+	}
+	row.Signature = hex.EncodeToString(ed25519.Sign(s.attestorKey, canonical))
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO trust_state_operation_resolution_audit (
+			audit_id, customer_id, namespace, operation_id, operation_sha256, outcome,
+			request_id, attestation_fingerprint, observed_at, receipt_signature_hex, client_subject
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+	`, row.AuditID, customerID, namespace, operationID, operationSHA256, outcome,
+		requestID, s.attestationFingerprint, observedAt, row.Signature, clientSubject); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" &&
+			pgErr.ConstraintName == "trust_state_operation_resolution_challenge_key" {
+			return nil, ErrRequestReplay
+		}
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return &row, nil
 }
 
 type rowQuerier interface {

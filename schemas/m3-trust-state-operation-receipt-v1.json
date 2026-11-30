@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kordex.invalid/schemas/m3-trust-state-operation-receipt-v1.json",
+  "title": "Kordex M3 authenticated trust-state operation result v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "protocolVersion", "action", "backendIdentity", "customerId", "namespace", "operationId", "operationSha256", "outcome", "targetSequence", "targetConfigurationSha256", "targetRootFingerprint", "targetRootSignatureSha256", "resultSequence", "resultConfigurationSha256", "resultRootFingerprint", "resultRootSignatureSha256", "originalRequestId", "requestId", "observedAt", "recordedAt", "auditId", "attestationFingerprint", "durable", "signature"],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "protocolVersion": {"const": "kordex-m3-trust-state-operation-v1"},
+    "action": {"const": "resolve-operation"},
+    "backendIdentity": {"$ref": "#/$defs/identity"},
+    "customerId": {"$ref": "#/$defs/identity"},
+    "namespace": {"$ref": "#/$defs/identity"},
+    "operationId": {"$ref": "#/$defs/identity"},
+    "operationSha256": {"$ref": "#/$defs/sha256"},
+    "outcome": {"enum": ["committed", "rejected"]},
+    "targetSequence": {"type": "integer", "minimum": 1},
+    "targetConfigurationSha256": {"$ref": "#/$defs/sha256"},
+    "targetRootFingerprint": {"$ref": "#/$defs/sha256"},
+    "targetRootSignatureSha256": {"$ref": "#/$defs/sha256"},
+    "resultSequence": {"type": "integer", "minimum": 0},
+    "resultConfigurationSha256": {"$ref": "#/$defs/sha256"},
+    "resultRootFingerprint": {"$ref": "#/$defs/sha256"},
+    "resultRootSignatureSha256": {"$ref": "#/$defs/sha256"},
+    "originalRequestId": {"$ref": "#/$defs/sha256"},
+    "requestId": {"$ref": "#/$defs/sha256"},
+    "observedAt": {"type": "string", "format": "date-time"},
+    "recordedAt": {"type": "string", "format": "date-time"},
+    "auditId": {"$ref": "#/$defs/identity"},
+    "attestationFingerprint": {"$ref": "#/$defs/sha256"},
+    "durable": {"const": true},
+    "signature": {"type": "string", "pattern": "^[a-f0-9]{128}$"}
+  },
+  "description": "For outcome=committed, result fields must equal target fields; the protocol verifier enforces these cross-field bindings.",
+  "$defs": {
+    "identity": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@/-]{2,127}$"},
+    "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+  }
+}

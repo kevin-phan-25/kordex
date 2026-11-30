@@ -48,20 +48,20 @@ type ServerConfig struct {
 
 // Server serves the portable HTTPS trust-state v2 API.
 type Server struct {
-	store                 *Store
-	cfg                   ServerConfig
-	allowedNamespaces     map[string]struct{}
-	allowedSubjects       map[string]struct{}
-	productionRootFP      string
-	conformanceRootFP     string
-	logger                *slog.Logger
-	mux                   *http.ServeMux
-	metricsMu             sync.Mutex
-	requestCounts         map[string]uint64
-	requestDurationSumMs  map[string]float64
-	dbErrorCount          atomic.Uint64
-	authRejectionCount    atomic.Uint64
-	sigRejectionCount     atomic.Uint64
+	store                *Store
+	cfg                  ServerConfig
+	allowedNamespaces    map[string]struct{}
+	allowedSubjects      map[string]struct{}
+	productionRootFP     string
+	conformanceRootFP    string
+	logger               *slog.Logger
+	mux                  *http.ServeMux
+	metricsMu            sync.Mutex
+	requestCounts        map[string]uint64
+	requestDurationSumMs map[string]float64
+	dbErrorCount         atomic.Uint64
+	authRejectionCount   atomic.Uint64
+	sigRejectionCount    atomic.Uint64
 }
 
 // NewServer validates configuration and returns an HTTP handler ready for TLS serving.
@@ -141,7 +141,88 @@ func NewServer(store *Store, cfg ServerConfig) (*Server, error) {
 	s.mux.HandleFunc("/metrics", s.handleMetrics)
 	s.mux.HandleFunc("/v2/trust-state/read", s.handleRead)
 	s.mux.HandleFunc("/v2/trust-state/cas", s.handleCAS)
+	s.mux.HandleFunc("/v1/trust-state/operation-result", s.handleResolveOperation)
 	return s, nil
+}
+
+// handleResolveOperation returns a fresh signed challenge receipt for a durable
+// CAS outcome. This additive endpoint uses an explicit protocol version and
+// never treats an unknown operation as success.
+func (s *Server) handleResolveOperation(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	subject, ok := s.authenticate(r)
+	if !ok {
+		s.recordMetric("resolve-operation", "unauthorized", start)
+		writeJSONError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	obj, err := readStrictJSONObject(r.Body)
+	if err != nil {
+		s.recordMetric("resolve-operation", "bad-request", start)
+		writeJSONError(w, http.StatusBadRequest, "malformed JSON request")
+		return
+	}
+	fields := []string{"schemaVersion", "protocolVersion", "action", "customerId", "backendIdentity", "namespace", "operationId", "operationSha256", "requestId"}
+	if !hasExactKeys(obj, fields) {
+		s.recordMetric("resolve-operation", "bad-request", start)
+		writeJSONError(w, http.StatusBadRequest, "incomplete or unexpected fields in operation-result request")
+		return
+	}
+	schemaVer, okVer := asInt64(obj["schemaVersion"])
+	protocol, _ := obj["protocolVersion"].(string)
+	action, _ := obj["action"].(string)
+	customerID, _ := obj["customerId"].(string)
+	backendID, _ := obj["backendIdentity"].(string)
+	namespace, _ := obj["namespace"].(string)
+	operationID, _ := obj["operationId"].(string)
+	operationSHA, _ := obj["operationSha256"].(string)
+	requestID, _ := obj["requestId"].(string)
+	if !okVer || schemaVer != 1 || protocol != OperationProtocolVersion || action != "resolve-operation" ||
+		customerID != s.cfg.CustomerID || backendID != s.cfg.BackendIdentity ||
+		!identityRe.MatchString(namespace) || !identityRe.MatchString(operationID) ||
+		!sha256Re.MatchString(operationSHA) || !sha256Re.MatchString(requestID) {
+		s.recordMetric("resolve-operation", "bad-request", start)
+		writeJSONError(w, http.StatusBadRequest, "invalid operation-result request parameters")
+		return
+	}
+	if _, _, allowed := s.rootForNamespace(namespace); !allowed {
+		s.recordMetric("resolve-operation", "forbidden", start)
+		writeJSONError(w, http.StatusForbidden, "namespace is not authorized on this backend")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), minReadRequestTimeout)
+	defer cancel()
+	receipt, err := s.store.ResolveOperation(ctx, customerID, namespace, operationID, operationSHA, requestID, subject)
+	if errors.Is(err, ErrOperationUnknown) {
+		s.recordMetric("resolve-operation", "unknown", start)
+		writeJSONError(w, http.StatusNotFound, "operation outcome is not present in durable history")
+		return
+	}
+	if errors.Is(err, ErrOperationMismatch) {
+		s.recordMetric("resolve-operation", "conflict", start)
+		writeJSONError(w, http.StatusConflict, "operation identity is bound to a different payload")
+		return
+	}
+	if errors.Is(err, ErrRequestReplay) {
+		s.recordMetric("resolve-operation", "replayed-challenge", start)
+		writeJSONError(w, http.StatusConflict, "operation-result request challenge was already used")
+		return
+	}
+	if err != nil {
+		s.dbErrorCount.Add(1)
+		s.recordMetric("resolve-operation", "unavailable", start)
+		s.logger.Error("trust-state operation resolution failed", "namespace", namespace, "requestId", requestID, "error", err.Error())
+		writeJSONError(w, http.StatusServiceUnavailable, "durable trust-state storage unavailable")
+		return
+	}
+	s.recordMetric("resolve-operation", receipt.Outcome, start)
+	s.logger.Info("trust-state operation resolved", "customerId", customerID, "namespace", namespace,
+		"operationId", operationID, "outcome", receipt.Outcome, "requestId", requestID, "auditId", receipt.AuditID)
+	writeCanonicalJSON(w, http.StatusOK, receipt)
 }
 
 // ServeHTTP dispatches HTTP requests.
@@ -468,6 +549,11 @@ func (s *Server) handleCAS(w http.ResponseWriter, r *http.Request) {
 		ClientSubject:               subject,
 	})
 	if err != nil {
+		if errors.Is(err, ErrOperationMismatch) {
+			s.recordMetric("compare-and-swap", "operation-conflict", start)
+			writeJSONError(w, http.StatusConflict, "stable operation identity is bound to a different payload")
+			return
+		}
 		s.dbErrorCount.Add(1)
 		s.recordMetric("compare-and-swap", "unavailable", start)
 		s.logger.Error("trust-state CAS failed", "namespace", namespace, "requestId", requestID, "error", err.Error())

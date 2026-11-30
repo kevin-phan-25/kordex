@@ -168,6 +168,14 @@ class ReleaseImageEvidenceTests(unittest.TestCase):
         self.assertEqual(manifest["buildParameters"]["workflow"]["path"], ".github/workflows/ci.yaml")
         self.assertTrue((output / "SHA256SUMS").is_file())
 
+    def test_supporting_trust_state_component_is_packaged_outside_six_image_lock(self):
+        output = self.root / "packaged-trust-state"
+        self.assertEqual(self.package_component("trust-state", output=output), 0)
+        manifest = json.loads((output / "component.json").read_text())
+        self.assertEqual(manifest["component"], "trust-state")
+        self.assertNotIn("trust-state", COMPONENTS)
+        self.assertEqual(set(offline_lock.discover_components(self.components_root)), set(COMPONENTS))
+
     def test_component_command_rejects_wrong_digest_and_missing_attestation_input(self):
         wrong = "ghcr.io/kevin-phan-25/kordex-agent:v1.2.3"
         self.assertEqual(self.package_component("agent", output=self.root / "mutable", image=wrong), 2)

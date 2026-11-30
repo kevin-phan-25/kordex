@@ -187,6 +187,8 @@ func TestPostgresEndToEndProtocolV2(t *testing.T) {
 
 	// Clean any prior test tables in isolated test DB.
 	for _, stmt := range []string{
+		`DROP TABLE IF EXISTS trust_state_operation_resolution_audit`,
+		`DROP TABLE IF EXISTS trust_state_operations`,
 		`DROP TABLE IF EXISTS trust_state_audit_log`,
 		`DROP TABLE IF EXISTS trust_state_generations`,
 		`DROP TABLE IF EXISTS trust_state_heads`,
@@ -337,6 +339,35 @@ func TestPostgresEndToEndProtocolV2(t *testing.T) {
 		}
 		return obj
 	}
+	verifyOperationReceipt := func(raw []byte, expectedNS, expectedOperationID, expectedOperationSHA, expectedReqID string) map[string]any {
+		t.Helper()
+		val, err := ParseStrictJSON(raw)
+		if err != nil {
+			t.Fatalf("parse operation receipt: %v (raw=%s)", err, string(raw))
+		}
+		obj := val.(map[string]any)
+		sigHex, _ := obj["signature"].(string)
+		sigBytes, err := hex.DecodeString(sigHex)
+		if err != nil || len(sigBytes) != ed25519.SignatureSize {
+			t.Fatalf("invalid operation signature hex: %q", sigHex)
+		}
+		unsigned := make(map[string]any, len(obj)-1)
+		for k, v := range obj {
+			if k != "signature" {
+				unsigned[k] = v
+			}
+		}
+		canon, err := CanonicalJSON(unsigned)
+		if err != nil || !ed25519.Verify(attestorPub, canon, sigBytes) {
+			t.Fatalf("operation receipt signature verification failed: %v", err)
+		}
+		if obj["protocolVersion"] != OperationProtocolVersion || obj["action"] != "resolve-operation" ||
+			obj["namespace"] != expectedNS || obj["operationId"] != expectedOperationID ||
+			obj["operationSha256"] != expectedOperationSHA || obj["requestId"] != expectedReqID || obj["durable"] != true {
+			t.Fatalf("operation receipt field mismatch: %v", obj)
+		}
+		return obj
+	}
 
 	randomHex32 := func() string {
 		var b [32]byte
@@ -386,6 +417,28 @@ func TestPostgresEndToEndProtocolV2(t *testing.T) {
 			"rootSignatureSha256":         SHA256Hex(sig),
 			"rootSignature":               hex.EncodeToString(sig),
 		}, reqID, digest
+	}
+	operationSHAForCAS := func(request map[string]any) string {
+		t.Helper()
+		expectedSequence, _ := asInt64(request["expectedSequence"])
+		newSequence, _ := asInt64(request["newSequence"])
+		configuration, err := CanonicalJSON(request["configuration"])
+		if err != nil {
+			t.Fatalf("canonicalize CAS configuration: %v", err)
+		}
+		cmd := CASCommand{
+			CustomerID: request["customerId"].(string), Namespace: request["namespace"].(string),
+			TransitionID: request["transitionId"].(string), ExpectedSequence: expectedSequence,
+			ExpectedConfigurationSHA256: request["expectedConfigurationSha256"].(string),
+			NewSequence:                 newSequence, NewConfigurationSHA256: request["newConfigurationSha256"].(string),
+			CanonicalConfigJSON: string(configuration), RootFingerprint: request["rootFingerprint"].(string),
+			RootSignatureSHA256: request["rootSignatureSha256"].(string), RootSignatureHex: request["rootSignature"].(string),
+		}
+		sha, err := CASOperationSHA256(backendID, cmd)
+		if err != nil {
+			t.Fatalf("CASOperationSHA256: %v", err)
+		}
+		return sha
 	}
 
 	// 1. Health & readiness work without client cert (kubelet probe compatibility).
@@ -548,15 +601,12 @@ func TestPostgresEndToEndProtocolV2(t *testing.T) {
 		t.Fatalf("expected conformance committed seq 1, got %v", rConf)
 	}
 
-	// 9. Sequence rollback (attempting 2 -> 1) returns conflict and leaves head at 2.
+	// 9. Reusing generation 1's stable operation ID with a different expected
+	// head is rejected rather than conflated with the earlier successful intent.
 	rbCAS, rbReqID, _ := makeCASReq(prodNS, 2, digest2, 1, doc1, prodRootPriv, prodRootFP)
 	code, raw = postJSON(authClient, "/v2/trust-state/cas", token, rbCAS)
-	if code != http.StatusOK {
-		t.Fatalf("rollback CAS HTTP %d: %s", code, string(raw))
-	}
-	rRb := verifySignedReceipt(raw, "compare-and-swap", prodNS, rbReqID)
-	if seq, _ := asInt64(rRb["sequence"]); rRb["status"] != "conflict" || seq != 2 {
-		t.Fatalf("expected conflict at seq 2 on rollback, got %v", rRb)
+	if code != http.StatusConflict {
+		t.Fatalf("expected 409 when a stable operation identity is reused with another payload; got %d %s (request %s)", code, string(raw), rbReqID)
 	}
 
 	// 10. Service restart durability: tear down server and pool, reconnect fresh, verify seq 2 + audit log intact.
@@ -611,8 +661,178 @@ func TestPostgresEndToEndProtocolV2(t *testing.T) {
 	if seq, _ := asInt64(rRestart["sequence"]); seq != 2 || rRestart["configurationSha256"] != digest2 {
 		t.Fatalf("expected seq 2 after restart, got %v", rRestart)
 	}
+
+	// 11. A commits generation 1 and loses its response; the service restarts,
+	// B commits generation 2, then A resolves its exact durable historical result.
+	const lostAckNS = "kordex-conformance-lost-ack"
+	lostDoc1, lostDigest1 := makeDoc(lostAckNS, 1, "lost-ack-A")
+	casA, requestA, _ := makeCASReq(lostAckNS, 0, EmptyDigest, 1, lostDoc1, confRootPriv, confRootFP)
+	opA, opASHA := casA["transitionId"].(string), operationSHAForCAS(casA)
+	code, raw = postJSON(authClient, "/v2/trust-state/cas", token, casA)
+	if code != http.StatusOK || verifySignedReceipt(raw, "compare-and-swap", lostAckNS, requestA)["status"] != "committed" {
+		t.Fatalf("operation A should commit before its acknowledgement is lost: status=%d body=%s", code, string(raw))
+	}
+	ts.Close()
+	pool2.Close()
+	pool3, err := pgxpool.New(ctx, dbURL)
+	if err != nil {
+		t.Fatalf("reconnect PostgreSQL before operation reconciliation: %v", err)
+	}
+	defer pool3.Close()
+	store3, err := NewStore(pool3, backendID, attestorPriv, attestorFP)
+	if err != nil {
+		t.Fatalf("NewStore before operation reconciliation: %v", err)
+	}
+	if err := store3.ApplyMigrations(ctx); err != nil {
+		t.Fatalf("ApplyMigrations after restart: %v", err)
+	}
+	if err := store3.SetRecoveryFloors(floors); err != nil {
+		t.Fatalf("SetRecoveryFloors after restart: %v", err)
+	}
+	srv3, err := NewServer(store3, ServerConfig{
+		CustomerID: customerID, BackendIdentity: backendID, AllowedNamespaces: []string{prodNS},
+		ProductionRootPubKey: prodRootPub, ConformanceRootPubKey: confRootPub,
+		BearerToken: token, RequireClientCert: true, AllowedClientSubjects: []string{"kordex-trust-client"},
+		RecoveryFloors: floors,
+	})
+	if err != nil {
+		t.Fatalf("NewServer before operation reconciliation: %v", err)
+	}
+	ts = startServer(srv3)
+	lostDoc2, lostDigest2 := makeDoc(lostAckNS, 2, "lost-ack-B")
+	casB, requestB, _ := makeCASReq(lostAckNS, 1, lostDigest1, 2, lostDoc2, confRootPriv, confRootFP)
+	code, raw = postJSON(authClient, "/v2/trust-state/cas", token, casB)
+	if code != http.StatusOK || verifySignedReceipt(raw, "compare-and-swap", lostAckNS, requestB)["configurationSha256"] != lostDigest2 {
+		t.Fatalf("operation B should advance after A: status=%d body=%s", code, string(raw))
+	}
+	casAReplay := make(map[string]any, len(casA))
+	for key, value := range casA {
+		casAReplay[key] = value
+	}
+	casAReplayRequest := randomHex32()
+	casAReplay["requestId"] = casAReplayRequest
+	code, raw = postJSON(authClient, "/v2/trust-state/cas", token, casAReplay)
+	if code != http.StatusOK {
+		t.Fatalf("replayed operation A must return a signed conflict, got %d %s", code, string(raw))
+	}
+	replayReceipt := verifySignedReceipt(raw, "compare-and-swap", lostAckNS, casAReplayRequest)
+	replaySequence, _ := asInt64(replayReceipt["sequence"])
+	if replayReceipt["status"] != "conflict" || replaySequence != 2 ||
+		replayReceipt["configurationSha256"] != lostDigest2 {
+		t.Fatalf("replayed operation A must not report stale success or alter B: %v", replayReceipt)
+	}
+	resolveRequest := randomHex32()
+	resolveBody := map[string]any{
+		"schemaVersion": 1, "protocolVersion": OperationProtocolVersion, "action": "resolve-operation",
+		"customerId": customerID, "backendIdentity": backendID, "namespace": lostAckNS,
+		"operationId": opA, "operationSha256": opASHA, "requestId": resolveRequest,
+	}
+	code, raw = postJSON(authClient, "/v1/trust-state/operation-result", token, resolveBody)
+	if code != http.StatusOK {
+		t.Fatalf("resolve historical operation A failed: %d %s", code, string(raw))
+	}
+	opReceipt := verifyOperationReceipt(raw, lostAckNS, opA, opASHA, resolveRequest)
+	targetSequence, _ := asInt64(opReceipt["targetSequence"])
+	resultSequence, _ := asInt64(opReceipt["resultSequence"])
+	if opReceipt["outcome"] != "committed" || opReceipt["originalRequestId"] != requestA ||
+		targetSequence != 1 || opReceipt["targetConfigurationSha256"] != lostDigest1 ||
+		resultSequence != 1 || opReceipt["resultConfigurationSha256"] != lostDigest1 {
+		t.Fatalf("historical operation A receipt does not prove its exact commit: %v", opReceipt)
+	}
+	if code, _ := postJSON(authClient, "/v1/trust-state/operation-result", token, resolveBody); code != http.StatusConflict {
+		t.Fatalf("replayed operation-result challenge must be rejected, got %d", code)
+	}
+	conflictingResolve := map[string]any{}
+	for key, value := range resolveBody {
+		conflictingResolve[key] = value
+	}
+	conflictingResolve["operationSha256"] = strings.Repeat("f", 64)
+	conflictingResolve["requestId"] = randomHex32()
+	if code, _ := postJSON(authClient, "/v1/trust-state/operation-result", token, conflictingResolve); code != http.StatusConflict {
+		t.Fatalf("expected 409 for conflicting operation payload, got %d", code)
+	}
+	unknownResolve := map[string]any{}
+	for key, value := range resolveBody {
+		unknownResolve[key] = value
+	}
+	unknownResolve["operationId"] = "operation-never-submitted"
+	unknownResolve["requestId"] = randomHex32()
+	if code, _ := postJSON(authClient, "/v1/trust-state/operation-result", token, unknownResolve); code != http.StatusNotFound {
+		t.Fatalf("expected 404 for never-submitted operation, got %d", code)
+	}
+	rejectedDoc, _ := makeDoc(lostAckNS, 3, "durably-rejected")
+	rejectedCAS, rejectedRequest, _ := makeCASReq(lostAckNS, 0, EmptyDigest, 3, rejectedDoc, confRootPriv, confRootFP)
+	rejectedOperationID, rejectedOperationSHA := rejectedCAS["transitionId"].(string), operationSHAForCAS(rejectedCAS)
+	code, raw = postJSON(authClient, "/v2/trust-state/cas", token, rejectedCAS)
+	if code != http.StatusOK || verifySignedReceipt(raw, "compare-and-swap", lostAckNS, rejectedRequest)["status"] != "conflict" {
+		t.Fatalf("stale operation must be durably rejected: status=%d body=%s", code, string(raw))
+	}
+	rejectedResolve := map[string]any{
+		"schemaVersion": 1, "protocolVersion": OperationProtocolVersion, "action": "resolve-operation",
+		"customerId": customerID, "backendIdentity": backendID, "namespace": lostAckNS,
+		"operationId": rejectedOperationID, "operationSha256": rejectedOperationSHA, "requestId": randomHex32(),
+	}
+	rejectedResolveID := rejectedResolve["requestId"].(string)
+	code, raw = postJSON(authClient, "/v1/trust-state/operation-result", token, rejectedResolve)
+	if code != http.StatusOK || verifyOperationReceipt(raw, lostAckNS, rejectedOperationID, rejectedOperationSHA, rejectedResolveID)["outcome"] != "rejected" {
+		t.Fatalf("historical operation rejection did not resolve exactly: status=%d body=%s", code, string(raw))
+	}
+	const rejectedThenEligibleNS = "kordex-conformance-rejected-terminal"
+	eligibleDoc1, eligibleDigest1 := makeDoc(rejectedThenEligibleNS, 1, "eligible-generation-one")
+	eligibleDoc2, _ := makeDoc(rejectedThenEligibleNS, 2, "rejected-generation-two")
+	tooEarlyCAS, tooEarlyRequest, _ := makeCASReq(rejectedThenEligibleNS, 1, eligibleDigest1, 2,
+		eligibleDoc2, confRootPriv, confRootFP)
+	code, raw = postJSON(authClient, "/v2/trust-state/cas", token, tooEarlyCAS)
+	if code != http.StatusOK || verifySignedReceipt(raw, "compare-and-swap", rejectedThenEligibleNS, tooEarlyRequest)["status"] != "conflict" {
+		t.Fatalf("operation should be durably rejected before its expected head exists: status=%d body=%s", code, string(raw))
+	}
+	eligibleCAS, eligibleRequest, _ := makeCASReq(rejectedThenEligibleNS, 0, EmptyDigest, 1,
+		eligibleDoc1, confRootPriv, confRootFP)
+	code, raw = postJSON(authClient, "/v2/trust-state/cas", token, eligibleCAS)
+	if code != http.StatusOK || verifySignedReceipt(raw, "compare-and-swap", rejectedThenEligibleNS, eligibleRequest)["status"] != "committed" {
+		t.Fatalf("prerequisite generation should commit: status=%d body=%s", code, string(raw))
+	}
+	tooEarlyReplay := make(map[string]any, len(tooEarlyCAS))
+	for key, value := range tooEarlyCAS {
+		tooEarlyReplay[key] = value
+	}
+	tooEarlyReplayRequest := randomHex32()
+	tooEarlyReplay["requestId"] = tooEarlyReplayRequest
+	code, raw = postJSON(authClient, "/v2/trust-state/cas", token, tooEarlyReplay)
+	if code != http.StatusOK {
+		t.Fatalf("replayed rejected operation must return a signed conflict, got %d %s", code, string(raw))
+	}
+	terminalReject := verifySignedReceipt(raw, "compare-and-swap", rejectedThenEligibleNS, tooEarlyReplayRequest)
+	terminalRejectSequence, _ := asInt64(terminalReject["sequence"])
+	if terminalReject["status"] != "conflict" || terminalRejectSequence != 1 ||
+		terminalReject["configurationSha256"] != eligibleDigest1 {
+		t.Fatalf("durably rejected operation must not become eligible on retry: %v", terminalReject)
+	}
+	resolveRejectedID := tooEarlyCAS["transitionId"].(string)
+	resolveRejectedSHA := operationSHAForCAS(tooEarlyCAS)
+	resolveRejectedBody := map[string]any{
+		"schemaVersion": 1, "protocolVersion": OperationProtocolVersion, "action": "resolve-operation",
+		"customerId": customerID, "backendIdentity": backendID, "namespace": rejectedThenEligibleNS,
+		"operationId": resolveRejectedID, "operationSha256": resolveRejectedSHA, "requestId": randomHex32(),
+	}
+	resolveRejectedReq := resolveRejectedBody["requestId"].(string)
+	code, raw = postJSON(authClient, "/v1/trust-state/operation-result", token, resolveRejectedBody)
+	if code != http.StatusOK || verifyOperationReceipt(raw, rejectedThenEligibleNS, resolveRejectedID,
+		resolveRejectedSHA, resolveRejectedReq)["outcome"] != "rejected" {
+		t.Fatalf("historically rejected operation must remain rejected after head advances: status=%d body=%s", code, string(raw))
+	}
+	// A database restoration that loses the operation row must become unknown,
+	// never an inferred success from the current head or generation table.
+	if _, err := pool3.Exec(ctx, `DELETE FROM trust_state_operations WHERE customer_id=$1 AND namespace=$2 AND operation_id=$3`, customerID, lostAckNS, opA); err != nil {
+		t.Fatalf("simulate restoring a snapshot without operation A: %v", err)
+	}
+	resolveBody["requestId"] = randomHex32()
+	if code, _ := postJSON(authClient, "/v1/trust-state/operation-result", token, resolveBody); code != http.StatusNotFound {
+		t.Fatalf("restored database without operation history must return unknown, got %d", code)
+	}
+
 	var auditCount int
-	if err := pool2.QueryRow(ctx, `SELECT COUNT(*) FROM trust_state_audit_log WHERE namespace = $1`, prodNS).Scan(&auditCount); err != nil {
+	if err := pool3.QueryRow(ctx, `SELECT COUNT(*) FROM trust_state_audit_log WHERE namespace = $1`, prodNS).Scan(&auditCount); err != nil {
 		t.Fatalf("count audit rows: %v", err)
 	}
 	if auditCount < 16 {
@@ -621,14 +841,14 @@ func TestPostgresEndToEndProtocolV2(t *testing.T) {
 
 	// 11. Stale backup restoration rollback detection via external recovery floor:
 	// Simulate restoring PostgreSQL to an older backup at sequence 1 while external recovery floor is 2.
-	if _, err := pool2.Exec(ctx, `
+	if _, err := pool3.Exec(ctx, `
 		UPDATE trust_state_heads
 		SET sequence = 1, configuration_sha256 = $1
 		WHERE customer_id = $2 AND namespace = $3
 	`, digest1, customerID, prodNS); err != nil {
 		t.Fatalf("simulate stale backup restore: %v", err)
 	}
-	if err := store2.VerifyRecoveryFloors(ctx, floors); err == nil {
+	if err := store3.VerifyRecoveryFloors(ctx, floors); err == nil {
 		t.Fatal("expected VerifyRecoveryFloors to detect rollback below sequence 2")
 	}
 	resp, err = noCertClient.Get(ts.URL + "/readyz")

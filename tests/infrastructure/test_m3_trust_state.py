@@ -44,6 +44,7 @@ class SyntheticCustomerCAS:
         self.audit_counter = 0
         self.cas_requests = []
         self.read_request_ids = []
+        self.operations = {}
 
     def identity(self):
         return {"protocolVersion": trust_state.PROTOCOL_VERSION, "customerId": "synthetic-customer",
@@ -100,13 +101,30 @@ class SyntheticCustomerCAS:
                     or request["configuration"].get("trustState", {}).get("namespace") != self.namespace):
                 raise OSError("root-authorized configuration target mismatch")
             expected_transition = hashlib.sha256(trust_state.canonical_json({
-                "protocolVersion": trust_state.PROTOCOL_VERSION,
-                "customerId": request["customerId"], "backendIdentity": request["backendIdentity"],
-                "namespace": request["namespace"], "targetSequence": request["newSequence"],
-                "targetDigest": request["newConfigurationSha256"],
+                "protocolVersion": trust_state.OPERATION_PROTOCOL_VERSION,
+                "backendIdentity": request["backendIdentity"], "customerId": request["customerId"],
+                "expectedConfigurationSha256": request["expectedConfigurationSha256"],
+                "expectedSequence": request["expectedSequence"], "namespace": request["namespace"],
+                "newConfigurationSha256": request["newConfigurationSha256"],
+                "newSequence": request["newSequence"],
+                "rootFingerprint": request["rootFingerprint"],
+                "rootSignatureSha256": request["rootSignatureSha256"],
             })).hexdigest()[:32]
             if request["transitionId"] != expected_transition:
                 raise OSError("transition identity mismatch")
+            operation_intent = {
+                "backendIdentity": request["backendIdentity"],
+                "customerId": request["customerId"],
+                "expectedConfigurationSha256": request["expectedConfigurationSha256"],
+                "expectedSequence": request["expectedSequence"],
+                "namespace": request["namespace"],
+                "newConfigurationSha256": request["newConfigurationSha256"],
+                "newSequence": request["newSequence"],
+                "operationId": request["transitionId"],
+                "rootFingerprint": request["rootFingerprint"],
+                "rootSignatureSha256": request["rootSignatureSha256"],
+            }
+            operation_sha = hashlib.sha256(trust_state.canonical_json(operation_intent)).hexdigest()
             if (request["expectedSequence"] == self.sequence
                     and request["expectedConfigurationSha256"] == self.digest
                     and request["newSequence"] == self.sequence + 1
@@ -115,14 +133,60 @@ class SyntheticCustomerCAS:
                 self.digest = request["newConfigurationSha256"]
                 self.root_fingerprint = request["rootFingerprint"]
                 self.root_signature_sha256 = request["rootSignatureSha256"]
+                self.operations[request["transitionId"]] = {
+                    "operationSha256": operation_sha, "outcome": "committed",
+                    "targetSequence": request["newSequence"],
+                    "targetConfigurationSha256": request["newConfigurationSha256"],
+                    "targetRootFingerprint": request["rootFingerprint"],
+                    "targetRootSignatureSha256": request["rootSignatureSha256"],
+                    "resultSequence": self.sequence, "resultConfigurationSha256": self.digest,
+                    "resultRootFingerprint": self.root_fingerprint,
+                    "resultRootSignatureSha256": self.root_signature_sha256,
+                    "originalRequestId": request["requestId"],
+                }
                 receipt = self._signed("compare-and-swap", request["transitionId"],
                                        request["requestId"], "committed")
                 if self.lose_ack:
                     self.lose_ack = False
                     raise OSError("synthetic acknowledgement lost after commit")
                 return receipt
-            return self._signed("compare-and-swap", request["transitionId"],
-                                request["requestId"], "conflict")
+            self.operations.setdefault(request["transitionId"], {
+                "operationSha256": operation_sha, "outcome": "rejected",
+                "targetSequence": request["newSequence"],
+                "targetConfigurationSha256": request["newConfigurationSha256"],
+                "targetRootFingerprint": request["rootFingerprint"],
+                "targetRootSignatureSha256": request["rootSignatureSha256"],
+                "resultSequence": self.sequence, "resultConfigurationSha256": self.digest,
+                "resultRootFingerprint": self.root_fingerprint,
+                "resultRootSignatureSha256": self.root_signature_sha256,
+                "originalRequestId": request["requestId"],
+            })
+            return self._signed("compare-and-swap", request["transitionId"], request["requestId"], "conflict")
+
+    def resolve_operation(self, operation_id, operation_sha256, request_id):
+        row = self.operations.get(operation_id)
+        if row is None or row["operationSha256"] != operation_sha256:
+            raise OSError("synthetic operation unknown or payload mismatch")
+        self.audit_counter += 1
+        now = dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+        body = {
+            "schemaVersion": 1, "protocolVersion": trust_state.OPERATION_PROTOCOL_VERSION,
+            "action": "resolve-operation", "backendIdentity": "synthetic-cas-backend",
+            "customerId": "synthetic-customer", "namespace": self.namespace,
+            "operationId": operation_id, **row, "requestId": request_id,
+            "observedAt": now, "recordedAt": now,
+            "auditId": f"synthetic-audit-{self.audit_counter:06d}",
+            "attestationFingerprint": trust_state.customer_trust.fingerprint(self.public_key),
+            "durable": True,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            payload, signature = Path(directory) / "payload", Path(directory) / "sig"
+            payload.write_bytes(trust_state.canonical_json(body))
+            subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", str(self.private_key), "-rawin",
+                            "-in", str(payload), "-out", str(signature)], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            body["signature"] = signature.read_bytes().hex()
+        return body
 
     def lose_next_ack(self):
         self.lose_ack = True
@@ -329,7 +393,12 @@ class TrustStateClientTests(unittest.TestCase):
             self.assertEqual(resolved, f"{module_name}.plugin")
             self.assertFalse(cached)
             self.assertIn(entry_file.resolve(), allowed)
-            imported = importlib.import_module(resolved)
+            previous_dont_write = sys.dont_write_bytecode
+            sys.dont_write_bytecode = True
+            try:
+                imported = importlib.import_module(resolved)
+            finally:
+                sys.dont_write_bytecode = previous_dont_write
             loaded = trust_state._verify_loaded_adapter_origin(resolved, allowed)
             trust_state._VERIFIED_ADAPTER_MODULES[(resolved, "a" * 64)] = loaded
             resolved_again, _, cached_again = trust_state.verify_adapter_entry_point_origin(entry, "a" * 64)
@@ -569,12 +638,38 @@ class TrustStateClientTests(unittest.TestCase):
             self.client._advance_generation(document, self.digest(document),
                 root_signature=other_signature, root_public_key=other_public_path.read_bytes())
 
-    def test_lost_acknowledgement_is_resolved_by_one_signed_read(self):
+    def test_lost_acknowledgement_is_resolved_by_fresh_signed_operation_receipt(self):
         self.transport.lose_ack = True
         document = self.document(1)
         result = self.advance(self.client, document)
         self.assertEqual(result["sequence"], 1)
         self.assertEqual(self.transport.sequence, 1)
+        self.assertTrue(any(row["action"] == "resolve-operation" for row in self.client.audit_events))
+
+    def test_operation_receipt_rejects_untyped_outcome_and_original_request_identity(self):
+        self.transport.lose_ack = True
+        self.advance(self.client, self.document(1))
+        operation_id, row = next(iter(self.transport.operations.items()))
+
+        class MalformedTransport:
+            def __init__(self, inner, field, value):
+                self.inner = inner
+                self.field = field
+                self.value = value
+
+            def identity(self):
+                return self.inner.identity()
+
+            def resolve_operation(self, received_id, received_sha, request_id):
+                response = self.inner.resolve_operation(received_id, received_sha, request_id)
+                response[self.field] = self.value
+                return response
+
+        for field, value in (("outcome", []), ("originalRequestId", [])):
+            with self.subTest(field=field):
+                client = self.new_client(MalformedTransport(self.transport, field, value))
+                with self.assertRaisesRegex(trust_state.TrustStateError, "invalid field types"):
+                    client._resolve_operation(operation_id, row["operationSha256"])
 
     def test_backend_outage_and_unpinned_attestor_fail_closed(self):
         self.transport.fail_read = True

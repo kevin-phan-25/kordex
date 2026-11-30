@@ -37,6 +37,7 @@ must provide exactly these operations:
 identity() -> dict
 read_state(customer_id: str, namespace: str, transition_id: str, request_id: str) -> dict
 compare_and_swap(request: dict) -> dict
+resolve_operation(operation_id: str, operation_sha256: str, request_id: str) -> dict
 ```
 
 `identity()` returns exactly `protocolVersion`, `customerId`,
@@ -52,8 +53,14 @@ lowercase hexadecimal characters. The backend echoes it as `requestId` in the
 signed receipt. A receipt for an earlier request is rejected even when its
 signature and two-minute freshness window remain valid. CAS requests carry a
 fresh `requestId` of the same form, and the signed response binds that exact
-ID. `transitionId` identifies an idempotent generation change; `requestId`
-prevents replay of an earlier response for that transition.
+ID. `transitionId` is the stable generation-operation identity; `requestId`
+prevents replay of an earlier response for that operation. The server stores an
+operation payload digest that binds the expected head, target generation, and
+root authorization. A stable operation identity has exactly one terminal
+committed or rejected outcome; replaying it cannot re-evaluate the mutation
+against a newer head. Operation-result resolution uses a new single-use
+request challenge, while preserving the original CAS challenge in the signed
+historical receipt.
 
 `read_state` returns a signed receipt for action `read-state`, status `current`,
 and the current durable sequence and configuration digest. A new backend
@@ -105,9 +112,14 @@ the conformance reviewer.
   transition ID, unique request ID, customer, backend, namespace, current
   sequence, digest, and audit ID. The durable audit event retains the request
   ID so reviewers can correlate each response with its unique challenge.
-- After a lost CAS acknowledgement, the client performs one signed read. The
-  backend must make that read sufficient to establish whether the exact
-  transition committed. The client will not blindly retry the mutation.
+- After a lost CAS acknowledgement, the client requests a fresh authenticated
+  historical outcome at `POST /v1/trust-state/operation-result`. The signed
+  `kordex-m3-trust-state-operation-v1` receipt binds the stable operation ID,
+  exact operation payload digest, original request ID, new resolution request
+  ID, committed/rejected outcome, and generation. This remains conclusive if a
+  later generation has advanced. An unknown operation, payload mismatch,
+  unavailable history, stale receipt, or invalid signature fails closed; the
+  client never blindly retries the mutation or infers success from the head.
 - Backend outage, malformed or stale receipt, wrong identity, failed signature,
   ambiguous state, or a non-durable result blocks trust loading.
 - The backend retains an independently auditable mutation history and has a

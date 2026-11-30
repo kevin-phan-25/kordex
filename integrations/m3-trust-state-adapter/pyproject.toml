@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kordex-m3-trust-state-adapter"
-version = "1.0.0"
+version = "1.1.0"
 description = "Portable HTTPS client adapter for the Kordex M3 reference monotonic trust-state v2 service"
 requires-python = ">=3.11"
 dependencies = []

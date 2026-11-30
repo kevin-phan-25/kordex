@@ -31,6 +31,7 @@ except ImportError:  # importlib-based tests
 
 
 PROTOCOL_VERSION = "kordex-m3-trust-state-v2"
+OPERATION_PROTOCOL_VERSION = "kordex-m3-trust-state-operation-v1"
 CONFORMANCE_PROTOCOL = "kordex-m3-trust-state-conformance-v2"
 TRUST_STATE_CONFORMANCE_REPORT = Path("/etc/kordex/m3/trust-state-conformance.json")
 TRUST_STATE_CONFORMANCE_SIGNATURE = Path("/etc/kordex/m3/trust-state-conformance.json.sig")
@@ -117,6 +118,7 @@ class TrustStateTransport(Protocol):
                    request_id: str) -> dict: ...
 
     def compare_and_swap(self, request: dict) -> dict: ...
+    def resolve_operation(self, operation_id: str, operation_sha256: str, request_id: str) -> dict: ...
 
 
 class CustomerTrustStateAdapter(Protocol):
@@ -335,6 +337,96 @@ class CustomerTrustStateClient:
             raise TrustStateError("customer trust-state read returned a non-current state")
         return receipt
 
+    def _resolve_operation(self, operation_id: str, operation_sha256: str) -> dict:
+        resolver = getattr(self.transport, "resolve_operation", None)
+        if not callable(resolver):
+            raise TrustStateError("trust-state adapter does not implement authenticated operation reconciliation")
+        request_id = secrets.token_hex(32)
+        try:
+            response = resolver(operation_id, operation_sha256, request_id)
+        except Exception as error:
+            # Unknown, unavailable, or conflicting outcomes are intentionally
+            # indistinguishable from an unsafe ambiguous result to the caller.
+            raise TrustStateError("customer trust-state operation outcome is unknown or unavailable") from error
+        fields = {
+            "schemaVersion", "protocolVersion", "action", "backendIdentity", "customerId", "namespace",
+            "operationId", "operationSha256", "outcome", "targetSequence", "targetConfigurationSha256",
+            "targetRootFingerprint", "targetRootSignatureSha256", "resultSequence",
+            "resultConfigurationSha256", "resultRootFingerprint", "resultRootSignatureSha256",
+            "originalRequestId", "requestId", "observedAt", "recordedAt", "auditId",
+            "attestationFingerprint", "durable", "signature",
+        }
+        if not isinstance(response, dict) or set(response) != fields:
+            raise TrustStateError("customer trust-state operation receipt is incomplete")
+        unsigned = {key: value for key, value in response.items() if key != "signature"}
+        sig = response["signature"]
+        text_fields = (
+            "protocolVersion", "action", "backendIdentity", "customerId", "namespace", "operationId",
+            "operationSha256", "outcome", "targetConfigurationSha256", "targetRootFingerprint",
+            "targetRootSignatureSha256", "resultConfigurationSha256", "resultRootFingerprint",
+            "resultRootSignatureSha256", "originalRequestId", "requestId", "observedAt", "recordedAt",
+            "auditId", "attestationFingerprint",
+        )
+        if any(not isinstance(unsigned[key], str) for key in text_fields):
+            raise TrustStateError("customer trust-state operation receipt contains invalid field types")
+        digest_values = (
+            "operationSha256", "targetConfigurationSha256", "targetRootFingerprint",
+            "targetRootSignatureSha256", "resultConfigurationSha256", "resultRootFingerprint",
+            "resultRootSignatureSha256",
+        )
+        if (type(unsigned["schemaVersion"]) is not int or unsigned["schemaVersion"] != 1
+                or unsigned["protocolVersion"] != OPERATION_PROTOCOL_VERSION
+                or unsigned["action"] != "resolve-operation"
+                or unsigned["backendIdentity"] != self.backend_identity
+                or unsigned["customerId"] != self.customer_id or unsigned["namespace"] != self.namespace
+                or unsigned["operationId"] != operation_id or unsigned["operationSha256"] != operation_sha256
+                or unsigned["requestId"] != request_id or not REQUEST_ID.fullmatch(request_id)
+                or unsigned["outcome"] not in {"committed", "rejected"}
+                or type(unsigned["targetSequence"]) is not int or unsigned["targetSequence"] < 1
+                or type(unsigned["resultSequence"]) is not int or unsigned["resultSequence"] < 0
+                or any(not isinstance(unsigned[key], str) or not SHA256.fullmatch(unsigned[key])
+                       for key in digest_values)
+                or not REQUEST_ID.fullmatch(unsigned["originalRequestId"] or "")
+                or unsigned["attestationFingerprint"] != self.attestation_fingerprint
+                or unsigned["durable"] is not True
+                or not isinstance(unsigned["auditId"], str) or not IDENTITY.fullmatch(unsigned["auditId"])
+                or not isinstance(sig, str) or not re.fullmatch(r"[a-f0-9]{128}", sig)):
+            raise TrustStateError("customer trust-state operation receipt binding is invalid")
+        if unsigned["outcome"] == "committed" and (
+            unsigned["resultSequence"] != unsigned["targetSequence"]
+            or unsigned["resultConfigurationSha256"] != unsigned["targetConfigurationSha256"]
+            or unsigned["resultRootFingerprint"] != unsigned["targetRootFingerprint"]
+            or unsigned["resultRootSignatureSha256"] != unsigned["targetRootSignatureSha256"]
+        ):
+            raise TrustStateError("committed operation receipt does not bind its exact target generation")
+        try:
+            observed = customer_trust.parse_time(unsigned["observedAt"], "operation.observedAt")
+            recorded = customer_trust.parse_time(unsigned["recordedAt"], "operation.recordedAt")
+            now = self._now().astimezone(dt.timezone.utc)
+            if observed > now + CLOCK_SKEW or recorded > now + CLOCK_SKEW or now - observed > MAX_RECEIPT_AGE or recorded < observed:
+                raise TrustStateError("customer trust-state operation receipt is stale or future-dated")
+            customer_trust.verify_signature(canonical_json(unsigned), bytes.fromhex(sig), self.attestation_public_key)
+        except (customer_trust.TrustError, ValueError, TypeError) as error:
+            if isinstance(error, TrustStateError):
+                raise
+            raise TrustStateError("customer trust-state operation receipt signature or timestamp is invalid") from error
+        if any(row["auditId"] == unsigned["auditId"] for row in self._audit_events):
+            raise TrustStateError("customer trust-state backend replayed a prior operation audit identifier")
+        self._audit_events.append({
+            "action": unsigned["action"], "backendIdentity": self.backend_identity,
+            "customerId": self.customer_id, "namespace": self.namespace,
+            "transitionId": unsigned["operationId"], "sequence": unsigned["targetSequence"],
+            "requestId": unsigned["requestId"],
+            "configurationSha256": unsigned["targetConfigurationSha256"],
+            "auditId": unsigned["auditId"], "observedAt": unsigned["observedAt"],
+            "recordedAt": unsigned["recordedAt"], "attestationFingerprint": self.attestation_fingerprint,
+            "rootFingerprint": unsigned["targetRootFingerprint"],
+            "rootSignatureSha256": unsigned["targetRootSignatureSha256"],
+            "operationId": unsigned["operationId"], "operationSha256": unsigned["operationSha256"],
+            "outcome": unsigned["outcome"],
+        })
+        return unsigned
+
     @property
     def audit_events(self) -> list[dict]:
         return json.loads(canonical_json(self._audit_events))
@@ -390,12 +482,12 @@ class CustomerTrustStateClient:
         target_sequence = document["sequence"]
         root_fingerprint = customer_trust.fingerprint(root_public_key)
         root_signature_sha256 = hashlib.sha256(root_signature).hexdigest()
-        transition_id = hashlib.sha256(canonical_json({
+        read_transition_id = hashlib.sha256(canonical_json({
             "protocolVersion": PROTOCOL_VERSION, "customerId": self.customer_id,
-            "backendIdentity": self.backend_identity, "namespace": self.namespace, "targetSequence": target_sequence,
-            "targetDigest": configuration_sha256,
+            "backendIdentity": self.backend_identity, "namespace": self.namespace,
+            "targetSequence": target_sequence, "targetDigest": configuration_sha256,
         })).hexdigest()[:32]
-        current = self._read(transition_id)
+        current = self._read(read_transition_id)
         current_sequence, current_digest = current["sequence"], current["configurationSha256"]
         if current_sequence > target_sequence:
             raise TrustStateError("customer trust configuration rollback detected")
@@ -409,6 +501,22 @@ class CustomerTrustStateClient:
             raise TrustStateError("customer trust generation skipped; explicit customer recovery is required")
         if current_sequence == 0 and current_digest != EMPTY_DIGEST:
             raise TrustStateError("customer trust-state initial generation is inconsistent")
+        operation_seed = {
+            "protocolVersion": OPERATION_PROTOCOL_VERSION,
+            "backendIdentity": self.backend_identity,
+            "customerId": self.customer_id,
+            "expectedConfigurationSha256": current_digest,
+            "expectedSequence": current_sequence,
+            "namespace": self.namespace,
+            "newConfigurationSha256": configuration_sha256,
+            "newSequence": target_sequence,
+            "rootFingerprint": root_fingerprint,
+            "rootSignatureSha256": root_signature_sha256,
+        }
+        transition_id = hashlib.sha256(canonical_json(operation_seed)).hexdigest()[:32]
+        operation_intent = {key: value for key, value in operation_seed.items() if key != "protocolVersion"}
+        operation_intent["operationId"] = transition_id
+        operation_sha256 = hashlib.sha256(canonical_json(operation_intent)).hexdigest()
         request = {
             "schemaVersion": 1, "protocolVersion": PROTOCOL_VERSION, "action": "compare-and-swap",
             "customerId": self.customer_id, "backendIdentity": self.backend_identity,
@@ -425,23 +533,32 @@ class CustomerTrustStateClient:
         try:
             response = self.transport.compare_and_swap(request)
         except Exception:
-            # Never issue a second mutation after a lost acknowledgement. One
-            # signed read may prove the exact transition committed.
-            observed = self._read(transition_id)
-            if (observed["sequence"] == target_sequence and observed["configurationSha256"] == configuration_sha256
-                    and observed["rootFingerprint"] == root_fingerprint
-                    and observed["rootSignatureSha256"] == root_signature_sha256):
-                return self._state_result(target_sequence, configuration_sha256, [current, observed])
-            raise TrustStateError("customer trust-state update outcome is ambiguous; customer reconciliation is required")
+            # Never repeat a mutation after a lost acknowledgement. Resolve the
+            # stable operation identity with a fresh request challenge; the
+            # receipt remains exact even if a later generation has committed.
+            outcome = self._resolve_operation(transition_id, operation_sha256)
+            if outcome["outcome"] != "committed":
+                raise TrustStateError("customer trust-state operation was durably rejected")
+            return {
+                "sequence": target_sequence, "configurationSha256": configuration_sha256,
+                "durable": True, "backendIdentity": self.backend_identity, "namespace": self.namespace,
+                "attestationFingerprint": self.attestation_fingerprint,
+                "rootFingerprint": root_fingerprint, "rootSignatureSha256": root_signature_sha256,
+                "auditIds": [current["auditId"], outcome["auditId"]],
+            }
         receipt = self._verify_receipt(response, action="compare-and-swap", transition_id=transition_id,
                                        request_id=request["requestId"])
         if receipt["status"] == "conflict":
-            observed = self._read(transition_id)
-            if (observed["sequence"] == target_sequence and observed["configurationSha256"] == configuration_sha256
-                    and observed["rootFingerprint"] == root_fingerprint
-                    and observed["rootSignatureSha256"] == root_signature_sha256):
-                return self._state_result(target_sequence, configuration_sha256, [current, receipt, observed])
-            raise TrustStateError("concurrent trust-state change conflicts with this update")
+            outcome = self._resolve_operation(transition_id, operation_sha256)
+            if outcome["outcome"] == "committed":
+                return {
+                    "sequence": target_sequence, "configurationSha256": configuration_sha256,
+                    "durable": True, "backendIdentity": self.backend_identity, "namespace": self.namespace,
+                    "attestationFingerprint": self.attestation_fingerprint,
+                    "rootFingerprint": root_fingerprint, "rootSignatureSha256": root_signature_sha256,
+                    "auditIds": [current["auditId"], receipt["auditId"], outcome["auditId"]],
+                }
+            raise TrustStateError("concurrent trust-state change durably rejected this operation")
         if (receipt["status"] != "committed" or receipt["sequence"] != target_sequence
                 or receipt["configurationSha256"] != configuration_sha256
                 or receipt["rootFingerprint"] != root_fingerprint
