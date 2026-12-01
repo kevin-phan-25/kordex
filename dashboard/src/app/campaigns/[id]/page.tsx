@@ -10,7 +10,7 @@ import {api} from '../../../lib/api'
 import {publicBrand,requireSession} from '../../../lib/auth'
 import type {Approval,Campaign,CampaignEvent,Page,Target} from '../../../lib/types'
 import {approvalBlockedByParticipation} from '../../../lib/campaign-approval'
-import {date,shortID} from '../../../lib/format'
+import {date,dateInTimeZone,shortID} from '../../../lib/format'
 
 export const dynamic='force-dynamic'
 
@@ -86,7 +86,7 @@ export default async function CampaignDetail({params}:{params:Promise<{id:string
         <div className="card-head"><div><h2 className="card-title">Maintenance window</h2><div className="card-description">Explicit window and time zone</div></div><Clock3 size={15} color="#718198"/></div>
         <div className="card-body">
           {campaign.spec.windows.map((window,index)=><div className="rollout-item" key={index}>
-            <span className="rollout-step">{index+1}</span><span><span className="rollout-name" style={{display:'block'}}>{date(window.start)}</span><span className="rollout-meta">Until {date(window.end)} · {window.timeZone}</span></span>
+            <span className="rollout-step">{index+1}</span><span><span className="rollout-name" style={{display:'block'}}>{dateInTimeZone(window.start,window.timeZone)}</span><span className="rollout-meta">Until {dateInTimeZone(window.end,window.timeZone)} · {window.timeZone}</span></span>
             <Status value={new Date(window.end)>new Date()?'Scheduled':'Expired'}/>
           </div>)}
           <div className="banner info" style={{marginTop:15}}><Shield size={14}/>The cluster operator independently checks health, workload disruption budgets, node identity and local policy before any disruptive step.</div>
