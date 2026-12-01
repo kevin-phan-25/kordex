@@ -14,11 +14,16 @@ config:
   allowedClientSubjects: []
   enableConformanceRoot: false
   enableRecoveryFloors: false
+  recoveryAuthorityBindingConfigMapName: ""
 secrets:
   databaseUrlSecretName: ""
   databaseUrlKey: database-url
+  recoveryDatabaseUrlSecretName: ""
+  recoveryDatabaseUrlKey: recovery-database-url
   attestorKeySecretName: ""
   attestorKeyKey: attestor.key.pem
+  recoveryAuthorityKeySecretName: ""
+  recoveryAuthorityKeyKey: recovery-authority.key.pem
   tlsSecretName: ""
   clientCASecretName: ""
   clientCAKey: ca.crt
@@ -32,6 +37,7 @@ secrets:
 networkPolicy:
   allowedIngressCIDRs: []
   postgresCIDRs: []
+  recoveryPostgresCIDRs: []
   postgresPort: 5432
   dnsNamespaceSelector:
     kubernetes.io/metadata.name: kube-system

@@ -18,6 +18,21 @@ services:
       retries: 20
     restart: unless-stopped
 
+  trust-recovery-postgres:
+    image: ${KORDEX_POSTGRES_IMAGE:-docker.io/library/postgres:17-alpine}
+    environment:
+      POSTGRES_DB: ${KORDEX_RECOVERY_DB:-kordex_recovery}
+      POSTGRES_USER: ${KORDEX_RECOVERY_DB_USER:-kordex-recovery}
+      POSTGRES_PASSWORD: ${KORDEX_RECOVERY_DB_PASSWORD:?Set KORDEX_RECOVERY_DB_PASSWORD}
+    volumes:
+      - trust-recovery-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${KORDEX_RECOVERY_DB_USER:-kordex-recovery} -d ${KORDEX_RECOVERY_DB:-kordex_recovery}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
   kordex-trust-state:
     build:
       context: ../..
@@ -26,6 +41,10 @@ services:
       - "--listen=:8443"
       - "--probe-listen=:8081"
       - "--database-url-file=/var/run/kordex-trust-state/db-url"
+      - "--recovery-database-url-file=/var/run/kordex-trust-state/recovery-db-url"
+      - "--recovery-authority-binding-file=/var/run/kordex-trust-state/recovery-authority-binding.json"
+      - "--recovery-authority-binding-signature-file=/var/run/kordex-trust-state/recovery-authority-binding.sig"
+      - "--recovery-authority-key-file=/var/run/kordex-trust-state/recovery-authority.key.pem"
       - "--customer-id=${KORDEX_CUSTOMER_ID:?Set KORDEX_CUSTOMER_ID}"
       - "--backend-identity=${KORDEX_TRUST_BACKEND_ID:-kiqt-trust-state-ref-v1}"
       - "--allowed-namespaces=${KORDEX_TRUST_NAMESPACES:-kordex-prod-trust}"
@@ -43,6 +62,8 @@ services:
     depends_on:
       trust-postgres:
         condition: service_healthy
+      trust-recovery-postgres:
+        condition: service_healthy
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
@@ -50,3 +71,4 @@ services:
 
 volumes:
   trust-postgres-data:
+  trust-recovery-postgres-data:

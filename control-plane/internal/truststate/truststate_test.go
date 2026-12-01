@@ -172,10 +172,98 @@ func TestCryptoSPKIFingerprintAndProtectedFiles(t *testing.T) {
 	}
 }
 
+func TestNewServerRejectsMissingRecoveryAuthority(t *testing.T) {
+	_, attestorKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := pgxpool.New(context.Background(), "postgres://unused:unused@127.0.0.1:1/unused?sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	store, err := NewStore(pool, "test-backend", attestorKey, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewServer(store, ServerConfig{}); err == nil || !strings.Contains(err.Error(), "recovery authority is mandatory") {
+		t.Fatalf("serving must reject missing independent recovery authority, got %v", err)
+	}
+}
+
+func TestRecoveryAuthorityBindingRequiresRootSignatureAndFreshIdentity(t *testing.T) {
+	rootPub, rootKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorityPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootFP, err := SPKIFingerprint(rootPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorityFP, err := SPKIFingerprint(authorityPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 11, 30, 15, 0, 0, 0, time.UTC)
+	fields := map[string]any{
+		"schemaVersion": 2, "protocolVersion": recoveryBindingProtocol, "trustVersion": int64(1),
+		"customerId": "kordex-internal-qualification", "backendIdentity": "kiqt-trust-state-ref-v1",
+		"authorityId": "kiqt-recovery-authority-1", "authorityClusterId": "765611980000000001", "keyFingerprint": authorityFP, "rootFingerprint": rootFP,
+		"issuedAt": now.Add(-time.Minute).Format(time.RFC3339), "expiresAt": now.Add(time.Hour).Format(time.RFC3339),
+	}
+	payload, err := CanonicalJSON(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signature := ed25519.Sign(rootKey, payload)
+	got, err := VerifyRecoveryAuthorityBinding(payload, signature, rootPub, "kordex-internal-qualification", "kiqt-trust-state-ref-v1", now)
+	if err != nil || got.TrustVersion != 1 || got.KeyFingerprint != authorityFP {
+		t.Fatalf("valid binding rejected: %+v %v", got, err)
+	}
+	badSig := append([]byte(nil), signature...)
+	badSig[0] ^= 0x80
+	if _, err := VerifyRecoveryAuthorityBinding(payload, badSig, rootPub, "kordex-internal-qualification", "kiqt-trust-state-ref-v1", now); err == nil {
+		t.Fatal("tampered signature accepted")
+	}
+	if _, err := VerifyRecoveryAuthorityBinding(payload, signature, rootPub, "another-customer", "kiqt-trust-state-ref-v1", now); err == nil {
+		t.Fatal("binding replayed for another customer")
+	}
+	wrongCluster := map[string]any{}
+	for k, v := range fields {
+		wrongCluster[k] = v
+	}
+	wrongCluster["authorityClusterId"] = "not-a-postgres-system-identifier"
+	wrongClusterPayload, _ := CanonicalJSON(wrongCluster)
+	if _, err := VerifyRecoveryAuthorityBinding(wrongClusterPayload, ed25519.Sign(rootKey, wrongClusterPayload), rootPub, "kordex-internal-qualification", "kiqt-trust-state-ref-v1", now); err == nil {
+		t.Fatal("malformed authority cluster identity accepted")
+	}
+	expired := map[string]any{}
+	for k, v := range fields {
+		expired[k] = v
+	}
+	expired["expiresAt"] = now.Add(-time.Second).Format(time.RFC3339)
+	expiredPayload, _ := CanonicalJSON(expired)
+	if _, err := VerifyRecoveryAuthorityBinding(expiredPayload, ed25519.Sign(rootKey, expiredPayload), rootPub, "kordex-internal-qualification", "kiqt-trust-state-ref-v1", now); err == nil {
+		t.Fatal("expired binding accepted")
+	}
+}
+
+func TestRecoveryAuthorityBindingExpiryIsRecheckedDuringRuntime(t *testing.T) {
+	authority := &RecoveryAuthority{validUntil: time.Now().UTC().Add(-time.Second)}
+	if err := authority.checkBindingFresh(); err == nil || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("expired binding remained usable at runtime: %v", err)
+	}
+}
+
 func TestPostgresEndToEndProtocolV2(t *testing.T) {
 	dbURL := strings.TrimSpace(os.Getenv("KORDEX_TEST_DATABASE_URL"))
-	if dbURL == "" {
-		t.Skip("KORDEX_TEST_DATABASE_URL not set; skipping real PostgreSQL integration tests")
+	recoveryDBURL := strings.TrimSpace(os.Getenv("KORDEX_RECOVERY_TEST_DATABASE_URL"))
+	if dbURL == "" || recoveryDBURL == "" {
+		t.Skip("KORDEX_TEST_DATABASE_URL and KORDEX_RECOVERY_TEST_DATABASE_URL are required for independent real PostgreSQL integration tests")
 	}
 
 	ctx := context.Background()
@@ -184,6 +272,11 @@ func TestPostgresEndToEndProtocolV2(t *testing.T) {
 		t.Fatalf("pgxpool.New: %v", err)
 	}
 	defer pool.Close()
+	recoveryPool, err := pgxpool.New(ctx, recoveryDBURL)
+	if err != nil {
+		t.Fatalf("recovery pgxpool.New: %v", err)
+	}
+	defer recoveryPool.Close()
 
 	// Clean any prior test tables in isolated test DB.
 	for _, stmt := range []string{
@@ -198,6 +291,15 @@ func TestPostgresEndToEndProtocolV2(t *testing.T) {
 			t.Fatalf("cleanup %s: %v", stmt, err)
 		}
 	}
+	for _, stmt := range []string{
+		`DROP TABLE IF EXISTS kordex_recovery_events`,
+		`DROP TABLE IF EXISTS kordex_recovery_heads`,
+		`DROP TABLE IF EXISTS kordex_recovery_schema_migrations`,
+	} {
+		if _, err := recoveryPool.Exec(ctx, stmt); err != nil {
+			t.Fatalf("recovery cleanup %s: %v", stmt, err)
+		}
+	}
 
 	attestorPub, attestorPriv, _ := ed25519.GenerateKey(rand.Reader)
 	prodRootPub, prodRootPriv, _ := ed25519.GenerateKey(rand.Reader)
@@ -210,9 +312,75 @@ func TestPostgresEndToEndProtocolV2(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
-	// Apply migrations twice to prove idempotency.
+	// Concurrent replica startup must serialize schema migration and commit one
+	// complete migration history without duplicate DDL or version rows.
+	migrationPeer, err := NewStore(pool, "kiqt-trust-state-migration-peer", attestorPriv, attestorFP)
+	if err != nil {
+		t.Fatalf("NewStore migration peer: %v", err)
+	}
+	startMigrations := make(chan struct{})
+	migrationErrors := make(chan error, 2)
+	var migrationWG sync.WaitGroup
+	for _, candidate := range []*Store{store, migrationPeer} {
+		migrationWG.Add(1)
+		go func(candidate *Store) {
+			defer migrationWG.Done()
+			<-startMigrations
+			migrationErrors <- candidate.ApplyMigrations(ctx)
+		}(candidate)
+	}
+	close(startMigrations)
+	migrationWG.Wait()
+	close(migrationErrors)
+	for err := range migrationErrors {
+		if err != nil {
+			t.Fatalf("concurrent ApplyMigrations: %v", err)
+		}
+	}
 	if err := store.ApplyMigrations(ctx); err != nil {
-		t.Fatalf("ApplyMigrations #1: %v", err)
+		t.Fatalf("ApplyMigrations idempotency: %v", err)
+	}
+	_, recoveryPriv, _ := ed25519.GenerateKey(rand.Reader)
+	recoveryFP, _ := SPKIFingerprint(recoveryPriv.Public().(ed25519.PublicKey))
+	if _, err := NewRecoveryAuthority(ctx, pool, pool, "same-cluster-rejected", "765611980000000001", recoveryFP, 1, time.Now().Add(24*time.Hour), recoveryPriv); err == nil {
+		t.Fatal("recovery authority must reject the operational PostgreSQL cluster")
+	}
+	authorityClusterID, err := postgresSystemIdentifier(ctx, recoveryPool)
+	if err != nil {
+		t.Fatalf("read recovery PostgreSQL system identifier: %v", err)
+	}
+	if _, err := NewRecoveryAuthority(ctx, pool, recoveryPool, "wrong-authority-cluster-rejected", authorityClusterID+"1", recoveryFP, 1, time.Now().Add(24*time.Hour), recoveryPriv); err == nil {
+		t.Fatal("authority cluster replacement must be rejected against the root-authorized identity")
+	}
+	recovery, err := NewRecoveryAuthority(ctx, pool, recoveryPool, "kiqt-recovery-authority-test", authorityClusterID, recoveryFP, 1, time.Now().Add(24*time.Hour), recoveryPriv)
+	if err != nil {
+		t.Fatalf("NewRecoveryAuthority: %v", err)
+	}
+	recoveryPeer, err := NewRecoveryAuthority(ctx, pool, recoveryPool, "kiqt-recovery-authority-test", authorityClusterID, recoveryFP, 1, time.Now().Add(24*time.Hour), recoveryPriv)
+	if err != nil {
+		t.Fatalf("NewRecoveryAuthority migration peer: %v", err)
+	}
+	startAuthorityMigrations := make(chan struct{})
+	authorityMigrationErrors := make(chan error, 2)
+	var authorityMigrationWG sync.WaitGroup
+	for _, candidate := range []*RecoveryAuthority{recovery, recoveryPeer} {
+		authorityMigrationWG.Add(1)
+		go func(candidate *RecoveryAuthority) {
+			defer authorityMigrationWG.Done()
+			<-startAuthorityMigrations
+			authorityMigrationErrors <- candidate.ApplyMigrations(ctx)
+		}(candidate)
+	}
+	close(startAuthorityMigrations)
+	authorityMigrationWG.Wait()
+	close(authorityMigrationErrors)
+	for err := range authorityMigrationErrors {
+		if err != nil {
+			t.Fatalf("concurrent recovery authority migration: %v", err)
+		}
+	}
+	if err := store.SetRecoveryAuthority(recovery); err != nil {
+		t.Fatalf("SetRecoveryAuthority: %v", err)
 	}
 	if err := store.ApplyMigrations(ctx); err != nil {
 		t.Fatalf("ApplyMigrations #2: %v", err)
@@ -442,6 +610,9 @@ func TestPostgresEndToEndProtocolV2(t *testing.T) {
 	}
 
 	// 1. Health & readiness work without client cert (kubelet probe compatibility).
+	if err := store.VerifyRecoveryAuthority(ctx, []string{prodNS}, customerID); err != nil {
+		t.Fatalf("initial recovery authority verification: %v", err)
+	}
 	resp, err := noCertClient.Get(ts.URL + "/healthz")
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("/healthz failed: err=%v status=%v", err, resp)
@@ -449,7 +620,8 @@ func TestPostgresEndToEndProtocolV2(t *testing.T) {
 	resp.Body.Close()
 	resp, err = noCertClient.Get(ts.URL + "/readyz")
 	if err != nil || resp.StatusCode != http.StatusOK {
-		t.Fatalf("/readyz failed: err=%v status=%v", err, resp)
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("/readyz failed: err=%v status=%v body=%s", err, resp, raw)
 	}
 	resp.Body.Close()
 
@@ -622,6 +794,9 @@ func TestPostgresEndToEndProtocolV2(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewStore after restart: %v", err)
 	}
+	if err := store2.SetRecoveryAuthority(recovery); err != nil {
+		t.Fatalf("SetRecoveryAuthority after restart: %v", err)
+	}
 	floors := []RecoveryFloor{{
 		CustomerID:                  customerID,
 		Namespace:                   prodNS,
@@ -682,6 +857,9 @@ func TestPostgresEndToEndProtocolV2(t *testing.T) {
 	store3, err := NewStore(pool3, backendID, attestorPriv, attestorFP)
 	if err != nil {
 		t.Fatalf("NewStore before operation reconciliation: %v", err)
+	}
+	if err := store3.SetRecoveryAuthority(recovery); err != nil {
+		t.Fatalf("SetRecoveryAuthority before operation reconciliation: %v", err)
 	}
 	if err := store3.ApplyMigrations(ctx); err != nil {
 		t.Fatalf("ApplyMigrations after restart: %v", err)
@@ -821,14 +999,15 @@ func TestPostgresEndToEndProtocolV2(t *testing.T) {
 		resolveRejectedSHA, resolveRejectedReq)["outcome"] != "rejected" {
 		t.Fatalf("historically rejected operation must remain rejected after head advances: status=%d body=%s", code, string(raw))
 	}
-	// A database restoration that loses the operation row must become unknown,
-	// never an inferred success from the current head or generation table.
+	// A database restoration that loses an operation row must make the
+	// namespace unavailable because its local history no longer matches the
+	// independent authority. It must not infer success or return an unknown result.
 	if _, err := pool3.Exec(ctx, `DELETE FROM trust_state_operations WHERE customer_id=$1 AND namespace=$2 AND operation_id=$3`, customerID, lostAckNS, opA); err != nil {
 		t.Fatalf("simulate restoring a snapshot without operation A: %v", err)
 	}
 	resolveBody["requestId"] = randomHex32()
-	if code, _ := postJSON(authClient, "/v1/trust-state/operation-result", token, resolveBody); code != http.StatusNotFound {
-		t.Fatalf("restored database without operation history must return unknown, got %d", code)
+	if code, _ := postJSON(authClient, "/v1/trust-state/operation-result", token, resolveBody); code != http.StatusServiceUnavailable {
+		t.Fatalf("restored database without authority-matching operation history must fail closed, got %d", code)
 	}
 
 	var auditCount int
@@ -879,6 +1058,13 @@ func TestPostgresEndToEndProtocolV2(t *testing.T) {
 	if !strings.Contains(string(metricsBody), "kordex_trust_state_db_errors_total") {
 		t.Fatalf("metrics missing db_errors_total:\n%s", string(metricsBody))
 	}
+	// A valid signed head must not hide tampering in an earlier authority event.
+	if _, err := recoveryPool.Exec(ctx, `UPDATE kordex_recovery_events SET signature=decode(repeat('00',64),'hex') WHERE customer_id=$1 AND namespace=$2 AND sequence=1`, customerID, prodNS); err != nil {
+		t.Fatalf("tamper historical recovery event fixture: %v", err)
+	}
+	if _, err := recovery.Checkpoint(ctx, customerID, prodNS); err == nil || !strings.Contains(err.Error(), "signature verification failed") {
+		t.Fatalf("historical authority event tampering was not detected: %v", err)
+	}
 }
 
 type testPKI struct {
@@ -886,6 +1072,143 @@ type testPKI struct {
 	serverCert      tls.Certificate
 	clientCert      tls.Certificate
 	otherClientCert tls.Certificate
+}
+
+func TestRecoveryAuthorityReconcilesCommittedOperationAfterServiceRestart(t *testing.T) {
+	dbURL := strings.TrimSpace(os.Getenv("KORDEX_TEST_DATABASE_URL"))
+	authorityURL := strings.TrimSpace(os.Getenv("KORDEX_RECOVERY_TEST_DATABASE_URL"))
+	if dbURL == "" || authorityURL == "" {
+		t.Skip("independent real PostgreSQL databases are required")
+	}
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	authorityPool, err := pgxpool.New(ctx, authorityURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer authorityPool.Close()
+	attPub, attKey, _ := ed25519.GenerateKey(rand.Reader)
+	attFP, _ := SPKIFingerprint(attPub)
+	_, recoveryKey, _ := ed25519.GenerateKey(rand.Reader)
+	store, err := NewStore(pool, "kiqt-recovery-crash-test", attKey, attFP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ApplyMigrations(ctx); err != nil {
+		t.Fatal(err)
+	}
+	recoveryFP, _ := SPKIFingerprint(recoveryKey.Public().(ed25519.PublicKey))
+	authorityClusterID, err := postgresSystemIdentifier(ctx, authorityPool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovery, err := NewRecoveryAuthority(ctx, pool, authorityPool, "kiqt-recovery-authority-crash-test", authorityClusterID, recoveryFP, 1, time.Now().Add(24*time.Hour), recoveryKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := recovery.ApplyMigrations(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetRecoveryAuthority(recovery); err != nil {
+		t.Fatal(err)
+	}
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		t.Fatal(err)
+	}
+	namespace := "kordex-conformance-pending-" + hex.EncodeToString(suffix[:])
+	if _, err := recovery.InitializeNamespace(ctx, "kordex-internal-qualification", namespace, HeadRecord{
+		CustomerID: "kordex-internal-qualification", Namespace: namespace, Sequence: 0,
+		ConfigurationSHA256: EmptyDigest, RootFingerprint: EmptyDigest, RootSignatureSHA256: EmptyDigest,
+	}); err != nil {
+		t.Fatalf("initialize recovery genesis before fault injection: %v", err)
+	}
+	rootPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	rootFP, _ := SPKIFingerprint(rootPub)
+	config := "{\"schemaVersion\":1,\"namespace\":\"" + namespace + "\"}"
+	digest := SHA256Hex([]byte(config))
+	rootSignature := strings.Repeat("a", 128)
+	rootSignatureSHA := SHA256Hex([]byte(rootSignature))
+	var requestBytes, operationBytes [32]byte
+	_, _ = rand.Read(requestBytes[:])
+	_, _ = rand.Read(operationBytes[:])
+	command := CASCommand{CustomerID: "kordex-internal-qualification", Namespace: namespace, TransitionID: hex.EncodeToString(operationBytes[:]), RequestID: hex.EncodeToString(requestBytes[:]),
+		ExpectedSequence: 0, ExpectedConfigurationSHA256: EmptyDigest, NewSequence: 1, NewConfigurationSHA256: digest, CanonicalConfigJSON: config,
+		RootFingerprint: rootFP, RootSignatureSHA256: rootSignatureSHA, RootSignatureHex: rootSignature, ClientSubject: "integration-test"}
+	_, _ = authorityPool.Exec(ctx, "DROP TRIGGER IF EXISTS kordex_test_fail_recovery_append ON kordex_recovery_events")
+	_, _ = authorityPool.Exec(ctx, "DROP FUNCTION IF EXISTS kordex_test_fail_recovery_append()")
+	if _, err := authorityPool.Exec(ctx, "CREATE OR REPLACE FUNCTION kordex_test_fail_recovery_append() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected authority outage'; END $$"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authorityPool.Exec(ctx, "CREATE TRIGGER kordex_test_fail_recovery_append BEFORE INSERT ON kordex_recovery_events FOR EACH ROW EXECUTE FUNCTION kordex_test_fail_recovery_append()"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CompareAndSwap(ctx, command); err == nil {
+		t.Fatal("CAS returned success while authority append failed")
+	}
+	var localCount int
+	if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM trust_state_operations WHERE customer_id=$1 AND namespace=$2", command.CustomerID, namespace).Scan(&localCount); err != nil {
+		t.Fatal(err)
+	}
+	if localCount != 1 {
+		t.Fatalf("expected one committed local outcome pending authority reconciliation, got %d", localCount)
+	}
+	var authorityCount int
+	if err := authorityPool.QueryRow(ctx, "SELECT COUNT(*) FROM kordex_recovery_events WHERE customer_id=$1 AND namespace=$2", command.CustomerID, namespace).Scan(&authorityCount); err != nil {
+		t.Fatal(err)
+	}
+	if authorityCount != 1 {
+		t.Fatalf("authority genesis is missing or injected operation was accepted: event count %d", authorityCount)
+	}
+	if _, err := authorityPool.Exec(ctx, "DROP TRIGGER kordex_test_fail_recovery_append ON kordex_recovery_events"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authorityPool.Exec(ctx, "DROP FUNCTION kordex_test_fail_recovery_append()"); err != nil {
+		t.Fatal(err)
+	}
+	// A fresh Store models process restart. Its first read must reconcile the
+	// locally committed, signed pending event before returning any receipt.
+	restarted, err := NewStore(pool, "kiqt-recovery-crash-test", attKey, attFP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.SetRecoveryAuthority(recovery); err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := restarted.ReadState(ctx, command.CustomerID, namespace, command.TransitionID, strings.Repeat("b", 64), "integration-test")
+	if err != nil {
+		t.Fatalf("read did not reconcile pending operation: %v", err)
+	}
+	if receipt.Sequence != 1 || receipt.ConfigurationSHA256 != digest {
+		t.Fatalf("unexpected reconciled head: %+v", receipt)
+	}
+	operationSHA, err := CASOperationSHA256("kiqt-recovery-crash-test", command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := restarted.ResolveOperation(ctx, command.CustomerID, namespace, command.TransitionID, operationSHA, strings.Repeat("c", 64), "integration-test")
+	if err != nil {
+		t.Fatalf("resolve exact outcome after restart: %v", err)
+	}
+	if resolved.Outcome != "committed" || resolved.OperationSHA256 != operationSHA || resolved.ResultSequence != 1 {
+		t.Fatalf("wrong reconciled outcome: %+v", resolved)
+	}
+	checkpoint, err := recovery.Checkpoint(ctx, command.CustomerID, namespace)
+	if err != nil || checkpoint.Event.Sequence != 1 {
+		t.Fatalf("authority did not persist reconciled checkpoint: seq=%d err=%v", checkpoint.Event.Sequence, err)
+	}
+	// A stale operational PostgreSQL restore must not be accepted even when
+	// the service process restarts and the authority database remains available.
+	if _, err := pool.Exec(ctx, `DELETE FROM trust_state_heads WHERE customer_id=$1 AND namespace=$2`, command.CustomerID, namespace); err != nil {
+		t.Fatalf("simulate stale operational database restore: %v", err)
+	}
+	if err := restarted.VerifyRecoveryAuthority(ctx, []string{namespace}, command.CustomerID); err == nil {
+		t.Fatal("stale operational PostgreSQL state was accepted against the independent recovery authority")
+	}
 }
 
 func generateTestPKI(t *testing.T, allowedCN string) testPKI {

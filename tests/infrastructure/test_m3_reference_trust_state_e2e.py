@@ -9,6 +9,7 @@ import importlib.metadata
 import json
 import os
 from pathlib import Path
+import secrets
 import socket
 import ssl
 import subprocess
@@ -211,8 +212,9 @@ class TestM3ReferenceTrustStateAdapterPackaging(unittest.TestCase):
 class TestM3ReferenceTrustStateRealPostgresE2E(unittest.TestCase):
     def test_installed_wheel_conformance_and_production_flow_against_real_go_and_postgres(self) -> None:
         db_url = os.environ.get("KORDEX_TEST_DATABASE_URL", "").strip()
-        if not db_url:
-            self.skipTest("KORDEX_TEST_DATABASE_URL not set; skipping real Go+Postgres E2E test")
+        recovery_db_url = os.environ.get("KORDEX_RECOVERY_TEST_DATABASE_URL", "").strip()
+        if not db_url or not recovery_db_url:
+            self.skipTest("KORDEX_TEST_DATABASE_URL and KORDEX_RECOVERY_TEST_DATABASE_URL are required for the independent real PostgreSQL E2E test")
 
         with tempfile.TemporaryDirectory(prefix="kordex-trust-e2e-") as td:
             root = Path(td)
@@ -237,9 +239,10 @@ class TestM3ReferenceTrustStateRealPostgresE2E(unittest.TestCase):
             keys_dir = root / "keys"
             keys_dir.mkdir(mode=0o755)
             pki = _generate_mtls_pki(keys_dir)
-            root_priv, root_pub, root_pub_bytes, _ = _generate_ed25519_pair(keys_dir, "qual-root")
+            root_priv, root_pub, root_pub_bytes, root_fp = _generate_ed25519_pair(keys_dir, "qual-root")
             conf_priv, conf_pub, conf_pub_bytes, _ = _generate_ed25519_pair(keys_dir, "conf-root")
             att_priv, att_pub, att_pub_bytes, att_fp = _generate_ed25519_pair(keys_dir, "attestor")
+            recovery_priv, _, _, recovery_fp = _generate_ed25519_pair(keys_dir, "recovery-authority")
             rev_priv, _, rev_pub_bytes, rev_fp = _generate_ed25519_pair(keys_dir, "reviewer")
             sig_priv, _, sig_pub_bytes, sig_fp = _generate_ed25519_pair(keys_dir, "release-signer")
             ver_priv, _, ver_pub_bytes, ver_fp = _generate_ed25519_pair(keys_dir, "release-verifier")
@@ -248,13 +251,46 @@ class TestM3ReferenceTrustStateRealPostgresE2E(unittest.TestCase):
             token_file = keys_dir / "bearer.token"
             token_file.write_text("kordex-e2e-bearer-token-9876543210abcdef\n", encoding="utf-8")
             os.chmod(token_file, 0o600)
+            customer_id = "kordex-internal-qualification"
+            backend_id = "kiqt-trust-state-ref-v1"
             db_url_file = keys_dir / "database.url"
             db_url_file.write_text(db_url + "\n", encoding="utf-8")
             os.chmod(db_url_file, 0o600)
+            recovery_db_url_file = keys_dir / "recovery-database.url"
+            recovery_db_url_file.write_text(recovery_db_url + "\n", encoding="utf-8")
+            os.chmod(recovery_db_url_file, 0o600)
+            authority_cluster_id = subprocess.run(
+                [str(binary), "--database-url-file", str(recovery_db_url_file), "--print-postgres-system-identifier"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            self.assertTrue(authority_cluster_id.isdecimal() and int(authority_cluster_id) > 0)
+            recovery_binding_file = keys_dir / "recovery-authority-binding.json"
+            recovery_binding_signature_file = keys_dir / "recovery-authority-binding.sig"
+            binding_now = dt.datetime.now(dt.timezone.utc)
+            recovery_binding = {
+                "schemaVersion": 2,
+                "protocolVersion": "kordex-trust-recovery-authority-binding-v2",
+                "trustVersion": 1,
+                "customerId": customer_id,
+                "backendIdentity": backend_id,
+                "authorityId": "kiqt-recovery-authority-e2e",
+                "authorityClusterId": authority_cluster_id,
+                "keyFingerprint": recovery_fp,
+                "rootFingerprint": root_fp,
+                "issuedAt": (binding_now - dt.timedelta(minutes=1)).isoformat().replace("+00:00", "Z"),
+                "expiresAt": (binding_now + dt.timedelta(days=1)).isoformat().replace("+00:00", "Z"),
+            }
+            binding_bytes = customer_trust.canonical_json(recovery_binding)
+            recovery_binding_file.write_bytes(binding_bytes)
+            recovery_binding_signature_file.write_bytes(_sign_ed25519(root_priv, binding_bytes))
+            os.chmod(recovery_binding_file, 0o444)
+            os.chmod(recovery_binding_signature_file, 0o444)
 
-            customer_id = "kordex-internal-qualification"
-            backend_id = "kiqt-trust-state-ref-v1"
-            prod_ns = "kordex-prod-trust-e2e"
+            # Generated keys and authority state are intentionally ephemeral;
+            # never reuse a namespace from a prior test process.
+            prod_ns = f"kordex-prod-trust-e2e-{secrets.token_hex(6)}"
             port = _free_local_port()
             endpoint = f"https://127.0.0.1:{port}"
 
@@ -287,6 +323,10 @@ class TestM3ReferenceTrustStateRealPostgresE2E(unittest.TestCase):
                     str(binary),
                     "--listen", f"127.0.0.1:{port}",
                     "--database-url-file", str(db_url_file),
+                    "--recovery-database-url-file", str(recovery_db_url_file),
+                    "--recovery-authority-binding-file", str(recovery_binding_file),
+                    "--recovery-authority-binding-signature-file", str(recovery_binding_signature_file),
+                    "--recovery-authority-key-file", str(recovery_priv),
                     "--customer-id", customer_id,
                     "--backend-identity", backend_id,
                     "--allowed-namespaces", prod_ns,
@@ -562,6 +602,10 @@ class TestM3ReferenceTrustStateRealPostgresE2E(unittest.TestCase):
                             str(binary),
                             "--listen", f"127.0.0.1:{port}",
                             "--database-url-file", str(db_url_file),
+                            "--recovery-database-url-file", str(recovery_db_url_file),
+                            "--recovery-authority-binding-file", str(recovery_binding_file),
+                            "--recovery-authority-binding-signature-file", str(recovery_binding_signature_file),
+                            "--recovery-authority-key-file", str(recovery_priv),
                             "--customer-id", customer_id,
                             "--backend-identity", backend_id,
                             "--allowed-namespaces", prod_ns,

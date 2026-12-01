@@ -1,0 +1,510 @@
+package truststate
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	authoritymigrations "kordex.local/control-plane/migrations/trustauthority"
+)
+
+const recoveryProtocolVersion = "kordex-trust-recovery-authority-v1"
+
+// RecoveryEvent is a canonical, signed operation checkpoint stored outside the
+// trust-state database. Sequence counts every accepted or rejected CAS intent.
+type RecoveryEvent struct {
+	ProtocolVersion           string `json:"protocolVersion"`
+	AuthorityID               string `json:"authorityId"`
+	AuthorityClusterID        string `json:"authorityClusterId"`
+	AuthorityKeyFingerprint   string `json:"authorityKeyFingerprint"`
+	BindingTrustVersion       int64  `json:"bindingTrustVersion"`
+	CustomerID                string `json:"customerId"`
+	Namespace                 string `json:"namespace"`
+	Sequence                  int64  `json:"sequence"`
+	PreviousDigest            string `json:"previousDigest"`
+	OperationID               string `json:"operationId"`
+	OperationSHA256           string `json:"operationSha256"`
+	Outcome                   string `json:"outcome"`
+	TargetSequence            int64  `json:"targetSequence"`
+	TargetConfigurationSHA256 string `json:"targetConfigurationSha256"`
+	TargetRootFingerprint     string `json:"targetRootFingerprint"`
+	TargetRootSignatureSHA256 string `json:"targetRootSignatureSha256"`
+	ResultSequence            int64  `json:"resultSequence"`
+	ResultConfigurationSHA256 string `json:"resultConfigurationSha256"`
+	ResultRootFingerprint     string `json:"resultRootFingerprint"`
+	ResultRootSignatureSHA256 string `json:"resultRootSignatureSha256"`
+	OriginalRequestID         string `json:"originalRequestId"`
+	DecidedAt                 string `json:"decidedAt"`
+}
+
+// RecoveryCheckpoint is a signed authority head. Its payload is the exact
+// canonical RecoveryEvent for the current namespace sequence.
+type RecoveryCheckpoint struct {
+	Event     RecoveryEvent
+	Payload   []byte
+	Digest    string
+	Signature []byte
+}
+
+// RecoveryAuthority is backed by a PostgreSQL cluster independent from the
+// operational trust-state cluster. Its signing key must be separately
+// protected and its database backup/restore domain independently controlled.
+type RecoveryAuthority struct {
+	pool         *pgxpool.Pool
+	authorityID  string
+	privateKey   ed25519.PrivateKey
+	publicKey    ed25519.PublicKey
+	fingerprint  string
+	clusterID    string
+	trustVersion int64
+	validUntil   time.Time
+}
+
+// NewRecoveryAuthority requires a different PostgreSQL cluster from the
+// operational store. pg_control_system access must be granted to the service
+// identity (for example through pg_monitor); failure to verify separation is
+// fatal rather than falling back to database-name comparison.
+func NewRecoveryAuthority(ctx context.Context, operationalPool, authorityPool *pgxpool.Pool, authorityID, expectedClusterID, expectedFingerprint string, trustVersion int64, validUntil time.Time, key ed25519.PrivateKey) (*RecoveryAuthority, error) {
+	if operationalPool == nil || authorityPool == nil {
+		return nil, errors.New("operational and recovery authority PostgreSQL pools are required")
+	}
+	if !identityRe.MatchString(authorityID) {
+		return nil, errors.New("recovery authority identity is invalid")
+	}
+	if len(key) != ed25519.PrivateKeySize {
+		return nil, errors.New("valid Ed25519 recovery authority key is required")
+	}
+	if !ValidPostgresSystemIdentifier(expectedClusterID) || len(expectedFingerprint) != 64 || !sha256Re.MatchString(expectedFingerprint) || trustVersion < 1 || !validUntil.After(time.Now().UTC()) {
+		return nil, errors.New("root-authorized recovery authority cluster identity, fingerprint, version, and future expiry are required")
+	}
+	operationalSystemID, err := postgresSystemIdentifier(ctx, operationalPool)
+	if err != nil {
+		return nil, fmt.Errorf("verify operational PostgreSQL cluster identity: %w", err)
+	}
+	authoritySystemID, err := postgresSystemIdentifier(ctx, authorityPool)
+	if err != nil {
+		return nil, fmt.Errorf("verify recovery PostgreSQL cluster identity: %w", err)
+	}
+	if operationalSystemID == authoritySystemID {
+		return nil, errors.New("recovery authority must use an independently persisted PostgreSQL cluster")
+	}
+	if authoritySystemID != expectedClusterID {
+		return nil, errors.New("recovery PostgreSQL cluster identity does not match the root-authorized binding")
+	}
+	pub := key.Public().(ed25519.PublicKey)
+	fingerprint, err := SPKIFingerprint(pub)
+	if err != nil {
+		return nil, err
+	}
+	if fingerprint != expectedFingerprint {
+		return nil, errors.New("recovery authority key does not match the root-authorized fingerprint")
+	}
+	return &RecoveryAuthority{pool: authorityPool, authorityID: authorityID, privateKey: key, publicKey: pub, fingerprint: fingerprint, clusterID: authoritySystemID, trustVersion: trustVersion, validUntil: validUntil.UTC()}, nil
+}
+
+// ValidPostgresSystemIdentifier accepts PostgreSQL's canonical unsigned decimal
+// system identifier representation used by the root-signed authority binding.
+func ValidPostgresSystemIdentifier(value string) bool {
+	if strings.TrimSpace(value) != value || value == "" {
+		return false
+	}
+	parsed, err := strconv.ParseUint(value, 10, 64)
+	return err == nil && parsed > 0 && strconv.FormatUint(parsed, 10) == value
+}
+
+func (a *RecoveryAuthority) checkBindingFresh() error {
+	if a == nil || !a.validUntil.After(time.Now().UTC()) {
+		return errors.New("root-authorized recovery authority binding has expired")
+	}
+	return nil
+}
+
+func postgresSystemIdentifier(ctx context.Context, pool *pgxpool.Pool) (string, error) {
+	var id string
+	if err := pool.QueryRow(ctx, `SELECT system_identifier::text FROM pg_control_system()`).Scan(&id); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(id) == "" {
+		return "", errors.New("PostgreSQL returned an empty system identifier")
+	}
+	return id, nil
+}
+
+func (a *RecoveryAuthority) Fingerprint() string { return a.fingerprint }
+
+// ApplyMigrations applies the authority schema to the separate authority DB.
+func (a *RecoveryAuthority) ApplyMigrations(ctx context.Context) error {
+	entries, err := fs.ReadDir(authoritymigrations.Files, ".")
+	if err != nil {
+		return fmt.Errorf("read recovery authority migrations: %w", err)
+	}
+	type migration struct {
+		version int
+		name    string
+	}
+	var ordered []migration
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
+			continue
+		}
+		prefix, _, ok := strings.Cut(entry.Name(), "_")
+		if !ok {
+			return fmt.Errorf("invalid authority migration filename %s", entry.Name())
+		}
+		version, err := strconv.Atoi(prefix)
+		if err != nil || version <= 0 {
+			return fmt.Errorf("invalid authority migration version %s", entry.Name())
+		}
+		ordered = append(ordered, migration{version, entry.Name()})
+	}
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].version < ordered[j].version })
+	tx, err := a.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin recovery authority migration transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('kordex:truststate:recovery-authority:migrations:v1', 0))`); err != nil {
+		return fmt.Errorf("lock recovery authority migrations: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS kordex_recovery_schema_migrations (version INTEGER PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`); err != nil {
+		return err
+	}
+	for _, m := range ordered {
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kordex_recovery_schema_migrations WHERE version=$1)`, m.version).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			continue
+		}
+		raw, err := authoritymigrations.Files.ReadFile(m.name)
+		if err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, string(raw)); err == nil {
+			_, err = tx.Exec(ctx, `INSERT INTO kordex_recovery_schema_migrations(version) VALUES($1)`, m.version)
+		}
+		if err != nil {
+			return fmt.Errorf("apply authority migration %s: %w", m.name, err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit recovery authority migrations: %w", err)
+	}
+	return nil
+}
+
+func (a *RecoveryAuthority) signEvent(event RecoveryEvent) (RecoveryCheckpoint, error) {
+	payload, err := CanonicalJSON(event)
+	if err != nil {
+		return RecoveryCheckpoint{}, err
+	}
+	digest := SHA256Hex(payload)
+	return RecoveryCheckpoint{Event: event, Payload: payload, Digest: digest, Signature: ed25519.Sign(a.privateKey, payload)}, nil
+}
+
+func (a *RecoveryAuthority) verifyCheckpoint(checkpoint RecoveryCheckpoint) error {
+	if checkpoint.Event.ProtocolVersion != recoveryProtocolVersion || checkpoint.Event.AuthorityID != a.authorityID || checkpoint.Event.AuthorityClusterID != a.clusterID ||
+		checkpoint.Event.AuthorityKeyFingerprint != a.fingerprint || checkpoint.Event.BindingTrustVersion != a.trustVersion {
+		return errors.New("recovery checkpoint protocol or authority identity mismatch")
+	}
+	canonical, err := CanonicalJSON(checkpoint.Event)
+	if err != nil {
+		return err
+	}
+	if string(canonical) != string(checkpoint.Payload) {
+		return errors.New("recovery checkpoint payload is not canonical")
+	}
+	if SHA256Hex(canonical) != checkpoint.Digest {
+		return errors.New("recovery checkpoint digest does not match payload")
+	}
+	if len(checkpoint.Signature) != ed25519.SignatureSize || !ed25519.Verify(a.publicKey, canonical, checkpoint.Signature) {
+		return fmt.Errorf("recovery checkpoint signature verification failed (length %d)", len(checkpoint.Signature))
+	}
+	return nil
+}
+
+func (a *RecoveryAuthority) readCheckpoint(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}, customerID, namespace string) (RecoveryCheckpoint, error) {
+	if err := a.checkBindingFresh(); err != nil {
+		return RecoveryCheckpoint{}, err
+	}
+	var cp RecoveryCheckpoint
+	var payload, signature []byte
+	err := q.QueryRow(ctx, `SELECT payload,payload_sha256,signature FROM kordex_recovery_heads WHERE customer_id=$1 AND namespace=$2`, customerID, namespace).Scan(&payload, &cp.Digest, &signature)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return RecoveryCheckpoint{}, pgx.ErrNoRows
+	}
+	if err != nil {
+		return RecoveryCheckpoint{}, err
+	}
+	if err := jsonUnmarshalStrictRecovery(payload, &cp.Event); err != nil {
+		return RecoveryCheckpoint{}, err
+	}
+	cp.Payload, cp.Signature = payload, signature
+	if err := a.verifyCheckpoint(cp); err != nil {
+		return RecoveryCheckpoint{}, err
+	}
+	var storedSequence int64
+	if err := q.QueryRow(ctx, `SELECT sequence FROM kordex_recovery_heads WHERE customer_id=$1 AND namespace=$2`, customerID, namespace).Scan(&storedSequence); err != nil {
+		return RecoveryCheckpoint{}, err
+	}
+	if storedSequence != cp.Event.Sequence {
+		return RecoveryCheckpoint{}, errors.New("recovery checkpoint sequence differs from persisted head")
+	}
+	var eventCount, minSequence, maxSequence int64
+	if err := q.QueryRow(ctx, `SELECT COUNT(*),COALESCE(MIN(sequence),0),COALESCE(MAX(sequence),0) FROM kordex_recovery_events WHERE customer_id=$1 AND namespace=$2`, customerID, namespace).Scan(&eventCount, &minSequence, &maxSequence); err != nil {
+		return RecoveryCheckpoint{}, err
+	}
+	if eventCount != storedSequence+1 || minSequence != 0 || maxSequence != storedSequence {
+		return RecoveryCheckpoint{}, errors.New("recovery authority event history is incomplete or out of sequence")
+	}
+	// Validate the complete authenticated history. Validating only the signed head
+	// would allow corruption or deletion of an earlier event to remain invisible.
+	eventRows, err := q.Query(ctx, `SELECT sequence,payload,payload_sha256,signature FROM kordex_recovery_events WHERE customer_id=$1 AND namespace=$2 ORDER BY sequence`, customerID, namespace)
+	if err != nil {
+		return RecoveryCheckpoint{}, err
+	}
+	previous := EmptyDigest
+	var expected int64
+	for eventRows.Next() {
+		var sequence int64
+		var eventPayload, eventSignature []byte
+		var eventDigest string
+		if err := eventRows.Scan(&sequence, &eventPayload, &eventDigest, &eventSignature); err != nil {
+			eventRows.Close()
+			return RecoveryCheckpoint{}, err
+		}
+		var event RecoveryEvent
+		if err := jsonUnmarshalStrictRecovery(eventPayload, &event); err != nil {
+			eventRows.Close()
+			return RecoveryCheckpoint{}, err
+		}
+		entry := RecoveryCheckpoint{Event: event, Payload: eventPayload, Digest: eventDigest, Signature: eventSignature}
+		if err := a.verifyCheckpoint(entry); err != nil {
+			eventRows.Close()
+			return RecoveryCheckpoint{}, fmt.Errorf("verify recovery event %d: %w", sequence, err)
+		}
+		if sequence != expected || event.Sequence != sequence || event.CustomerID != customerID || event.Namespace != namespace || event.PreviousDigest != previous {
+			eventRows.Close()
+			return RecoveryCheckpoint{}, fmt.Errorf("recovery authority event chain is invalid at sequence %d", sequence)
+		}
+		if sequence == 0 && (event.Outcome != "genesis" || event.OperationID != "") {
+			eventRows.Close()
+			return RecoveryCheckpoint{}, errors.New("recovery authority genesis event is malformed")
+		}
+		previous = eventDigest
+		expected++
+	}
+	if err := eventRows.Err(); err != nil {
+		eventRows.Close()
+		return RecoveryCheckpoint{}, err
+	}
+	eventRows.Close()
+	if expected != storedSequence+1 || previous != cp.Digest || string(payload) != string(cp.Payload) || string(signature) != string(cp.Signature) {
+		return RecoveryCheckpoint{}, errors.New("recovery authority head does not match the verified immutable event chain")
+	}
+	return cp, nil
+}
+
+// Checkpoint loads and authenticates the current namespace checkpoint.
+func (a *RecoveryAuthority) Checkpoint(ctx context.Context, customerID, namespace string) (RecoveryCheckpoint, error) {
+	tx, err := a.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return RecoveryCheckpoint{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	checkpoint, err := a.readCheckpoint(ctx, tx, customerID, namespace)
+	if err != nil {
+		return RecoveryCheckpoint{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return RecoveryCheckpoint{}, err
+	}
+	return checkpoint, nil
+}
+
+// EventForOperation returns a cryptographically verified immutable historical
+// outcome from the independent ledger.
+func (a *RecoveryAuthority) EventForOperation(ctx context.Context, customerID, namespace, operationID string) (RecoveryCheckpoint, error) {
+	if err := a.checkBindingFresh(); err != nil {
+		return RecoveryCheckpoint{}, err
+	}
+	var payload, signature []byte
+	var digest string
+	err := a.pool.QueryRow(ctx, `SELECT payload,payload_sha256,signature FROM kordex_recovery_events WHERE customer_id=$1 AND namespace=$2 AND operation_id=$3`, customerID, namespace, operationID).Scan(&payload, &digest, &signature)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return RecoveryCheckpoint{}, pgx.ErrNoRows
+	}
+	if err != nil {
+		return RecoveryCheckpoint{}, err
+	}
+	var event RecoveryEvent
+	if err := jsonUnmarshalStrictRecovery(payload, &event); err != nil {
+		return RecoveryCheckpoint{}, err
+	}
+	cp := RecoveryCheckpoint{Event: event, Payload: payload, Digest: digest, Signature: signature}
+	if err := a.verifyCheckpoint(cp); err != nil {
+		return RecoveryCheckpoint{}, err
+	}
+	if event.CustomerID != customerID || event.Namespace != namespace || event.OperationID != operationID || event.Sequence <= 0 {
+		return RecoveryCheckpoint{}, errors.New("recovery operation event identity mismatch")
+	}
+	return cp, nil
+}
+
+// InitializeNamespace creates a signed genesis checkpoint only for an empty
+// operational namespace. Existing unanchored history must use an explicitly
+// authorized recovery/bootstrap procedure and is never adopted automatically.
+func (a *RecoveryAuthority) InitializeNamespace(ctx context.Context, customerID, namespace string, head HeadRecord) (RecoveryCheckpoint, error) {
+	if err := a.checkBindingFresh(); err != nil {
+		return RecoveryCheckpoint{}, err
+	}
+	if head.Sequence != 0 || head.ConfigurationSHA256 != EmptyDigest || head.RootFingerprint != EmptyDigest || head.RootSignatureSHA256 != EmptyDigest {
+		return RecoveryCheckpoint{}, errors.New("only an empty trust-state namespace can be initialized automatically")
+	}
+	tx, err := a.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return RecoveryCheckpoint{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1 || ':' || $2, 917331))`, customerID, namespace); err != nil {
+		return RecoveryCheckpoint{}, err
+	}
+	if existing, err := a.readCheckpoint(ctx, tx, customerID, namespace); err == nil {
+		if existing.Event.Sequence != 0 || existing.Event.ResultSequence != 0 || existing.Event.ResultConfigurationSHA256 != EmptyDigest {
+			return RecoveryCheckpoint{}, errors.New("recovery namespace already has a non-genesis checkpoint")
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return RecoveryCheckpoint{}, err
+		}
+		return existing, nil
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return RecoveryCheckpoint{}, err
+	}
+	event := RecoveryEvent{ProtocolVersion: recoveryProtocolVersion, AuthorityID: a.authorityID, AuthorityClusterID: a.clusterID,
+		AuthorityKeyFingerprint: a.fingerprint, BindingTrustVersion: a.trustVersion, CustomerID: customerID, Namespace: namespace,
+		Sequence: 0, PreviousDigest: EmptyDigest, OperationSHA256: EmptyDigest, Outcome: "genesis",
+		TargetConfigurationSHA256: EmptyDigest, TargetRootFingerprint: EmptyDigest, TargetRootSignatureSHA256: EmptyDigest,
+		ResultConfigurationSHA256: EmptyDigest, ResultRootFingerprint: EmptyDigest, ResultRootSignatureSHA256: EmptyDigest,
+		OriginalRequestID: EmptyDigest, DecidedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+	cp, err := a.signEvent(event)
+	if err != nil {
+		return RecoveryCheckpoint{}, err
+	}
+	if err := a.verifyCheckpoint(cp); err != nil {
+		return RecoveryCheckpoint{}, fmt.Errorf("verify generated recovery genesis: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO kordex_recovery_heads(customer_id,namespace,sequence,payload,payload_sha256,signature) VALUES($1,$2,0,$3,$4,$5)`, customerID, namespace, cp.Payload, cp.Digest, cp.Signature); err != nil {
+		return RecoveryCheckpoint{}, err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO kordex_recovery_events(customer_id,namespace,sequence,operation_id,operation_sha256,payload,payload_sha256,signature) VALUES($1,$2,0,'',$3,$4,$5,$6)`, customerID, namespace, EmptyDigest, cp.Payload, cp.Digest, cp.Signature); err != nil {
+		return RecoveryCheckpoint{}, err
+	}
+	var storedSignature []byte
+	if err := tx.QueryRow(ctx, `SELECT signature FROM kordex_recovery_heads WHERE customer_id=$1 AND namespace=$2`, customerID, namespace).Scan(&storedSignature); err != nil {
+		return RecoveryCheckpoint{}, err
+	}
+	if string(storedSignature) != string(cp.Signature) {
+		return RecoveryCheckpoint{}, errors.New("PostgreSQL changed recovery genesis signature bytes")
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return RecoveryCheckpoint{}, err
+	}
+	return cp, nil
+}
+
+// Append persists one operation checkpoint with compare-and-swap sequence and
+// previous-digest checks. Repeating the exact operation is idempotent.
+func (a *RecoveryAuthority) Append(ctx context.Context, checkpoint RecoveryCheckpoint) error {
+	if err := a.checkBindingFresh(); err != nil {
+		return err
+	}
+	if err := a.verifyCheckpoint(checkpoint); err != nil {
+		return err
+	}
+	e := checkpoint.Event
+	if e.Sequence <= 0 || e.OperationID == "" || e.OperationSHA256 == "" || (e.Outcome != "committed" && e.Outcome != "rejected") {
+		return errors.New("invalid recovery operation checkpoint")
+	}
+	tx, err := a.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1 || ':' || $2, 917331))`, e.CustomerID, e.Namespace); err != nil {
+		return err
+	}
+	if existing, err := a.readCheckpoint(ctx, tx, e.CustomerID, e.Namespace); err != nil {
+		return fmt.Errorf("load recovery authority head: %w", err)
+	} else if existing.Event.Sequence >= e.Sequence {
+		var payload []byte
+		if err := tx.QueryRow(ctx, `SELECT payload FROM kordex_recovery_events WHERE customer_id=$1 AND namespace=$2 AND operation_id=$3`, e.CustomerID, e.Namespace, e.OperationID).Scan(&payload); err != nil {
+			return errors.New("recovery authority sequence advanced without matching operation")
+		}
+		if string(payload) != string(checkpoint.Payload) {
+			return errors.New("recovery operation identity conflicts with an existing authority event")
+		}
+		return tx.Commit(ctx)
+	} else if existing.Event.Sequence+1 != e.Sequence || existing.Digest != e.PreviousDigest {
+		return fmt.Errorf("recovery authority compare-and-swap mismatch: current sequence %d, requested %d", existing.Event.Sequence, e.Sequence)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO kordex_recovery_events(customer_id,namespace,sequence,operation_id,operation_sha256,payload,payload_sha256,signature) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, e.CustomerID, e.Namespace, e.Sequence, e.OperationID, e.OperationSHA256, checkpoint.Payload, checkpoint.Digest, checkpoint.Signature); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE kordex_recovery_heads SET sequence=$3,payload=$4,payload_sha256=$5,signature=$6,updated_at=NOW() WHERE customer_id=$1 AND namespace=$2`, e.CustomerID, e.Namespace, e.Sequence, checkpoint.Payload, checkpoint.Digest, checkpoint.Signature); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func makeRecoveryEvent(authorityID, authorityClusterID, authorityKeyFingerprint string, trustVersion int64, seq int64, previousDigest string, cmd CASCommand, operationSHA, outcome string, result HeadRecord, decidedAt time.Time) RecoveryEvent {
+	return RecoveryEvent{ProtocolVersion: recoveryProtocolVersion, AuthorityID: authorityID, AuthorityClusterID: authorityClusterID,
+		AuthorityKeyFingerprint: authorityKeyFingerprint, BindingTrustVersion: trustVersion, CustomerID: cmd.CustomerID, Namespace: cmd.Namespace,
+		Sequence: seq, PreviousDigest: previousDigest, OperationID: cmd.TransitionID, OperationSHA256: operationSHA, Outcome: outcome,
+		TargetSequence: cmd.NewSequence, TargetConfigurationSHA256: cmd.NewConfigurationSHA256,
+		TargetRootFingerprint: cmd.RootFingerprint, TargetRootSignatureSHA256: cmd.RootSignatureSHA256,
+		ResultSequence: result.Sequence, ResultConfigurationSHA256: result.ConfigurationSHA256,
+		ResultRootFingerprint: result.RootFingerprint, ResultRootSignatureSHA256: result.RootSignatureSHA256,
+		OriginalRequestID: cmd.RequestID, DecidedAt: decidedAt.UTC().Format(time.RFC3339Nano)}
+}
+
+func eventCheckpoint(event RecoveryEvent, key ed25519.PrivateKey) (RecoveryCheckpoint, error) {
+	payload, err := CanonicalJSON(event)
+	if err != nil {
+		return RecoveryCheckpoint{}, err
+	}
+	return RecoveryCheckpoint{Event: event, Payload: payload, Digest: SHA256Hex(payload), Signature: ed25519.Sign(key, payload)}, nil
+}
+
+func jsonUnmarshalStrictRecovery(payload []byte, out *RecoveryEvent) error {
+	value, err := ParseStrictJSON(payload)
+	if err != nil {
+		return err
+	}
+	canonical, err := CanonicalJSON(value)
+	if err != nil || string(canonical) != string(payload) {
+		return errors.New("recovery authority payload is not canonical JSON")
+	}
+	// The struct decoder rejects missing fields by an explicit round-trip below.
+	if err := json.Unmarshal(payload, out); err != nil {
+		return err
+	}
+	reencoded, err := CanonicalJSON(*out)
+	if err != nil || string(reencoded) != string(payload) {
+		return errors.New("recovery authority payload has missing or unknown fields")
+	}
+	return nil
+}

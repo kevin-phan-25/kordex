@@ -69,6 +69,9 @@ func NewServer(store *Store, cfg ServerConfig) (*Server, error) {
 	if store == nil {
 		return nil, errors.New("trust-state store is required")
 	}
+	if store.recovery == nil {
+		return nil, errors.New("independent recovery authority is mandatory for production and qualification serving")
+	}
 	if !identityRe.MatchString(cfg.CustomerID) || !identityRe.MatchString(cfg.BackendIdentity) {
 		return nil, errors.New("customerId and backendIdentity must be valid identifiers")
 	}
@@ -85,6 +88,9 @@ func NewServer(store *Store, cfg ServerConfig) (*Server, error) {
 		if prodFP == store.AttestationFingerprint() {
 			return nil, errors.New("production root key must be distinct from backend attestor key")
 		}
+	}
+	if store.recovery != nil && (store.recovery.fingerprint == prodFP || store.recovery.fingerprint == confFP) {
+		return nil, errors.New("recovery authority key must be distinct from production and conformance root keys")
 	}
 	if len(cfg.ConformanceRootPubKey) > 0 {
 		confFP, err = SPKIFingerprint(cfg.ConformanceRootPubKey)
@@ -260,10 +266,15 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusServiceUnavailable, "database unavailable")
 		return
 	}
+	if err := s.store.VerifyRecoveryAuthority(ctx, s.cfg.AllowedNamespaces, s.cfg.CustomerID); err != nil {
+		s.dbErrorCount.Add(1)
+		writeJSONError(w, http.StatusServiceUnavailable, "recovery authority verification failed")
+		return
+	}
 	if len(s.cfg.RecoveryFloors) > 0 {
 		if err := s.store.VerifyRecoveryFloors(ctx, s.cfg.RecoveryFloors); err != nil {
 			s.dbErrorCount.Add(1)
-			writeJSONError(w, http.StatusServiceUnavailable, "recovery floor verification failed")
+			writeJSONError(w, http.StatusServiceUnavailable, "additional recovery floor verification failed")
 			return
 		}
 	}

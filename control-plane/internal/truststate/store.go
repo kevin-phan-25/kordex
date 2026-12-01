@@ -126,11 +126,25 @@ var (
 // Store implements durable PostgreSQL storage for monotonic trust generations.
 type Store struct {
 	pool                   *pgxpool.Pool
+	recovery               *RecoveryAuthority
 	backendIdentity        string
 	attestorKey            ed25519.PrivateKey
 	attestationFingerprint string
 	floors                 map[string]RecoveryFloor
 	now                    func() time.Time
+}
+
+// SetRecoveryAuthority installs the required independently persisted recovery
+// authority. Serving code refuses operation when this is absent.
+func (s *Store) SetRecoveryAuthority(authority *RecoveryAuthority) error {
+	if authority == nil {
+		return errors.New("independent recovery authority is required")
+	}
+	if authority.fingerprint == s.attestationFingerprint {
+		return errors.New("recovery authority signing key must be distinct from backend attestor")
+	}
+	s.recovery = authority
+	return nil
 }
 
 // NewStore constructs a PostgreSQL-backed trust-state store.
@@ -207,7 +221,13 @@ func (s *Store) AttestationFingerprint() string {
 // Ping verifies live PostgreSQL reachability.
 func (s *Store) Ping(ctx context.Context) error {
 	var one int
-	return s.pool.QueryRow(ctx, "SELECT 1").Scan(&one)
+	if err := s.pool.QueryRow(ctx, "SELECT 1").Scan(&one); err != nil {
+		return err
+	}
+	if s.recovery == nil {
+		return errors.New("independent recovery authority is not configured")
+	}
+	return s.recovery.pool.QueryRow(ctx, "SELECT 1").Scan(&one)
 }
 
 // ApplyMigrations applies all embedded SQL migrations in numeric order inside transactions.
@@ -237,7 +257,15 @@ func (s *Store) ApplyMigrations(ctx context.Context) error {
 	}
 	sort.Slice(ordered, func(i, j int) bool { return ordered[i].version < ordered[j].version })
 
-	if _, err := s.pool.Exec(ctx, `
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin trust-state migration transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('kordex:truststate:migrations:v1', 0))`); err != nil {
+		return fmt.Errorf("lock trust-state migrations: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
 		CREATE TABLE IF NOT EXISTS trust_state_schema_migrations (
 			version INTEGER PRIMARY KEY,
 			applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -250,34 +278,26 @@ func (s *Store) ApplyMigrations(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("read migration %s: %w", m.name, err)
 		}
-		tx, err := s.pool.Begin(ctx)
-		if err != nil {
-			return err
-		}
 		var exists bool
 		if err := tx.QueryRow(ctx,
 			`SELECT EXISTS(SELECT 1 FROM trust_state_schema_migrations WHERE version = $1)`, m.version,
 		).Scan(&exists); err != nil {
-			_ = tx.Rollback(ctx)
 			return err
 		}
 		if exists {
-			_ = tx.Rollback(ctx)
 			continue
 		}
 		if _, err := tx.Exec(ctx, string(sqlBytes)); err != nil {
-			_ = tx.Rollback(ctx)
 			return fmt.Errorf("apply migration %s: %w", m.name, err)
 		}
 		if _, err := tx.Exec(ctx,
-			`INSERT INTO trust_state_schema_migrations (version) VALUES ($1) ON CONFLICT DO NOTHING`, m.version,
+			`INSERT INTO trust_state_schema_migrations (version) VALUES ($1)`, m.version,
 		); err != nil {
-			_ = tx.Rollback(ctx)
 			return err
 		}
-		if err := tx.Commit(ctx); err != nil {
-			return err
-		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit trust-state migrations: %w", err)
 	}
 	return nil
 }
@@ -320,9 +340,13 @@ func (s *Store) ReadState(ctx context.Context, customerID, namespace, transition
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// Acquire a shared transaction lock on the namespace so reads observe a committed CAS cleanly.
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared(hashtextextended(length($1)::text || ':' || $1 || ':' || $2, 0))`,
+	// Serialize reads with CAS so the operational DB and independent authority
+	// are reconciled while no writer can advance the local operation sequence.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended(length($1)::text || ':' || $1 || ':' || $2, 0))`,
 		customerID, namespace); err != nil {
+		return nil, err
+	}
+	if _, err := s.reconcileRecoveryNamespace(ctx, tx, customerID, namespace); err != nil {
 		return nil, err
 	}
 
@@ -368,6 +392,10 @@ func (s *Store) CompareAndSwap(ctx context.Context, cmd CASCommand) (*Receipt, e
 		cmd.CustomerID, cmd.Namespace); err != nil {
 		return nil, err
 	}
+	recoveryHead, err := s.reconcileRecoveryNamespace(ctx, tx, cmd.CustomerID, cmd.Namespace)
+	if err != nil {
+		return nil, err
+	}
 
 	observedAt := s.now().UTC().Truncate(time.Microsecond)
 	current, err := s.queryHead(ctx, tx, cmd.CustomerID, cmd.Namespace)
@@ -394,6 +422,15 @@ func (s *Store) CompareAndSwap(ctx context.Context, cmd CASCommand) (*Receipt, e
 		return nil, err
 	}
 	operationAlreadyRecorded := err == nil
+	if operationAlreadyRecorded {
+		authorizedOutcome, authErr := s.recovery.EventForOperation(ctx, cmd.CustomerID, cmd.Namespace, cmd.TransitionID)
+		if authErr != nil {
+			return nil, fmt.Errorf("verify prior operation in recovery authority: %w", authErr)
+		}
+		if authorizedOutcome.Event.OperationSHA256 != operationSHA256 {
+			return nil, ErrOperationMismatch
+		}
+	}
 
 	var (
 		status string
@@ -485,8 +522,37 @@ func (s *Store) CompareAndSwap(ctx context.Context, cmd CASCommand) (*Receipt, e
 	if err := s.insertAuditRow(ctx, tx, receipt, observedAt, recordedAt, cmd.ClientSubject); err != nil {
 		return nil, err
 	}
+	var checkpoint RecoveryCheckpoint
+	if !operationAlreadyRecorded {
+		operationDecidedAt := s.now().UTC().Truncate(time.Microsecond)
+		outcome := "rejected"
+		if status == "committed" {
+			outcome = "committed"
+		}
+		event := makeRecoveryEvent(s.recovery.authorityID, s.recovery.clusterID, s.recovery.fingerprint, s.recovery.trustVersion,
+			recoveryHead.Event.Sequence+1, recoveryHead.Digest, cmd, operationSHA256, outcome, result, operationDecidedAt)
+		checkpoint, err = eventCheckpoint(event, s.recovery.privateKey)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE trust_state_operations
+			SET recovery_sequence=$4,recovery_event_payload=$5,recovery_event_digest=$6,recovery_event_signature=$7
+			WHERE customer_id=$1 AND namespace=$2 AND operation_id=$3
+		`, cmd.CustomerID, cmd.Namespace, cmd.TransitionID, event.Sequence, checkpoint.Payload, checkpoint.Digest, checkpoint.Signature); err != nil {
+			return nil, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
+	}
+	// The HTTP success receipt is withheld until the independent authority has
+	// durably committed the exact operation. If this call is interrupted, the
+	// next request reconciles the locally committed signed pending event.
+	if !operationAlreadyRecorded {
+		if err := s.recovery.Append(ctx, checkpoint); err != nil {
+			return nil, fmt.Errorf("persist recovery authority checkpoint; outcome requires reconciliation: %w", err)
+		}
 	}
 	return receipt, nil
 }
@@ -523,6 +589,12 @@ func (s *Store) ResolveOperation(ctx context.Context, customerID, namespace, ope
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended(length($1)::text || ':' || $1 || ':' || $2, 0))`, customerID, namespace); err != nil {
+		return nil, err
+	}
+	if _, err := s.reconcileRecoveryNamespace(ctx, tx, customerID, namespace); err != nil {
+		return nil, err
+	}
 
 	var (
 		outcome, storedOperationSHA, originalRequestID string
@@ -550,6 +622,22 @@ func (s *Store) ResolveOperation(ctx context.Context, customerID, namespace, ope
 	}
 	if storedOperationSHA != operationSHA256 {
 		return nil, ErrOperationMismatch
+	}
+	authorizedOutcome, err := s.recovery.EventForOperation(ctx, customerID, namespace, operationID)
+	if err != nil {
+		return nil, fmt.Errorf("verify historical operation against recovery authority: %w", err)
+	}
+	if authorizedOutcome.Event.OperationSHA256 != storedOperationSHA || authorizedOutcome.Event.Outcome != outcome ||
+		authorizedOutcome.Event.TargetSequence != row.TargetSequence ||
+		authorizedOutcome.Event.TargetConfigurationSHA256 != row.TargetConfigurationSHA256 ||
+		authorizedOutcome.Event.TargetRootFingerprint != row.TargetRootFingerprint ||
+		authorizedOutcome.Event.TargetRootSignatureSHA256 != row.TargetRootSignatureSHA256 ||
+		authorizedOutcome.Event.ResultSequence != row.ResultSequence ||
+		authorizedOutcome.Event.ResultConfigurationSHA256 != row.ResultConfigurationSHA256 ||
+		authorizedOutcome.Event.ResultRootFingerprint != row.ResultRootFingerprint ||
+		authorizedOutcome.Event.ResultRootSignatureSHA256 != row.ResultRootSignatureSHA256 ||
+		authorizedOutcome.Event.OriginalRequestID != originalRequestID {
+		return nil, errors.New("local operation outcome differs from authenticated recovery authority")
 	}
 
 	currentHead, err := s.queryHead(ctx, tx, customerID, namespace)

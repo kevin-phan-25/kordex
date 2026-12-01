@@ -45,7 +45,7 @@ All API endpoints require HTTPS (TLS 1.2+ with AEAD cipher suites) and configure
     return `409`; callers fail closed for both.
 - `GET /healthz`, `GET /readyz`, `GET /metrics`:
   - Exposed on `--probe-listen` (recommended in Kubernetes so the main `:8443` listener uses `tls.RequireAndVerifyClientCert` at the TLS handshake layer) or on the main HTTPS listener when `--probe-listen` is omitted.
-  - `/readyz` fails closed (`503`) if PostgreSQL is unreachable or any configured recovery floor is violated. Recovery floors are currently optional static minimums. They do not advance atomically with CAS and cannot prevent restoration to a database state at or above a stale floor. They are not a complete rollback-protection authority and do not qualify production recovery safety.
+  - `/readyz` fails closed (`503`) if either PostgreSQL cluster is unreachable, an authorized namespace cannot be reconciled with the independent authority, or a configured additional recovery floor is violated. The independent authority is mandatory for serving in production and qualification modes; the optional static floor is defense in depth only.
 
 ## Installable Python Adapter (`kordex-m3-trust-state-adapter`)
 
@@ -110,18 +110,18 @@ Per `scripts/run_m3_trust_state_conformance.py` and `scripts/m3_trust_state.py`,
 ### Release and offline-delivery boundary
 
 The CI and manual release workflows build and retain the trust-state service as a
-supporting image with its own component evidence artifact. The service is
-deliberately excluded from the fixed six-component M3 image lock. This keeps
-the existing qualification lock contract unchanged; it does **not** mean the
-service is available in the M3 offline bundle. Before an air-gapped deployment
-can use this service, its digest, SBOM, provenance, approval, and delivery must
-be added through a separately reviewed offline-delivery contract. No production
-or qualification deployment should infer approval from the CI supporting-image
-artifact.
+supporting image with its own component evidence artifact. The service remains
+excluded from the fixed six-component M3 image lock. The offline bundle tooling
+can separately verify and transport this supporting image, write a separate
+signed support inventory, and configure dedicated Helm/Kustomize deployment
+inputs without changing the six-image lock. A local test of that path is not a
+release: actual registry digest, signed SBOM/provenance, approved source and
+builder identities, and the separate supporting-image lock signature must be
+verified for the intended release before deployment.
 
 ## Backup, PITR, Restore, and Honest Rollback-Detection Boundary
 
 - PostgreSQL backups must use continuous WAL archiving / Point-In-Time Recovery (PITR) rather than stale periodic dumps alone.
-- **Honest limitation:** PostgreSQL by itself cannot detect that an operator restored an older snapshot (`pg_dump` or stale volume snapshot) if the entire database was rolled back to an earlier consistent state.
-- **Current static-floor behavior is not production rollback protection.** `--recovery-floor-file` is optional today and supplies a static minimum that is not atomically advanced with a PostgreSQL transition. It can detect a restore below a previously recorded minimum, but it cannot detect every stale restore, especially a restore to a generation at or above an old floor. An empty or absent file does not establish an authenticated recovery authority. The current `/readyz` response must therefore not be interpreted as proof that database rollback is prevented.
-- Production qualification remains blocked on a separate authenticated, durable recovery authority with monotonic per-namespace state, operation binding, and an explicit crash-consistent prepare/commit/reconciliation protocol. The authority must survive restoration of the trust-state PostgreSQL database, serialize concurrent writers, and fail closed during outages or indeterminate outcomes. A deployment-specific signed static file is not a substitute. Until that protocol and an independently retained authority are implemented and tested, this reference service is not production-qualified for rollback-safe trust-state transitions.
+- **Independent authority protocol implemented; production qualification remains open.** Serving now requires a root-signed recovery-authority binding (protocol v2) that pins the authority identity, PostgreSQL `system_identifier`, signing-key fingerprint, trust version, customer/backend, and validity period. `--print-postgres-system-identifier --database-url-file <protected-url-file>` prints the connected cluster identifier for the authorized binding ceremony; the root signer must bind the value for the independently operated recovery cluster. A different/replaced cluster fails startup. CAS holds the namespace advisory lock, commits its operation and signed pending checkpoint atomically in the operational PostgreSQL transaction, then appends the checkpoint to the separate authority. Reads, operation resolution, readiness, and subsequent writes reconcile pending events and compare the local signed history/head with the authority. Authority outage, a missing or mismatched local tail, stale operational state, and indeterminate reconciliation fail closed. A lost append acknowledgment is reconciled by operation identity and exact signed event content; callers do not infer success from the current head alone.
+- **Recovery boundaries:** this protects against restoration of the operational PostgreSQL database while the independently administered authority history remains current. It also rejects an authority database that is replaced with another PostgreSQL cluster because the root binding pins its system identifier. PostgreSQL system identifiers do not change when restoring an older backup onto the same cluster. Therefore a rollback of the authority database itself, or a coordinated rollback of both PostgreSQL clusters to mutually consistent older snapshots, cannot be detected by these two stores alone. Preventing that requires a third separately controlled non-rollbackable witness or an independently enforced backup/restore generation service; no such witness is implemented here. Do not claim protection against coordinated rollback.
+- The authority schema and signed history are tested against separate real PostgreSQL clusters, including authority append failure after the operational commit, service restart reconciliation, malformed/replaced authority identity rejection, and stale operational-head detection. These tests establish implementation behavior only. Root-authorized binding, production key custody, separately administered backup and restore controls, deployment evidence, independent security review, and real customer conformance remain required. The service is not production-qualified and no M3 row is accepted by these tests.

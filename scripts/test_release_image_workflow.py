@@ -179,8 +179,14 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         self.assertIn("kordex-supporting-image-evidence-trust-state", self.release)
         self.assertIn("pattern: kordex-m3-image-evidence-*", self.release)
         assembler = self.release.split("  assemble-m3-release-evidence:\n", maxsplit=1)[1]
-        self.assertNotIn("kordex-supporting-image-evidence", assembler)
+        self.assertIn("pattern: kordex-supporting-image-evidence-trust-state-", assembler)
+        self.assertIn("path: release-evidence-supporting-inputs", assembler)
+        self.assertIn("Package supporting trust-state evidence separately", assembler)
+        self.assertIn('"cryptographicVerification": "NOT RUN"', assembler)
+        self.assertIn("kordex-supporting-trust-state-release-", assembler)
+        self.assertIn("retention-days: 90", assembler)
         self.assertIn("supporting trust-state service", self.workflow)
+        self.assertIn("python3 -m unittest scripts.test_prepare_offline_supporting_image -v", self.workflow)
 
     def test_assemble_job_validates_and_excludes_supplemental_agent_relay(self) -> None:
         signer = self.release.split("  assemble-m3-release-evidence:\n", maxsplit=1)[1]

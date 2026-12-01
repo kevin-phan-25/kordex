@@ -47,6 +47,10 @@ spec:
             - "--listen=:{{ .Values.service.port }}"
             - "--probe-listen=:{{ .Values.service.probePort }}"
             - "--database-url-file=/var/run/kordex-trust-state/db/{{ .Values.secrets.databaseUrlKey }}"
+            - "--recovery-database-url-file=/var/run/kordex-trust-state/recovery-db/{{ .Values.secrets.recoveryDatabaseUrlKey }}"
+            - "--recovery-authority-binding-file=/var/run/kordex-trust-state/recovery-binding/binding.json"
+            - "--recovery-authority-binding-signature-file=/var/run/kordex-trust-state/recovery-binding/binding.sig"
+            - "--recovery-authority-key-file=/var/run/kordex-trust-state/recovery-authority/{{ .Values.secrets.recoveryAuthorityKeyKey }}"
             - "--customer-id={{ $customerId }}"
             - "--backend-identity={{ $backendId }}"
             {{- if .Values.config.allowedNamespaces }}
@@ -104,6 +108,15 @@ spec:
             - name: db-url
               mountPath: /var/run/kordex-trust-state/db
               readOnly: true
+            - name: recovery-db-url
+              mountPath: /var/run/kordex-trust-state/recovery-db
+              readOnly: true
+            - name: recovery-authority-key
+              mountPath: /var/run/kordex-trust-state/recovery-authority
+              readOnly: true
+            - name: recovery-authority-binding
+              mountPath: /var/run/kordex-trust-state/recovery-binding
+              readOnly: true
             - name: attestor-key
               mountPath: /var/run/kordex-trust-state/attestor
               readOnly: true
@@ -133,6 +146,18 @@ spec:
           secret:
             secretName: {{ $dbSecret }}
             defaultMode: 0440
+        - name: recovery-db-url
+          secret:
+            secretName: {{ .Values.secrets.recoveryDatabaseUrlSecretName }}
+            defaultMode: 0440
+        - name: recovery-authority-key
+          secret:
+            secretName: {{ .Values.secrets.recoveryAuthorityKeySecretName }}
+            defaultMode: 0440
+        - name: recovery-authority-binding
+          configMap:
+            name: {{ .Values.config.recoveryAuthorityBindingConfigMapName }}
+            defaultMode: 0444
         - name: attestor-key
           secret:
             secretName: {{ $attSecret }}

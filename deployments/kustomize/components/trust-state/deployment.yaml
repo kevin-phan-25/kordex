@@ -33,6 +33,10 @@ spec:
             - "--listen=:8443"
             - "--probe-listen=:8081"
             - "--database-url-file=/var/run/kordex-trust-state/db/database-url"
+            - "--recovery-database-url-file=/var/run/kordex-trust-state/recovery-db/database-url"
+            - "--recovery-authority-binding-file=/var/run/kordex-trust-state/recovery-binding/binding.json"
+            - "--recovery-authority-binding-signature-file=/var/run/kordex-trust-state/recovery-binding/binding.sig"
+            - "--recovery-authority-key-file=/var/run/kordex-trust-state/recovery-authority/recovery-authority.key.pem"
             - "--customer-id=REPLACE_WITH_CUSTOMER_ID"
             - "--backend-identity=REPLACE_WITH_BACKEND_IDENTITY"
             - "--allowed-namespaces=kordex-prod-trust"
@@ -77,6 +81,15 @@ spec:
             - name: db-url
               mountPath: /var/run/kordex-trust-state/db
               readOnly: true
+            - name: recovery-db-url
+              mountPath: /var/run/kordex-trust-state/recovery-db
+              readOnly: true
+            - name: recovery-authority-key
+              mountPath: /var/run/kordex-trust-state/recovery-authority
+              readOnly: true
+            - name: recovery-authority-binding
+              mountPath: /var/run/kordex-trust-state/recovery-binding
+              readOnly: true
             - name: attestor-key
               mountPath: /var/run/kordex-trust-state/attestor
               readOnly: true
@@ -94,6 +107,18 @@ spec:
           secret:
             secretName: kordex-trust-state-db
             defaultMode: 0440
+        - name: recovery-db-url
+          secret:
+            secretName: kordex-trust-state-recovery-db
+            defaultMode: 0440
+        - name: recovery-authority-key
+          secret:
+            secretName: kordex-trust-state-recovery-authority-key
+            defaultMode: 0440
+        - name: recovery-authority-binding
+          configMap:
+            name: kordex-trust-state-recovery-authority-binding
+            defaultMode: 0444
         - name: attestor-key
           secret:
             secretName: kordex-trust-state-attestor-key
