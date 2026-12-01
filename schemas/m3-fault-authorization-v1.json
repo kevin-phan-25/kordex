@@ -7,7 +7,13 @@
   "required": [
     "schemaVersion",
     "authorizationId",
+    "authorizationNonce",
+    "trustConfigurationSha256",
+    "approverKeyFingerprint",
     "scenarioId",
+    "operationId",
+    "operationPhase",
+    "preconditionsDigest",
     "inventoryId",
     "inventorySha256",
     "disposableEnvironmentConfirmed",
@@ -17,6 +23,7 @@
     "targetMaintenanceRole",
     "maxAffectedHosts",
     "maxDurationSeconds",
+    "maxRestoreSeconds",
     "operatorIdentity",
     "approverIdentity",
     "issuedAt",
@@ -28,6 +35,9 @@
   "properties": {
     "schemaVersion": { "type": "integer", "const": 1 },
     "authorizationId": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{3,127}$" },
+    "authorizationNonce": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "trustConfigurationSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "approverKeyFingerprint": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
     "scenarioId": {
       "type": "string",
       "enum": [
@@ -40,6 +50,9 @@
         "wrong-kernel-after-reboot"
       ]
     },
+    "operationId": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{3,127}$" },
+    "operationPhase": { "type": "string", "minLength": 2, "maxLength": 64 },
+    "preconditionsDigest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
     "inventoryId": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$" },
     "inventorySha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
     "disposableEnvironmentConfirmed": { "type": "boolean", "const": true },
@@ -48,7 +61,8 @@
     "targetClusterRole": { "type": "string", "const": "worker" },
     "targetMaintenanceRole": { "type": "string", "const": "maintenance-target" },
     "maxAffectedHosts": { "type": "integer", "const": 1 },
-    "maxDurationSeconds": { "type": "integer", "minimum": 10, "maximum": 900 },
+    "maxDurationSeconds": { "type": "integer", "minimum": 1, "maximum": 900 },
+    "maxRestoreSeconds": { "type": "integer", "minimum": 1, "maximum": 300 },
     "operatorIdentity": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@/-]{2,127}$" },
     "approverIdentity": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@/-]{2,127}$" },
     "issuedAt": { "type": "string", "format": "date-time" },
