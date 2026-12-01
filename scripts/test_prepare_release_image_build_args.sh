@@ -37,7 +37,10 @@ grep -Fxq 'KORDEX_BUILD_ARGS' "$TMP/other"
 GITHUB_OUTPUT="$TMP/trust-state" bash "$SCRIPT" trust-state
 grep -Fxq 'args<<KORDEX_BUILD_ARGS' "$TMP/trust-state"
 grep -Fxq 'KORDEX_BUILD_ARGS' "$TMP/trust-state"
-if GITHUB_OUTPUT="$TMP/unknown" bash "$SCRIPT" replay-registry 2>/dev/null; then
+GITHUB_OUTPUT="$TMP/replay-registry" bash "$SCRIPT" replay-registry
+grep -Fxq 'args<<KORDEX_BUILD_ARGS' "$TMP/replay-registry"
+grep -Fxq 'KORDEX_BUILD_ARGS' "$TMP/replay-registry"
+if GITHUB_OUTPUT="$TMP/unknown" bash "$SCRIPT" unknown-component 2>/dev/null; then
   echo 'unknown release image component was accepted' >&2
   exit 1
 fi

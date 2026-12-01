@@ -176,6 +176,14 @@ class ReleaseImageEvidenceTests(unittest.TestCase):
         self.assertNotIn("trust-state", COMPONENTS)
         self.assertEqual(set(offline_lock.discover_components(self.components_root)), set(COMPONENTS))
 
+    def test_supporting_replay_registry_component_is_packaged_outside_six_image_lock(self):
+        output = self.root / "packaged-replay-registry"
+        self.assertEqual(self.package_component("replay-registry", output=output), 0)
+        manifest = json.loads((output / "component.json").read_text())
+        self.assertEqual(manifest["component"], "replay-registry")
+        self.assertNotIn("replay-registry", COMPONENTS)
+        self.assertEqual(set(offline_lock.discover_components(self.components_root)), set(COMPONENTS))
+
     def test_component_command_rejects_wrong_digest_and_missing_attestation_input(self):
         wrong = "ghcr.io/kevin-phan-25/kordex-agent:v1.2.3"
         self.assertEqual(self.package_component("agent", output=self.root / "mutable", image=wrong), 2)

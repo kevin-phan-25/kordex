@@ -10,6 +10,7 @@ from pathlib import Path
 DOCKERFILES = (
     "control-plane/Dockerfile",
     "control-plane/Dockerfile.trust-state",
+    "control-plane/Dockerfile.replay-registry",
     "agent/Dockerfile",
     "operator/Dockerfile",
     "dashboard/Dockerfile",
