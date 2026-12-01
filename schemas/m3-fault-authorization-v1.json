@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kordex.local/schemas/m3-fault-authorization-v1.json",
+  "title": "Kordex M3 Bounded Disposable-Lab Fault Authorization v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "authorizationId",
+    "scenarioId",
+    "inventoryId",
+    "inventorySha256",
+    "disposableEnvironmentConfirmed",
+    "targetHostId",
+    "targetHostname",
+    "targetClusterRole",
+    "targetMaintenanceRole",
+    "maxAffectedHosts",
+    "maxDurationSeconds",
+    "operatorIdentity",
+    "approverIdentity",
+    "issuedAt",
+    "expiresAt",
+    "abortContact",
+    "restoreMethod",
+    "providerAdapter"
+  ],
+  "properties": {
+    "schemaVersion": { "type": "integer", "const": 1 },
+    "authorizationId": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{3,127}$" },
+    "scenarioId": {
+      "type": "string",
+      "enum": [
+        "ssh-loss-during-apply",
+        "partial-package-application",
+        "reboot-never-returns",
+        "ssh-loss-after-reboot-request",
+        "wrong-machine-id",
+        "node-replaced-during-recovery",
+        "wrong-kernel-after-reboot"
+      ]
+    },
+    "inventoryId": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$" },
+    "inventorySha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "disposableEnvironmentConfirmed": { "type": "boolean", "const": true },
+    "targetHostId": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{2,127}$" },
+    "targetHostname": { "type": "string", "pattern": "^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$" },
+    "targetClusterRole": { "type": "string", "const": "worker" },
+    "targetMaintenanceRole": { "type": "string", "const": "maintenance-target" },
+    "maxAffectedHosts": { "type": "integer", "const": 1 },
+    "maxDurationSeconds": { "type": "integer", "minimum": 10, "maximum": 900 },
+    "operatorIdentity": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@/-]{2,127}$" },
+    "approverIdentity": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@/-]{2,127}$" },
+    "issuedAt": { "type": "string", "format": "date-time" },
+    "expiresAt": { "type": "string", "format": "date-time" },
+    "abortContact": { "type": "string", "minLength": 3, "maxLength": 128 },
+    "restoreMethod": { "type": "string", "minLength": 5, "maxLength": 256 },
+    "providerAdapter": {
+      "type": "string",
+      "enum": ["dry-run", "linux-nftables-ssh", "gcp-disposable-lab", "proxmox-disposable-lab"]
+    }
+  }
+}
