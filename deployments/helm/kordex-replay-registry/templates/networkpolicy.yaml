@@ -1,0 +1,59 @@
+{{- if not .Values.networkPolicy.allowedIngressCIDRs }}{{ fail "networkPolicy.allowedIngressCIDRs must explicitly restrict ingress" }}{{- end }}
+{{- range .Values.networkPolicy.allowedIngressCIDRs }}{{- if or (eq . "0.0.0.0/0") (eq . "::/0") }}{{ fail "networkPolicy.allowedIngressCIDRs cannot allow 0.0.0.0/0 or ::/0" }}{{- end }}{{- end }}
+{{- if not .Values.networkPolicy.postgresCIDRs }}{{ fail "networkPolicy.postgresCIDRs must explicitly restrict PostgreSQL egress" }}{{- end }}
+{{- range .Values.networkPolicy.postgresCIDRs }}{{- if or (eq . "0.0.0.0/0") (eq . "::/0") }}{{ fail "networkPolicy.postgresCIDRs cannot allow 0.0.0.0/0 or ::/0" }}{{- end }}{{- end }}
+{{- if not .Values.networkPolicy.recoveryWitnessCIDRs }}{{ fail "networkPolicy.recoveryWitnessCIDRs must explicitly restrict independent witness egress" }}{{- end }}
+{{- range .Values.networkPolicy.recoveryWitnessCIDRs }}{{- if or (eq . "0.0.0.0/0") (eq . "::/0") }}{{ fail "networkPolicy.recoveryWitnessCIDRs cannot allow 0.0.0.0/0 or ::/0" }}{{- end }}{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "kordex-replay-registry.name" . }}
+  labels:
+    app.kubernetes.io/name: kordex-replay-registry
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: kordex-replay-registry
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        {{- range .Values.networkPolicy.allowedIngressCIDRs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.service.port }}
+  egress:
+    - to:
+        {{- range .Values.networkPolicy.postgresCIDRs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.postgresPort }}
+    - to:
+        {{- range .Values.networkPolicy.recoveryWitnessCIDRs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.recoveryWitnessPort }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml .Values.networkPolicy.dnsNamespaceSelector | nindent 14 }}
+          podSelector:
+            matchLabels:
+              {{- toYaml .Values.networkPolicy.dnsPodSelector | nindent 14 }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53

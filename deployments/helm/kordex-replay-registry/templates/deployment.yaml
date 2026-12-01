@@ -1,0 +1,221 @@
+{{- $customerId := required "config.customerId is required" .Values.config.customerId -}}
+{{- $registryId := required "config.registryIdentity is required" .Values.config.registryIdentity -}}
+{{- $dbSecret := required "secrets.databaseUrlSecretName is required" .Values.secrets.databaseUrlSecretName -}}
+{{- $sigSecret := required "secrets.signingKeySecretName is required" .Values.secrets.signingKeySecretName -}}
+{{- $cpSecret := required "secrets.checkpointAuthorityKeySecretName is required" .Values.secrets.checkpointAuthorityKeySecretName -}}
+{{- $rootCm := required "config.productionRootConfigMapName is required" .Values.config.productionRootConfigMapName -}}
+{{- $witnessBindingCm := required "config.recoveryWitnessBindingConfigMapName is required" .Values.config.recoveryWitnessBindingConfigMapName -}}
+{{- $witnessPubCm := required "config.recoveryWitnessPublicKeyConfigMapName is required" .Values.config.recoveryWitnessPublicKeyConfigMapName -}}
+{{- $witnessCACm := required "config.recoveryWitnessCAConfigMapName is required" .Values.config.recoveryWitnessCAConfigMapName -}}
+{{- $witnessClientSecret := required "secrets.recoveryWitnessClientTLSSecretName is required" .Values.secrets.recoveryWitnessClientTLSSecretName -}}
+{{- $floorCm := required "secrets.recoveryFloorConfigMapName covering the production namespace is mandatory" .Values.secrets.recoveryFloorConfigMapName -}}
+{{- $tlsSecret := required "secrets.tlsSecretName is required" .Values.secrets.tlsSecretName -}}
+{{- if and (empty .Values.secrets.clientCASecretName) (empty .Values.secrets.authTokenSecretName) }}{{ fail "at least one of secrets.clientCASecretName or secrets.authTokenSecretName is required" }}{{- end }}
+{{- if and (not (empty .Values.secrets.clientCASecretName)) (empty .Values.config.allowedClientSubjects) (empty .Values.config.authorizationPolicyConfigMapName) }}{{ fail "mTLS requires config.allowedClientSubjects or config.authorizationPolicyConfigMapName" }}{{- end }}
+{{- if eq $sigSecret $cpSecret }}{{ fail "secrets.checkpointAuthorityKeySecretName must be distinct from secrets.signingKeySecretName" }}{{- end }}
+{{- if lt (int .Values.replicas) 1 }}{{ fail "replicas must be at least 1" }}{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "kordex-replay-registry.name" . }}
+  labels:
+    app.kubernetes.io/name: kordex-replay-registry
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  replicas: {{ .Values.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kordex-replay-registry
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kordex-replay-registry
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      serviceAccountName: {{ include "kordex-replay-registry.name" . }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 15
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: replay-registry
+          image: {{ include "kordex-replay-registry.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "--listen=:{{ .Values.service.port }}"
+            - "--probe-listen=:{{ .Values.service.probePort }}"
+            - "--database-url-file=/var/run/kordex-replay-registry/db/{{ .Values.secrets.databaseUrlKey }}"
+            - "--customer-id={{ $customerId }}"
+            - "--registry-identity={{ $registryId }}"
+            - "--namespace={{ .Values.config.namespace }}"
+            {{- if .Values.config.enableConformanceNamespaces }}
+            - "--enable-conformance-namespaces"
+            {{- end }}
+            - "--signing-key-file=/var/run/kordex-replay-registry/signing/{{ .Values.secrets.signingKeyKey }}"
+            - "--checkpoint-authority-key-file=/var/run/kordex-replay-registry/checkpoint-key/{{ .Values.secrets.checkpointAuthorityKeyKey }}"
+            - "--production-root-pub-file=/var/run/kordex-replay-registry/roots/{{ .Values.config.productionRootKey }}"
+            - "--recovery-witness-binding-file=/var/run/kordex-replay-registry/witness-binding/binding.json"
+            - "--recovery-witness-binding-signature-file=/var/run/kordex-replay-registry/witness-binding/binding.sig"
+            - "--recovery-witness-public-key-file=/var/run/kordex-replay-registry/witness-public/witness.pub.pem"
+            - "--recovery-witness-ca-file=/var/run/kordex-replay-registry/witness-ca/ca.pem"
+            - "--recovery-witness-client-cert-file=/var/run/kordex-replay-registry/witness-client/{{ .Values.secrets.recoveryWitnessClientCertKey }}"
+            - "--recovery-witness-client-key-file=/var/run/kordex-replay-registry/witness-client/{{ .Values.secrets.recoveryWitnessClientKeyKey }}"
+            - "--tls-cert-file=/var/run/kordex-replay-registry/tls/tls.crt"
+            - "--tls-key-file=/var/run/kordex-replay-registry/tls/tls.key"
+            {{- if .Values.secrets.clientCASecretName }}
+            - "--client-ca-file=/var/run/kordex-replay-registry/client-ca/{{ .Values.secrets.clientCAKey }}"
+            {{- end }}
+            {{- if .Values.config.allowedClientSubjects }}
+            - {{ printf "--allowed-client-subjects-json=%s" (toJson .Values.config.allowedClientSubjects) | quote }}
+            {{- end }}
+            {{- if .Values.config.authorizationPolicyConfigMapName }}
+            - "--authorization-policy-file=/var/run/kordex-replay-registry/authz/policy.json"
+            {{- end }}
+            {{- if .Values.secrets.authTokenSecretName }}
+            - "--auth-token-file=/var/run/kordex-replay-registry/auth/{{ .Values.secrets.authTokenKey }}"
+            {{- end }}
+            - "--recovery-floor-file=/var/run/kordex-replay-registry/floors/{{ .Values.secrets.recoveryFloorKey }}"
+            - "--allow-projected-secret-key"
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          ports:
+            - name: https
+              containerPort: {{ .Values.service.port }}
+              protocol: TCP
+            - name: probe
+              containerPort: {{ .Values.service.probePort }}
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: probe
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: probe
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: db-url
+              mountPath: /var/run/kordex-replay-registry/db
+              readOnly: true
+            - name: signing-key
+              mountPath: /var/run/kordex-replay-registry/signing
+              readOnly: true
+            - name: checkpoint-key
+              mountPath: /var/run/kordex-replay-registry/checkpoint-key
+              readOnly: true
+            - name: root-keys
+              mountPath: /var/run/kordex-replay-registry/roots
+              readOnly: true
+            - name: witness-binding
+              mountPath: /var/run/kordex-replay-registry/witness-binding
+              readOnly: true
+            - name: witness-public
+              mountPath: /var/run/kordex-replay-registry/witness-public
+              readOnly: true
+            - name: witness-ca
+              mountPath: /var/run/kordex-replay-registry/witness-ca
+              readOnly: true
+            - name: witness-client
+              mountPath: /var/run/kordex-replay-registry/witness-client
+              readOnly: true
+            - name: server-tls
+              mountPath: /var/run/kordex-replay-registry/tls
+              readOnly: true
+            - name: recovery-floors
+              mountPath: /var/run/kordex-replay-registry/floors
+              readOnly: true
+            {{- if .Values.secrets.clientCASecretName }}
+            - name: client-ca
+              mountPath: /var/run/kordex-replay-registry/client-ca
+              readOnly: true
+            {{- end }}
+            {{- if .Values.config.authorizationPolicyConfigMapName }}
+            - name: authz-policy
+              mountPath: /var/run/kordex-replay-registry/authz
+              readOnly: true
+            {{- end }}
+            {{- if .Values.secrets.authTokenSecretName }}
+            - name: auth-token
+              mountPath: /var/run/kordex-replay-registry/auth
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: db-url
+          secret:
+            secretName: {{ $dbSecret }}
+            defaultMode: 0440
+        - name: signing-key
+          secret:
+            secretName: {{ $sigSecret }}
+            defaultMode: 0440
+        - name: checkpoint-key
+          secret:
+            secretName: {{ $cpSecret }}
+            defaultMode: 0440
+        - name: root-keys
+          configMap:
+            name: {{ $rootCm }}
+            defaultMode: 0444
+        - name: witness-binding
+          configMap:
+            name: {{ $witnessBindingCm }}
+            defaultMode: 0444
+        - name: witness-public
+          configMap:
+            name: {{ $witnessPubCm }}
+            defaultMode: 0444
+        - name: witness-ca
+          configMap:
+            name: {{ $witnessCACm }}
+            defaultMode: 0444
+        - name: witness-client
+          secret:
+            secretName: {{ $witnessClientSecret }}
+            defaultMode: 0440
+        - name: server-tls
+          secret:
+            secretName: {{ $tlsSecret }}
+            defaultMode: 0440
+        - name: recovery-floors
+          configMap:
+            name: {{ $floorCm }}
+            defaultMode: 0444
+        {{- if .Values.secrets.clientCASecretName }}
+        - name: client-ca
+          secret:
+            secretName: {{ .Values.secrets.clientCASecretName }}
+            defaultMode: 0444
+        {{- end }}
+        {{- if .Values.config.authorizationPolicyConfigMapName }}
+        - name: authz-policy
+          configMap:
+            name: {{ .Values.config.authorizationPolicyConfigMapName }}
+            defaultMode: 0444
+        {{- end }}
+        {{- if .Values.secrets.authTokenSecretName }}
+        - name: auth-token
+          secret:
+            secretName: {{ .Values.secrets.authTokenSecretName }}
+            defaultMode: 0440
+        {{- end }}

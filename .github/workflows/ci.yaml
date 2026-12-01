@@ -227,7 +227,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        component: [control-plane, agent, operator, dashboard, ansible-ee, postgres, agent-relay, trust-state]
+        component: [control-plane, agent, operator, dashboard, ansible-ee, postgres, agent-relay, trust-state, replay-registry]
     steps:
       - uses: actions/checkout@v4
       - name: Prepare pinned component build materials
@@ -249,6 +249,7 @@ jobs:
           context=.
           case "${{ matrix.component }}" in
             trust-state) file=control-plane/Dockerfile.trust-state ;;
+            replay-registry) file=control-plane/Dockerfile.replay-registry ;;
             agent-relay) file=integrations/Containerfile.agent-relay ;;
             ansible-ee) file=integrations/ansible-ee/Containerfile; context=integrations/ansible-ee ;;
             postgres) file=integrations/postgres/Containerfile; context=integrations/postgres ;;
@@ -579,7 +580,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        component: [control-plane, agent, operator, dashboard, ansible-ee, postgres, agent-relay, trust-state]
+        component: [control-plane, agent, operator, dashboard, ansible-ee, postgres, agent-relay, trust-state, replay-registry]
     env:
       RELEASE_TAG: ${{ inputs.release_tag }}
       IMAGE: ghcr.io/${{ github.repository_owner }}/kordex-${{ matrix.component }}
@@ -638,7 +639,7 @@ jobs:
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
-          file: ${{ matrix.component == 'trust-state' && 'control-plane/Dockerfile.trust-state' || matrix.component == 'agent-relay' && 'integrations/Containerfile.agent-relay' || matrix.component == 'ansible-ee' && 'integrations/ansible-ee/Containerfile' || matrix.component == 'postgres' && 'integrations/postgres/Containerfile' || format('{0}/Dockerfile', matrix.component) }}
+          file: ${{ matrix.component == 'trust-state' && 'control-plane/Dockerfile.trust-state' || matrix.component == 'replay-registry' && 'control-plane/Dockerfile.replay-registry' || matrix.component == 'agent-relay' && 'integrations/Containerfile.agent-relay' || matrix.component == 'ansible-ee' && 'integrations/ansible-ee/Containerfile' || matrix.component == 'postgres' && 'integrations/postgres/Containerfile' || format('{0}/Dockerfile', matrix.component) }}
           context: ${{ matrix.component == 'ansible-ee' && 'integrations/ansible-ee' || matrix.component == 'postgres' && 'integrations/postgres' || '.' }}
           build-args: ${{ steps.component-build-args.outputs.args }}
           platforms: linux/amd64,linux/arm64
@@ -739,7 +740,7 @@ jobs:
       - name: Retain signed release evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ matrix.component == 'trust-state' && format('kordex-supporting-image-evidence-trust-state-{0}-{1}-{2}', inputs.release_tag, github.run_id, github.run_attempt) || format('kordex-m3-image-evidence-{0}-{1}-{2}-{3}', matrix.component, inputs.release_tag, github.run_id, github.run_attempt) }}
+          name: ${{ (matrix.component == 'trust-state' || matrix.component == 'replay-registry') && format('kordex-supporting-image-evidence-{0}-{1}-{2}-{3}', matrix.component, inputs.release_tag, github.run_id, github.run_attempt) || format('kordex-m3-image-evidence-{0}-{1}-{2}-{3}', matrix.component, inputs.release_tag, github.run_id, github.run_attempt) }}
           path: |
             release-evidence/${{ matrix.component }}/
           if-no-files-found: error

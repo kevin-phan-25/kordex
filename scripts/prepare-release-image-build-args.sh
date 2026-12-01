@@ -31,7 +31,7 @@ case "$component" in
     validate_digest_reference "${KORDEX_POSTGRES_BASE:-}" KORDEX_POSTGRES_BASE
     printf 'KORDEX_POSTGRES_BASE=%s\n' "$KORDEX_POSTGRES_BASE" > "$args_file"
     ;;
-  control-plane|agent|operator|dashboard|agent-relay|trust-state)
+  control-plane|agent|operator|dashboard|agent-relay|trust-state|replay-registry)
     : > "$args_file"
     ;;
   *)

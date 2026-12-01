@@ -1,0 +1,155 @@
+{
+  "schemaVersion": 1,
+  "inventoryId": "proxmox-airgap-rhel98-01",
+  "environmentType": "air-gapped",
+  "provisioningMode": "existing-hosts",
+  "disposable": true,
+  "cluster": {
+    "clusterId": "pve-airgap-k3s-rhel98",
+    "kubernetesDistribution": "k3s",
+    "kubernetesVersion": "v1.36.6+k3s1",
+    "controlPlaneEndpoint": "https://10.90.20.10:6443",
+    "podCidr": "10.42.0.0/16",
+    "serviceCidr": "10.43.0.0/16"
+  },
+  "connectivity": {
+    "airGapped": true,
+    "requiresPublicInternet": false,
+    "privateRegistryEndpoint": "https://oci-mirror.enclave.local:5000",
+    "packageMirrorEndpoints": [
+      "https://satellite.enclave.local/pulp/content/rhel9-8"
+    ],
+    "dnsServers": [
+      "10.90.0.53"
+    ],
+    "bastionHost": "10.90.0.10"
+  },
+  "artifactSources": {
+    "ociRegistry": "oci-mirror.enclave.local:5000",
+    "k3sVersion": "v1.36.6+k3s1",
+    "osPackageMirrorUrl": "https://satellite.enclave.local/pulp/content/rhel9-8",
+    "offlineBundlePath": "/opt/kordex/airgap-bundle-v1",
+    "digestPinned": true
+  },
+  "evidenceCollection": {
+    "outputDirectory": "/var/lib/kordex/m3-evidence/proxmox-rhel98",
+    "collectorIdentity": "kiqt-collector-enclave",
+    "corroborationMode": "host-and-cluster",
+    "trustStateEndpoint": "https://trust-state.enclave.local:8443",
+    "replayRegistryEndpoint": "https://replay-registry.enclave.local:8443/v1/replay-registry"
+  },
+  "providerMetadata": {
+    "hypervisor": "proxmox-ve",
+    "clusterName": "pve-enclave-01"
+  },
+  "hosts": [
+    {
+      "hostId": "pve-vm-201",
+      "hostname": "pve-cp-01.enclave.local",
+      "machineId": "22222222222222222222222222222201",
+      "clusterRole": "control-plane",
+      "maintenanceRole": "control-plane-pinned",
+      "site": {
+        "siteId": "enclave-bunker-1",
+        "region": "onprem-enclave",
+        "availabilityZone": "pve-node-1",
+        "failureDomain": "pve-host-01",
+        "rack": "e01"
+      },
+      "operatingSystem": {
+        "family": "rhel",
+        "distribution": "Red Hat Enterprise Linux 9.8 (Plow)",
+        "exactVersion": "9.8",
+        "kernelVersion": "5.14.0-570.el9.x86_64",
+        "licenseVerification": "rhel-disconnected-mirror"
+      },
+      "architecture": "amd64",
+      "network": {
+        "managementAddress": "10.90.20.10",
+        "sshPort": 22,
+        "sshUser": "kordex-maint",
+        "hasPublicIp": false,
+        "interfaceName": "ens18"
+      },
+      "storage": {
+        "rootDevice": "/dev/vda3",
+        "rootFilesystem": "xfs",
+        "dataVolumes": ["/dev/vdb"],
+        "snapshotCapable": true,
+        "backupDomain": "pve-pbs-enclave"
+      }
+    },
+    {
+      "hostId": "pve-vm-202",
+      "hostname": "pve-wk-01.enclave.local",
+      "machineId": "22222222222222222222222222222202",
+      "clusterRole": "worker",
+      "maintenanceRole": "maintenance-target",
+      "site": {
+        "siteId": "enclave-bunker-1",
+        "region": "onprem-enclave",
+        "availabilityZone": "pve-node-2",
+        "failureDomain": "pve-host-02",
+        "rack": "e02"
+      },
+      "operatingSystem": {
+        "family": "rhel",
+        "distribution": "Red Hat Enterprise Linux 9.8 (Plow)",
+        "exactVersion": "9.8",
+        "kernelVersion": "5.14.0-570.el9.x86_64",
+        "licenseVerification": "rhel-disconnected-mirror"
+      },
+      "architecture": "amd64",
+      "network": {
+        "managementAddress": "10.90.20.11",
+        "sshPort": 22,
+        "sshUser": "kordex-maint",
+        "hasPublicIp": false,
+        "interfaceName": "ens18"
+      },
+      "storage": {
+        "rootDevice": "/dev/vda3",
+        "rootFilesystem": "xfs",
+        "dataVolumes": ["/dev/vdb"],
+        "snapshotCapable": true,
+        "backupDomain": "pve-pbs-enclave"
+      }
+    },
+    {
+      "hostId": "pve-vm-203",
+      "hostname": "pve-wk-02.enclave.local",
+      "machineId": "22222222222222222222222222222203",
+      "clusterRole": "worker",
+      "maintenanceRole": "maintenance-peer",
+      "site": {
+        "siteId": "enclave-bunker-1",
+        "region": "onprem-enclave",
+        "availabilityZone": "pve-node-3",
+        "failureDomain": "pve-host-03",
+        "rack": "e03"
+      },
+      "operatingSystem": {
+        "family": "rhel",
+        "distribution": "Red Hat Enterprise Linux 9.8 (Plow)",
+        "exactVersion": "9.8",
+        "kernelVersion": "5.14.0-570.el9.x86_64",
+        "licenseVerification": "rhel-disconnected-mirror"
+      },
+      "architecture": "amd64",
+      "network": {
+        "managementAddress": "10.90.20.12",
+        "sshPort": 22,
+        "sshUser": "kordex-maint",
+        "hasPublicIp": false,
+        "interfaceName": "ens18"
+      },
+      "storage": {
+        "rootDevice": "/dev/vda3",
+        "rootFilesystem": "xfs",
+        "dataVolumes": ["/dev/vdb"],
+        "snapshotCapable": true,
+        "backupDomain": "pve-pbs-enclave"
+      }
+    }
+  ]
+}

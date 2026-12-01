@@ -24,8 +24,9 @@ def canonical(value):
 class SyntheticRegistryAdapter:
     """In-memory fixture only; it cannot demonstrate production durability or signatures."""
 
-    def __init__(self, isolated=True):
+    def __init__(self, isolated=True, allow_unsafe_changed_digest=False):
         self.isolated = isolated
+        self.allow_unsafe_changed_digest = allow_unsafe_changed_digest
         self.lock = threading.Lock()
         self.by_run = {}
         self.by_nonce = {}
@@ -42,6 +43,9 @@ class SyntheticRegistryAdapter:
                   "signatureFixture": "synthetic-only"}
         if action == "reserve-run":
             result["reservationSha256"] = hashlib.sha256(canonical(body)).hexdigest()
+        if action == "accept-run":
+            result["manifestSha256"] = body["manifestSha256"]
+            result["reviewSha256"] = body["reviewSha256"]
         return result
 
     def reserve(self, request):
@@ -82,7 +86,14 @@ class SyntheticRegistryAdapter:
                 self.accepted[key] = {"request": dict(request), "sequence": self.sequence}
                 receipt = self._receipt("accept-run", request, {"claim": "newly-accepted", "sequence": self.sequence})
             else:
-                receipt = self._receipt("accept-run", request, {"claim": "already-accepted",
+                orig = current["request"]
+                same_bindings = all(
+                    orig.get(k) == request.get(k)
+                    for k in ("runNonce", "manifestSha256", "reviewSha256",
+                              "trustConfigurationSha256", "canonicalMatrixSha256", "reservationSha256")
+                )
+                claim = "already-accepted" if (same_bindings or self.allow_unsafe_changed_digest) else "conflict"
+                receipt = self._receipt("accept-run", request, {"claim": claim,
                     "sequence": current["sequence"]})
             if "accept-run" in self.drop:
                 self.drop.remove("accept-run")
@@ -118,3 +129,7 @@ class ReplayRegistryContractTests(unittest.TestCase):
     def test_harness_rejects_nonisolated_endpoint_before_operations(self):
         with self.assertRaisesRegex(contract.ConformanceError, "isolated HTTPS"):
             contract.run_conformance(SyntheticRegistryAdapter(isolated=False))
+
+    def test_harness_rejects_adapter_returning_already_accepted_for_changed_manifest(self):
+        with self.assertRaisesRegex(contract.ConformanceError, "changed manifest digest"):
+            contract.run_conformance(SyntheticRegistryAdapter(allow_unsafe_changed_digest=True))
