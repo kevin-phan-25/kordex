@@ -19,3 +19,7 @@
 .operation-transitions li strong{font-weight:500;overflow-wrap:anywhere}
 .operation-transitions time{flex:none;color:#8794a5}
 .audit-export{display:flex;align-items:flex-start;gap:10px;max-width:560px}.audit-export .secondary-cell{white-space:normal;overflow-wrap:anywhere}
+
+a.metric{display:block;color:inherit;transition:border-color .16s,box-shadow .16s,transform .16s}
+a.metric:hover{border-color:#b9c8d8;box-shadow:0 12px 28px rgba(21,37,59,.09);transform:translateY(-1px)}
+a.metric:focus-visible{outline:3px solid #4b8fba;outline-offset:2px}

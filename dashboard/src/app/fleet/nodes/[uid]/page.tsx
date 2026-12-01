@@ -1,11 +1,12 @@
 import Link from 'next/link'
-import {ArrowLeft} from 'lucide-react'
+import {ArrowLeft,Wrench} from 'lucide-react'
 import {Shell} from '../../../../components/shell'
 import {Status} from '../../../../components/status'
 import {api} from '../../../../lib/api'
 import {publicBrand,requireSession} from '../../../../lib/auth'
 import type {InventoryNode,Page} from '../../../../lib/types'
 import {date} from '../../../../lib/format'
+import {canPlanCampaign,exactNodeCampaignTarget} from '../../../../lib/campaign-target'
 
 export const dynamic='force-dynamic'
 export const metadata={title:'Node detail'}
@@ -27,10 +28,11 @@ export default async function NodeDetailPage({params,searchParams}:{params:Promi
   const health=item?(item.fresh?(node?.ready?'Healthy':'Unhealthy'):'Unknown'):'Unknown'
   return <Shell brand={publicBrand()} identity={{name:session.name,email:session.email,role:session.role,subject:session.sub}} organization={session.organizationID} organizationName={session.organizationName}>
     <div className="eyebrow">INVENTORY / NODE DETAIL</div>
-    <div className="page-title-row"><div><div className="detail-heading"><h1 className="page-title">{node?.name??'Node detail'}</h1>{item&&<Status value={health}/>}</div><p className="page-subtitle">Read-only node inventory. Reported metadata is not a compatibility or maintenance approval.</p><div className="detail-id">UID {uid}</div></div><Link className="button" href={clusterId?`/fleet?tab=nodes&clusterId=${encodeURIComponent(clusterId)}`:'/fleet'}><ArrowLeft size={14}/>Back to inventory</Link></div>
+    <div className="page-title-row"><div><div className="detail-heading"><h1 className="page-title">{node?.name??'Node detail'}</h1>{item&&<Status value={health}/>}</div><p className="page-subtitle">Reported metadata is inventory evidence, not a compatibility or maintenance approval.</p><div className="detail-id">UID {uid}</div></div><div style={{display:'flex',gap:8,flexWrap:'wrap'}}>{canPlanCampaign(session.role)&&item&&node&&exactNodeCampaignTarget(item,item.clusterId,node.uid)&&<Link className="button primary" href={`/campaigns/new?clusterId=${encodeURIComponent(item.clusterId)}&nodeUid=${encodeURIComponent(node.uid)}`}><Wrench size={14}/>Plan maintenance</Link>}<Link className="button" href={clusterId?`/fleet?tab=nodes&clusterId=${encodeURIComponent(clusterId)}`:'/fleet'}><ArrowLeft size={14}/>Back to inventory</Link></div></div>
     {!clusterId&&<div className="banner warning">A cluster must be selected to look up a node identity.</div>}
     {unavailable&&<div className="banner warning">Node inventory is temporarily unavailable. Check organization access and API health.</div>}
     {clusterId&&!item&&!unavailable&&<div className="banner info">No node with this UID exists in the selected cluster, or its inventory has not been reported.</div>}
+    {item&&node&&(!item.fresh||!item.present)&&<div className="banner warning">Maintenance planning is unavailable from this page because the node inventory is stale or the node is absent from the latest report. Refresh agent inventory before selecting this node.</div>}
     {item&&node&&<>
       <div className="metrics-grid">
         <div className="card metric"><div className="metric-top">Readiness</div><div className="metric-value"><Status value={item.present?health:'Absent'}/></div><div className="metric-foot">{item.present?(item.fresh?'Based on fresh agent inventory':'Inventory or agent identity is stale'):'Missing from the latest successful inventory report'}</div></div>
