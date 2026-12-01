@@ -29,6 +29,26 @@ spec:
         fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+        - name: initialize-signer-audit-directory
+          image: kordex/trust-state:REPLACE_WITH_PINNED_DIGEST
+          imagePullPolicy: IfNotPresent
+          command: ["/kordex-recovery-signer"]
+          args:
+            - "--initialize-audit-directory=/var/lib/kordex-recovery-signer/audit"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: signer-audit
+              mountPath: /var/lib/kordex-recovery-signer
       containers:
         - name: recovery-signer
           image: kordex/trust-state:REPLACE_WITH_PINNED_DIGEST
@@ -48,7 +68,7 @@ spec:
             - "--recovery-witness-binding-file=/var/run/kordex-recovery-signer/witness-binding/binding.json"
             - "--recovery-witness-binding-signature-file=/var/run/kordex-recovery-signer/witness-binding/binding.sig"
             - "--recovery-authority-key-file=/var/run/kordex-recovery-signer/key/recovery-authority.key.pem"
-            - "--audit-log-file=/var/lib/kordex-recovery-signer/signer-audit.jsonl"
+            - "--audit-log-file=/var/lib/kordex-recovery-signer/audit/signer-audit.jsonl"
             - "--allowed-namespaces=kordex-prod-trust"
             - "--allow-projected-secret-key"
           securityContext:
@@ -60,6 +80,23 @@ spec:
             - name: https
               containerPort: 8444
               protocol: TCP
+            - name: probe
+              containerPort: 8081
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: probe
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: probe
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 2
           resources:
             requests:
               cpu: 50m

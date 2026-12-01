@@ -22,4 +22,6 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.recoverySigner.port }}
+        - protocol: TCP
+          port: {{ .Values.recoverySigner.probePort }}
   egress: []

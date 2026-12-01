@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -290,11 +292,26 @@ func OpenRecoverySignerAuditFile(path string, signer *Ed25519RecoveryEventSigner
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return nil, nil, errors.New("recovery signer audit path must be absolute and normalized")
 	}
-	for directory := filepath.Dir(path); ; directory = filepath.Dir(directory) {
+	auditDir := filepath.Dir(path)
+	volumeRoot := filepath.Dir(auditDir)
+	for directory := auditDir; ; directory = filepath.Dir(directory) {
 		info, err := os.Lstat(directory)
-		writableWithoutStickyBit := info != nil && info.Mode().Perm()&0022 != 0 && info.Mode()&os.ModeSticky == 0
-		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || writableWithoutStickyBit {
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 			return nil, nil, errors.New("recovery signer audit parent directories must exist, be non-symlinked, and not be group/world writable")
+		}
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return nil, nil, errors.New("recovery signer audit parent ownership cannot be verified")
+		}
+		if directory == auditDir {
+			if stat.Uid != uint32(os.Geteuid()) || stat.Gid != uint32(os.Getegid()) || info.Mode().Perm() != 0700 {
+				return nil, nil, errors.New("recovery signer audit directory must be signer-owned mode 0700")
+			}
+		} else {
+			writableWithoutStickyBit := info.Mode().Perm()&0022 != 0 && info.Mode()&os.ModeSticky == 0
+			if writableWithoutStickyBit && !(directory == volumeRoot && isKubernetesFSGroupVolumeRoot(info, stat)) {
+				return nil, nil, errors.New("recovery signer audit parent directories must not be group/world writable outside the validated fsGroup volume root")
+			}
 		}
 		parent := filepath.Dir(directory)
 		if parent == directory {
@@ -312,7 +329,7 @@ func OpenRecoverySignerAuditFile(path string, signer *Ed25519RecoveryEventSigner
 		return nil, nil, err
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || stat.Uid != uint32(os.Geteuid()) || stat.Nlink != 1 {
+	if !ok || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || stat.Uid != uint32(os.Geteuid()) || stat.Gid != uint32(os.Getegid()) || stat.Nlink != 1 {
 		_ = file.Close()
 		return nil, nil, errors.New("recovery signer audit file must be a private, singly linked regular file owned by the signer")
 	}
@@ -344,6 +361,7 @@ func OpenRecoverySignerAuditFile(path string, signer *Ed25519RecoveryEventSigner
 		return nil, nil, err
 	}
 	operationDigests := make(map[string]string)
+	witnessRequestIDs := make(map[string]struct{})
 	headDigest := EmptyDigest
 	scanner := bufio.NewScanner(file)
 	scanner.Buffer(make([]byte, 4096), 256*1024)
@@ -404,6 +422,15 @@ func OpenRecoverySignerAuditFile(path string, signer *Ed25519RecoveryEventSigner
 			_ = file.Close()
 			return nil, nil, errors.New("recovery signer audit log contains an invalid timestamp")
 		}
+		if record.Kind == signWitnessReadRequest || record.Kind == signWitnessAdvance {
+			key := string(record.Kind) + "\x00" + record.RequestID
+			if _, replayed := witnessRequestIDs[key]; replayed {
+				_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+				_ = file.Close()
+				return nil, nil, errors.New("recovery signer audit log contains a replayed witness request")
+			}
+			witnessRequestIDs[key] = struct{}{}
+		}
 		headDigest = SHA256Hex(append(append([]byte(nil), line...), '\n'))
 		if record.Kind == signRecoveryEvent && record.Sequence > 0 {
 			key := record.CustomerID + "\x00" + record.Namespace + "\x00" + record.OperationID
@@ -439,7 +466,8 @@ func OpenRecoverySignerAuditFile(path string, signer *Ed25519RecoveryEventSigner
 			return err
 		}
 		currentStat, ok := current.Sys().(*syscall.Stat_t)
-		if !ok || currentStat.Dev != initial.Dev || currentStat.Ino != initial.Ino || currentStat.Nlink != 1 || current.Mode().Perm()&0077 != 0 {
+		if !ok || currentStat.Dev != initial.Dev || currentStat.Ino != initial.Ino || currentStat.Uid != uint32(os.Geteuid()) ||
+			currentStat.Gid != uint32(os.Getegid()) || currentStat.Nlink != 1 || current.Mode().Perm()&0077 != 0 {
 			return errors.New("recovery signer audit file identity or permissions changed")
 		}
 		pathInfo, err := os.Lstat(path)
@@ -447,13 +475,20 @@ func OpenRecoverySignerAuditFile(path string, signer *Ed25519RecoveryEventSigner
 			return fmt.Errorf("recovery signer audit path unavailable: %w", err)
 		}
 		pathStat, ok := pathInfo.Sys().(*syscall.Stat_t)
-		if !ok || !pathInfo.Mode().IsRegular() || pathStat.Dev != initial.Dev || pathStat.Ino != initial.Ino {
+		if !ok || !pathInfo.Mode().IsRegular() || pathStat.Dev != initial.Dev || pathStat.Ino != initial.Ino ||
+			pathStat.Uid != uint32(os.Geteuid()) || pathStat.Gid != uint32(os.Getegid()) || pathStat.Nlink != 1 {
 			return errors.New("recovery signer audit path was replaced")
 		}
 		if record.Kind == signRecoveryEvent && record.Sequence > 0 {
 			operationKey := record.CustomerID + "\x00" + record.Namespace + "\x00" + record.OperationID
 			if prior, exists := operationDigests[operationKey]; exists && prior != record.PayloadSHA256 {
 				return errors.New("recovery signer rejected conflicting payload for an existing operation identity")
+			}
+		}
+		if record.Kind == signWitnessReadRequest || record.Kind == signWitnessAdvance {
+			requestKey := string(record.Kind) + "\x00" + record.RequestID
+			if _, replayed := witnessRequestIDs[requestKey]; replayed {
+				return errors.New("recovery signer rejected a replayed witness request")
 			}
 		}
 		record.PreviousRecordSHA256 = headDigest
@@ -478,6 +513,9 @@ func OpenRecoverySignerAuditFile(path string, signer *Ed25519RecoveryEventSigner
 			return err
 		}
 		headDigest = SHA256Hex(encoded)
+		if record.Kind == signWitnessReadRequest || record.Kind == signWitnessAdvance {
+			witnessRequestIDs[string(record.Kind)+"\x00"+record.RequestID] = struct{}{}
+		}
 		if record.Kind == signRecoveryEvent && record.Sequence > 0 {
 			operationKey := record.CustomerID + "\x00" + record.Namespace + "\x00" + record.OperationID
 			operationDigests[operationKey] = record.PayloadSHA256
@@ -485,6 +523,194 @@ func OpenRecoverySignerAuditFile(path string, signer *Ed25519RecoveryEventSigner
 		return nil
 	}
 	return audit, file.Close, nil
+}
+
+// InitializeRecoverySignerAuditDirectory creates the private signer-owned
+// directory beneath a Kubernetes PVC mount. kubelet commonly presents the
+// volume root as root:<fsGroup> mode 02775; that shared root is accepted only
+// as the explicitly named mount root, while all audit files remain beneath a
+// signer-owned 0700 directory. The long-running signer needs no privilege.
+func InitializeRecoverySignerAuditDirectory(volumeRoot, directoryName string) error {
+	if !filepath.IsAbs(volumeRoot) || filepath.Clean(volumeRoot) != volumeRoot || directoryName == "" ||
+		directoryName == "." || directoryName == ".." || filepath.Base(directoryName) != directoryName || strings.ContainsAny(directoryName, `/\\`) {
+		return errors.New("recovery signer audit initialization requires a normalized absolute volume root and plain directory name")
+	}
+	info, err := os.Lstat(volumeRoot)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("recovery signer audit volume root must exist and be a non-symlink directory")
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !validRecoverySignerVolumeRoot(info, stat) {
+		return errors.New("recovery signer audit volume root ownership or permissions are not supported")
+	}
+	fd, err := syscall.Open(volumeRoot, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return fmt.Errorf("open recovery signer audit volume root: %w", err)
+	}
+	defer syscall.Close(fd)
+	var opened syscall.Stat_t
+	if err := syscall.Fstat(fd, &opened); err != nil || opened.Dev != stat.Dev || opened.Ino != stat.Ino {
+		return errors.New("recovery signer audit volume root changed during initialization")
+	}
+	err = syscall.Mkdirat(fd, directoryName, 0700)
+	if err != nil && !errors.Is(err, syscall.EEXIST) {
+		return fmt.Errorf("create private recovery signer audit directory: %w", err)
+	}
+	dirFD, err := syscall.Openat(fd, directoryName, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return fmt.Errorf("open private recovery signer audit directory: %w", err)
+	}
+	defer syscall.Close(dirFD)
+	// A setgid PVC root causes newly created subdirectories to inherit setgid;
+	// clear it on the signer-owned leaf before verifying and syncing the mode.
+	if err := syscall.Fchmod(dirFD, 0700); err != nil {
+		return fmt.Errorf("set private recovery signer audit directory mode: %w", err)
+	}
+	var child syscall.Stat_t
+	if err := syscall.Fstat(dirFD, &child); err != nil || child.Uid != uint32(os.Geteuid()) || child.Gid != uint32(os.Getegid()) || child.Mode&syscall.S_IFMT != syscall.S_IFDIR || child.Mode&07777 != 0700 {
+		return errors.New("recovery signer audit directory must be owned by the signer with mode 0700")
+	}
+	if err := syscall.Fsync(dirFD); err != nil {
+		return fmt.Errorf("sync private recovery signer audit directory: %w", err)
+	}
+	if err := syscall.Fsync(fd); err != nil {
+		return fmt.Errorf("sync recovery signer audit volume root: %w", err)
+	}
+	return nil
+}
+
+func isKubernetesFSGroupVolumeRoot(info os.FileInfo, stat *syscall.Stat_t) bool {
+	return (stat.Uid == 0 || stat.Uid == uint32(os.Geteuid())) && stat.Gid == uint32(os.Getegid()) &&
+		info.Mode().Perm() == 0775 && info.Mode()&os.ModeSetgid != 0
+}
+
+func validRecoverySignerVolumeRoot(info os.FileInfo, stat *syscall.Stat_t) bool {
+	if stat.Uid == uint32(os.Geteuid()) && stat.Gid == uint32(os.Getegid()) && info.Mode().Perm()&0022 == 0 {
+		return true
+	}
+	return isKubernetesFSGroupVolumeRoot(info, stat)
+}
+
+// CheckRecoverySignerAuditFile is used by readiness probes. It verifies that
+// the already initialized audit inode is still private and available and asks
+// the filesystem to flush it. Actual signing remains the stronger write+fsync
+// check performed by the audit append before any signature is returned.
+func CheckRecoverySignerAuditFile(path string) error {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return errors.New("recovery signer audit path must be absolute and normalized")
+	}
+	parentInfo, err := os.Lstat(filepath.Dir(path))
+	if err != nil || !parentInfo.IsDir() || parentInfo.Mode()&os.ModeSymlink != 0 || parentInfo.Mode().Perm() != 0700 {
+		return errors.New("recovery signer audit directory is unavailable or not private")
+	}
+	parentStat, ok := parentInfo.Sys().(*syscall.Stat_t)
+	if !ok || parentStat.Uid != uint32(os.Geteuid()) || parentStat.Gid != uint32(os.Getegid()) {
+		return errors.New("recovery signer audit directory ownership changed")
+	}
+	fd, err := syscall.Open(path, syscall.O_RDWR|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return fmt.Errorf("open recovery signer audit file for readiness: %w", err)
+	}
+	defer syscall.Close(fd)
+	var opened syscall.Stat_t
+	if err := syscall.Fstat(fd, &opened); err != nil {
+		return err
+	}
+	if opened.Mode&syscall.S_IFMT != syscall.S_IFREG || opened.Uid != uint32(os.Geteuid()) || opened.Gid != uint32(os.Getegid()) || opened.Nlink != 1 || opened.Mode&0077 != 0 {
+		return errors.New("recovery signer audit file identity or permissions are unsafe")
+	}
+	var pathStat syscall.Stat_t
+	if err := syscall.Lstat(path, &pathStat); err != nil || pathStat.Dev != opened.Dev || pathStat.Ino != opened.Ino {
+		return errors.New("recovery signer audit path does not name the opened inode")
+	}
+	if err := syscall.Fsync(fd); err != nil {
+		return fmt.Errorf("flush recovery signer audit file for readiness: %w", err)
+	}
+	parentFD, err := syscall.Open(filepath.Dir(path), syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return fmt.Errorf("open recovery signer audit directory for readiness: %w", err)
+	}
+	defer syscall.Close(parentFD)
+	var openedParent syscall.Stat_t
+	if err := syscall.Fstat(parentFD, &openedParent); err != nil || openedParent.Dev != parentStat.Dev || openedParent.Ino != parentStat.Ino {
+		return errors.New("recovery signer audit directory changed during readiness check")
+	}
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return fmt.Errorf("create audit readiness challenge: %w", err)
+	}
+	probeName := ".kordex-audit-ready-" + hex.EncodeToString(nonce[:])
+	probeFD, err := syscall.Openat(parentFD, probeName, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return fmt.Errorf("create temporary audit persistence probe: %w", err)
+	}
+	probe := os.NewFile(uintptr(probeFD), probeName)
+	probeExists := true
+	defer func() {
+		_ = probe.Close()
+		if probeExists {
+			_ = syscall.Unlinkat(parentFD, probeName)
+			_ = syscall.Fsync(parentFD)
+		}
+	}()
+	var probeStat syscall.Stat_t
+	if err := syscall.Fstat(probeFD, &probeStat); err != nil || probeStat.Uid != uint32(os.Geteuid()) || probeStat.Gid != uint32(os.Getegid()) ||
+		probeStat.Mode&syscall.S_IFMT != syscall.S_IFREG || probeStat.Nlink != 1 || probeStat.Mode&0077 != 0 {
+		return errors.New("temporary audit persistence probe has unsafe identity or permissions")
+	}
+	var probeBytes [4096]byte
+	for written := 0; written < len(probeBytes); {
+		n, err := syscall.Write(probeFD, probeBytes[written:])
+		if err != nil {
+			return fmt.Errorf("write temporary audit persistence probe: %w", err)
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+		written += n
+	}
+	if err := probe.Sync(); err != nil {
+		return fmt.Errorf("sync temporary audit persistence probe: %w", err)
+	}
+	if err := probe.Close(); err != nil {
+		return fmt.Errorf("close temporary audit persistence probe: %w", err)
+	}
+	if err := syscall.Unlinkat(parentFD, probeName); err != nil {
+		return fmt.Errorf("remove temporary audit persistence probe: %w", err)
+	}
+	probeExists = false
+	if err := syscall.Fsync(parentFD); err != nil {
+		return fmt.Errorf("sync audit directory after readiness probe: %w", err)
+	}
+	return nil
+}
+
+// NewRecoverySignerProbeHandler exposes non-sensitive Kubernetes health
+// endpoints on the separate probe listener. Readiness is withheld when the
+// root-authorized signing binding has expired or audit persistence is unhealthy.
+func NewRecoverySignerProbeHandler(auditPath string, validUntil time.Time) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		switch r.URL.Path {
+		case "/livez":
+			w.WriteHeader(http.StatusOK)
+		case "/readyz":
+			if !validUntil.After(time.Now().UTC()) {
+				http.Error(w, "signing binding expired", http.StatusServiceUnavailable)
+				return
+			}
+			if err := CheckRecoverySignerAuditFile(auditPath); err != nil {
+				http.Error(w, "signing audit persistence unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	})
 }
 
 // RecoverySignerServerConfig is constructed only after root verification of
@@ -648,7 +874,7 @@ func (h *RecoverySignerHandler) validatePayload(kind recoverySigningKind, payloa
 		if err := jsonUnmarshalStrictRecovery(payload, &event); err != nil {
 			return recoverySigningMetadata{}, err
 		}
-		if err := h.validateEvent(event); err != nil {
+		if err := h.validateNewEvent(event); err != nil {
 			return recoverySigningMetadata{}, err
 		}
 		return recoverySigningMetadata{event.CustomerID, event.Namespace, event.OperationID, event.Sequence}, nil
@@ -687,7 +913,11 @@ func (h *RecoverySignerHandler) validatePayload(kind recoverySigningKind, payloa
 		if err := jsonUnmarshalStrictRecovery(checkpointPayload, &event); err != nil {
 			return recoverySigningMetadata{}, err
 		}
-		if err := h.validateEvent(event); err != nil || event.CustomerID != checkpoint.CustomerID || event.Namespace != checkpoint.Namespace ||
+		// Historical events are authenticated by their existing signature and
+		// chain bindings. Their DecidedAt is deliberately not compared with the
+		// current time here: a witness outage must not make committed history
+		// impossible to reconcile. The challenge above remains fresh per RPC.
+		if err := h.validateEventStructure(event); err != nil || event.CustomerID != checkpoint.CustomerID || event.Namespace != checkpoint.Namespace ||
 			event.Sequence != checkpoint.Sequence || event.PreviousDigest != checkpoint.PreviousDigest || event.OperationID != checkpoint.OperationID ||
 			event.OperationSHA256 != checkpoint.OperationSHA256 {
 			return recoverySigningMetadata{}, errors.New("witness advance checkpoint does not match authorized recovery event")
@@ -698,15 +928,29 @@ func (h *RecoverySignerHandler) validatePayload(kind recoverySigningKind, payloa
 	}
 }
 
-func (h *RecoverySignerHandler) validateEvent(event RecoveryEvent) error {
+func (h *RecoverySignerHandler) validateNewEvent(event RecoveryEvent) error {
+	if err := h.validateEventStructure(event); err != nil {
+		return err
+	}
+	decidedAt, err := time.Parse(time.RFC3339Nano, event.DecidedAt)
+	now := h.cfg.Now().UTC()
+	if err != nil || decidedAt.After(now.Add(30*time.Second)) || now.Sub(decidedAt) > 2*time.Minute {
+		return errors.New("new recovery event signing request is stale")
+	}
+	return nil
+}
+
+// validateEventStructure checks immutable authority and event-shape bindings.
+// It intentionally accepts historical DecidedAt values; callers accepting a
+// newly created event must additionally use validateNewEvent.
+func (h *RecoverySignerHandler) validateEventStructure(event RecoveryEvent) error {
 	if event.ProtocolVersion != recoveryProtocolVersion || event.AuthorityID != h.cfg.AuthorityID || event.AuthorityClusterID != h.cfg.ClusterID ||
 		event.AuthorityKeyFingerprint != h.cfg.KeyFingerprint || event.BindingTrustVersion != h.cfg.TrustVersion || event.CustomerID != h.cfg.CustomerID ||
 		!h.namespaceAllowed(event.Namespace) || event.Sequence < 0 {
 		return errors.New("recovery event authority or namespace binding mismatch")
 	}
-	decidedAt, err := time.Parse(time.RFC3339Nano, event.DecidedAt)
-	if err != nil || decidedAt.After(h.cfg.Now().Add(30*time.Second)) || h.cfg.Now().Sub(decidedAt) > 2*time.Minute {
-		return errors.New("recovery event signing request is stale")
+	if _, err := time.Parse(time.RFC3339Nano, event.DecidedAt); err != nil {
+		return errors.New("recovery event timestamp is malformed")
 	}
 	if event.Sequence == 0 {
 		if event.Outcome != "genesis" || event.OperationID != "" || event.OperationSHA256 != EmptyDigest || event.PreviousDigest != EmptyDigest ||

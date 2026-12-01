@@ -618,6 +618,16 @@ hashtextextended(length($1)::text || ':' || $1 || ':' || $2, 917331)`, "tenant",
 	if err := recovery.SetWitness(gatedWitness); err != nil {
 		t.Fatalf("gate witness read: %v", err)
 	}
+	// Use a second authority instance over the same durable stores to model two
+	// service replicas racing a checkpoint read and witness advancement.
+	recoveryReplica, err := NewRecoveryAuthority(ctx, pool, recoveryPool, recovery.authorityID, authorityClusterID,
+		recoveryFP, 1, time.Now().Add(24*time.Hour), recoveryPriv)
+	if err != nil {
+		t.Fatalf("construct second recovery-authority replica: %v", err)
+	}
+	if err := recoveryReplica.SetWitness(testWitness); err != nil {
+		t.Fatalf("attach independent replica witness client: %v", err)
+	}
 	checkpointResult := make(chan struct {
 		checkpoint RecoveryCheckpoint
 		err        error
@@ -642,14 +652,14 @@ hashtextextended(length($1)::text || ':' || $1 || ':' || $2, 917331)`, "tenant",
 		NewConfigurationSHA256: strings.Repeat("d", 64), RootFingerprint: prodRootFP,
 		RootSignatureSHA256: strings.Repeat("e", 64)}
 	operationSHA := SHA256Hex([]byte("deterministic concurrent witness advancement"))
-	concurrentEvent := makeRecoveryEvent(recovery.authorityID, recovery.clusterID, recovery.fingerprint,
-		recovery.trustVersion, 1, genesis.Digest, operation, operationSHA, "rejected", emptyHead, time.Now().UTC())
-	concurrentCheckpoint, err := recovery.signEvent(ctx, concurrentEvent)
+	concurrentEvent := makeRecoveryEvent(recoveryReplica.authorityID, recoveryReplica.clusterID, recoveryReplica.fingerprint,
+		recoveryReplica.trustVersion, 1, genesis.Digest, operation, operationSHA, "rejected", emptyHead, time.Now().UTC())
+	concurrentCheckpoint, err := recoveryReplica.signEvent(ctx, concurrentEvent)
 	if err != nil {
 		t.Fatalf("sign concurrent witness advancement: %v", err)
 	}
-	if err := recovery.Append(ctx, concurrentCheckpoint); err != nil {
-		t.Fatalf("advance authority and witness during stale checkpoint read: %v", err)
+	if err := recoveryReplica.Append(ctx, concurrentCheckpoint); err != nil {
+		t.Fatalf("advance authority and witness from concurrent replica during stale checkpoint read: %v", err)
 	}
 	releaseGatedRead()
 	select {
@@ -1450,8 +1460,9 @@ func TestRecoveryAuthorityReconcilesCommittedOperationAfterServiceRestart(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := recovery.SetWitness(newPostgresTestWitness(ctx, t, witnessPool, "kiqt-independent-witness-crash-test",
-		"kiqt-recovery-authority-crash-test", recovery.publicKey, recoveryFP, witnessKey)); err != nil {
+	witness := newPostgresTestWitness(ctx, t, witnessPool, "kiqt-independent-witness-crash-test",
+		"kiqt-recovery-authority-crash-test", recovery.publicKey, recoveryFP, witnessKey)
+	if err := recovery.SetWitness(witness); err != nil {
 		t.Fatal(err)
 	}
 	if err := recovery.ApplyMigrations(ctx); err != nil {
@@ -1470,6 +1481,55 @@ func TestRecoveryAuthorityReconcilesCommittedOperationAfterServiceRestart(t *tes
 		ConfigurationSHA256: EmptyDigest, RootFingerprint: EmptyDigest, RootSignatureSHA256: EmptyDigest,
 	}); err != nil {
 		t.Fatalf("initialize recovery genesis before fault injection: %v", err)
+	}
+	// Persist historically timestamped events while the independently stored
+	// witness is unavailable, then reconcile after reconstructing the authority
+	// process. The same real PostgreSQL path covers short and multi-day outages.
+	assertAuthorityPoolReleased := func() error {
+		if acquired := authorityPool.Stat().AcquiredConns(); acquired != 0 {
+			return fmt.Errorf("authority PostgreSQL connection remains acquired during witness RPC: %d", acquired)
+		}
+		return nil
+	}
+	witness.onReadHead = assertAuthorityPoolReleased
+	witness.onAdvance = assertAuthorityPoolReleased
+	for index, age := range []time.Duration{3 * time.Minute, time.Hour, 72 * time.Hour} {
+		ageLabel := []string{"3m", "1h", "72h"}[index]
+		delayedNamespace := "kordex-conformance-delayed-" + ageLabel + "-" + hex.EncodeToString(suffix[:])
+		genesis, err := recovery.InitializeNamespace(ctx, "kordex-internal-qualification", delayedNamespace, HeadRecord{
+			CustomerID: "kordex-internal-qualification", Namespace: delayedNamespace, Sequence: 0,
+			ConfigurationSHA256: EmptyDigest, RootFingerprint: EmptyDigest, RootSignatureSHA256: EmptyDigest,
+		})
+		if err != nil {
+			t.Fatalf("initialize delayed witness namespace: %v", err)
+		}
+		delayedCommand := CASCommand{CustomerID: "kordex-internal-qualification", Namespace: delayedNamespace,
+			TransitionID: "delayed-witness-recovery-" + ageLabel, RequestID: strings.Repeat("a", 64), NewSequence: 1,
+			NewConfigurationSHA256: strings.Repeat("b", 64), RootFingerprint: strings.Repeat("c", 64), RootSignatureSHA256: strings.Repeat("d", 64)}
+		delayedEvent := makeRecoveryEvent(recovery.authorityID, recovery.clusterID, recovery.fingerprint, recovery.trustVersion,
+			1, genesis.Digest, delayedCommand, SHA256Hex([]byte("delayed witness event "+ageLabel)), "rejected",
+			HeadRecord{CustomerID: delayedCommand.CustomerID, Namespace: delayedNamespace, Sequence: 0,
+				ConfigurationSHA256: EmptyDigest, RootFingerprint: EmptyDigest, RootSignatureSHA256: EmptyDigest}, time.Now().UTC().Add(-age))
+		delayedCheckpoint, err := eventCheckpoint(delayedEvent, recoveryKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		witness.failNextAdvance.Store(true)
+		if err := recovery.Append(ctx, delayedCheckpoint); err == nil {
+			t.Fatalf("%s delayed append should preserve the committed authority event but report unavailable witness", ageLabel)
+		}
+		restartedRecovery, err := NewRecoveryAuthority(ctx, pool, authorityPool, recovery.authorityID, authorityClusterID,
+			recoveryFP, 1, time.Now().Add(24*time.Hour), recoveryKey)
+		if err != nil {
+			t.Fatalf("construct restarted authority after %s outage: %v", ageLabel, err)
+		}
+		if err := restartedRecovery.SetWitness(witness); err != nil {
+			t.Fatal(err)
+		}
+		reconciled, err := restartedRecovery.Checkpoint(ctx, delayedCommand.CustomerID, delayedNamespace)
+		if err != nil || reconciled.Digest != delayedCheckpoint.Digest || reconciled.Event.DecidedAt != delayedEvent.DecidedAt {
+			t.Fatalf("%s historical event did not reconcile after restart: digest=%s err=%v", ageLabel, reconciled.Digest, err)
+		}
 	}
 	rootPub, _, _ := ed25519.GenerateKey(rand.Reader)
 	rootFP, _ := SPKIFingerprint(rootPub)

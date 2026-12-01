@@ -353,12 +353,22 @@ class TestM3ReferenceTrustStateRealPostgresE2E(unittest.TestCase):
             # process. The trust-state service receives the public key and a
             # separate mTLS client identity, never the authority key file.
             signer_port = _free_local_port()
+            signer_probe_port = _free_local_port()
             signer_endpoint = f"https://127.0.0.1:{signer_port}"
-            signer_audit_file = root / "recovery-signer-audit.jsonl"
+            signer_audit_dir = root / "recovery-signer-audit"
+            subprocess.run(
+                [str(signer_binary), "--initialize-audit-directory", str(signer_audit_dir)],
+                check=True,
+            )
+            self.assertEqual(signer_audit_dir.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(signer_audit_dir.stat().st_uid, os.getuid())
+            self.assertEqual(signer_audit_dir.stat().st_gid, os.getgid())
+            signer_audit_file = signer_audit_dir / "recovery-signer-audit.jsonl"
             signer_log_path = root / "recovery-signer.log"
             signer_cmd = [
                 str(signer_binary),
                 "--listen", f"127.0.0.1:{signer_port}",
+                "--probe-listen", f"127.0.0.1:{signer_probe_port}",
                 "--tls-cert-file", str(pki["server_cert"]),
                 "--tls-key-file", str(pki["server_key"]),
                 "--client-ca-file", str(pki["ca_cert"]),

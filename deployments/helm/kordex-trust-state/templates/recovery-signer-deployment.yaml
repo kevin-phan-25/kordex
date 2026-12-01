@@ -10,6 +10,7 @@
 {{- if not .Values.recoverySigner.allowedClientSubjects }}{{ fail "recoverySigner.allowedClientSubjects must explicitly authorize the trust-state mTLS identity" }}{{- end }}
 {{- if not .Values.config.allowedNamespaces }}{{ fail "config.allowedNamespaces must explicitly bind the signer to production trust namespaces" }}{{- end }}
 {{- if not .Values.recoverySigner.auditPersistentVolumeClaimName }}{{ fail "recoverySigner.auditPersistentVolumeClaimName must identify durable signer audit storage" }}{{- end }}
+{{- if or (eq .Values.recoverySigner.auditDirectoryName ".") (eq .Values.recoverySigner.auditDirectoryName "..") (not (regexMatch "^[A-Za-z0-9._-]+$" .Values.recoverySigner.auditDirectoryName)) }}{{ fail "recoverySigner.auditDirectoryName must be a plain directory name" }}{{- end }}
 {{- if or (eq .Values.recoverySigner.auditFileName ".") (eq .Values.recoverySigner.auditFileName "..") (not (regexMatch "^[A-Za-z0-9._-]+$" .Values.recoverySigner.auditFileName)) }}{{ fail "recoverySigner.auditFileName must be a plain filename" }}{{- end }}
 apiVersion: apps/v1
 kind: Deployment
@@ -47,6 +48,26 @@ spec:
         fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+        - name: initialize-signer-audit-directory
+          image: {{ include "kordex-trust-state.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/kordex-recovery-signer"]
+          args:
+            - "--initialize-audit-directory=/var/lib/kordex-recovery-signer/{{ .Values.recoverySigner.auditDirectoryName }}"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: signer-audit
+              mountPath: /var/lib/kordex-recovery-signer
       containers:
         - name: recovery-signer
           image: {{ include "kordex-trust-state.image" . | quote }}
@@ -66,7 +87,7 @@ spec:
             - "--recovery-witness-binding-file=/var/run/kordex-recovery-signer/witness-binding/binding.json"
             - "--recovery-witness-binding-signature-file=/var/run/kordex-recovery-signer/witness-binding/binding.sig"
             - "--recovery-authority-key-file=/var/run/kordex-recovery-signer/key/{{ .Values.secrets.recoveryAuthorityKeyKey }}"
-            - "--audit-log-file=/var/lib/kordex-recovery-signer/{{ .Values.recoverySigner.auditFileName }}"
+            - "--audit-log-file=/var/lib/kordex-recovery-signer/{{ .Values.recoverySigner.auditDirectoryName }}/{{ .Values.recoverySigner.auditFileName }}"
             - "--allowed-namespaces={{ join "," .Values.config.allowedNamespaces }}"
             {{- if .Values.recoverySigner.allowedNamespacePrefixes }}
             - "--allowed-namespace-prefixes={{ join "," .Values.recoverySigner.allowedNamespacePrefixes }}"
@@ -81,6 +102,23 @@ spec:
             - name: https
               containerPort: {{ .Values.recoverySigner.port }}
               protocol: TCP
+            - name: probe
+              containerPort: {{ .Values.recoverySigner.probePort }}
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: probe
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: probe
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 2
           resources:
             {{- toYaml .Values.recoverySigner.resources | nindent 12 }}
           volumeMounts:

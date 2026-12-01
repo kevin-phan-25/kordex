@@ -35,12 +35,20 @@ class TestM3RecoverySignerDeployment(unittest.TestCase):
         self.assertIn("--allowed-client-subjects-json=", deployment)
         self.assertIn("--allowed-namespaces=", deployment)
         self.assertIn("readOnlyRootFilesystem: true", deployment)
+        self.assertIn("--initialize-audit-directory=", deployment)
+        self.assertIn("runAsUser: 65532", deployment)
+        self.assertIn("auditDirectoryName", deployment)
+        self.assertIn("path: /livez", deployment)
+        self.assertIn("path: /readyz", deployment)
+        self.assertIn("probePort", deployment)
+        self.assertIn("/var/lib/kordex-recovery-signer/{{ .Values.recoverySigner.auditDirectoryName }}/", deployment)
 
     def test_signer_network_is_restricted_to_trust_state_client(self) -> None:
         policy = (CHART / "templates/recovery-signer-networkpolicy.yaml").read_text(encoding="utf-8")
         self.assertIn("app.kubernetes.io/name: kordex-recovery-signer", policy)
         self.assertIn("app.kubernetes.io/name: kordex-trust-state", policy)
         self.assertIn("egress: []", policy)
+        self.assertIn(".Values.recoverySigner.probePort", policy)
         trust_policy = (CHART / "templates/networkpolicy.yaml").read_text(encoding="utf-8")
         self.assertIn("app.kubernetes.io/name: kordex-recovery-signer", trust_policy)
 
@@ -77,6 +85,10 @@ class TestM3RecoverySignerDeployment(unittest.TestCase):
         self.assertIn("kordex-trust-state-recovery-authority-key", signer)
         self.assertIn("recovery-authority-key-file", signer)
         self.assertIn("type: Recreate", signer)
+        self.assertIn("initialize-signer-audit-directory", signer)
+        self.assertIn("/audit/signer-audit.jsonl", signer)
+        self.assertIn("path: /livez", signer)
+        self.assertIn("path: /readyz", signer)
         for resource in ("recovery-signer-deployment.yaml", "recovery-signer-service.yaml", "recovery-signer-networkpolicy.yaml"):
             self.assertIn(resource, kustomization)
 
@@ -85,6 +97,8 @@ class TestM3RecoverySignerDeployment(unittest.TestCase):
         self.assertEqual(values["recoverySigner"]["replicas"], 1)
         self.assertEqual(values["recoverySigner"]["allowedClientSubjects"], [])
         self.assertEqual(values["recoverySigner"]["auditPersistentVolumeClaimName"], "")
+        self.assertEqual(values["recoverySigner"]["auditDirectoryName"], "audit")
+        self.assertEqual(values["recoverySigner"]["probePort"], 8081)
         self.assertEqual(values["secrets"]["recoveryAuthorityKeySecretName"], "")
 
 

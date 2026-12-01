@@ -20,6 +20,8 @@ import (
 
 const recoveryProtocolVersion = "kordex-trust-recovery-authority-v1"
 
+var errAuthorityChangedDuringWitnessReconciliation = errors.New("authority changed during witness reconciliation")
+
 // RecoveryEvent is a canonical, signed operation checkpoint stored outside the
 // trust-state database. Sequence counts every accepted or rejected CAS intent.
 type RecoveryEvent struct {
@@ -371,6 +373,9 @@ func (a *RecoveryAuthority) Checkpoint(ctx context.Context, customerID, namespac
 			return RecoveryCheckpoint{}, err
 		}
 		if err := a.reconcileWitness(ctx, customerID, namespace, checkpoint); err != nil {
+			if errors.Is(err, errAuthorityChangedDuringWitnessReconciliation) {
+				continue
+			}
 			return RecoveryCheckpoint{}, fmt.Errorf("reconcile independent recovery witness: %w", err)
 		}
 		latest, err := a.loadCheckpointSnapshot(ctx, customerID, namespace)
@@ -441,8 +446,9 @@ func (a *RecoveryAuthority) reconcileWitness(ctx context.Context, customerID, na
 		}
 		return nil
 	}
-	// Re-read and verify all persisted events under one snapshot before sending
-	// any advancement. This prevents a mixed view if another replica appends.
+	// Verify the entire chain against one snapshot, then release PostgreSQL
+	// before making remote calls. Batches below bound memory use for long-lived
+	// namespaces while each batch's query transaction is closed before RPC.
 	tx, err := a.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return err
@@ -453,58 +459,96 @@ func (a *RecoveryAuthority) reconcileWitness(ctx context.Context, customerID, na
 		return err
 	}
 	if latest.Event.Sequence != databaseHead.Event.Sequence || latest.Digest != databaseHead.Digest {
-		return errors.New("authority database changed while reconciling the witness")
+		return fmt.Errorf("%w while reading its snapshot", errAuthorityChangedDuringWitnessReconciliation)
 	}
-	rows, err := tx.Query(ctx, `SELECT payload,payload_sha256,signature FROM kordex_recovery_events WHERE customer_id=$1 AND namespace=$2 AND sequence > $3 ORDER BY sequence`, customerID, namespace, witnessHead.Sequence)
-	if err != nil {
-		return err
-	}
-	var previous = witnessHead.Digest
-	var expected = witnessHead.Sequence + 1
-	for rows.Next() {
-		var payload, signature []byte
-		var digest string
-		if err := rows.Scan(&payload, &digest, &signature); err != nil {
-			rows.Close()
-			return err
-		}
-		var event RecoveryEvent
-		if err := jsonUnmarshalStrictRecovery(payload, &event); err != nil {
-			rows.Close()
-			return err
-		}
-		checkpoint := RecoveryCheckpoint{Event: event, Payload: payload, Digest: digest, Signature: signature}
-		if err := a.verifyCheckpoint(checkpoint); err != nil {
-			rows.Close()
-			return err
-		}
-		if event.Sequence != expected || event.PreviousDigest != previous || event.CustomerID != customerID || event.Namespace != namespace {
-			rows.Close()
-			return fmt.Errorf("authority event chain cannot advance witness at sequence %d", expected)
-		}
-		receipt, err := a.witness.Advance(ctx, checkpoint)
-		if err != nil {
-			rows.Close()
-			return fmt.Errorf("advance witness at sequence %d: %w", expected, err)
-		}
-		if receipt.WitnessID != a.witness.WitnessID() || receipt.AuthorityID != a.authorityID || receipt.AuthorityKeyFingerprint != a.fingerprint ||
-			receipt.CustomerID != customerID || receipt.Namespace != namespace || receipt.Sequence != event.Sequence || receipt.Digest != digest ||
-			receipt.PreviousDigest != event.PreviousDigest || receipt.OperationID != event.OperationID || receipt.OperationSHA256 != event.OperationSHA256 {
-			rows.Close()
-			return errors.New("witness advancement receipt does not bind the exact authority event")
-		}
-		previous, expected = digest, expected+1
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
+	previous, expected := witnessHead.Digest, witnessHead.Sequence+1
+	const reconciliationBatchSize = 128
+	for expected <= databaseHead.Event.Sequence {
+		batchTx, err := a.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+		if err != nil {
+			return err
+		}
+		rows, err := batchTx.Query(ctx, `SELECT sequence,payload,payload_sha256,signature FROM kordex_recovery_events
+WHERE customer_id=$1 AND namespace=$2 AND sequence >= $3 AND sequence <= $4 ORDER BY sequence LIMIT $5`,
+			customerID, namespace, expected, databaseHead.Event.Sequence, reconciliationBatchSize)
+		if err != nil {
+			_ = batchTx.Rollback(ctx)
+			return err
+		}
+		type persistedEvent struct {
+			sequence  int64
+			payload   []byte
+			digest    string
+			signature []byte
+		}
+		batch := make([]persistedEvent, 0, reconciliationBatchSize)
+		for rows.Next() {
+			var entry persistedEvent
+			if err := rows.Scan(&entry.sequence, &entry.payload, &entry.digest, &entry.signature); err != nil {
+				rows.Close()
+				_ = batchTx.Rollback(ctx)
+				return err
+			}
+			entry.payload = append([]byte(nil), entry.payload...)
+			entry.signature = append([]byte(nil), entry.signature...)
+			batch = append(batch, entry)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			_ = batchTx.Rollback(ctx)
+			return err
+		}
+		rows.Close()
+		if err := batchTx.Commit(ctx); err != nil {
+			return err
+		}
+		if len(batch) == 0 {
+			return fmt.Errorf("authority event history ended before expected sequence %d", expected)
+		}
+		checkpoints := make([]RecoveryCheckpoint, 0, len(batch))
+		for _, persisted := range batch {
+			var event RecoveryEvent
+			if err := jsonUnmarshalStrictRecovery(persisted.payload, &event); err != nil {
+				return err
+			}
+			checkpoint := RecoveryCheckpoint{Event: event, Payload: persisted.payload, Digest: persisted.digest, Signature: persisted.signature}
+			if err := a.verifyCheckpoint(checkpoint); err != nil {
+				return err
+			}
+			if persisted.sequence != expected || event.Sequence != expected || event.PreviousDigest != previous || event.CustomerID != customerID || event.Namespace != namespace {
+				return fmt.Errorf("authority event chain cannot advance witness at sequence %d", expected)
+			}
+			checkpoints = append(checkpoints, checkpoint)
+			previous, expected = persisted.digest, expected+1
+		}
+		// Every RPC uses only a bounded batch copied from a closed transaction.
+		for _, checkpoint := range checkpoints {
+			event := checkpoint.Event
+			receipt, err := a.witness.Advance(ctx, checkpoint)
+			if err != nil {
+				current, readErr := a.witness.ReadHead(ctx, customerID, namespace)
+				if readErr == nil && current.WitnessID == a.witness.WitnessID() && current.AuthorityID == a.authorityID &&
+					current.AuthorityKeyFingerprint == a.fingerprint && current.CustomerID == customerID && current.Namespace == namespace &&
+					current.Sequence > event.Sequence {
+					return fmt.Errorf("%w: witness advanced concurrently to sequence %d", errAuthorityChangedDuringWitnessReconciliation, current.Sequence)
+				}
+				if readErr != nil {
+					return fmt.Errorf("advance witness at sequence %d: %w (confirmation read failed: %v)", event.Sequence, err, readErr)
+				}
+				return fmt.Errorf("advance witness at sequence %d: %w", event.Sequence, err)
+			}
+			if receipt.WitnessID != a.witness.WitnessID() || receipt.AuthorityID != a.authorityID || receipt.AuthorityKeyFingerprint != a.fingerprint ||
+				receipt.CustomerID != customerID || receipt.Namespace != namespace || receipt.Sequence != event.Sequence || receipt.Digest != checkpoint.Digest ||
+				receipt.PreviousDigest != event.PreviousDigest || receipt.OperationID != event.OperationID || receipt.OperationSHA256 != event.OperationSHA256 {
+				return errors.New("witness advancement receipt does not bind the exact authority event")
+			}
+		}
+	}
 	if expected-1 != databaseHead.Event.Sequence || previous != databaseHead.Digest {
-		return errors.New("authority event history ended before the expected witness head")
+		return errors.New("reconciled authority history does not reach the verified database head")
 	}
 	return nil
 }

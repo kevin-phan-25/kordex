@@ -9,9 +9,11 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -29,6 +31,8 @@ func main() {
 func run() error {
 	var (
 		listenAddr          = flag.String("listen", ":8444", "HTTPS listen address")
+		probeListenAddr     = flag.String("probe-listen", ":8081", "HTTP liveness/readiness probe address")
+		initializeAuditDir  = flag.String("initialize-audit-directory", "", "one-shot: initialize a private audit subdirectory beneath this mounted volume root")
 		tlsCertFile         = flag.String("tls-cert-file", "", "Signer HTTPS server certificate PEM")
 		tlsKeyFile          = flag.String("tls-key-file", "", "Protected signer HTTPS server private key PEM")
 		clientCAFile        = flag.String("client-ca-file", "", "CA bundle used to verify authorized trust-state client certificates")
@@ -48,6 +52,12 @@ func run() error {
 		allowProjected      = flag.Bool("allow-projected-secret-key", false, "Allow protected Kubernetes projected Secret key paths")
 	)
 	flag.Parse()
+	if *initializeAuditDir != "" {
+		if flag.NFlag() != 1 || flag.NArg() != 0 {
+			return errors.New("audit directory initialization must be the only command-line option")
+		}
+		return truststate.InitializeRecoverySignerAuditDirectory(filepath.Dir(*initializeAuditDir), filepath.Base(*initializeAuditDir))
+	}
 	if *tlsCertFile == "" || *tlsKeyFile == "" || *clientCAFile == "" || (*allowedSubjects == "" && *allowedSubjectsJSON == "") || *customerID == "" || *backendIdentity == "" ||
 		*rootPublicFile == "" || *bindingFile == "" || *bindingSigFile == "" || *witnessFile == "" || *witnessSigFile == "" || *privateKeyFile == "" ||
 		*auditFile == "" || *allowedNamespace == "" {
@@ -139,7 +149,16 @@ func run() error {
 	server := &http.Server{
 		Addr: *listenAddr, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
 		WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second,
-		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{serverCert}, ClientCAs: clientRoots, ClientAuth: tls.RequireAndVerifyClientCert},
+		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12,
+			CipherSuites: []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+				tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384, tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384},
+			Certificates: []tls.Certificate{serverCert}, ClientCAs: clientRoots, ClientAuth: tls.RequireAndVerifyClientCert},
+	}
+	probeServer := &http.Server{Addr: *probeListenAddr, Handler: truststate.NewRecoverySignerProbeHandler(*auditFile, validUntil),
+		ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 3 * time.Second, WriteTimeout: 3 * time.Second, IdleTimeout: 10 * time.Second}
+	probeListener, err := net.Listen("tcp", *probeListenAddr)
+	if err != nil {
+		return fmt.Errorf("listen for recovery signer health probes: %w", err)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -148,10 +167,23 @@ func run() error {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = server.Shutdown(shutdownCtx)
+		_ = probeServer.Shutdown(shutdownCtx)
+	}()
+	probeErrors := make(chan error, 1)
+	go func() {
+		if probeErr := probeServer.Serve(probeListener); probeErr != nil && !errors.Is(probeErr, http.ErrServerClosed) {
+			probeErrors <- probeErr
+			stop()
+		}
 	}()
 	slog.Info("recovery signing boundary listening", "address", *listenAddr, "authority_id", binding.AuthorityID,
 		"key_fingerprint", binding.KeyFingerprint, "witness_id", witness.WitnessID, "namespace_count", len(split(*allowedNamespace)))
 	err = server.ListenAndServeTLS("", "")
+	select {
+	case probeErr := <-probeErrors:
+		return fmt.Errorf("recovery signer probe server failed: %w", probeErr)
+	default:
+	}
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}

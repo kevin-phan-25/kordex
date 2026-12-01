@@ -10,6 +10,8 @@ service:
 recoverySigner:
   port: 8444
   replicas: 1
+  probePort: 8081
+  auditDirectoryName: audit
   auditFileName: signer-audit.jsonl
   allowedClientSubjects: []
   allowedNamespacePrefixes: []

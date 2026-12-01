@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -165,6 +166,106 @@ func TestRecoverySignerDoesNotExposeGenericSigningOperation(t *testing.T) {
 	}
 }
 
+func TestRecoverySignerAllowsAuthenticatedHistoricalEventsOnlyForFreshWitnessChallenges(t *testing.T) {
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fingerprint, err := SPKIFingerprint(publicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := NewEd25519RecoveryEventSigner(privateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 1, 3, 0, 0, 0, time.UTC)
+	handler, err := NewRecoverySignerHandler(RecoverySignerServerConfig{
+		AuthorityID: "test-authority", CustomerID: "test-customer", ClusterID: "765611980000000001", TrustVersion: 2,
+		KeyFingerprint: fingerprint, ValidUntil: now.Add(24 * time.Hour), WitnessID: "test-witness", AllowedNamespaces: []string{"prod"},
+		AllowedSubjects: []string{"CN=trusted-client"}, Signer: signer, Now: func() time.Time { return now },
+		Audit: func(RecoverySignerAuditRecord) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, age := range []time.Duration{3 * time.Minute, time.Hour, 72 * time.Hour} {
+		t.Run(age.String(), func(t *testing.T) {
+			event := validRecoverySignerEvent(now.Add(-age), fingerprint)
+			payload, err := CanonicalJSON(event)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkpoint := WitnessCheckpoint{ProtocolVersion: RecoveryWitnessProtocol, WitnessID: "test-witness", AuthorityID: "test-authority",
+				AuthorityKeyFingerprint: fingerprint, CustomerID: "test-customer", Namespace: "prod", Sequence: event.Sequence,
+				Digest: SHA256Hex(payload), PreviousDigest: event.PreviousDigest, OperationID: event.OperationID,
+				OperationSHA256: event.OperationSHA256, RequestID: strings.Repeat("a", 64), IssuedAt: now.Format(time.RFC3339Nano)}
+			request := WitnessAdvanceRequest{Checkpoint: checkpoint, Payload: base64.RawStdEncoding.EncodeToString(payload),
+				CheckpointSignature: base64.RawStdEncoding.EncodeToString(ed25519.Sign(privateKey, payload))}
+			encoded, err := CanonicalJSON(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := handler.validatePayload(signWitnessAdvance, encoded); err != nil {
+				t.Fatalf("authenticated historical event age %s should reconcile with fresh challenge: %v", age, err)
+			}
+			if _, err := handler.validatePayload(signRecoveryEvent, payload); err == nil {
+				t.Fatalf("new event older than two minutes was accepted at age %s", age)
+			}
+			staleChallenge := request
+			staleChallenge.Checkpoint.IssuedAt = now.Add(-3 * time.Minute).Format(time.RFC3339Nano)
+			staleBytes, err := CanonicalJSON(staleChallenge)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := handler.validatePayload(signWitnessAdvance, staleBytes); err == nil {
+				t.Fatal("historical event was accepted with an expired witness request challenge")
+			}
+		})
+	}
+
+	// Updating a signed historical event and its advertised digest cannot turn
+	// the modified bytes into an authenticated checkpoint.
+	event := validRecoverySignerEvent(now.Add(-time.Hour), fingerprint)
+	payload, _ := CanonicalJSON(event)
+	var modified RecoveryEvent
+	if err := json.Unmarshal(payload, &modified); err != nil {
+		t.Fatal(err)
+	}
+	modified.DecidedAt = now.Add(-time.Hour - time.Second).Format(time.RFC3339Nano)
+	modifiedPayload, _ := CanonicalJSON(modified)
+	checkpoint := WitnessCheckpoint{ProtocolVersion: RecoveryWitnessProtocol, WitnessID: "test-witness", AuthorityID: "test-authority",
+		AuthorityKeyFingerprint: fingerprint, CustomerID: "test-customer", Namespace: "prod", Sequence: event.Sequence,
+		Digest: SHA256Hex(modifiedPayload), PreviousDigest: event.PreviousDigest, OperationID: event.OperationID,
+		OperationSHA256: event.OperationSHA256, RequestID: strings.Repeat("b", 64), IssuedAt: now.Format(time.RFC3339Nano)}
+	tampered, _ := CanonicalJSON(WitnessAdvanceRequest{Checkpoint: checkpoint, Payload: base64.RawStdEncoding.EncodeToString(modifiedPayload),
+		CheckpointSignature: base64.RawStdEncoding.EncodeToString(ed25519.Sign(privateKey, payload))})
+	if _, err := handler.validatePayload(signWitnessAdvance, tampered); err == nil {
+		t.Fatal("modified historical event was accepted")
+	}
+	// Reconstructing the signer handler after a process restart preserves the
+	// authorization binding while a fresh challenge allows historical replay.
+	restartedHandler, err := NewRecoverySignerHandler(RecoverySignerServerConfig{
+		AuthorityID: "test-authority", CustomerID: "test-customer", ClusterID: "765611980000000001", TrustVersion: 2,
+		KeyFingerprint: fingerprint, ValidUntil: now.Add(24 * time.Hour), WitnessID: "test-witness", AllowedNamespaces: []string{"prod"},
+		AllowedSubjects: []string{"CN=trusted-client"}, Signer: signer, Now: func() time.Time { return now }, Audit: func(RecoverySignerAuditRecord) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldEvent := validRecoverySignerEvent(now.Add(-72*time.Hour), fingerprint)
+	oldPayload, _ := CanonicalJSON(oldEvent)
+	oldCheckpoint := WitnessCheckpoint{ProtocolVersion: RecoveryWitnessProtocol, WitnessID: "test-witness", AuthorityID: "test-authority",
+		AuthorityKeyFingerprint: fingerprint, CustomerID: "test-customer", Namespace: "prod", Sequence: oldEvent.Sequence,
+		Digest: SHA256Hex(oldPayload), PreviousDigest: oldEvent.PreviousDigest, OperationID: oldEvent.OperationID,
+		OperationSHA256: oldEvent.OperationSHA256, RequestID: strings.Repeat("c", 64), IssuedAt: now.Format(time.RFC3339Nano)}
+	oldRequest, _ := CanonicalJSON(WitnessAdvanceRequest{Checkpoint: oldCheckpoint, Payload: base64.RawStdEncoding.EncodeToString(oldPayload),
+		CheckpointSignature: base64.RawStdEncoding.EncodeToString(ed25519.Sign(privateKey, oldPayload))})
+	if _, err := restartedHandler.validatePayload(signWitnessAdvance, oldRequest); err != nil {
+		t.Fatalf("restarted signer rejected a valid historical event with a fresh challenge: %v", err)
+	}
+}
+
 func validRecoverySignerEvent(now time.Time, fingerprint string) RecoveryEvent {
 	return RecoveryEvent{
 		ProtocolVersion: recoveryProtocolVersion, AuthorityID: "test-authority", AuthorityClusterID: "765611980000000001",
@@ -184,11 +285,10 @@ func TestRecoverySignerWireRequestRejectsDuplicateAndUnknownFields(t *testing.T)
 }
 
 func TestRecoverySignerAuditIsDurableAndRejectsConflictingOperationIdentity(t *testing.T) {
-	parent, err := os.MkdirTemp("/home/cyanide", "kordex-recovery-signer-audit-")
+	parent, err := os.MkdirTemp(t.TempDir(), "kordex-recovery-signer-audit-")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(parent) })
 	if err := os.Chmod(parent, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -289,11 +389,10 @@ func signerAuditSignature(t *testing.T, contents []byte) []byte {
 }
 
 func TestRecoverySignerAuditRejectsSymlinkAndWritableParents(t *testing.T) {
-	parent, err := os.MkdirTemp("/home/cyanide", "kordex-recovery-signer-audit-path-")
+	parent, err := os.MkdirTemp(t.TempDir(), "kordex-recovery-signer-audit-path-")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(parent) })
 	if err := os.Chmod(parent, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -325,5 +424,168 @@ func TestRecoverySignerAuditRejectsSymlinkAndWritableParents(t *testing.T) {
 	}
 	if _, _, err := OpenRecoverySignerAuditFile(filepath.Join(writableParent, "audit.jsonl"), fileSigner); err == nil {
 		t.Fatal("audit sink accepted a group-writable parent")
+	}
+}
+
+func TestRecoverySignerAuditDirectoryInitializationIsPrivateAndDurable(t *testing.T) {
+	volumeRoot := t.TempDir()
+	dirName := "audit"
+	if err := InitializeRecoverySignerAuditDirectory(volumeRoot, dirName); err != nil {
+		t.Fatalf("initialize private audit subdirectory: %v", err)
+	}
+	auditDir := filepath.Join(volumeRoot, dirName)
+	info, err := os.Lstat(auditDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0700 || stat.Uid != uint32(os.Geteuid()) || stat.Gid != uint32(os.Getegid()) {
+		t.Fatalf("initialized audit directory has unsafe owner or mode: mode=%v stat=%+v", info.Mode(), stat)
+	}
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := NewEd25519RecoveryEventSigner(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditPath := filepath.Join(auditDir, "audit.jsonl")
+	audit, closeAudit, err := OpenRecoverySignerAuditFile(auditPath, signer)
+	if err != nil {
+		t.Fatalf("open audit file in initialized directory: %v", err)
+	}
+	payloadSHA := strings.Repeat("a", 64)
+	record := RecoverySignerAuditRecord{ProtocolVersion: recoverySignerProtocol, Kind: signWitnessReadRequest,
+		AuthorityID: "test-authority", KeyFingerprint: signer.Fingerprint(), CustomerID: "test-customer", Namespace: "prod",
+		OperationID: "read-1", Sequence: -1, PayloadSHA256: payloadSHA,
+		ClientSubject: "CN=test", SignedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+	record.RequestID = SHA256Hex([]byte(string(record.Kind) + "\n" + record.AuthorityID + "\n" + record.PayloadSHA256))
+	if err := audit(record); err != nil {
+		t.Fatalf("append audit record under private directory: %v", err)
+	}
+	if err := audit(record); err == nil {
+		t.Fatal("audit sink accepted a repeated witness request identity")
+	}
+	if err := closeAudit(); err != nil {
+		t.Fatal(err)
+	}
+	reopenedAudit, closeReopened, err := OpenRecoverySignerAuditFile(auditPath, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reopenedAudit(record); err == nil {
+		t.Fatal("audit sink forgot a witness request replay across signer restart")
+	}
+	if err := closeReopened(); err != nil {
+		t.Fatal(err)
+	}
+	fileInfo, err := os.Lstat(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fileStat, ok := fileInfo.Sys().(*syscall.Stat_t)
+	if !ok || !fileInfo.Mode().IsRegular() || fileInfo.Mode().Perm() != 0600 || fileStat.Uid != uint32(os.Geteuid()) || fileStat.Nlink != 1 {
+		t.Fatalf("audit file did not retain private inode properties: mode=%v stat=%+v", fileInfo.Mode(), fileStat)
+	}
+
+	badRoot := filepath.Join(t.TempDir(), "bad-volume")
+	if err := os.Mkdir(badRoot, 0770); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(badRoot, 0770); err != nil {
+		t.Fatal(err)
+	}
+	if err := InitializeRecoverySignerAuditDirectory(badRoot, dirName); err == nil {
+		t.Fatal("initializer accepted an arbitrary group-writable volume root")
+	}
+
+	fsGroupRoot := filepath.Join(t.TempDir(), "fsGroup")
+	if err := os.Mkdir(fsGroupRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(fsGroupRoot, 0775|os.ModeSetgid); err != nil {
+		t.Fatal(err)
+	}
+	rootInfo, err := os.Lstat(fsGroupRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootStat, ok := rootInfo.Sys().(*syscall.Stat_t)
+	if !ok || rootStat.Gid != uint32(os.Getegid()) || rootInfo.Mode().Perm() != 0775 || rootInfo.Mode()&os.ModeSetgid == 0 {
+		t.Fatalf("could not establish actual fsGroup-style directory metadata: mode=%v stat=%+v", rootInfo.Mode(), rootStat)
+	}
+	if err := InitializeRecoverySignerAuditDirectory(fsGroupRoot, dirName); err != nil {
+		t.Fatalf("initialize a private child beneath the Kubernetes fsGroup 02775 root: %v", err)
+	}
+	fsGroupAuditPath := filepath.Join(fsGroupRoot, dirName, "audit.jsonl")
+	fsGroupAudit, closeFSGroupAudit, err := OpenRecoverySignerAuditFile(fsGroupAuditPath, signer)
+	if err != nil {
+		t.Fatalf("open audit file beneath fsGroup root without relaxing leaf checks: %v", err)
+	}
+	if err := closeFSGroupAudit(); err != nil {
+		t.Fatal(err)
+	}
+	_ = fsGroupAudit
+}
+
+func TestRecoverySignerProbeReadinessTracksAuditAvailabilityAndBindingExpiry(t *testing.T) {
+	volumeRoot := t.TempDir()
+	if err := InitializeRecoverySignerAuditDirectory(volumeRoot, "audit"); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(volumeRoot, "audit")
+	path := filepath.Join(dir, "audit.jsonl")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	validUntil := time.Now().UTC().Add(time.Hour)
+	if err := CheckRecoverySignerAuditFile(path); err != nil {
+		t.Fatalf("audit readiness check failed: %v", err)
+	}
+	handler := NewRecoverySignerProbeHandler(path, validUntil)
+	request := httptest.NewRequest(http.MethodGet, "/livez", nil)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("liveness failed with healthy process: %d", response.Code)
+	}
+	request = httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("readiness failed with persisted audit file: %d %s", response.Code, response.Body.String())
+	}
+	if err := os.Chmod(dir, 0500); err != nil {
+		t.Fatal(err)
+	}
+	request = httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("readiness stayed healthy when audit directory could not persist a probe: %d", response.Code)
+	}
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("failed readiness probe left temporary entries: entries=%v err=%v", entries, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	request = httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("readiness did not fail when audit persistence disappeared: %d", response.Code)
+	}
+	expired := NewRecoverySignerProbeHandler(filepath.Join(dir, "missing"), time.Now().UTC().Add(-time.Second))
+	request = httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	response = httptest.NewRecorder()
+	expired.ServeHTTP(response, request)
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("readiness did not fail for expired signer binding: %d", response.Code)
 	}
 }

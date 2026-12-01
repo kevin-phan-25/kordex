@@ -21,14 +21,17 @@ import (
 // non-rollback guarantee: an administrator able to restore this database can
 // roll it back too. Production must use a separately administered witness.
 type postgresTestWitness struct {
-	pool         *pgxpool.Pool
-	id           string
-	authority    string
-	authorityFP  string
-	authorityPub ed25519.PublicKey
-	privateKey   ed25519.PrivateKey
-	publicKey    ed25519.PublicKey
-	failNextAck  atomic.Bool
+	pool            *pgxpool.Pool
+	id              string
+	authority       string
+	authorityFP     string
+	authorityPub    ed25519.PublicKey
+	privateKey      ed25519.PrivateKey
+	publicKey       ed25519.PublicKey
+	failNextAdvance atomic.Bool
+	failNextAck     atomic.Bool
+	onReadHead      func() error
+	onAdvance       func() error
 }
 
 func newPostgresTestWitness(ctx context.Context, t *testing.T, pool *pgxpool.Pool, id, authority string,
@@ -81,6 +84,11 @@ CREATE TABLE IF NOT EXISTS kordex_test_witness_heads (
 func (w *postgresTestWitness) WitnessID() string { return w.id }
 
 func (w *postgresTestWitness) ReadHead(ctx context.Context, customerID, namespace string) (WitnessReceipt, error) {
+	if w.onReadHead != nil {
+		if err := w.onReadHead(); err != nil {
+			return WitnessReceipt{}, err
+		}
+	}
 	tx, err := w.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return WitnessReceipt{}, err
@@ -157,6 +165,14 @@ WHERE customer_id=$1 AND namespace=$2 AND sequence=$3`, head.CustomerID, head.Na
 func (w *postgresTestWitness) Advance(ctx context.Context, checkpoint RecoveryCheckpoint) (WitnessReceipt, error) {
 	if err := w.verifyCheckpoint(checkpoint); err != nil {
 		return WitnessReceipt{}, err
+	}
+	if w.onAdvance != nil {
+		if err := w.onAdvance(); err != nil {
+			return WitnessReceipt{}, err
+		}
+	}
+	if w.failNextAdvance.Swap(false) {
+		return WitnessReceipt{}, errors.New("test-only witness outage before accepting advancement")
 	}
 	event := checkpoint.Event
 	tx, err := w.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
