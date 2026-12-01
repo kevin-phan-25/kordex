@@ -22,6 +22,7 @@ test:
 	PYTHONPATH=scripts python3 -m unittest scripts.test_m3_cost_model scripts.test_m3_lab_lifecycle scripts.test_m3_terraform_identity -v
 	python3 -m unittest scripts.test_validate_image_sbom scripts.test_create_image_sbom_manifest -v
 	python3 -m unittest scripts.test_container_base_lock -v
+	python3 -m unittest scripts.test_prepare_offline_supporting_image -v
 	python3 -m unittest scripts.test_release_image_workflow -v
 	python3 -m unittest scripts.test_kyverno_image_policy -v
 integration:

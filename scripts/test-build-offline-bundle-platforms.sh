@@ -52,7 +52,53 @@ while (($#)); do
 done
 exit 1
 EOF_HELM
-chmod +x "$TMP/bin/podman" "$TMP/bin/go" "$TMP/bin/helm"
+cat > "$TMP/bin/gh" <<'EOF_GH'
+#!/usr/bin/env python3
+import datetime, json, os, sys
+args = sys.argv[1:]
+predicate = args[args.index('--predicate-type') + 1]
+path = os.environ['KORDEX_TEST_SBOM_STATEMENT'] if predicate == 'https://cyclonedx.org/bom' else os.environ['KORDEX_TEST_PROVENANCE_STATEMENT']
+statement = json.load(open(path, encoding='utf-8'))
+result = [{'verificationResult': {
+  'statement': statement,
+  'signature': {'certificate': {'issuer': 'https://token.actions.githubusercontent.com'}},
+  'verifiedTimestamps': [{'timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat()}],
+}}]
+print(json.dumps(result))
+EOF_GH
+cat > "$TMP/bin/cosign" <<'EOF_COSIGN'
+#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+ref = args[-1]
+image, digest = ref.split('@', 1)
+print(json.dumps([{'critical': {
+  'identity': {'docker-reference': image},
+  'image': {'docker-manifest-digest': digest},
+}}]))
+EOF_COSIGN
+cat > "$TMP/bin/skopeo" <<'EOF_SKOPEO'
+#!/usr/bin/env python3
+from pathlib import Path
+import os, sys
+args = sys.argv[1:]
+if args[0] == 'copy':
+    destination = args[-1].removeprefix('oci-archive:')
+    archive, _tag = destination.rsplit(':', 1)
+    Path(archive).write_bytes(b'test-only supporting trust-state OCI archive')
+elif args[:2] == ['inspect', '--raw']:
+    sys.stdout.buffer.write(Path(os.environ['KORDEX_TEST_RAW_MANIFEST']).read_bytes())
+else:
+    raise SystemExit('unexpected fake skopeo command')
+EOF_SKOPEO
+chmod +x "$TMP/bin/podman" "$TMP/bin/go" "$TMP/bin/helm" "$TMP/bin/gh" "$TMP/bin/cosign" "$TMP/bin/skopeo"
+TRUST_ROOT_SHA256="$(python3 "$ROOT/tests/fixtures/m3-supporting-trust-state/create_release_evidence.py" "$TMP/supporting-fixture")"
+export KORDEX_TRUST_STATE_RELEASE_EVIDENCE_DIR="$TMP/supporting-fixture/evidence"
+export KORDEX_SIGSTORE_TRUSTED_ROOT="$TMP/supporting-fixture/trusted-root.jsonl"
+export KORDEX_SIGSTORE_TRUSTED_ROOT_SHA256="$TRUST_ROOT_SHA256"
+export KORDEX_TEST_SBOM_STATEMENT="$TMP/supporting-fixture/sbom-statement.json"
+export KORDEX_TEST_PROVENANCE_STATEMENT="$TMP/supporting-fixture/provenance-statement.json"
+export KORDEX_TEST_RAW_MANIFEST="$TMP/supporting-fixture/raw-manifest.json"
 mkdir -p "$TMP/offline-tools/linux-amd64" "$TMP/offline-tools/linux-arm64" "$TMP/offline-tools/LICENSES"
 for arch in amd64 arm64; do
   for tool in helm kubectl; do
@@ -110,6 +156,12 @@ grep -Fxq 'linux/amd64,linux/arm64' "$TMP/bundle/images/platforms.txt"
 [[ "$(wc -l < "$TMP/bundle/images/image-metadata.tsv")" -eq 6 ]]
 [[ "$(awk -F '\t' '$5 != "linux/amd64,linux/arm64" { bad=1 } END { print bad+0 }' "$TMP/bundle/images/image-metadata.tsv")" -eq 0 ]]
 [[ "$(wc -l < "$TMP/bundle/bin/tools/offline-tools.tsv")" -eq 4 ]]
+[[ "$(wc -l < "$TMP/bundle/supporting-images.tsv")" -eq 1 ]]
+grep -Fq $'trust-state\tghcr.io/kevin-phan-25/kordex-trust-state@sha256:' "$TMP/bundle/supporting-images.tsv"
+[[ -s "$TMP/bundle/images/supporting/trust-state/trust-state.oci.tar" ]]
+[[ -s "$TMP/bundle/images/supporting/trust-state/verification.json" ]]
+grep -Fq '"imageSignature":{"identity":"https://github.com/kevin-phan-25/kordex/.github/workflows/ci.yaml@refs/tags/v1.2.3"' \
+  "$TMP/bundle/images/supporting/trust-state/verification.json"
 cmp -s "$TMP/offline-tools.tsv" "$TMP/bundle/bin/tools/offline-tools.tsv"
 cmp -s "$TMP/offline-tools.tsv.sig" "$TMP/bundle/bin/tools/offline-tools.tsv.sig"
 cmp -s "$TMP/tools-public.pem" "$TMP/bundle/bin/tools/offline-tools.signer.pub"

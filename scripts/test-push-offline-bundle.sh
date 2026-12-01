@@ -108,6 +108,7 @@ case "$1" in
           */dashboard:*) digest_number=4 ;;
           */ansible-ee:*) digest_number=5 ;;
           */postgres:*) digest_number=6 ;;
+          */trust-state:*) digest_number=7 ;;
           *) exit 13 ;;
         esac
         printf 'sha256:%064d\n' "$digest_number" > "$5"
@@ -294,7 +295,29 @@ openssl pkeyutl -verify -pubin -inkey "$TMP/release-public.pem" -rawin -in "$LOC
 # offline configuration tests receive a valid, signed bundle fixture.
 printf 'fixture OCI archive bytes for agent\n' > "$BUNDLE/images/agent-0.8.0.oci.tar"
 cp "$TMP/complete-images.txt" "$BUNDLE/images.txt"
+mkdir -p "$BUNDLE/images/supporting/trust-state"
+printf 'test-only supporting trust-state OCI archive bytes\n' > "$BUNDLE/images/supporting/trust-state/trust-state.oci.tar"
+support_archive_sha="$(sha256sum "$BUNDLE/images/supporting/trust-state/trust-state.oci.tar" | awk '{print $1}')"
+printf 'trust-state\tghcr.io/kevin-phan-25/kordex-trust-state@sha256:%064d\timages/supporting/trust-state/trust-state.oci.tar\t%s\n' 8 "$support_archive_sha" \
+  > "$BUNDLE/supporting-images.tsv"
 resign_bundle
+rm -f "$TMP/podman.log"
+PATH="$TMP/bin:$PATH" TMPDIR="$TMP" KORDEX_RELEASE_PUBLIC_KEY="$TMP/release-public.pem" \
+  KORDEX_RELEASE_PRIVATE_KEY="$TMP/release-private.pem" KORDEX_TRUSTED_BUNDLE_VERIFIER="$TMP/trusted-verifier.sh" \
+  KORDEX_IMAGE_LOCK_FILE="$LOCK" FAKE_PODMAN_LOG="$TMP/podman.log" \
+  "$ROOT/scripts/push-offline-bundle.sh" "$BUNDLE" registry.example:5443/platform >/dev/null
+[[ "$(wc -l < "$LOCK")" -eq 6 ]]
+[[ "$(wc -l < "$LOCK.supporting.tsv")" -eq 1 ]]
+grep -Fxq $'trust-state\tregistry.example:5443/platform/kordex/trust-state@sha256:'"$(printf '%064d' 7)" "$LOCK.supporting.tsv"
+openssl pkeyutl -verify -pubin -inkey "$TMP/release-public.pem" -rawin -in "$LOCK.supporting.tsv" \
+  -sigfile "$LOCK.supporting.tsv.sig" >/dev/null
+grep -Fq 'manifest create --all localhost/kordex-mirror/trust-state:' "$TMP/podman.log"
+grep -E -q 'oci-archive:.*/kordex-offline-push\.[^/]*/bundle/images/supporting/trust-state/trust-state\.oci\.tar' "$TMP/podman.log"
+if grep -Fq -- "$BUNDLE/images/supporting/" "$TMP/podman.log"; then
+  echo 'container engine consumed the supporting image from the mutable source bundle' >&2
+  exit 1
+fi
+rm -f "$TMP/podman.log"
 
 # Exercise the actual handoff from the digest emitted by the mirror push into
 # both installation paths. The same per-image registry digest must survive
@@ -316,7 +339,9 @@ for image in agent operator; do
   case "$image" in agent) digest_number=1 ;; operator) digest_number=2 ;; esac
   digest="sha256:$(printf '%064d' "$digest_number")"
   grep -Fq "newName: registry.example:5443/platform/kordex/$image" \
-    "$KUSTOMIZE_OUT/overlays/self-managed/kustomization.yaml"
+    "$KUSTOMIZE_OUT/overlays/self-managed/kustomization.yaml" || {
+      cat "$LOCK" >&2; cat "$KUSTOMIZE_OUT/overlays/self-managed/kustomization.yaml" >&2; exit 1;
+    }
   grep -Fq "digest: $digest" "$KUSTOMIZE_OUT/overlays/self-managed/kustomization.yaml"
   grep -Fq "repository: registry.example:5443/platform/kordex/$image" "$HELM_OUT/kordex-$image-images.yaml"
   grep -Fq "digest: $digest" "$HELM_OUT/kordex-$image-images.yaml"
@@ -331,6 +356,15 @@ grep -Fq 'registry.example:5443/platform/kordex/ansible-ee@sha256:'"$(printf '%0
   "$KUSTOMIZE_OUT/overlays/self-managed/operator-settings.patch.yaml"
 grep -Fq 'registry.example:5443/platform/kordex/ansible-ee@sha256:'"$(printf '%064d' 5)" \
   "$HELM_OUT/kordex-operator-images.yaml"
+grep -Fq 'repository: registry.example:5443/platform/kordex/trust-state' "$HELM_OUT/kordex-trust-state-images.yaml"
+support_digest="sha256:$(printf '%064d' 7)"
+grep -Fq "digest: $support_digest" "$HELM_OUT/kordex-trust-state-images.yaml"
+grep -Fq 'name: kordex-registry' "$HELM_OUT/kordex-trust-state-images.yaml"
+grep -Fq 'newName: registry.example:5443/platform/kordex/trust-state' \
+  "$KUSTOMIZE_OUT/overlays/trust-state-supporting/kustomization.yaml"
+grep -Fq "digest: $support_digest" "$KUSTOMIZE_OUT/overlays/trust-state-supporting/kustomization.yaml"
+kubectl kustomize "$KUSTOMIZE_OUT/overlays/trust-state-supporting" > "$TMP/trust-state-rendered.yaml"
+grep -Fq "image: registry.example:5443/platform/kordex/trust-state@$support_digest" "$TMP/trust-state-rendered.yaml"
 cp "$LOCK" "$TMP/tampered-lock.tsv"
 printf 'tampered\n' >> "$TMP/tampered-lock.tsv"
 if "$ROOT/scripts/verify-image-lock.sh" "$TMP/tampered-lock.tsv" "$LOCK.sig" "$TMP/release-public.pem" >/dev/null 2>&1; then

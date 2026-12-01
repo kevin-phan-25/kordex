@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: kordex-recovery-signer
+  labels:
+    app.kubernetes.io/name: kordex-recovery-signer
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: kordex-recovery-signer
+  ports:
+    - name: https
+      port: 8444
+      targetPort: https
+      protocol: TCP

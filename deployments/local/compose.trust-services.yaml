@@ -1,7 +1,8 @@
 name: kordex-trust-services
 # Portable local/lab Podman or Docker Compose stack for Kordex M3 reference trust services.
-# Vendor-neutral: relies solely on PostgreSQL 17 and HTTPS/mTLS mounted files.
-# Configure host secret/certificate directory via KORDEX_TRUST_SECRETS_DIR (default ./trust-secrets).
+# The authority signing key belongs only in KORDEX_RECOVERY_SIGNER_FILES_DIR. Never
+# place it under KORDEX_TRUST_STATE_FILES_DIR: that directory is mounted only by
+# the operational trust-state process.
 services:
   trust-postgres:
     image: ${KORDEX_POSTGRES_IMAGE:-docker.io/library/postgres:17-alpine}
@@ -18,6 +19,53 @@ services:
       retries: 20
     restart: unless-stopped
 
+  trust-recovery-postgres:
+    image: ${KORDEX_POSTGRES_IMAGE:-docker.io/library/postgres:17-alpine}
+    environment:
+      POSTGRES_DB: ${KORDEX_RECOVERY_DB:-kordex_recovery}
+      POSTGRES_USER: ${KORDEX_RECOVERY_DB_USER:-kordex-recovery}
+      POSTGRES_PASSWORD: ${KORDEX_RECOVERY_DB_PASSWORD:?Set KORDEX_RECOVERY_DB_PASSWORD}
+    volumes:
+      - trust-recovery-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${KORDEX_RECOVERY_DB_USER:-kordex-recovery} -d ${KORDEX_RECOVERY_DB:-kordex_recovery}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  kordex-recovery-signer:
+    build:
+      context: ../..
+      dockerfile: control-plane/Dockerfile.trust-state
+    entrypoint: ["/kordex-recovery-signer"]
+    command:
+      - "--listen=:8444"
+      - "--tls-cert-file=/var/run/kordex-recovery-signer/tls/server.crt"
+      - "--tls-key-file=/var/run/kordex-recovery-signer/tls/server.key"
+      - "--client-ca-file=/var/run/kordex-recovery-signer/client-ca/ca.crt"
+      - "--allowed-client-subjects-json=${KORDEX_RECOVERY_SIGNER_CLIENT_SUBJECTS_JSON:?Set canonical JSON array of exact signer client certificate subjects}"
+      - "--customer-id=${KORDEX_CUSTOMER_ID:?Set KORDEX_CUSTOMER_ID}"
+      - "--backend-identity=${KORDEX_TRUST_BACKEND_ID:-kiqt-trust-state-ref-v1}"
+      - "--production-root-pub-file=/var/run/kordex-recovery-signer/roots/qualification-root.pub.pem"
+      - "--recovery-authority-binding-file=/var/run/kordex-recovery-signer/bindings/recovery-authority-binding.json"
+      - "--recovery-authority-binding-signature-file=/var/run/kordex-recovery-signer/bindings/recovery-authority-binding.sig"
+      - "--recovery-witness-binding-file=/var/run/kordex-recovery-signer/bindings/recovery-witness-binding.json"
+      - "--recovery-witness-binding-signature-file=/var/run/kordex-recovery-signer/bindings/recovery-witness-binding.sig"
+      - "--recovery-authority-key-file=/var/run/kordex-recovery-signer/key/recovery-authority.key.pem"
+      - "--audit-log-file=/var/lib/kordex-recovery-signer/signer-audit.jsonl"
+      - "--allowed-namespaces=${KORDEX_TRUST_NAMESPACES:?Set explicitly authorized trust namespaces}"
+      - "--allowed-namespace-prefixes=${KORDEX_RECOVERY_SIGNER_NAMESPACE_PREFIXES:-}"
+      - "--allow-projected-secret-key"
+    volumes:
+      - "${KORDEX_RECOVERY_SIGNER_FILES_DIR:?Set a separate signer-only files directory}:/var/run/kordex-recovery-signer:ro,Z"
+      - "${KORDEX_RECOVERY_SIGNER_AUDIT_DIR:?Set a persistent signer audit directory owned by UID 65532, mode 0700}:/var/lib/kordex-recovery-signer:Z"
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+
   kordex-trust-state:
     build:
       context: ../..
@@ -26,9 +74,23 @@ services:
       - "--listen=:8443"
       - "--probe-listen=:8081"
       - "--database-url-file=/var/run/kordex-trust-state/db-url"
+      - "--recovery-database-url-file=/var/run/kordex-trust-state/recovery-db-url"
+      - "--recovery-authority-binding-file=/var/run/kordex-trust-state/recovery-authority-binding.json"
+      - "--recovery-authority-binding-signature-file=/var/run/kordex-trust-state/recovery-authority-binding.sig"
+      - "--recovery-authority-public-key-file=/var/run/kordex-trust-state/recovery-authority.pub.pem"
+      - "--recovery-signer-endpoint=https://kordex-recovery-signer:8444"
+      - "--recovery-signer-ca-file=/var/run/kordex-trust-state/recovery-signer-ca.pem"
+      - "--recovery-signer-client-cert-file=/var/run/kordex-trust-state/recovery-signer-client.crt"
+      - "--recovery-signer-client-key-file=/var/run/kordex-trust-state/recovery-signer-client.key"
+      - "--recovery-witness-binding-file=/var/run/kordex-trust-state/recovery-witness-binding.json"
+      - "--recovery-witness-binding-signature-file=/var/run/kordex-trust-state/recovery-witness-binding.sig"
+      - "--recovery-witness-public-key-file=/var/run/kordex-trust-state/recovery-witness.pub.pem"
+      - "--recovery-witness-ca-file=/var/run/kordex-trust-state/recovery-witness-ca.pem"
+      - "--recovery-witness-client-cert-file=/var/run/kordex-trust-state/recovery-witness-client.crt"
+      - "--recovery-witness-client-key-file=/var/run/kordex-trust-state/recovery-witness-client.key"
       - "--customer-id=${KORDEX_CUSTOMER_ID:?Set KORDEX_CUSTOMER_ID}"
       - "--backend-identity=${KORDEX_TRUST_BACKEND_ID:-kiqt-trust-state-ref-v1}"
-      - "--allowed-namespaces=${KORDEX_TRUST_NAMESPACES:-kordex-prod-trust}"
+      - "--allowed-namespaces=${KORDEX_TRUST_NAMESPACES:?Set explicitly authorized trust namespaces}"
       - "--attestor-key-file=/var/run/kordex-trust-state/attestor.key.pem"
       - "--production-root-pub-file=/var/run/kordex-trust-state/qualification-root.pub.pem"
       - "--tls-cert-file=/var/run/kordex-trust-state/server.crt"
@@ -39,10 +101,14 @@ services:
       - "127.0.0.1:8444:8443"
       - "127.0.0.1:8084:8081"
     volumes:
-      - "${KORDEX_TRUST_SECRETS_DIR:-./trust-secrets}:/var/run/kordex-trust-state:ro,Z"
+      - "${KORDEX_TRUST_STATE_FILES_DIR:?Set trust-state files without the recovery signing private key}:/var/run/kordex-trust-state:ro,Z"
     depends_on:
       trust-postgres:
         condition: service_healthy
+      trust-recovery-postgres:
+        condition: service_healthy
+      kordex-recovery-signer:
+        condition: service_started
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
@@ -50,3 +116,4 @@ services:
 
 volumes:
   trust-postgres-data:
+  trust-recovery-postgres-data:

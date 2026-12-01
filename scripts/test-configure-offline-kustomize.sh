@@ -13,6 +13,11 @@ openssl pkey -in "$TMP/release-private.pem" -pubout -out "$TMP/release-public.pe
 BUNDLE="$TMP/bundle"
 mkdir -p "$BUNDLE/manifests"
 cp -a "$ROOT/deployments/kustomize" "$BUNDLE/manifests/"
+mkdir -p "$BUNDLE/images/supporting/trust-state"
+printf 'TEST-ONLY OCI archive\n' > "$BUNDLE/images/supporting/trust-state/trust-state.oci.tar"
+support_archive_sha="$(sha256sum "$BUNDLE/images/supporting/trust-state/trust-state.oci.tar" | awk '{print $1}')"
+printf 'trust-state\tghcr.io/kevin-phan-25/kordex-trust-state@sha256:%064d\timages/supporting/trust-state/trust-state.oci.tar\t%s\n' 8 "$support_archive_sha" \
+  > "$BUNDLE/supporting-images.tsv"
 cat > "$TMP/trusted-verifier.sh" <<'EOF_VERIFIER'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -32,6 +37,9 @@ ansible-ee	registry.dc.example:5443/kordex/ansible-ee@sha256:eeeeeeeeeeeeeeeeeee
 postgres	registry.dc.example:5443/kordex/postgres@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
 EOF
 openssl pkeyutl -sign -rawin -inkey "$TMP/release-private.pem" -in "$LOCK" -out "$LOCK.sig"
+SUPPORT_LOCK="$LOCK.supporting.tsv"
+printf 'trust-state\tregistry.dc.example:5443/kordex/trust-state@sha256:%064d\n' 7 > "$SUPPORT_LOCK"
+openssl pkeyutl -sign -rawin -inkey "$TMP/release-private.pem" -in "$SUPPORT_LOCK" -out "$SUPPORT_LOCK.sig"
 printf '{"keys":[] }\n' > "$KEYS"
 OUTPUT="$TMP/configured"
 KORDEX_REGISTRY_PULL_SECRET='cluster-registry' KORDEX_UPGRADE_IMAGE_PULL_SECRETS='ee-pull,shared-pull' \
@@ -65,6 +73,13 @@ grep -Fq 'name: cluster-registry' "$CONFIGURED/agent-pull-secret.patch.yaml"
 grep -Fq 'name: cluster-registry' "$CONFIGURED/operator-pull-secret.patch.yaml"
 cmp "$KEYS" "$CONFIGURED/keys.json"
 [[ -d "$OUTPUT/base" && -d "$OUTPUT/components/agent" && -d "$OUTPUT/components/operator" ]]
+grep -Fq 'newName: registry.dc.example:5443/kordex/trust-state' \
+  "$OUTPUT/overlays/trust-state-supporting/kustomization.yaml"
+support_digest="sha256:$(printf '%064d' 7)"
+grep -Fq "digest: $support_digest" "$OUTPUT/overlays/trust-state-supporting/kustomization.yaml"
+kubectl kustomize "$OUTPUT/overlays/trust-state-supporting" > "$TMP/trust-state-rendered.yaml"
+grep -Fq "image: registry.dc.example:5443/kordex/trust-state@$support_digest" "$TMP/trust-state-rendered.yaml"
+grep -Fq 'name: cluster-registry' "$TMP/trust-state-rendered.yaml"
 HUB_KUSTOMIZATION="$OUTPUT/hub/overlays/self-hosted/kustomization.yaml"
 grep -Fq 'newName: registry.dc.example:5443/kordex/control-plane' "$HUB_KUSTOMIZATION"
 grep -Fq 'digest: sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc' "$HUB_KUSTOMIZATION"
