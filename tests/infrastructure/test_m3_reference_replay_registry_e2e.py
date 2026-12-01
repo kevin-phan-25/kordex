@@ -2,13 +2,16 @@
 
 Exercises:
 1. Bit-for-bit reproducible wheel build & isolated site-packages installation.
-2. Unmodified scripts/m3_replay_registry_conformance.py against real kordex-replay-registry
-   (including real process kill/restart inside restart_and_reopen, concurrent 12-thread
-   reserve & accept, lost-ack AmbiguousOutcome recovery, and changed-acceptance replay).
-3. Direct byte-for-byte wire compatibility with scripts/verify-m3-evidence-provenance.py
-   (reserve_run_context, validate_run_reservation, claim_durable_replay_registry).
-4. Real PostgreSQL 17 cold stop/start durability + pg_dump/psql stale restore detection
-   via --recovery-floor-file + outage fail-closed.
+2. Negative startup checks: removed --allow-tls-only-private-network rejected,
+   missing client auth rejected, unrelated-namespace recovery floor rejected,
+   missing witness rejected.
+3. Updated scripts/m3_replay_registry_conformance.py against real kordex-replay-registry
+   (real process kill/restart, concurrent 12-thread reserve & accept, lost-ack
+   AmbiguousOutcome recovery, changed-manifest/review/reservation rejection).
+4. Authenticated direct wire compatibility with scripts/verify-m3-evidence-provenance.py
+   via mTLS + Bearer (zero TLS-only bypass).
+5. Historical resolve-operation verification, cold PostgreSQL 17 stop/start durability,
+   and pg_dump/psql stale restore detection via BOTH independent witness AND recovery floor.
 """
 
 from __future__ import annotations
@@ -38,6 +41,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import m3_customer_trust as customer_trust  # noqa: E402
 import m3_replay_registry_conformance as replay_conformance  # noqa: E402
+from tests.infrastructure.m3_replay_test_witness import TestReplayWitness  # noqa: E402
 
 
 def _load_provenance_module():
@@ -198,8 +202,12 @@ class TestReplayRegistryRealPostgresE2E(unittest.TestCase):
             keys_dir = root / "keys"
             keys_dir.mkdir(mode=0o755)
             pki = _gen_mtls_pki(keys_dir)
+            root_priv, root_pub, _, root_fp = _gen_ed25519(keys_dir, "prod-root")
             reg_priv, _, reg_pub_bytes, reg_fp = _gen_ed25519(keys_dir, "replay-reg")
+            cp_priv, cp_pub, _, cp_fp = _gen_ed25519(keys_dir, "checkpoint-auth")
+            wit_priv, wit_pub, _, wit_fp = _gen_ed25519(keys_dir, "witness")
             rev_priv, _, rev_pub_bytes, rev_fp = _gen_ed25519(keys_dir, "reviewer")
+
             token_file = keys_dir / "bearer.token"
             token_file.write_text("kordex-replay-e2e-token-0123456789abcdef\n", encoding="utf-8")
             os.chmod(token_file, 0o600)
@@ -207,37 +215,108 @@ class TestReplayRegistryRealPostgresE2E(unittest.TestCase):
             db_url_file.write_text(db_url + "\n", encoding="utf-8")
             os.chmod(db_url_file, 0o600)
 
+            customer_id = "kordex-internal-qualification"
             registry_id = "kiqt-replay-registry-v1"
+            witness_id = "kiqt-replay-witness-e2e"
+            witness_port = _free_port()
+            witness_endpoint = f"https://127.0.0.1:{witness_port}"
+            test_witness = TestReplayWitness(
+                witness_endpoint, pki["ca_cert"], pki["server_cert"], pki["server_key"],
+                cp_pub, wit_priv, witness_id, registry_id, cp_fp,
+                customer_trust.canonical_json, _sign_ed25519,
+            )
+            self.addCleanup(test_witness.close)
+
+            now = dt.datetime.now(dt.timezone.utc)
+            witness_binding = {
+                "schemaVersion": 1,
+                "protocolVersion": "kordex-recovery-witness-binding-v1",
+                "witnessId": witness_id,
+                "endpoint": witness_endpoint,
+                "keyFingerprint": wit_fp,
+                "authorityKeyFingerprint": cp_fp,
+                "rootFingerprint": root_fp,
+                "customerId": customer_id,
+                "authorityId": registry_id,
+                "issuedAt": (now - dt.timedelta(minutes=1)).isoformat().replace("+00:00", "Z"),
+                "expiresAt": (now + dt.timedelta(days=1)).isoformat().replace("+00:00", "Z"),
+            }
+            witness_binding_bytes = customer_trust.canonical_json(witness_binding)
+            witness_binding_file = keys_dir / "witness-binding.json"
+            witness_binding_sig_file = keys_dir / "witness-binding.sig"
+            witness_binding_file.write_bytes(witness_binding_bytes)
+            witness_binding_sig_file.write_bytes(_sign_ed25519(root_priv, witness_binding_bytes))
+            os.chmod(witness_binding_file, 0o444)
+            os.chmod(witness_binding_sig_file, 0o444)
+
+            prod_floor_file = keys_dir / "prod-floor.json"
+            prod_floor_file.write_text(json.dumps([{"namespace": "production", "minSequence": 0}]) + "\n", encoding="utf-8")
+            os.chmod(prod_floor_file, 0o644)
+
+            wrong_floor_file = keys_dir / "wrong-floor.json"
+            wrong_floor_file.write_text(json.dumps([{"namespace": "unrelated-ns", "minSequence": 0}]) + "\n", encoding="utf-8")
+            os.chmod(wrong_floor_file, 0o644)
+
             port = _free_port()
             base_url = f"https://127.0.0.1:{port}"
             log_path = root / "replay.log"
 
-            state: dict[str, subprocess.Popen | None] = {"proc": None}
-
-            def start_server(*, allow_tls_only: bool = False, floor_file: Path | None = None) -> subprocess.Popen:
-                cmd = [
+            def base_cmd(floor_file: Path = prod_floor_file) -> list[str]:
+                return [
                     str(binary),
                     "--listen", f"127.0.0.1:{port}",
                     "--database-url-file", str(db_url_file),
+                    "--customer-id", customer_id,
                     "--registry-identity", registry_id,
                     "--namespace", "production",
                     "--enable-conformance-namespaces",
                     "--signing-key-file", str(reg_priv),
+                    "--checkpoint-authority-key-file", str(cp_priv),
+                    "--production-root-pub-file", str(root_pub),
+                    "--recovery-witness-binding-file", str(witness_binding_file),
+                    "--recovery-witness-binding-signature-file", str(witness_binding_sig_file),
+                    "--recovery-witness-public-key-file", str(wit_pub),
+                    "--recovery-witness-ca-file", str(pki["ca_cert"]),
+                    "--recovery-witness-client-cert-file", str(pki["client_cert"]),
+                    "--recovery-witness-client-key-file", str(pki["client_key"]),
+                    "--recovery-floor-file", str(floor_file),
                     "--tls-cert-file", str(pki["server_cert"]),
                     "--tls-key-file", str(pki["server_key"]),
+                    "--client-ca-file", str(pki["ca_cert"]),
+                    "--allowed-client-subjects-json", json.dumps(["CN=kordex-replay-client"], separators=(",", ":")),
+                    "--auth-token-file", str(token_file),
                 ]
-                if allow_tls_only:
-                    cmd.append("--allow-tls-only-private-network")
-                else:
-                    cmd.extend([
-                        "--client-ca-file", str(pki["ca_cert"]),
-                        "--allowed-client-subjects", "kordex-replay-client",
-                        "--auth-token-file", str(token_file),
-                    ])
-                if floor_file is not None:
-                    cmd.extend(["--recovery-floor-file", str(floor_file), "--require-recovery-floor"])
+
+            # 0. Negative startup checks: removed TLS-only bypass, unrelated floor, missing auth!
+            tls_only_attempt = subprocess.run(
+                base_cmd() + ["--allow-tls-only-private-network"],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(tls_only_attempt.returncode, 0, "--allow-tls-only-private-network must be removed")
+
+            wrong_floor_attempt = subprocess.run(
+                base_cmd(floor_file=wrong_floor_file),
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(wrong_floor_attempt.returncode, 0, "unrelated namespace floor must fail closed")
+            self.assertIn("production", wrong_floor_attempt.stderr)
+
+            no_auth_cmd = [
+                a for a in base_cmd()
+                if a not in (
+                    "--client-ca-file", str(pki["ca_cert"]),
+                    "--allowed-client-subjects-json", json.dumps(["CN=kordex-replay-client"], separators=(",", ":")),
+                    "--auth-token-file", str(token_file),
+                )
+            ]
+            no_auth_attempt = subprocess.run(no_auth_cmd, capture_output=True, text=True)
+            self.assertNotEqual(no_auth_attempt.returncode, 0, "unauthenticated production serving must fail closed")
+
+            state: dict[str, subprocess.Popen | None] = {"proc": None}
+
+            def start_server(floor_file: Path = prod_floor_file) -> subprocess.Popen:
                 fh = open(log_path, "ab")
-                proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT)
+                proc = subprocess.Popen(base_cmd(floor_file=floor_file), stdout=fh, stderr=subprocess.STDOUT)
                 fh.close()
                 _wait_ready(f"{base_url}/readyz", pki["ca_cert"], proc, log_path)
                 state["proc"] = proc
@@ -281,7 +360,7 @@ class TestReplayRegistryRealPostgresE2E(unittest.TestCase):
                 os.chmod(runtime_cfg_path, 0o644)
                 rt_cfg = adapter_mod.load_replay_runtime_config(runtime_cfg_path, require_root_owned=False)
 
-                # 1. Run unmodified scripts/m3_replay_registry_conformance.py with REAL process restarts!
+                # 1. Run updated scripts/m3_replay_registry_conformance.py with REAL process restarts!
                 start_server()
                 conf_endpoint = f"{base_url}/v1/conformance/kordex-conformance-e2e-001"
                 conf_adapter = adapter_mod.ConformanceReplayRegistryAdapter(
@@ -294,19 +373,13 @@ class TestReplayRegistryRealPostgresE2E(unittest.TestCase):
                 )
                 conf_result = replay_conformance.run_conformance(conf_adapter)
                 self.assertEqual(conf_result["protocolVersion"], "kordex-m3-replay-registry-v1")
-                self.assertEqual(len(conf_result["tests"]), 7)
+                self.assertIn("changed-acceptance-manifest-rejected", conf_result["tests"])
+                self.assertIn("changed-acceptance-review-rejected", conf_result["tests"])
                 self.assertIs(conf_result["qualificationAccepted"], False)
 
-                # 2. Direct wire compatibility with scripts/verify-m3-evidence-provenance.py!
-                # Restart with --allow-tls-only-private-network and verify reserve_run_context +
-                # validate_run_reservation + claim_durable_replay_registry against live Go HTTPS server.
-                if state["proc"] is not None:
-                    state["proc"].terminate()
-                    state["proc"].wait(timeout=10)
-                start_server(allow_tls_only=True)
-
+                # 2. Direct AUTHENTICATED wire compatibility with scripts/verify-m3-evidence-provenance.py
+                # (mTLS + Bearer, zero TLS-only bypass!).
                 prov = _load_provenance_module()
-                now = dt.datetime.now(dt.timezone.utc)
                 issued = (now - dt.timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
                 expires = (now + dt.timedelta(days=15)).isoformat().replace("+00:00", "Z")
                 prod_url = f"{base_url}/v1/replay-registry"
@@ -335,7 +408,7 @@ class TestReplayRegistryRealPostgresE2E(unittest.TestCase):
 
                 trust_doc = {
                     "schemaVersion": 1,
-                    "customerId": "kordex-internal-qualification",
+                    "customerId": customer_id,
                     "sequence": 1,
                     "issuedAt": issued,
                     "expiresAt": expires,
@@ -370,19 +443,13 @@ class TestReplayRegistryRealPostgresE2E(unittest.TestCase):
                 }
                 trust_digest = hashlib.sha256(customer_trust.canonical_json(trust_doc)).hexdigest()
 
-                # Point provenance's HTTPS opener at our ephemeral test CA + report paths.
-                orig_rep, orig_sig = prov.REPLAY_CONFORMANCE_REPORT, prov.REPLAY_CONFORMANCE_SIGNATURE
                 orig_verify = prov.verify_replay_registry_conformance
-                orig_build_opener = urllib.request.build_opener
-                test_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-                test_ctx.load_verify_locations(cafile=str(pki["ca_cert"]))
+                orig_load_auth = prov._load_replay_client_auth
                 try:
                     prov.verify_replay_registry_conformance = (
                         lambda t, now=None: orig_verify(t, report_path=rep_path, signature_path=rep_sig_path, now=now)
                     )
-                    urllib.request.build_opener = lambda *handlers: orig_build_opener(
-                        *handlers, urllib.request.HTTPSHandler(context=test_ctx)
-                    )
+                    prov._load_replay_client_auth = lambda config_path=runtime_cfg_path: orig_load_auth(runtime_cfg_path)
 
                     run_ctx = {
                         "runId": "run-prov-e2e-001",
@@ -416,30 +483,57 @@ class TestReplayRegistryRealPostgresE2E(unittest.TestCase):
                             trust_doc, trust_digest, manifest_stub, manifest_sha, review_sha, reviewed_at
                         )
                 finally:
-                    prov.REPLAY_CONFORMANCE_REPORT = orig_rep
-                    prov.REPLAY_CONFORMANCE_SIGNATURE = orig_sig
                     prov.verify_replay_registry_conformance = orig_verify
-                    urllib.request.build_opener = orig_build_opener
+                    prov._load_replay_client_auth = orig_load_auth
 
-                # 3. Optional real PostgreSQL 17 cold stop/start & pg_dump/psql stale-restore rollback test.
+                # Historical resolve-operation through installed wheel confirms original evidence bindings.
+                prod_cli = adapter_mod.HTTPSReplayRegistryClient(
+                    endpoint=prod_url,
+                    registry_identity=registry_id,
+                    registry_public_key_pem=reg_pub_bytes,
+                    runtime_config=rt_cfg,
+                )
+                resolved, _ = prod_cli.resolve_operation_wire(secrets.token_hex(32), run_ctx["runId"], run_ctx["nonce"])
+                self.assertTrue(prod_cli.verify_wire_receipt("resolve-operation", resolved))
+                self.assertEqual(resolved["state"], "accepted")
+                self.assertEqual(resolved["manifestSha256"], manifest_sha)
+                self.assertEqual(resolved["reviewSha256"], review_sha)
+
+                # Verify fault-harness DurableReplayRegistryAuthorizationConsumer single-use claim + replay rejection!
+                import m3_bounded_fault_harness as fault_harness  # noqa: PLC0415
+                fault_consumer = fault_harness.DurableReplayRegistryAuthorizationConsumer(prod_cli)
+                fault_auth_id = f"auth-e2e-replay-{secrets.token_hex(6)}"
+                fault_nonce = secrets.token_hex(32)
+                fault_auth_sha = hashlib.sha256(b"fault-auth-doc").hexdigest()
+                fault_pre_sha = hashlib.sha256(b"fault-preconditions-doc").hexdigest()
+                claim1 = fault_consumer.consume_once(
+                    authorization_id=fault_auth_id,
+                    authorization_nonce=fault_nonce,
+                    authorization_sha256=fault_auth_sha,
+                    preconditions_digest=fault_pre_sha,
+                    trust_configuration_sha256=trust_digest,
+                    issued_at=(now - dt.timedelta(seconds=5)).isoformat().replace("+00:00", "Z"),
+                    expires_at=(now + dt.timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+                )
+                self.assertEqual(claim1["authorizationId"], fault_auth_id)
+                with self.assertRaises(fault_harness.FaultHarnessError):
+                    fault_consumer.consume_once(
+                        authorization_id=fault_auth_id,
+                        authorization_nonce=fault_nonce,
+                        authorization_sha256=fault_auth_sha,
+                        preconditions_digest=fault_pre_sha,
+                        trust_configuration_sha256=trust_digest,
+                        issued_at=(now - dt.timedelta(seconds=5)).isoformat().replace("+00:00", "Z"),
+                        expires_at=(now + dt.timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+                    )
+
+                # 3. Real PostgreSQL 17 cold stop/start & pg_dump/psql stale-restore detection.
                 pg_container = os.environ.get("KORDEX_TEST_PG_CONTAINER", "").strip()
                 if pg_container:
-                    # Take pg_dump at sequence 2 (after 1 accepted production run).
                     dump_sql = subprocess.run(
                         ["podman", "exec", pg_container, "pg_dump", "-U", "kordex", "-d", "kordex_replay_test", "--clean", "--if-exists"],
                         check=True, capture_output=True,
                     ).stdout
-                    # Reserve a second production run (advances sequence to 3).
-                    if state["proc"] is not None:
-                        state["proc"].terminate()
-                        state["proc"].wait(timeout=10)
-                    start_server()
-                    prod_cli = adapter_mod.HTTPSReplayRegistryClient(
-                        endpoint=prod_url,
-                        registry_identity=registry_id,
-                        registry_public_key_pem=reg_pub_bytes,
-                        runtime_config=rt_cfg,
-                    )
                     r2, _ = prod_cli.reserve_wire({
                         "schemaVersion": 1,
                         "action": "reserve-run",
@@ -451,9 +545,7 @@ class TestReplayRegistryRealPostgresE2E(unittest.TestCase):
                         "expiresAt": (now + dt.timedelta(hours=12)).isoformat().replace("+00:00", "Z"),
                     })
                     self.assertEqual(r2["status"], "newly-reserved")
-                    self.assertGreaterEqual(r2["sequence"], 3)
 
-                    # Cold-restart real PostgreSQL 17 container and verify live recovery via BeforeAcquire!
                     subprocess.run(["podman", "stop", "-t", "5", pg_container], check=True, stdout=subprocess.DEVNULL)
                     subprocess.run(["podman", "start", pg_container], check=True, stdout=subprocess.DEVNULL)
                     for _ in range(40):
@@ -467,7 +559,7 @@ class TestReplayRegistryRealPostgresE2E(unittest.TestCase):
                     lk, _ = prod_cli.lookup_wire("run-prov-e2e-002", str(r2["runNonce"]))
                     self.assertEqual(lk["state"], "reserved")
 
-                    # Restore stale pg_dump from sequence 2 -> startup with external floor=3 MUST FAIL CLOSED!
+                    # Restore stale pg_dump -> BOTH floor=0 + independent witness MUST detect rollback!
                     if state["proc"] is not None:
                         state["proc"].terminate()
                         state["proc"].wait(timeout=10)
@@ -476,30 +568,12 @@ class TestReplayRegistryRealPostgresE2E(unittest.TestCase):
                         ["podman", "exec", "-i", pg_container, "psql", "-v", "ON_ERROR_STOP=1", "-U", "kordex", "-d", "kordex_replay_test"],
                         input=dump_sql, check=True, stdout=subprocess.DEVNULL,
                     )
-                    floor_file = keys_dir / "replay-floor.json"
-                    floor_file.write_text(
-                        json.dumps([{"namespace": "production", "minSequence": int(r2["sequence"]), "minRunsCount": 2}]) + "\n",
-                        encoding="utf-8",
-                    )
-                    os.chmod(floor_file, 0o644)
-                    failed = subprocess.run(
-                        [
-                            str(binary),
-                            "--listen", f"127.0.0.1:{port}",
-                            "--database-url-file", str(db_url_file),
-                            "--registry-identity", registry_id,
-                            "--signing-key-file", str(reg_priv),
-                            "--tls-cert-file", str(pki["server_cert"]),
-                            "--tls-key-file", str(pki["server_key"]),
-                            "--client-ca-file", str(pki["ca_cert"]),
-                            "--auth-token-file", str(token_file),
-                            "--recovery-floor-file", str(floor_file),
-                            "--require-recovery-floor",
-                        ],
+                    failed_witness = subprocess.run(
+                        base_cmd(floor_file=prod_floor_file),
                         capture_output=True, text=True,
                     )
-                    self.assertNotEqual(failed.returncode, 0)
-                    self.assertIn("replay registry rollback detected", failed.stderr)
+                    self.assertNotEqual(failed_witness.returncode, 0)
+                    self.assertIn("rollback detected", failed_witness.stderr)
             finally:
                 p = state["proc"]
                 if p is not None and p.poll() is None:

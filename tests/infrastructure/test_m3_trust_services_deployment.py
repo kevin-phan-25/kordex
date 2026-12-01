@@ -110,6 +110,10 @@ class TestM3TrustAndReplayDeployments(unittest.TestCase):
                     "/healthz",
                     "/readyz",
                     "PodDisruptionBudget",
+                    "recoveryFloorConfigMapName",
+                    "recoveryWitnessBindingConfigMapName",
+                    "checkpointAuthorityKeySecretName",
+                    "recoveryWitnessCIDRs",
                 ),
             ),
         ):

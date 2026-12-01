@@ -1,44 +1,31 @@
-# Kordex M3 Portable Durable Replay Registry (`kordex-replay-registry`)
+# Portable M3 Reference Durable Replay Registry Service (`kordex-replay-registry`)
 
-## Purpose and Vendor-Neutral Design
+## Overview
 
-`kordex-replay-registry` is the portable, vendor-neutral implementation of the Kordex M3 durable replay registry protocol v1 (`kordex-m3-replay-registry-v1`). It is wire-compatible with both `scripts/verify-m3-evidence-provenance.py` (`reserve_run_context`, `validate_run_reservation`, `claim_durable_replay_registry`) and `scripts/m3_replay_registry_conformance.py`.
+`kordex-replay-registry` is a vendor-neutral Go HTTPS + PostgreSQL 17 service implementing the Kordex M3 durable replay-registry v1 contract (`kordex-m3-replay-registry-v1`), paired with the pure-stdlib reproducible wheel adapter `kordex-m3-replay-registry-adapter`.
 
-It operates across bare metal, Proxmox, VMware, on-premises VMs, private Kubernetes, AWS, Azure, GCP, and fully air-gapped networks using only:
+It runs identically across AWS, GCP, Azure, Proxmox, VMware, bare metal, private Kubernetes clusters, and fully air-gapped environments with zero cloud SDK or cloud metadata dependencies.
 
-- Go HTTPS/TLS 1.2+ server (`control-plane/cmd/kordex-replay-registry`, `control-plane/internal/replayregistry`)
-- PostgreSQL 15+ / 17 transactional storage (`control-plane/migrations/replayregistry/001_init.sql`)
-- Standard Ed25519 cryptography (SPKI DER SHA-256 fingerprints)
-- X.509 mTLS and/or Bearer token authentication
-- Pure-stdlib reproducible Python adapter wheel (`integrations/m3-replay-registry-adapter/`, distribution `kordex-m3-replay-registry-adapter`)
+## Security Controls (Remediating Event 304)
 
-No cloud IAM, cloud KMS, cloud object storage, or internet access is required.
+### 1. Mandatory Client Authentication & Per-Subject Authorization
+- **No TLS-only bypass:** `--allow-tls-only-private-network` has been completely removed. NetworkPolicy and private IPs are defense-in-depth only, never authentication substitutes.
+- **Strong caller authentication:** Every request requires verified mTLS client certificates (`--client-ca-file`) matched against an explicit allowlist (`--allowed-client-subjects-json` or `--allowed-client-subjects` or `--authorization-policy-file`) and/or a constant-time Bearer token (`--auth-token-file`, `>=16` chars). When both are configured, **both** are enforced.
+- **Namespace and operation authorization:** `--authorization-policy-file` restricts each authenticated subject to exact allowed namespaces (`production` and/or isolated `kordex-conformance-*`) and actions (`reserve-run`, `accept-run`, `lookup-run`, `resolve-operation`). Cross-namespace or disallowed-action requests fail closed with HTTP `403`.
 
-## Status Boundary
+### 2. Immutable Acceptance & Contract Correction
+- Once a reserved run transitions to `accepted`, its originally committed evidence bindings (`runNonce`, `manifestSha256`, `reviewSha256`, `trustConfigurationSha256`, `canonicalMatrixSha256`, `reservationSha256`, `acceptance_sequence`, `committed_at`) are immutable.
+- Duplicate `accept-run` calls with **identical** authenticated evidence bindings return `claim: "already-accepted"` bound to the original `sequence` and `committedAt`.
+- Duplicate `accept-run` calls with a **changed `manifestSha256`, `reviewSha256`, `reservationSha256`, `trustConfigurationSha256`, `canonicalMatrixSha256`, or `runNonce`** are strictly rejected with `claim: "conflict"`. No signed receipt ever attests `"already-accepted"` over different evidence.
+- `scripts/m3_replay_registry_conformance.py` has been corrected accordingly (coordinated with Codex) to assert that changed manifest, review, and reservation digests are rejected rather than falsely accepted.
+- Historical outcomes can be resolved cleanly via `action: "resolve-operation"` returning the exact immutable originally accepted evidence bindings.
 
-Local Go `-race` tests, PostgreSQL 17 integration tests, and local conformance harness runs verify implementation correctness only. They do **not** constitute customer production conformance approval or real-host M3 qualification (`0/22` real-host rows until actual real-host runs are independently accepted).
+### 3. Mandatory Production Rollback Protection & Coordinated Witness Contract
+- **Mandatory production namespace floor:** `--recovery-floor-file` is always required and **must cover the configured `--namespace`**. An unrelated namespace floor does not satisfy production startup or `/readyz`.
+- **Coordinated `kordex-recovery-witness-v1` external witness:** Uses the exact same root-signed `kordex-recovery-witness-binding-v1` and `kordex-recovery-witness-v1` mTLS + Ed25519 wire contract coordinated with `kordex-trust-state` (no competing witness protocol).
+- **Distinct signing keys and trust roles:** `--signing-key-file` (replay receipt signing, role `replay-registry`) and `--checkpoint-authority-key-file` (monotonic checkpoint & witness request signing) MUST be distinct from each other, from the production root key, and from the witness public key.
+- **Crash-consistent reconciliation & fail-closed outage:** Every reservation and acceptance appends a signed monotonic `ReplayCheckpointEvent` in the same PostgreSQL transaction and withholds the HTTP `200` receipt until the independent witness durably advances. Witness outages, forks, invalid signatures, or stale database restorations fail closed (`503`).
 
-## Wire Protocol (`kordex-m3-replay-registry-v1`)
-
-All endpoints enforce HTTPS (TLS 1.2+ AEAD), zero HTTP redirects, strict duplicate-key-free JSON parsing, canonical JSON responses, and Ed25519 detached signatures (`signature`: 128 lowercase hex chars over `canonical_json(receipt_without_signature)`).
-
-- Production dispatch: `POST /` or `POST /v1/replay-registry` (bound strictly to `--namespace`, default `production`).
-- Isolated conformance dispatch: `POST /v1/conformance/kordex-conformance-<id>` (disabled by default; enabled only with `--enable-conformance-namespaces`).
-- Actions:
-  - `reserve-run`: atomically allocates a contiguous monotonic sequence for `(namespace, runId, runNonce)`. Concurrent identical requests produce exactly one `status="newly-reserved"` winner and idempotent `status="already-reserved"` siblings sharing the same sequence and registration timestamp. Any `runId`/`runNonce` pairing or matrix/trust binding conflict leaves state unchanged and returns `status="conflict"`.
-  - `accept-run`: atomically consumes a reserved run, enforcing uniqueness across `(namespace, runId)`, `(namespace, runNonce)`, `(namespace, manifestSha256)`, `(namespace, reviewSha256)`, `(namespace, reservationSha256)`, and durable `operation_id`. Concurrent identical acceptances produce exactly one `claim="newly-accepted"` winner and `claim="already-accepted"` siblings. Changed challenges or changed digests against an already-accepted run return `claim="already-accepted"` without mutating stored state; replaying an accepted `manifestSha256` or `reviewSha256` under a different run returns `claim="conflict"`.
-  - `lookup-run`: returns a signed durable state record (`not-found` | `reserved` | `accepted` | `conflict`) with `reservationId`, `reservationSha256`, `operationId`, and `sequence` for restart and lost-acknowledgment recovery.
-- Operational endpoints: `GET /healthz`, `GET /readyz`, `GET /metrics` (exposed on `--probe-listen` in Kubernetes so `:8443` can enforce `tls.RequireAndVerifyClientCert`).
-
-## Expiration and Indefinite Retention Policy
-
-- Each reservation carries `createdAt` and `expiresAt` (bounded to `<= 30 days`).
-- Once `now > expiresAt`, new `accept-run` attempts against that reservation fail closed with `claim="conflict"`.
-- **Indefinite append-only retention:** expired reservations, accepted runs, manifest/review digests, and `replay_registry_audit_log` entries are **never** deleted or purged. No reset/delete endpoint exists.
-
-## Multi-Replica Consistency and Backup/Restore Rollback Boundary
-
-- Embedded SQL migrations execute atomically inside one transaction serialized by `pg_advisory_xact_lock('kordex:replayregistry:migrations:v1')`.
-- Per-namespace mutations serialize via length-prefixed `pg_advisory_xact_lock` plus database `PRIMARY KEY`/`UNIQUE` constraints so multiple replicas converge identically.
-- `pgxpool` validates idle connections via `BeforeAcquire` pings so PostgreSQL restarts or primary failovers recover transparently, while genuine storage outages fail closed with HTTP `503`.
-- **Honest rollback limitation & external floor mitigation:** PostgreSQL alone cannot detect restoration of a stale snapshot that predates previously accepted runs. Supply `--recovery-floor-file` (and `--require-recovery-floor` in production/qualification) populated from an out-of-band witness/checkpoint outside the PostgreSQL backup domain. Every startup, `/readyz`, and transaction fails closed (`exit 1` / HTTP `503`) if `sequence`, `runs`, or `acceptances` fall below the external floor.
+### Honest Threat-Model Boundaries
+- Local/CI tests use a **test-only** witness (separate PostgreSQL cluster or in-process mTLS harness). A test PostgreSQL witness exercises the exact wire protocol and rollback detection mechanics, but **does not provide genuine production non-rollbackability**. Production deployment requires an independently administered append-only witness outside the PostgreSQL backup/restore domain.
+- Passing local Go/Python E2E and conformance suites does **not** constitute M3 qualification acceptance.

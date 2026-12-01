@@ -32,7 +32,17 @@ var (
 	sha256Re   = regexp.MustCompile(`^[a-f0-9]{64}$`)
 )
 
-// ServerConfig controls HTTP authentication, namespace isolation, and health checks.
+// SubjectAuthorization restricts an authenticated caller identity to specific
+// namespaces and replay-registry actions.
+type SubjectAuthorization struct {
+	Namespaces       []string `json:"namespaces"`
+	AllowConformance bool     `json:"allowConformance,omitempty"`
+	Actions          []string `json:"actions"`
+}
+
+// ServerConfig controls HTTP authentication, namespace/operation authorization,
+// mandatory rollback protection, and health checks. There is intentionally no
+// unauthenticated TLS-only mode.
 type ServerConfig struct {
 	RegistryIdentity           string
 	ProductionNamespace        string
@@ -40,8 +50,14 @@ type ServerConfig struct {
 	BearerToken                string
 	RequireClientCert          bool
 	AllowedClientSubjects      []string
-	AllowTLSOnlyPrivateNetwork bool
+	SubjectAuthorizations      map[string]SubjectAuthorization
 	Logger                     *slog.Logger
+}
+
+type compiledAuthz struct {
+	namespaces       map[string]struct{}
+	allowConformance bool
+	actions          map[string]struct{}
 }
 
 // Server serves the portable HTTPS durable replay registry v1 API.
@@ -49,6 +65,7 @@ type Server struct {
 	store                *Store
 	cfg                  ServerConfig
 	allowedSubjects      map[string]struct{}
+	subjectAuthz         map[string]compiledAuthz
 	logger               *slog.Logger
 	mux                  *http.ServeMux
 	metricsMu            sync.Mutex
@@ -56,9 +73,19 @@ type Server struct {
 	requestDurationSumMs map[string]float64
 	dbErrorCount         atomic.Uint64
 	authRejectionCount   atomic.Uint64
+	authzRejectionCount  atomic.Uint64
+}
+
+var validActions = map[string]struct{}{
+	"reserve-run":       {},
+	"accept-run":        {},
+	"lookup-run":        {},
+	"resolve-operation": {},
 }
 
 // NewServer validates configuration and returns an HTTP handler ready for TLS serving.
+// Production serving fails closed unless client authentication, a production-namespace
+// recovery floor, and an independent witness-backed checkpoint authority are configured.
 func NewServer(store *Store, cfg ServerConfig) (*Server, error) {
 	if store == nil {
 		return nil, errors.New("replay registry store is required")
@@ -72,15 +99,65 @@ func NewServer(store *Store, cfg ServerConfig) (*Server, error) {
 	if !identityRe.MatchString(cfg.ProductionNamespace) || strings.HasPrefix(cfg.ProductionNamespace, ConformancePrefix) {
 		return nil, fmt.Errorf("invalid production namespace %q", cfg.ProductionNamespace)
 	}
-	if !cfg.RequireClientCert && len(cfg.BearerToken) < 16 && !cfg.AllowTLSOnlyPrivateNetwork {
-		return nil, errors.New("at least one authentication mechanism (mTLS client cert or >=16-char bearer token) is required")
+	if !store.HasCheckpointAuthority() {
+		return nil, errors.New("independent witness-backed checkpoint authority is mandatory")
 	}
-	allowedSubj := make(map[string]struct{}, len(cfg.AllowedClientSubjects))
+	if err := store.RequireProductionNamespaceFloor(cfg.ProductionNamespace); err != nil {
+		return nil, err
+	}
+
+	allowedSubj := make(map[string]struct{}, len(cfg.AllowedClientSubjects)+len(cfg.SubjectAuthorizations))
 	for _, s := range cfg.AllowedClientSubjects {
 		if trimmed := strings.TrimSpace(s); trimmed != "" {
 			allowedSubj[trimmed] = struct{}{}
 		}
 	}
+	compiled := make(map[string]compiledAuthz, len(cfg.SubjectAuthorizations))
+	for subj, policy := range cfg.SubjectAuthorizations {
+		trimmed := strings.TrimSpace(subj)
+		if trimmed == "" {
+			return nil, errors.New("authorization policy contains an empty subject")
+		}
+		if len(policy.Actions) == 0 {
+			return nil, fmt.Errorf("authorization policy for %q must list at least one action", trimmed)
+		}
+		if len(policy.Namespaces) == 0 && !policy.AllowConformance {
+			return nil, fmt.Errorf("authorization policy for %q must authorize at least one namespace", trimmed)
+		}
+		actSet := make(map[string]struct{}, len(policy.Actions))
+		for _, a := range policy.Actions {
+			if _, ok := validActions[a]; !ok {
+				return nil, fmt.Errorf("authorization policy for %q contains unsupported action %q", trimmed, a)
+			}
+			actSet[a] = struct{}{}
+		}
+		nsSet := make(map[string]struct{}, len(policy.Namespaces))
+		for _, ns := range policy.Namespaces {
+			if !identityRe.MatchString(ns) {
+				return nil, fmt.Errorf("authorization policy for %q contains invalid namespace %q", trimmed, ns)
+			}
+			nsSet[ns] = struct{}{}
+		}
+		compiled[trimmed] = compiledAuthz{
+			namespaces:       nsSet,
+			allowConformance: policy.AllowConformance,
+			actions:          actSet,
+		}
+		if trimmed != "bearer-authenticated" {
+			allowedSubj[trimmed] = struct{}{}
+		}
+	}
+
+	if cfg.RequireClientCert && len(allowedSubj) == 0 {
+		return nil, errors.New("mTLS client authentication requires at least one explicitly authorized client subject")
+	}
+	if cfg.BearerToken != "" && len(cfg.BearerToken) < 16 {
+		return nil, errors.New("bearer token must be at least 16 characters")
+	}
+	if !cfg.RequireClientCert && len(cfg.BearerToken) < 16 {
+		return nil, errors.New("authenticated client identity (verified mTLS with authorized subjects or >=16-char bearer token) is required")
+	}
+
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -90,6 +167,7 @@ func NewServer(store *Store, cfg ServerConfig) (*Server, error) {
 		store:                store,
 		cfg:                  cfg,
 		allowedSubjects:      allowedSubj,
+		subjectAuthz:         compiled,
 		logger:               logger,
 		mux:                  http.NewServeMux(),
 		requestCounts:        make(map[string]uint64),
@@ -148,7 +226,7 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.store.VerifyRecoveryFloors(ctx); err != nil {
 		s.dbErrorCount.Add(1)
-		writeJSONError(w, http.StatusServiceUnavailable, "recovery floor verification failed")
+		writeJSONError(w, http.StatusServiceUnavailable, "recovery floor or independent witness verification failed")
 		return
 	}
 	writeCanonicalJSON(w, http.StatusOK, map[string]any{
@@ -185,32 +263,47 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		sb.WriteString(fmt.Sprintf("kordex_replay_registry_request_duration_ms_sum{action=%q,outcome=%q} %.3f\n", action, outcome, s.requestDurationSumMs[k]))
 	}
 	s.metricsMu.Unlock()
-	sb.WriteString("# HELP kordex_replay_registry_db_errors_total Total database or recovery-floor errors.\n")
+	sb.WriteString("# HELP kordex_replay_registry_db_errors_total Total database, witness, or recovery-floor errors.\n")
 	sb.WriteString("# TYPE kordex_replay_registry_db_errors_total counter\n")
 	sb.WriteString(fmt.Sprintf("kordex_replay_registry_db_errors_total %d\n", s.dbErrorCount.Load()))
 	sb.WriteString("# HELP kordex_replay_registry_auth_rejections_total Total authentication rejections.\n")
 	sb.WriteString("# TYPE kordex_replay_registry_auth_rejections_total counter\n")
 	sb.WriteString(fmt.Sprintf("kordex_replay_registry_auth_rejections_total %d\n", s.authRejectionCount.Load()))
+	sb.WriteString("# HELP kordex_replay_registry_authz_rejections_total Total namespace or operation authorization rejections.\n")
+	sb.WriteString("# TYPE kordex_replay_registry_authz_rejections_total counter\n")
+	sb.WriteString(fmt.Sprintf("kordex_replay_registry_authz_rejections_total %d\n", s.authzRejectionCount.Load()))
 	_, _ = io.WriteString(w, sb.String())
 }
 
 func (s *Server) authenticate(r *http.Request) (string, bool) {
-	var subject string
+	var matchedSubject string
 	if s.cfg.RequireClientCert {
 		if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || len(r.TLS.PeerCertificates) == 0 {
 			s.authRejectionCount.Add(1)
 			return "", false
 		}
 		cert := r.TLS.PeerCertificates[0]
-		subject = cert.Subject.CommonName
-		if len(cert.URIs) > 0 {
-			subject = cert.URIs[0].String()
+		candidates := make([]string, 0, 2+len(cert.URIs))
+		if dn := strings.TrimSpace(cert.Subject.String()); dn != "" {
+			candidates = append(candidates, dn)
 		}
-		if len(s.allowedSubjects) > 0 {
-			if _, ok := s.allowedSubjects[subject]; !ok {
-				s.authRejectionCount.Add(1)
-				return "", false
+		if cn := strings.TrimSpace(cert.Subject.CommonName); cn != "" {
+			candidates = append(candidates, cn)
+		}
+		for _, u := range cert.URIs {
+			if us := strings.TrimSpace(u.String()); us != "" {
+				candidates = append(candidates, us)
 			}
+		}
+		for _, c := range candidates {
+			if _, ok := s.allowedSubjects[c]; ok {
+				matchedSubject = c
+				break
+			}
+		}
+		if matchedSubject == "" {
+			s.authRejectionCount.Add(1)
+			return "", false
 		}
 	}
 	if s.cfg.BearerToken != "" {
@@ -224,14 +317,42 @@ func (s *Server) authenticate(r *http.Request) (string, bool) {
 			s.authRejectionCount.Add(1)
 			return "", false
 		}
-		if subject == "" {
-			subject = "bearer-authenticated"
+		if matchedSubject == "" {
+			matchedSubject = "bearer-authenticated"
 		}
 	}
-	if subject == "" && s.cfg.AllowTLSOnlyPrivateNetwork {
-		subject = "private-network-tls"
+	if matchedSubject == "" {
+		s.authRejectionCount.Add(1)
+		return "", false
 	}
-	return subject, true
+	return matchedSubject, true
+}
+
+func (s *Server) authorize(subject, namespace, action string) bool {
+	isConformance := strings.HasPrefix(namespace, ConformancePrefix)
+	if isConformance && !s.cfg.EnableConformanceNamespace {
+		return false
+	}
+	if !isConformance && namespace != s.cfg.ProductionNamespace {
+		return false
+	}
+	if len(s.subjectAuthz) == 0 {
+		return true
+	}
+	policy, ok := s.subjectAuthz[subject]
+	if !ok {
+		return false
+	}
+	if _, ok := policy.actions[action]; !ok {
+		return false
+	}
+	if _, ok := policy.namespaces[namespace]; ok {
+		return true
+	}
+	if isConformance && policy.allowConformance {
+		return true
+	}
+	return false
 }
 
 func (s *Server) handleProductionDispatch(w http.ResponseWriter, r *http.Request) {
@@ -276,6 +397,17 @@ func (s *Server) dispatchNamespace(w http.ResponseWriter, r *http.Request, names
 		writeJSONError(w, http.StatusBadRequest, "unsupported schemaVersion")
 		return
 	}
+	if _, valid := validActions[action]; !valid {
+		s.recordMetric("dispatch", "bad-request", start)
+		writeJSONError(w, http.StatusBadRequest, "unsupported action")
+		return
+	}
+	if !s.authorize(subject, namespace, action) {
+		s.authzRejectionCount.Add(1)
+		s.recordMetric(action, "forbidden", start)
+		writeJSONError(w, http.StatusForbidden, "caller is not authorized for this namespace or operation")
+		return
+	}
 
 	switch action {
 	case "reserve-run":
@@ -284,9 +416,8 @@ func (s *Server) dispatchNamespace(w http.ResponseWriter, r *http.Request, names
 		s.handleAccept(w, r, namespace, subject, obj, start)
 	case "lookup-run":
 		s.handleLookup(w, r, namespace, subject, obj, start)
-	default:
-		s.recordMetric("dispatch", "bad-request", start)
-		writeJSONError(w, http.StatusBadRequest, "unsupported action")
+	case "resolve-operation":
+		s.handleResolveOperation(w, r, namespace, subject, obj, start)
 	}
 }
 
@@ -332,7 +463,7 @@ func (s *Server) handleReserve(w http.ResponseWriter, r *http.Request, namespace
 		s.dbErrorCount.Add(1)
 		s.recordMetric("reserve-run", "unavailable", start)
 		s.logger.Error("replay reserve-run failed", "namespace", namespace, "runId", runID, "error", err.Error())
-		writeJSONError(w, http.StatusServiceUnavailable, "durable replay registry storage unavailable")
+		writeJSONError(w, http.StatusServiceUnavailable, "durable replay registry storage or witness unavailable")
 		return
 	}
 	s.recordMetric("reserve-run", receipt.Status, start)
@@ -386,7 +517,7 @@ func (s *Server) handleAccept(w http.ResponseWriter, r *http.Request, namespace,
 		s.dbErrorCount.Add(1)
 		s.recordMetric("accept-run", "unavailable", start)
 		s.logger.Error("replay accept-run failed", "namespace", namespace, "runId", runID, "error", err.Error())
-		writeJSONError(w, http.StatusServiceUnavailable, "durable replay registry storage unavailable")
+		writeJSONError(w, http.StatusServiceUnavailable, "durable replay registry storage or witness unavailable")
 		return
 	}
 	s.recordMetric("accept-run", receipt.Claim, start)
@@ -417,10 +548,40 @@ func (s *Server) handleLookup(w http.ResponseWriter, r *http.Request, namespace,
 		s.dbErrorCount.Add(1)
 		s.recordMetric("lookup-run", "unavailable", start)
 		s.logger.Error("replay lookup-run failed", "namespace", namespace, "runId", runID, "error", err.Error())
-		writeJSONError(w, http.StatusServiceUnavailable, "durable replay registry storage unavailable")
+		writeJSONError(w, http.StatusServiceUnavailable, "durable replay registry storage or witness unavailable")
 		return
 	}
 	s.recordMetric("lookup-run", receipt.State, start)
+	writeCanonicalJSON(w, http.StatusOK, receipt)
+}
+
+func (s *Server) handleResolveOperation(w http.ResponseWriter, r *http.Request, namespace, subject string, obj map[string]any, start time.Time) {
+	expected := []string{"schemaVersion", "action", "challenge", "runId", "runNonce"}
+	if !hasExactKeys(obj, expected) {
+		s.recordMetric("resolve-operation", "bad-request", start)
+		writeJSONError(w, http.StatusBadRequest, "incomplete or unexpected fields in resolve-operation request")
+		return
+	}
+	challenge, _ := obj["challenge"].(string)
+	runID, _ := obj["runId"].(string)
+	runNonce, _ := obj["runNonce"].(string)
+	if !sha256Re.MatchString(challenge) || !runIDRe.MatchString(runID) || !sha256Re.MatchString(runNonce) {
+		s.recordMetric("resolve-operation", "bad-request", start)
+		writeJSONError(w, http.StatusBadRequest, "invalid resolve-operation parameters")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), requestTimeout)
+	defer cancel()
+	receipt, err := s.store.ResolveOperation(ctx, namespace, challenge, runID, runNonce, subject)
+	if err != nil {
+		s.dbErrorCount.Add(1)
+		s.recordMetric("resolve-operation", "unavailable", start)
+		s.logger.Error("replay resolve-operation failed", "namespace", namespace, "runId", runID, "error", err.Error())
+		writeJSONError(w, http.StatusServiceUnavailable, "durable replay registry storage or witness unavailable")
+		return
+	}
+	s.recordMetric("resolve-operation", receipt.State, start)
 	writeCanonicalJSON(w, http.StatusOK, receipt)
 }
 

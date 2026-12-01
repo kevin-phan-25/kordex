@@ -54,6 +54,7 @@ CLOCK_SKEW = dt.timedelta(minutes=2)
 MAX_REGISTRY_RESPONSE = 64 * 1024
 REPLAY_CONFORMANCE_REPORT = Path("/etc/kordex/m3/replay-registry-conformance.json")
 REPLAY_CONFORMANCE_SIGNATURE = Path("/etc/kordex/m3/replay-registry-conformance.json.sig")
+REPLAY_CLIENT_CONFIG = Path("/etc/kordex/m3/replay-registry-client.json")
 REPLAY_CONFORMANCE_PROTOCOL = "kordex-m3-replay-registry-v1"
 REPLAY_CONFORMANCE_SUITE = ROOT / "scripts/m3_replay_registry_conformance.py"
 
@@ -396,10 +397,42 @@ def validate_run_context(context: dict, *, now: dt.datetime | None = None, trust
     return context
 
 
+def _load_replay_client_auth(config_path: Path = REPLAY_CLIENT_CONFIG) -> tuple[object | None, dict[str, str]]:
+    """Load optional protected mTLS/Bearer client credentials for the replay registry."""
+    import ssl
+    headers = {"Content-Type": "application/json"}
+    if not config_path.exists():
+        return None, headers
+    raw = customer_trust.read_regular(config_path, 64 * 1024)
+    doc = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
+    if not isinstance(doc, dict) or doc.get("schemaVersion") != 1:
+        raise ProvenanceError("replay registry client configuration is malformed")
+    ca_file = doc.get("caCertFile")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.check_hostname = True
+    if ca_file:
+        ctx.load_verify_locations(cafile=str(ca_file))
+    else:
+        ctx.load_default_certs()
+    if doc.get("clientCertFile") and doc.get("clientKeyFile"):
+        ctx.load_cert_chain(certfile=str(doc["clientCertFile"]), keyfile=str(doc["clientKeyFile"]))
+    if doc.get("bearerTokenFile"):
+        token = customer_trust.read_regular(Path(str(doc["bearerTokenFile"])), 4096).decode("utf-8").strip()
+        if len(token) < 16:
+            raise ProvenanceError("replay registry bearer token is too short")
+        headers["Authorization"] = f"Bearer {token}"
+    return ctx, headers
+
+
 def _registry_exchange(config: dict, body: bytes) -> dict:
-    request = urllib.request.Request(config["url"], data=body,
-                                     headers={"Content-Type": "application/json"}, method="POST")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    ssl_ctx, headers = _load_replay_client_auth()
+    request = urllib.request.Request(config["url"], data=body, headers=headers, method="POST")
+    handlers: list[object] = [urllib.request.ProxyHandler({}), _NoRedirect()]
+    if ssl_ctx is not None:
+        handlers.append(urllib.request.HTTPSHandler(context=ssl_ctx))
+    opener = urllib.request.build_opener(*handlers)
     try:
         with opener.open(request, timeout=10) as response:
             raw = response.read(MAX_REGISTRY_RESPONSE + 1)

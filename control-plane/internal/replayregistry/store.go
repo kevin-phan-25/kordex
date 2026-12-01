@@ -112,14 +112,40 @@ type LookupReceipt struct {
 	Signature         string `json:"signature"`
 }
 
+// ResolveOperationReceipt returns the immutable originally committed evidence
+// bindings for a historical run so callers can resolve lost acknowledgments
+// without re-signing altered digests.
+type ResolveOperationReceipt struct {
+	SchemaVersion            int    `json:"schemaVersion"`
+	Action                   string `json:"action"`
+	RegistryIdentity         string `json:"registryIdentity"`
+	Namespace                string `json:"namespace"`
+	Challenge                string `json:"challenge"`
+	RunID                    string `json:"runId"`
+	RunNonce                 string `json:"runNonce"`
+	State                    string `json:"state"`
+	OperationID              string `json:"operationId"`
+	ManifestSHA256           string `json:"manifestSha256"`
+	ReviewSHA256             string `json:"reviewSha256"`
+	TrustConfigurationSHA256 string `json:"trustConfigurationSha256"`
+	CanonicalMatrixSHA256    string `json:"canonicalMatrixSha256"`
+	ReservationSHA256        string `json:"reservationSha256"`
+	Sequence                 int64  `json:"sequence"`
+	CommittedAt              string `json:"committedAt"`
+	ObservedAt               string `json:"observedAt"`
+	Signature                string `json:"signature"`
+}
+
 // Store implements durable PostgreSQL storage for the portable M3 replay registry.
 type Store struct {
-	pool             *pgxpool.Pool
-	registryIdentity string
-	signingKey       ed25519.PrivateKey
-	keyFingerprint   string
-	floors           map[string]RecoveryFloor
-	now              func() time.Time
+	pool                *pgxpool.Pool
+	registryIdentity    string
+	signingKey          ed25519.PrivateKey
+	keyFingerprint      string
+	floors              map[string]RecoveryFloor
+	productionNamespace string
+	authority           *ReplayCheckpointAuthority
+	now                 func() time.Time
 }
 
 // NewStore validates and initializes a PostgreSQL-backed replay registry store.
@@ -144,16 +170,34 @@ func NewStore(pool *pgxpool.Pool, registryIdentity string, signingKey ed25519.Pr
 	return &Store{
 		pool:             pool,
 		registryIdentity: registryIdentity,
-		signingKey:       signingKey,
+		signingKey:       append(ed25519.PrivateKey(nil), signingKey...),
 		keyFingerprint:   fp,
 		floors:           make(map[string]RecoveryFloor),
 		now:              func() time.Time { return time.Now().UTC() },
 	}, nil
 }
 
-// Fingerprint returns the SPKI SHA-256 hex digest of the registry signing key.
+// Fingerprint returns the SPKI SHA-256 hex digest of the registry receipt signing key.
 func (s *Store) Fingerprint() string {
 	return s.keyFingerprint
+}
+
+// SetCheckpointAuthority attaches the mandatory witness-backed checkpoint authority.
+// The checkpoint authority key MUST be distinct from the replay-registry receipt key.
+func (s *Store) SetCheckpointAuthority(auth *ReplayCheckpointAuthority) error {
+	if auth == nil || auth.witness == nil {
+		return errors.New("witness-backed replay checkpoint authority is mandatory")
+	}
+	if auth.Fingerprint() == s.keyFingerprint {
+		return errors.New("replay checkpoint authority key must be distinct from replay-registry receipt signing key")
+	}
+	s.authority = auth
+	return nil
+}
+
+// HasCheckpointAuthority reports whether the mandatory witness-backed authority is attached.
+func (s *Store) HasCheckpointAuthority() bool {
+	return s != nil && s.authority != nil && s.authority.witness != nil
 }
 
 // Ping verifies live PostgreSQL reachability.
@@ -249,11 +293,48 @@ func (s *Store) SetRecoveryFloors(floors []RecoveryFloor) error {
 	return nil
 }
 
-// VerifyRecoveryFloors verifies all configured recovery floors against PostgreSQL.
+// RequireProductionNamespaceFloor binds the production namespace and rejects
+// configurations where no recovery floor covers that exact namespace.
+func (s *Store) RequireProductionNamespaceFloor(productionNamespace string) error {
+	if strings.TrimSpace(productionNamespace) == "" {
+		return errors.New("production namespace is required")
+	}
+	if _, ok := s.floors[productionNamespace]; !ok {
+		return fmt.Errorf("mandatory recovery floor missing for production namespace %q", productionNamespace)
+	}
+	s.productionNamespace = productionNamespace
+	return nil
+}
+
+// HasRecoveryFloor reports whether an explicit recovery floor covers namespace.
+func (s *Store) HasRecoveryFloor(namespace string) bool {
+	if s == nil {
+		return false
+	}
+	_, ok := s.floors[namespace]
+	return ok
+}
+
+// VerifyRecoveryFloors verifies all configured recovery floors (including the
+// mandatory production namespace floor) AND reconciles the production namespace
+// against the independent witness so stale database restores fail closed.
 func (s *Store) VerifyRecoveryFloors(ctx context.Context) error {
+	if !s.HasCheckpointAuthority() {
+		return errors.New("independent recovery witness is mandatory for replay registry")
+	}
+	if s.productionNamespace != "" {
+		if _, ok := s.floors[s.productionNamespace]; !ok {
+			return fmt.Errorf("mandatory recovery floor missing for production namespace %q", s.productionNamespace)
+		}
+	}
 	for _, f := range s.floors {
 		if err := s.checkNamespaceFloor(ctx, s.pool, f); err != nil {
 			return err
+		}
+	}
+	if s.productionNamespace != "" {
+		if _, _, err := s.authority.ReconcileNamespace(ctx, s.productionNamespace); err != nil {
+			return fmt.Errorf("reconcile production namespace witness: %w", err)
 		}
 	}
 	return nil
@@ -352,11 +433,30 @@ func (s *Store) nextSequence(ctx context.Context, tx pgx.Tx, namespace string) (
 	return allocated, err
 }
 
+func (s *Store) checkMandatoryRollbackControls(ctx context.Context, namespace string) error {
+	if !s.HasCheckpointAuthority() {
+		return errors.New("independent recovery witness is mandatory")
+	}
+	if namespace == s.productionNamespace && s.productionNamespace != "" {
+		if _, ok := s.floors[namespace]; !ok {
+			return fmt.Errorf("mandatory recovery floor missing for production namespace %q", namespace)
+		}
+	}
+	if _, _, err := s.authority.ReconcileNamespace(ctx, namespace); err != nil {
+		return err
+	}
+	return nil
+}
+
 // ReserveRun atomically reserves a globally unique (runId, runNonce) pair in namespace.
 // Concurrent duplicate identical requests produce exactly one "newly-reserved" winner and
 // idempotent "already-reserved" siblings sharing the exact sequence and registration timestamp.
 // Conflicting runId/runNonce pairings leave durable state unchanged and return "conflict".
 func (s *Store) ReserveRun(ctx context.Context, cmd ReserveCommand) (*ReserveReceipt, error) {
+	if err := s.checkMandatoryRollbackControls(ctx, cmd.Namespace); err != nil {
+		return nil, err
+	}
+
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return nil, err
@@ -372,14 +472,13 @@ func (s *Store) ReserveRun(ctx context.Context, cmd ReserveCommand) (*ReserveRec
 		}
 	}
 
-	// Check existing rows matching EITHER run_id OR run_nonce in this namespace.
 	type existingRun struct {
-		runID       string
-		runNonce    string
-		matrixSHA   string
-		trustSHA    string
-		sequence    int64
-		registered  time.Time
+		runID      string
+		runNonce   string
+		matrixSHA  string
+		trustSHA   string
+		sequence   int64
+		registered time.Time
 	}
 	rows, err := tx.Query(ctx, `
 		SELECT run_id, run_nonce, canonical_matrix_sha256, trust_configuration_sha256,
@@ -408,8 +507,13 @@ func (s *Store) ReserveRun(ctx context.Context, cmd ReserveCommand) (*ReserveRec
 
 	now := s.now().UTC().Truncate(time.Microsecond)
 	var receipt *ReserveReceipt
+	var appendedCheckpoint bool
 
 	if len(existing) == 0 {
+		prevHead, err := s.authority.ensureGenesisTx(ctx, tx, cmd.Namespace)
+		if err != nil {
+			return nil, err
+		}
 		seq, err := s.nextSequence(ctx, tx, cmd.Namespace)
 		if err != nil {
 			return nil, err
@@ -442,6 +546,13 @@ func (s *Store) ReserveRun(ctx context.Context, cmd ReserveCommand) (*ReserveRec
 			cmd.CreatedAt.UTC(), cmd.ExpiresAt.UTC(), regTime); err != nil {
 			return nil, err
 		}
+		reserveOpID := "reserve-" + reservationID
+		if _, err := s.authority.appendTransitionTx(ctx, tx, prevHead,
+			"reserve-run", reserveOpID, reservationSHA, cmd.RunID, cmd.RunNonce, seq,
+			EmptyDigest, EmptyDigest, cmd.TrustConfigurationSHA256, cmd.CanonicalMatrixSHA256, reservationSHA); err != nil {
+			return nil, err
+		}
+		appendedCheckpoint = true
 	} else if len(existing) == 1 &&
 		existing[0].runID == cmd.RunID &&
 		existing[0].runNonce == cmd.RunNonce &&
@@ -452,8 +563,6 @@ func (s *Store) ReserveRun(ctx context.Context, cmd ReserveCommand) (*ReserveRec
 			return nil, err
 		}
 	} else {
-		// Conflict: runId paired with different nonce, nonce paired with different runId,
-		// or identical pair with different matrix/trust bindings.
 		receipt, err = s.signReserveReceipt(cmd, existing[0].sequence, "conflict", existing[0].registered.UTC())
 		if err != nil {
 			return nil, err
@@ -467,12 +576,27 @@ func (s *Store) ReserveRun(ctx context.Context, cmd ReserveCommand) (*ReserveRec
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
+	// Withhold the HTTP 200 receipt until the independent witness has durably
+	// advanced to the committed checkpoint. If interrupted here, the next
+	// request or restart reconciles automatically from PostgreSQL checkpoints.
+	if appendedCheckpoint {
+		if _, _, err := s.authority.ReconcileNamespace(ctx, cmd.Namespace); err != nil {
+			return nil, fmt.Errorf("advance independent witness for reservation; outcome requires reconciliation: %w", err)
+		}
+	}
 	return receipt, nil
 }
 
 // AcceptRun atomically consumes a previously reserved run and prevents duplicate
 // acceptance of any runId, runNonce, manifestSha256, reviewSha256, or reservationSha256.
+// For already-accepted runs, identical evidence bindings return "already-accepted"
+// bound to the original sequence and timestamp; ANY changed manifest, review,
+// trust, matrix, nonce, or reservation digest is strictly rejected with "conflict".
 func (s *Store) AcceptRun(ctx context.Context, cmd AcceptCommand) (*AcceptReceipt, error) {
+	if err := s.checkMandatoryRollbackControls(ctx, cmd.Namespace); err != nil {
+		return nil, err
+	}
+
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return nil, err
@@ -514,8 +638,8 @@ func (s *Store) AcceptRun(ctx context.Context, cmd AcceptCommand) (*AcceptReceip
 	)
 
 	var receipt *AcceptReceipt
+	var appendedCheckpoint bool
 	if errors.Is(err, pgx.ErrNoRows) {
-		// Unreserved run cannot be accepted.
 		receipt, err = s.signAcceptReceipt(cmd, 0, "conflict", now)
 		if err != nil {
 			return nil, err
@@ -526,36 +650,56 @@ func (s *Store) AcceptRun(ctx context.Context, cmd AcceptCommand) (*AcceptReceip
 		matrixSHA != cmd.CanonicalMatrixSHA256 ||
 		trustSHA != cmd.TrustConfigurationSHA256 ||
 		reservationSHA != cmd.ReservationSHA256 {
-		// Reservation binding mismatch.
 		receipt, err = s.signAcceptReceipt(cmd, reservationSeq, "conflict", now)
 		if err != nil {
 			return nil, err
 		}
 	} else if runState == "accepted" {
-		// Already accepted: return authenticated "already-accepted" with original
-		// durable sequence and committedAt; never mutate the committed claim.
-		var accSeq int64
-		var committedAt time.Time
+		// Load ALL immutable accepted evidence bindings. Return "already-accepted"
+		// ONLY when the caller submits identical evidence bindings; reject changed
+		// manifest/review/trust/matrix/reservation digests with "conflict" so no
+		// signed receipt ever falsely attests to altered evidence.
+		var (
+			accSeq         int64
+			committedAt    time.Time
+			storedNonce    string
+			storedManifest string
+			storedReview   string
+			storedTrust    string
+			storedMatrix   string
+			storedRes      string
+		)
 		if err := tx.QueryRow(ctx, `
-			SELECT acceptance_sequence, committed_at
+			SELECT acceptance_sequence, committed_at, run_nonce,
+			       manifest_sha256, review_sha256, trust_configuration_sha256,
+			       canonical_matrix_sha256, reservation_sha256
 			FROM replay_registry_acceptances
 			WHERE namespace = $1 AND run_id = $2
-		`, cmd.Namespace, cmd.RunID).Scan(&accSeq, &committedAt); err != nil {
+		`, cmd.Namespace, cmd.RunID).Scan(
+			&accSeq, &committedAt, &storedNonce,
+			&storedManifest, &storedReview, &storedTrust, &storedMatrix, &storedRes,
+		); err != nil {
 			return nil, err
 		}
-		receipt, err = s.signAcceptReceipt(cmd, accSeq, "already-accepted", committedAt.UTC())
+		if storedNonce == cmd.RunNonce &&
+			storedManifest == cmd.ManifestSHA256 &&
+			storedReview == cmd.ReviewSHA256 &&
+			storedTrust == cmd.TrustConfigurationSHA256 &&
+			storedMatrix == cmd.CanonicalMatrixSHA256 &&
+			storedRes == cmd.ReservationSHA256 {
+			receipt, err = s.signAcceptReceipt(cmd, accSeq, "already-accepted", committedAt.UTC())
+		} else {
+			receipt, err = s.signAcceptReceipt(cmd, accSeq, "conflict", committedAt.UTC())
+		}
 		if err != nil {
 			return nil, err
 		}
 	} else if now.After(expiresAt.UTC()) {
-		// Reservation expired before acceptance; record remains indefinitely so it
-		// can never be re-reserved or accepted.
 		receipt, err = s.signAcceptReceipt(cmd, reservationSeq, "conflict", now)
 		if err != nil {
 			return nil, err
 		}
 	} else {
-		// Verify neither manifestSha256 nor reviewSha256 was already accepted under another run.
 		var dupSeq int64
 		dupErr := tx.QueryRow(ctx, `
 			SELECT acceptance_sequence
@@ -571,6 +715,10 @@ func (s *Store) AcceptRun(ctx context.Context, cmd AcceptCommand) (*AcceptReceip
 		} else if !errors.Is(dupErr, pgx.ErrNoRows) {
 			return nil, dupErr
 		} else {
+			prevHead, err := s.authority.ensureGenesisTx(ctx, tx, cmd.Namespace)
+			if err != nil {
+				return nil, err
+			}
 			accSeq, err := s.nextSequence(ctx, tx, cmd.Namespace)
 			if err != nil {
 				return nil, err
@@ -602,6 +750,14 @@ func (s *Store) AcceptRun(ctx context.Context, cmd AcceptCommand) (*AcceptReceip
 			`, cmd.Namespace, cmd.RunID); err != nil {
 				return nil, err
 			}
+			opSHA := truststate.SHA256Hex(receiptJSON)
+			if _, err := s.authority.appendTransitionTx(ctx, tx, prevHead,
+				"accept-run", opID, opSHA, cmd.RunID, cmd.RunNonce, accSeq,
+				cmd.ManifestSHA256, cmd.ReviewSHA256, cmd.TrustConfigurationSHA256,
+				cmd.CanonicalMatrixSHA256, cmd.ReservationSHA256); err != nil {
+				return nil, err
+			}
+			appendedCheckpoint = true
 		}
 	}
 
@@ -613,12 +769,21 @@ func (s *Store) AcceptRun(ctx context.Context, cmd AcceptCommand) (*AcceptReceip
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
+	if appendedCheckpoint {
+		if _, _, err := s.authority.ReconcileNamespace(ctx, cmd.Namespace); err != nil {
+			return nil, fmt.Errorf("advance independent witness for acceptance; outcome requires reconciliation: %w", err)
+		}
+	}
 	return receipt, nil
 }
 
 // LookupRun returns a signed durable status record for (runId, runNonce) in namespace,
-// supporting restart verification and lost-acknowledgment recovery.
+// reconciling against the independent witness first so stale DB restores fail closed.
 func (s *Store) LookupRun(ctx context.Context, namespace, runID, runNonce, clientSubject string) (*LookupReceipt, error) {
+	if err := s.checkMandatoryRollbackControls(ctx, namespace); err != nil {
+		return nil, err
+	}
+
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return nil, err
@@ -701,6 +866,126 @@ func (s *Store) LookupRun(ctx context.Context, namespace, runID, runNonce, clien
 	}
 	if err := s.insertAudit(ctx, tx, namespace, "lookup-run", state,
 		runID, runNonce, sequence, operationID, "", "", clientSubject, now, sigHex); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return receipt, nil
+}
+
+// ResolveOperation returns a freshly challenged signed receipt carrying the exact
+// immutable historical acceptance bindings (manifestSha256, reviewSha256, etc.)
+// for a run after verifying witness and floor integrity.
+func (s *Store) ResolveOperation(ctx context.Context, namespace, challenge, runID, runNonce, clientSubject string) (*ResolveOperationReceipt, error) {
+	if err := s.checkMandatoryRollbackControls(ctx, namespace); err != nil {
+		return nil, err
+	}
+
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := s.lockNamespace(ctx, tx, namespace); err != nil {
+		return nil, err
+	}
+	if floor, ok := s.floors[namespace]; ok {
+		if err := s.checkNamespaceFloor(ctx, tx, floor); err != nil {
+			return nil, err
+		}
+	}
+
+	now := s.now().UTC().Truncate(time.Microsecond)
+	var (
+		state          = "not-found"
+		operationID    = ""
+		manifestSHA    = ""
+		reviewSHA      = ""
+		trustSHA       = ""
+		matrixSHA      = ""
+		reservationSHA = ""
+		sequence       int64
+		committedStr   = ""
+	)
+	var storedNonce string
+	err = tx.QueryRow(ctx, `
+		SELECT run_nonce, state, trust_configuration_sha256, canonical_matrix_sha256,
+		       reservation_sha256, reservation_sequence
+		FROM replay_registry_runs
+		WHERE namespace = $1 AND run_id = $2
+	`, namespace, runID).Scan(&storedNonce, &state, &trustSHA, &matrixSHA, &reservationSHA, &sequence)
+	if errors.Is(err, pgx.ErrNoRows) {
+		state = "not-found"
+	} else if err != nil {
+		return nil, err
+	} else if storedNonce != runNonce {
+		state = "conflict"
+		trustSHA, matrixSHA, reservationSHA = "", "", ""
+	} else if state == "accepted" {
+		var committedAt time.Time
+		if err := tx.QueryRow(ctx, `
+			SELECT operation_id, manifest_sha256, review_sha256, trust_configuration_sha256,
+			       canonical_matrix_sha256, reservation_sha256, acceptance_sequence, committed_at
+			FROM replay_registry_acceptances
+			WHERE namespace = $1 AND run_id = $2
+		`, namespace, runID).Scan(
+			&operationID, &manifestSHA, &reviewSHA, &trustSHA,
+			&matrixSHA, &reservationSHA, &sequence, &committedAt,
+		); err != nil {
+			return nil, err
+		}
+		committedStr = committedAt.UTC().Format("2006-01-02T15:04:05.000000Z")
+	}
+
+	obsStr := now.Format("2006-01-02T15:04:05.000000Z")
+	unsigned := map[string]any{
+		"schemaVersion":            1,
+		"action":                   "resolve-operation",
+		"registryIdentity":         s.registryIdentity,
+		"namespace":                namespace,
+		"challenge":                challenge,
+		"runId":                    runID,
+		"runNonce":                 runNonce,
+		"state":                    state,
+		"operationId":              operationID,
+		"manifestSha256":           manifestSHA,
+		"reviewSha256":             reviewSHA,
+		"trustConfigurationSha256": trustSHA,
+		"canonicalMatrixSha256":    matrixSHA,
+		"reservationSha256":        reservationSHA,
+		"sequence":                 sequence,
+		"committedAt":              committedStr,
+		"observedAt":               obsStr,
+	}
+	canon, err := truststate.CanonicalJSON(unsigned)
+	if err != nil {
+		return nil, err
+	}
+	sigHex := hex.EncodeToString(ed25519.Sign(s.signingKey, canon))
+	receipt := &ResolveOperationReceipt{
+		SchemaVersion:            1,
+		Action:                   "resolve-operation",
+		RegistryIdentity:         s.registryIdentity,
+		Namespace:                namespace,
+		Challenge:                challenge,
+		RunID:                    runID,
+		RunNonce:                 runNonce,
+		State:                    state,
+		OperationID:              operationID,
+		ManifestSHA256:           manifestSHA,
+		ReviewSHA256:             reviewSHA,
+		TrustConfigurationSHA256: trustSHA,
+		CanonicalMatrixSHA256:    matrixSHA,
+		ReservationSHA256:        reservationSHA,
+		Sequence:                 sequence,
+		CommittedAt:              committedStr,
+		ObservedAt:               obsStr,
+		Signature:                sigHex,
+	}
+	if err := s.insertAudit(ctx, tx, namespace, "resolve-operation", state,
+		runID, runNonce, sequence, operationID, manifestSHA, reviewSHA, clientSubject, now, sigHex); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {

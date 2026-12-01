@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
@@ -36,18 +37,27 @@ func run() error {
 		listenAddr              = flag.String("listen", ":8443", "HTTPS listen address")
 		probeListenAddr         = flag.String("probe-listen", "", "Optional internal HTTP listen address serving only /healthz, /readyz, and /metrics")
 		databaseURLFile         = flag.String("database-url-file", "", "Protected file containing PostgreSQL connection URL (fallback: DATABASE_URL env)")
+		customerID              = flag.String("customer-id", "", "Customer identity bound to the root-signed witness binding")
 		registryIdentity        = flag.String("registry-identity", "", "Canonical replay-registry identity matching customer trust")
 		productionNamespace     = flag.String("namespace", "production", "Production replay registry namespace")
 		enableConformance       = flag.Bool("enable-conformance-namespaces", false, "Enable isolated /v1/conformance/kordex-conformance-* endpoints")
-		signingKeyFile          = flag.String("signing-key-file", "", "Protected Ed25519 private key file (PKCS#8 PEM or base64 seed)")
+		signingKeyFile          = flag.String("signing-key-file", "", "Protected Ed25519 receipt signing private key file (PKCS#8 PEM or base64 seed)")
+		checkpointKeyFile       = flag.String("checkpoint-authority-key-file", "", "Protected Ed25519 checkpoint authority private key file (must be distinct from --signing-key-file)")
+		productionRootPubFile   = flag.String("production-root-pub-file", "", "Production root Ed25519 public key PEM file verifying the independent witness binding")
+		witnessBindingFile      = flag.String("recovery-witness-binding-file", "", "Canonical root-signed kordex-recovery-witness-binding-v1 JSON file")
+		witnessBindingSigFile   = flag.String("recovery-witness-binding-signature-file", "", "Detached 64-byte Ed25519 root signature over --recovery-witness-binding-file")
+		witnessPubKeyFile       = flag.String("recovery-witness-public-key-file", "", "Pinned independent witness Ed25519 public key PEM file")
+		witnessCAFile           = flag.String("recovery-witness-ca-file", "", "Private CA PEM bundle verifying the independent witness TLS certificate")
+		witnessClientCertFile   = flag.String("recovery-witness-client-cert-file", "", "mTLS client certificate PEM presented to the independent witness")
+		witnessClientKeyFile    = flag.String("recovery-witness-client-key-file", "", "Protected mTLS client private key PEM presented to the independent witness")
 		tlsCertFile             = flag.String("tls-cert-file", "", "Server TLS certificate PEM file")
 		tlsKeyFile              = flag.String("tls-key-file", "", "Server TLS private key PEM file")
-		clientCAFile            = flag.String("client-ca-file", "", "Optional client CA PEM bundle enabling mTLS verification")
-		allowedClientSubjects   = flag.String("allowed-client-subjects", "", "Optional comma-separated allowed mTLS client CN/URI SAN values")
+		clientCAFile            = flag.String("client-ca-file", "", "Client CA PEM bundle enabling mTLS verification")
+		allowedClientSubjects   = flag.String("allowed-client-subjects", "", "Comma-separated allowed mTLS client CN/URI SAN values")
+		allowedSubjectsJSON     = flag.String("allowed-client-subjects-json", "", "Canonical JSON array of allowed exact mTLS client subject identities")
+		authzPolicyFile         = flag.String("authorization-policy-file", "", "Optional JSON file mapping authenticated subjects to allowed namespaces and actions")
 		authTokenFile           = flag.String("auth-token-file", "", "Optional protected file containing Bearer authentication token")
-		allowTLSOnlyPrivateNet  = flag.Bool("allow-tls-only-private-network", false, "Permit private-network HTTPS calls without client cert or Bearer token (explicit opt-in for direct provenance verifier integration)")
-		recoveryFloorFile       = flag.String("recovery-floor-file", "", "JSON file listing external minimum recovery floors checked on startup, /readyz, and every transaction")
-		requireRecoveryFloor    = flag.Bool("require-recovery-floor", false, "Fail closed at startup if --recovery-floor-file is omitted or empty")
+		recoveryFloorFile       = flag.String("recovery-floor-file", "", "Mandatory JSON file listing external minimum recovery floors covering --namespace")
 		allowProjectedSecretKey = flag.Bool("allow-projected-secret-key", false, "Allow Kubernetes projected Secret/ConfigMap relative symlinks and 0440 read-only group mode")
 		migrateOnly             = flag.Bool("migrate-only", false, "Apply PostgreSQL migrations and exit without serving")
 	)
@@ -107,12 +117,108 @@ func run() error {
 	if *signingKeyFile == "" {
 		return errors.New("--signing-key-file is required")
 	}
+	if *checkpointKeyFile == "" {
+		return errors.New("--checkpoint-authority-key-file is required")
+	}
+	if *productionRootPubFile == "" {
+		return errors.New("--production-root-pub-file is required")
+	}
+	if *customerID == "" || *registryIdentity == "" {
+		return errors.New("--customer-id and --registry-identity are required")
+	}
 	if *tlsCertFile == "" || *tlsKeyFile == "" {
 		return errors.New("--tls-cert-file and --tls-key-file are required (HTTPS only)")
 	}
+	if *recoveryFloorFile == "" {
+		return errors.New("--recovery-floor-file covering the production namespace is mandatory")
+	}
+	if *witnessBindingFile == "" || *witnessBindingSigFile == "" || *witnessPubKeyFile == "" ||
+		*witnessCAFile == "" || *witnessClientCertFile == "" || *witnessClientKeyFile == "" {
+		return errors.New("independent witness binding, signature, public key, CA, and mTLS client certificate/key are mandatory")
+	}
+
 	signingKey, keyFP, err := truststate.LoadPrivateKeyFile(*signingKeyFile, *allowProjectedSecretKey)
 	if err != nil {
 		return fmt.Errorf("load registry signing key: %w", err)
+	}
+	checkpointKey, checkpointFP, err := truststate.LoadPrivateKeyFile(*checkpointKeyFile, *allowProjectedSecretKey)
+	if err != nil {
+		return fmt.Errorf("load checkpoint authority key: %w", err)
+	}
+	if checkpointFP == keyFP {
+		return errors.New("--checkpoint-authority-key-file must be distinct from --signing-key-file")
+	}
+	rootPub, rootFP, err := truststate.LoadPublicKeyFileWithOptions(*productionRootPubFile, *allowProjectedSecretKey)
+	if err != nil {
+		return fmt.Errorf("load production root public key: %w", err)
+	}
+	if rootFP == keyFP || rootFP == checkpointFP {
+		return errors.New("production root key must be distinct from replay-registry signing and checkpoint authority keys")
+	}
+
+	witnessBindingBytes, err := truststate.ReadFileProtected(*witnessBindingFile, 64*1024, false, *allowProjectedSecretKey)
+	if err != nil {
+		return fmt.Errorf("read witness binding: %w", err)
+	}
+	witnessBindingSig, err := truststate.ReadFileProtected(*witnessBindingSigFile, 128, false, *allowProjectedSecretKey)
+	if err != nil {
+		return fmt.Errorf("read witness binding signature: %w", err)
+	}
+	witnessBinding, err := replayregistry.VerifyWitnessBinding(
+		witnessBindingBytes, witnessBindingSig, rootPub, *customerID, *registryIdentity, checkpointFP, time.Now().UTC(),
+	)
+	if err != nil {
+		return fmt.Errorf("verify root-signed witness binding: %w", err)
+	}
+	witnessExpires, err := time.Parse(time.RFC3339, witnessBinding.ExpiresAt)
+	if err != nil {
+		return fmt.Errorf("parse witness binding expiry: %w", err)
+	}
+	witnessPub, witnessPubFP, err := truststate.LoadPublicKeyFileWithOptions(*witnessPubKeyFile, *allowProjectedSecretKey)
+	if err != nil {
+		return fmt.Errorf("load witness public key: %w", err)
+	}
+	if witnessPubFP != witnessBinding.KeyFingerprint || witnessPubFP == keyFP || witnessPubFP == checkpointFP {
+		return errors.New("witness public key must match binding fingerprint and be distinct from registry keys")
+	}
+	witnessCAPEM, err := truststate.ReadFileProtected(*witnessCAFile, 256*1024, false, *allowProjectedSecretKey)
+	if err != nil {
+		return fmt.Errorf("read witness CA file: %w", err)
+	}
+	witnessRoots := x509.NewCertPool()
+	if !witnessRoots.AppendCertsFromPEM(witnessCAPEM) {
+		return errors.New("witness CA bundle contains no valid certificates")
+	}
+	witnessCertPEM, err := truststate.ReadFileProtected(*witnessClientCertFile, 128*1024, false, *allowProjectedSecretKey)
+	if err != nil {
+		return fmt.Errorf("read witness client cert: %w", err)
+	}
+	witnessKeyPEM, err := truststate.ReadFileProtected(*witnessClientKeyFile, 128*1024, true, *allowProjectedSecretKey)
+	if err != nil {
+		return fmt.Errorf("read witness client key: %w", err)
+	}
+	witnessClientCert, err := tls.X509KeyPair(witnessCertPEM, witnessKeyPEM)
+	if err != nil {
+		return fmt.Errorf("parse witness mTLS client identity: %w", err)
+	}
+	witnessTLS := &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		RootCAs:      witnessRoots,
+		Certificates: []tls.Certificate{witnessClientCert},
+	}
+	witnessClient, err := replayregistry.NewWitnessClient(
+		witnessBinding.Endpoint, witnessBinding.WitnessID, *registryIdentity,
+		checkpointFP, witnessBinding.KeyFingerprint, witnessExpires,
+		checkpointKey, witnessPub, witnessTLS,
+	)
+	if err != nil {
+		return fmt.Errorf("configure witness client: %w", err)
+	}
+	authority, err := replayregistry.NewReplayCheckpointAuthority(
+		pool, *customerID, *registryIdentity, checkpointKey, witnessExpires, witnessClient,
+	)
+	if err != nil {
+		return fmt.Errorf("configure replay checkpoint authority: %w", err)
 	}
 
 	var bearerToken string
@@ -123,18 +229,31 @@ func run() error {
 		}
 	}
 
-	var floors []replayregistry.RecoveryFloor
-	if *recoveryFloorFile != "" {
-		raw, err := truststate.ReadFileProtected(*recoveryFloorFile, 256*1024, false, *allowProjectedSecretKey)
-		if err != nil {
-			return fmt.Errorf("read recovery floor file: %w", err)
-		}
-		if err := json.Unmarshal(raw, &floors); err != nil {
-			return fmt.Errorf("parse recovery floor file: %w", err)
-		}
+	rawFloors, err := truststate.ReadFileProtected(*recoveryFloorFile, 256*1024, false, *allowProjectedSecretKey)
+	if err != nil {
+		return fmt.Errorf("read recovery floor file: %w", err)
 	}
-	if *requireRecoveryFloor && len(floors) == 0 {
-		return errors.New("--require-recovery-floor is set but no external recovery floors were supplied")
+	var floors []replayregistry.RecoveryFloor
+	if err := json.Unmarshal(rawFloors, &floors); err != nil {
+		return fmt.Errorf("parse recovery floor file: %w", err)
+	}
+	if len(floors) == 0 {
+		return errors.New("recovery floor file must contain at least one floor covering the production namespace")
+	}
+
+	subjects, err := parseAllowedSubjects(*allowedSubjectsJSON, *allowedClientSubjects)
+	if err != nil {
+		return err
+	}
+	var subjectAuthz map[string]replayregistry.SubjectAuthorization
+	if *authzPolicyFile != "" {
+		rawPolicy, err := truststate.ReadFileProtected(*authzPolicyFile, 256*1024, false, *allowProjectedSecretKey)
+		if err != nil {
+			return fmt.Errorf("read authorization policy file: %w", err)
+		}
+		if err := json.Unmarshal(rawPolicy, &subjectAuthz); err != nil {
+			return fmt.Errorf("parse authorization policy file: %w", err)
+		}
 	}
 
 	store, err := replayregistry.NewStore(pool, *registryIdentity, signingKey, keyFP)
@@ -144,11 +263,17 @@ func run() error {
 	if err := store.ApplyMigrations(ctx); err != nil {
 		return fmt.Errorf("apply replay migrations: %w", err)
 	}
+	if err := store.SetCheckpointAuthority(authority); err != nil {
+		return fmt.Errorf("attach replay checkpoint authority: %w", err)
+	}
 	if err := store.SetRecoveryFloors(floors); err != nil {
 		return fmt.Errorf("configure recovery floors: %w", err)
 	}
+	if err := store.RequireProductionNamespaceFloor(*productionNamespace); err != nil {
+		return fmt.Errorf("validate production recovery floor: %w", err)
+	}
 	if err := store.VerifyRecoveryFloors(ctx); err != nil {
-		return fmt.Errorf("startup recovery floor check failed: %w", err)
+		return fmt.Errorf("startup recovery floor / witness check failed: %w", err)
 	}
 
 	tlsCfg := &tls.Config{
@@ -187,8 +312,8 @@ func run() error {
 		EnableConformanceNamespace: *enableConformance,
 		BearerToken:                bearerToken,
 		RequireClientCert:          requireClientCert,
-		AllowedClientSubjects:      splitCSV(*allowedClientSubjects),
-		AllowTLSOnlyPrivateNetwork: *allowTLSOnlyPrivateNet,
+		AllowedClientSubjects:      subjects,
+		SubjectAuthorizations:      subjectAuthz,
 		Logger:                     logger,
 	})
 	if err != nil {
@@ -229,6 +354,8 @@ func run() error {
 			"listen", *listenAddr,
 			"registryIdentity", *registryIdentity,
 			"keyFingerprint", keyFP,
+			"checkpointAuthorityFingerprint", checkpointFP,
+			"witnessId", witnessBinding.WitnessID,
 			"mtlsRequired", requireClientCert,
 			"bearerAuthEnabled", bearerToken != "",
 			"conformanceEnabled", *enableConformance)
@@ -255,6 +382,36 @@ func run() error {
 		_ = httpServer.Shutdown(shutCtx)
 		return err
 	}
+}
+
+func parseAllowedSubjects(jsonValue, legacyCSV string) ([]string, error) {
+	if strings.TrimSpace(jsonValue) != "" && strings.TrimSpace(legacyCSV) != "" {
+		return nil, errors.New("supply only one of --allowed-client-subjects-json or --allowed-client-subjects")
+	}
+	if strings.TrimSpace(jsonValue) == "" {
+		return splitCSV(legacyCSV), nil
+	}
+	val, err := truststate.ParseStrictJSON([]byte(jsonValue))
+	if err != nil {
+		return nil, fmt.Errorf("parse --allowed-client-subjects-json: %w", err)
+	}
+	canon, err := truststate.CanonicalJSON(val)
+	if err != nil || !bytes.Equal(bytes.TrimSuffix(canon, []byte("\n")), []byte(jsonValue)) {
+		return nil, errors.New("--allowed-client-subjects-json must be canonical JSON array")
+	}
+	items, ok := val.([]any)
+	if !ok || len(items) == 0 {
+		return nil, errors.New("--allowed-client-subjects-json must be a non-empty JSON array of strings")
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		s, ok := item.(string)
+		if !ok || strings.TrimSpace(s) == "" || s != strings.TrimSpace(s) {
+			return nil, errors.New("--allowed-client-subjects-json contains an empty or non-string subject")
+		}
+		out = append(out, s)
+	}
+	return out, nil
 }
 
 func splitCSV(v string) []string {

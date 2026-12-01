@@ -69,6 +69,25 @@ LOOKUP_WIRE_KEYS = {
     "sequence",
     "observedAt",
 }
+RESOLVE_WIRE_KEYS = {
+    "schemaVersion",
+    "action",
+    "registryIdentity",
+    "namespace",
+    "challenge",
+    "runId",
+    "runNonce",
+    "state",
+    "operationId",
+    "manifestSha256",
+    "reviewSha256",
+    "trustConfigurationSha256",
+    "canonicalMatrixSha256",
+    "reservationSha256",
+    "sequence",
+    "committedAt",
+    "observedAt",
+}
 
 
 class ReplayAdapterError(ValueError):
@@ -326,6 +345,15 @@ class HTTPSReplayRegistryClient:
     def lookup_wire(self, run_id: str, run_nonce: str) -> tuple[dict[str, object], bytes]:
         return self._post({"schemaVersion": 1, "action": "lookup-run", "runId": run_id, "runNonce": run_nonce})
 
+    def resolve_operation_wire(self, challenge: str, run_id: str, run_nonce: str) -> tuple[dict[str, object], bytes]:
+        return self._post({
+            "schemaVersion": 1,
+            "action": "resolve-operation",
+            "challenge": challenge,
+            "runId": run_id,
+            "runNonce": run_nonce,
+        })
+
     def verify_wire_receipt(self, action: str, wire_receipt: dict[str, object]) -> bool:
         if not isinstance(wire_receipt, dict):
             return False
@@ -337,6 +365,7 @@ class HTTPSReplayRegistryClient:
             "reserve-run": RESERVE_WIRE_KEYS,
             "accept-run": ACCEPT_WIRE_KEYS,
             "lookup-run": LOOKUP_WIRE_KEYS,
+            "resolve-operation": RESOLVE_WIRE_KEYS,
         }.get(action)
         if expected_keys is None or set(unsigned) != expected_keys:
             return False
