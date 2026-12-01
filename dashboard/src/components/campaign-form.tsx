@@ -5,6 +5,7 @@ import {ArrowLeft, ArrowRight, LoaderCircle, ShieldCheck, Workflow} from 'lucide
 import type {CampaignPreview,Cluster,Fleet,InventoryNode,PolicyCatalog,PolicyCatalogEntry,Site} from '../lib/types'
 import {concurrencyLimitFields,draftFromLimits,validateConcurrencyLimitDraft,type ConcurrencyLimitDraft,type ConcurrencyLimits} from '../lib/concurrency-policy'
 import {exactWorkerSelector,isSelectableWorker,previewMatchesSelectedNodes} from '../lib/campaign-target'
+import {zonedInstant} from '../lib/campaign-window'
 
 type PolicyInput={name:string;uid:string;generation:string}
 const MAX_CAMPAIGN_CLUSTERS=500
@@ -28,23 +29,6 @@ const policiesForAction=(catalog:PolicyCatalog|undefined,action:string):PolicyCa
     action==='UpgradeFleet'?Boolean(fleetExecutor(item,catalog)):true
   ))
 }
-function zonedInstant(value:string,zone:string):string {
-  const match=/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(value)
-  if(!match)throw new Error('Choose a valid maintenance window.')
-  const wanted=match.slice(1).map(Number),target=Date.UTC(wanted[0],wanted[1]-1,wanted[2],wanted[3],wanted[4])
-  const formatter=new Intl.DateTimeFormat('en-CA',{timeZone:zone,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'})
-  let candidate=target
-  for(let i=0;i<4;i++) {
-    const parts=formatter.formatToParts(new Date(candidate)),get=(key:string)=>Number(parts.find(part=>part.type===key)?.value)
-    const shown=[get('year'),get('month'),get('day'),get('hour'),get('minute')]
-    const represented=Date.UTC(shown[0],shown[1]-1,shown[2],shown[3],shown[4])
-    const delta=target-represented
-    if(delta===0)return new Date(candidate).toISOString()
-    candidate+=delta
-  }
-  throw new Error('The selected local time does not exist in this time zone. Choose another time.')
-}
-
 type ClusterPolicyProps={cluster:Cluster;catalog:PolicyCatalog|undefined;action:string;value:PolicyInput|undefined;onChoose:(entry:PolicyCatalogEntry)=>void;onRefresh:()=>void}
 function UpgradePlanDetails({entry}:{entry:PolicyCatalogEntry}) {
   const plan=entry.upgrade
