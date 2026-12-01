@@ -5,14 +5,17 @@
 {{- $attSecret := required "secrets.attestorKeySecretName is required" .Values.secrets.attestorKeySecretName -}}
 {{- $tlsSecret := required "secrets.tlsSecretName is required" .Values.secrets.tlsSecretName -}}
 {{- $rootCM := required "secrets.rootKeysConfigMapName is required" .Values.secrets.rootKeysConfigMapName -}}
-{{- $recoveryAuthorityKey := required "secrets.recoveryAuthorityKeySecretName is required" .Values.secrets.recoveryAuthorityKeySecretName -}}
 {{- $recoveryAuthorityBinding := required "config.recoveryAuthorityBindingConfigMapName is required" .Values.config.recoveryAuthorityBindingConfigMapName -}}
+{{- $recoveryAuthorityPublic := required "config.recoveryAuthorityPublicKeyConfigMapName is required" .Values.config.recoveryAuthorityPublicKeyConfigMapName -}}
+{{- $signerClientTLS := required "secrets.recoverySignerClientTLSSecretName is required" .Values.secrets.recoverySignerClientTLSSecretName -}}
+{{- $signerClientCA := required "config.recoverySignerClientCAConfigMapName is required" .Values.config.recoverySignerClientCAConfigMapName -}}
 {{- $witnessTLS := required "secrets.recoveryWitnessClientTLSSecretName is required" .Values.secrets.recoveryWitnessClientTLSSecretName -}}
 {{- $witnessBinding := required "config.recoveryWitnessBindingConfigMapName is required" .Values.config.recoveryWitnessBindingConfigMapName -}}
 {{- $witnessPublic := required "config.recoveryWitnessPublicKeyConfigMapName is required" .Values.config.recoveryWitnessPublicKeyConfigMapName -}}
 {{- $witnessCA := required "config.recoveryWitnessCAConfigMapName is required" .Values.config.recoveryWitnessCAConfigMapName -}}
 {{- if and (empty .Values.secrets.clientCASecretName) (empty .Values.secrets.authTokenSecretName) }}{{ fail "at least one of secrets.clientCASecretName or secrets.authTokenSecretName is required" }}{{- end }}
 {{- if lt (int .Values.replicas) 1 }}{{ fail "replicas must be at least 1" }}{{- end }}
+{{- if not .Values.config.allowedNamespaces }}{{ fail "config.allowedNamespaces must explicitly bind production trust namespaces" }}{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -57,7 +60,11 @@ spec:
             - "--recovery-database-url-file=/var/run/kordex-trust-state/recovery-db/{{ .Values.secrets.recoveryDatabaseUrlKey }}"
             - "--recovery-authority-binding-file=/var/run/kordex-trust-state/recovery-binding/binding.json"
             - "--recovery-authority-binding-signature-file=/var/run/kordex-trust-state/recovery-binding/binding.sig"
-            - "--recovery-authority-key-file=/var/run/kordex-trust-state/recovery-authority/{{ .Values.secrets.recoveryAuthorityKeyKey }}"
+            - "--recovery-authority-public-key-file=/var/run/kordex-trust-state/recovery-authority-public/{{ .Values.secrets.recoveryAuthorityPublicKey }}"
+            - "--recovery-signer-endpoint=https://{{ include "kordex-trust-state.signerName" . }}:{{ .Values.recoverySigner.port }}"
+            - "--recovery-signer-ca-file=/var/run/kordex-trust-state/recovery-signer-ca/ca.crt"
+            - "--recovery-signer-client-cert-file=/var/run/kordex-trust-state/recovery-signer-client/{{ .Values.secrets.recoverySignerClientCertKey }}"
+            - "--recovery-signer-client-key-file=/var/run/kordex-trust-state/recovery-signer-client/{{ .Values.secrets.recoverySignerClientKeyKey }}"
             - "--recovery-witness-binding-file=/var/run/kordex-trust-state/recovery-witness-binding/binding.json"
             - "--recovery-witness-binding-signature-file=/var/run/kordex-trust-state/recovery-witness-binding/binding.sig"
             - "--recovery-witness-public-key-file=/var/run/kordex-trust-state/recovery-witness-public/witness.pub.pem"
@@ -124,8 +131,14 @@ spec:
             - name: recovery-db-url
               mountPath: /var/run/kordex-trust-state/recovery-db
               readOnly: true
-            - name: recovery-authority-key
-              mountPath: /var/run/kordex-trust-state/recovery-authority
+            - name: recovery-authority-public
+              mountPath: /var/run/kordex-trust-state/recovery-authority-public
+              readOnly: true
+            - name: recovery-signer-ca
+              mountPath: /var/run/kordex-trust-state/recovery-signer-ca
+              readOnly: true
+            - name: recovery-signer-client
+              mountPath: /var/run/kordex-trust-state/recovery-signer-client
               readOnly: true
             - name: recovery-authority-binding
               mountPath: /var/run/kordex-trust-state/recovery-binding
@@ -175,9 +188,17 @@ spec:
           secret:
             secretName: {{ $recoveryDBSecret }}
             defaultMode: 0440
-        - name: recovery-authority-key
+        - name: recovery-authority-public
+          configMap:
+            name: {{ $recoveryAuthorityPublic }}
+            defaultMode: 0444
+        - name: recovery-signer-ca
+          configMap:
+            name: {{ $signerClientCA }}
+            defaultMode: 0444
+        - name: recovery-signer-client
           secret:
-            secretName: {{ $recoveryAuthorityKey }}
+            secretName: {{ $signerClientTLS }}
             defaultMode: 0440
         - name: recovery-authority-binding
           configMap:

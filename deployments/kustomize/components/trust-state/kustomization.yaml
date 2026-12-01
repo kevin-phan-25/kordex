@@ -2,5 +2,9 @@ apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
 resources:
   - deployment.yaml
+  - recovery-signer-deployment.yaml
+  - recovery-signer-service.yaml
+  - recovery-signer-serviceaccount.yaml
+  - recovery-signer-networkpolicy.yaml
   - service.yaml
   - networkpolicy.yaml

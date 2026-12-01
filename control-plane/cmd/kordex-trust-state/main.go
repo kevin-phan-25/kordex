@@ -38,7 +38,11 @@ func run() error {
 		recoveryDatabaseURLFile               = flag.String("recovery-database-url-file", "", "Protected file containing connection URL for the independent recovery PostgreSQL cluster (required when serving)")
 		recoveryAuthorityBindingFile          = flag.String("recovery-authority-binding-file", "", "Root-signed recovery authority binding JSON (required when serving)")
 		recoveryAuthorityBindingSignatureFile = flag.String("recovery-authority-binding-signature-file", "", "Detached Ed25519 signature over the canonical recovery binding JSON")
-		recoveryAuthorityKeyFile              = flag.String("recovery-authority-key-file", "", "Protected Ed25519 recovery authority signing key (required when serving)")
+		recoveryAuthorityPublicKeyFile        = flag.String("recovery-authority-public-key-file", "", "Root-pinned Ed25519 recovery authority public key")
+		recoverySignerEndpoint                = flag.String("recovery-signer-endpoint", "", "HTTPS endpoint of the separately deployed recovery signer")
+		recoverySignerCAFile                  = flag.String("recovery-signer-ca-file", "", "Private CA bundle for the recovery signer")
+		recoverySignerClientCertFile          = flag.String("recovery-signer-client-cert-file", "", "Client certificate authorized by the recovery signer")
+		recoverySignerClientKeyFile           = flag.String("recovery-signer-client-key-file", "", "Protected client private key for recovery signer mTLS")
 		recoveryWitnessBindingFile            = flag.String("recovery-witness-binding-file", "", "Root-signed independent recovery witness designation (required when serving)")
 		recoveryWitnessBindingSignatureFile   = flag.String("recovery-witness-binding-signature-file", "", "Detached root signature over recovery witness designation")
 		recoveryWitnessPublicKeyFile          = flag.String("recovery-witness-public-key-file", "", "Root-pinned Ed25519 recovery witness receipt key")
@@ -179,8 +183,9 @@ func run() error {
 	if err := store.ApplyMigrations(ctx); err != nil {
 		return fmt.Errorf("apply migrations: %w", err)
 	}
-	if *recoveryDatabaseURLFile == "" || *recoveryAuthorityKeyFile == "" || *recoveryAuthorityBindingFile == "" || *recoveryAuthorityBindingSignatureFile == "" {
-		return errors.New("--recovery-database-url-file, --recovery-authority-key-file, --recovery-authority-binding-file, and --recovery-authority-binding-signature-file are required when serving")
+	if *recoveryDatabaseURLFile == "" || *recoveryAuthorityPublicKeyFile == "" || *recoveryAuthorityBindingFile == "" || *recoveryAuthorityBindingSignatureFile == "" ||
+		*recoverySignerEndpoint == "" || *recoverySignerCAFile == "" || *recoverySignerClientCertFile == "" || *recoverySignerClientKeyFile == "" {
+		return errors.New("recovery database, root-authorized recovery binding, public key, and authenticated remote signer settings are required when serving")
 	}
 	if *recoveryWitnessBindingFile == "" || *recoveryWitnessBindingSignatureFile == "" || *recoveryWitnessPublicKeyFile == "" ||
 		*recoveryWitnessCAFile == "" || *recoveryWitnessClientCertFile == "" || *recoveryWitnessClientKeyFile == "" {
@@ -223,15 +228,44 @@ func run() error {
 	if err := recoveryPool.Ping(ctx); err != nil {
 		return fmt.Errorf("ping recovery PostgreSQL: %w", err)
 	}
-	recoveryKey, _, err := truststate.LoadPrivateKeyFile(*recoveryAuthorityKeyFile, *allowProjectedSecretKey)
+	recoveryPublicKey, recoveryFingerprint, err := truststate.LoadPublicKeyFileWithOptions(*recoveryAuthorityPublicKeyFile, *allowProjectedSecretKey)
 	if err != nil {
-		return fmt.Errorf("load recovery authority signing key: %w", err)
+		return fmt.Errorf("load root-pinned recovery authority public key: %w", err)
+	}
+	if recoveryFingerprint != recoveryBinding.KeyFingerprint {
+		return errors.New("recovery authority public key does not match root-authorized fingerprint")
+	}
+	recoverySignerCABytes, err := truststate.ReadFileProtected(*recoverySignerCAFile, 256*1024, false, *allowProjectedSecretKey)
+	if err != nil {
+		return fmt.Errorf("read recovery signer CA bundle: %w", err)
+	}
+	recoverySignerRoots := x509.NewCertPool()
+	if !recoverySignerRoots.AppendCertsFromPEM(recoverySignerCABytes) {
+		return errors.New("recovery signer CA bundle contains no valid certificates")
+	}
+	recoverySignerCertBytes, err := truststate.ReadFileProtected(*recoverySignerClientCertFile, 128*1024, false, *allowProjectedSecretKey)
+	if err != nil {
+		return fmt.Errorf("read recovery signer client certificate: %w", err)
+	}
+	recoverySignerClientKeyBytes, err := truststate.ReadFileProtected(*recoverySignerClientKeyFile, 128*1024, true, *allowProjectedSecretKey)
+	if err != nil {
+		return fmt.Errorf("read recovery signer client key: %w", err)
+	}
+	recoverySignerCert, err := tls.X509KeyPair(recoverySignerCertBytes, recoverySignerClientKeyBytes)
+	if err != nil {
+		return fmt.Errorf("parse recovery signer mTLS client identity: %w", err)
 	}
 	recoveryExpires, err := time.Parse(time.RFC3339, recoveryBinding.ExpiresAt)
 	if err != nil {
 		return fmt.Errorf("parse verified recovery authority expiry: %w", err)
 	}
-	recovery, err := truststate.NewRecoveryAuthority(ctx, pool, recoveryPool, recoveryBinding.AuthorityID, recoveryBinding.AuthorityClusterID, recoveryBinding.KeyFingerprint, recoveryBinding.TrustVersion, recoveryExpires, recoveryKey)
+	recoverySigner, err := truststate.NewRecoverySignerClient(*recoverySignerEndpoint, recoveryBinding.AuthorityID, recoveryPublicKey,
+		recoveryBinding.KeyFingerprint, recoveryExpires, &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: recoverySignerRoots, Certificates: []tls.Certificate{recoverySignerCert}})
+	if err != nil {
+		return fmt.Errorf("configure isolated recovery signer client: %w", err)
+	}
+	recovery, err := truststate.NewRecoveryAuthorityWithSigner(ctx, pool, recoveryPool, recoveryBinding.AuthorityID, recoveryBinding.AuthorityClusterID,
+		recoveryBinding.KeyFingerprint, recoveryBinding.TrustVersion, recoveryExpires, recoveryPublicKey, recoverySigner)
 	if err != nil {
 		return fmt.Errorf("configure independent recovery authority: %w", err)
 	}
@@ -284,7 +318,7 @@ func run() error {
 	}
 	witnessClient, err := truststate.NewWitnessClient(witnessBinding.Endpoint, witnessBinding.WitnessID, recoveryBinding.AuthorityID,
 		recovery.Fingerprint(), witnessBinding.KeyFingerprint, witnessExpires,
-		recoveryKey, witnessPublicKey, &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: witnessRoots, Certificates: []tls.Certificate{witnessClientCert}})
+		recoverySigner, recoveryPublicKey, witnessPublicKey, &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: witnessRoots, Certificates: []tls.Certificate{witnessClientCert}})
 	if err != nil {
 		return fmt.Errorf("configure independent recovery witness: %w", err)
 	}

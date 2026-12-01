@@ -63,8 +63,8 @@ type RecoveryAuthority struct {
 	pool         *pgxpool.Pool
 	witness      CheckpointWitness
 	authorityID  string
-	privateKey   ed25519.PrivateKey
 	publicKey    ed25519.PublicKey
+	signer       RecoveryEventSigner
 	fingerprint  string
 	clusterID    string
 	trustVersion int64
@@ -93,14 +93,25 @@ func (a *RecoveryAuthority) requireWitness() error {
 // identity (for example through pg_monitor); failure to verify separation is
 // fatal rather than falling back to database-name comparison.
 func NewRecoveryAuthority(ctx context.Context, operationalPool, authorityPool *pgxpool.Pool, authorityID, expectedClusterID, expectedFingerprint string, trustVersion int64, validUntil time.Time, key ed25519.PrivateKey) (*RecoveryAuthority, error) {
+	signer, err := NewEd25519RecoveryEventSigner(key)
+	if err != nil {
+		return nil, err
+	}
+	return NewRecoveryAuthorityWithSigner(ctx, operationalPool, authorityPool, authorityID, expectedClusterID,
+		expectedFingerprint, trustVersion, validUntil, signer.PublicKey(), signer)
+}
+
+// NewRecoveryAuthorityWithSigner lets the operational trust-state service use
+// a root-pinned remote signing boundary without loading the authority key.
+func NewRecoveryAuthorityWithSigner(ctx context.Context, operationalPool, authorityPool *pgxpool.Pool, authorityID, expectedClusterID, expectedFingerprint string, trustVersion int64, validUntil time.Time, publicKey ed25519.PublicKey, signer RecoveryEventSigner) (*RecoveryAuthority, error) {
 	if operationalPool == nil || authorityPool == nil {
 		return nil, errors.New("operational and recovery authority PostgreSQL pools are required")
 	}
 	if !identityRe.MatchString(authorityID) {
 		return nil, errors.New("recovery authority identity is invalid")
 	}
-	if len(key) != ed25519.PrivateKeySize {
-		return nil, errors.New("valid Ed25519 recovery authority key is required")
+	if len(publicKey) != ed25519.PublicKeySize || signer == nil {
+		return nil, errors.New("root-pinned Ed25519 public key and recovery signer are required")
 	}
 	if !ValidPostgresSystemIdentifier(expectedClusterID) || len(expectedFingerprint) != 64 || !sha256Re.MatchString(expectedFingerprint) || trustVersion < 1 || !validUntil.After(time.Now().UTC()) {
 		return nil, errors.New("root-authorized recovery authority cluster identity, fingerprint, version, and future expiry are required")
@@ -119,15 +130,15 @@ func NewRecoveryAuthority(ctx context.Context, operationalPool, authorityPool *p
 	if authoritySystemID != expectedClusterID {
 		return nil, errors.New("recovery PostgreSQL cluster identity does not match the root-authorized binding")
 	}
-	pub := key.Public().(ed25519.PublicKey)
+	pub := append(ed25519.PublicKey(nil), publicKey...)
 	fingerprint, err := SPKIFingerprint(pub)
 	if err != nil {
 		return nil, err
 	}
-	if fingerprint != expectedFingerprint {
-		return nil, errors.New("recovery authority key does not match the root-authorized fingerprint")
+	if fingerprint != expectedFingerprint || signer.Fingerprint() != expectedFingerprint || string(signer.PublicKey()) != string(pub) {
+		return nil, errors.New("recovery signer identity does not match the root-authorized public key fingerprint")
 	}
-	return &RecoveryAuthority{pool: authorityPool, authorityID: authorityID, privateKey: key, publicKey: pub, fingerprint: fingerprint, clusterID: authoritySystemID, trustVersion: trustVersion, validUntil: validUntil.UTC()}, nil
+	return &RecoveryAuthority{pool: authorityPool, authorityID: authorityID, publicKey: pub, signer: signer, fingerprint: fingerprint, clusterID: authoritySystemID, trustVersion: trustVersion, validUntil: validUntil.UTC()}, nil
 }
 
 // ValidPostgresSystemIdentifier accepts PostgreSQL's canonical unsigned decimal
@@ -222,13 +233,20 @@ func (a *RecoveryAuthority) ApplyMigrations(ctx context.Context) error {
 	return nil
 }
 
-func (a *RecoveryAuthority) signEvent(event RecoveryEvent) (RecoveryCheckpoint, error) {
+func (a *RecoveryAuthority) signEvent(ctx context.Context, event RecoveryEvent) (RecoveryCheckpoint, error) {
 	payload, err := CanonicalJSON(event)
 	if err != nil {
 		return RecoveryCheckpoint{}, err
 	}
 	digest := SHA256Hex(payload)
-	return RecoveryCheckpoint{Event: event, Payload: payload, Digest: digest, Signature: ed25519.Sign(a.privateKey, payload)}, nil
+	if a.signer == nil {
+		return RecoveryCheckpoint{}, errors.New("recovery signer is unavailable")
+	}
+	signature, err := a.signer.SignRecoveryEvent(ctx, event)
+	if err != nil {
+		return RecoveryCheckpoint{}, fmt.Errorf("sign recovery event through authorized signer: %w", err)
+	}
+	return RecoveryCheckpoint{Event: event, Payload: payload, Digest: digest, Signature: signature}, nil
 }
 
 func (a *RecoveryAuthority) verifyCheckpoint(checkpoint RecoveryCheckpoint) error {
@@ -342,6 +360,31 @@ func (a *RecoveryAuthority) Checkpoint(ctx context.Context, customerID, namespac
 	if err := a.requireWitness(); err != nil {
 		return RecoveryCheckpoint{}, err
 	}
+	// A concurrent replica may advance both durable stores after this snapshot
+	// is read but before witness reconciliation completes. Return only a head
+	// observed after the witness has been reconciled to it; bounded retries
+	// keep sustained write contention fail-closed instead of returning stale
+	// operation evidence.
+	for attempt := 0; attempt < 4; attempt++ {
+		checkpoint, err := a.loadCheckpointSnapshot(ctx, customerID, namespace)
+		if err != nil {
+			return RecoveryCheckpoint{}, err
+		}
+		if err := a.reconcileWitness(ctx, customerID, namespace, checkpoint); err != nil {
+			return RecoveryCheckpoint{}, fmt.Errorf("reconcile independent recovery witness: %w", err)
+		}
+		latest, err := a.loadCheckpointSnapshot(ctx, customerID, namespace)
+		if err != nil {
+			return RecoveryCheckpoint{}, err
+		}
+		if latest.Event.Sequence == checkpoint.Event.Sequence && latest.Digest == checkpoint.Digest {
+			return latest, nil
+		}
+	}
+	return RecoveryCheckpoint{}, errors.New("recovery authority changed repeatedly during witness reconciliation")
+}
+
+func (a *RecoveryAuthority) loadCheckpointSnapshot(ctx context.Context, customerID, namespace string) (RecoveryCheckpoint, error) {
 	tx, err := a.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return RecoveryCheckpoint{}, err
@@ -353,9 +396,6 @@ func (a *RecoveryAuthority) Checkpoint(ctx context.Context, customerID, namespac
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return RecoveryCheckpoint{}, err
-	}
-	if err := a.reconcileWitness(ctx, customerID, namespace, checkpoint); err != nil {
-		return RecoveryCheckpoint{}, fmt.Errorf("reconcile independent recovery witness: %w", err)
 	}
 	return checkpoint, nil
 }
@@ -381,7 +421,19 @@ func (a *RecoveryAuthority) reconcileWitness(ctx context.Context, customerID, na
 		return errors.New("witness head sequence or empty digest is invalid")
 	}
 	if witnessHead.Sequence > databaseHead.Event.Sequence {
-		return fmt.Errorf("database rollback detected: witness sequence %d is ahead of authority database sequence %d", witnessHead.Sequence, databaseHead.Event.Sequence)
+		// A caller may have loaded its authority snapshot immediately before a
+		// concurrent replica committed and advanced the witness. Refresh the
+		// authority from a new consistent snapshot before classifying this as a
+		// rollback. A real stale restore remains behind the signed witness head
+		// and still fails closed.
+		latest, err := a.loadCheckpointSnapshot(ctx, customerID, namespace)
+		if err != nil {
+			return fmt.Errorf("refresh authority head after concurrent witness advancement: %w", err)
+		}
+		databaseHead = latest
+		if witnessHead.Sequence > databaseHead.Event.Sequence {
+			return fmt.Errorf("database rollback detected: witness sequence %d is ahead of authority database sequence %d", witnessHead.Sequence, databaseHead.Event.Sequence)
+		}
 	}
 	if witnessHead.Sequence == databaseHead.Event.Sequence {
 		if witnessHead.Digest != databaseHead.Digest || witnessHead.OperationID != databaseHead.Event.OperationID || witnessHead.OperationSHA256 != databaseHead.Event.OperationSHA256 {
@@ -530,7 +582,7 @@ func (a *RecoveryAuthority) InitializeNamespace(ctx context.Context, customerID,
 		TargetConfigurationSHA256: EmptyDigest, TargetRootFingerprint: EmptyDigest, TargetRootSignatureSHA256: EmptyDigest,
 		ResultConfigurationSHA256: EmptyDigest, ResultRootFingerprint: EmptyDigest, ResultRootSignatureSHA256: EmptyDigest,
 		OriginalRequestID: EmptyDigest, DecidedAt: time.Now().UTC().Format(time.RFC3339Nano)}
-	cp, err := a.signEvent(event)
+	cp, err := a.signEvent(ctx, event)
 	if err != nil {
 		return RecoveryCheckpoint{}, err
 	}

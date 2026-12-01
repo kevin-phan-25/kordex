@@ -418,7 +418,13 @@ jobs:
           --set secrets.databaseUrlSecretName=ci-test-db
           --set secrets.recoveryDatabaseUrlSecretName=ci-test-recovery-db
           --set secrets.recoveryAuthorityKeySecretName=ci-test-recovery-key
+          --set config.recoveryAuthorityPublicKeyConfigMapName=ci-test-recovery-public
           --set config.recoveryAuthorityBindingConfigMapName=ci-test-recovery-binding
+          --set secrets.recoverySignerTLSSecretName=ci-test-recovery-signer-tls
+          --set secrets.recoverySignerClientTLSSecretName=ci-test-recovery-signer-client
+          --set config.recoverySignerClientCAConfigMapName=ci-test-recovery-signer-client-ca
+          --set recoverySigner.allowedClientSubjects[0]=CN=ci-test-trust-state
+          --set recoverySigner.auditPersistentVolumeClaimName=ci-test-recovery-signer-audit
           --set config.recoveryWitnessBindingConfigMapName=ci-test-witness-binding
           --set config.recoveryWitnessPublicKeyConfigMapName=ci-test-witness-public
           --set config.recoveryWitnessCAConfigMapName=ci-test-witness-ca

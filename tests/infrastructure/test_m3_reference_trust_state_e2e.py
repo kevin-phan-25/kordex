@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import base64
 import hashlib
 import importlib
 import importlib.metadata
@@ -60,6 +61,18 @@ def _sign_ed25519(priv_path: Path, payload: bytes) -> bytes:
         in_path.write_bytes(payload)
         _openssl("pkeyutl", "-sign", "-rawin", "-inkey", str(priv_path), "-in", str(in_path), "-out", str(out_path))
         return out_path.read_bytes()
+
+
+def _verify_ed25519(pub_path: Path, payload: bytes, signature: bytes) -> None:
+    with tempfile.TemporaryDirectory(prefix="kordex-verify-") as td:
+        in_path = Path(td) / "in.bin"
+        sig_path = Path(td) / "sig.bin"
+        in_path.write_bytes(payload)
+        sig_path.write_bytes(signature)
+        subprocess.run(
+            ["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", str(pub_path), "-in", str(in_path), "-sigfile", str(sig_path)],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
 
 
 def _generate_mtls_pki(directory: Path) -> dict[str, Path]:
@@ -214,8 +227,9 @@ class TestM3ReferenceTrustStateRealPostgresE2E(unittest.TestCase):
     def test_installed_wheel_conformance_and_production_flow_against_real_go_and_postgres(self) -> None:
         db_url = os.environ.get("KORDEX_TEST_DATABASE_URL", "").strip()
         recovery_db_url = os.environ.get("KORDEX_RECOVERY_TEST_DATABASE_URL", "").strip()
-        if not db_url or not recovery_db_url:
-            self.skipTest("KORDEX_TEST_DATABASE_URL and KORDEX_RECOVERY_TEST_DATABASE_URL are required for the independent real PostgreSQL E2E test")
+        witness_db_url = os.environ.get("KORDEX_WITNESS_TEST_DATABASE_URL", "").strip()
+        if not db_url or not recovery_db_url or not witness_db_url:
+            self.skipTest("KORDEX_TEST_DATABASE_URL, KORDEX_RECOVERY_TEST_DATABASE_URL, and KORDEX_WITNESS_TEST_DATABASE_URL are required for the independent triple-PostgreSQL E2E test")
 
         with tempfile.TemporaryDirectory(prefix="kordex-trust-e2e-") as td:
             root = Path(td)
@@ -225,6 +239,11 @@ class TestM3ReferenceTrustStateRealPostgresE2E(unittest.TestCase):
             binary = root / "kordex-trust-state"
             subprocess.run(
                 ["go", "build", "-C", str(REPO_ROOT / "control-plane"), "-o", str(binary), "./cmd/kordex-trust-state"],
+                check=True,
+            )
+            signer_binary = root / "kordex-recovery-signer"
+            subprocess.run(
+                ["go", "build", "-C", str(REPO_ROOT / "control-plane"), "-o", str(signer_binary), "./cmd/kordex-recovery-signer"],
                 check=True,
             )
 
@@ -261,6 +280,9 @@ class TestM3ReferenceTrustStateRealPostgresE2E(unittest.TestCase):
             recovery_db_url_file = keys_dir / "recovery-database.url"
             recovery_db_url_file.write_text(recovery_db_url + "\n", encoding="utf-8")
             os.chmod(recovery_db_url_file, 0o600)
+            witness_db_url_file = keys_dir / "witness-database.url"
+            witness_db_url_file.write_text(witness_db_url + "\n", encoding="utf-8")
+            os.chmod(witness_db_url_file, 0o600)
             authority_cluster_id = subprocess.run(
                 [str(binary), "--database-url-file", str(recovery_db_url_file), "--print-postgres-system-identifier"],
                 check=True,
@@ -268,6 +290,14 @@ class TestM3ReferenceTrustStateRealPostgresE2E(unittest.TestCase):
                 text=True,
             ).stdout.strip()
             self.assertTrue(authority_cluster_id.isdecimal() and int(authority_cluster_id) > 0)
+            witness_cluster_id = subprocess.run(
+                [str(binary), "--database-url-file", str(witness_db_url_file), "--print-postgres-system-identifier"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            self.assertTrue(witness_cluster_id.isdecimal() and int(witness_cluster_id) > 0)
+            self.assertNotIn(witness_cluster_id, {authority_cluster_id})
             recovery_binding_file = keys_dir / "recovery-authority-binding.json"
             recovery_binding_signature_file = keys_dir / "recovery-authority-binding.sig"
             binding_now = dt.datetime.now(dt.timezone.utc)
@@ -316,10 +346,51 @@ class TestM3ReferenceTrustStateRealPostgresE2E(unittest.TestCase):
             witness_binding_signature_file.write_bytes(_sign_ed25519(root_priv, witness_binding_bytes))
             os.chmod(witness_binding_file, 0o444)
             os.chmod(witness_binding_signature_file, 0o444)
-
-            # Generated keys and authority state are intentionally ephemeral;
-            # never reuse a namespace from a prior test process.
+            # Generated namespaces are unique to this run and never reusable.
             prod_ns = f"kordex-prod-trust-e2e-{secrets.token_hex(6)}"
+
+            # The recovery private key is mounted only into this distinct signer
+            # process. The trust-state service receives the public key and a
+            # separate mTLS client identity, never the authority key file.
+            signer_port = _free_local_port()
+            signer_endpoint = f"https://127.0.0.1:{signer_port}"
+            signer_audit_file = root / "recovery-signer-audit.jsonl"
+            signer_log_path = root / "recovery-signer.log"
+            signer_cmd = [
+                str(signer_binary),
+                "--listen", f"127.0.0.1:{signer_port}",
+                "--tls-cert-file", str(pki["server_cert"]),
+                "--tls-key-file", str(pki["server_key"]),
+                "--client-ca-file", str(pki["ca_cert"]),
+                "--allowed-client-subjects-json", json.dumps(["CN=kordex-m3-client"], separators=(",", ":")),
+                "--customer-id", customer_id,
+                "--backend-identity", backend_id,
+                "--production-root-pub-file", str(root_pub),
+                "--recovery-authority-binding-file", str(recovery_binding_file),
+                "--recovery-authority-binding-signature-file", str(recovery_binding_signature_file),
+                "--recovery-witness-binding-file", str(witness_binding_file),
+                "--recovery-witness-binding-signature-file", str(witness_binding_signature_file),
+                "--recovery-authority-key-file", str(recovery_priv),
+                "--audit-log-file", str(signer_audit_file),
+                "--allowed-namespaces", prod_ns,
+                "--allowed-namespace-prefixes", "kordex-conformance-",
+            ]
+            signer_log_fh = open(signer_log_path, "ab")
+            signer_proc = subprocess.Popen(signer_cmd, stdout=signer_log_fh, stderr=subprocess.STDOUT)
+            signer_log_fh.close()
+            self.addCleanup(lambda: signer_proc.poll() is None and (signer_proc.terminate(), signer_proc.wait(timeout=10)))
+            signer_deadline = time.monotonic() + 15
+            while time.monotonic() < signer_deadline:
+                if signer_proc.poll() is not None:
+                    self.fail("recovery signer exited early: " + signer_log_path.read_text(encoding="utf-8", errors="replace"))
+                try:
+                    with socket.create_connection(("127.0.0.1", signer_port), timeout=0.2):
+                        break
+                except OSError:
+                    time.sleep(0.05)
+            else:
+                self.fail("recovery signer did not listen: " + signer_log_path.read_text(encoding="utf-8", errors="replace"))
+
             port = _free_local_port()
             endpoint = f"https://127.0.0.1:{port}"
 
@@ -355,7 +426,11 @@ class TestM3ReferenceTrustStateRealPostgresE2E(unittest.TestCase):
                     "--recovery-database-url-file", str(recovery_db_url_file),
                     "--recovery-authority-binding-file", str(recovery_binding_file),
                     "--recovery-authority-binding-signature-file", str(recovery_binding_signature_file),
-                    "--recovery-authority-key-file", str(recovery_priv),
+                    "--recovery-authority-public-key-file", str(recovery_pub),
+                    "--recovery-signer-endpoint", signer_endpoint,
+                    "--recovery-signer-ca-file", str(pki["ca_cert"]),
+                    "--recovery-signer-client-cert-file", str(pki["client_cert"]),
+                    "--recovery-signer-client-key-file", str(pki["client_key"]),
                     "--recovery-witness-binding-file", str(witness_binding_file),
                     "--recovery-witness-binding-signature-file", str(witness_binding_signature_file),
                     "--recovery-witness-public-key-file", str(witness_pub),
@@ -376,6 +451,7 @@ class TestM3ReferenceTrustStateRealPostgresE2E(unittest.TestCase):
                 ]
                 if recovery_floor_file is not None:
                     cmd.extend(["--recovery-floor-file", str(recovery_floor_file)])
+                self.assertNotIn(str(recovery_priv), cmd, "operational trust-state command must never receive recovery signing key")
                 log_fh = open(service_log_path, "ab")
                 proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT)
                 log_fh.close()
@@ -640,7 +716,11 @@ class TestM3ReferenceTrustStateRealPostgresE2E(unittest.TestCase):
                             "--recovery-database-url-file", str(recovery_db_url_file),
                             "--recovery-authority-binding-file", str(recovery_binding_file),
                             "--recovery-authority-binding-signature-file", str(recovery_binding_signature_file),
-                            "--recovery-authority-key-file", str(recovery_priv),
+                            "--recovery-authority-public-key-file", str(recovery_pub),
+                            "--recovery-signer-endpoint", signer_endpoint,
+                            "--recovery-signer-ca-file", str(pki["ca_cert"]),
+                            "--recovery-signer-client-cert-file", str(pki["client_cert"]),
+                            "--recovery-signer-client-key-file", str(pki["client_key"]),
                             "--recovery-witness-binding-file", str(witness_binding_file),
                             "--recovery-witness-binding-signature-file", str(witness_binding_signature_file),
                             "--recovery-witness-public-key-file", str(witness_pub),
@@ -672,6 +752,21 @@ class TestM3ReferenceTrustStateRealPostgresE2E(unittest.TestCase):
                     proc = None
                 with self.assertRaises(trust_state.TrustStateError):
                     client2.verify_and_advance(doc2, doc2_sha, root_signature=doc2_sig, root_public_key=root_pub_bytes)
+                audit_records = [json.loads(line) for line in signer_audit_file.read_text(encoding="utf-8").splitlines()]
+                self.assertTrue(audit_records, "separate signer must durably audit every signing operation")
+                self.assertTrue(any(record["kind"] == "recovery-event" for record in audit_records))
+                self.assertTrue(all(record["keyFingerprint"] == recovery_fp for record in audit_records))
+                previous_audit_digest = "0" * 64
+                audit_lines = signer_audit_file.read_bytes().splitlines()
+                self.assertEqual(len(audit_lines), len(audit_records))
+                for line, record in zip(audit_lines, audit_records, strict=True):
+                    self.assertEqual(record["previousRecordSha256"], previous_audit_digest)
+                    encoded_signature = record["recordSignature"]
+                    signature = base64.b64decode(encoded_signature + "=" * (-len(encoded_signature) % 4), validate=True)
+                    unsigned_record = dict(record)
+                    unsigned_record["recordSignature"] = ""
+                    _verify_ed25519(recovery_pub, trust_state.canonical_json(unsigned_record), signature)
+                    previous_audit_digest = hashlib.sha256(line + b"\n").hexdigest()
             finally:
                 if proc is not None and proc.poll() is None:
                     proc.terminate()

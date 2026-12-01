@@ -89,6 +89,38 @@ func (w *memoryTestWitness) Advance(_ context.Context, checkpoint RecoveryCheckp
 	return receipt, nil
 }
 
+// firstReadGateWitness deterministically holds one read after the caller has
+// already captured its authority snapshot. A concurrent append can then move
+// both durable heads before the delayed read resumes.
+type firstReadGateWitness struct {
+	base    CheckpointWitness
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (w *firstReadGateWitness) WitnessID() string { return w.base.WitnessID() }
+
+func (w *firstReadGateWitness) ReadHead(ctx context.Context, customerID, namespace string) (WitnessReceipt, error) {
+	blocked := false
+	w.once.Do(func() {
+		blocked = true
+		close(w.started)
+	})
+	if blocked {
+		select {
+		case <-w.release:
+		case <-ctx.Done():
+			return WitnessReceipt{}, ctx.Err()
+		}
+	}
+	return w.base.ReadHead(ctx, customerID, namespace)
+}
+
+func (w *firstReadGateWitness) Advance(ctx context.Context, checkpoint RecoveryCheckpoint) (WitnessReceipt, error) {
+	return w.base.Advance(ctx, checkpoint)
+}
+
 func TestCanonicalJSONMatchesPythonRules(t *testing.T) {
 	input := map[string]any{
 		"z":      1,
@@ -570,6 +602,68 @@ hashtextextended(length($1)::text || ':' || $1 || ':' || $2, 917331)`, "tenant",
 		confNS     = "kordex-conformance-integration-test"
 		token      = "kordex-test-bearer-token-0123456789abcdef"
 	)
+
+	// A replica can read authority sequence 0, pause before reading the
+	// witness, and resume after another replica has durably advanced both to 1.
+	// This is concurrent progress, not a database restore; refresh the
+	// authoritative snapshot before classifying witness-ahead as rollback.
+	const concurrentWitnessNS = "kordex-concurrent-witness-read"
+	emptyHead := HeadRecord{CustomerID: customerID, Namespace: concurrentWitnessNS, Sequence: 0,
+		ConfigurationSHA256: EmptyDigest, RootFingerprint: EmptyDigest, RootSignatureSHA256: EmptyDigest}
+	genesis, err := recovery.InitializeNamespace(ctx, customerID, concurrentWitnessNS, emptyHead)
+	if err != nil {
+		t.Fatalf("initialize concurrent witness namespace: %v", err)
+	}
+	gatedWitness := &firstReadGateWitness{base: testWitness, started: make(chan struct{}), release: make(chan struct{})}
+	if err := recovery.SetWitness(gatedWitness); err != nil {
+		t.Fatalf("gate witness read: %v", err)
+	}
+	checkpointResult := make(chan struct {
+		checkpoint RecoveryCheckpoint
+		err        error
+	}, 1)
+	go func() {
+		checkpoint, err := recovery.Checkpoint(ctx, customerID, concurrentWitnessNS)
+		checkpointResult <- struct {
+			checkpoint RecoveryCheckpoint
+			err        error
+		}{checkpoint: checkpoint, err: err}
+	}()
+	select {
+	case <-gatedWitness.started:
+	case <-time.After(5 * time.Second):
+		close(gatedWitness.release)
+		t.Fatal("checkpoint did not reach the gated witness read")
+	}
+	releaseGatedRead := sync.OnceFunc(func() { close(gatedWitness.release) })
+	defer releaseGatedRead()
+	operation := CASCommand{CustomerID: customerID, Namespace: concurrentWitnessNS,
+		TransitionID: "concurrent-witness-advance", RequestID: strings.Repeat("f", 64), NewSequence: 1,
+		NewConfigurationSHA256: strings.Repeat("d", 64), RootFingerprint: prodRootFP,
+		RootSignatureSHA256: strings.Repeat("e", 64)}
+	operationSHA := SHA256Hex([]byte("deterministic concurrent witness advancement"))
+	concurrentEvent := makeRecoveryEvent(recovery.authorityID, recovery.clusterID, recovery.fingerprint,
+		recovery.trustVersion, 1, genesis.Digest, operation, operationSHA, "rejected", emptyHead, time.Now().UTC())
+	concurrentCheckpoint, err := recovery.signEvent(ctx, concurrentEvent)
+	if err != nil {
+		t.Fatalf("sign concurrent witness advancement: %v", err)
+	}
+	if err := recovery.Append(ctx, concurrentCheckpoint); err != nil {
+		t.Fatalf("advance authority and witness during stale checkpoint read: %v", err)
+	}
+	releaseGatedRead()
+	select {
+	case result := <-checkpointResult:
+		if result.err != nil || result.checkpoint.Event.Sequence != 1 || result.checkpoint.Digest != concurrentCheckpoint.Digest {
+			t.Fatalf("concurrent checkpoint should refresh and accept the current authority head: sequence=%d err=%v",
+				result.checkpoint.Event.Sequence, result.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("checkpoint did not finish after releasing the witness read")
+	}
+	if err := recovery.SetWitness(testWitness); err != nil {
+		t.Fatalf("restore base witness after concurrency regression: %v", err)
+	}
 
 	// Generate real mTLS PKI (CA + server + authorized client + unauthorized client).
 	pki := generateTestPKI(t, "kordex-trust-client")

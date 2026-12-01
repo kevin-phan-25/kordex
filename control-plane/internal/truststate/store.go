@@ -534,7 +534,7 @@ func (s *Store) CompareAndSwap(ctx context.Context, cmd CASCommand) (*Receipt, e
 		}
 		event := makeRecoveryEvent(s.recovery.authorityID, s.recovery.clusterID, s.recovery.fingerprint, s.recovery.trustVersion,
 			recoveryHead.Event.Sequence+1, recoveryHead.Digest, cmd, operationSHA256, outcome, result, operationDecidedAt)
-		checkpoint, err = eventCheckpoint(event, s.recovery.privateKey)
+		checkpoint, err = s.recovery.signEvent(ctx, event)
 		if err != nil {
 			return nil, err
 		}

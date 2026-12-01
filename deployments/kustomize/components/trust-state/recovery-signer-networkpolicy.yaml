@@ -1,0 +1,22 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kordex-recovery-signer
+  labels:
+    app.kubernetes.io/name: kordex-recovery-signer
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: kordex-recovery-signer
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: kordex-trust-state
+      ports:
+        - protocol: TCP
+          port: 8444
+  egress: []

@@ -99,22 +99,22 @@ type CheckpointWitness interface {
 // transport must use HTTPS with a private CA and a client certificate; the
 // witness must additionally verify authority signatures on every request.
 type WitnessClient struct {
-	endpoint     *url.URL
-	client       *http.Client
-	witnessID    string
-	authorityID  string
-	authorityFP  string
-	authorityKey ed25519.PrivateKey
-	witnessKey   ed25519.PublicKey
-	witnessFP    string
-	validUntil   time.Time
-	now          func() time.Time
+	endpoint        *url.URL
+	client          *http.Client
+	witnessID       string
+	authorityID     string
+	authorityFP     string
+	authoritySigner RecoveryEventSigner
+	witnessKey      ed25519.PublicKey
+	witnessFP       string
+	validUntil      time.Time
+	now             func() time.Time
 }
 
 // NewWitnessClient creates a fail-closed HTTPS client. Redirects are disabled
 // to prevent credentials or signed requests from being forwarded elsewhere.
 func NewWitnessClient(endpoint, witnessID, authorityID, authorityFingerprint string,
-	expectedWitnessFingerprint string, validUntil time.Time, authorityKey ed25519.PrivateKey, witnessKey ed25519.PublicKey,
+	expectedWitnessFingerprint string, validUntil time.Time, authoritySigner RecoveryEventSigner, authorityKey ed25519.PublicKey, witnessKey ed25519.PublicKey,
 	tlsConfig *tls.Config) (*WitnessClient, error) {
 	parsed, err := url.Parse(endpoint)
 	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.Fragment != "" || parsed.RawQuery != "" {
@@ -123,8 +123,8 @@ func NewWitnessClient(endpoint, witnessID, authorityID, authorityFingerprint str
 	if !identityRe.MatchString(witnessID) || !identityRe.MatchString(authorityID) || !sha256Re.MatchString(authorityFingerprint) {
 		return nil, errors.New("recovery witness and authority identities are invalid")
 	}
-	if len(authorityKey) != ed25519.PrivateKeySize || len(witnessKey) != ed25519.PublicKeySize {
-		return nil, errors.New("recovery witness requires pinned Ed25519 authority and witness keys")
+	if authoritySigner == nil || len(authorityKey) != ed25519.PublicKeySize || len(witnessKey) != ed25519.PublicKeySize {
+		return nil, errors.New("recovery witness requires a recovery signer and pinned Ed25519 authority and witness keys")
 	}
 	if !validUntil.After(time.Now().UTC()) {
 		return nil, errors.New("root-authorized recovery witness binding is expired")
@@ -143,16 +143,16 @@ func NewWitnessClient(endpoint, witnessID, authorityID, authorityFingerprint str
 	if !sha256Re.MatchString(expectedWitnessFingerprint) || witnessFP != expectedWitnessFingerprint {
 		return nil, errors.New("recovery witness key does not match its root-authorized fingerprint")
 	}
-	authorityFP, err := SPKIFingerprint(authorityKey.Public().(ed25519.PublicKey))
-	if err != nil || authorityFP != authorityFingerprint {
-		return nil, errors.New("recovery authority signing key does not match its approved fingerprint")
+	authorityFP, err := SPKIFingerprint(authorityKey)
+	if err != nil || authorityFP != authorityFingerprint || authoritySigner.Fingerprint() != authorityFingerprint || string(authoritySigner.PublicKey()) != string(authorityKey) {
+		return nil, errors.New("recovery authority signer does not match its approved public-key fingerprint")
 	}
 	transport := &http.Transport{TLSClientConfig: tlsConfig.Clone(), Proxy: nil}
 	client := &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}}
 	return &WitnessClient{endpoint: parsed, client: client, witnessID: witnessID, authorityID: authorityID,
-		authorityFP: authorityFingerprint, authorityKey: authorityKey, witnessKey: witnessKey,
+		authorityFP: authorityFingerprint, authoritySigner: authoritySigner, witnessKey: witnessKey,
 		witnessFP: witnessFP, validUntil: validUntil.UTC(), now: time.Now}, nil
 }
 
@@ -166,13 +166,11 @@ func (w *WitnessClient) ReadHead(ctx context.Context, customerID, namespace stri
 	request := WitnessReadRequest{ProtocolVersion: RecoveryWitnessProtocol, WitnessID: w.witnessID,
 		AuthorityID: w.authorityID, AuthorityKeyFingerprint: w.authorityFP, CustomerID: customerID,
 		Namespace: namespace, RequestID: requestID, IssuedAt: w.now().UTC().Format(time.RFC3339Nano)}
-	unsigned := request
-	unsigned.Signature = ""
-	payload, err := CanonicalJSON(unsigned)
+	signature, err := w.authoritySigner.SignWitnessReadRequest(ctx, request)
 	if err != nil {
 		return WitnessReceipt{}, err
 	}
-	request.Signature = base64.RawStdEncoding.EncodeToString(ed25519.Sign(w.authorityKey, payload))
+	request.Signature = base64.RawStdEncoding.EncodeToString(signature)
 	var receipt WitnessReceipt
 	if err := w.post(ctx, "/v1/checkpoints/read", request, &receipt); err != nil {
 		return WitnessReceipt{}, err
@@ -203,11 +201,11 @@ func (w *WitnessClient) Advance(ctx context.Context, checkpoint RecoveryCheckpoi
 	// envelope so the witness can verify the exact transition, not just a hash.
 	envelope := WitnessAdvanceRequest{Checkpoint: request, Payload: base64.RawStdEncoding.EncodeToString(checkpoint.Payload),
 		CheckpointSignature: base64.RawStdEncoding.EncodeToString(checkpoint.Signature)}
-	unsigned, err := CanonicalJSON(envelope)
+	requestSignature, err := w.authoritySigner.SignWitnessAdvanceRequest(ctx, envelope)
 	if err != nil {
 		return WitnessReceipt{}, err
 	}
-	envelope.RequestSignature = base64.RawStdEncoding.EncodeToString(ed25519.Sign(w.authorityKey, unsigned))
+	envelope.RequestSignature = base64.RawStdEncoding.EncodeToString(requestSignature)
 	var receipt WitnessReceipt
 	if err := w.post(ctx, "/v1/checkpoints/advance", envelope, &receipt); err != nil {
 		return WitnessReceipt{}, err

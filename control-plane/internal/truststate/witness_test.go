@@ -178,8 +178,12 @@ func TestWitnessClientAuthenticatesFreshChallengeAndCheckpoint(t *testing.T) {
 	roots.AddCert(serverCert)
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots, Certificates: []tls.Certificate{pki.clientCert}}
 	tlsConfig.ServerName = "localhost"
+	authoritySigner, err := NewEd25519RecoveryEventSigner(authorityPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
 	client, err := NewWitnessClient(server.URL, "lab-witness-1", "lab-authority-1", authorityFP, witnessFP,
-		now.Add(time.Hour), authorityPriv, witnessPub, tlsConfig)
+		now.Add(time.Hour), authoritySigner, authorityPub, witnessPub, tlsConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +197,7 @@ func TestWitnessClientAuthenticatesFreshChallengeAndCheckpoint(t *testing.T) {
 	unauthorizedTLS := tlsConfig.Clone()
 	unauthorizedTLS.Certificates = []tls.Certificate{pki.otherClientCert}
 	unauthorizedClient, err := NewWitnessClient(server.URL, "lab-witness-1", "lab-authority-1", authorityFP, witnessFP,
-		now.Add(time.Hour), authorityPriv, witnessPub, unauthorizedTLS)
+		now.Add(time.Hour), authoritySigner, authorityPub, witnessPub, unauthorizedTLS)
 	if err != nil {
 		t.Fatal(err)
 	}

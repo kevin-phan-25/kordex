@@ -49,8 +49,10 @@ restore detection. The complete `make test` target passed with all three test
 database URLs set; the trust-state `-race` integration and `go vet` also passed.
 This does not provide a production non-rollback witness: an ordinary third
 PostgreSQL database can itself be restored, no independently administered
-witness service is deployed, and the authority signing key is still loaded in
-the trust-state process. UPG-12/UPG-18 remain incomplete; no customer trust,
+witness service is deployed. The current implementation candidate separates
+authority signing into a restricted mTLS signer process; no production signer,
+key custody, independently retained signing audit, or signer deployment has
+been configured or independently reviewed. UPG-12/UPG-18 remain incomplete; no customer trust,
 production acceptance, or M3 scenario row is established.
 
 This document is the single source of truth for capability and qualification

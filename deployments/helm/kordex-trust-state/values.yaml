@@ -7,6 +7,20 @@ replicas: 2
 service:
   port: 8443
   probePort: 8081
+recoverySigner:
+  port: 8444
+  replicas: 1
+  auditFileName: signer-audit.jsonl
+  allowedClientSubjects: []
+  allowedNamespacePrefixes: []
+  auditPersistentVolumeClaimName: ""
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 128Mi
 config:
   customerId: ""
   backendIdentity: ""
@@ -15,9 +29,11 @@ config:
   enableConformanceRoot: false
   enableRecoveryFloors: false
   recoveryAuthorityBindingConfigMapName: ""
+  recoveryAuthorityPublicKeyConfigMapName: ""
   recoveryWitnessBindingConfigMapName: ""
   recoveryWitnessPublicKeyConfigMapName: ""
   recoveryWitnessCAConfigMapName: ""
+  recoverySignerClientCAConfigMapName: ""
 secrets:
   databaseUrlSecretName: ""
   databaseUrlKey: database-url
@@ -27,6 +43,11 @@ secrets:
   attestorKeyKey: attestor.key.pem
   recoveryAuthorityKeySecretName: ""
   recoveryAuthorityKeyKey: recovery-authority.key.pem
+  recoveryAuthorityPublicKey: recovery-authority.pub.pem
+  recoverySignerClientTLSSecretName: ""
+  recoverySignerClientCertKey: signer-client.crt
+  recoverySignerClientKeyKey: signer-client.key
+  recoverySignerTLSSecretName: ""
   recoveryWitnessClientTLSSecretName: ""
   recoveryWitnessClientCertKey: client.crt
   recoveryWitnessClientKeyKey: client.key
