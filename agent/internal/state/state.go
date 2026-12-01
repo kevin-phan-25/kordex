@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -213,9 +214,20 @@ type ProjectedSecretStore struct {
 	Client          kubernetes.Interface
 	Namespace, Name string
 	Path            string
+	mu              sync.Mutex
+	cached          *State
 }
 
-func (k ProjectedSecretStore) Load(_ context.Context) (State, error) {
+func (k *ProjectedSecretStore) Load(_ context.Context) (State, error) {
+	if k == nil {
+		return State{}, fmt.Errorf("projected identity Secret store is required")
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.cached != nil {
+		cached := cloneState(*k.cached)
+		return cached, cached.Validate()
+	}
 	var s State
 	if k.Path == "" {
 		return s, fmt.Errorf("projected agent state path is required")
@@ -235,7 +247,15 @@ func (k ProjectedSecretStore) Load(_ context.Context) (State, error) {
 	return s, s.Validate()
 }
 
-func (k ProjectedSecretStore) Save(ctx context.Context, s *State) error {
+func (k *ProjectedSecretStore) Save(ctx context.Context, s *State) error {
+	if k == nil {
+		return fmt.Errorf("projected identity Secret store is required")
+	}
+	if s == nil {
+		return fmt.Errorf("projected identity state is required")
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
 	if err := s.Validate(); err != nil {
 		return err
 	}
@@ -264,7 +284,15 @@ func (k ProjectedSecretStore) Save(ctx context.Context, s *State) error {
 		return err
 	}
 	s.Revision = "v1:" + updated
+	cached := cloneState(*s)
+	k.cached = &cached
 	return nil
+}
+
+func cloneState(s State) State {
+	s.PrivateKey = append([]byte(nil), s.PrivateKey...)
+	s.PendingKey = append([]byte(nil), s.PendingKey...)
+	return s
 }
 
 func readProjectedState(path string) ([]byte, error) {

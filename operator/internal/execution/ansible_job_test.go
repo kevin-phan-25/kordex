@@ -120,6 +120,18 @@ func TestEnvtestJobDefaultsAndGeneratedLabels(t *testing.T) {
 	if actual.Spec.Selector == nil || len(actual.Spec.Selector.MatchLabels) != 1 || actual.Spec.Selector.MatchLabels["batch.kubernetes.io/controller-uid"] != string(actual.UID) || len(actual.Spec.Selector.MatchExpressions) != 0 {
 		t.Fatalf("unexpected generated selector: %#v", actual.Spec.Selector)
 	}
+	affinity := actual.Spec.Template.Spec.Affinity
+	if affinity == nil || affinity.NodeAffinity == nil || affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil {
+		t.Fatal("executor pod must be required to schedule away from its maintenance target")
+	}
+	terms := affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+	if len(terms) != 1 || len(terms[0].MatchFields) != 1 {
+		t.Fatalf("unexpected executor node affinity: %#v", affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution)
+	}
+	requirement := terms[0].MatchFields[0]
+	if requirement.Key != "metadata.name" || requirement.Operator != corev1.NodeSelectorOpNotIn || len(requirement.Values) != 1 || requirement.Values[0] != request.NodeName {
+		t.Fatalf("executor pod is not excluded from target node %q: %#v", request.NodeName, requirement)
+	}
 	for key, value := range map[string]string{
 		"batch.kubernetes.io/controller-uid": string(actual.UID),
 		"batch.kubernetes.io/job-name":       name,
@@ -132,10 +144,11 @@ func TestEnvtestJobDefaultsAndGeneratedLabels(t *testing.T) {
 		"selector UID": func(job *batchv1.Job) {
 			job.Spec.Selector.MatchLabels["batch.kubernetes.io/controller-uid"] = "another-job"
 		},
-		"generated label":    func(job *batchv1.Job) { job.Spec.Template.Labels["job-name"] = "another-job" },
-		"scheduler":          func(job *batchv1.Job) { job.Spec.Template.Spec.SchedulerName = "unapproved-scheduler" },
-		"termination path":   func(job *batchv1.Job) { job.Spec.Template.Spec.Containers[0].TerminationMessagePath = "/tmp/result" },
-		"privileged network": func(job *batchv1.Job) { job.Spec.Template.Spec.HostNetwork = true },
+		"generated label":      func(job *batchv1.Job) { job.Spec.Template.Labels["job-name"] = "another-job" },
+		"scheduler":            func(job *batchv1.Job) { job.Spec.Template.Spec.SchedulerName = "unapproved-scheduler" },
+		"target-node affinity": func(job *batchv1.Job) { job.Spec.Template.Spec.Affinity = nil },
+		"termination path":     func(job *batchv1.Job) { job.Spec.Template.Spec.Containers[0].TerminationMessagePath = "/tmp/result" },
+		"privileged network":   func(job *batchv1.Job) { job.Spec.Template.Spec.HostNetwork = true },
 	}
 	for name, mutate := range mutations {
 		t.Run(name, func(t *testing.T) {
@@ -145,6 +158,42 @@ func TestEnvtestJobDefaultsAndGeneratedLabels(t *testing.T) {
 				t.Fatal("modified Job identity was accepted")
 			}
 		})
+	}
+}
+
+func TestExecutorJobCannotScheduleOnMaintenanceTarget(t *testing.T) {
+	image := "registry.example/kordex/ee@sha256:" + strings.Repeat("a", 64)
+	executor := &AnsibleJobExecutor{
+		Client:    newExecutionFakeClient(),
+		Namespace: "kordex-system", ServiceAccount: "kordex-upgrade-runner", SSHUser: "kordex",
+		SSHCredentialSecret: "kordex-ssh", KnownHostsConfigMap: "kordex-known-hosts", AllowedExecutionEnvironments: []string{image},
+	}
+	request := AnsibleJobRequest{
+		OperationID: "2e15e264-6bc4-4574-8e13-11a135b90e58", OwnerName: "op-2e15e264-6bc4-4574-8e13-11a135b90e58",
+		OwnerUID: types.UID("b9fdd230-06be-4a45-8b7e-88e5fa25669e"), NodeName: "worker-01",
+		NodeUID: "00c85ae4-f827-42c8-b43b-b1b0085b1781", Address: "10.0.0.10", PlanDigest: strings.Repeat("b", 64),
+		Phase: EEPhasePreflight, Policy: protocol.UpgradePolicy{ExecutionEnvironment: image, ExecutionTimeout: time.Minute, RebootTimeout: time.Minute, VerificationTimeout: time.Minute},
+	}
+	job, err := executor.Client.BatchV1().Jobs(executor.Namespace).Create(context.Background(), executor.job(request, eeJobNameForRequest(request)), metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := executor.verifyEEJobIdentity(job, request); err != nil {
+		t.Fatalf("generated target-excluding Job failed identity validation: %v", err)
+	}
+	terms := job.Spec.Template.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+	if len(terms) != 1 || len(terms[0].MatchFields) != 1 {
+		t.Fatalf("unexpected node selector terms: %#v", terms)
+	}
+	requirement := terms[0].MatchFields[0]
+	if requirement.Key != "metadata.name" || requirement.Operator != corev1.NodeSelectorOpNotIn || len(requirement.Values) != 1 || requirement.Values[0] != request.NodeName {
+		t.Fatalf("executor job may run on target node %q: %#v", request.NodeName, requirement)
+	}
+
+	tampered := job.DeepCopy()
+	tampered.Spec.Template.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms[0].MatchFields[0].Values[0] = "some-other-node"
+	if err := executor.verifyEEJobIdentity(tampered, request); !errors.Is(err, ErrExecutionIdentity) {
+		t.Fatalf("tampered target exclusion was not rejected as an identity failure: %v", err)
 	}
 }
 

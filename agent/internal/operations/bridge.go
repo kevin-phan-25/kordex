@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -40,7 +41,7 @@ func (b *Bridge) Sync(ctx context.Context, key ed25519.PrivateKey) error {
 	for {
 		list, err := inbox.List(ctx, metav1.ListOptions{Limit: 100, Continue: continuation, LabelSelector: protocol.OperationGroup + "/cluster-id=" + b.Remote.ClusterID})
 		if err != nil {
-			return fmt.Errorf("read durable operation inbox: %w", err)
+			return kubeRequestError("LIST", "/apis/operations.kordex.local/v1alpha1/namespaces/"+b.Namespace+"/nodemaintenances", err)
 		}
 		for i := range list.Items {
 			var m operations.NodeMaintenance
@@ -81,7 +82,7 @@ func (b *Bridge) Sync(ctx context.Context, key ed25519.PrivateKey) error {
 	started := time.Now()
 	var response protocol.OperationSyncResult
 	if err := b.Remote.Call(ctx, "POST", "/v1/agent/operations/sync", input, &response, key); err != nil {
-		return err
+		return fmt.Errorf("POST /v1/agent/operations/sync: %w", err)
 	}
 	if response.ServerTime.IsZero() || response.ServerTime.Before(started.Add(-5*time.Second)) || response.ServerTime.After(time.Now().Add(5*time.Second)) || len(response.Commands) > 1 || len(response.Controls) > 1 {
 		return fmt.Errorf("invalid maintenance synchronization response")
@@ -101,7 +102,7 @@ func (b *Bridge) Sync(ctx context.Context, key ed25519.PrivateKey) error {
 		if apierrors.IsAlreadyExists(err) {
 			existing, err := inbox.Get(ctx, m.Name, metav1.GetOptions{})
 			if err != nil {
-				return err
+				return kubeRequestError("GET", "/apis/operations.kordex.local/v1alpha1/namespaces/"+b.Namespace+"/nodemaintenances/"+m.Name, err)
 			}
 			authorization, _, _ := unstructured.NestedString(existing.Object, "spec", "authorization")
 			signature, _, _ := unstructured.NestedString(existing.Object, "spec", "signature")
@@ -109,7 +110,7 @@ func (b *Bridge) Sync(ctx context.Context, key ed25519.PrivateKey) error {
 				return fmt.Errorf("operation ID payload conflict")
 			}
 		} else if err != nil {
-			return err
+			return kubeRequestError("POST", "/apis/operations.kordex.local/v1alpha1/namespaces/"+b.Namespace+"/nodemaintenances", err)
 		}
 	}
 	for _, control := range response.Controls {
@@ -118,7 +119,7 @@ func (b *Bridge) Sync(ctx context.Context, key ed25519.PrivateKey) error {
 		}
 		object, err := inbox.Get(ctx, "op-"+control.OperationID, metav1.GetOptions{})
 		if err != nil {
-			return err
+			return kubeRequestError("GET", "/apis/operations.kordex.local/v1alpha1/namespaces/"+b.Namespace+"/nodemaintenances/op-"+control.OperationID, err)
 		}
 		encoded, err := json.Marshal(control)
 		if err != nil {
@@ -129,7 +130,7 @@ func (b *Bridge) Sync(ctx context.Context, key ed25519.PrivateKey) error {
 			return err
 		}
 		if _, err = inbox.Patch(ctx, object.GetName(), types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
-			return err
+			return kubeRequestError("PATCH", "/apis/operations.kordex.local/v1alpha1/namespaces/"+b.Namespace+"/nodemaintenances/"+object.GetName(), err)
 		}
 	}
 	for id, sequence := range response.Acknowledged {
@@ -139,19 +140,19 @@ func (b *Bridge) Sync(ctx context.Context, key ed25519.PrivateKey) error {
 		}
 		object, err := inbox.Get(ctx, "op-"+id, metav1.GetOptions{})
 		if err != nil {
-			return err
+			return kubeRequestError("GET", "/apis/operations.kordex.local/v1alpha1/namespaces/"+b.Namespace+"/nodemaintenances/op-"+id, err)
 		}
 		patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"resourceVersion": object.GetResourceVersion(), "annotations": map[string]string{protocol.AckAnnotation: strconv.FormatInt(sent, 10)}}})
 		if err != nil {
 			return err
 		}
 		if _, err = inbox.Patch(ctx, object.GetName(), types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
-			return err
+			return kubeRequestError("PATCH", "/apis/operations.kordex.local/v1alpha1/namespaces/"+b.Namespace+"/nodemaintenances/"+object.GetName(), err)
 		}
 	}
 	lease, err := b.Kubernetes.CoordinationV1().Leases(b.Namespace).Get(ctx, protocol.ConnectionLease, metav1.GetOptions{})
 	if err != nil {
-		return err
+		return kubeRequestError("GET", "/apis/coordination.k8s.io/v1/namespaces/"+b.Namespace+"/leases/"+protocol.ConnectionLease, err)
 	}
 	if lease.Spec.HolderIdentity != nil && *lease.Spec.HolderIdentity != "" && *lease.Spec.HolderIdentity != b.Remote.ClusterID {
 		return fmt.Errorf("connection lease belongs to another cluster")
@@ -163,5 +164,20 @@ func (b *Bridge) Sync(ctx context.Context, key ed25519.PrivateKey) error {
 	lease.Spec.RenewTime = &renewed
 	lease.Spec.LeaseDurationSeconds = &duration
 	_, err = b.Kubernetes.CoordinationV1().Leases(b.Namespace).Update(ctx, lease, metav1.UpdateOptions{})
-	return err
+	if err != nil {
+		return kubeRequestError("PUT", "/apis/coordination.k8s.io/v1/namespaces/"+b.Namespace+"/leases/"+protocol.ConnectionLease, err)
+	}
+	return nil
+}
+
+// kubeRequestError adds the concrete Kubernetes API operation while keeping
+// request and response bodies out of logs. Only the HTTP status and bounded
+// API reason are retained when client-go exposes them.
+func kubeRequestError(method, path string, err error) error {
+	var status apierrors.APIStatus
+	if errors.As(err, &status) {
+		apiStatus := status.Status()
+		return fmt.Errorf("%s %s: Kubernetes API status=%d reason=%s", method, path, apiStatus.Code, apiStatus.Reason)
+	}
+	return fmt.Errorf("%s %s: %w", method, path, err)
 }

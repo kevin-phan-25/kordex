@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -62,6 +65,9 @@ func run(logger *slog.Logger) error {
 	}
 	if err != nil {
 		return fmt.Errorf("Kubernetes client configuration unavailable")
+	}
+	cfg.WrapTransport = func(next http.RoundTripper) http.RoundTripper {
+		return kubernetesErrorRoundTripper{next: next, logger: logger}
 	}
 	cfg.Timeout = 20 * time.Second
 	cfg.QPS = 5
@@ -145,7 +151,7 @@ func run(logger *slog.Logger) error {
 		if path == "" {
 			return fmt.Errorf("KORDEX_STATE_SECRET_FILE required")
 		}
-		durable = state.ProjectedSecretStore{Client: kube, Namespace: namespace, Name: name, Path: path}
+		durable = &state.ProjectedSecretStore{Client: kube, Namespace: namespace, Name: name, Path: path}
 	}
 	collector := inventory.Collector{Client: kube, Metadata: metadata, Namespace: namespace, Logger: logger}
 	worker := &runner.Runner{Client: remote, Store: durable, Collector: collector, EnrollmentToken: enrollment, Logger: logger}
@@ -233,6 +239,44 @@ func run(logger *slog.Logger) error {
 	default:
 	}
 	return nil
+}
+
+// kubernetesErrorRoundTripper logs enough context to correlate a rejected
+// Kubernetes API request without logging request or response bodies. The
+// server's Audit-Id is the correlation identity for the API-side record.
+type kubernetesErrorRoundTripper struct {
+	next   http.RoundTripper
+	logger *slog.Logger
+}
+
+func (t kubernetesErrorRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
+	response, err := t.next.RoundTrip(request)
+	if err != nil || response == nil || response.StatusCode < http.StatusBadRequest || response.Body == nil {
+		return response, err
+	}
+	const maxStatusBody = 16 << 10
+	prefix, _ := io.ReadAll(io.LimitReader(response.Body, maxStatusBody))
+	response.Body = io.NopCloser(io.MultiReader(bytes.NewReader(prefix), response.Body))
+	var status metav1.Status
+	if json.Unmarshal(prefix, &status) != nil {
+		status.Reason = metav1.StatusReasonUnknown
+	} else if status.Reason == "" && response.StatusCode == http.StatusUnprocessableEntity {
+		// Kubernetes maps generic JSON Patch failures to HTTP 422 even when its
+		// response omits the Status.reason field.
+		status.Reason = metav1.StatusReasonInvalid
+	}
+	path := "unknown"
+	method := "unknown"
+	if request.URL != nil {
+		path = request.URL.EscapedPath()
+	}
+	if request.Method != "" {
+		method = request.Method
+	}
+	if t.logger != nil {
+		t.logger.Warn("Kubernetes API request rejected", "method", method, "path", path, "status", response.StatusCode, "reason", status.Reason, "audit_id", response.Header.Get("Audit-Id"))
+	}
+	return response, err
 }
 
 func configuredMTLSEnabled(enabled, clientCert, clientKey, serverCA, serverName, legacyCA string) (bool, error) {

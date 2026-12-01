@@ -718,9 +718,20 @@ func (e *AnsibleJobExecutor) job(request AnsibleJobRequest, name string) *batchv
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: labelsForJob, Annotations: annotations},
 				Spec: corev1.PodSpec{
-					HostNetwork:                   false,
-					HostPID:                       false,
-					HostIPC:                       false,
+					HostNetwork: false,
+					HostPID:     false,
+					HostIPC:     false,
+					// The executor uses a bounded EmptyDir workspace. Keep that
+					// infrastructure pod off the host whose workloads and storage
+					// are being checked, or Preflight will correctly treat the pod's
+					// own local workspace as data on the maintenance target.
+					Affinity: &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
+						RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+							NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchFields: []corev1.NodeSelectorRequirement{{
+								Key: "metadata.name", Operator: corev1.NodeSelectorOpNotIn, Values: []string{request.NodeName},
+							}}}},
+						},
+					}},
 					ShareProcessNamespace:         boolptr(false),
 					EnableServiceLinks:            boolptr(false),
 					DNSPolicy:                     corev1.DNSClusterFirst,

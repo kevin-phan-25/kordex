@@ -198,7 +198,7 @@ func TestProjectedSecretStoreLoadsProjectedFileAndPatchesWithoutSecretRead(t *te
 		ObjectMeta: metav1.ObjectMeta{Name: "identity", Namespace: "test"},
 		Data:       map[string][]byte{"state.json": stateJSON},
 	})
-	store := ProjectedSecretStore{Client: kube, Namespace: "test", Name: "identity", Path: projectedPath}
+	store := &ProjectedSecretStore{Client: kube, Namespace: "test", Name: "identity", Path: projectedPath}
 	loaded, err := store.Load(ctx)
 	if err != nil || loaded.Version != original.Version || string(loaded.PrivateKey) != string(key) {
 		t.Fatalf("projected identity failed to load: state=%+v err=%v", loaded, err)
@@ -230,11 +230,87 @@ func TestProjectedSecretStoreLoadsProjectedFileAndPatchesWithoutSecretRead(t *te
 	}
 }
 
+func TestProjectedSecretStoreRetainsSuccessfulCASStateAcrossProjectionLag(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	versioned := filepath.Join(dir, "..2026_12_01_00_00_00.000000001")
+	if err := os.Mkdir(versioned, 0755); err != nil {
+		t.Fatal(err)
+	}
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := State{ClusterID: "11111111-1111-4111-8111-111111111111", ClusterUID: "uid", PrivateKey: key, Version: 41}
+	originalJSON, err := json.Marshal(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	versionedFile := filepath.Join(versioned, "state.json")
+	if err = os.WriteFile(versionedFile, originalJSON, 0400); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Symlink(filepath.Base(versioned), filepath.Join(dir, "..data")); err != nil {
+		t.Fatal(err)
+	}
+	projectedPath := filepath.Join(dir, "state.json")
+	if err = os.Symlink(filepath.Join("..data", "state.json"), projectedPath); err != nil {
+		t.Fatal(err)
+	}
+	kube := fake.NewClientset(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "identity", Namespace: "test"},
+		Data:       map[string][]byte{"state.json": originalJSON},
+	})
+	store := &ProjectedSecretStore{Client: kube, Namespace: "test", Name: "identity", Path: projectedPath}
+	loaded, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded.Version++
+	if err = store.Save(ctx, &loaded); err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Revision != "v1:"+base64.StdEncoding.EncodeToString(mustMarshalState(t, loaded)) {
+		t.Fatal("successful compare-and-swap did not advance the in-memory revision")
+	}
+
+	// Kubernetes updates projected Secret volumes asynchronously. Recreate the
+	// previous projection after the successful API write to model that window.
+	if err = os.Chmod(versionedFile, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(versionedFile, originalJSON, 0400); err != nil {
+		t.Fatal(err)
+	}
+	loaded.PrivateKey[0] ^= 0xff
+	reloaded, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Version != original.Version+1 || reloaded.Revision != loaded.Revision || string(reloaded.PrivateKey) != string(key) {
+		t.Fatal("projected-file propagation lag replaced the last CAS-confirmed state")
+	}
+	for _, action := range kube.Actions() {
+		if action.GetVerb() == "get" && action.GetResource().Resource == "secrets" {
+			t.Fatal("projection-lag recovery read a Kubernetes Secret through the API")
+		}
+	}
+}
+
+func mustMarshalState(t *testing.T, s State) []byte {
+	t.Helper()
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
 func TestProjectedSecretStoreFailsClosedWhenCASSeedIsMissing(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	kube := fake.NewClientset(&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "identity", Namespace: "test"}})
-	store := ProjectedSecretStore{Client: kube, Namespace: "test", Name: "identity", Path: filepath.Join(dir, "state.json")}
+	store := &ProjectedSecretStore{Client: kube, Namespace: "test", Name: "identity", Path: filepath.Join(dir, "state.json")}
 	state, err := store.Load(ctx)
 	if err != nil || state.Revision != "absent" {
 		t.Fatalf("empty projected Secret was not treated as a new identity: state=%+v err=%v", state, err)
@@ -275,7 +351,7 @@ func TestProjectedSecretStoreInitialCASRejectsStaleEmptyProjection(t *testing.T)
 		ObjectMeta: metav1.ObjectMeta{Name: "identity", Namespace: "test"},
 		Data:       map[string][]byte{"state.json": []byte(`{}`)},
 	})
-	store := ProjectedSecretStore{Client: kube, Namespace: "test", Name: "identity", Path: projectedPath}
+	store := &ProjectedSecretStore{Client: kube, Namespace: "test", Name: "identity", Path: projectedPath}
 	first, err := store.Load(ctx)
 	if err != nil || first.Revision != "v1:e30=" {
 		t.Fatalf("CAS seed did not load as the exact empty-state revision: state=%+v err=%v", first, err)

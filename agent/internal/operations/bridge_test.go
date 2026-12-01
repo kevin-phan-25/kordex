@@ -14,6 +14,7 @@ import (
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
@@ -176,5 +177,18 @@ func TestDurableDeliveryAcknowledgementAndDisconnect(t *testing.T) {
 	mu.Unlock()
 	if err = restarted.Sync(ctx, agentPrivate); err == nil {
 		t.Fatal("operation payload conflict was accepted")
+	}
+}
+
+func TestKubeRequestErrorIncludesEndpointAndStatusWithoutRequestData(t *testing.T) {
+	err := kubeRequestError("PATCH", "/apis/operations.kordex.local/v1alpha1/namespaces/kordex-system/nodemaintenances/op-test", apierrors.NewBadRequest("sensitive request body"))
+	message := err.Error()
+	for _, want := range []string{"PATCH /apis/operations.kordex.local/v1alpha1/namespaces/kordex-system/nodemaintenances/op-test", "status=400", "reason=BadRequest"} {
+		if !strings.Contains(message, want) {
+			t.Errorf("error %q does not contain %q", message, want)
+		}
+	}
+	if strings.Contains(message, "sensitive request body") {
+		t.Fatalf("request body leaked into diagnostic: %q", message)
 	}
 }
