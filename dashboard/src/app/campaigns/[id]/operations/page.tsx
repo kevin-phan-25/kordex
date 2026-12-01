@@ -7,6 +7,7 @@ import {api} from '../../../../lib/api'
 import {publicBrand,requireSession} from '../../../../lib/auth'
 import type {Campaign,Operation,Page} from '../../../../lib/types'
 import {date,relative,shortID} from '../../../../lib/format'
+import {explainBlockerCode} from '../../../../lib/safety-visibility'
 
 export const dynamic='force-dynamic'
 
@@ -93,7 +94,7 @@ export default async function Operations({params,searchParams}:{params:Promise<{
             <td>{clusterNames.get(operation.clusterId)??shortID(operation.clusterId)}</td>
             <td><Status value={operation.phase}/><div className={`status ${operation.evidence?.agentConnected?'green':'amber'}`} style={{marginTop:6}}>{operation.evidence?.agentConnected?'Agent connected':'Agent evidence stale'}</div></td>
             <td>
-              {['Blocked','RecoveryRequired'].includes(operation.phase)?<div className="operation-block-reason">{operation.status?.reason??'Waiting for operator recovery evidence'}</div>:operation.status?.reason??'Waiting for agent report'}
+              {['Blocked','RecoveryRequired'].includes(operation.phase)?<div className="operation-block-reason"><div>{operation.status?.reason??'Waiting for operator recovery evidence'}</div>{operation.status?.reason&&<div style={{fontWeight:400,marginTop:2}}>{explainBlockerCode(operation.status.reason)}</div>}</div>:operation.status?.reason??'Waiting for agent report'}
               <div className="secondary-cell">
                 {operation.status?.events.length?<>Last phase evidence {relative(operation.status.events.at(-1)?.time)} · {date(operation.status.events.at(-1)?.time)}</>:'No phase evidence reported'}
                 <div>Inventory {operation.evidence?.inventoryFresh?'fresh':'stale'} · observed {relative(operation.evidence?.inventoryObservedAt)}</div>

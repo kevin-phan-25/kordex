@@ -31,5 +31,17 @@ export type CampaignEvent={id:number;revision:number;actor:string;kind:string;de
 export type Policy={name:string;uid:string;generation:number}
 export type ErrorResult={error:string}
 export type Membership={subject:string;role:Role}
+export type EnrollmentToken={token:string;expiresAt:string;clusterId:string}
+export type StorageSystemEvidence={system:string;state:'Observed'|'NotInstalled'|'Unknown';reasonCode?:string;source:string;summary:string;resources:string[];pods:string[]}
+export type WorkloadInventorySummary={deployments:number;degradedDeployments:number;statefulSets:number;daemonSets:number;pods:number;unhealthyPods:number;podDisruptionBudgets:number;zeroDisruptionPdbs:number;persistentVolumes:number;localPersistentVolumes:number;persistentVolumeClaims:number;hostNetworkPods:number;hostPathPods:number;nodesWithBlockers:number}
+export type WorkloadControllerEvidence={kind:'Deployment'|'StatefulSet'|'DaemonSet';namespace:string;name:string;replicas:number;readyReplicas:number;availableReplicas:number;healthy:boolean;nodes:string[];podCount:number;pdbNames:string[];hasRequiredNodeAffinity:boolean;hasPreferredNodeAffinity:boolean;hasPodAntiAffinity:boolean;hasRequiredAntiAffinity:boolean;hasHostNetwork:boolean;hasHostPath:boolean;hasPvc:boolean;hasLocalPv:boolean;nodeSelectorSummary?:string;affinitySummary?:string;tolerations:string[];blockers:string[]}
+export type PDBEvidence={namespace:string;name:string;minAvailable?:string;maxUnavailable?:string;currentHealthy:number;desiredHealthy:number;expectedPods:number;disruptionsAllowed:number;selectorSummary:string;blocking:boolean}
+export type PersistentVolumeEvidence={name:string;storageClass?:string;phase:string;volumeType:string;local:boolean;provisioner?:string;claimRef?:string;nodeAffinitySummary?:string;matchedNodes:string[];placementKnown:boolean}
+export type PersistentVolumeClaimEvidence={namespace:string;name:string;phase:string;storageClass?:string;volumeName?:string;local:boolean;mountedByPods:string[];nodes:string[]}
+export type NodePodEvidence={namespace:string;name:string;ownerKind:string;ownerName?:string;phase:string;ready:boolean;hostNetwork:boolean;hostPathVolumes:string[];pvcNames:string[];emptyDirOrEphemeral:boolean;requiredNodeAffinity?:string;podAntiAffinity?:string;nodeSelector?:string;tolerations:string[];matchingPdbs:string[];minPdbDisruptions?:number;eligibleDestinations:string[];blockers:string[]}
+export type SafetyBlockerEvidence={code:string;category:string;resource?:string;explanation:string}
+export type NodeSafetyEvidence={nodeName:string;nodeUid:string;controlPlane:boolean;statelessOptIn:boolean;ready:boolean;unschedulable:boolean;podCount:number;localPvNames:string[];eligibleDestinationNodes:string[];pods:NodePodEvidence[];blockers:SafetyBlockerEvidence[]}
+export type ClusterWorkloadInventory={observedAt:string;state:'Observed'|'Partial'|'Unknown';reasonCode?:string;summary:WorkloadInventorySummary;storageSystems:{rookCeph:StorageSystemEvidence;longhorn:StorageSystemEvidence};workloads:WorkloadControllerEvidence[];podDisruptionBudgets:PDBEvidence[];persistentVolumes:PersistentVolumeEvidence[];persistentVolumeClaims:PersistentVolumeClaimEvidence[];nodes:NodeSafetyEvidence[]}
+export type WorkloadInventorySnapshot={observedAt:string|null;fresh:boolean;inventory?:ClusterWorkloadInventory}
 
 export type Page<T>={items:T[];limit:number;offset:number}

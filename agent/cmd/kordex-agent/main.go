@@ -154,6 +154,7 @@ func run(logger *slog.Logger) error {
 		if err != nil {
 			return err
 		}
+		collector.Dynamic = dynamicClient
 		collector.PolicyReader = dynamicClient.Resource(inventory.MaintenancePoliciesGVR).Namespace(namespace)
 		collector.OperatorLease = kube.CoordinationV1().Leases(namespace)
 		worker.Collector = collector
