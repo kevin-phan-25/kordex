@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: kordex-replay-registry
+  labels:
+    app.kubernetes.io/name: kordex-replay-registry
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: kordex-replay-registry
+  ports:
+    - name: https
+      port: 8443
+      targetPort: https
+      protocol: TCP

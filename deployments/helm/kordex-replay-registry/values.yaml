@@ -1,0 +1,45 @@
+image:
+  repository: kordex/replay-registry
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+replicas: 2
+service:
+  port: 8443
+  probePort: 8081
+config:
+  registryIdentity: ""
+  namespace: production
+  enableConformanceNamespaces: false
+  allowedClientSubjects: []
+  requireRecoveryFloor: false
+secrets:
+  databaseUrlSecretName: ""
+  databaseUrlKey: database-url
+  signingKeySecretName: ""
+  signingKeyKey: replay-registry.key.pem
+  tlsSecretName: ""
+  clientCASecretName: ""
+  clientCAKey: ca.crt
+  authTokenSecretName: ""
+  authTokenKey: bearer.token
+  recoveryFloorConfigMapName: ""
+  recoveryFloorKey: recovery-floors.json
+networkPolicy:
+  allowedIngressCIDRs: []
+  postgresCIDRs: []
+  postgresPort: 5432
+  dnsNamespaceSelector:
+    kubernetes.io/metadata.name: kube-system
+  dnsPodSelector:
+    k8s-app: kube-dns
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
