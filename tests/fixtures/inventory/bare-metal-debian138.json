@@ -1,0 +1,151 @@
+{
+  "schemaVersion": 1,
+  "inventoryId": "bm-lab-debian138-01",
+  "environmentType": "bare-metal",
+  "provisioningMode": "existing-hosts",
+  "disposable": true,
+  "cluster": {
+    "clusterId": "bm-k3s-debian138-01",
+    "kubernetesDistribution": "k3s",
+    "kubernetesVersion": "v1.36.6+k3s1",
+    "controlPlaneEndpoint": "https://10.40.10.10:6443",
+    "podCidr": "10.42.0.0/16",
+    "serviceCidr": "10.43.0.0/16"
+  },
+  "connectivity": {
+    "airGapped": false,
+    "requiresPublicInternet": false,
+    "privateRegistryEndpoint": "https://registry.dc1.internal:5000",
+    "packageMirrorEndpoints": [
+      "https://apt-mirror.dc1.internal/debian"
+    ],
+    "dnsServers": [
+      "10.40.0.53"
+    ],
+    "bastionHost": null
+  },
+  "artifactSources": {
+    "ociRegistry": "registry.dc1.internal:5000",
+    "k3sVersion": "v1.36.6+k3s1",
+    "osPackageMirrorUrl": "https://apt-mirror.dc1.internal/debian",
+    "offlineBundlePath": "/var/lib/kordex/offline-bundle",
+    "digestPinned": true
+  },
+  "evidenceCollection": {
+    "outputDirectory": "/var/lib/kordex/m3-evidence/bm-debian138",
+    "collectorIdentity": "kiqt-collector-dc1",
+    "corroborationMode": "host-and-cluster",
+    "trustStateEndpoint": "https://trust-state.dc1.internal:8443",
+    "replayRegistryEndpoint": "https://replay-registry.dc1.internal:8443/v1/replay-registry"
+  },
+  "hosts": [
+    {
+      "hostId": "bm-dc1-cp-01",
+      "hostname": "bm-cp-01.dc1.internal",
+      "machineId": "11111111111111111111111111111101",
+      "clusterRole": "control-plane",
+      "maintenanceRole": "control-plane-pinned",
+      "site": {
+        "siteId": "dc1-rack-a",
+        "region": "us-east-dc1",
+        "availabilityZone": "hall-a",
+        "failureDomain": "rack-a01",
+        "rack": "a01"
+      },
+      "operatingSystem": {
+        "family": "debian",
+        "distribution": "Debian GNU/Linux 13 (trixie)",
+        "exactVersion": "13.8",
+        "kernelVersion": "6.12.57+deb13-amd64",
+        "licenseVerification": "debian-free"
+      },
+      "architecture": "amd64",
+      "network": {
+        "managementAddress": "10.40.10.10",
+        "sshPort": 22,
+        "sshUser": "kordex-maint",
+        "hasPublicIp": false,
+        "interfaceName": "eno1"
+      },
+      "storage": {
+        "rootDevice": "/dev/nvme0n1p2",
+        "rootFilesystem": "ext4",
+        "dataVolumes": ["/dev/nvme1n1"],
+        "snapshotCapable": true,
+        "backupDomain": "dc1-san-primary"
+      }
+    },
+    {
+      "hostId": "bm-dc1-wk-01",
+      "hostname": "bm-wk-01.dc1.internal",
+      "machineId": "11111111111111111111111111111102",
+      "clusterRole": "worker",
+      "maintenanceRole": "maintenance-target",
+      "site": {
+        "siteId": "dc1-rack-a",
+        "region": "us-east-dc1",
+        "availabilityZone": "hall-a",
+        "failureDomain": "rack-a02",
+        "rack": "a02"
+      },
+      "operatingSystem": {
+        "family": "debian",
+        "distribution": "Debian GNU/Linux 13 (trixie)",
+        "exactVersion": "13.8",
+        "kernelVersion": "6.12.57+deb13-amd64",
+        "licenseVerification": "debian-free"
+      },
+      "architecture": "amd64",
+      "network": {
+        "managementAddress": "10.40.10.11",
+        "sshPort": 22,
+        "sshUser": "kordex-maint",
+        "hasPublicIp": false,
+        "interfaceName": "eno1"
+      },
+      "storage": {
+        "rootDevice": "/dev/nvme0n1p2",
+        "rootFilesystem": "ext4",
+        "dataVolumes": ["/dev/nvme1n1"],
+        "snapshotCapable": true,
+        "backupDomain": "dc1-san-primary"
+      }
+    },
+    {
+      "hostId": "bm-dc1-wk-02",
+      "hostname": "bm-wk-02.dc1.internal",
+      "machineId": "11111111111111111111111111111103",
+      "clusterRole": "worker",
+      "maintenanceRole": "maintenance-peer",
+      "site": {
+        "siteId": "dc1-rack-b",
+        "region": "us-east-dc1",
+        "availabilityZone": "hall-b",
+        "failureDomain": "rack-b01",
+        "rack": "b01"
+      },
+      "operatingSystem": {
+        "family": "debian",
+        "distribution": "Debian GNU/Linux 13 (trixie)",
+        "exactVersion": "13.8",
+        "kernelVersion": "6.12.57+deb13-amd64",
+        "licenseVerification": "debian-free"
+      },
+      "architecture": "amd64",
+      "network": {
+        "managementAddress": "10.40.10.12",
+        "sshPort": 22,
+        "sshUser": "kordex-maint",
+        "hasPublicIp": false,
+        "interfaceName": "eno1"
+      },
+      "storage": {
+        "rootDevice": "/dev/nvme0n1p2",
+        "rootFilesystem": "ext4",
+        "dataVolumes": ["/dev/nvme1n1"],
+        "snapshotCapable": true,
+        "backupDomain": "dc1-san-secondary"
+      }
+    }
+  ]
+}

@@ -1,0 +1,166 @@
+{
+  "schemaVersion": 1,
+  "inventoryId": "gcp-disposable-lab-rhel98-01",
+  "environmentType": "gcp",
+  "provisioningMode": "disposable-lab",
+  "disposable": true,
+  "cluster": {
+    "clusterId": "kiqt-gcp-k3s-rhel98",
+    "kubernetesDistribution": "k3s",
+    "kubernetesVersion": "v1.36.6+k3s1",
+    "controlPlaneEndpoint": "https://10.142.0.10:6443",
+    "podCidr": "10.42.0.0/16",
+    "serviceCidr": "10.43.0.0/16"
+  },
+  "connectivity": {
+    "airGapped": false,
+    "requiresPublicInternet": false,
+    "privateRegistryEndpoint": "https://registry.kiqt.internal:5000",
+    "packageMirrorEndpoints": [
+      "https://mirror.kiqt.internal/rhel9-8"
+    ],
+    "dnsServers": [
+      "10.142.0.2"
+    ],
+    "bastionHost": "iap-tunnel-disposable-lab"
+  },
+  "artifactSources": {
+    "ociRegistry": "registry.kiqt.internal:5000",
+    "k3sVersion": "v1.36.6+k3s1",
+    "osPackageMirrorUrl": "https://mirror.kiqt.internal/rhel9-8",
+    "offlineBundlePath": "/var/lib/kordex/offline-bundle",
+    "digestPinned": true
+  },
+  "evidenceCollection": {
+    "outputDirectory": "/var/lib/kordex/m3-evidence/gcp-rhel98",
+    "collectorIdentity": "kiqt-collector-gcp-lab",
+    "corroborationMode": "provider-adapter",
+    "trustStateEndpoint": "https://trust-state.kiqt.internal:8443",
+    "replayRegistryEndpoint": "https://replay-registry.kiqt.internal:8443/v1/replay-registry"
+  },
+  "providerMetadata": {
+    "provider": "gcp",
+    "projectId": "kordex-fleet-platform-515416",
+    "region": "us-east1",
+    "zone": "us-east1-b",
+    "disposableLabel": "kordex-disposable=qualification",
+    "sourceImage": "projects/rhel-cloud/global/images/rhel-9-8-eus-v20261113",
+    "sourceImageId": "1956089454365693535"
+  },
+  "hosts": [
+    {
+      "hostId": "gcp-lab-cp-01",
+      "hostname": "kordex-lab-cp-01",
+      "machineId": null,
+      "clusterRole": "control-plane",
+      "maintenanceRole": "control-plane-pinned",
+      "site": {
+        "siteId": "gcp-us-east1-b",
+        "region": "us-east1",
+        "availabilityZone": "us-east1-b",
+        "failureDomain": "us-east1-b-cp"
+      },
+      "operatingSystem": {
+        "family": "rhel",
+        "distribution": "Red Hat Enterprise Linux 9.8 (Plow)",
+        "exactVersion": "9.8",
+        "kernelVersion": "5.14.0-570.el9.x86_64",
+        "licenseVerification": "rhel-payg-eus"
+      },
+      "architecture": "amd64",
+      "network": {
+        "managementAddress": "10.142.0.10",
+        "sshPort": 22,
+        "sshUser": "kordex-maint",
+        "hasPublicIp": false,
+        "interfaceName": "ens4"
+      },
+      "storage": {
+        "rootDevice": "/dev/sda2",
+        "rootFilesystem": "xfs",
+        "dataVolumes": [],
+        "snapshotCapable": true,
+        "backupDomain": "gcp-us-east1-pd"
+      },
+      "providerMetadata": {
+        "gcpInstanceName": "kordex-lab-cp-01"
+      }
+    },
+    {
+      "hostId": "gcp-lab-wk-01",
+      "hostname": "kordex-lab-wk-01",
+      "machineId": null,
+      "clusterRole": "worker",
+      "maintenanceRole": "maintenance-target",
+      "site": {
+        "siteId": "gcp-us-east1-b",
+        "region": "us-east1",
+        "availabilityZone": "us-east1-b",
+        "failureDomain": "us-east1-b-wk1"
+      },
+      "operatingSystem": {
+        "family": "rhel",
+        "distribution": "Red Hat Enterprise Linux 9.8 (Plow)",
+        "exactVersion": "9.8",
+        "kernelVersion": "5.14.0-570.el9.x86_64",
+        "licenseVerification": "rhel-payg-eus"
+      },
+      "architecture": "amd64",
+      "network": {
+        "managementAddress": "10.142.0.11",
+        "sshPort": 22,
+        "sshUser": "kordex-maint",
+        "hasPublicIp": false,
+        "interfaceName": "ens4"
+      },
+      "storage": {
+        "rootDevice": "/dev/sda2",
+        "rootFilesystem": "xfs",
+        "dataVolumes": [],
+        "snapshotCapable": true,
+        "backupDomain": "gcp-us-east1-pd"
+      },
+      "providerMetadata": {
+        "gcpInstanceName": "kordex-lab-wk-01"
+      }
+    },
+    {
+      "hostId": "gcp-lab-wk-02",
+      "hostname": "kordex-lab-wk-02",
+      "machineId": null,
+      "clusterRole": "worker",
+      "maintenanceRole": "maintenance-peer",
+      "site": {
+        "siteId": "gcp-us-east1-b",
+        "region": "us-east1",
+        "availabilityZone": "us-east1-b",
+        "failureDomain": "us-east1-b-wk2"
+      },
+      "operatingSystem": {
+        "family": "rhel",
+        "distribution": "Red Hat Enterprise Linux 9.8 (Plow)",
+        "exactVersion": "9.8",
+        "kernelVersion": "5.14.0-570.el9.x86_64",
+        "licenseVerification": "rhel-payg-eus"
+      },
+      "architecture": "amd64",
+      "network": {
+        "managementAddress": "10.142.0.12",
+        "sshPort": 22,
+        "sshUser": "kordex-maint",
+        "hasPublicIp": false,
+        "interfaceName": "ens4"
+      },
+      "storage": {
+        "rootDevice": "/dev/sda2",
+        "rootFilesystem": "xfs",
+        "dataVolumes": [],
+        "snapshotCapable": true,
+        "backupDomain": "gcp-us-east1-pd"
+      },
+      "providerMetadata": {
+        "gcpInstanceName": "kordex-lab-wk-02"
+      }
+    }
+  ]
+}
