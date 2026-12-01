@@ -43,6 +43,8 @@ PORTABLE_PYTHON_FILES = (
     REPO_ROOT / "integrations" / "m3-trust-state-adapter" / "src" / "kordex_m3_trust_state_adapter" / "entrypoint.py",
     REPO_ROOT / "integrations" / "m3-replay-registry-adapter" / "src" / "kordex_m3_replay_registry_adapter" / "client.py",
     REPO_ROOT / "scripts" / "m3_host_inventory.py",
+    REPO_ROOT / "scripts" / "m3_bounded_fault_harness.py",
+    REPO_ROOT / "scripts" / "verify_m3_airgap_runtime.py",
     REPO_ROOT / "scripts" / "m3_customer_trust.py",
     REPO_ROOT / "scripts" / "m3_trust_state.py",
     REPO_ROOT / "scripts" / "m3_trust_state_conformance.py",
