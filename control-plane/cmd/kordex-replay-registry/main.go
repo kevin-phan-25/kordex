@@ -55,13 +55,16 @@ func run() error {
 		clientCAFile            = flag.String("client-ca-file", "", "Client CA PEM bundle enabling mTLS verification")
 		allowedClientSubjects   = flag.String("allowed-client-subjects", "", "Comma-separated allowed mTLS client CN/URI SAN values")
 		allowedSubjectsJSON     = flag.String("allowed-client-subjects-json", "", "Canonical JSON array of allowed exact mTLS client subject identities")
-		authzPolicyFile         = flag.String("authorization-policy-file", "", "Optional JSON file mapping authenticated subjects to allowed namespaces and actions")
+		authzPolicyFile         = flag.String("authorization-policy-file", "", "Required JSON file mapping authenticated subjects to allowed namespaces and actions")
 		authTokenFile           = flag.String("auth-token-file", "", "Optional protected file containing Bearer authentication token")
 		recoveryFloorFile       = flag.String("recovery-floor-file", "", "Mandatory JSON file listing external minimum recovery floors covering --namespace")
 		allowProjectedSecretKey = flag.Bool("allow-projected-secret-key", false, "Allow Kubernetes projected Secret/ConfigMap relative symlinks and 0440 read-only group mode")
 		migrateOnly             = flag.Bool("migrate-only", false, "Apply PostgreSQL migrations and exit without serving")
 	)
 	flag.Parse()
+	if !*migrateOnly && strings.TrimSpace(*authzPolicyFile) == "" {
+		return errors.New("--authorization-policy-file is mandatory")
+	}
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
@@ -254,6 +257,9 @@ func run() error {
 		if err := json.Unmarshal(rawPolicy, &subjectAuthz); err != nil {
 			return fmt.Errorf("parse authorization policy file: %w", err)
 		}
+	}
+	if len(subjectAuthz) == 0 {
+		return errors.New("authorization policy must contain at least one subject grant")
 	}
 
 	store, err := replayregistry.NewStore(pool, *registryIdentity, signingKey, keyFP)

@@ -10,8 +10,8 @@ It runs identically across AWS, GCP, Azure, Proxmox, VMware, bare metal, private
 
 ### 1. Mandatory Client Authentication & Per-Subject Authorization
 - **No TLS-only bypass:** `--allow-tls-only-private-network` has been completely removed. NetworkPolicy and private IPs are defense-in-depth only, never authentication substitutes.
-- **Strong caller authentication:** Every request requires verified mTLS client certificates (`--client-ca-file`) matched against an explicit allowlist (`--allowed-client-subjects-json` or `--allowed-client-subjects` or `--authorization-policy-file`) and/or a constant-time Bearer token (`--auth-token-file`, `>=16` chars). When both are configured, **both** are enforced.
-- **Namespace and operation authorization:** `--authorization-policy-file` restricts each authenticated subject to exact allowed namespaces (`production` and/or isolated `kordex-conformance-*`) and actions (`reserve-run`, `accept-run`, `lookup-run`, `resolve-operation`). Cross-namespace or disallowed-action requests fail closed with HTTP `403`.
+- **Strong caller authentication:** Every request requires verified mTLS client certificates (`--client-ca-file`) and/or a constant-time Bearer token (`--auth-token-file`, `>=16` chars). When both are configured, **both** are enforced. Authentication allowlists and private network controls do not grant action authorization.
+- **Mandatory namespace and operation authorization:** Every serving deployment must provide `--authorization-policy-file` with at least one explicit subject grant to exact allowed namespaces (`production` and/or isolated `kordex-conformance-*`) and actions (`reserve-run`, `accept-run`, `lookup-run`, `resolve-operation`). Startup fails if the file or grants are missing; cross-namespace, unlisted-subject, or disallowed-action requests fail closed with HTTP `403`.
 
 ### 2. Immutable Acceptance & Contract Correction
 - Once a reserved run transitions to `accepted`, its originally committed evidence bindings (`runNonce`, `manifestSha256`, `reviewSha256`, `trustConfigurationSha256`, `canonicalMatrixSha256`, `reservationSha256`, `acceptance_sequence`, `committed_at`) are immutable.

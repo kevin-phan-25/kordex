@@ -268,6 +268,7 @@ type RecoverySignerAuditRecord struct {
 	ProtocolVersion      string              `json:"protocolVersion"`
 	PreviousRecordSHA256 string              `json:"previousRecordSha256"`
 	RequestID            string              `json:"requestId"`
+	WitnessChallengeID   string              `json:"witnessChallengeId,omitempty"`
 	Kind                 recoverySigningKind `json:"kind"`
 	AuthorityID          string              `json:"authorityId"`
 	KeyFingerprint       string              `json:"keyFingerprint"`
@@ -417,19 +418,29 @@ func OpenRecoverySignerAuditFile(path string, signer *Ed25519RecoveryEventSigner
 			_ = file.Close()
 			return nil, nil, errors.New("recovery signer audit log contains an incomplete record")
 		}
+		if record.Kind == signWitnessReadRequest || record.Kind == signWitnessAdvance {
+			if !sha256Re.MatchString(record.WitnessChallengeID) {
+				_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+				_ = file.Close()
+				return nil, nil, errors.New("recovery signer audit log is missing an authenticated witness challenge identity")
+			}
+		} else if record.WitnessChallengeID != "" {
+			_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+			_ = file.Close()
+			return nil, nil, errors.New("recovery signer audit log has an unexpected witness challenge identity")
+		}
 		if _, err := time.Parse(time.RFC3339Nano, record.SignedAt); err != nil {
 			_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
 			_ = file.Close()
 			return nil, nil, errors.New("recovery signer audit log contains an invalid timestamp")
 		}
 		if record.Kind == signWitnessReadRequest || record.Kind == signWitnessAdvance {
-			key := string(record.Kind) + "\x00" + record.RequestID
-			if _, replayed := witnessRequestIDs[key]; replayed {
+			if _, replayed := witnessRequestIDs[record.WitnessChallengeID]; replayed {
 				_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
 				_ = file.Close()
-				return nil, nil, errors.New("recovery signer audit log contains a replayed witness request")
+				return nil, nil, errors.New("recovery signer audit log contains a replayed witness challenge")
 			}
-			witnessRequestIDs[key] = struct{}{}
+			witnessRequestIDs[record.WitnessChallengeID] = struct{}{}
 		}
 		headDigest = SHA256Hex(append(append([]byte(nil), line...), '\n'))
 		if record.Kind == signRecoveryEvent && record.Sequence > 0 {
@@ -486,10 +497,14 @@ func OpenRecoverySignerAuditFile(path string, signer *Ed25519RecoveryEventSigner
 			}
 		}
 		if record.Kind == signWitnessReadRequest || record.Kind == signWitnessAdvance {
-			requestKey := string(record.Kind) + "\x00" + record.RequestID
-			if _, replayed := witnessRequestIDs[requestKey]; replayed {
-				return errors.New("recovery signer rejected a replayed witness request")
+			if !sha256Re.MatchString(record.WitnessChallengeID) {
+				return errors.New("recovery signer rejected a witness request without a challenge identity")
 			}
+			if _, replayed := witnessRequestIDs[record.WitnessChallengeID]; replayed {
+				return errors.New("recovery signer rejected a replayed witness challenge")
+			}
+		} else if record.WitnessChallengeID != "" {
+			return errors.New("recovery signer rejected an unexpected witness challenge identity")
 		}
 		record.PreviousRecordSHA256 = headDigest
 		record.RecordSignature = ""
@@ -514,7 +529,7 @@ func OpenRecoverySignerAuditFile(path string, signer *Ed25519RecoveryEventSigner
 		}
 		headDigest = SHA256Hex(encoded)
 		if record.Kind == signWitnessReadRequest || record.Kind == signWitnessAdvance {
-			witnessRequestIDs[string(record.Kind)+"\x00"+record.RequestID] = struct{}{}
+			witnessRequestIDs[record.WitnessChallengeID] = struct{}{}
 		}
 		if record.Kind == signRecoveryEvent && record.Sequence > 0 {
 			operationKey := record.CustomerID + "\x00" + record.Namespace + "\x00" + record.OperationID
@@ -843,7 +858,8 @@ func (h *RecoverySignerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 	now := h.cfg.Now().UTC()
 	record := RecoverySignerAuditRecord{ProtocolVersion: recoverySignerProtocol, RequestID: request.RequestID, Kind: request.Kind,
 		AuthorityID: h.cfg.AuthorityID, KeyFingerprint: h.cfg.KeyFingerprint, CustomerID: meta.customerID, Namespace: meta.namespace,
-		OperationID: meta.operationID, Sequence: meta.sequence, PayloadSHA256: SHA256Hex(payload), ClientSubject: subject, SignedAt: now.Format(time.RFC3339Nano)}
+		OperationID: meta.operationID, Sequence: meta.sequence, PayloadSHA256: SHA256Hex(payload), ClientSubject: subject,
+		WitnessChallengeID: meta.witnessChallengeID, SignedAt: now.Format(time.RFC3339Nano)}
 	if err := h.cfg.Audit(record); err != nil {
 		http.Error(w, "recovery signing audit persistence failed", http.StatusServiceUnavailable)
 		return
@@ -864,6 +880,7 @@ func (h *RecoverySignerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 
 type recoverySigningMetadata struct {
 	customerID, namespace, operationID string
+	witnessChallengeID                 string
 	sequence                           int64
 }
 
@@ -877,7 +894,7 @@ func (h *RecoverySignerHandler) validatePayload(kind recoverySigningKind, payloa
 		if err := h.validateNewEvent(event); err != nil {
 			return recoverySigningMetadata{}, err
 		}
-		return recoverySigningMetadata{event.CustomerID, event.Namespace, event.OperationID, event.Sequence}, nil
+		return recoverySigningMetadata{customerID: event.CustomerID, namespace: event.Namespace, operationID: event.OperationID, sequence: event.Sequence}, nil
 	case signWitnessReadRequest:
 		var request WitnessReadRequest
 		if err := parseCanonicalSigningPayload(payload, &request); err != nil {
@@ -888,7 +905,8 @@ func (h *RecoverySignerHandler) validatePayload(kind recoverySigningKind, payloa
 			request.CustomerID != h.cfg.CustomerID || !h.namespaceAllowed(request.Namespace) || !validWitnessChallenge(request.RequestID, request.IssuedAt, h.cfg.Now()) {
 			return recoverySigningMetadata{}, errors.New("witness read request is outside the authorized signing scope")
 		}
-		return recoverySigningMetadata{request.CustomerID, request.Namespace, request.RequestID, -1}, nil
+		return recoverySigningMetadata{customerID: request.CustomerID, namespace: request.Namespace, operationID: request.RequestID,
+			witnessChallengeID: request.RequestID, sequence: -1}, nil
 	case signWitnessAdvance:
 		var request WitnessAdvanceRequest
 		if err := parseCanonicalSigningPayload(payload, &request); err != nil {
@@ -922,7 +940,8 @@ func (h *RecoverySignerHandler) validatePayload(kind recoverySigningKind, payloa
 			event.OperationSHA256 != checkpoint.OperationSHA256 {
 			return recoverySigningMetadata{}, errors.New("witness advance checkpoint does not match authorized recovery event")
 		}
-		return recoverySigningMetadata{checkpoint.CustomerID, checkpoint.Namespace, checkpoint.OperationID, checkpoint.Sequence}, nil
+		return recoverySigningMetadata{customerID: checkpoint.CustomerID, namespace: checkpoint.Namespace, operationID: checkpoint.OperationID,
+			witnessChallengeID: checkpoint.RequestID, sequence: checkpoint.Sequence}, nil
 	default:
 		return recoverySigningMetadata{}, errors.New("unsupported recovery signing operation")
 	}

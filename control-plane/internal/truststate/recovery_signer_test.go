@@ -209,6 +209,10 @@ func TestRecoverySignerAllowsAuthenticatedHistoricalEventsOnlyForFreshWitnessCha
 			if _, err := handler.validatePayload(signWitnessAdvance, encoded); err != nil {
 				t.Fatalf("authenticated historical event age %s should reconcile with fresh challenge: %v", age, err)
 			}
+			meta, err := handler.validatePayload(signWitnessAdvance, encoded)
+			if err != nil || meta.witnessChallengeID != checkpoint.RequestID {
+				t.Fatalf("audit metadata did not retain the inner checkpoint challenge: meta=%+v err=%v", meta, err)
+			}
 			if _, err := handler.validatePayload(signRecoveryEvent, payload); err == nil {
 				t.Fatalf("new event older than two minutes was accepted at age %s", age)
 			}
@@ -458,7 +462,7 @@ func TestRecoverySignerAuditDirectoryInitializationIsPrivateAndDurable(t *testin
 	payloadSHA := strings.Repeat("a", 64)
 	record := RecoverySignerAuditRecord{ProtocolVersion: recoverySignerProtocol, Kind: signWitnessReadRequest,
 		AuthorityID: "test-authority", KeyFingerprint: signer.Fingerprint(), CustomerID: "test-customer", Namespace: "prod",
-		OperationID: "read-1", Sequence: -1, PayloadSHA256: payloadSHA,
+		OperationID: "read-1", WitnessChallengeID: strings.Repeat("a", 64), Sequence: -1, PayloadSHA256: payloadSHA,
 		ClientSubject: "CN=test", SignedAt: time.Now().UTC().Format(time.RFC3339Nano)}
 	record.RequestID = SHA256Hex([]byte(string(record.Kind) + "\n" + record.AuthorityID + "\n" + record.PayloadSHA256))
 	if err := audit(record); err != nil {
@@ -527,6 +531,98 @@ func TestRecoverySignerAuditDirectoryInitializationIsPrivateAndDurable(t *testin
 		t.Fatal(err)
 	}
 	_ = fsGroupAudit
+}
+
+func TestRecoverySignerAuditDeduplicatesInnerWitnessChallengeAcrossChangedPayloads(t *testing.T) {
+	parent := t.TempDir()
+	if err := os.Chmod(parent, 0700); err != nil {
+		t.Fatal(err)
+	}
+	_, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := NewEd25519RecoveryEventSigner(privateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(parent, "signing.jsonl")
+	audit, closeAudit, err := OpenRecoverySignerAuditFile(path, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	challengeID := strings.Repeat("a", 64)
+	first := RecoverySignerAuditRecord{ProtocolVersion: recoverySignerProtocol, Kind: signWitnessAdvance,
+		AuthorityID: "test-authority", KeyFingerprint: signer.Fingerprint(), CustomerID: "test-customer", Namespace: "prod",
+		OperationID: "operation-1", WitnessChallengeID: challengeID, Sequence: 1, PayloadSHA256: strings.Repeat("1", 64),
+		ClientSubject: "CN=trust-state", SignedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+	first.RequestID = SHA256Hex([]byte(string(first.Kind) + "\n" + first.AuthorityID + "\n" + first.PayloadSHA256))
+	if err := audit(first); err != nil {
+		t.Fatalf("append first witness challenge: %v", err)
+	}
+
+	// The outer signer request ID hashes the full payload. Changing a valid
+	// envelope field changes that ID, but must not make the same inner witness
+	// challenge reusable.
+	second := first
+	second.OperationID = "operation-2"
+	second.PayloadSHA256 = strings.Repeat("2", 64)
+	second.RequestID = SHA256Hex([]byte(string(second.Kind) + "\n" + second.AuthorityID + "\n" + second.PayloadSHA256))
+	if second.RequestID == first.RequestID {
+		t.Fatal("test did not produce distinct outer request identities")
+	}
+	if err := audit(second); err == nil {
+		t.Fatal("audit sink accepted a reused inner challenge with a changed outer payload")
+	}
+	if err := closeAudit(); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted, closeRestarted, err := OpenRecoverySignerAuditFile(path, signer)
+	if err != nil {
+		t.Fatalf("reopen signer audit: %v", err)
+	}
+	defer closeRestarted()
+	if err := restarted(second); err == nil {
+		t.Fatal("restarted audit sink forgot the inner witness challenge identity")
+	}
+}
+
+func TestRecoverySignerAuditRejectsLegacyWitnessRecordWithoutChallengeBinding(t *testing.T) {
+	parent := t.TempDir()
+	if err := os.Chmod(parent, 0700); err != nil {
+		t.Fatal(err)
+	}
+	_, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := NewEd25519RecoveryEventSigner(privateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := RecoverySignerAuditRecord{ProtocolVersion: recoverySignerProtocol, PreviousRecordSHA256: EmptyDigest,
+		Kind: signWitnessAdvance, AuthorityID: "test-authority", KeyFingerprint: signer.Fingerprint(),
+		CustomerID: "test-customer", Namespace: "prod", OperationID: "operation-1", Sequence: 1,
+		PayloadSHA256: strings.Repeat("1", 64), ClientSubject: "CN=trust-state", SignedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+	record.RequestID = SHA256Hex([]byte(string(record.Kind) + "\n" + record.AuthorityID + "\n" + record.PayloadSHA256))
+	unsigned, err := CanonicalJSON(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.RecordSignature = base64.RawStdEncoding.EncodeToString(signer.sign(unsigned))
+	encoded, err := CanonicalJSON(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(parent, "legacy-audit.jsonl")
+	if err := os.WriteFile(path, append(encoded, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := OpenRecoverySignerAuditFile(path, signer); err == nil || !strings.Contains(err.Error(), "witness challenge identity") {
+		t.Fatalf("audit startup did not fail closed on legacy witness records without challenge bindings: %v", err)
+	}
 }
 
 func TestRecoverySignerProbeReadinessTracksAuditAvailabilityAndBindingExpiry(t *testing.T) {

@@ -30,6 +30,7 @@ class TestM3RecoverySignerDeployment(unittest.TestCase):
         self.assertIn("type: Recreate", deployment)
         self.assertIn("secrets.recoveryAuthorityKeySecretName", deployment)
         self.assertIn("--recovery-authority-key-file=", deployment)
+        self.assertIn('"--probe-listen=:{{ .Values.recoverySigner.probePort }}"', deployment)
         self.assertIn("persistentVolumeClaim:", deployment)
         self.assertIn("auditPersistentVolumeClaimName", deployment)
         self.assertIn("--allowed-client-subjects-json=", deployment)

@@ -860,6 +860,20 @@ class TestM3NetworkDeniedRuntimeExecution(unittest.TestCase):
             (cfg_dir / "witness-binding.json").write_bytes(binding_bytes)
             (cfg_dir / "witness-binding.sig").write_bytes(_sign(root_priv, binding_bytes))
             (cfg_dir / "floors.json").write_text(json.dumps([{"namespace": "production", "minSequence": 0}]) + "\n", encoding="utf-8")
+            (cfg_dir / "authorization-policy.json").write_text(
+                json.dumps(
+                    {
+                        "airgap-client": {
+                            "namespaces": ["production"],
+                            "actions": ["reserve-run", "accept-run", "lookup-run", "resolve-operation"],
+                        }
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                + "\n",
+                encoding="utf-8",
+            )
             (cfg_dir / "token").write_text("kordex-airgap-netnone-token-0123456789\n", encoding="utf-8")
             (cfg_dir / "db.url").write_text("postgres://kordex:airgappass@127.0.0.1:5432/kordex_airgap?sslmode=disable\n", encoding="utf-8")
             # Projected-secret compatible read-only modes (0440 for secret files, 0444 for public files).
@@ -934,6 +948,7 @@ class TestM3NetworkDeniedRuntimeExecution(unittest.TestCase):
                     "--tls-key-file=/etc/kordex/server.key",
                     "--client-ca-file=/etc/kordex/ca.crt",
                     "--allowed-client-subjects=airgap-client",
+                    "--authorization-policy-file=/etc/kordex/authorization-policy.json",
                     "--auth-token-file=/etc/kordex/token",
                     "--allow-projected-secret-key",
                 ],

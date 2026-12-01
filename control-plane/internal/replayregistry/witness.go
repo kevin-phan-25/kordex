@@ -37,25 +37,25 @@ const (
 // persisted atomically with each replay-registry state transition and mirrored
 // to the independently administered external witness.
 type ReplayCheckpointEvent struct {
-	ProtocolVersion           string `json:"protocolVersion"`
-	AuthorityID               string `json:"authorityId"`
-	AuthorityKeyFingerprint   string `json:"authorityKeyFingerprint"`
-	CustomerID                string `json:"customerId"`
-	Namespace                 string `json:"namespace"`
-	Sequence                  int64  `json:"sequence"`
-	PreviousDigest            string `json:"previousDigest"`
-	OperationID               string `json:"operationId"`
-	OperationSHA256           string `json:"operationSha256"`
-	Action                    string `json:"action"`
-	RunID                     string `json:"runId"`
-	RunNonce                  string `json:"runNonce"`
-	RegistrySequence          int64  `json:"registrySequence"`
-	ManifestSHA256            string `json:"manifestSha256"`
-	ReviewSHA256              string `json:"reviewSha256"`
-	TrustConfigurationSHA256  string `json:"trustConfigurationSha256"`
-	CanonicalMatrixSHA256     string `json:"canonicalMatrixSha256"`
-	ReservationSHA256         string `json:"reservationSha256"`
-	DecidedAt                 string `json:"decidedAt"`
+	ProtocolVersion          string `json:"protocolVersion"`
+	AuthorityID              string `json:"authorityId"`
+	AuthorityKeyFingerprint  string `json:"authorityKeyFingerprint"`
+	CustomerID               string `json:"customerId"`
+	Namespace                string `json:"namespace"`
+	Sequence                 int64  `json:"sequence"`
+	PreviousDigest           string `json:"previousDigest"`
+	OperationID              string `json:"operationId"`
+	OperationSHA256          string `json:"operationSha256"`
+	Action                   string `json:"action"`
+	RunID                    string `json:"runId"`
+	RunNonce                 string `json:"runNonce"`
+	RegistrySequence         int64  `json:"registrySequence"`
+	ManifestSHA256           string `json:"manifestSha256"`
+	ReviewSHA256             string `json:"reviewSha256"`
+	TrustConfigurationSHA256 string `json:"trustConfigurationSha256"`
+	CanonicalMatrixSHA256    string `json:"canonicalMatrixSha256"`
+	ReservationSHA256        string `json:"reservationSha256"`
+	DecidedAt                string `json:"decidedAt"`
 }
 
 // ReplayCheckpoint pairs a validated event with its exact canonical JSON bytes,
@@ -600,9 +600,11 @@ func NewReplayCheckpointAuthority(pool *pgxpool.Pool, customerID, authorityID st
 	}, nil
 }
 
-func (a *ReplayCheckpointAuthority) Fingerprint() string        { return a.fingerprint }
-func (a *ReplayCheckpointAuthority) PublicKey() ed25519.PublicKey { return append(ed25519.PublicKey(nil), a.publicKey...) }
-func (a *ReplayCheckpointAuthority) WitnessID() string          { return a.witness.WitnessID() }
+func (a *ReplayCheckpointAuthority) Fingerprint() string { return a.fingerprint }
+func (a *ReplayCheckpointAuthority) PublicKey() ed25519.PublicKey {
+	return append(ed25519.PublicKey(nil), a.publicKey...)
+}
+func (a *ReplayCheckpointAuthority) WitnessID() string { return a.witness.WitnessID() }
 
 func (a *ReplayCheckpointAuthority) checkFresh() error {
 	if a == nil || a.witness == nil {

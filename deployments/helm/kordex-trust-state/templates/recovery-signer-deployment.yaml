@@ -75,6 +75,7 @@ spec:
           command: ["/kordex-recovery-signer"]
           args:
             - "--listen=:{{ .Values.recoverySigner.port }}"
+            - "--probe-listen=:{{ .Values.recoverySigner.probePort }}"
             - "--tls-cert-file=/var/run/kordex-recovery-signer/tls/tls.crt"
             - "--tls-key-file=/var/run/kordex-recovery-signer/tls/tls.key"
             - "--client-ca-file=/var/run/kordex-recovery-signer/client-ca/ca.crt"
