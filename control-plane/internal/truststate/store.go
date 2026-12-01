@@ -140,6 +140,9 @@ func (s *Store) SetRecoveryAuthority(authority *RecoveryAuthority) error {
 	if authority == nil {
 		return errors.New("independent recovery authority is required")
 	}
+	if err := authority.requireWitness(); err != nil {
+		return err
+	}
 	if authority.fingerprint == s.attestationFingerprint {
 		return errors.New("recovery authority signing key must be distinct from backend attestor")
 	}

@@ -28,6 +28,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 import m3_customer_trust as customer_trust  # noqa: E402
 import m3_trust_state as trust_state  # noqa: E402
 import m3_trust_state_conformance as conformance  # noqa: E402
+from tests.infrastructure.m3_test_witness import TestRecoveryWitness  # noqa: E402
 
 
 def _openssl(*args: str, input_bytes: bytes | None = None) -> bytes:
@@ -242,7 +243,8 @@ class TestM3ReferenceTrustStateRealPostgresE2E(unittest.TestCase):
             root_priv, root_pub, root_pub_bytes, root_fp = _generate_ed25519_pair(keys_dir, "qual-root")
             conf_priv, conf_pub, conf_pub_bytes, _ = _generate_ed25519_pair(keys_dir, "conf-root")
             att_priv, att_pub, att_pub_bytes, att_fp = _generate_ed25519_pair(keys_dir, "attestor")
-            recovery_priv, _, _, recovery_fp = _generate_ed25519_pair(keys_dir, "recovery-authority")
+            recovery_priv, recovery_pub, _, recovery_fp = _generate_ed25519_pair(keys_dir, "recovery-authority")
+            witness_priv, witness_pub, _, witness_fp = _generate_ed25519_pair(keys_dir, "recovery-witness")
             rev_priv, _, rev_pub_bytes, rev_fp = _generate_ed25519_pair(keys_dir, "reviewer")
             sig_priv, _, sig_pub_bytes, sig_fp = _generate_ed25519_pair(keys_dir, "release-signer")
             ver_priv, _, ver_pub_bytes, ver_fp = _generate_ed25519_pair(keys_dir, "release-verifier")
@@ -288,6 +290,33 @@ class TestM3ReferenceTrustStateRealPostgresE2E(unittest.TestCase):
             os.chmod(recovery_binding_file, 0o444)
             os.chmod(recovery_binding_signature_file, 0o444)
 
+            witness_port = _free_local_port()
+            witness_endpoint = f"https://127.0.0.1:{witness_port}"
+            recovery_witness = TestRecoveryWitness(witness_endpoint, pki["ca_cert"], pki["server_cert"], pki["server_key"],
+                recovery_pub, witness_priv, "kiqt-independent-witness-e2e", recovery_binding["authorityId"], recovery_fp,
+                customer_trust.canonical_json, _sign_ed25519)
+            self.addCleanup(recovery_witness.close)
+            witness_binding_file = keys_dir / "recovery-witness-binding.json"
+            witness_binding_signature_file = keys_dir / "recovery-witness-binding.sig"
+            witness_binding = {
+                "schemaVersion": 1,
+                "protocolVersion": "kordex-recovery-witness-binding-v1",
+                "witnessId": "kiqt-independent-witness-e2e",
+                "endpoint": witness_endpoint,
+                "keyFingerprint": witness_fp,
+                "authorityKeyFingerprint": recovery_fp,
+                "rootFingerprint": root_fp,
+                "customerId": customer_id,
+                "authorityId": recovery_binding["authorityId"],
+                "issuedAt": (binding_now - dt.timedelta(minutes=1)).isoformat().replace("+00:00", "Z"),
+                "expiresAt": (binding_now + dt.timedelta(days=1)).isoformat().replace("+00:00", "Z"),
+            }
+            witness_binding_bytes = customer_trust.canonical_json(witness_binding)
+            witness_binding_file.write_bytes(witness_binding_bytes)
+            witness_binding_signature_file.write_bytes(_sign_ed25519(root_priv, witness_binding_bytes))
+            os.chmod(witness_binding_file, 0o444)
+            os.chmod(witness_binding_signature_file, 0o444)
+
             # Generated keys and authority state are intentionally ephemeral;
             # never reuse a namespace from a prior test process.
             prod_ns = f"kordex-prod-trust-e2e-{secrets.token_hex(6)}"
@@ -327,6 +356,12 @@ class TestM3ReferenceTrustStateRealPostgresE2E(unittest.TestCase):
                     "--recovery-authority-binding-file", str(recovery_binding_file),
                     "--recovery-authority-binding-signature-file", str(recovery_binding_signature_file),
                     "--recovery-authority-key-file", str(recovery_priv),
+                    "--recovery-witness-binding-file", str(witness_binding_file),
+                    "--recovery-witness-binding-signature-file", str(witness_binding_signature_file),
+                    "--recovery-witness-public-key-file", str(witness_pub),
+                    "--recovery-witness-ca-file", str(pki["ca_cert"]),
+                    "--recovery-witness-client-cert-file", str(pki["client_cert"]),
+                    "--recovery-witness-client-key-file", str(pki["client_key"]),
                     "--customer-id", customer_id,
                     "--backend-identity", backend_id,
                     "--allowed-namespaces", prod_ns,
@@ -606,6 +641,12 @@ class TestM3ReferenceTrustStateRealPostgresE2E(unittest.TestCase):
                             "--recovery-authority-binding-file", str(recovery_binding_file),
                             "--recovery-authority-binding-signature-file", str(recovery_binding_signature_file),
                             "--recovery-authority-key-file", str(recovery_priv),
+                            "--recovery-witness-binding-file", str(witness_binding_file),
+                            "--recovery-witness-binding-signature-file", str(witness_binding_signature_file),
+                            "--recovery-witness-public-key-file", str(witness_pub),
+                            "--recovery-witness-ca-file", str(pki["ca_cert"]),
+                            "--recovery-witness-client-cert-file", str(pki["client_cert"]),
+                            "--recovery-witness-client-key-file", str(pki["client_key"]),
                             "--customer-id", customer_id,
                             "--backend-identity", backend_id,
                             "--allowed-namespaces", prod_ns,

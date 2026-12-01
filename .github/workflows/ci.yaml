@@ -182,9 +182,21 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U postgres -d kordex_recovery_test"
           --health-interval 3s --health-timeout 3s --health-retries 20
+      witness-postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: kordex_witness_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: kordex-witness-ci-${{ github.run_id }}-${{ github.run_attempt }}
+        ports:
+          - 5434:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d kordex_witness_test"
+          --health-interval 3s --health-timeout 3s --health-retries 20
     env:
       KORDEX_TEST_DATABASE_URL: postgres://postgres:kordex-ci-${{ github.run_id }}-${{ github.run_attempt }}@127.0.0.1:5432/kordex_trust_state_test?sslmode=disable
       KORDEX_RECOVERY_TEST_DATABASE_URL: postgres://postgres:kordex-recovery-ci-${{ github.run_id }}-${{ github.run_attempt }}@127.0.0.1:5433/kordex_recovery_test?sslmode=disable
+      KORDEX_WITNESS_TEST_DATABASE_URL: postgres://postgres:kordex-witness-ci-${{ github.run_id }}-${{ github.run_attempt }}@127.0.0.1:5434/kordex_witness_test?sslmode=disable
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -199,8 +211,9 @@ jobs:
           set -euo pipefail
           test -n "$KORDEX_TEST_DATABASE_URL"
           test -n "$KORDEX_RECOVERY_TEST_DATABASE_URL"
+          test -n "$KORDEX_WITNESS_TEST_DATABASE_URL"
           for attempt in $(seq 1 30); do
-            if (echo > /dev/tcp/127.0.0.1/5432) >/dev/null 2>&1 && (echo > /dev/tcp/127.0.0.1/5433) >/dev/null 2>&1; then exit 0; fi
+            if (echo > /dev/tcp/127.0.0.1/5432) >/dev/null 2>&1 && (echo > /dev/tcp/127.0.0.1/5433) >/dev/null 2>&1 && (echo > /dev/tcp/127.0.0.1/5434) >/dev/null 2>&1; then exit 0; fi
             sleep 2
           done
           echo "PostgreSQL integration dependency did not become ready" >&2
@@ -406,9 +419,14 @@ jobs:
           --set secrets.recoveryDatabaseUrlSecretName=ci-test-recovery-db
           --set secrets.recoveryAuthorityKeySecretName=ci-test-recovery-key
           --set config.recoveryAuthorityBindingConfigMapName=ci-test-recovery-binding
+          --set config.recoveryWitnessBindingConfigMapName=ci-test-witness-binding
+          --set config.recoveryWitnessPublicKeyConfigMapName=ci-test-witness-public
+          --set config.recoveryWitnessCAConfigMapName=ci-test-witness-ca
+          --set secrets.recoveryWitnessClientTLSSecretName=ci-test-witness-client
           --set networkPolicy.allowedIngressCIDRs[0]=10.0.0.0/8
           --set networkPolicy.postgresCIDRs[0]=10.1.0.0/16
           --set networkPolicy.recoveryPostgresCIDRs[0]=10.2.0.0/16
+          --set networkPolicy.recoveryWitnessCIDRs[0]=10.3.0.0/16
           --set secrets.attestorKeySecretName=ci-test-attestor
           --set secrets.tlsSecretName=ci-test-tls
           --set secrets.rootKeysConfigMapName=ci-test-roots

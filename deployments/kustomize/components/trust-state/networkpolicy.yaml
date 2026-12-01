@@ -34,6 +34,8 @@ spec:
       ports:
         - protocol: TCP
           port: 5432
+    # Site overlays must add only the independently approved witness endpoint
+    # CIDR and port. No public or unrestricted egress rule is provided here.
     - to:
         - namespaceSelector:
             matchLabels:

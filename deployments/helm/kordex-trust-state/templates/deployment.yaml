@@ -1,9 +1,16 @@
 {{- $customerId := required "config.customerId is required" .Values.config.customerId -}}
 {{- $backendId := required "config.backendIdentity is required" .Values.config.backendIdentity -}}
 {{- $dbSecret := required "secrets.databaseUrlSecretName is required" .Values.secrets.databaseUrlSecretName -}}
+{{- $recoveryDBSecret := required "secrets.recoveryDatabaseUrlSecretName is required" .Values.secrets.recoveryDatabaseUrlSecretName -}}
 {{- $attSecret := required "secrets.attestorKeySecretName is required" .Values.secrets.attestorKeySecretName -}}
 {{- $tlsSecret := required "secrets.tlsSecretName is required" .Values.secrets.tlsSecretName -}}
 {{- $rootCM := required "secrets.rootKeysConfigMapName is required" .Values.secrets.rootKeysConfigMapName -}}
+{{- $recoveryAuthorityKey := required "secrets.recoveryAuthorityKeySecretName is required" .Values.secrets.recoveryAuthorityKeySecretName -}}
+{{- $recoveryAuthorityBinding := required "config.recoveryAuthorityBindingConfigMapName is required" .Values.config.recoveryAuthorityBindingConfigMapName -}}
+{{- $witnessTLS := required "secrets.recoveryWitnessClientTLSSecretName is required" .Values.secrets.recoveryWitnessClientTLSSecretName -}}
+{{- $witnessBinding := required "config.recoveryWitnessBindingConfigMapName is required" .Values.config.recoveryWitnessBindingConfigMapName -}}
+{{- $witnessPublic := required "config.recoveryWitnessPublicKeyConfigMapName is required" .Values.config.recoveryWitnessPublicKeyConfigMapName -}}
+{{- $witnessCA := required "config.recoveryWitnessCAConfigMapName is required" .Values.config.recoveryWitnessCAConfigMapName -}}
 {{- if and (empty .Values.secrets.clientCASecretName) (empty .Values.secrets.authTokenSecretName) }}{{ fail "at least one of secrets.clientCASecretName or secrets.authTokenSecretName is required" }}{{- end }}
 {{- if lt (int .Values.replicas) 1 }}{{ fail "replicas must be at least 1" }}{{- end }}
 apiVersion: apps/v1
@@ -51,6 +58,12 @@ spec:
             - "--recovery-authority-binding-file=/var/run/kordex-trust-state/recovery-binding/binding.json"
             - "--recovery-authority-binding-signature-file=/var/run/kordex-trust-state/recovery-binding/binding.sig"
             - "--recovery-authority-key-file=/var/run/kordex-trust-state/recovery-authority/{{ .Values.secrets.recoveryAuthorityKeyKey }}"
+            - "--recovery-witness-binding-file=/var/run/kordex-trust-state/recovery-witness-binding/binding.json"
+            - "--recovery-witness-binding-signature-file=/var/run/kordex-trust-state/recovery-witness-binding/binding.sig"
+            - "--recovery-witness-public-key-file=/var/run/kordex-trust-state/recovery-witness-public/witness.pub.pem"
+            - "--recovery-witness-ca-file=/var/run/kordex-trust-state/recovery-witness-ca/ca.pem"
+            - "--recovery-witness-client-cert-file=/var/run/kordex-trust-state/recovery-witness-client/{{ .Values.secrets.recoveryWitnessClientCertKey }}"
+            - "--recovery-witness-client-key-file=/var/run/kordex-trust-state/recovery-witness-client/{{ .Values.secrets.recoveryWitnessClientKeyKey }}"
             - "--customer-id={{ $customerId }}"
             - "--backend-identity={{ $backendId }}"
             {{- if .Values.config.allowedNamespaces }}
@@ -117,6 +130,18 @@ spec:
             - name: recovery-authority-binding
               mountPath: /var/run/kordex-trust-state/recovery-binding
               readOnly: true
+            - name: recovery-witness-binding
+              mountPath: /var/run/kordex-trust-state/recovery-witness-binding
+              readOnly: true
+            - name: recovery-witness-public
+              mountPath: /var/run/kordex-trust-state/recovery-witness-public
+              readOnly: true
+            - name: recovery-witness-ca
+              mountPath: /var/run/kordex-trust-state/recovery-witness-ca
+              readOnly: true
+            - name: recovery-witness-client
+              mountPath: /var/run/kordex-trust-state/recovery-witness-client
+              readOnly: true
             - name: attestor-key
               mountPath: /var/run/kordex-trust-state/attestor
               readOnly: true
@@ -148,16 +173,32 @@ spec:
             defaultMode: 0440
         - name: recovery-db-url
           secret:
-            secretName: {{ .Values.secrets.recoveryDatabaseUrlSecretName }}
+            secretName: {{ $recoveryDBSecret }}
             defaultMode: 0440
         - name: recovery-authority-key
           secret:
-            secretName: {{ .Values.secrets.recoveryAuthorityKeySecretName }}
+            secretName: {{ $recoveryAuthorityKey }}
             defaultMode: 0440
         - name: recovery-authority-binding
           configMap:
-            name: {{ .Values.config.recoveryAuthorityBindingConfigMapName }}
+            name: {{ $recoveryAuthorityBinding }}
             defaultMode: 0444
+        - name: recovery-witness-binding
+          configMap:
+            name: {{ $witnessBinding }}
+            defaultMode: 0444
+        - name: recovery-witness-public
+          configMap:
+            name: {{ $witnessPublic }}
+            defaultMode: 0444
+        - name: recovery-witness-ca
+          configMap:
+            name: {{ $witnessCA }}
+            defaultMode: 0444
+        - name: recovery-witness-client
+          secret:
+            secretName: {{ $witnessTLS }}
+            defaultMode: 0440
         - name: attestor-key
           secret:
             secretName: {{ $attSecret }}

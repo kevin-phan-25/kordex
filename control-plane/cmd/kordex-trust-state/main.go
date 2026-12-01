@@ -39,6 +39,12 @@ func run() error {
 		recoveryAuthorityBindingFile          = flag.String("recovery-authority-binding-file", "", "Root-signed recovery authority binding JSON (required when serving)")
 		recoveryAuthorityBindingSignatureFile = flag.String("recovery-authority-binding-signature-file", "", "Detached Ed25519 signature over the canonical recovery binding JSON")
 		recoveryAuthorityKeyFile              = flag.String("recovery-authority-key-file", "", "Protected Ed25519 recovery authority signing key (required when serving)")
+		recoveryWitnessBindingFile            = flag.String("recovery-witness-binding-file", "", "Root-signed independent recovery witness designation (required when serving)")
+		recoveryWitnessBindingSignatureFile   = flag.String("recovery-witness-binding-signature-file", "", "Detached root signature over recovery witness designation")
+		recoveryWitnessPublicKeyFile          = flag.String("recovery-witness-public-key-file", "", "Root-pinned Ed25519 recovery witness receipt key")
+		recoveryWitnessCAFile                 = flag.String("recovery-witness-ca-file", "", "Private CA bundle for authenticated HTTPS recovery witness")
+		recoveryWitnessClientCertFile         = flag.String("recovery-witness-client-cert-file", "", "Protected client certificate for recovery witness mTLS")
+		recoveryWitnessClientKeyFile          = flag.String("recovery-witness-client-key-file", "", "Protected client private key for recovery witness mTLS")
 		customerID                            = flag.String("customer-id", "", "Authorized customer/organization ID")
 		backendIdentity                       = flag.String("backend-identity", "", "Canonical trust-state backend identity")
 		allowedNamespaces                     = flag.String("allowed-namespaces", "", "Comma-separated production trust namespaces")
@@ -176,6 +182,10 @@ func run() error {
 	if *recoveryDatabaseURLFile == "" || *recoveryAuthorityKeyFile == "" || *recoveryAuthorityBindingFile == "" || *recoveryAuthorityBindingSignatureFile == "" {
 		return errors.New("--recovery-database-url-file, --recovery-authority-key-file, --recovery-authority-binding-file, and --recovery-authority-binding-signature-file are required when serving")
 	}
+	if *recoveryWitnessBindingFile == "" || *recoveryWitnessBindingSignatureFile == "" || *recoveryWitnessPublicKeyFile == "" ||
+		*recoveryWitnessCAFile == "" || *recoveryWitnessClientCertFile == "" || *recoveryWitnessClientKeyFile == "" {
+		return errors.New("root-authorized witness binding, witness key, private CA, and mTLS client certificate/key are mandatory when serving")
+	}
 	if len(prodRootPub) != ed25519.PublicKeySize {
 		return errors.New("a production root public key is required to authenticate the recovery authority binding")
 	}
@@ -227,6 +237,59 @@ func run() error {
 	}
 	if recovery.Fingerprint() == attestorFP {
 		return errors.New("recovery authority key must be distinct from backend attestor key")
+	}
+	witnessBindingBytes, err := truststate.ReadFileProtected(*recoveryWitnessBindingFile, 64*1024, false, *allowProjectedSecretKey)
+	if err != nil {
+		return fmt.Errorf("read recovery witness binding: %w", err)
+	}
+	witnessBindingSignature, err := truststate.ReadFileProtected(*recoveryWitnessBindingSignatureFile, 128, false, *allowProjectedSecretKey)
+	if err != nil {
+		return fmt.Errorf("read recovery witness binding signature: %w", err)
+	}
+	witnessBinding, err := truststate.VerifyWitnessBinding(witnessBindingBytes, witnessBindingSignature, prodRootPub,
+		*customerID, recoveryBinding.AuthorityID, recovery.Fingerprint(), time.Now().UTC())
+	if err != nil {
+		return fmt.Errorf("verify root-signed independent recovery witness binding: %w", err)
+	}
+	witnessExpires, err := time.Parse(time.RFC3339, witnessBinding.ExpiresAt)
+	if err != nil {
+		return fmt.Errorf("parse verified recovery witness expiry: %w", err)
+	}
+	witnessPublicKey, witnessFP, err := truststate.LoadPublicKeyFileWithOptions(*recoveryWitnessPublicKeyFile, *allowProjectedSecretKey)
+	if err != nil {
+		return fmt.Errorf("load pinned recovery witness public key: %w", err)
+	}
+	if witnessFP != witnessBinding.KeyFingerprint {
+		return errors.New("recovery witness public key does not match root-authorized fingerprint")
+	}
+	witnessCABytes, err := truststate.ReadFileProtected(*recoveryWitnessCAFile, 256*1024, false, *allowProjectedSecretKey)
+	if err != nil {
+		return fmt.Errorf("read recovery witness CA bundle: %w", err)
+	}
+	witnessRoots := x509.NewCertPool()
+	if !witnessRoots.AppendCertsFromPEM(witnessCABytes) {
+		return errors.New("recovery witness CA bundle contains no valid certificates")
+	}
+	witnessCertBytes, err := truststate.ReadFileProtected(*recoveryWitnessClientCertFile, 128*1024, false, *allowProjectedSecretKey)
+	if err != nil {
+		return fmt.Errorf("read recovery witness client certificate: %w", err)
+	}
+	witnessClientKeyBytes, err := truststate.ReadFileProtected(*recoveryWitnessClientKeyFile, 128*1024, true, *allowProjectedSecretKey)
+	if err != nil {
+		return fmt.Errorf("read recovery witness client key: %w", err)
+	}
+	witnessClientCert, err := tls.X509KeyPair(witnessCertBytes, witnessClientKeyBytes)
+	if err != nil {
+		return fmt.Errorf("parse recovery witness mTLS client identity: %w", err)
+	}
+	witnessClient, err := truststate.NewWitnessClient(witnessBinding.Endpoint, witnessBinding.WitnessID, recoveryBinding.AuthorityID,
+		recovery.Fingerprint(), witnessBinding.KeyFingerprint, witnessExpires,
+		recoveryKey, witnessPublicKey, &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: witnessRoots, Certificates: []tls.Certificate{witnessClientCert}})
+	if err != nil {
+		return fmt.Errorf("configure independent recovery witness: %w", err)
+	}
+	if err := recovery.SetWitness(witnessClient); err != nil {
+		return err
 	}
 	if err := recovery.ApplyMigrations(ctx); err != nil {
 		return fmt.Errorf("apply recovery authority migrations: %w", err)

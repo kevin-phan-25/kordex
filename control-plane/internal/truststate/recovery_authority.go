@@ -61,6 +61,7 @@ type RecoveryCheckpoint struct {
 // protected and its database backup/restore domain independently controlled.
 type RecoveryAuthority struct {
 	pool         *pgxpool.Pool
+	witness      CheckpointWitness
 	authorityID  string
 	privateKey   ed25519.PrivateKey
 	publicKey    ed25519.PublicKey
@@ -68,6 +69,23 @@ type RecoveryAuthority struct {
 	clusterID    string
 	trustVersion int64
 	validUntil   time.Time
+}
+
+// SetWitness attaches the root-pinned independently administered monotonic
+// witness. Production Store configuration rejects an authority without one.
+func (a *RecoveryAuthority) SetWitness(witness CheckpointWitness) error {
+	if a == nil || witness == nil || !identityRe.MatchString(witness.WitnessID()) {
+		return errors.New("a root-authorized independent recovery witness is mandatory")
+	}
+	a.witness = witness
+	return nil
+}
+
+func (a *RecoveryAuthority) requireWitness() error {
+	if a == nil || a.witness == nil {
+		return errors.New("independent non-rollback recovery witness is mandatory")
+	}
+	return nil
 }
 
 // NewRecoveryAuthority requires a different PostgreSQL cluster from the
@@ -321,6 +339,9 @@ func (a *RecoveryAuthority) readCheckpoint(ctx context.Context, q interface {
 
 // Checkpoint loads and authenticates the current namespace checkpoint.
 func (a *RecoveryAuthority) Checkpoint(ctx context.Context, customerID, namespace string) (RecoveryCheckpoint, error) {
+	if err := a.requireWitness(); err != nil {
+		return RecoveryCheckpoint{}, err
+	}
 	tx, err := a.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return RecoveryCheckpoint{}, err
@@ -333,12 +354,115 @@ func (a *RecoveryAuthority) Checkpoint(ctx context.Context, customerID, namespac
 	if err := tx.Commit(ctx); err != nil {
 		return RecoveryCheckpoint{}, err
 	}
+	if err := a.reconcileWitness(ctx, customerID, namespace, checkpoint); err != nil {
+		return RecoveryCheckpoint{}, fmt.Errorf("reconcile independent recovery witness: %w", err)
+	}
 	return checkpoint, nil
+}
+
+// reconcileWitness advances a lagging witness only along the complete,
+// authenticated authority event chain. A witness ahead of PostgreSQL, a fork,
+// a corrupt receipt, or an unavailable witness fails closed. A lost response
+// can therefore be reconciled from already committed authority events without
+// accepting a stale database restore.
+func (a *RecoveryAuthority) reconcileWitness(ctx context.Context, customerID, namespace string, databaseHead RecoveryCheckpoint) error {
+	if err := a.requireWitness(); err != nil {
+		return err
+	}
+	witnessHead, err := a.witness.ReadHead(ctx, customerID, namespace)
+	if err != nil {
+		return fmt.Errorf("read witness head: %w", err)
+	}
+	if witnessHead.WitnessID != a.witness.WitnessID() || witnessHead.AuthorityID != a.authorityID ||
+		witnessHead.AuthorityKeyFingerprint != a.fingerprint || witnessHead.CustomerID != customerID || witnessHead.Namespace != namespace {
+		return errors.New("witness head identity does not match the root-authorized namespace binding")
+	}
+	if witnessHead.Sequence < -1 || (witnessHead.Sequence == -1 && witnessHead.Digest != EmptyDigest) {
+		return errors.New("witness head sequence or empty digest is invalid")
+	}
+	if witnessHead.Sequence > databaseHead.Event.Sequence {
+		return fmt.Errorf("database rollback detected: witness sequence %d is ahead of authority database sequence %d", witnessHead.Sequence, databaseHead.Event.Sequence)
+	}
+	if witnessHead.Sequence == databaseHead.Event.Sequence {
+		if witnessHead.Digest != databaseHead.Digest || witnessHead.OperationID != databaseHead.Event.OperationID || witnessHead.OperationSHA256 != databaseHead.Event.OperationSHA256 {
+			return errors.New("witness and authority database disagree at the same sequence")
+		}
+		return nil
+	}
+	// Re-read and verify all persisted events under one snapshot before sending
+	// any advancement. This prevents a mixed view if another replica appends.
+	tx, err := a.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	latest, err := a.readCheckpoint(ctx, tx, customerID, namespace)
+	if err != nil {
+		return err
+	}
+	if latest.Event.Sequence != databaseHead.Event.Sequence || latest.Digest != databaseHead.Digest {
+		return errors.New("authority database changed while reconciling the witness")
+	}
+	rows, err := tx.Query(ctx, `SELECT payload,payload_sha256,signature FROM kordex_recovery_events WHERE customer_id=$1 AND namespace=$2 AND sequence > $3 ORDER BY sequence`, customerID, namespace, witnessHead.Sequence)
+	if err != nil {
+		return err
+	}
+	var previous = witnessHead.Digest
+	var expected = witnessHead.Sequence + 1
+	for rows.Next() {
+		var payload, signature []byte
+		var digest string
+		if err := rows.Scan(&payload, &digest, &signature); err != nil {
+			rows.Close()
+			return err
+		}
+		var event RecoveryEvent
+		if err := jsonUnmarshalStrictRecovery(payload, &event); err != nil {
+			rows.Close()
+			return err
+		}
+		checkpoint := RecoveryCheckpoint{Event: event, Payload: payload, Digest: digest, Signature: signature}
+		if err := a.verifyCheckpoint(checkpoint); err != nil {
+			rows.Close()
+			return err
+		}
+		if event.Sequence != expected || event.PreviousDigest != previous || event.CustomerID != customerID || event.Namespace != namespace {
+			rows.Close()
+			return fmt.Errorf("authority event chain cannot advance witness at sequence %d", expected)
+		}
+		receipt, err := a.witness.Advance(ctx, checkpoint)
+		if err != nil {
+			rows.Close()
+			return fmt.Errorf("advance witness at sequence %d: %w", expected, err)
+		}
+		if receipt.WitnessID != a.witness.WitnessID() || receipt.AuthorityID != a.authorityID || receipt.AuthorityKeyFingerprint != a.fingerprint ||
+			receipt.CustomerID != customerID || receipt.Namespace != namespace || receipt.Sequence != event.Sequence || receipt.Digest != digest ||
+			receipt.PreviousDigest != event.PreviousDigest || receipt.OperationID != event.OperationID || receipt.OperationSHA256 != event.OperationSHA256 {
+			rows.Close()
+			return errors.New("witness advancement receipt does not bind the exact authority event")
+		}
+		previous, expected = digest, expected+1
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	if expected-1 != databaseHead.Event.Sequence || previous != databaseHead.Digest {
+		return errors.New("authority event history ended before the expected witness head")
+	}
+	return nil
 }
 
 // EventForOperation returns a cryptographically verified immutable historical
 // outcome from the independent ledger.
 func (a *RecoveryAuthority) EventForOperation(ctx context.Context, customerID, namespace, operationID string) (RecoveryCheckpoint, error) {
+	if _, err := a.Checkpoint(ctx, customerID, namespace); err != nil {
+		return RecoveryCheckpoint{}, err
+	}
 	if err := a.checkBindingFresh(); err != nil {
 		return RecoveryCheckpoint{}, err
 	}
@@ -369,6 +493,9 @@ func (a *RecoveryAuthority) EventForOperation(ctx context.Context, customerID, n
 // operational namespace. Existing unanchored history must use an explicitly
 // authorized recovery/bootstrap procedure and is never adopted automatically.
 func (a *RecoveryAuthority) InitializeNamespace(ctx context.Context, customerID, namespace string, head HeadRecord) (RecoveryCheckpoint, error) {
+	if err := a.requireWitness(); err != nil {
+		return RecoveryCheckpoint{}, err
+	}
 	if err := a.checkBindingFresh(); err != nil {
 		return RecoveryCheckpoint{}, err
 	}
@@ -380,7 +507,7 @@ func (a *RecoveryAuthority) InitializeNamespace(ctx context.Context, customerID,
 		return RecoveryCheckpoint{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1 || ':' || $2, 917331))`, customerID, namespace); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended(length($1)::text || ':' || $1 || ':' || $2, 917331))`, customerID, namespace); err != nil {
 		return RecoveryCheckpoint{}, err
 	}
 	if existing, err := a.readCheckpoint(ctx, tx, customerID, namespace); err == nil {
@@ -388,6 +515,9 @@ func (a *RecoveryAuthority) InitializeNamespace(ctx context.Context, customerID,
 			return RecoveryCheckpoint{}, errors.New("recovery namespace already has a non-genesis checkpoint")
 		}
 		if err := tx.Commit(ctx); err != nil {
+			return RecoveryCheckpoint{}, err
+		}
+		if err := a.reconcileWitness(ctx, customerID, namespace, existing); err != nil {
 			return RecoveryCheckpoint{}, err
 		}
 		return existing, nil
@@ -423,12 +553,18 @@ func (a *RecoveryAuthority) InitializeNamespace(ctx context.Context, customerID,
 	if err := tx.Commit(ctx); err != nil {
 		return RecoveryCheckpoint{}, err
 	}
+	if err := a.reconcileWitness(ctx, customerID, namespace, cp); err != nil {
+		return RecoveryCheckpoint{}, fmt.Errorf("persist recovery genesis to independent witness: %w", err)
+	}
 	return cp, nil
 }
 
 // Append persists one operation checkpoint with compare-and-swap sequence and
 // previous-digest checks. Repeating the exact operation is idempotent.
 func (a *RecoveryAuthority) Append(ctx context.Context, checkpoint RecoveryCheckpoint) error {
+	if err := a.requireWitness(); err != nil {
+		return err
+	}
 	if err := a.checkBindingFresh(); err != nil {
 		return err
 	}
@@ -444,7 +580,7 @@ func (a *RecoveryAuthority) Append(ctx context.Context, checkpoint RecoveryCheck
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1 || ':' || $2, 917331))`, e.CustomerID, e.Namespace); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended(length($1)::text || ':' || $1 || ':' || $2, 917331))`, e.CustomerID, e.Namespace); err != nil {
 		return err
 	}
 	if existing, err := a.readCheckpoint(ctx, tx, e.CustomerID, e.Namespace); err != nil {
@@ -457,7 +593,10 @@ func (a *RecoveryAuthority) Append(ctx context.Context, checkpoint RecoveryCheck
 		if string(payload) != string(checkpoint.Payload) {
 			return errors.New("recovery operation identity conflicts with an existing authority event")
 		}
-		return tx.Commit(ctx)
+		if err := tx.Commit(ctx); err != nil {
+			return err
+		}
+		return a.reconcileWitness(ctx, e.CustomerID, e.Namespace, existing)
 	} else if existing.Event.Sequence+1 != e.Sequence || existing.Digest != e.PreviousDigest {
 		return fmt.Errorf("recovery authority compare-and-swap mismatch: current sequence %d, requested %d", existing.Event.Sequence, e.Sequence)
 	}
@@ -467,7 +606,10 @@ func (a *RecoveryAuthority) Append(ctx context.Context, checkpoint RecoveryCheck
 	if _, err := tx.Exec(ctx, `UPDATE kordex_recovery_heads SET sequence=$3,payload=$4,payload_sha256=$5,signature=$6,updated_at=NOW() WHERE customer_id=$1 AND namespace=$2`, e.CustomerID, e.Namespace, e.Sequence, checkpoint.Payload, checkpoint.Digest, checkpoint.Signature); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	return a.reconcileWitness(ctx, e.CustomerID, e.Namespace, checkpoint)
 }
 
 func makeRecoveryEvent(authorityID, authorityClusterID, authorityKeyFingerprint string, trustVersion int64, seq int64, previousDigest string, cmd CASCommand, operationSHA, outcome string, result HeadRecord, decidedAt time.Time) RecoveryEvent {

@@ -89,9 +89,6 @@ func NewServer(store *Store, cfg ServerConfig) (*Server, error) {
 			return nil, errors.New("production root key must be distinct from backend attestor key")
 		}
 	}
-	if store.recovery != nil && (store.recovery.fingerprint == prodFP || store.recovery.fingerprint == confFP) {
-		return nil, errors.New("recovery authority key must be distinct from production and conformance root keys")
-	}
 	if len(cfg.ConformanceRootPubKey) > 0 {
 		confFP, err = SPKIFingerprint(cfg.ConformanceRootPubKey)
 		if err != nil {
@@ -100,6 +97,9 @@ func NewServer(store *Store, cfg ServerConfig) (*Server, error) {
 		if confFP == store.AttestationFingerprint() || (prodFP != "" && confFP == prodFP) {
 			return nil, errors.New("conformance root key must be distinct from production root and backend attestor keys")
 		}
+	}
+	if store.recovery != nil && (store.recovery.fingerprint == prodFP || (confFP != "" && store.recovery.fingerprint == confFP)) {
+		return nil, errors.New("recovery authority key must be distinct from production and conformance root keys")
 	}
 	if prodFP == "" && confFP == "" {
 		return nil, errors.New("at least one root public key (production or isolated conformance) is required")

@@ -2,9 +2,14 @@
 {{- range .Values.networkPolicy.allowedIngressCIDRs }}{{- if or (eq . "0.0.0.0/0") (eq . "::/0") }}{{ fail "networkPolicy.allowedIngressCIDRs cannot allow 0.0.0.0/0 or ::/0" }}{{- end }}{{- end }}
 {{- if not .Values.networkPolicy.postgresCIDRs }}{{ fail "networkPolicy.postgresCIDRs must explicitly restrict PostgreSQL egress" }}{{- end }}
 {{- if not .Values.networkPolicy.recoveryPostgresCIDRs }}{{ fail "networkPolicy.recoveryPostgresCIDRs must explicitly restrict recovery PostgreSQL egress" }}{{- end }}
+{{- if not .Values.networkPolicy.recoveryWitnessCIDRs }}{{ fail "networkPolicy.recoveryWitnessCIDRs must explicitly restrict independent witness egress" }}{{- end }}
 {{- if not .Values.config.recoveryAuthorityBindingConfigMapName }}{{ fail "config.recoveryAuthorityBindingConfigMapName must identify the root-signed recovery authority binding" }}{{- end }}
+{{- if not .Values.config.recoveryWitnessBindingConfigMapName }}{{ fail "config.recoveryWitnessBindingConfigMapName must identify the root-signed independent witness binding" }}{{- end }}
+{{- if not .Values.config.recoveryWitnessPublicKeyConfigMapName }}{{ fail "config.recoveryWitnessPublicKeyConfigMapName must identify the pinned witness receipt key" }}{{- end }}
+{{- if not .Values.config.recoveryWitnessCAConfigMapName }}{{ fail "config.recoveryWitnessCAConfigMapName must identify the private witness TLS CA" }}{{- end }}
 {{- if not .Values.secrets.recoveryDatabaseUrlSecretName }}{{ fail "secrets.recoveryDatabaseUrlSecretName is required" }}{{- end }}
 {{- if not .Values.secrets.recoveryAuthorityKeySecretName }}{{ fail "secrets.recoveryAuthorityKeySecretName is required" }}{{- end }}
+{{- if not .Values.secrets.recoveryWitnessClientTLSSecretName }}{{ fail "secrets.recoveryWitnessClientTLSSecretName is required" }}{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -46,6 +51,14 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.networkPolicy.postgresPort }}
+    - to:
+        {{- range .Values.networkPolicy.recoveryWitnessCIDRs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.recoveryWitnessPort }}
     - to:
         - namespaceSelector:
             matchLabels:
