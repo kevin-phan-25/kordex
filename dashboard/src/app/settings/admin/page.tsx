@@ -73,6 +73,7 @@ export default async function AdminPage({searchParams}: {searchParams: Promise<{
       initialExclusions={exclusions}
       initialMemberships={membershipResult.items}
       initialAudit={audit.items}
+      renderedAt={new Date().toISOString()}
       initialTab={validTab}
     />
   </Shell>

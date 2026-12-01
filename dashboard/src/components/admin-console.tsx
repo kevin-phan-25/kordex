@@ -54,6 +54,7 @@ export type AdminConsoleProps = {
   initialExclusions: NodePolicyEvaluation[]
   initialMemberships: Membership[]
   initialAudit: Audit[]
+  renderedAt: string
   initialTab?: AdminTab
 }
 
@@ -80,6 +81,7 @@ export function AdminConsole({
   initialExclusions,
   initialMemberships,
   initialAudit,
+  renderedAt,
   initialTab = 'clusters',
 }: AdminConsoleProps) {
   const router = useRouter()
@@ -330,7 +332,7 @@ export function AdminConsole({
     }
   }
 
-  const nowMs = Date.now()
+  const nowMs = Date.parse(renderedAt) || 0
   const campaignWindows = initialCampaigns.flatMap(c =>
     (c.spec.windows ?? []).map((w, idx) => {
       const startMs = Date.parse(w.start)
