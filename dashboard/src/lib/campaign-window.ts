@@ -28,3 +28,10 @@ export function zonedInstant(value:string,zone:string):string {
   const absolute=Math.abs(offsetMinutes),offset=`${sign}${String(Math.floor(absolute/60)).padStart(2,'0')}:${String(absolute%60).padStart(2,'0')}`
   return `${value}:00${offset}`
 }
+
+export function campaignWindowStatus(campaignPhase:string,start:string,end:string,now=Date.now()):string {
+  if(['Succeeded','Failed','Cancelled','CompletedWithFailures'].includes(campaignPhase))return campaignPhase
+  if(now<new Date(start).getTime())return 'Scheduled'
+  if(now<new Date(end).getTime())return 'InWindow'
+  return 'Expired'
+}
