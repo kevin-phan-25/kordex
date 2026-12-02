@@ -117,6 +117,9 @@ func TestEnvtestJobDefaultsAndGeneratedLabels(t *testing.T) {
 		data, _ := json.MarshalIndent(actual, "", "  ")
 		t.Fatalf("API-server-defaulted Job was rejected: %v\n%s", err, data)
 	}
+	if actual.Spec.TTLSecondsAfterFinished == nil || *actual.Spec.TTLSecondsAfterFinished != eeDiagnosticTTL {
+		t.Fatalf("failed Job retention TTL = %v, want %d seconds", actual.Spec.TTLSecondsAfterFinished, eeDiagnosticTTL)
+	}
 	if actual.Spec.Selector == nil || len(actual.Spec.Selector.MatchLabels) != 1 || actual.Spec.Selector.MatchLabels["batch.kubernetes.io/controller-uid"] != string(actual.UID) || len(actual.Spec.Selector.MatchExpressions) != 0 {
 		t.Fatalf("unexpected generated selector: %#v", actual.Spec.Selector)
 	}
@@ -149,6 +152,10 @@ func TestEnvtestJobDefaultsAndGeneratedLabels(t *testing.T) {
 		"target-node affinity": func(job *batchv1.Job) { job.Spec.Template.Spec.Affinity = nil },
 		"termination path":     func(job *batchv1.Job) { job.Spec.Template.Spec.Containers[0].TerminationMessagePath = "/tmp/result" },
 		"privileged network":   func(job *batchv1.Job) { job.Spec.Template.Spec.HostNetwork = true },
+		"diagnostic TTL": func(job *batchv1.Job) {
+			changed := *job.Spec.TTLSecondsAfterFinished + 60
+			job.Spec.TTLSecondsAfterFinished = &changed
+		},
 	}
 	for name, mutate := range mutations {
 		t.Run(name, func(t *testing.T) {
@@ -390,17 +397,98 @@ func TestEEFailureReasonUsesOnlyKnownStructuredCodes(t *testing.T) {
 	}
 }
 
-func TestFailedJobReasonReadsContainerTerminationMessage(t *testing.T) {
+func TestParseEEFailureDiagnosticIsStrictAndSanitized(t *testing.T) {
+	valid := `KORDEX_EE_DIAGNOSTIC={"schemaVersion":1,"phase":"preflight","taskName":"Read machine identity","failureCode":"PlaybookFailedAmbiguous","exitCode":2,"sanitizedError":"Ansible task failed; raw output redacted","timestamp":"2026-12-01T12:30:00Z"}`
+	parsed := parseEEFailureDiagnostic(valid)
+	if parsed == nil || parsed.TaskName != "Read machine identity" || parsed.ExitCode != 2 || parsed.EEGeneratedAt == nil || parsed.EEGeneratedAt.Format(time.RFC3339) != "2026-12-01T12:30:00Z" {
+		t.Fatalf("valid bounded EE diagnostic was rejected or changed: %+v", parsed)
+	}
+	for name, message := range map[string]string{
+		"unknown field": strings.Replace(valid, `"exitCode":2`, `"exitCode":2,"raw":"credential"`, 1),
+		"trailing data": valid + ` {"credential":"secret"}`,
+		"unsafe task":   strings.Replace(valid, "Read machine identity", "task token=secret", 1),
+		"wrong error":   strings.Replace(valid, "raw output redacted", "password=secret", 1),
+		"bad time":      strings.Replace(valid, "2026-12-01T12:30:00Z", "yesterday", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := parseEEFailureDiagnostic(message); got != nil {
+				t.Fatalf("untrusted diagnostic was accepted: %+v", got)
+			}
+		})
+	}
+}
+
+func TestFailedJobDiagnosticIsPersistedAndJobRetained(t *testing.T) {
 	ctx := context.Background()
-	client := newExecutionFakeClient(&corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "kordex-system", Labels: map[string]string{eeJobLabel: "job-1"}},
-		Status: corev1.PodStatus{Phase: corev1.PodFailed, ContainerStatuses: []corev1.ContainerStatus{{
-			Name: "ansible-ee", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Message: "KORDEX_EE_ERROR=SSHHostKeyVerificationFailed"}},
-		}}},
-	})
-	executor := &AnsibleJobExecutor{Client: client, Namespace: "kordex-system"}
-	if got := executor.failedJobReason(ctx, "job-1"); got != "SSHHostKeyVerificationFailed" {
-		t.Fatalf("failed job reason = %q", got)
+	client := newExecutionFakeClient()
+	image := "registry.example/kordex/ee@sha256:" + strings.Repeat("a", 64)
+	executor := &AnsibleJobExecutor{Client: client, Namespace: "kordex-system", ServiceAccount: "kordex-upgrade-runner", SSHUser: "kordex", SSHCredentialSecret: "kordex-ssh", KnownHostsConfigMap: "kordex-known-hosts", AllowedExecutionEnvironments: []string{image}}
+	policy := protocol.UpgradePolicy{
+		SchemaVersion: 1, ID: "debian-test", OSFamily: "debian", OSID: "ubuntu", OSMajor: "24", OSMinor: "04", ExecutionBackend: "ansible-ee", ActionMarkerVersion: 1,
+		PlaybookCatalogID: "kordex.os-upgrade.debian.v2", ExecutionEnvironment: image, PlaybookDigest: strings.Repeat("b", 64), CollectionsDigest: strings.Repeat("c", 64),
+		Packages: []protocol.PackagePin{{Name: "curl", Version: "8.5.0-1"}}, Channel: "stable", Reboot: protocol.RebootNever,
+		ExecutionTimeout: time.Minute, RebootTimeout: time.Minute, VerificationTimeout: time.Minute, MaxAttempts: 1,
+	}
+	digest, err := policy.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := AnsibleJobRequest{OperationID: "2e15e264-6bc4-4574-8e13-11a135b90e58", OwnerName: "op-2e15e264-6bc4-4574-8e13-11a135b90e58", OwnerUID: types.UID("b9fdd230-06be-4a45-8b7e-88e5fa25669e"), NodeName: "worker-01", NodeUID: "00c85ae4-f827-42c8-b43b-b1b0085b1781", Address: "10.0.0.10", PlanDigest: digest, Phase: EEPhasePreflight, Policy: policy}
+	name, err := executor.Ensure(ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := executor.Start(ctx, request, name); err != nil {
+		t.Fatal(err)
+	}
+	job, err := client.BatchV1().Jobs(executor.Namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job.Status.Failed = 1
+	job, err = client.BatchV1().Jobs(executor.Namespace).Update(ctx, job, metav1.UpdateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	generated := time.Date(2026, 12, 1, 12, 30, 0, 0, time.UTC)
+	wire, err := json.Marshal(map[string]any{"schemaVersion": 1, "phase": EEPhasePreflight, "taskName": "Read machine identity", "failureCode": "PlaybookFailedAmbiguous", "exitCode": 2, "sanitizedError": sanitizedFailureMessage("PlaybookFailedAmbiguous"), "timestamp": generated.Format(time.RFC3339Nano)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	controller, blockOwnerDeletion := false, false
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: executor.Namespace, Name: name + "-pod", Labels: map[string]string{eeJobLabel: name, eeOperationLabel: request.OperationID, eePhaseLabel: request.Phase}, OwnerReferences: []metav1.OwnerReference{{APIVersion: batchv1.SchemeGroupVersion.String(), Kind: "Job", Name: name, UID: job.UID, Controller: &controller, BlockOwnerDeletion: &blockOwnerDeletion}}}, Status: corev1.PodStatus{Phase: corev1.PodFailed, ContainerStatuses: []corev1.ContainerStatus{{Name: "ansible-ee", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 2, Reason: "Error", Message: eeDiagnosticPrefix + string(wire) + "\nsecret-from-raw-output"}}}}}}
+	if _, err = client.CoreV1().Pods(executor.Namespace).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	observation, err := executor.Observe(ctx, request, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if observation.Phase != "RecoveryRequired" || !observation.JobTerminal || observation.Diagnostic == nil || observation.Diagnostic.TaskName != "Read machine identity" || observation.Diagnostic.FailureCode != "PlaybookFailedAmbiguous" {
+		t.Fatalf("failed Job diagnostic was not reported: %+v", observation)
+	}
+	if _, err := client.BatchV1().Jobs(executor.Namespace).Get(ctx, name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("terminal failed Job was deleted before TTL: %v", err)
+	}
+	config, err := client.CoreV1().ConfigMaps(executor.Namespace).Get(ctx, eeFailureDiagnosticName(name), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.Immutable == nil || !*config.Immutable || !hasOwnerUID(config.OwnerReferences, request.OwnerUID) || strings.Contains(config.Data["diagnostic.json"], "secret-from-raw-output") {
+		t.Fatalf("diagnostic is mutable, incorrectly owned, or contains raw output: %+v", config)
+	}
+	if err := client.BatchV1().Jobs(executor.Namespace).Delete(ctx, name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if recreated, err := executor.Ensure(ctx, request); err != nil || recreated != name {
+		t.Fatalf("Ensure did not preserve the terminal failure after TTL deletion: name=%q err=%v", recreated, err)
+	}
+	if _, err := client.BatchV1().Jobs(executor.Namespace).Get(ctx, name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("Ensure recreated a failed operation after its Job TTL: err=%v", err)
+	}
+	recovered, err := executor.Observe(ctx, request, name)
+	if err != nil || recovered.Diagnostic == nil || recovered.Diagnostic.TaskName != "Read machine identity" {
+		t.Fatalf("diagnostic did not survive TTL-style Job deletion: observation=%+v err=%v", recovered, err)
 	}
 }
 

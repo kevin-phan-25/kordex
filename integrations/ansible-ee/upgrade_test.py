@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -1034,6 +1035,39 @@ class EntrypointFailureTest(unittest.TestCase):
         with self.assertRaises(SystemExit), contextlib.redirect_stdout(io.StringIO()) as output:
             self.run_entrypoint(subprocess.CompletedProcess([], 2, stdout="Permission denied (publickey).\n"))
         self.assertIn("KORDEX_EE_ERROR=SSHAuthenticationFailed", output.getvalue())
+
+    def test_failed_task_diagnostic_is_allowlisted_and_contains_no_raw_output(self) -> None:
+        playbook = Path(__file__).with_name("upgrade-debian.yml")
+        known = "Read machine identity"
+        output = (
+            "TASK [Read installed Debian package versions before mutation] *************\n"
+            "ok: [target]\n"
+            f"TASK [{known}] ******************************************************\n"
+            "fatal: [target]: FAILED! => {\"msg\": \"private-token-should-not-escape\"}\n"
+            "TASK [Untrusted injected name] ****************************************\n"
+            "fatal: [target]: FAILED! => {\"msg\": \"another-secret\"}\n"
+        )
+        diagnostic = upgrade.sanitized_failure_diagnostic(
+            output, playbook, "preflight", "PlaybookFailedAmbiguous", 2,
+            datetime(2026, 12, 1, 12, 30, tzinfo=timezone.utc),
+        )
+        self.assertEqual(diagnostic["taskName"], known)
+        self.assertEqual(diagnostic["exitCode"], 2)
+        self.assertEqual(diagnostic["timestamp"], "2026-12-01T12:30:00Z")
+        self.assertEqual(diagnostic["sanitizedError"], "Ansible task failed; raw output redacted")
+        self.assertNotIn("private-token", json.dumps(diagnostic))
+        self.assertNotIn("another-secret", json.dumps(diagnostic))
+
+    def test_only_a_trusted_task_with_failure_marker_is_reported(self) -> None:
+        playbook = Path(__file__).with_name("upgrade-debian.yml")
+        output = (
+            "TASK [Read installed Debian package versions before mutation] *************\n"
+            "ok: [target]\n"
+            "TASK [Untrusted injected name] ****************************************\n"
+            "fatal: [target]: FAILED! => {\"msg\": \"failure\"}\n"
+        )
+        diagnostic = upgrade.sanitized_failure_diagnostic(output, playbook, "preflight", "PlaybookFailedAmbiguous", 1)
+        self.assertEqual(diagnostic["taskName"], "")
 
     def test_ansible_subprocess_does_not_inherit_environment_overrides(self) -> None:
         self.result_path.write_text(json.dumps({
