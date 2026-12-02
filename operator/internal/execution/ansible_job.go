@@ -53,7 +53,7 @@ var (
 	ErrExecutionCancelled = errors.New("Ansible EE operation has a durable cancellation tombstone")
 )
 
-var executionEnvironmentDigest = regexp.MustCompile(`^[A-Za-z0-9.-]+(?::[0-9]+)?/[A-Za-z0-9._/-]+@sha256:[a-f0-9]{64}$`)
+var executionEnvironmentDigest = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(?::[0-9]{1,5})?(/[a-z0-9]+([._-][a-z0-9]+)*)+@sha256:[a-f0-9]{64}$`)
 
 // AnsibleJobExecutor launches a fixed Kordex entrypoint inside the EE image.
 // Job and request names are deterministic, so retries observe existing work

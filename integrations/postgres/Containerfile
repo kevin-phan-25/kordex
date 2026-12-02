@@ -9,7 +9,8 @@ RUN echo "207a2045e890d3ca3326027c5f585733085960b401a49dbc00e3bb628c054cf8  /tmp
     && tar -xzf /tmp/gosu-1.20.tar.gz --strip-components=1 -C /src \
     && mkdir -p /out \
     && GOTOOLCHAIN=local GOOS=linux GOARCH="${TARGETARCH}" CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o /out/gosu . \
-    && /out/gosu --version | grep -F 'go1.27.3'
+    && go version -m /out/gosu | grep -F 'go1.27.3' \
+    && go version -m /out/gosu | grep -F "GOARCH=${TARGETARCH}"
 
 FROM ${KORDEX_POSTGRES_BASE} AS runtime
 ARG TARGETARCH

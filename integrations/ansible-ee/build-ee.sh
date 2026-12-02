@@ -10,8 +10,8 @@ if [[ "${KORDEX_ACTION_MARKER_VERSION}" != 1 ]]; then
   exit 2
 fi
 
-if [[ ! "${KORDEX_ANSIBLE_EE_BASE}" =~ ^[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[a-f0-9]{64}$ ]]; then
-  echo "KORDEX_ANSIBLE_EE_BASE must be a repository-qualified OCI reference pinned by sha256 digest" >&2
+if [[ ! "${KORDEX_ANSIBLE_EE_BASE}" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?(/[a-z0-9]+([._-][a-z0-9]+)*)+@sha256:[a-f0-9]{64}$ ]]; then
+  echo "KORDEX_ANSIBLE_EE_BASE must be a repository-qualified, tagless OCI reference pinned by 64 lowercase sha256 hex characters" >&2
   exit 2
 fi
 

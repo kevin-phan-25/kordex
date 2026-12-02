@@ -3,7 +3,7 @@
 The current GKE private-lab overlay pins PostgreSQL image index
 `sha256:526f86d93c6ea08fd3f1fe5605650cacc781b2c6013169a0ad8f42c7d3d84f32`.
 The candidate base is
-`docker.io/library/postgres:17.12-alpine3.24@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73`.
+`docker.io/library/postgres@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73`.
 Registry inspection confirmed that the AMD64 and ARM64 child-manifest digests
 are identical between those indexes. This keeps the current PostgreSQL 17.12,
 Alpine/musl, PGDATA, entrypoint and UID/GID deployment contract; it is not a
@@ -34,9 +34,11 @@ that override, the `/var/lib/postgresql/data` volume, nested
 `PGDATA=/var/lib/postgresql/data/pgdata`, and the upstream entrypoint/init
 scripts. In a disposable volume initialized by the exact currently pinned
 Alpine PG17 image index (`sha256:526f86d93c6ea08fd3f1fe5605650cacc781b2c6013169a0ad8f42c7d3d84f32`), the source and candidate AMD64 child digests matched. The
-server ran as numeric 999:999 (Alpine's account names for those IDs are
-`systemd-oom` and `ping`); `PGDATA` remained owned by 999:999. A table with
-accented, composed/decomposed, and case-varying text, a B-tree text index, and a
+server ran as numeric 999:999 and `PGDATA` remained owned by 999:999. Alpine's
+`postgres` account is 70:70. The names `systemd-oom` and `ping` previously
+reported for numeric 999:999 were injected by Podman's host passwd/group files;
+they are not Alpine identities or part of the Kubernetes contract. A table
+with accented, composed/decomposed, and case-varying text, a B-tree text index, and a
 fixture recording migration 017 retained its locale metadata, index ordering,
 and migration marker across this exact-image replacement. This is evidence for
 that Alpine-to-derived-Alpine path only. It does not prove compatibility for an

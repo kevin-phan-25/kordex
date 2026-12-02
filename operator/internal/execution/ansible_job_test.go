@@ -997,6 +997,18 @@ func TestAnsibleExecutorRequiresExactDigestAllowlist(t *testing.T) {
 	if err := base.Validate(); err == nil {
 		t.Fatal("tag-only image allowlist validated")
 	}
+	for _, invalid := range []string{
+		"registry.example/kordex/ee:1.0@sha256:" + strings.Repeat("a", 64),
+		"registry.example//ee@sha256:" + strings.Repeat("a", 64),
+		"Registry.example/kordex/ee@sha256:" + strings.Repeat("a", 64),
+		"registry.example/kordex/ee@sha256:" + strings.Repeat("A", 64),
+		"registry.example/kordex/ee@sha256:" + strings.Repeat("a", 63),
+	} {
+		base.AllowedExecutionEnvironments = []string{invalid}
+		if err := base.Validate(); err == nil {
+			t.Fatalf("noncanonical execution environment %q validated", invalid)
+		}
+	}
 	base.AllowedExecutionEnvironments = []string{"registry.example/kordex/ee@sha256:" + strings.Repeat("a", 64)}
 	base.ImagePullSecrets = []string{"not valid"}
 	if err := base.Validate(); err == nil {

@@ -425,6 +425,10 @@ class CatalogContractTest(unittest.TestCase):
                  patch.object(upgrade, "PLAYBOOK_PATH", playbook), \
                  patch.object(upgrade, "COLLECTIONS_LOCK_PATH", lock), \
                  patch("subprocess.run", return_value=type("Completed", (), {"stdout": version})()):
+                self.assertEqual(policy["executionEnvironment"], "registry.example/kordex/ee@sha256:" + "a" * 64)
+                self.assertRegex(policy["executionEnvironment"], upgrade.IMAGE_DIGEST)
+                initial_catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+                self.assertRegex(initial_catalog["baseImage"], upgrade.IMAGE_DIGEST)
                 upgrade.validate_catalog(policy)
                 marked_policy = dict(policy, actionMarkerVersion=1)
                 catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
@@ -441,6 +445,16 @@ class CatalogContractTest(unittest.TestCase):
                 catalog_path.write_text(json.dumps(catalog), encoding="utf-8")
                 with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
                     upgrade.validate_catalog(policy)
+                for invalid in (
+                    "registry.example/ansible-ee:3.12@sha256:" + "d" * 64,
+                    "registry.example/ansible-ee@sha256:" + "d" * 63,
+                    "registry.example//ansible-ee@sha256:" + "d" * 64,
+                    "Registry.example/ansible-ee@sha256:" + "d" * 64,
+                ):
+                    catalog["baseImage"] = invalid
+                    catalog_path.write_text(json.dumps(catalog), encoding="utf-8")
+                    with self.subTest(base_image=invalid), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+                        upgrade.validate_catalog(policy)
                 catalog["ansibleVersion"] = "ansible-playbook [core 2.17.3]"
                 catalog["baseImage"] = "registry.example/ansible-ee:mutable"
                 catalog_path.write_text(json.dumps(catalog), encoding="utf-8")
@@ -995,6 +1009,12 @@ class EntrypointFailureTest(unittest.TestCase):
             self.run_entrypoint(subprocess.CompletedProcess([], 0))
         self.assertIn("KORDEX_EE_RECEIPT=", output.getvalue())
         self.assertIn(self.payload["planDigest"], output.getvalue())
+        self.assertEqual(self.ansible_call.kwargs["env"]["LANG"], "C.UTF-8")
+        self.assertEqual(self.ansible_call.kwargs["env"]["LC_ALL"], "C.UTF-8")
+        self.assertEqual(set(self.ansible_call.kwargs["env"]), {
+            "PATH", "LANG", "LC_ALL", "ANSIBLE_CONFIG", "HOME", "ANSIBLE_HOME",
+            "ANSIBLE_LOCAL_TEMP", "ANSIBLE_NOCOLOR", "ANSIBLE_HOST_KEY_CHECKING",
+        })
 
     def test_receipt_identity_mismatch_is_rejected(self) -> None:
         self.result_path.write_text(json.dumps({

@@ -1,0 +1,10 @@
+FROM docker.io/library/debian@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends bash iptables openssh-server python3 sudo systemd \
+    && mkdir -p /run/systemd/system /run/sshd /etc/kordex \
+    && apt-get clean
+COPY entrypoint.sh /usr/local/sbin/kordex-ssh-fixture
+RUN chmod 0555 /usr/local/sbin/kordex-ssh-fixture
+EXPOSE 22
+ENTRYPOINT ["/usr/local/sbin/kordex-ssh-fixture"]

@@ -32,14 +32,14 @@ RUN set -eux; \
       printf '%s  %s\n' "${digest}" "/tmp/kordex-apks/${file}" | sha256sum -c -; \
     done < /tmp/kordex-apks/lock.tsv; \
     apk add --no-network --no-cache --upgrade /tmp/kordex-apks/*.apk; \
-    python3 -m pip install --disable-pip-version-check --no-cache-dir --no-compile --require-hashes -r /usr/share/kordex/requirements.lock; \
+    python3 -m pip install --disable-pip-version-check --no-cache-dir --no-compile --only-binary=:all: --require-hashes -r /usr/share/kordex/requirements.lock; \
     test "$(apk list --installed busybox | cut -d' ' -f1)" = "busybox-1.37.0-r32"; \
     test "$(apk list --installed krb5-libs | cut -d' ' -f1)" = "krb5-libs-1.22.3-r0"; \
     test "$(apk list --installed libcrypto3 | cut -d' ' -f1)" = "libcrypto3-3.5.10-r0"; \
     test "$(apk list --installed libssl3 | cut -d' ' -f1)" = "libssl3-3.5.10-r0"; \
     test "$(apk list --installed openssh-client-default | cut -d' ' -f1)" = "openssh-client-default-10.3_p1-r2"; \
-    python3 -c 'import ssl; ssl.create_default_context()'; \
-    ansible-playbook --version | grep -F 'ansible-playbook [core 2.21.7]'; \
+    python3 -c 'import locale, ssl; assert locale.setlocale(locale.LC_ALL, "C.UTF-8"); assert locale.getpreferredencoding(False).upper() == "UTF-8"; ssl.create_default_context()'; \
+    env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 LC_ALL=C.UTF-8 HOME=/tmp ansible-playbook --version | grep -F 'ansible-playbook [core 2.21.7]'; \
     ssh -V 2>&1 | grep -F 'OpenSSH_10.3p1'; \
     rm -rf /tmp/kordex-apks
 
@@ -47,9 +47,13 @@ COPY upgrade.py /usr/local/bin/kordex-upgrade
 COPY upgrade-debian.yml /usr/share/kordex/upgrade-debian.yml
 COPY upgrade-rhel.yml /usr/share/kordex/upgrade-rhel.yml
 COPY collections.lock /usr/share/kordex/collections.lock
-RUN chmod 0555 /usr/local/bin/kordex-upgrade \
+RUN addgroup -S -g 1000 kordex \
+    && adduser -S -D -H -u 1000 -G kordex -s /sbin/nologin kordex \
+    && python3 -c 'import grp, pwd; assert pwd.getpwuid(1000).pw_name == "kordex"; assert grp.getgrgid(1000).gr_name == "kordex"' \
+    && mkdir -p /etc/kordex /run/kordex-ssh /run/kordex-known-hosts \
+    && chmod 0555 /usr/local/bin/kordex-upgrade \
     && test -x "$(command -v ansible-playbook)" \
-    && printf '%s\n' "${KORDEX_EE_BASE}" | grep -Eq '^[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[a-f0-9]{64}$' \
+    && printf '%s\n' "${KORDEX_EE_BASE}" | grep -Eq '^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?(/[a-z0-9]+([._-][a-z0-9]+)*)+@sha256:[a-f0-9]{64}$' \
     && test "$(sha256sum /usr/share/kordex/upgrade-debian.yml | cut -d' ' -f1)" = "${KORDEX_DEBIAN_PLAYBOOK_SHA256}" \
     && test "$(sha256sum /usr/share/kordex/upgrade-rhel.yml | cut -d' ' -f1)" = "${KORDEX_RHEL_PLAYBOOK_SHA256}" \
     && test "$(sha256sum /usr/share/kordex/collections.lock | cut -d' ' -f1)" = "${KORDEX_COLLECTIONS_SHA256}" \
@@ -61,5 +65,7 @@ RUN chmod 0555 /usr/local/bin/kordex-upgrade \
 
 ENV HOME=/var/run/kordex/home \
     ANSIBLE_HOME=/var/run/kordex/ansible \
-    ANSIBLE_LOCAL_TEMP=/var/run/kordex/tmp
+    ANSIBLE_LOCAL_TEMP=/var/run/kordex/tmp \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8
 USER 1000:1000

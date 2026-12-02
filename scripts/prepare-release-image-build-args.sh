@@ -12,8 +12,8 @@ trap 'rm -f "$args_file"' EXIT
 
 validate_digest_reference() {
   local value="$1" name="$2"
-  [[ "$value" =~ ^[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[a-f0-9]{64}$ ]] || {
-    echo "$name must be a repository-qualified sha256-pinned OCI reference" >&2
+  [[ "$value" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?(/[a-z0-9]+([._-][a-z0-9]+)*)+@sha256:[a-f0-9]{64}$ ]] || {
+    echo "$name must be a repository-qualified tagless OCI reference pinned by 64 lowercase sha256 hex characters" >&2
     exit 2
   }
 }

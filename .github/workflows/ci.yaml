@@ -66,7 +66,7 @@ jobs:
           python3 -m unittest scripts.test_kyverno_image_policy -v
           bash scripts/test-kyverno-image-policy.sh
           python3 -m unittest discover -s tests/infrastructure -v
-          python3 -m py_compile integrations/ansible-ee/upgrade.py scripts/assemble_m3_release_evidence.py scripts/build-offline-package-artifacts.py scripts/install-offline-package-artifacts.py scripts/test_offline_package_artifacts.py scripts/m3_artifact_preflight.py scripts/m3_artifact_review.py scripts/m3_supply_chain_verify.py scripts/verify-private-registry.py scripts/self_managed_lab.py scripts/validate_image_sbom.py scripts/test_validate_image_sbom.py scripts/create_image_sbom_manifest.py scripts/test_create_image_sbom_manifest.py scripts/verify_container_base_lock.py scripts/test_container_base_lock.py scripts/prepare_offline_supporting_image.py scripts/test_prepare_offline_supporting_image.py scripts/test_release_image_workflow.py scripts/test_kyverno_image_policy.py scripts/test_egress_networkpolicy.py scripts/test_agent_relay_chart.py scripts/snapshot_offline_bundle.py scripts/test_offline_bundle_snapshot.py tests/infrastructure/test_self_managed_lab.py tests/infrastructure/test_m3_artifact_preflight.py tests/infrastructure/test_m3_artifact_review.py tests/infrastructure/test_m3_supply_chain_verify.py tests/infrastructure/test_release_image_evidence.py
+          python3 -m py_compile integrations/ansible-ee/upgrade.py scripts/test_ansible_ee_runtime_container.py scripts/assemble_m3_release_evidence.py scripts/build-offline-package-artifacts.py scripts/install-offline-package-artifacts.py scripts/test_offline_package_artifacts.py scripts/m3_artifact_preflight.py scripts/m3_artifact_review.py scripts/m3_supply_chain_verify.py scripts/verify-private-registry.py scripts/self_managed_lab.py scripts/validate_image_sbom.py scripts/test_validate_image_sbom.py scripts/create_image_sbom_manifest.py scripts/test_create_image_sbom_manifest.py scripts/verify_container_base_lock.py scripts/test_container_base_lock.py scripts/prepare_offline_supporting_image.py scripts/test_prepare_offline_supporting_image.py scripts/test_release_image_workflow.py scripts/test_kyverno_image_policy.py scripts/test_egress_networkpolicy.py scripts/test_agent_relay_chart.py scripts/snapshot_offline_bundle.py scripts/test_offline_bundle_snapshot.py tests/infrastructure/test_self_managed_lab.py tests/infrastructure/test_m3_artifact_preflight.py tests/infrastructure/test_m3_artifact_review.py tests/infrastructure/test_m3_supply_chain_verify.py tests/infrastructure/test_release_image_evidence.py
           python3 scripts/test_agent_relay_chart.py
           python3 -m py_compile tests/integration/debian_upgrade_smoke.py tests/integration/self_managed_upgrade_smoke.py tests/integration/test_self_managed_upgrade_smoke.py tests/integration/record_host_upgrade_fault.py scripts/verify-host-upgrade-qualification.py
           ansible-playbook --syntax-check -i 'localhost,' integrations/ansible-ee/upgrade-debian.yml
@@ -282,6 +282,15 @@ jobs:
             postgres) file=integrations/postgres/Containerfile; context=integrations/postgres ;;
           esac
           docker build "${build_args[@]}" -f "$file" -t kordex:ci "$context"
+      - name: Verify Ansible EE as UID 1000 with passwd injection disabled and isolated SSH
+        if: matrix.component == 'ansible-ee'
+        run: |
+          set -euo pipefail
+          docker save kordex:ci -o /tmp/kordex-ansible-ee-ci.tar
+          sudo apt-get update
+          sudo apt-get install -y podman
+          podman load -i /tmp/kordex-ansible-ee-ci.tar
+          python3 scripts/test_ansible_ee_runtime_container.py --image kordex:ci
       - name: Scan runtime image
         uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
         with:

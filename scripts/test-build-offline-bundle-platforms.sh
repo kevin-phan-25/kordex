@@ -191,6 +191,19 @@ python3 "$TMP/bundle/scripts/generate-offline-upgrade-policy.py" --help >/dev/nu
 python3 "$TMP/bundle/qualification/record_host_upgrade_fault.py" --help >/dev/null
 python3 "$TMP/bundle/qualification/verify-host-upgrade-qualification.py" --help >/dev/null
 
+# The full bundle accepts the same canonical tagless image refs as runtime
+# catalog validation and rejects annotated tag@digest refs before any build.
+tagged_base='registry.example/base:test@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+if PATH="$TMP/bin:$PATH" KORDEX_PODMAN_LOG="$TMP/tagged-base.log" \
+  KORDEX_ANSIBLE_EE_BASE="$tagged_base" KORDEX_GO_BUILDER_BASE="$base" \
+  KORDEX_RUNTIME_BASE="$base" KORDEX_NODE_BASE="$base" \
+  KORDEX_NODE_RUNTIME_BASE="$base" KORDEX_POSTGRES_BASE="$base" \
+  "$ROOT/scripts/build-offline-bundle.sh" 0.8.0 "$TMP/tagged-base" >/dev/null 2>&1; then
+  echo 'offline bundle accepted a tag@digest execution environment base' >&2
+  exit 1
+fi
+[[ ! -s "$TMP/tagged-base.log" ]]
+
 if PATH="$TMP/bin:$PATH" KORDEX_PODMAN_LOG="$TMP/invalid-platform.log" \
   KORDEX_IMAGE_PLATFORMS='linux/amd64,linux/amd64' \
   KORDEX_ANSIBLE_EE_BASE="$base" KORDEX_GO_BUILDER_BASE="$base" \

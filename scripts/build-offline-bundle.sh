@@ -54,7 +54,7 @@ HELM_BIN="${KORDEX_HELM_BIN:-$(command -v helm || true)}"
 : "${KORDEX_SIGSTORE_TRUSTED_ROOT_SHA256:?set the independently approved Sigstore trusted-root SHA-256}"
 for base in KORDEX_ANSIBLE_EE_BASE KORDEX_GO_BUILDER_BASE KORDEX_RUNTIME_BASE KORDEX_NODE_BASE KORDEX_NODE_RUNTIME_BASE KORDEX_POSTGRES_BASE; do
   value="${!base}"
-  if [[ ! "$value" =~ ^[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9._/-]+@sha256:[a-f0-9]{64}$ ]]; then
+  if [[ ! "$value" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?(/[a-z0-9]+([._-][a-z0-9]+)*)+@sha256:[a-f0-9]{64}$ ]]; then
     echo "$base must be a repository-qualified OCI reference pinned by sha256 digest" >&2
     exit 2
   fi

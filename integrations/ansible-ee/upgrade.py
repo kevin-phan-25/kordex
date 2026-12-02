@@ -48,7 +48,7 @@ def supported_os_release(identity: tuple[str, str, str], family: str | None) -> 
 PACKET = re.compile(r"^[a-z0-9][a-z0-9+_.-]{0,127}(?::[a-z0-9][a-z0-9_-]{0,31})?$")
 VERSION = re.compile(r"^([0-9]+:)?[0-9][A-Za-z0-9.+:~_-]{0,127}$")
 RPM_EVR = re.compile(r"^([0-9]+:)?[0-9][A-Za-z0-9.+~_^]*-[A-Za-z0-9][A-Za-z0-9.+~_^.-]*$")
-IMAGE_DIGEST = re.compile(r"^[A-Za-z0-9.-]+(?::[0-9]+)?/[A-Za-z0-9._/-]+@sha256:[a-f0-9]{64}$")
+IMAGE_DIGEST = re.compile(r"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(?::[0-9]{1,5})?(/[a-z0-9]+([._-][a-z0-9]+)*)+@sha256:[a-f0-9]{64}$")
 MACHINE_ID = re.compile(r"^[0-9a-fA-F]{32}$")
 BOOT_ID = re.compile(r"^[0-9a-fA-F-]{36}$")
 KERNEL_VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+~^-]{0,127}$")
@@ -498,8 +498,8 @@ def run(request_path: Path, result_path: Path) -> None:
     # Python modules, SSH agents, or alternate configuration.
     env = {
         "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        "LANG": "C",
-        "LC_ALL": "C",
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
         "ANSIBLE_CONFIG": str(ansible_cfg),
         "HOME": str(work / "home"),
         "ANSIBLE_HOME": str(work / "ansible"),
