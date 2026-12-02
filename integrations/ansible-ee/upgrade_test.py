@@ -1069,6 +1069,21 @@ class EntrypointFailureTest(unittest.TestCase):
         diagnostic = upgrade.sanitized_failure_diagnostic(output, playbook, "preflight", "PlaybookFailedAmbiguous", 1)
         self.assertEqual(diagnostic["taskName"], "")
 
+    def test_unreachable_marker_retains_only_trusted_task_name(self) -> None:
+        playbook = Path(__file__).with_name("upgrade-debian.yml")
+        task = "Read machine identity"
+        output = (
+            f"TASK [{task}] ******************************************************\n"
+            "fatal: [worker-2]: UNREACHABLE! => {\"msg\": \"private ssh detail\"}\n"
+        )
+        diagnostic = upgrade.sanitized_failure_diagnostic(
+            output, playbook, "preflight", "PlaybookFailedAmbiguous", 1,
+            datetime(2026, 12, 1, 12, 30, tzinfo=timezone.utc),
+        )
+        self.assertEqual(diagnostic["taskName"], task)
+        self.assertEqual(diagnostic["failureCode"], "PlaybookFailedAmbiguous")
+        self.assertNotIn("private ssh detail", json.dumps(diagnostic))
+
     def test_ansible_subprocess_does_not_inherit_environment_overrides(self) -> None:
         self.result_path.write_text(json.dumps({
             "operationId": self.payload["operationId"],

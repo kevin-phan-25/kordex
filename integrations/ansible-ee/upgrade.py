@@ -126,7 +126,14 @@ def failed_trusted_task_name(output: str, trusted_names: set[str]) -> str:
         if header:
             current = header.group(1) if header.group(1) in trusted_names else ""
             continue
-        if current and re.match(r"^(?:fatal|unreachable):\s+\[[^\]\r\n]{1,128}\]:\s+FAILED!", line):
+        # Ansible's default callback reports host transport failures as
+        # ``fatal: [host]: UNREACHABLE!`` rather than ``unreachable: ...
+        # FAILED!``. Treat both forms as a failed trusted task while retaining
+        # only its allowlisted name; the raw result remains redacted.
+        if current and re.match(
+            r"^(?:fatal|unreachable):\s+\[[^\]\r\n]{1,128}\]:\s+(?:FAILED!|UNREACHABLE!)",
+            line,
+        ):
             failed = current
     return failed
 
