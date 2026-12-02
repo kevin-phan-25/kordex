@@ -2,6 +2,12 @@
 
 Enterprise infrastructure lifecycle and fleet orchestration, with centralized coordination and independent local safety.
 
+This repository contains the Kordex Fleet Platform core. Its authenticated
+operations console is maintained in [`dashboard/`](dashboard/README.md). The
+standalone [public Kordex website repository](https://github.com/kevin-phan-25/kordex-dashboard)
+is a separate project; its marketing pages and product tour do not operate or
+connect to live infrastructure.
+
 The [Kordex Fleet Platform roadmap](docs/KORDEX-FLEET-PLATFORM-ROADMAP.md)
 organizes the next product increments. See its [architecture](docs/KORDEX-ENTERPRISE-ARCHITECTURE.md),
 [security boundary](docs/KORDEX-SECURITY-MODEL.md), [qualification guide](docs/KORDEX-UPGRADE-QUALIFICATION.md),

@@ -1,0 +1,114 @@
+{
+  "schemaVersion": 1,
+  "lastUpdated": "2026-12-02",
+  "product": {
+    "id": "kordex-fleet-platform",
+    "name": "Kordex Fleet Platform",
+    "coreRepository": "https://github.com/kevin-phan-25/kordex",
+    "authenticatedOperationsConsole": {
+      "path": "dashboard/",
+      "role": "Authenticated infrastructure operations console"
+    },
+    "standalonePublicWebsiteRepository": "https://github.com/kevin-phan-25/kordex-dashboard"
+  },
+  "qualification": {
+    "milestone": "M3",
+    "status": "NOT_COMPLETE",
+    "acceptedRealHostRows": 0,
+    "requiredRealHostRows": 22,
+    "canonicalMatrixSha256": "ba25ba7224b193e4de3d048fae1d4f027c3cca5626bb1734bf3a426d7807c9ad",
+    "authoritativeMatrix": "tests/integration/host_upgrade_failure_matrix.json",
+    "authoritativeStatusController": "scripts/m3_qualification.py"
+  },
+  "executionGates": {
+    "hostPackageUpgrade": {
+      "default": "DISABLED",
+      "productionQualified": false
+    },
+    "providerNodePoolUpgrade": {
+      "default": "DISABLED",
+      "productionQualified": false
+    }
+  },
+  "implementedCapabilities": [
+    {
+      "id": "cluster-and-node-inventory",
+      "implementation": "IMPLEMENTED",
+      "evidence": "README.md"
+    },
+    {
+      "id": "approval-driven-maintenance-campaigns",
+      "implementation": "IMPLEMENTED",
+      "evidence": "docs/campaigns.md"
+    },
+    {
+      "id": "stateless-worker-drain-and-recovery",
+      "implementation": "IMPLEMENTED",
+      "evidence": "docs/campaign-verification.md"
+    },
+    {
+      "id": "workload-and-storage-safety-observations",
+      "implementation": "IMPLEMENTED",
+      "evidence": "dashboard/README.md"
+    }
+  ],
+  "demonstratedCapabilities": [
+    {
+      "id": "stateless-worker-drain-and-recovery",
+      "demonstration": "DEMONSTRATED_ON_DISPOSABLE_KIND_CLUSTER",
+      "evidence": "docs/campaign-verification.md",
+      "qualification": "NOT_REAL_HOST_QUALIFICATION"
+    }
+  ],
+  "qualificationPendingCapabilities": [
+    {
+      "id": "debian-13-host-package-upgrade-and-recovery",
+      "qualification": "PENDING",
+      "requiredRealHostRows": 11
+    },
+    {
+      "id": "genuine-rhel-9.8-plus-host-package-upgrade-and-recovery",
+      "qualification": "PENDING",
+      "requiredRealHostRows": 11
+    },
+    {
+      "id": "gke-node-pool-upgrade",
+      "qualification": "PENDING_AFTER_M3",
+      "evidence": "docs/production-upgrade-requirements.md"
+    },
+    {
+      "id": "disconnected-host-package-upgrade",
+      "qualification": "PENDING",
+      "evidence": "docs/production-upgrade-requirements.md"
+    }
+  ],
+  "plannedCapabilities": [],
+  "unsupportedCapabilities": [
+    {
+      "id": "eks-node-pool-upgrade",
+      "status": "UNSUPPORTED",
+      "evidence": "docs/production-upgrade-requirements.md"
+    },
+    {
+      "id": "aks-node-pool-upgrade",
+      "status": "UNSUPPORTED",
+      "evidence": "docs/production-upgrade-requirements.md"
+    },
+    {
+      "id": "ceph-osd-maintenance",
+      "status": "UNSUPPORTED",
+      "evidence": "docs/campaigns.md"
+    },
+    {
+      "id": "arbitrary-host-command-execution",
+      "status": "UNSUPPORTED",
+      "evidence": "docs/production-upgrade-requirements.md"
+    }
+  ],
+  "publicEvidenceReferences": [
+    "docs/production-upgrade-requirements.md",
+    "tests/integration/host_upgrade_failure_matrix.json",
+    "scripts/m3_qualification.py",
+    "docs/campaign-verification.md"
+  ]
+}

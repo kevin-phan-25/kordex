@@ -48,6 +48,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
@@ -126,20 +127,27 @@ def _build_test_offline_package_fixture(work: Path) -> tuple[Path, Path, Path]:
             "allowedActions": ["UpgradePackages"],
             "upgrade": {
                 "schemaVersion": 2,
+                "id": "airgap-offline-pkg-test",
                 "actionMarkerVersion": 1,
                 "osFamily": "debian",
                 "osId": "debian",
                 "osMajor": "13",
+                "osMinor": "",
                 "osPointRelease": "13.8",
-                "packageManager": "apt",
+                "executionBackend": "ansible-ee",
+                "playbookCatalogId": "kordex.os-upgrade.debian.v2",
+                "executionEnvironment": "registry.local:5000/kordex/ansible-ee@sha256:" + "1" * 64,
+                "channel": "stable",
+                "reboot": "Never",
+                "executionTimeout": 900_000_000_000,
+                "rebootTimeout": 60_000_000_000,
+                "verificationTimeout": 60_000_000_000,
+                "maxAttempts": 1,
+                "preHooks": [],
+                "postHooks": [],
                 "artifactMode": "OfflineArtifacts",
-                "catalogId": "debian-apt-v1",
-                "executionEnvironmentImage": "registry.local:5000/kordex/ansible-ee@sha256:" + "1" * 64,
                 "playbookDigest": "2" * 64,
                 "collectionsDigest": "3" * 64,
-                "rebootPolicy": "Never",
-                "timeoutSeconds": 900,
-                "maxRetries": 0,
                 "packages": [
                     {
                         "name": "openssl",
@@ -292,14 +300,20 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                 self.assertEqual(len(inspected), 1)
                 self.assertIn("linux/amd64", next(iter(inspected.values()))["platforms"])
 
-            # 3. Build Dashboard Next.js standalone server offline using local node_modules (zero network).
+            # 3. Build the Dashboard from a staged local dependency tree, without registry access.
             dash_build = work / "dash-src"
             shutil.copytree(
                 REPO_ROOT / "dashboard",
                 dash_build,
                 ignore=shutil.ignore_patterns("node_modules", ".next"),
             )
-            os.symlink(REPO_ROOT / "dashboard/node_modules", dash_build / "node_modules")
+            # Turbopack resolves packages within its detected workspace root and
+            # deliberately does not follow a node_modules symlink outside that
+            # root. Copy the already-installed dependencies into the staged
+            # workspace so the offline build exercises the same package tree
+            # without depending on a registry or a workspace escape.
+            shutil.copytree(REPO_ROOT / "dashboard/node_modules", dash_build / "node_modules", symlinks=True)
+            self.assertTrue((dash_build / "node_modules/next/package.json").is_file())
             dash_env = dict(os.environ, NEXT_TELEMETRY_DISABLED="1", NODE_ENV="production")
             dash_build_res = subprocess.run(
                 ["npm", "run", "build"],
@@ -905,7 +919,7 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                             var enr struct{ Token string `json:"token"` }
                             _ = json.Unmarshal(tokRaw, &enr)
                             _ = os.WriteFile("/tmp/cp-ids.json", canonJSON(map[string]any{"orgId": org.ID, "clusterId": cl.ID}), 0o600)
-                            _ = os.WriteFile("/tmp/enrollment.token", []byte(enr.Token+"\n"), 0o600)
+                            _ = os.WriteFile("/tmp/enrollment.token", []byte(enr.Token+"\\n"), 0o600)
                             fmt.Println("CONTROL_PLANE_BOOTSTRAP_VERIFIED=true")
                             return
                         }
@@ -1223,8 +1237,25 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
             )
             ready = subprocess.run(["podman", "exec", anchor_name, "sh", "-c", wait_cmd], capture_output=True, text=True)
             if ready.returncode != 0:
+                service_logs = subprocess.run(
+                    [
+                        "podman",
+                        "exec",
+                        anchor_name,
+                        "sh",
+                        "-c",
+                        "for f in /tmp/logs/*.log; do [ -f \"$f\" ] || continue; "
+                        "echo === $f ===; tail -n 30 \"$f\"; done",
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
                 d_logs = subprocess.run(["podman", "logs", dash_name], capture_output=True, text=True)
-                self.fail(f"Disconnected stack not ready:\n{ready.stderr}\nDashboard logs:\n{d_logs.stdout}\n{d_logs.stderr}")
+                diagnostic = "\n".join((ready.stdout, ready.stderr, service_logs.stdout, service_logs.stderr, d_logs.stdout, d_logs.stderr))
+                diagnostic = re.sub(r"postgres://[^\s]+", "postgres://[REDACTED]", diagnostic)
+                diagnostic = re.sub(r"(?i)(bearer\s+)[^\s]+", r"\1[REDACTED]", diagnostic)
+                diagnostic = re.sub(r"airgap-[A-Za-z0-9_-]*token-[A-Za-z0-9_-]+", "[TEST_TOKEN_REDACTED]", diagnostic)
+                self.fail(f"Disconnected stack not ready (podman exec exit {ready.returncode}):\n{diagnostic}")
 
             # 8. Phase 1: Network/DNS denial + Local OCI registry push/pull + Dashboard + Trust-state CAS + Replay registry ops!
             p1 = subprocess.run(
@@ -1311,7 +1342,7 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                   gracePeriodSeconds: 30
                 YAML
 
-                CLUSTER_ID="$(sed -n 's/.*"clusterId":"\([^"]*\)".*/\1/p' /tmp/cp-ids.json)"
+                CLUSTER_ID="$(sed -n 's/.*"clusterId":"\\([^"]*\\)".*/\\1/p' /tmp/cp-ids.json)"
 
                 # Start kordex-operator with exported Ed25519 hub trust bundle.
                 KUBECONFIG=/tmp/kubeconfig \
