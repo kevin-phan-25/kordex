@@ -754,14 +754,14 @@ type RecoverySignerHandler struct {
 }
 
 func NewRecoverySignerHandler(cfg RecoverySignerServerConfig) (*RecoverySignerHandler, error) {
-	if cfg.Signer == nil || !identityRe.MatchString(cfg.AuthorityID) || !identityRe.MatchString(cfg.CustomerID) ||
-		!ValidPostgresSystemIdentifier(cfg.ClusterID) || cfg.TrustVersion < 1 || !sha256Re.MatchString(cfg.KeyFingerprint) ||
-		cfg.Signer.Fingerprint() != cfg.KeyFingerprint || !cfg.ValidUntil.After(time.Now().UTC()) ||
-		!identityRe.MatchString(cfg.WitnessID) || len(cfg.AllowedNamespaces) == 0 || len(cfg.AllowedSubjects) == 0 || cfg.Audit == nil {
-		return nil, errors.New("recovery signer requires a root-pinned binding, namespace/client allowlists, signer, and durable audit sink")
-	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
+	}
+	if cfg.Signer == nil || !identityRe.MatchString(cfg.AuthorityID) || !identityRe.MatchString(cfg.CustomerID) ||
+		!ValidPostgresSystemIdentifier(cfg.ClusterID) || cfg.TrustVersion < 1 || !sha256Re.MatchString(cfg.KeyFingerprint) ||
+		cfg.Signer.Fingerprint() != cfg.KeyFingerprint || !cfg.ValidUntil.After(cfg.Now().UTC()) ||
+		!identityRe.MatchString(cfg.WitnessID) || len(cfg.AllowedNamespaces) == 0 || len(cfg.AllowedSubjects) == 0 || cfg.Audit == nil {
+		return nil, errors.New("recovery signer requires a root-pinned binding, namespace/client allowlists, signer, and durable audit sink")
 	}
 	namespaces := make(map[string]struct{}, len(cfg.AllowedNamespaces))
 	for _, namespace := range cfg.AllowedNamespaces {
