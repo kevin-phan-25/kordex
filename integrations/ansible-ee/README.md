@@ -4,7 +4,9 @@ The EE contains two fixed host-upgrade catalogs: Debian/Ubuntu (`kordex.os-upgra
 
 ## Build an EE image
 
-Choose and review an Ansible Execution Environment base image, then pin its OCI digest. The build verifies and embeds the base image reference, Ansible runtime version, playbook digest, and collections-lock digest in image labels and the fixed catalog. At runtime, the entrypoint rechecks the catalog files and installed Ansible version. Do not use a mutable tag for the base or publish the final image without pushing it to a registry and recording its resulting digest.
+The candidate runtime uses `docker.io/library/python:3.12-alpine3.24@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89` as its immutable base, then installs only the locked `ansible-core`, PyYAML and their Python dependencies. The lock requires hashes for every accepted artifact. The OpenSSH client and security-relevant Alpine package updates are installed from per-architecture SHA-256 locks; build-time APK index refreshes are not used. The final image runs as UID/GID 1000:1000. The operator Job supplies writable `HOME`, `ANSIBLE_HOME`, and `ANSIBLE_LOCAL_TEMP` paths on its bounded work volume, and retains read-only root and restricted egress controls. This candidate still requires independent review, hosted AMD64/ARM64 build verification, and build-authority approval before release use.
+
+The build verifies and embeds the base image reference, Ansible runtime version, Python requirements lock, playbook digests, and collections-lock digest in image metadata and the fixed catalog. At runtime, the entrypoint rechecks the catalog files and installed Ansible version. Do not use a mutable base tag or treat a local image scan as release provenance.
 
 ```bash
 export KORDEX_ANSIBLE_EE_BASE='registry.example/ansible-ee-base@sha256:REPLACE_WITH_64_HEX_DIGEST'

@@ -106,7 +106,8 @@ for relative in README.md images.txt images/platforms.txt images/image-metadata.
   qualification/verify-host-upgrade-qualification.py \
   ansible-ee/Containerfile ansible-ee/README.md ansible-ee/build-ee.sh \
   ansible-ee/upgrade.py ansible-ee/upgrade-debian.yml ansible-ee/upgrade-rhel.yml ansible-ee/upgrade_test.py \
-  ansible-ee/collections.lock \
+  ansible-ee/collections.lock ansible-ee/requirements.lock \
+  ansible-ee/apk-packages-amd64.lock ansible-ee/apk-packages-arm64.lock \
   manifests/kustomize/overlays/self-managed/kustomization.yaml \
   manifests/kustomize/overlays/self-managed-private-ca/kustomization.yaml \
   manifests/kustomize/components/private-management-ca/kustomization.yaml \

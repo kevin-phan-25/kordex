@@ -172,6 +172,17 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         lines = [line.strip() for line in containerfile.splitlines()]
         from_index = next(i for i, line in enumerate(lines) if line.startswith("FROM "))
         self.assertIn("ARG KORDEX_EE_BASE", lines[from_index + 1:])
+        self.assertIn("ARG KORDEX_REQUIREMENTS_SHA256", lines[from_index + 1:])
+
+    def test_ansible_runtime_dependencies_are_hash_locked_and_arch_scoped(self) -> None:
+        containerfile = (ROOT / "integrations/ansible-ee/Containerfile").read_text(encoding="utf-8")
+        requirements = (ROOT / "integrations/ansible-ee/requirements.lock").read_text(encoding="utf-8")
+        self.assertIn("ansible-core==2.21.7", requirements)
+        self.assertIn("--require-hashes", containerfile)
+        self.assertIn("apk-packages-amd64.lock", containerfile)
+        self.assertIn("apk-packages-arm64.lock", containerfile)
+        self.assertIn("apk add --no-network", containerfile)
+        self.assertIn("USER 1000:1000", containerfile)
 
     def test_supporting_trust_state_release_evidence_is_separate_from_six_image_package(self) -> None:
         component_source = (ROOT / "scripts/assemble_m3_release_evidence.py").read_text()

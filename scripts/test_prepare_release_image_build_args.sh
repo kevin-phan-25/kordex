@@ -23,6 +23,7 @@ grep -Fxq "KORDEX_EE_BASE=$BASE" "$TMP/ee"
 grep -Fxq "KORDEX_ACTION_MARKER_VERSION=1" "$TMP/ee"
 grep -Fxq "KORDEX_DEBIAN_PLAYBOOK_SHA256=$(sha256sum "$ROOT/integrations/ansible-ee/upgrade-debian.yml" | awk '{print $1}')" "$TMP/ee"
 grep -Fxq "KORDEX_RHEL_PLAYBOOK_SHA256=$(sha256sum "$ROOT/integrations/ansible-ee/upgrade-rhel.yml" | awk '{print $1}')" "$TMP/ee"
+grep -Fxq "KORDEX_REQUIREMENTS_SHA256=$(sha256sum "$ROOT/integrations/ansible-ee/requirements.lock" | awk '{print $1}')" "$TMP/ee"
 
 if GITHUB_OUTPUT="$TMP/pg" KORDEX_POSTGRES_BASE='postgres:17-alpine' bash "$SCRIPT" postgres 2>/dev/null; then
   echo 'mutable PostgreSQL base was accepted' >&2
