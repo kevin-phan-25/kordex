@@ -82,6 +82,7 @@ type Report struct {
 	ClusterCapabilities *ClusterCapabilities      `json:"clusterCapabilities,omitempty"`
 	Nodes               []Node                    `json:"nodes"`
 	PolicyCatalog       *MaintenancePolicyCatalog `json:"policyCatalog,omitempty"`
+	WorkloadInventory   *ClusterWorkloadInventory `json:"workloadInventory,omitempty"`
 }
 
 const MaxCapabilityEvidenceValues = 128

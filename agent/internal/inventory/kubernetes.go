@@ -30,6 +30,7 @@ var MaintenancePoliciesGVR = schema.GroupVersionResource{Group: protocol.Operati
 
 type Collector struct {
 	Client        kubernetes.Interface
+	Dynamic       dynamic.Interface
 	Metadata      metadataclient.Interface
 	Namespace     string
 	PolicyReader  dynamic.ResourceInterface
@@ -62,11 +63,13 @@ func (c Collector) Collect(ctx context.Context) (protocol.Report, error) {
 	capabilities := c.collectClusterCapabilities(ctx)
 	report.ClusterCapabilities = &capabilities
 	continuation := ""
+	rawNodes := []corev1.Node{}
 	for {
 		list, err := c.Client.CoreV1().Nodes().List(ctx, metav1.ListOptions{Limit: 500, Continue: continuation})
 		if err != nil {
 			return report, err
 		}
+		rawNodes = append(rawNodes, list.Items...)
 		for _, node := range list.Items {
 			info := node.Status.NodeInfo
 			osID, osVersion := ClassifyOSImage(info.OSImage)
@@ -139,6 +142,8 @@ func (c Collector) Collect(ctx context.Context) (protocol.Report, error) {
 			report.PolicyCatalog = catalog
 		}
 	}
+	wl := c.collectWorkloadInventory(ctx, rawNodes)
+	report.WorkloadInventory = &wl
 	return report, nil
 }
 

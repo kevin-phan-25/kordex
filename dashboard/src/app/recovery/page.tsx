@@ -6,6 +6,7 @@ import {api} from '../../lib/api'
 import {publicBrand,requireSession} from '../../lib/auth'
 import type {Cluster,Operation,Page} from '../../lib/types'
 import {date,relative,shortID} from '../../lib/format'
+import {explainBlockerCode} from '../../lib/safety-visibility'
 
 export const dynamic='force-dynamic'
 export const metadata={title:'Recovery and failures'}
@@ -47,7 +48,7 @@ export default async function RecoveryPage({searchParams}:{searchParams:Promise<
           return <tr key={operation.id}>
             <td><div className="primary-cell">{operation.request.nodeName}</div><div className="secondary-cell monospace">{shortID(operation.request.nodeUid)} · {operation.request.action}</div><div className="secondary-cell monospace">Operation {shortID(operation.id)}</div></td>
             <td>{clusterNames.get(operation.clusterId)??shortID(operation.clusterId)}<div className="secondary-cell">{shortID(operation.clusterId)}</div></td>
-            <td><Status value={operation.phase}/><div className="operation-block-reason">{operation.status?.reason??'No phase reason reported'}</div><div className="secondary-cell">Sequence {operation.sequence} · created {date(operation.createdAt)}</div></td>
+            <td><Status value={operation.phase}/><div className="operation-block-reason"><div>{operation.status?.reason??'No phase reason reported'}</div>{operation.status?.reason&&<div style={{fontWeight:400,marginTop:2}}>{explainBlockerCode(operation.status.reason)}</div>}</div><div className="secondary-cell">Sequence {operation.sequence} · created {date(operation.createdAt)}</div></td>
             <td>
               <div>{event?`${event.phase} · ${event.reason}`:'No phase event reported'}</div>
               <div className="secondary-cell">{event?`${relative(event.time)} · ${date(event.time)}`:'Phase time unavailable'}</div>
