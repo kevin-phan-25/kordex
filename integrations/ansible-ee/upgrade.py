@@ -77,7 +77,7 @@ def trusted_task_names(playbook_path: Path) -> set[str]:
             if not isinstance(task, dict):
                 continue
             name = task.get("name")
-            if isinstance(name, str) and 1 <= len(name) <= 160 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _./:()'-]*", name):
+            if isinstance(name, str) and 1 <= len(name) <= 160 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _./:(),'-]*", name):
                 names.add(name)
             for key in ("block", "rescue", "always"):
                 collect(task.get(key))

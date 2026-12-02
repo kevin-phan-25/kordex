@@ -1069,6 +1069,15 @@ class EntrypointFailureTest(unittest.TestCase):
         diagnostic = upgrade.sanitized_failure_diagnostic(output, playbook, "preflight", "PlaybookFailedAmbiguous", 1)
         self.assertEqual(diagnostic["taskName"], "")
 
+    def test_trusted_task_name_with_commas_is_retained(self) -> None:
+        playbook = Path(__file__).with_name("upgrade-debian.yml")
+        task = "Require systemd, amd64, and usable CPU, memory, and PID cgroups"
+        self.assertIn(task, upgrade.trusted_task_names(playbook))
+        output = f"TASK [{task}] ********\nfatal: [target]: FAILED! => {{\"msg\": \"private ssh detail\"}}\n"
+        diagnostic = upgrade.sanitized_failure_diagnostic(output, playbook, "preflight", "PlaybookFailedAmbiguous", 2)
+        self.assertEqual(diagnostic["taskName"], task)
+        self.assertNotIn("private ssh detail", json.dumps(diagnostic))
+
     def test_unreachable_marker_retains_only_trusted_task_name(self) -> None:
         playbook = Path(__file__).with_name("upgrade-debian.yml")
         task = "Read machine identity"

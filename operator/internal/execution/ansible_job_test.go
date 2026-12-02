@@ -416,6 +416,11 @@ func TestParseEEFailureDiagnosticIsStrictAndSanitized(t *testing.T) {
 			}
 		})
 	}
+	commaTask := "Require systemd, amd64, and usable CPU, memory, and PID cgroups"
+	commaDiagnostic := strings.Replace(valid, "Read machine identity", commaTask, 1)
+	if parsed := parseEEFailureDiagnostic(commaDiagnostic); parsed == nil || parsed.TaskName != commaTask {
+		t.Fatalf("trusted diagnostic task name containing commas was rejected: %+v", parsed)
+	}
 }
 
 func TestFailedJobDiagnosticIsPersistedAndJobRetained(t *testing.T) {
@@ -456,7 +461,7 @@ func TestFailedJobDiagnosticIsPersistedAndJobRetained(t *testing.T) {
 		t.Fatal(err)
 	}
 	controller, blockOwnerDeletion := false, false
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: executor.Namespace, Name: name + "-pod", Labels: map[string]string{eeJobLabel: name, eeOperationLabel: request.OperationID, eePhaseLabel: request.Phase}, OwnerReferences: []metav1.OwnerReference{{APIVersion: batchv1.SchemeGroupVersion.String(), Kind: "Job", Name: name, UID: job.UID, Controller: &controller, BlockOwnerDeletion: &blockOwnerDeletion}}}, Status: corev1.PodStatus{Phase: corev1.PodFailed, ContainerStatuses: []corev1.ContainerStatus{{Name: "ansible-ee", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 2, Reason: "Error", Message: eeDiagnosticPrefix + string(wire) + "\nsecret-from-raw-output"}}}}}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: executor.Namespace, Name: name + "-pod", Labels: map[string]string{eeJobLabel: name, eeOperationLabel: request.OperationID, eePhaseLabel: request.Phase}, OwnerReferences: []metav1.OwnerReference{{APIVersion: batchv1.SchemeGroupVersion.String(), Kind: "Job", Name: name, UID: job.UID, Controller: &controller, BlockOwnerDeletion: &blockOwnerDeletion}}}, Status: corev1.PodStatus{Phase: corev1.PodFailed, ContainerStatuses: []corev1.ContainerStatus{{Name: "ansible-ee", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error", Message: eeDiagnosticPrefix + string(wire) + "\nsecret-from-raw-output"}}}}}}
 	if _, err = client.CoreV1().Pods(executor.Namespace).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -466,6 +471,9 @@ func TestFailedJobDiagnosticIsPersistedAndJobRetained(t *testing.T) {
 	}
 	if observation.Phase != "RecoveryRequired" || !observation.JobTerminal || observation.Diagnostic == nil || observation.Diagnostic.TaskName != "Read machine identity" || observation.Diagnostic.FailureCode != "PlaybookFailedAmbiguous" {
 		t.Fatalf("failed Job diagnostic was not reported: %+v", observation)
+	}
+	if observation.Diagnostic.ExitCode != 1 || observation.Diagnostic.AnsibleExitCode != 2 {
+		t.Fatalf("container and Ansible exit codes were not kept distinct: %+v", observation.Diagnostic)
 	}
 	if _, err := client.BatchV1().Jobs(executor.Namespace).Get(ctx, name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("terminal failed Job was deleted before TTL: %v", err)
@@ -489,6 +497,107 @@ func TestFailedJobDiagnosticIsPersistedAndJobRetained(t *testing.T) {
 	recovered, err := executor.Observe(ctx, request, name)
 	if err != nil || recovered.Diagnostic == nil || recovered.Diagnostic.TaskName != "Read machine identity" {
 		t.Fatalf("diagnostic did not survive TTL-style Job deletion: observation=%+v err=%v", recovered, err)
+	}
+}
+
+func newFailedDiagnosticFixture() (*AnsibleJobExecutor, AnsibleJobRequest, *batchv1.Job, *fake.Clientset) {
+	request := AnsibleJobRequest{
+		OperationID: "2e15e264-6bc4-4574-8e13-11a135b90e58",
+		OwnerName:   "op-2e15e264-6bc4-4574-8e13-11a135b90e58",
+		OwnerUID:    types.UID("b9fdd230-06be-4a45-8b7e-88e5fa25669e"),
+		NodeName:    "worker-01",
+		NodeUID:     "00c85ae4-f827-42c8-b43b-b1b0085b1781",
+		PlanDigest:  strings.Repeat("a", 64),
+		Phase:       EEPhasePreflight,
+	}
+	jobName := eeJobNameForRequest(request)
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: "kordex-system", Name: jobName, UID: types.UID("failed-job-uid")}, Status: batchv1.JobStatus{Failed: 1}}
+	client := newExecutionFakeClient(job)
+	executor := &AnsibleJobExecutor{Client: client, Namespace: "kordex-system"}
+	return executor, request, job, client
+}
+
+func TestFailedJobWithoutPodPersistsCanonicalFallbackDiagnostic(t *testing.T) {
+	ctx := context.Background()
+	executor, request, job, client := newFailedDiagnosticFixture()
+	diagnostic, err := executor.failedJobDiagnostic(ctx, request, job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diagnostic.FailureCode != "ExecutionJobFailed" || diagnostic.SanitizedError != sanitizedFailureMessage("ExecutionJobFailed") {
+		t.Fatalf("fallback diagnostic did not use canonical sanitized message: %+v", diagnostic)
+	}
+	stored, err := client.CoreV1().ConfigMaps(executor.Namespace).Get(ctx, eeFailureDiagnosticName(job.Name), metav1.GetOptions{})
+	if err != nil || parseStoredFailureDiagnostic(stored.Data["diagnostic.json"]) == nil {
+		t.Fatalf("fallback diagnostic was not durably parseable: config=%v err=%v", stored, err)
+	}
+}
+
+func TestFailedJobWithoutTerminatedContainerPersistsFallbackDiagnostic(t *testing.T) {
+	ctx := context.Background()
+	executor, request, job, client := newFailedDiagnosticFixture()
+	controller, blockOwnerDeletion := false, false
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Namespace: executor.Namespace, Name: job.Name + "-pod",
+		Labels:          map[string]string{eeJobLabel: job.Name, eeOperationLabel: request.OperationID, eePhaseLabel: request.Phase},
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: batchv1.SchemeGroupVersion.String(), Kind: "Job", Name: job.Name, UID: job.UID, Controller: &controller, BlockOwnerDeletion: &blockOwnerDeletion}},
+	}, Status: corev1.PodStatus{Phase: corev1.PodFailed, ContainerStatuses: []corev1.ContainerStatus{{Name: "ansible-ee", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCannotRun"}}}}}}
+	if _, err := client.CoreV1().Pods(executor.Namespace).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	diagnostic, err := executor.failedJobDiagnostic(ctx, request, job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diagnostic.FailureCode != "ExecutionJobFailed" || diagnostic.SanitizedError != sanitizedFailureMessage("ExecutionJobFailed") || diagnostic.PodUID != "" {
+		t.Fatalf("missing termination status did not use canonical sanitized fallback: %+v", diagnostic)
+	}
+}
+
+func TestPersistedDiagnosticSurvivesOperatorRestartAndPodGarbageCollection(t *testing.T) {
+	ctx := context.Background()
+	executor, request, job, client := newFailedDiagnosticFixture()
+	want := &ExecutionFailureDiagnostic{
+		SchemaVersion: 1, OperationID: request.OperationID, PlanDigest: request.PlanDigest,
+		NodeUID: request.NodeUID, NodeName: request.NodeName, Phase: request.Phase,
+		TaskName: "Read machine identity", FailureCode: "PlaybookFailedAmbiguous",
+		SanitizedError: sanitizedFailureMessage("PlaybookFailedAmbiguous"), ExitCode: 1,
+		ContainerReason: "Error", ObservedAt: time.Now().UTC(), JobName: job.Name, JobUID: string(job.UID), PodUID: "collected-pod-uid",
+	}
+	if err := executor.persistFailureDiagnostic(ctx, request, job, want); err != nil {
+		t.Fatal(err)
+	}
+	client.PrependReactor("list", "pods", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("Pod list must not be needed after diagnostic persistence")
+	})
+	restarted := &AnsibleJobExecutor{Client: client, Namespace: executor.Namespace}
+	got, err := restarted.failedJobDiagnostic(ctx, request, job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.TaskName != want.TaskName || got.PodUID != want.PodUID || got.FailureCode != want.FailureCode {
+		t.Fatalf("restart/Pod GC lost the immutable diagnostic: got=%+v want=%+v", got, want)
+	}
+}
+
+func TestRecoveryInspectionAttemptResourceNamesAreBounded(t *testing.T) {
+	operationID := "2e15e264-6bc4-4574-8e13-11a135b90e58"
+	digest := strings.Repeat("a", 64)
+	seen := map[string]struct{}{}
+	for attempt := int32(1); attempt <= 100; attempt++ {
+		jobName := AnsibleInspectionAttemptReference(operationID, digest, attempt)
+		if !validKubernetesResourceName(jobName) {
+			t.Fatalf("attempt %d Job name is invalid or too long: %q", attempt, jobName)
+		}
+		if _, duplicate := seen[jobName]; duplicate {
+			t.Fatalf("attempt %d reused a prior Job name: %q", attempt, jobName)
+		}
+		seen[jobName] = struct{}{}
+		for _, name := range []string{eeRequestName(jobName), eeReceiptName(jobName), eeFailureDiagnosticName(jobName), eeCancellationName(jobName), eeNetworkPolicyName(jobName)} {
+			if !validKubernetesResourceName(name) {
+				t.Fatalf("attempt %d generated invalid Kubernetes resource name %q", attempt, name)
+			}
+		}
 	}
 }
 

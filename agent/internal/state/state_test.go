@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -14,8 +15,10 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
 )
 
 func TestFileRestartAndPermissions(t *testing.T) {
@@ -364,6 +367,67 @@ func TestProjectedSecretStoreUsesAuthoritativeStateAcrossSyncCyclesAndRestart(t 
 	var persisted State
 	if err = json.Unmarshal(secret.Data["state.json"], &persisted); err != nil || persisted.Version != authoritative.Version+8 {
 		t.Fatalf("authoritative state did not advance through stale projection cycles: version=%d err=%v", persisted.Version, err)
+	}
+}
+
+func TestProjectedSecretStoreRecoversLostPatchAcknowledgmentFromAuthoritativeSecret(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial := State{ClusterID: "11111111-1111-4111-8111-111111111111", ClusterUID: "uid", PrivateKey: key, Version: 20}
+	initialBytes, err := json.Marshal(initial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(dir, "state.json"), initialBytes, 0400); err != nil {
+		t.Fatal(err)
+	}
+	wantCommit := initial
+	wantCommit.Version++
+	committedBytes, err := json.Marshal(wantCommit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kube := fake.NewClientset(&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "identity", Namespace: "test"}, Data: map[string][]byte{"state.json": initialBytes}})
+	firstPatch := true
+	kube.PrependReactor("patch", "secrets", func(clienttesting.Action) (bool, runtime.Object, error) {
+		if !firstPatch {
+			return false, nil, nil
+		}
+		firstPatch = false
+		secret, getErr := kube.Tracker().Get(corev1.SchemeGroupVersion.WithResource("secrets"), "test", "identity")
+		if getErr != nil {
+			return true, nil, getErr
+		}
+		updated := secret.(*corev1.Secret).DeepCopy()
+		updated.Data["state.json"] = append([]byte(nil), committedBytes...)
+		if updateErr := kube.Tracker().Update(corev1.SchemeGroupVersion.WithResource("secrets"), updated, "test"); updateErr != nil {
+			return true, nil, updateErr
+		}
+		return true, nil, errors.New("simulated lost PATCH response after API commit")
+	})
+	store := &ProjectedSecretStore{Client: kube, Namespace: "test", Name: "identity", Path: filepath.Join(dir, "state.json")}
+	loaded, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded.Version++
+	if err = store.Save(ctx, &loaded); err == nil {
+		t.Fatal("expected the committed PATCH response to be reported as ambiguous")
+	}
+	reconciled, err := store.Load(ctx)
+	if err != nil {
+		t.Fatalf("authoritative read did not reconcile lost PATCH acknowledgment: %v", err)
+	}
+	if reconciled.Version != wantCommit.Version || reconciled.Revision != "v1:"+base64.StdEncoding.EncodeToString(committedBytes) || string(reconciled.PrivateKey) != string(key) {
+		t.Fatalf("lost acknowledgment left the agent stale: %+v", reconciled)
+	}
+	reconciled.Version++
+	if err = store.Save(ctx, &reconciled); err != nil {
+		t.Fatalf("subsequent CAS remained stranded after reconciliation: %v", err)
 	}
 }
 
