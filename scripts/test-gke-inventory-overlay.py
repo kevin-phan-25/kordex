@@ -30,7 +30,7 @@ def main() -> None:
         "maintenance disabled": 'maintenanceEnabled: "false"' in rendered,
         "no operator or CRDs": "kordex-operator" not in rendered and "kind: CustomResourceDefinition" not in rendered,
         "no maintenance API permissions": "maintenancepolicies" not in rendered and "nodemaintenances" not in rendered,
-        "patch-only identity Secret RBAC": secret_verbs == ["patch"],
+        "name-scoped identity Secret get/patch RBAC": secret_verbs == ["get", "patch"],
         "enrollment and identity keys projected read-only": "secretName: kordex-enrollment" in rendered and "key: token" in rendered and "secretName: kordex-agent-identity" in rendered and "key: state.json" in rendered and "KORDEX_STATE_SECRET_FILE" in rendered,
         "image remains an explicit unconfigured placeholder": "@sha256:REPLACE_WITH_64_LOWERCASE_HEX_DIGEST" in rendered,
         "image destination is the approved Artifact Registry repository": "us-east1-docker.pkg.dev/kordex-fleet-platform/kordex-artifacts/agent" in rendered,

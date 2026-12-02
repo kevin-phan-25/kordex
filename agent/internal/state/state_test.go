@@ -166,7 +166,7 @@ func TestFileStoreRejectsPartiallyInitializedStateOnRestart(t *testing.T) {
 		t.Fatal("treated partial persisted identity as a fresh installation")
 	}
 }
-func TestProjectedSecretStoreLoadsProjectedFileAndPatchesWithoutSecretRead(t *testing.T) {
+func TestProjectedSecretStoreLoadsAuthoritativeSecretAndPatchesWithCAS(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	versioned := filepath.Join(dir, "..2026_11_19_00_00_00.000000001")
@@ -215,18 +215,35 @@ func TestProjectedSecretStoreLoadsProjectedFileAndPatchesWithoutSecretRead(t *te
 	if err = store.Save(ctx, &stale); err == nil {
 		t.Fatal("accepted a stale projected identity writer")
 	}
-	for _, action := range kube.Actions() {
-		if action.GetVerb() == "get" && action.GetResource().Resource == "secrets" {
-			t.Fatal("agent state store read a Kubernetes Secret through the API")
-		}
-	}
-	patchAction, ok := kube.Actions()[0].(interface {
+	var patchAction interface {
 		GetVerb() string
 		GetPatchType() types.PatchType
 		GetPatch() []byte
-	})
-	if !ok || patchAction.GetPatchType() != types.JSONPatchType || !bytes.Contains(patchAction.GetPatch(), []byte("state.json")) {
+	}
+	var sawNamedGet bool
+	for _, action := range kube.Actions() {
+		if action.GetVerb() == "get" && action.GetResource().Resource == "secrets" && action.GetNamespace() == "test" {
+			if getAction, ok := action.(interface{ GetName() string }); ok && getAction.GetName() == "identity" {
+				sawNamedGet = true
+			}
+		}
+		if candidate, ok := action.(interface {
+			GetVerb() string
+			GetPatchType() types.PatchType
+			GetPatch() []byte
+		}); ok && candidate.GetVerb() == "patch" && patchAction == nil {
+			patchAction = candidate
+		}
+	}
+	if !sawNamedGet {
+		t.Fatal("agent did not read the authoritative, exactly named identity Secret")
+	}
+	if patchAction == nil || patchAction.GetPatchType() != types.JSONPatchType || !bytes.Contains(patchAction.GetPatch(), []byte("state.json")) {
 		t.Fatal("identity persistence did not use a state-key JSON Patch")
+	}
+	var operations []map[string]any
+	if err := json.Unmarshal(patchAction.GetPatch(), &operations); err != nil || len(operations) != 2 || operations[0]["op"] != "test" || operations[1]["op"] != "replace" {
+		t.Fatalf("identity update did not retain atomic JSON Patch test/replace: %#v err=%v", operations, err)
 	}
 }
 
@@ -282,18 +299,71 @@ func TestProjectedSecretStoreRetainsSuccessfulCASStateAcrossProjectionLag(t *tes
 	if err = os.WriteFile(versionedFile, originalJSON, 0400); err != nil {
 		t.Fatal(err)
 	}
-	loaded.PrivateKey[0] ^= 0xff
-	reloaded, err := store.Load(ctx)
+	// Restart with the projected volume deliberately left at the old bytes.
+	// A new process must use the current API Secret, not the lagging projection.
+	restarted := &ProjectedSecretStore{Client: kube, Namespace: "test", Name: "identity", Path: projectedPath}
+	reloaded, err := restarted.Load(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if reloaded.Version != original.Version+1 || reloaded.Revision != loaded.Revision || string(reloaded.PrivateKey) != string(key) {
-		t.Fatal("projected-file propagation lag replaced the last CAS-confirmed state")
+		t.Fatal("agent restart loaded stale projected bytes instead of authoritative CAS state")
 	}
-	for _, action := range kube.Actions() {
-		if action.GetVerb() == "get" && action.GetResource().Resource == "secrets" {
-			t.Fatal("projection-lag recovery read a Kubernetes Secret through the API")
+}
+
+func TestProjectedSecretStoreUsesAuthoritativeStateAcrossSyncCyclesAndRestart(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleProjection := State{ClusterID: "11111111-1111-4111-8111-111111111111", ClusterUID: "uid", PrivateKey: key, Version: 10}
+	authoritative := staleProjection
+	authoritative.Version++
+	staleBytes, err := json.Marshal(staleProjection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authoritativeBytes, err := json.Marshal(authoritative)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectionPath := filepath.Join(dir, "state.json")
+	if err = os.WriteFile(projectionPath, staleBytes, 0400); err != nil {
+		t.Fatal(err)
+	}
+	kube := fake.NewClientset(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "identity", Namespace: "test"},
+		Data:       map[string][]byte{"state.json": authoritativeBytes},
+	})
+	store := &ProjectedSecretStore{Client: kube, Namespace: "test", Name: "identity", Path: projectionPath}
+	for cycle := 0; cycle < 8; cycle++ {
+		if cycle == 4 {
+			// A process restart clears all in-memory state while the mounted file
+			// remains stale. Subsequent reads must still begin at API state.
+			store = &ProjectedSecretStore{Client: kube, Namespace: "test", Name: "identity", Path: projectionPath}
 		}
+		state, loadErr := store.Load(ctx)
+		if loadErr != nil {
+			t.Fatalf("cycle %d authoritative read failed: %v", cycle, loadErr)
+		}
+		wantVersion := authoritative.Version + int64(cycle)
+		if state.Version != wantVersion {
+			t.Fatalf("cycle %d loaded version %d from stale projection; want %d", cycle, state.Version, wantVersion)
+		}
+		state.Version++
+		if saveErr := store.Save(ctx, &state); saveErr != nil {
+			t.Fatalf("cycle %d compare-and-swap failed: %v", cycle, saveErr)
+		}
+	}
+	secret, err := kube.CoreV1().Secrets("test").Get(ctx, "identity", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persisted State
+	if err = json.Unmarshal(secret.Data["state.json"], &persisted); err != nil || persisted.Version != authoritative.Version+8 {
+		t.Fatalf("authoritative state did not advance through stale projection cycles: version=%d err=%v", persisted.Version, err)
 	}
 }
 
@@ -325,8 +395,31 @@ func TestProjectedSecretStoreFailsClosedWhenCASSeedIsMissing(t *testing.T) {
 	if err = store.Save(ctx, &state); err == nil {
 		t.Fatal("accepted a blind write when the initial Secret state was not seeded for CAS")
 	}
-	if len(kube.Actions()) != 0 {
-		t.Fatal("attempted an API write without an initial compare-and-swap value")
+	for _, action := range kube.Actions() {
+		if action.GetVerb() == "patch" {
+			t.Fatal("attempted an API write without an initial compare-and-swap value")
+		}
+	}
+}
+
+func TestProjectedSecretStoreDoesNotFallBackToProjectionWhenSecretReadFails(t *testing.T) {
+	ctx := context.Background()
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projected := State{ClusterID: "11111111-1111-4111-8111-111111111111", ClusterUID: "uid", PrivateKey: key, Version: 9}
+	projectedBytes, err := json.Marshal(projected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err = os.WriteFile(path, projectedBytes, 0400); err != nil {
+		t.Fatal(err)
+	}
+	store := &ProjectedSecretStore{Client: fake.NewClientset(), Namespace: "test", Name: "identity", Path: path}
+	if state, loadErr := store.Load(ctx); loadErr == nil {
+		t.Fatalf("accepted projected state after authoritative Secret read failed: %+v", state)
 	}
 }
 

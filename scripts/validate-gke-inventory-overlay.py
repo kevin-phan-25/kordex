@@ -118,8 +118,8 @@ def validation_errors(rendered: str) -> list[str]:
         rendered,
     )
     secret_verbs = re.findall(r"- ([a-z]+)", secret_rule.group("verbs")) if secret_rule else []
-    if secret_verbs != ["patch"]:
-        errors.append("agent RBAC must allow patch only on the identity Secret, with no Secret reads")
+    if secret_verbs != ["get", "patch"]:
+        errors.append("agent RBAC must allow get and patch only on the named identity Secret")
     return errors
 
 def main() -> int:

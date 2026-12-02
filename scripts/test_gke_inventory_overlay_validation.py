@@ -37,6 +37,7 @@ class OverlayValidationTests(unittest.TestCase):
             "  resources:",
             "  - secrets",
             "  verbs:",
+            "  - get",
             "  - patch",
             "---",
             "apiVersion: apps/v1",
@@ -133,18 +134,18 @@ class OverlayValidationTests(unittest.TestCase):
         errors = MODULE.validation_errors(self.manifest + "\nenrollment-token: should-not-exist\n")
         self.assertTrue(any("enrollment credentials" in error for error in errors))
 
-    def test_rejects_secret_read_permission(self) -> None:
-        rendered = self.manifest.replace("  - patch", "  - get")
+    def test_rejects_secret_list_or_watch_permission(self) -> None:
+        rendered = self.manifest.replace("  - patch", "  - list")
         self.assertTrue(
-            any("no Secret reads" in error for error in MODULE.validation_errors(rendered))
+            any("get and patch only" in error for error in MODULE.validation_errors(rendered))
         )
 
-    def test_helm_agent_uses_projected_state_and_patch_only_secret_permission(self) -> None:
+    def test_helm_agent_uses_authoritative_state_and_name_scoped_secret_permission(self) -> None:
         root = Path(__file__).resolve().parents[1]
         rbac = (root / "deployments/helm/kordex-agent/templates/rbac.yaml").read_text()
         deployment = (root / "deployments/helm/kordex-agent/templates/deployment.yaml").read_text()
-        self.assertIn("verbs: [patch]", rbac)
-        self.assertNotIn("resourceNames: [{{ include \"kordex-agent.name\" . }}-identity]\n    verbs: [get, update]", rbac)
+        self.assertIn("resourceNames: [{{ include \"kordex-agent.name\" . }}-identity]\n    verbs: [get, patch]", rbac)
+        self.assertNotIn("resources: [secrets]\n    verbs: [list, watch]", rbac)
         self.assertIn("KORDEX_STATE_SECRET_FILE", deployment)
         self.assertIn("mountPath: /var/run/kordex/identity", deployment)
 

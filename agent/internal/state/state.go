@@ -207,37 +207,54 @@ func validateExistingStateFile(path string) error {
 	return nil
 }
 
-// ProjectedSecretStore reads identity through kubelet's read-only Secret volume
-// and updates only the state key with JSON Patch compare-and-swap. The agent
-// therefore needs patch permission for its named Secret, but no Secret read.
+// ProjectedSecretStore reads the authoritative Secret object for the exact
+// identity key and updates only that key with JSON Patch compare-and-swap.
+// The projected file remains available to local diagnostics, but is not used
+// as the running agent's CAS source because kubelet projection may lag.
 type ProjectedSecretStore struct {
 	Client          kubernetes.Interface
 	Namespace, Name string
 	Path            string
 	mu              sync.Mutex
-	cached          *State
 }
 
-func (k *ProjectedSecretStore) Load(_ context.Context) (State, error) {
+func (k *ProjectedSecretStore) Load(ctx context.Context) (State, error) {
 	if k == nil {
 		return State{}, fmt.Errorf("projected identity Secret store is required")
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if k.cached != nil {
-		cached := cloneState(*k.cached)
-		return cached, cached.Validate()
-	}
 	var s State
 	if k.Path == "" {
 		return s, fmt.Errorf("projected agent state path is required")
 	}
-	b, err := readProjectedState(k.Path)
-	if err != nil {
-		return s, err
+	var b []byte
+	if k.Client != nil {
+		if k.Namespace == "" || k.Name == "" {
+			return s, fmt.Errorf("projected identity Secret namespace and name are required")
+		}
+		// The projected volume can lag the API object by a kubelet sync period.
+		// Read the one named Secret as the authoritative CAS value; JSON Patch's
+		// test operation in Save still fences any concurrent writer after this read.
+		secret, err := k.Client.CoreV1().Secrets(k.Namespace).Get(ctx, k.Name, metav1.GetOptions{})
+		if err != nil {
+			return s, fmt.Errorf("read authoritative agent identity Secret: %w", err)
+		}
+		if secret.Namespace != k.Namespace || secret.Name != k.Name {
+			return s, fmt.Errorf("authoritative agent identity Secret identity mismatch")
+		}
+		b = append([]byte(nil), secret.Data["state.json"]...)
+	} else {
+		// Used only by the local connectivity diagnostic, which has no API client.
+		// The running agent always uses the authoritative Kubernetes API path above.
+		var err error
+		b, err = readProjectedState(k.Path)
+		if err != nil {
+			return s, err
+		}
 	}
 	if len(b) > 0 {
-		if err = json.Unmarshal(b, &s); err != nil {
+		if err := json.Unmarshal(b, &s); err != nil {
 			return s, err
 		}
 		s.Revision = "v1:" + base64.StdEncoding.EncodeToString(b)
@@ -284,15 +301,7 @@ func (k *ProjectedSecretStore) Save(ctx context.Context, s *State) error {
 		return err
 	}
 	s.Revision = "v1:" + updated
-	cached := cloneState(*s)
-	k.cached = &cached
 	return nil
-}
-
-func cloneState(s State) State {
-	s.PrivateKey = append([]byte(nil), s.PrivateKey...)
-	s.PendingKey = append([]byte(nil), s.PendingKey...)
-	return s
 }
 
 func readProjectedState(path string) ([]byte, error) {
