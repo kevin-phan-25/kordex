@@ -810,6 +810,20 @@ func TestAnsibleJobIsPreparedBeforeItCanRun(t *testing.T) {
 	if jobPod.AutomountServiceAccountToken == nil || *jobPod.AutomountServiceAccountToken {
 		t.Fatal("Ansible EE Job can receive a Kubernetes service account token")
 	}
+	container := jobPod.Containers[0]
+	mountPath := make(map[string]string, len(container.VolumeMounts))
+	for _, mount := range container.VolumeMounts {
+		mountPath[mount.Name] = mount.MountPath
+	}
+	if mountPath["ssh-credentials"] != "/run/kordex-ssh" || mountPath["known-hosts"] != "/run/kordex-known-hosts" || mountPath["work"] != "/var/run/kordex" {
+		t.Fatalf("EE credential mounts must not be shadowed by the /var/run/kordex work volume: %v", mountPath)
+	}
+	for _, name := range []string{"ssh-credentials", "known-hosts"} {
+		path := mountPath[name]
+		if strings.HasPrefix(path, "/run/kordex/") || strings.HasPrefix(path, "/var/run/kordex/") || path == "/run/kordex" || path == "/var/run/kordex" {
+			t.Fatalf("EE %s mount is nested under the workspace's /run alias: %q", name, path)
+		}
+	}
 	if job.Spec.Template.Spec.Containers[0].TerminationMessagePolicy != corev1.TerminationMessageFallbackToLogsOnError {
 		t.Fatal("failed EE container is not configured to expose its structured error code")
 	}

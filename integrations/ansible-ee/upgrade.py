@@ -29,8 +29,11 @@ SUPPORTED_OS_RELEASES = {
     ("amzn", "2023", ""): "rhel",
 }
 COLLECTIONS_LOCK_PATH = Path("/usr/share/kordex/collections.lock")
-KEY_SOURCE = Path("/run/kordex/ssh/id_ed25519")
-KNOWN_HOSTS = Path("/run/kordex/known-hosts/known_hosts")
+# Keep projected credentials outside /run/kordex. The Job's writable work
+# volume is mounted at /var/run/kordex, which aliases /run/kordex on supported
+# Linux images and would otherwise shadow nested credential mounts.
+KEY_SOURCE = Path("/run/kordex-ssh/id_ed25519")
+KNOWN_HOSTS = Path("/run/kordex-known-hosts/known_hosts")
 RECEIPT_PREFIX = "KORDEX_EE_RECEIPT="
 DIAGNOSTIC_PREFIX = "KORDEX_EE_DIAGNOSTIC="
 

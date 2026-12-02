@@ -995,7 +995,7 @@ func (e *AnsibleJobExecutor) job(request AnsibleJobRequest, name string) *batchv
 							{Name: "ANSIBLE_LOCAL_TEMP", Value: "/var/run/kordex/tmp"},
 						},
 						SecurityContext: &corev1.SecurityContext{AllowPrivilegeEscalation: &falseValue, ReadOnlyRootFilesystem: &trueValue, Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}},
-						VolumeMounts:    []corev1.VolumeMount{{Name: "request", MountPath: "/etc/kordex", ReadOnly: true}, {Name: "ssh-credentials", MountPath: "/run/kordex/ssh", ReadOnly: true}, {Name: "known-hosts", MountPath: "/run/kordex/known-hosts", ReadOnly: true}, {Name: "work", MountPath: "/var/run/kordex"}},
+						VolumeMounts:    []corev1.VolumeMount{{Name: "request", MountPath: "/etc/kordex", ReadOnly: true}, {Name: "ssh-credentials", MountPath: "/run/kordex-ssh", ReadOnly: true}, {Name: "known-hosts", MountPath: "/run/kordex-known-hosts", ReadOnly: true}, {Name: "work", MountPath: "/var/run/kordex"}},
 						Resources:       corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resourceQuantity("100m"), corev1.ResourceMemory: resourceQuantity("128Mi")}, Limits: corev1.ResourceList{corev1.ResourceCPU: resourceQuantity("2"), corev1.ResourceMemory: resourceQuantity("2Gi")}},
 					}},
 					Volumes: []corev1.Volume{
