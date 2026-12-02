@@ -165,20 +165,16 @@ def _build_test_offline_package_fixture(work: Path) -> tuple[Path, Path, Path]:
 
     manifest_doc = {
         "schemaVersion": 1,
+        "policyName": policy_doc["metadata"]["name"],
+        "policyId": policy_doc["spec"]["upgrade"]["id"],
         "planDigest": plan_digest,
         "osFamily": "debian",
-        "osId": "debian",
-        "osMajor": "13",
-        "osPointRelease": "13.8",
-        "packageManager": "apt",
         "artifacts": [
             {
                 "name": "openssl",
                 "version": "3.5.0-1+deb13u1",
-                "architecture": "amd64",
-                "filename": f"artifacts/{pkg_sha}.deb",
                 "sha256": pkg_sha,
-                "size": len(pkg_bytes),
+                "file": f"artifacts/{pkg_sha}.deb",
             }
         ],
     }
@@ -314,7 +310,13 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
             # without depending on a registry or a workspace escape.
             shutil.copytree(REPO_ROOT / "dashboard/node_modules", dash_build / "node_modules", symlinks=True)
             self.assertTrue((dash_build / "node_modules/next/package.json").is_file())
-            dash_env = dict(os.environ, NEXT_TELEMETRY_DISABLED="1", NODE_ENV="production")
+            dash_env = dict(
+                os.environ,
+                NEXT_TELEMETRY_DISABLED="1",
+                NODE_ENV="production",
+                NODE_OPTIONS="--max-old-space-size=1024",
+                GOMAXPROCS="2",
+            )
             dash_build_res = subprocess.run(
                 ["npm", "run", "build"],
                 cwd=str(dash_build), env=dash_env, capture_output=True, text=True,
@@ -326,6 +328,7 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                 shutil.copytree(dash_build / ".next/static", dash_runtime / ".next/static")
             if (dash_build / "public").is_dir():
                 shutil.copytree(dash_build / "public", dash_runtime / "public")
+            shutil.rmtree(dash_build)
 
             # 4. Copy local envtest binaries + CRDs + offline package fixture.
             k8s_bins = work / "k8s-bins"
@@ -336,6 +339,7 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                     shutil.copy2(src, k8s_bins / bname)
                     os.chmod(k8s_bins / bname, 0o755)
             shutil.copytree(REPO_ROOT / "deployments/kustomize/base/crds", work / "crds")
+            shutil.copy2(REPO_ROOT / "deployments/kustomize/base/leases.yaml", work / "leases.yaml")
             pkg_policy, pkg_valid_tar, pkg_tampered_tar = _build_test_offline_package_fixture(work)
 
             # 5. Generate ephemeral test-only PKI, Ed25519 keys, hub trust bundle, and witness binding.
@@ -393,12 +397,14 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
             reg_priv, reg_pub, _, _ = _gen_ed25519(cfg, "reg")
             cp_priv, cp_pub, _, cp_fp = _gen_ed25519(cfg, "cp")
             wit_priv, wit_pub, _, wit_fp = _gen_ed25519(cfg, "wit")
+            recovery_priv, recovery_pub, _, recovery_fp = _gen_ed25519(cfg, "recovery")
             for src, dst in (
                 (root_priv, "root.key"), (root_pub, "root.pub"),
                 (att_priv, "att.key"), (att_pub, "att.pub"),
                 (reg_priv, "reg.key"), (reg_pub, "reg.pub"),
                 (cp_priv, "cp.key"), (cp_pub, "cp.pub"),
                 (wit_priv, "wit.key"), (wit_pub, "wit.pub"),
+                (recovery_priv, "recovery.key"), (recovery_pub, "recovery.pub"),
             ):
                 shutil.copy2(src, cfg / dst)
 
@@ -424,7 +430,17 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
             (cfg / "cp.db.url").write_text("postgres://kordex:airgappass@127.0.0.1:5432/kordex_cp?sslmode=disable\n", encoding="utf-8")
             (cfg / "trust.db.url").write_text("postgres://kordex:airgappass@127.0.0.1:5432/kordex_trust?sslmode=disable\n", encoding="utf-8")
             (cfg / "replay.db.url").write_text("postgres://kordex:airgappass@127.0.0.1:5432/kordex_replay?sslmode=disable\n", encoding="utf-8")
+            (cfg / "recovery.db.url").write_text("postgres://kordex:airgappass@127.0.0.1:5433/kordex_recovery?sslmode=disable\n", encoding="utf-8")
             (cfg / "tokens.csv").write_text("airgap-k8s-admin-token-0123456789,admin,1,\"system:masters\"\n", encoding="utf-8")
+            authorization_policy = {
+                "CN=airgap-client": {
+                    "namespaces": ["production"],
+                    "actions": ["reserve-run", "accept-run", "lookup-run", "resolve-operation"],
+                }
+            }
+            (cfg / "authorization-policy.json").write_text(
+                json.dumps(authorization_policy, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8",
+            )
             for p in cfg.iterdir():
                 os.chmod(p, 0o444)
 
@@ -506,6 +522,15 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                     func runWitness(dir string) {
                         witKey := loadPriv(dir + "/wit.key")
                         authPub, authFP := loadPub(dir + "/cp.pub")
+                        recoveryPub, recoveryFP := loadPub(dir + "/recovery.pub")
+                        type authorityIdentity struct {
+                            publicKey   ed25519.PublicKey
+                            authorityID string
+                        }
+                        authorities := map[string]authorityIdentity{
+                            authFP:      {publicKey: authPub, authorityID: "airgap-replay-v1"},
+                            recoveryFP:  {publicKey: recoveryPub, authorityID: "airgap-recovery-v1"},
+                        }
                         caPool := x509.NewCertPool()
                         caPool.AppendCertsFromPEM(mustRead(dir + "/ca.crt"))
                         srvCert, err := tls.LoadX509KeyPair(dir+"/server.crt", dir+"/server.key")
@@ -514,13 +539,15 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                         }
                         var mu sync.Mutex
                         heads := map[string]witHead{}
-                        signRec := func(cust, ns, reqID string, h witHead) []byte {
+                        consumedRequests := map[string]struct{}{}
+                        signRec := func(authorityID, authorityFP, cust, ns, reqID string, h witHead) []byte {
                             m := map[string]any{
                                 "protocolVersion": "kordex-recovery-witness-v1", "witnessId": "airgap-plat-witness",
-                                "authorityId": "airgap-replay-v1", "authorityKeyFingerprint": authFP,
+                                "authorityId": authorityID, "authorityKeyFingerprint": authorityFP,
                                 "customerId": cust, "namespace": ns, "sequence": h.Seq, "digest": h.Digest,
                                 "previousDigest": h.Prev, "operationId": h.OpID, "operationSha256": h.OpSHA,
-                                "requestId": reqID, "recordedAt": time.Now().UTC().Format(time.RFC3339Nano),
+                                "requestId": reqID, "issuedAt": time.Now().UTC().Format(time.RFC3339Nano),
+                                "signature": "",
                             }
                             u := canonJSON(m)
                             m["signature"] = base64.RawStdEncoding.EncodeToString(ed25519.Sign(witKey, u))
@@ -530,22 +557,44 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                         mux.HandleFunc("/v1/checkpoints/read", func(w http.ResponseWriter, r *http.Request) {
                             raw, _ := io.ReadAll(r.Body)
                             var req map[string]any
-                            _ = json.Unmarshal(raw, &req)
-                            sig, _ := base64.RawStdEncoding.DecodeString(req["signature"].(string))
+                            if json.Unmarshal(raw, &req) != nil {
+                                http.Error(w, "invalid request", 400)
+                                return
+                            }
+                            authorityID, _ := req["authorityId"].(string)
+                            authorityFP, _ := req["authorityKeyFingerprint"].(string)
+                            authority, authorized := authorities[authorityFP]
+                            if !authorized || authority.authorityID != authorityID {
+                                fmt.Printf("witness read rejected: unrecognized authority id=%q fingerprint=%q\\n", authorityID, authorityFP)
+                                http.Error(w, "unknown authority", 403)
+                                return
+                            }
+                            sigText, _ := req["signature"].(string)
+                            sig, _ := base64.RawStdEncoding.DecodeString(sigText)
                             req["signature"] = ""
-                            if !ed25519.Verify(authPub, canonJSON(req), sig) {
+                            issuedAt, timeErr := time.Parse(time.RFC3339Nano, fmt.Sprint(req["issuedAt"]))
+                            if timeErr != nil || time.Since(issuedAt) > 2*time.Minute || time.Until(issuedAt) > 30*time.Second ||
+                                !ed25519.Verify(authority.publicKey, canonJSON(req), sig) {
+                                fmt.Printf("witness read rejected: invalid signature or timestamp authority=%q\\n", authorityID)
                                 http.Error(w, "bad sig", 403)
                                 return
                             }
                             cust, ns, reqID := req["customerId"].(string), req["namespace"].(string), req["requestId"].(string)
                             mu.Lock()
-                            cur, ok := heads[cust+"|"+ns]
+                            requestKey := authorityID + "|" + reqID
+                            if _, replayed := consumedRequests[requestKey]; replayed {
+                                mu.Unlock()
+                                http.Error(w, "replayed request", 409)
+                                return
+                            }
+                            consumedRequests[requestKey] = struct{}{}
+                            cur, ok := heads[cust+"|"+authorityID+"|"+ns]
                             mu.Unlock()
                             if !ok {
-                                cur = witHead{Seq: -1, Digest: strings.Repeat("0", 64), Prev: strings.Repeat("0", 64), OpSHA: strings.Repeat("0", 64)}
+                                cur = witHead{Seq: -1, Digest: strings.Repeat("0", 64)}
                             }
                             w.Header().Set("Content-Type", "application/json")
-                            _, _ = w.Write(signRec(cust, ns, reqID, cur))
+                            _, _ = w.Write(signRec(authorityID, authorityFP, cust, ns, reqID, cur))
                         })
                         mux.HandleFunc("/v1/checkpoints/advance", func(w http.ResponseWriter, r *http.Request) {
                             raw, _ := io.ReadAll(r.Body)
@@ -553,28 +602,64 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                                 Checkpoint          map[string]any `json:"checkpoint"`
                                 Payload             string         `json:"payload"`
                                 CheckpointSignature string         `json:"checkpointSignature"`
+                                RequestSignature    string         `json:"requestSignature"`
                             }
                             _ = json.Unmarshal(raw, &env)
+                            cp := env.Checkpoint
+                            authorityID, _ := cp["authorityId"].(string)
+                            authorityFP, _ := cp["authorityKeyFingerprint"].(string)
+                            authority, authorized := authorities[authorityFP]
+                            if !authorized || authority.authorityID != authorityID {
+                                fmt.Printf("witness advance rejected: unrecognized authority id=%q fingerprint=%q\\n", authorityID, authorityFP)
+                                http.Error(w, "unknown authority", 403)
+                                return
+                            }
+                            requestSig, _ := base64.RawStdEncoding.DecodeString(env.RequestSignature)
+                            unsignedEnvelope := map[string]any{
+                                "checkpoint": env.Checkpoint,
+                                "payload": env.Payload,
+                                "checkpointSignature": env.CheckpointSignature,
+                                "requestSignature": "",
+                            }
+                            if !ed25519.Verify(authority.publicKey, canonJSON(unsignedEnvelope), requestSig) {
+                                fmt.Printf("witness advance rejected: request signature authority=%q\\n", authorityID)
+                                http.Error(w, "bad request signature", 403)
+                                return
+                            }
                             cpPayload, _ := base64.RawStdEncoding.DecodeString(env.Payload)
                             cpSig, _ := base64.RawStdEncoding.DecodeString(env.CheckpointSignature)
-                            if !ed25519.Verify(authPub, cpPayload, cpSig) {
+                            if !ed25519.Verify(authority.publicKey, cpPayload, cpSig) || sha256Hex(cpPayload) != cp["digest"] {
+                                fmt.Printf("witness advance rejected: checkpoint signature or digest authority=%q\\n", authorityID)
                                 http.Error(w, "bad cp sig", 403)
                                 return
                             }
-                            cp := env.Checkpoint
                             cust, ns := cp["customerId"].(string), cp["namespace"].(string)
                             seq := int64(cp["sequence"].(float64))
                             dig, prev := cp["digest"].(string), cp["previousDigest"].(string)
                             opID, opSHA, reqID := cp["operationId"].(string), cp["operationSha256"].(string), cp["requestId"].(string)
+                            issuedAt, timeErr := time.Parse(time.RFC3339Nano, cp["issuedAt"].(string))
+                            if timeErr != nil || time.Since(issuedAt) > 2*time.Minute || time.Until(issuedAt) > 30*time.Second {
+                                fmt.Printf("witness advance rejected: stale challenge authority=%q\\n", authorityID)
+                                http.Error(w, "stale checkpoint challenge", 403)
+                                return
+                            }
                             mu.Lock()
-                            cur, ok := heads[cust+"|"+ns]
+                            requestKey := authorityID + "|" + reqID
+                            if _, replayed := consumedRequests[requestKey]; replayed {
+                                mu.Unlock()
+                                http.Error(w, "replayed request", 409)
+                                return
+                            }
+                            consumedRequests[requestKey] = struct{}{}
+                            headKey := cust+"|"+authorityID+"|"+ns
+                            cur, ok := heads[headKey]
                             if !ok && seq == 0 {
                                 cur = witHead{Seq: 0, Digest: dig, Prev: prev, OpID: opID, OpSHA: opSHA}
-                                heads[cust+"|"+ns] = cur
-                            } else if ok && seq == cur.Seq && dig == cur.Digest {
+                                heads[headKey] = cur
+                            } else if ok && seq == cur.Seq && dig == cur.Digest && prev == cur.Prev && opID == cur.OpID && opSHA == cur.OpSHA {
                             } else if ok && seq == cur.Seq+1 && prev == cur.Digest {
                                 cur = witHead{Seq: seq, Digest: dig, Prev: prev, OpID: opID, OpSHA: opSHA}
-                                heads[cust+"|"+ns] = cur
+                                heads[headKey] = cur
                             } else {
                                 mu.Unlock()
                                 http.Error(w, "conflict", 409)
@@ -582,7 +667,7 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                             }
                             mu.Unlock()
                             w.Header().Set("Content-Type", "application/json")
-                            _, _ = w.Write(signRec(cust, ns, reqID, cur))
+                            _, _ = w.Write(signRec(authorityID, authorityFP, cust, ns, reqID, cur))
                         })
                         srv := &http.Server{
                             Addr: "127.0.0.1:8449", Handler: mux,
@@ -787,30 +872,46 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                             rootKey := loadPriv(dir + "/root.key")
                             _, rootFP := loadPub(dir + "/root.pub")
 
-                            if code, _ := httpJSON(noAuthTLS, http.MethodPost, "https://127.0.0.1:8444/v1/trust-state/read", "", map[string]any{"customerId": "airgap-customer", "namespace": "production", "requestId": randHex()}); code == 200 {
-                                panic("unauthenticated trust-state read unexpectedly succeeded")
+                            unauthReq, err := http.NewRequest(http.MethodPost, "https://127.0.0.1:8444/v2/trust-state/read", bytes.NewReader(canonJSON(map[string]any{
+                                "schemaVersion": 1, "protocolVersion": "kordex-m3-trust-state-v2", "action": "read-state",
+                                "customerId": "airgap-customer", "backendIdentity": "airgap-trust-v1", "namespace": "production",
+                                "transitionId": "airgap-read-unauth-001", "requestId": randHex(),
+                            })))
+                            if err != nil {
+                                panic(err)
                             }
-                            code, r0 := httpJSON(mtlsCli, http.MethodPost, "https://127.0.0.1:8444/v1/trust-state/read", token, map[string]any{
-                                "protocolVersion": "kordex-trust-state-v1", "customerId": "airgap-customer", "namespace": "production", "requestId": randHex(),
+                            unauthResp, unauthErr := noAuthTLS.Do(unauthReq)
+                            if unauthErr == nil {
+                                _, _ = io.Copy(io.Discard, io.LimitReader(unauthResp.Body, 4096))
+                                unauthResp.Body.Close()
+                                if unauthResp.StatusCode == http.StatusOK {
+                                    panic("unauthenticated trust-state read unexpectedly succeeded")
+                                }
+                            } else if !strings.Contains(strings.ToLower(unauthErr.Error()), "certificate") {
+                                panic(fmt.Sprintf("unauthenticated trust-state request failed for unexpected reason: %v", unauthErr))
+                            }
+                            code, r0 := httpJSON(mtlsCli, http.MethodPost, "https://127.0.0.1:8444/v2/trust-state/read", token, map[string]any{
+                                "schemaVersion": 1, "protocolVersion": "kordex-m3-trust-state-v2", "action": "read-state",
+                                "customerId": "airgap-customer", "backendIdentity": "airgap-trust-v1", "namespace": "production",
+                                "transitionId": "airgap-read-initial-001", "requestId": randHex(),
                             })
                             if code != 200 || !strings.Contains(string(r0), `"sequence":0`) {
                                 panic(fmt.Sprintf("trust-state read seq 0 failed: %d %s", code, string(r0)))
                             }
-                            now := time.Now().UTC().Truncate(time.Second)
                             trustDoc := map[string]any{
                                 "schemaVersion": 1, "customerId": "airgap-customer", "sequence": 1,
-                                "issuedAt": now.Add(-time.Minute).Format(time.RFC3339),
-                                "expiresAt": now.Add(24 * time.Hour).Format(time.RFC3339),
-                                "keys": []any{},
+                                "trustState": map[string]any{"backendIdentity": "airgap-trust-v1", "namespace": "production"},
+                                "payload": "airgap-trust-state-generation-one",
                             }
                             docBytes := canonJSON(trustDoc)
                             docSig := ed25519.Sign(rootKey, docBytes)
-                            code, casOut := httpJSON(mtlsCli, http.MethodPost, "https://127.0.0.1:8444/v1/trust-state/cas", token, map[string]any{
-                                "protocolVersion": "kordex-trust-state-v1", "customerId": "airgap-customer", "namespace": "production",
-                                "requestId": randHex(), "transitionId": "airgap-cas-001", "expectedSequence": 0, "expectedConfigurationSha256": strings.Repeat("0", 64),
-                                "newSequence": 1, "newConfigurationSha256": sha256Hex(docBytes),
+                            code, casOut := httpJSON(mtlsCli, http.MethodPost, "https://127.0.0.1:8444/v2/trust-state/cas", token, map[string]any{
+                                "schemaVersion": 1, "protocolVersion": "kordex-m3-trust-state-v2", "action": "compare-and-swap",
+                                "customerId": "airgap-customer", "backendIdentity": "airgap-trust-v1", "namespace": "production",
+                                "requestId": randHex(), "transitionId": "airgap-cas-0001", "expectedSequence": 0, "expectedConfigurationSha256": strings.Repeat("0", 64),
+                                "newSequence": 1, "newConfigurationSha256": sha256Hex(docBytes), "configuration": trustDoc,
                                 "rootFingerprint": rootFP, "rootSignatureSha256": sha256Hex(docSig),
-                                "configurationJson": string(docBytes), "rootSignatureBase64": base64.RawStdEncoding.EncodeToString(docSig),
+                                "rootSignature": hex.EncodeToString(docSig),
                             })
                             if code != 200 || !strings.Contains(string(casOut), `"status":"committed"`) || !strings.Contains(string(casOut), `"sequence":1`) {
                                 panic(fmt.Sprintf("trust-state CAS failed: %d %s", code, string(casOut)))
@@ -824,7 +925,10 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                                 dec := json.NewDecoder(bytes.NewReader(raw))
                                 dec.UseNumber()
                                 _ = dec.Decode(&m)
-                                sig, _ := base64.RawStdEncoding.DecodeString(m["signature"].(string))
+                                sig, err := hex.DecodeString(m["signature"].(string))
+                                if err != nil || len(sig) != ed25519.SignatureSize {
+                                    panic("invalid replay receipt signature encoding")
+                                }
                                 u := map[string]any{}
                                 for k, v := range m {
                                     if k != "signature" {
@@ -836,14 +940,28 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                                 }
                                 return m
                             }
-                            if code, _ := httpJSON(noAuthTLS, http.MethodPost, "https://127.0.0.1:8443/v1/replay-registry", "", map[string]any{"schemaVersion": 1, "action": "lookup-run", "runId": "x"}); code == 200 {
-                                panic("unauthenticated replay-registry request succeeded")
+                            unauthReplayReq, err := http.NewRequest(http.MethodPost, "https://127.0.0.1:8443/v1/replay-registry", bytes.NewReader(canonJSON(map[string]any{
+                                "schemaVersion": 1, "action": "lookup-run", "runId": "x",
+                            })))
+                            if err != nil {
+                                panic(err)
                             }
-                            runID, runNonce := "run-plat-airgap-001", "nonce-plat-airgap-001"
+                            unauthReplayResp, unauthReplayErr := noAuthTLS.Do(unauthReplayReq)
+                            if unauthReplayErr == nil {
+                                _, _ = io.Copy(io.Discard, io.LimitReader(unauthReplayResp.Body, 4096))
+                                unauthReplayResp.Body.Close()
+                                if unauthReplayResp.StatusCode == http.StatusOK {
+                                    panic("unauthenticated replay-registry request succeeded")
+                                }
+                            } else if !strings.Contains(strings.ToLower(unauthReplayErr.Error()), "certificate") {
+                                panic(fmt.Sprintf("unauthenticated replay-registry request failed for unexpected reason: %v", unauthReplayErr))
+                            }
+                            now := time.Now().UTC().Truncate(time.Second)
+                            runID, runNonce := "run-plat-airgap-001", strings.Repeat("e", 64)
                             manifestSHA, reviewSHA := strings.Repeat("a", 64), strings.Repeat("b", 64)
                             trustSHA, matrixSHA := strings.Repeat("c", 64), strings.Repeat("d", 64)
                             code, resRaw := httpJSON(mtlsCli, http.MethodPost, "https://127.0.0.1:8443/v1/replay-registry", token, map[string]any{
-                                "schemaVersion": 1, "action": "reserve-run", "challenge": randHex(),
+                                "schemaVersion": 1, "action": "reserve-run",
                                 "runId": runID, "runNonce": runNonce, "trustConfigurationSha256": trustSHA, "canonicalMatrixSha256": matrixSHA,
                                 "createdAt": now.Format(time.RFC3339), "expiresAt": now.Add(time.Hour).Format(time.RFC3339),
                             })
@@ -947,11 +1065,13 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                                         } `json:"items"`
                                     }
                                     var pr struct {
-                                        Policies []struct {
-                                            Name       string `json:"name"`
-                                            UID        string `json:"uid"`
-                                            Generation int64  `json:"generation"`
-                                        } `json:"policies"`
+                                        Items []struct {
+                                            Policy struct {
+                                                Name       string `json:"name"`
+                                                UID        string `json:"uid"`
+                                                Generation int64  `json:"generation"`
+                                            } `json:"policy"`
+                                        } `json:"items"`
                                     }
                                     _ = json.Unmarshal(nodesRaw, &nr)
                                     _ = json.Unmarshal(polsRaw, &pr)
@@ -960,10 +1080,10 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                                             nodeUID = n.UID
                                         }
                                     }
-                                    for _, p := range pr.Policies {
-                                        if p.Name == "airgap-validate-policy" && p.UID != "" && p.Generation >= 1 {
-                                            policyUID = p.UID
-                                            policyGen = p.Generation
+                                    for _, p := range pr.Items {
+                                        if p.Policy.Name == "airgap-validate-policy" && p.Policy.UID != "" && p.Policy.Generation >= 1 {
+                                            policyUID = p.Policy.UID
+                                            policyGen = p.Policy.Generation
                                         }
                                     }
                                     if nodeUID != "" && policyUID != "" {
@@ -995,19 +1115,24 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                             // Wait for agent -> operator (Ed25519 permit verification + safety preflight) -> agent sync -> control-plane Succeeded!
                             opDeadline := time.Now().Add(60 * time.Second)
                             var finalPhase string
+                            var finalReason string
                             for time.Now().Before(opDeadline) {
                                 c, listRaw := httpJSON(plainCli, http.MethodGet, "http://127.0.0.1:8080/v1/organizations/"+ids.OrgID+"/clusters/"+ids.ClusterID+"/operations", token, nil)
                                 if c == 200 {
                                     var lr struct {
                                         Items []struct {
-                                            ID    string `json:"id"`
-                                            Phase string `json:"phase"`
+                                            ID     string `json:"id"`
+                                            Phase  string `json:"phase"`
+                                            Status struct {
+                                                Reason string `json:"reason"`
+                                            } `json:"status"`
                                         } `json:"items"`
                                     }
                                     _ = json.Unmarshal(listRaw, &lr)
                                     for _, item := range lr.Items {
                                         if item.ID == opID {
                                             finalPhase = item.Phase
+                                            finalReason = item.Status.Reason
                                         }
                                     }
                                     if finalPhase == "Succeeded" {
@@ -1017,7 +1142,7 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                                 time.Sleep(1 * time.Second)
                             }
                             if finalPhase != "Succeeded" {
-                                panic(fmt.Sprintf("authenticated maintenance workflow did not reach Succeeded; finalPhase=%q", finalPhase))
+                                panic(fmt.Sprintf("authenticated maintenance workflow did not reach Succeeded; finalPhase=%q finalReason=%q", finalPhase, finalReason))
                             }
                             fmt.Println("AUTHENTICATED_MAINTENANCE_WORKFLOW_VERIFIED=true")
                             return
@@ -1034,10 +1159,10 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                             mtlsCli := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: caPool, Certificates: []tls.Certificate{cliCert}}}, Timeout: 5 * time.Second}
                             token := strings.TrimSpace(string(mustRead(dir + "/token")))
                             code1, lk := httpJSON(mtlsCli, http.MethodPost, "https://127.0.0.1:8443/v1/replay-registry", token, map[string]any{
-                                "schemaVersion": 1, "action": "lookup-run", "runId": "run-plat-airgap-001", "runNonce": "nonce-plat-airgap-001",
+                                "schemaVersion": 1, "action": "lookup-run", "runId": "run-plat-airgap-001", "runNonce": strings.Repeat("e", 64),
                             })
                             code2, ro := httpJSON(mtlsCli, http.MethodPost, "https://127.0.0.1:8443/v1/replay-registry", token, map[string]any{
-                                "schemaVersion": 1, "action": "resolve-operation", "challenge": randHex(), "runId": "run-plat-airgap-001", "runNonce": "nonce-plat-airgap-001",
+                                "schemaVersion": 1, "action": "resolve-operation", "challenge": randHex(), "runId": "run-plat-airgap-001", "runNonce": strings.Repeat("e", 64),
                             })
                             if code1 != 200 || !strings.Contains(string(lk), `"state":"accepted"`) || code2 != 200 || !strings.Contains(string(ro), `"manifestSha256":"`+strings.Repeat("a", 64)+`"`) {
                                 panic(fmt.Sprintf("post-restart replay check failed: %d %s / %d %s", code1, string(lk), code2, string(ro)))
@@ -1046,16 +1171,118 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                         }
                     }
 
+                    func probeStatus(client *http.Client, endpoint, token string) int {
+                        req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+                        if err != nil {
+                            return 0
+                        }
+                        if token != "" {
+                            req.Header.Set("Authorization", "Bearer "+token)
+                        }
+                        resp, err := client.Do(req)
+                        if err != nil {
+                            return 0
+                        }
+                        defer resp.Body.Close()
+                        _, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+                        return resp.StatusCode
+                    }
+
+                    func waitForHTTP(endpoints []string) (bool, []int) {
+                        client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil}}
+                        statuses := make([]int, len(endpoints))
+                        for attempt := 0; attempt < 90; attempt++ {
+                            ready := true
+                            for i, endpoint := range endpoints {
+                                statuses[i] = probeStatus(client, endpoint, "")
+                                ready = ready && statuses[i] == http.StatusOK
+                            }
+                            if ready {
+                                return true, statuses
+                            }
+                            time.Sleep(500 * time.Millisecond)
+                        }
+                        return false, statuses
+                    }
+
+                    func runWaitInitial() {
+                        endpoints := []string{
+                            "http://127.0.0.1:8080/readyz",
+                            "http://127.0.0.1:18086/readyz",
+                            "http://127.0.0.1:18084/readyz",
+                            "http://127.0.0.1:18083/readyz",
+                            "http://127.0.0.1:5000/v2/",
+                            "http://127.0.0.1:3000/login",
+                        }
+                        ready, statuses := waitForHTTP(endpoints)
+                        if !ready {
+                            for i, endpoint := range endpoints {
+                                fmt.Printf("readiness %s=%d\\n", endpoint, statuses[i])
+                            }
+                            os.Exit(1)
+                        }
+                        fmt.Println("DISCONNECTED_INITIAL_STACK_READY=true")
+                    }
+
+                    func runWaitURL(endpoint string) {
+                        ready, statuses := waitForHTTP([]string{endpoint})
+                        if !ready {
+                            fmt.Printf("readiness %s=%d\\n", endpoint, statuses[0])
+                            os.Exit(1)
+                        }
+                    }
+
+                    func runWaitKubernetesAPI() {
+                        var certPEM []byte
+                        for attempt := 0; attempt < 90; attempt++ {
+                            certPEM, _ = os.ReadFile("/tmp/k8s-certs/apiserver.crt")
+                            if len(certPEM) != 0 {
+                                break
+                            }
+                            time.Sleep(500 * time.Millisecond)
+                        }
+                        if len(certPEM) == 0 {
+                            fmt.Println("kube-apiserver certificate was not generated")
+                            os.Exit(1)
+                        }
+                        roots := x509.NewCertPool()
+                        if !roots.AppendCertsFromPEM(certPEM) {
+                            panic("kube-apiserver CA certificate is invalid")
+                        }
+                        client := &http.Client{
+                            Timeout: 2 * time.Second,
+                            Transport: &http.Transport{Proxy: nil, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}},
+                        }
+                        token := "airgap-k8s-admin-token-0123456789"
+                        endpoint := "https://127.0.0.1:6443/readyz"
+                        for attempt := 0; attempt < 90; attempt++ {
+                            if probeStatus(client, endpoint, token) == http.StatusOK {
+                                fmt.Println("DISCONNECTED_KUBERNETES_API_READY=true")
+                                return
+                            }
+                            time.Sleep(500 * time.Millisecond)
+                        }
+                        fmt.Printf("kube-apiserver readiness status=%d\\n", probeStatus(client, endpoint, token))
+                        os.Exit(1)
+                    }
+
                     func main() {
                         mode := flag.String("mode", "", "mode")
                         dir := flag.String("dir", "", "cfg dir")
                         ociDir := flag.String("oci-dir", "", "oci dir")
+                        endpoint := flag.String("url", "", "HTTP readiness URL")
                         flag.Parse()
                         switch *mode {
                         case "witness":
                             runWitness(*dir)
                         case "phase1", "bootstrap-cp", "verify-maintenance", "post-restart":
                             runVerify(*dir, *ociDir, *mode)
+                        case "wait-initial":
+                            runWaitInitial()
+                        case "wait-url":
+                            runWaitURL(*endpoint)
+                        case "wait-kubernetes-api":
+                            runWaitKubernetesAPI()
                         default:
                             os.Exit(2)
                         }
@@ -1075,40 +1302,40 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                     """\
                     #!/bin/sh
                     set -eu
-                    mkdir -p /tmp/pgdata /run/postgresql /tmp/cfg /tmp/etcd /tmp/k8s-certs /tmp/logs
+                    mkdir -p /tmp/pgdata /tmp/recovery-pgdata /run/postgresql /tmp/cfg /tmp/etcd /tmp/k8s-certs /tmp/logs
+                    touch /tmp/logs/pg.log
+                    touch /tmp/logs/pg-recovery.log
+                    chown postgres:postgres /tmp/logs/pg.log /tmp/logs/pg-recovery.log
+                    chmod 0600 /tmp/logs/pg.log /tmp/logs/pg-recovery.log
                     cp /mnt/work/cfg/* /tmp/cfg/
                     chmod 0600 /tmp/cfg/*.key /tmp/cfg/*.seed /tmp/cfg/token /tmp/cfg/*.db.url /tmp/cfg/tokens.csv
-                    chown -R postgres:postgres /tmp/pgdata /run/postgresql
+                    chown -R postgres:postgres /tmp/pgdata /tmp/recovery-pgdata /run/postgresql
 
                     # Start PostgreSQL 17 locally on 127.0.0.1:5432 with 3 isolated DBs.
                     su -s /bin/sh postgres -c 'initdb -D /tmp/pgdata --auth=trust --username=kordex >/dev/null'
-                    su -s /bin/sh postgres -c 'pg_ctl -D /tmp/pgdata -l /tmp/logs/pg.log -o "-h 127.0.0.1 -p 5432" start >/dev/null'
+                    su -s /bin/sh postgres -c 'pg_ctl -D /tmp/pgdata -l /tmp/logs/pg.log -o "-h 127.0.0.1 -p 5432 -c shared_buffers=16MB -c max_connections=30 -c work_mem=2MB -c maintenance_work_mem=16MB -c fsync=on" start >/dev/null'
                     for db in kordex_cp kordex_trust kordex_replay; do
                       su -s /bin/sh postgres -c "createdb -h 127.0.0.1 -U kordex $db"
                     done
                     psql -h 127.0.0.1 -U kordex -d kordex_cp -c "ALTER USER kordex WITH PASSWORD 'airgappass';" >/dev/null
 
+                    # Keep the trust recovery authority on a second PostgreSQL cluster identity.
+                    su -s /bin/sh postgres -c 'initdb -D /tmp/recovery-pgdata --auth=trust --username=kordex >/dev/null'
+                    su -s /bin/sh postgres -c 'pg_ctl -D /tmp/recovery-pgdata -l /tmp/logs/pg-recovery.log -o "-h 127.0.0.1 -p 5433 -c shared_buffers=16MB -c max_connections=30 -c work_mem=2MB -c maintenance_work_mem=16MB -c fsync=on" start >/dev/null'
+                    su -s /bin/sh postgres -c 'createdb --maintenance-db=postgres -h 127.0.0.1 -p 5433 -U kordex kordex_recovery'
+                    psql -h 127.0.0.1 -p 5433 -U kordex -d kordex_recovery -c "ALTER USER kordex WITH PASSWORD 'airgappass';" >/dev/null
+
                     # Start loopback test-only witness on 127.0.0.1:8449.
                     /mnt/work/bins/platform-driver --mode witness --dir /tmp/cfg >/tmp/logs/witness.log 2>&1 &
 
-                    # Start etcd + kube-apiserver strictly on 127.0.0.1 inside --network=none.
+                    # Start etcd now; defer kube-apiserver until after the registry/dashboard phase.
+                    # This bounds peak memory while preserving the complete Kubernetes assertions.
                     /mnt/work/k8s-bins/etcd \
                       --data-dir=/tmp/etcd \
+                      --quota-backend-bytes=134217728 \
                       --listen-client-urls=http://127.0.0.1:2379 \
                       --advertise-client-urls=http://127.0.0.1:2379 \
                       --listen-peer-urls=http://127.0.0.1:2380 >/tmp/logs/etcd.log 2>&1 &
-                    /mnt/work/k8s-bins/kube-apiserver \
-                      --etcd-servers=http://127.0.0.1:2379 \
-                      --secure-port=6443 \
-                      --bind-address=127.0.0.1 \
-                      --advertise-address=127.0.0.1 \
-                      --service-cluster-ip-range=10.96.0.0/16 \
-                      --cert-dir=/tmp/k8s-certs \
-                      --service-account-issuer=https://kubernetes.default.svc \
-                      --service-account-key-file=/tmp/cfg/sa.pub \
-                      --service-account-signing-key-file=/tmp/cfg/sa.key \
-                      --token-auth-file=/tmp/cfg/tokens.csv \
-                      --authorization-mode=AlwaysAllow >/tmp/logs/apiserver.log 2>&1 &
 
                     # Run control-plane migrations and start control-plane on 127.0.0.1:8080.
                     export DATABASE_URL="$(cat /tmp/cfg/cp.db.url)"
@@ -1120,47 +1347,6 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                     export KORDEX_AUDIT_SIGNING_KEY_FILE="/tmp/cfg/audit.seed"
                     /mnt/work/bins/kordex -migrate >/tmp/logs/cp-migrate.log 2>&1
                     /mnt/work/bins/kordex >/tmp/logs/control-plane.log 2>&1 &
-
-                    # Start kordex-trust-state on 127.0.0.1:8444.
-                    /mnt/work/bins/kordex-trust-state \
-                      --listen=127.0.0.1:8444 \
-                      --probe-listen=127.0.0.1:18084 \
-                      --database-url-file=/tmp/cfg/trust.db.url \
-                      --customer-id=airgap-customer \
-                      --backend-identity=airgap-trust-v1 \
-                      --allowed-namespaces=production \
-                      --attestor-key-file=/tmp/cfg/att.key \
-                      --production-root-pub-file=/tmp/cfg/root.pub \
-                      --tls-cert-file=/tmp/cfg/server.crt \
-                      --tls-key-file=/tmp/cfg/server.key \
-                      --client-ca-file=/tmp/cfg/ca.crt \
-                      --allowed-client-subjects=airgap-client \
-                      --auth-token-file=/tmp/cfg/token >/tmp/logs/trust-state.log 2>&1 &
-
-                    # Start kordex-replay-registry on 127.0.0.1:8443.
-                    /mnt/work/bins/kordex-replay-registry \
-                      --listen=127.0.0.1:8443 \
-                      --probe-listen=127.0.0.1:18083 \
-                      --database-url-file=/tmp/cfg/replay.db.url \
-                      --customer-id=airgap-customer \
-                      --registry-identity=airgap-replay-v1 \
-                      --namespace=production \
-                      --signing-key-file=/tmp/cfg/reg.key \
-                      --checkpoint-authority-key-file=/tmp/cfg/cp.key \
-                      --production-root-pub-file=/tmp/cfg/root.pub \
-                      --recovery-witness-binding-file=/tmp/cfg/witness-binding.json \
-                      --recovery-witness-binding-signature-file=/tmp/cfg/witness-binding.sig \
-                      --recovery-witness-public-key-file=/tmp/cfg/wit.pub \
-                      --recovery-witness-ca-file=/tmp/cfg/ca.crt \
-                      --recovery-witness-client-cert-file=/tmp/cfg/client.crt \
-                      --recovery-witness-client-key-file=/tmp/cfg/client.key \
-                      --recovery-floor-file=/tmp/cfg/floors.json \
-                      --tls-cert-file=/tmp/cfg/server.crt \
-                      --tls-key-file=/tmp/cfg/server.key \
-                      --client-ca-file=/tmp/cfg/ca.crt \
-                      --allowed-client-subjects=airgap-client \
-                      --auth-token-file=/tmp/cfg/token >/tmp/logs/replay-registry.log 2>&1 &
-                    echo $! > /tmp/replay.pid
 
                     # Keep container alive until stopped.
                     while true; do sleep 60; done
@@ -1174,12 +1360,157 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
             subprocess.run(
                 [
                     "podman", "run", "-d", "--name", anchor_name, "--network=none",
+                    "-e", "GOMAXPROCS=2", "-e", "GOGC=40", "-e", "GOMEMLIMIT=256MiB",
                     "-v", f"{work}:/mnt/work:ro,z",
                     "--entrypoint", "/bin/sh",
                     "docker.io/library/postgres:17",
                     "/mnt/work/anchor_init.sh",
                 ],
                 check=True, stdout=subprocess.DEVNULL,
+            )
+
+            postgres_ready = False
+            for _ in range(60):
+                probe = subprocess.run(
+                    ["podman", "exec", anchor_name, "psql", "-h", "127.0.0.1", "-p", "5433", "-U", "kordex", "-d", "postgres", "-Atqc",
+                     "SELECT 1 FROM pg_database WHERE datname='kordex_recovery'"],
+                    capture_output=True, text=True,
+                )
+                if probe.returncode == 0 and probe.stdout.strip() == "1":
+                    postgres_ready = True
+                    break
+                time.sleep(0.5)
+            self.assertTrue(postgres_ready, msg="independent recovery PostgreSQL test cluster did not become ready")
+
+            cluster_id_result = subprocess.run(
+                ["podman", "exec", anchor_name, "/mnt/work/bins/kordex-trust-state",
+                 "--database-url-file=/tmp/cfg/recovery.db.url", "--print-postgres-system-identifier"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(
+                cluster_id_result.returncode, 0,
+                msg=f"could not read test recovery PostgreSQL identity: {cluster_id_result.stderr}",
+            )
+            recovery_cluster_id = cluster_id_result.stdout.strip()
+            self.assertRegex(recovery_cluster_id, r"^[1-9][0-9]*$")
+
+            binding_now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+            recovery_authority_id = "airgap-recovery-v1"
+            recovery_authority_binding = {
+                "schemaVersion": 2,
+                "protocolVersion": "kordex-trust-recovery-authority-binding-v2",
+                "trustVersion": 1,
+                "customerId": "airgap-customer",
+                "backendIdentity": "airgap-trust-v1",
+                "authorityId": recovery_authority_id,
+                "authorityClusterId": recovery_cluster_id,
+                "keyFingerprint": recovery_fp,
+                "rootFingerprint": root_fp,
+                "issuedAt": (binding_now - dt.timedelta(minutes=1)).isoformat().replace("+00:00", "Z"),
+                "expiresAt": (binding_now + dt.timedelta(hours=2)).isoformat().replace("+00:00", "Z"),
+            }
+            recovery_binding_bytes = customer_trust.canonical_json(recovery_authority_binding)
+            recovery_binding_file = cfg / "recovery-authority-binding.json"
+            recovery_binding_signature_file = cfg / "recovery-authority-binding.sig"
+            recovery_binding_file.write_bytes(recovery_binding_bytes)
+            recovery_binding_signature_file.write_bytes(_sign(root_priv, recovery_binding_bytes))
+
+            trust_witness_binding = {
+                "schemaVersion": 1,
+                "protocolVersion": "kordex-recovery-witness-binding-v1",
+                "witnessId": "airgap-plat-witness",
+                "endpoint": "https://127.0.0.1:8449",
+                "keyFingerprint": wit_fp,
+                "authorityKeyFingerprint": recovery_fp,
+                "rootFingerprint": root_fp,
+                "customerId": "airgap-customer",
+                "authorityId": recovery_authority_id,
+                "issuedAt": (binding_now - dt.timedelta(minutes=1)).isoformat().replace("+00:00", "Z"),
+                "expiresAt": (binding_now + dt.timedelta(hours=2)).isoformat().replace("+00:00", "Z"),
+            }
+            trust_witness_bytes = customer_trust.canonical_json(trust_witness_binding)
+            trust_witness_binding_file = cfg / "trust-witness-binding.json"
+            trust_witness_signature_file = cfg / "trust-witness-binding.sig"
+            trust_witness_binding_file.write_bytes(trust_witness_bytes)
+            trust_witness_signature_file.write_bytes(_sign(root_priv, trust_witness_bytes))
+            for path in (
+                recovery_binding_file, recovery_binding_signature_file,
+                trust_witness_binding_file, trust_witness_signature_file,
+            ):
+                os.chmod(path, 0o444)
+                copied = subprocess.run(
+                    ["podman", "cp", str(path), f"{anchor_name}:/tmp/cfg/{path.name}"],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(copied.returncode, 0, msg=f"could not stage test trust binding {path.name}: {copied.stderr}")
+
+            services_sh = textwrap.dedent(
+                """\
+                set -eu
+                mkdir -m 0700 /tmp/signer-volume
+                /mnt/work/bins/kordex-recovery-signer --initialize-audit-directory /tmp/signer-volume/audit
+                /mnt/work/bins/kordex-recovery-signer \
+                  --listen=127.0.0.1:8445 --probe-listen=127.0.0.1:18086 \
+                  --tls-cert-file=/tmp/cfg/server.crt --tls-key-file=/tmp/cfg/server.key \
+                  --client-ca-file=/tmp/cfg/ca.crt --allowed-client-subjects-json='["CN=airgap-client"]' \
+                  --customer-id=airgap-customer --backend-identity=airgap-trust-v1 \
+                  --production-root-pub-file=/tmp/cfg/root.pub \
+                  --recovery-authority-binding-file=/tmp/cfg/recovery-authority-binding.json \
+                  --recovery-authority-binding-signature-file=/tmp/cfg/recovery-authority-binding.sig \
+                  --recovery-witness-binding-file=/tmp/cfg/trust-witness-binding.json \
+                  --recovery-witness-binding-signature-file=/tmp/cfg/trust-witness-binding.sig \
+                  --recovery-authority-key-file=/tmp/cfg/recovery.key \
+                  --audit-log-file=/tmp/signer-volume/audit/recovery-signer-audit.jsonl \
+                  --allowed-namespaces=production >/tmp/logs/recovery-signer.log 2>&1 &
+                /mnt/work/bins/kordex-trust-state \
+                  --listen=127.0.0.1:8444 --probe-listen=127.0.0.1:18084 \
+                  --database-url-file=/tmp/cfg/trust.db.url \
+                  --recovery-database-url-file=/tmp/cfg/recovery.db.url \
+                  --recovery-authority-binding-file=/tmp/cfg/recovery-authority-binding.json \
+                  --recovery-authority-binding-signature-file=/tmp/cfg/recovery-authority-binding.sig \
+                  --recovery-authority-public-key-file=/tmp/cfg/recovery.pub \
+                  --recovery-signer-endpoint=https://127.0.0.1:8445 \
+                  --recovery-signer-ca-file=/tmp/cfg/ca.crt \
+                  --recovery-signer-client-cert-file=/tmp/cfg/client.crt \
+                  --recovery-signer-client-key-file=/tmp/cfg/client.key \
+                  --recovery-witness-binding-file=/tmp/cfg/trust-witness-binding.json \
+                  --recovery-witness-binding-signature-file=/tmp/cfg/trust-witness-binding.sig \
+                  --recovery-witness-public-key-file=/tmp/cfg/wit.pub \
+                  --recovery-witness-ca-file=/tmp/cfg/ca.crt \
+                  --recovery-witness-client-cert-file=/tmp/cfg/client.crt \
+                  --recovery-witness-client-key-file=/tmp/cfg/client.key \
+                  --customer-id=airgap-customer --backend-identity=airgap-trust-v1 \
+                  --allowed-namespaces=production --attestor-key-file=/tmp/cfg/att.key \
+                  --production-root-pub-file=/tmp/cfg/root.pub \
+                  --tls-cert-file=/tmp/cfg/server.crt --tls-key-file=/tmp/cfg/server.key \
+                  --client-ca-file=/tmp/cfg/ca.crt --allowed-client-subjects=airgap-client \
+                  --auth-token-file=/tmp/cfg/token >/tmp/logs/trust-state.log 2>&1 &
+                /mnt/work/bins/kordex-replay-registry \
+                  --listen=127.0.0.1:8443 --probe-listen=127.0.0.1:18083 \
+                  --database-url-file=/tmp/cfg/replay.db.url \
+                  --customer-id=airgap-customer --registry-identity=airgap-replay-v1 --namespace=production \
+                  --signing-key-file=/tmp/cfg/reg.key --checkpoint-authority-key-file=/tmp/cfg/cp.key \
+                  --production-root-pub-file=/tmp/cfg/root.pub \
+                  --recovery-witness-binding-file=/tmp/cfg/witness-binding.json \
+                  --recovery-witness-binding-signature-file=/tmp/cfg/witness-binding.sig \
+                  --recovery-witness-public-key-file=/tmp/cfg/wit.pub \
+                  --recovery-witness-ca-file=/tmp/cfg/ca.crt \
+                  --recovery-witness-client-cert-file=/tmp/cfg/client.crt \
+                  --recovery-witness-client-key-file=/tmp/cfg/client.key \
+                  --recovery-floor-file=/tmp/cfg/floors.json \
+                  --tls-cert-file=/tmp/cfg/server.crt --tls-key-file=/tmp/cfg/server.key \
+                  --client-ca-file=/tmp/cfg/ca.crt --allowed-client-subjects=airgap-client \
+                  --authorization-policy-file=/tmp/cfg/authorization-policy.json \
+                  --auth-token-file=/tmp/cfg/token >/tmp/logs/replay-registry.log 2>&1 &
+                echo $! > /tmp/replay.pid
+                """
+            )
+            service_start = subprocess.run(
+                ["podman", "exec", anchor_name, "sh", "-c", services_sh], capture_output=True, text=True,
+            )
+            self.assertEqual(
+                service_start.returncode, 0,
+                msg=f"could not start test trust services:\n{service_start.stdout}\n{service_start.stderr}",
             )
 
             # Start Container 2 (Local OCI registry:2) sharing the EXACT same --network=none namespace!
@@ -1202,6 +1533,7 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                     "-w", "/app",
                     "-e", "NODE_ENV=production",
                     "-e", "NEXT_TELEMETRY_DISABLED=1",
+                    "-e", "NODE_OPTIONS=--max-old-space-size=384",
                     "-e", "HOSTNAME=127.0.0.1",
                     "-e", "PORT=3000",
                     "-e", "KORDEX_PRODUCT_NAME=Kordex",
@@ -1214,28 +1546,12 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                 check=True, stdout=subprocess.DEVNULL,
             )
 
-            # Wait for kube-apiserver, control-plane, trust-state, replay-registry, registry:2, and dashboard to be ready.
-            wait_cmd = textwrap.dedent(
-                """\
-                set -eu
-                for i in $(seq 1 90); do
-                  if [ -f /tmp/k8s-certs/apiserver.crt ] && \
-                     curl -fsS --cacert /tmp/k8s-certs/apiserver.crt -H "Authorization: Bearer airgap-k8s-admin-token-0123456789" https://127.0.0.1:6443/readyz >/dev/null 2>&1 && \
-                     curl -fsS http://127.0.0.1:8080/readyz >/dev/null 2>&1 && \
-                     curl -fsS http://127.0.0.1:18084/readyz >/dev/null 2>&1 && \
-                     curl -fsS http://127.0.0.1:18083/readyz >/dev/null 2>&1 && \
-                     curl -fsS http://127.0.0.1:5000/v2/ >/dev/null 2>&1 && \
-                     curl -fsS http://127.0.0.1:3000/login >/dev/null 2>&1; then
-                    exit 0
-                  fi
-                  sleep 0.5
-                done
-                echo "=== Readiness failed ===" >&2
-                for f in /tmp/logs/*.log; do echo "--- $f ---" >&2; tail -n 30 "$f" >&2 || true; done
-                exit 1
-                """
+            # Wait for control-plane, trust-state, replay-registry, registry:2, and dashboard.
+            # kube-apiserver starts after Phase 1, when registry and dashboard are stopped.
+            ready = subprocess.run(
+                ["podman", "exec", anchor_name, "/mnt/work/bins/platform-driver", "--mode", "wait-initial"],
+                capture_output=True, text=True,
             )
-            ready = subprocess.run(["podman", "exec", anchor_name, "sh", "-c", wait_cmd], capture_output=True, text=True)
             if ready.returncode != 0:
                 service_logs = subprocess.run(
                     [
@@ -1251,7 +1567,22 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                     text=True,
                 )
                 d_logs = subprocess.run(["podman", "logs", dash_name], capture_output=True, text=True)
-                diagnostic = "\n".join((ready.stdout, ready.stderr, service_logs.stdout, service_logs.stderr, d_logs.stdout, d_logs.stderr))
+                anchor_state = subprocess.run(
+                    ["podman", "inspect", "--format", "exit={{.State.ExitCode}} oomKilled={{.State.OOMKilled}} error={{.State.Error}}", anchor_name],
+                    capture_output=True, text=True,
+                )
+                anchor_logs = subprocess.run(["podman", "logs", "--tail", "40", anchor_name], capture_output=True, text=True)
+                resource_diag = subprocess.run(
+                    ["sh", "-c", "uname -r; cat /sys/fs/cgroup/user.slice/memory.events 2>/dev/null || true; "
+                     "cat /sys/fs/cgroup/user.slice/memory.current 2>/dev/null || true; "
+                     "free -h 2>/dev/null || true"],
+                    capture_output=True, text=True,
+                )
+                diagnostic = "\n".join((
+                    ready.stdout, ready.stderr, anchor_state.stdout, anchor_state.stderr,
+                    anchor_logs.stdout, anchor_logs.stderr, service_logs.stdout, service_logs.stderr,
+                    d_logs.stdout, d_logs.stderr, resource_diag.stdout, resource_diag.stderr,
+                ))
                 diagnostic = re.sub(r"postgres://[^\s]+", "postgres://[REDACTED]", diagnostic)
                 diagnostic = re.sub(r"(?i)(bearer\s+)[^\s]+", r"\1[REDACTED]", diagnostic)
                 diagnostic = re.sub(r"airgap-[A-Za-z0-9_-]*token-[A-Za-z0-9_-]+", "[TEST_TOKEN_REDACTED]", diagnostic)
@@ -1271,6 +1602,52 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                 "REPLAY_REGISTRY_OPS_VERIFIED=true",
             ):
                 self.assertIn(marker, p1.stdout)
+
+            # Release memory used by Phase 1 services before starting the API server.
+            # The full offline assertions still run; only the lifetime of already-verified
+            # registry and dashboard processes is shortened.
+            for cname in (dash_name, reg_name):
+                stopped = subprocess.run(["podman", "stop", "--time", "2", cname], capture_output=True, text=True)
+                self.assertEqual(stopped.returncode, 0, msg=f"could not stop completed Phase 1 container {cname}: {stopped.stderr}")
+
+            k8s_start_sh = textwrap.dedent(
+                """\
+                set -eu
+                GOMAXPROCS=2 GOGC=40 GOMEMLIMIT=512MiB /mnt/work/k8s-bins/kube-apiserver \
+                  --etcd-servers=http://127.0.0.1:2379 \
+                  --secure-port=6443 \
+                  --bind-address=127.0.0.1 \
+                  --advertise-address=192.0.2.10 \
+                  --service-cluster-ip-range=10.96.0.0/16 \
+                  --cert-dir=/tmp/k8s-certs \
+                  --service-account-issuer=https://kubernetes.default.svc \
+                  --service-account-key-file=/tmp/cfg/sa.pub \
+                  --service-account-signing-key-file=/tmp/cfg/sa.key \
+                  --token-auth-file=/tmp/cfg/tokens.csv \
+                  --authorization-mode=AlwaysAllow \
+                  --watch-cache=false >/tmp/logs/apiserver.log 2>&1 &
+                echo "KUBERNETES_API_STARTED=true"
+                """
+            )
+            k8s_start = subprocess.run(
+                ["podman", "exec", anchor_name, "sh", "-c", k8s_start_sh], capture_output=True, text=True,
+            )
+            self.assertEqual(
+                k8s_start.returncode, 0,
+                msg=f"disconnected Kubernetes API did not become ready:\n{k8s_start.stdout}\n{k8s_start.stderr}",
+            )
+            self.assertIn("KUBERNETES_API_STARTED=true", k8s_start.stdout)
+            k8s_ready = subprocess.run(
+                ["podman", "exec", anchor_name, "/mnt/work/bins/platform-driver", "--mode", "wait-kubernetes-api"],
+                capture_output=True, text=True,
+            )
+            if k8s_ready.returncode != 0:
+                logs = subprocess.run(
+                    ["podman", "exec", anchor_name, "sh", "-c", "tail -n 60 /tmp/logs/etcd.log /tmp/logs/apiserver.log 2>/dev/null || true"],
+                    capture_output=True, text=True,
+                )
+                self.fail(f"disconnected Kubernetes API did not become ready:\n{k8s_ready.stdout}\n{k8s_ready.stderr}\n{logs.stdout}")
+            self.assertIn("DISCONNECTED_KUBERNETES_API_READY=true", k8s_ready.stdout)
 
             # 9. Bootstrap Control-Plane org/site/fleet/cluster/enrollment token.
             bp = subprocess.run(
@@ -1309,6 +1686,10 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                 $KCTL apply -f /mnt/work/crds/ >/dev/null
                 $KCTL create namespace kordex-system >/dev/null
                 $KCTL create namespace kordex-operations-ledger >/dev/null
+                if ! $KCTL get namespace kube-node-lease >/dev/null 2>&1; then
+                  $KCTL create namespace kube-node-lease >/dev/null
+                fi
+                $KCTL apply -f /mnt/work/leases.yaml >/dev/null
                 for n in airgap-cp-1 airgap-worker-1 airgap-worker-2; do
                   role_label=""
                   if [ "$n" = "airgap-cp-1" ]; then
@@ -1325,6 +1706,34 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                 $role_label
                 YAML
                   $KCTL patch node "$n" --subresource=status --type=merge -p '{"status":{"conditions":[{"type":"Ready","status":"True"}],"nodeInfo":{"osImage":"Debian GNU/Linux 13 (trixie)","kernelVersion":"6.12.0-amd64","kubeletVersion":"v1.36.6+k3s1","bootID":"boot-'"$n"'","machineID":"0123456789abcdef0123456789abcdef"}}}' >/dev/null
+                  if [ "$n" != "airgap-cp-1" ]; then
+                    $KCTL label node "$n" operations.kordex.local/maintenance=stateless >/dev/null
+                  fi
+                done
+                READY_AT="$(date -u -d '30 seconds ago' +%Y-%m-%dT%H:%M:%SZ)"
+                cat > /tmp/node-status-patch.json <<EOF
+                {"status":{"conditions":[
+                  {"type":"Ready","status":"True","lastTransitionTime":"$READY_AT"},
+                  {"type":"MemoryPressure","status":"False","lastTransitionTime":"$READY_AT"},
+                  {"type":"DiskPressure","status":"False","lastTransitionTime":"$READY_AT"},
+                  {"type":"PIDPressure","status":"False","lastTransitionTime":"$READY_AT"},
+                  {"type":"NetworkUnavailable","status":"False","lastTransitionTime":"$READY_AT"}
+                ]}}
+                EOF
+                for n in airgap-cp-1 airgap-worker-1 airgap-worker-2; do
+                  $KCTL patch node "$n" --subresource=status --type=merge --patch-file=/tmp/node-status-patch.json >/dev/null
+                  LEASE_RENEW="$(date -u +%Y-%m-%dT%H:%M:%S.%6NZ)"
+                  cat <<YAML | $KCTL apply -f - >/dev/null
+                apiVersion: coordination.k8s.io/v1
+                kind: Lease
+                metadata:
+                  name: $n
+                  namespace: kube-node-lease
+                spec:
+                  holderIdentity: $n
+                  leaseDurationSeconds: 40
+                  renewTime: "$LEASE_RENEW"
+                YAML
                 done
                 cat <<'YAML' | $KCTL apply -f - >/dev/null
                 apiVersion: operations.kordex.local/v1alpha1
@@ -1353,6 +1762,7 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                 KORDEX_METRICS_ADDR="127.0.0.1:18092" \
                   /mnt/work/bins/kordex-operator >/tmp/logs/operator.log 2>&1 &
 
+                mkdir -m 0700 /tmp/agent-state
                 # Start kordex-agent with maintenance bridge enabled.
                 KUBECONFIG=/tmp/kubeconfig \
                 KORDEX_CONTROL_PLANE_URL="http://127.0.0.1:8080" \
@@ -1360,16 +1770,13 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                 KORDEX_CLUSTER_ID="$CLUSTER_ID" \
                 KORDEX_NAMESPACE="kordex-system" \
                 KORDEX_ENROLLMENT_TOKEN_FILE="/tmp/enrollment.token" \
-                KORDEX_STATE_FILE="/tmp/agent-state.json" \
+                KORDEX_STATE_FILE="/tmp/agent-state/state.json" \
                 KORDEX_ENABLE_MAINTENANCE="true" \
                 KORDEX_HEALTH_ADDR="127.0.0.1:18085" \
                   /mnt/work/bins/kordex-agent >/tmp/logs/agent.log 2>&1 &
 
                 # Wait for operator readyz + forged unsigned NodeMaintenance rejection!
-                for i in $(seq 1 40); do
-                  curl -fsS http://127.0.0.1:18082/readyz >/dev/null 2>&1 && break
-                  sleep 0.5
-                done
+                /mnt/work/bins/platform-driver --mode wait-url --url http://127.0.0.1:18082/readyz
 
                 # Negative security test: submit forged/unsigned NodeMaintenance directly in K8s; operator MUST fail closed!
                 cat <<'YAML' | $KCTL apply -f - >/dev/null
@@ -1386,6 +1793,25 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                   reason="$($KCTL -n kordex-system get nodemaintenance op-99999999-8888-4777-8666-555555555555 -o jsonpath='{.status.failureReason}' 2>/dev/null || true)"
                   if [ "$reason" = "InvalidAuthorization" ]; then
                     echo "FORGED_MAINTENANCE_REJECTED=true"
+                  (
+                    while true; do
+                      for n in airgap-cp-1 airgap-worker-1 airgap-worker-2; do
+                        LEASE_RENEW="$(date -u +%Y-%m-%dT%H:%M:%S.%6NZ)"
+                        cat <<YAML | $KCTL apply -f - >/dev/null 2>&1 || true
+                apiVersion: coordination.k8s.io/v1
+                kind: Lease
+                metadata:
+                  name: $n
+                  namespace: kube-node-lease
+                spec:
+                  holderIdentity: $n
+                  leaseDurationSeconds: 40
+                  renewTime: "$LEASE_RENEW"
+                YAML
+                      done
+                      sleep 10
+                    done
+                  ) >/tmp/logs/test-node-heartbeat.log 2>&1 &
                     exit 0
                   fi
                   sleep 0.5
@@ -1409,7 +1835,13 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                     ["podman", "exec", anchor_name, "sh", "-c", "for f in /tmp/logs/control-plane.log /tmp/logs/agent.log /tmp/logs/operator.log; do echo === $f ===; tail -n 35 $f; done"],
                     capture_output=True, text=True,
                 )
-                self.fail(f"authenticated maintenance workflow failed:\n{maint.stdout}\n{maint.stderr}\n{logs.stdout}")
+                node_state = subprocess.run(
+                    ["podman", "exec", anchor_name, "sh", "-c",
+                     "export KUBECONFIG=/tmp/kubeconfig; /mnt/work/k8s-bins/kubectl get node airgap-worker-1 -o json; "
+                     "/mnt/work/k8s-bins/kubectl -n kube-node-lease get lease airgap-worker-1 -o json"],
+                    capture_output=True, text=True,
+                )
+                self.fail(f"authenticated maintenance workflow failed:\n{maint.stdout}\n{maint.stderr}\n{logs.stdout}\nnode and lease:\n{node_state.stdout}\n{node_state.stderr}")
             self.assertIn("DISCONNECTED_K8S_REGISTRATION_VERIFIED=true", maint.stdout)
             self.assertIn("AUTHENTICATED_MAINTENANCE_WORKFLOW_VERIFIED=true", maint.stdout)
 
@@ -1419,7 +1851,7 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                 set -eu
                 kill "$(cat /tmp/replay.pid)" || true
                 sleep 0.5
-                su -s /bin/sh postgres -c 'pg_ctl -D /tmp/pgdata -l /tmp/logs/pg.log -o "-h 127.0.0.1 -p 5432" restart >/dev/null'
+                su -s /bin/sh postgres -c 'pg_ctl -D /tmp/pgdata -l /tmp/logs/pg.log -o "-h 127.0.0.1 -p 5432 -c shared_buffers=16MB -c max_connections=30 -c work_mem=2MB -c maintenance_work_mem=16MB -c fsync=on" restart >/dev/null'
                 /mnt/work/bins/kordex-replay-registry \
                   --listen=127.0.0.1:8443 \
                   --probe-listen=127.0.0.1:18083 \
@@ -1441,13 +1873,12 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                   --tls-key-file=/tmp/cfg/server.key \
                   --client-ca-file=/tmp/cfg/ca.crt \
                   --allowed-client-subjects=airgap-client \
+                  --authorization-policy-file=/tmp/cfg/authorization-policy.json \
                   --auth-token-file=/tmp/cfg/token >/tmp/logs/replay-registry-restarted.log 2>&1 &
-                for i in $(seq 1 40); do
-                  curl -fsS http://127.0.0.1:18083/readyz >/dev/null 2>&1 && exit 0
-                  sleep 0.25
-                done
-                cat /tmp/logs/replay-registry-restarted.log >&2 || true
-                exit 1
+                /mnt/work/bins/platform-driver --mode wait-url --url http://127.0.0.1:18083/readyz || {
+                  cat /tmp/logs/replay-registry-restarted.log >&2 || true
+                  exit 1
+                }
                 """
             )
             rst = subprocess.run(["podman", "exec", anchor_name, "sh", "-c", restart_sh], capture_output=True, text=True)
