@@ -46,6 +46,11 @@ offline-bundle:
 	@test -n "$$KORDEX_BUNDLE_OUTPUT" || (echo 'Set KORDEX_BUNDLE_OUTPUT'; exit 1)
 	./scripts/build-offline-bundle.sh "$$KORDEX_BUNDLE_VERSION" "$$KORDEX_BUNDLE_OUTPUT"
 
+.PHONY: dev-trust-fixture
+dev-trust-fixture:
+	@test -n "$$KORDEX_DEV_TRUST_DIR" || (echo 'Set KORDEX_DEV_TRUST_DIR to a new directory outside the repository'; exit 1)
+	python3 scripts/dev-trust-fixture.py --output-dir "$$KORDEX_DEV_TRUST_DIR"
+
 .PHONY: generate install-controller-gen envtest
 CONTROLLER_GEN_BIN ?= $(shell go env GOPATH)/bin
 CONTROLLER_GEN ?= $(CONTROLLER_GEN_BIN)/controller-gen
