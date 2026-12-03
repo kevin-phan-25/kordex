@@ -14,7 +14,8 @@ worker `kordex-dev-k3s-worker-2`:
 - `google-cloud-cli` changed from `593.0.0-0` to `594.0.1-0` under the
   `IfNeeded` reboot policy. Kordex verified the reboot and recovery; the host
   booted kernel `6.12.118+deb13-cloud-amd64`, returned Ready and schedulable,
-  and the campaign ended `Succeeded` / `RecoveryVerified`.
+  the campaign ended `Succeeded` / `RolloutCompleted`, and the operation and
+  target ended `RecoveryVerified`.
 - The receipt/TMPDIR fix is present in candidate
   `51b383f3cbaace7cebc5d1e020ff1eb69f08e51b` (`ansible_remote_tmp` and
   `TMPDIR` use the writable `/var/run/kordex/tmp` path).
