@@ -1,8 +1,73 @@
 # Kordex upgrade qualification
 
 The authoritative [matrix, lab prerequisites and evidence rules](production-upgrade-requirements.md)
-remain unchanged. Every disposable-host result is NOT RUN. There is no
-lab-qualified or production-qualified upgrade driver.
+remain unchanged. All 22 canonical M3 acceptance rows remain NOT RUN. There is
+no lab-qualified or production-qualified upgrade driver.
+
+## Real-host package demo (lab) — PASS — 2026-12-03 UTC
+
+Kordex completed one package maintenance campaign on disposable Debian 13
+worker `kordex-dev-k3s-worker-2`:
+
+- Campaign `2bcdb0f8-33e2-4058-aef2-846377a5d81f`; operation
+  `1d5ed821-5a0b-44fa-8a1c-ca5f758b931a`.
+- `google-cloud-cli` changed from `593.0.0-0` to `594.0.1-0` under the
+  `IfNeeded` reboot policy. Kordex verified the reboot and recovery; the host
+  booted kernel `6.12.118+deb13-cloud-amd64`, returned Ready and schedulable,
+  the campaign ended `Succeeded` / `RolloutCompleted`, and the operation and
+  target ended `RecoveryVerified`.
+- The receipt/TMPDIR fix is present in candidate
+  `51b383f3cbaace7cebc5d1e020ff1eb69f08e51b` (`ansible_remote_tmp` and
+  `TMPDIR` use the writable `/var/run/kordex/tmp` path).
+- Owner-held evidence archive (not included in this source change):
+  `qualification/evidence/real-host-package-20261203/campaign-2bcdb0f8-33e2-4058-aef2-846377a5d81f/`
+  with 55/55 checksums verified.
+
+This is evidence of one package transaction, controlled reboot, and host
+recovery in this lab only. Worker-2 had no application pods, so this is not
+workload-drain or zero-downtime evidence. It is not production qualification,
+does not meet the Debian/RHEL M3 matrix, and does not accept any M3 row. M3
+remains NOT COMPLETE with 0/22 accepted. The lab upgrade gate is off and the
+repository default remains disabled.
+
+Traceability only (no requirement completion claimed): UPG-02, UPG-03,
+UPG-09, UPG-12, and UPG-18. The single demonstration does not satisfy their
+full acceptance criteria.
+
+## Earlier failed disposable lab package attempt — 2026-12-03
+
+This historical attempt was superseded by the successful demonstration above;
+its failure record and evidence remain preserved.
+
+Kordex created and independently approved a fresh signed campaign for
+`google-cloud-cli` on disposable Debian 13 worker-2, with reboot policy
+`Never`. The scheduler admitted operation
+`99ac5f04-1338-4a76-9631-99462b6752d8`, but the operation failed in preflight
+before package execution. The Ansible EE diagnostic identifies the task as
+`Write the read-only preflight receipt on the EE controller`; raw task output
+was redacted by the execution wrapper, so the underlying filesystem error is
+not established. The Kubernetes Job used a read-only root filesystem and a
+non-read-only `/var/run/kordex` emptyDir mount; effective write permissions
+were not proven. The precise cause needs a focused reproduction before another
+authorized campaign.
+
+The package remained at `593.0.0-0` (candidate `594.0.1-0`); a read-only APT
+simulation proposed one upgrade and no removals. No host package transaction or
+reboot occurred. Kordex recorded `WorkloadRecoveryVerified`, the operation
+reached terminal `Failed` with `UpgradePreflightFailed`, and the campaign
+paused with `SafetyViolation`.
+Worker-2 returned Ready and schedulable. It had no application pods before the
+attempt; the two `demo-web` replicas remained on worker-1. This attempt is not
+package-upgrade, drain, or zero-downtime evidence. Automatic APT timers were
+restored active and enabled after the operation. The independent lab shutdown
+timer was verified active on all four VMs for 2026-12-04 08:00 UTC and was not
+changed.
+
+An owner-only local record and sanitized Job diagnostic are preserved under
+`qualification/evidence/real-host-package-20261203/`. This unsuccessful demo
+does not change the formal matrix: 0/22 accepted, with all 22 rows NOT RUN;
+the qualification controller remains blocked on signed lab inputs, trust,
+corroboration, and independent evidence acceptance.
 
 ## Executable tooling
 

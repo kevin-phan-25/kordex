@@ -6,6 +6,9 @@
   vars:
     kordex_request: "{{ lookup('file', '/etc/kordex/request.json') | from_json }}"
     kordex_policy: "{{ kordex_request.policy }}"
+    # osMinor is optional for Debian 13. Go's omitempty may omit the JSON key,
+    # so normalize it before the identity assertions below.
+    kordex_os_minor: "{{ kordex_policy.osMinor | default('') }}"
     kordex_reboot_timeout_seconds: "{{ (kordex_policy.rebootTimeout | int) // 1000000000 }}"
   tasks:
     - name: Check requested operating system identity
@@ -14,8 +17,8 @@
           - ansible_facts.os_family == 'Debian'
           - (ansible_facts.distribution == 'Ubuntu' and kordex_policy.osId == 'ubuntu') or (ansible_facts.distribution == 'Debian' and kordex_policy.osId == 'debian')
           - ansible_facts.distribution_major_version == kordex_policy.osMajor
-          - kordex_policy.osMinor == '' or (ansible_facts.distribution_version.split('.') | length > 1 and ansible_facts.distribution_version.split('.')[1] == kordex_policy.osMinor)
-          - (kordex_policy.osId == 'ubuntu' and kordex_policy.osMajor == '24' and kordex_policy.osMinor == '04') or (kordex_policy.osId == 'debian' and kordex_policy.osMajor == '13' and kordex_policy.osMinor == '')
+          - kordex_os_minor == '' or (ansible_facts.distribution_version.split('.') | length > 1 and ansible_facts.distribution_version.split('.')[1] == kordex_os_minor)
+          - (kordex_policy.osId == 'ubuntu' and kordex_policy.osMajor == '24' and kordex_os_minor == '04') or (kordex_policy.osId == 'debian' and kordex_policy.osMajor == '13' and kordex_os_minor == '')
           - kordex_policy.osId != 'debian' or kordex_policy.osPointRelease is match('^13\\.[0-9]+$')
           - (kordex_policy.actionMarkerVersion | default(0) | int) == 1
         fail_msg: unsupported operating system identity or required host action marker is missing

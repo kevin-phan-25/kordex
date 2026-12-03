@@ -74,6 +74,9 @@ type AnsibleJobExecutor struct {
 	KnownHostsConfigMap          string
 	ImagePullSecrets             []string
 	AllowedExecutionEnvironments []string
+	// DiagnosticOutput opts into bounded, secret-redacted preflight Ansible
+	// output for controlled lab troubleshooting. It is off by default.
+	DiagnosticOutput bool
 }
 
 type AnsibleJobRequest struct {
@@ -984,6 +987,15 @@ func (e *AnsibleJobExecutor) job(request AnsibleJobRequest, name string) *batchv
 	for _, secret := range e.ImagePullSecrets {
 		imagePullSecrets = append(imagePullSecrets, corev1.LocalObjectReference{Name: secret})
 	}
+	eeEnvironment := []corev1.EnvVar{
+		{Name: "KORDEX_ANSIBLE_USER", Value: e.SSHUser},
+		{Name: "HOME", Value: "/var/run/kordex/home"},
+		{Name: "ANSIBLE_HOME", Value: "/var/run/kordex/ansible"},
+		{Name: "ANSIBLE_LOCAL_TEMP", Value: "/var/run/kordex/tmp"},
+	}
+	if e.DiagnosticOutput {
+		eeEnvironment = append(eeEnvironment, corev1.EnvVar{Name: "KORDEX_EE_DIAGNOSTIC_OUTPUT", Value: "true"})
+	}
 	labelsForJob := eeLabels(request)
 	labelsForJob[eeJobLabel] = name
 	annotations := map[string]string{eeDigestAnnotation: request.PlanDigest}
@@ -1032,15 +1044,10 @@ func (e *AnsibleJobExecutor) job(request AnsibleJobRequest, name string) *batchv
 						Name: "ansible-ee", Image: request.Policy.ExecutionEnvironment, ImagePullPolicy: corev1.PullIfNotPresent,
 						Command: []string{"/usr/local/bin/kordex-upgrade"}, Args: []string{"--request=/etc/kordex/request.json", "--result=/var/run/kordex/result.json"},
 						TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
-						Env: []corev1.EnvVar{
-							{Name: "KORDEX_ANSIBLE_USER", Value: e.SSHUser},
-							{Name: "HOME", Value: "/var/run/kordex/home"},
-							{Name: "ANSIBLE_HOME", Value: "/var/run/kordex/ansible"},
-							{Name: "ANSIBLE_LOCAL_TEMP", Value: "/var/run/kordex/tmp"},
-						},
-						SecurityContext: &corev1.SecurityContext{AllowPrivilegeEscalation: &falseValue, ReadOnlyRootFilesystem: &trueValue, Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}},
-						VolumeMounts:    []corev1.VolumeMount{{Name: "request", MountPath: "/etc/kordex", ReadOnly: true}, {Name: "ssh-credentials", MountPath: "/run/kordex-ssh", ReadOnly: true}, {Name: "known-hosts", MountPath: "/run/kordex-known-hosts", ReadOnly: true}, {Name: "work", MountPath: "/var/run/kordex"}},
-						Resources:       corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resourceQuantity("100m"), corev1.ResourceMemory: resourceQuantity("128Mi")}, Limits: corev1.ResourceList{corev1.ResourceCPU: resourceQuantity("2"), corev1.ResourceMemory: resourceQuantity("2Gi")}},
+						Env:                      eeEnvironment,
+						SecurityContext:          &corev1.SecurityContext{AllowPrivilegeEscalation: &falseValue, ReadOnlyRootFilesystem: &trueValue, Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}},
+						VolumeMounts:             []corev1.VolumeMount{{Name: "request", MountPath: "/etc/kordex", ReadOnly: true}, {Name: "ssh-credentials", MountPath: "/run/kordex-ssh", ReadOnly: true}, {Name: "known-hosts", MountPath: "/run/kordex-known-hosts", ReadOnly: true}, {Name: "work", MountPath: "/var/run/kordex"}},
+						Resources:                corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resourceQuantity("100m"), corev1.ResourceMemory: resourceQuantity("128Mi")}, Limits: corev1.ResourceList{corev1.ResourceCPU: resourceQuantity("2"), corev1.ResourceMemory: resourceQuantity("2Gi")}},
 					}},
 					Volumes: []corev1.Volume{
 						{Name: "request", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: eeRequestName(name)}, DefaultMode: int32ptr(0440)}}},
