@@ -65,22 +65,28 @@ def main() -> int:
                 "--env", "POSTGRES_HOST_AUTH_METHOD",
                 "--env", "PGDATA", args.image], env=environment, capture=True)
 
-        def wait_ready() -> None:
-            deadline = time.monotonic() + 90
-            while time.monotonic() < deadline:
-                if docker(["exec", name, "pg_isready", "-U", "kordex_eval", "-d", "kordex_eval"],
-                          capture=True, check=False).returncode == 0:
-                    return
-                time.sleep(2)
-            logs = docker(["logs", name], capture=True, check=False).stdout or ""
-            raise RuntimeError("PostgreSQL did not become ready; container logs follow:\n" + logs[-8000:])
-
-        def psql(sql: str) -> str:
+        def psql(sql: str, *, check: bool = True) -> subprocess.CompletedProcess[str]:
             result = docker(["run", "--rm", "--platform", args.platform, "--network", network, "--env", "PGPASSWORD",
                              "--entrypoint", "psql", args.image, "-X", "-h", "pg-evaluation",
                              "-U", "kordex_eval", "-d", "kordex_eval", "-At", "-v", "ON_ERROR_STOP=1",
-                             "-c", sql], env={"PGPASSWORD": password}, capture=True)
-            return result.stdout or ""
+                             "-c", sql], env={"PGPASSWORD": password}, capture=True, check=check)
+            return result
+
+        def wait_ready() -> None:
+            # pg_isready against the local socket can report ready before TCP
+            # startup/recovery is complete. Probe through the same authenticated
+            # TCP path used by the data checks and only proceed after SQL works.
+            deadline = time.monotonic() + 90
+            last_error = ""
+            while time.monotonic() < deadline:
+                result = psql("SELECT 1;", check=False)
+                if result.returncode == 0 and (result.stdout or "").strip() == "1":
+                    return
+                last_error = (result.stdout or "")[-2000:]
+                time.sleep(2)
+            logs = docker(["logs", name], capture=True, check=False).stdout or ""
+            raise RuntimeError("PostgreSQL did not become SQL-ready over authenticated TCP; "
+                               f"last probe output:\n{last_error}\ncontainer logs follow:\n{logs[-8000:]}")
 
         wait_ready()
         identity = docker(["exec", "--env", "EXPECTED_ARCH", name, "/bin/sh", "-ec",
@@ -90,7 +96,7 @@ def main() -> int:
                            "stat -c '%u:%g' \"$PGDATA\""], env={"EXPECTED_ARCH": expected_arch}, capture=True).stdout.strip()
         if identity != "999:999":
             raise RuntimeError(f"unexpected PGDATA ownership: {identity!r}")
-        version = psql("SHOW server_version;").strip()
+        version = (psql("SHOW server_version;").stdout or "").strip()
         if not version.startswith("17."):
             raise RuntimeError(f"unexpected PostgreSQL major version: {version}")
         psql("CREATE TABLE lifecycle_eval (version integer PRIMARY KEY, sample text NOT NULL); "
@@ -99,7 +105,7 @@ def main() -> int:
              "CREATE TABLE schema_migrations (version integer PRIMARY KEY); "
              "INSERT INTO schema_migrations VALUES (17);")
         before = psql("SELECT version || '|' || sample FROM lifecycle_eval ORDER BY sample; "
-                      "SELECT max(version) FROM schema_migrations;")
+                      "SELECT max(version) FROM schema_migrations;").stdout or ""
         if "Kordex α résumé Ångström" not in before or not before.rstrip().endswith("17"):
             raise RuntimeError("initial SQL, UTF-8 data, or migration marker verification failed")
         rejected = docker(["run", "--rm", "--platform", args.platform, "--network", network, "--env", "PGPASSWORD",
@@ -112,7 +118,7 @@ def main() -> int:
         docker(["restart", name], capture=True)
         wait_ready()
         after = psql("SELECT version || '|' || sample FROM lifecycle_eval ORDER BY sample; "
-                     "SELECT max(version) FROM schema_migrations;")
+                     "SELECT max(version) FROM schema_migrations;").stdout or ""
         if after != before:
             raise RuntimeError("database rows or index ordering changed after container restart")
         print(f"PostgreSQL {version}; image and runtime platform {args.platform}; UID/GID 999:999; "
