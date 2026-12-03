@@ -370,10 +370,10 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-          provenance: mode=max
       - name: Verify platform manifest and offline image archive round trip
         env:
           BUILD_DIGEST: ${{ steps.build.outputs.digest }}
+          BUILD_IMAGE_ID: ${{ steps.build.outputs.imageid }}
           BUILD_METADATA: ${{ steps.build.outputs.metadata }}
           KORDEX_ANSIBLE_EE_BASE: ${{ vars.KORDEX_ANSIBLE_EE_BASE }}
           KORDEX_POSTGRES_BASE: ${{ vars.KORDEX_POSTGRES_BASE }}
@@ -384,6 +384,7 @@ jobs:
           actual="$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')"
           [[ "$actual" == "$expected" ]]
           [[ "$BUILD_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          [[ "$BUILD_IMAGE_ID" =~ ^sha256:[a-f0-9]{64}$ ]]
           [[ "$(docker image inspect "$image" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" == "$GITHUB_SHA" ]]
           base_image="$KORDEX_POSTGRES_BASE"
           [[ "${{ matrix.component }}" == postgres ]] || base_image="$KORDEX_ANSIBLE_EE_BASE"
@@ -397,26 +398,28 @@ jobs:
           docker load -i /tmp/kordex-runtime-evaluation.tar
           [[ "$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')" == "$expected" ]]
           image_config_digest="$(docker image inspect "$image" --format '{{.Id}}')"
-          python3 - "$image_config_digest" "$BUILD_DIGEST" "$base_image" "$actual" <<'PY'
+          python3 - "$image_config_digest" "$BUILD_DIGEST" "$BUILD_IMAGE_ID" "$base_image" "$actual" <<'PY'
           import json, os, re, sys
           from pathlib import Path
-          config, manifest, base, platform = sys.argv[1:]
+          config, manifest, build_image_id, base, platform = sys.argv[1:]
           digest = re.compile(r"sha256:[a-f0-9]{64}\Z")
-          if not digest.fullmatch(config) or not digest.fullmatch(manifest):
+          if not digest.fullmatch(config) or not digest.fullmatch(manifest) or not digest.fullmatch(build_image_id):
               raise SystemExit("image config or single-platform manifest digest is invalid")
+          if config != build_image_id:
+              raise SystemExit("Docker image ID changed during offline archive round trip")
           if not re.fullmatch(r"[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}", base):
               raise SystemExit("configured base image is not immutable")
           metadata = json.loads(os.environ["BUILD_METADATA"])
           if metadata.get("containerimage.digest") != manifest:
               raise SystemExit("Buildx metadata manifest digest differs from the action output")
-          if metadata.get("containerimage.config.digest") != config:
-              raise SystemExit("Buildx metadata config digest differs from the loaded runtime image")
+          if metadata.get("containerimage.config.digest") != build_image_id:
+              raise SystemExit("Buildx metadata config digest differs from the action image ID")
           Path("runtime-image-evaluation.json").write_text(json.dumps({
               "schemaVersion": 1, "sourceCommit": os.environ["GITHUB_SHA"],
               "platform": platform, "baseImage": base,
               "platformManifestDigest": manifest, "imageConfigDigest": config,
               "offlineDockerArchiveRoundTrip": "PASS",
-              "provenance": "BuildKit max-mode provenance requested; no signed hosted attestation is claimed for the local exporter"
+              "provenance": "No signed provenance attestation is claimed for this non-publishing local image export; Buildx metadata and workflow build record are retained"
           }, sort_keys=True, indent=2) + "\n")
           PY
           printf '%s\n' "$BUILD_METADATA" > ./kordex-build-metadata.json
