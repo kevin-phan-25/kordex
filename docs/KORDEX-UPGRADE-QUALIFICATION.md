@@ -14,8 +14,9 @@ before package execution. The Ansible EE diagnostic identifies the task as
 `Write the read-only preflight receipt on the EE controller`; raw task output
 was redacted by the execution wrapper, so the underlying filesystem error is
 not established. The Kubernetes Job used a read-only root filesystem and a
-writable `/var/run/kordex` emptyDir mount; the precise cause needs a focused
-reproduction before another authorized campaign.
+non-read-only `/var/run/kordex` emptyDir mount; effective write permissions
+were not proven. The precise cause needs a focused reproduction before another
+authorized campaign.
 
 The package remained at `593.0.0-0` (candidate `594.0.1-0`); a read-only APT
 simulation proposed one upgrade and no removals. No host package transaction or
