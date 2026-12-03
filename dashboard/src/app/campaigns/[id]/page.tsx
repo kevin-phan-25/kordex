@@ -8,19 +8,23 @@ import {Shell} from '../../../components/shell'
 import {Status} from '../../../components/status'
 import {api} from '../../../lib/api'
 import {publicBrand,requireSession} from '../../../lib/auth'
-import type {Approval,Campaign,Page,Target} from '../../../lib/types'
-import {date,shortID} from '../../../lib/format'
+import type {Approval,Campaign,CampaignEvent,Page,Target} from '../../../lib/types'
+import {approvalBlockedByParticipation} from '../../../lib/campaign-approval'
+import {campaignWindowStatus} from '../../../lib/campaign-window'
+import {date,dateInTimeZone,shortID} from '../../../lib/format'
 
 export const dynamic='force-dynamic'
 
 export default async function CampaignDetail({params}:{params:Promise<{id:string}>}) {
   const session=await requireSession()
   const {id}=await params
-  const [campaign,targets,approvals]=await Promise.all([
+  const [campaign,targets,approvals,eventPage]=await Promise.all([
     api<Campaign>(session,`/campaigns/${id}`),
     api<Page<Target>>(session,`/campaigns/${id}/targets?limit=200`),
     api<{items:Approval[];limit:number;offset:number}>(session,`/campaigns/${id}/approvals?limit=100`),
+    api<Page<CampaignEvent>>(session,`/campaigns/${id}/events?limit=500&offset=0`).catch(()=>undefined),
   ])
+  const participated=approvalBlockedByParticipation(campaign.createdBy,session.sub,eventPage?.items)
   const refreshing=campaign.progress.active>0||campaign.progress.pending>0||campaign.progress.retryWaiting>0||['Scheduled','Running','Cancelling'].includes(campaign.phase)
   const effectiveApproval=(approval:Approval)=>approval.planGeneration===campaign.planGeneration&&approval.digest===campaign.snapshotDigest&&(
     campaign.spec.approvalMode==='BeforeStart'&&!campaign.approvalRevalidationRequired
@@ -41,7 +45,7 @@ export default async function CampaignDetail({params}:{params:Promise<{id:string
         <LiveRefresh enabled={refreshing}/>
         <CampaignControls campaign={campaign} role={session.role}/>
         {campaign.phase==='Draft'&&['operator','administrator'].includes(session.role)&&<Link className="button primary" href={`/campaigns/${id}/start`}>Resolve targets and start</Link>}
-        {campaign.phase==='AwaitingApproval'&&['approver','administrator'].includes(session.role)&&<ApprovalActions id={campaign.id} revision={campaign.revision}/>}
+        {campaign.phase==='AwaitingApproval'&&['approver','administrator'].includes(session.role)&&(participated?<div className="banner warning" role="status">Independent approval required. You created, edited, or started this campaign; choose a separate authorized approver.</div>:eventPage&&eventPage.items.length<500?<ApprovalActions id={campaign.id} revision={campaign.revision}/>:<div className="banner warning" role="status">Approval controls are withheld because campaign participation could not be fully checked. Refresh the event history; the control plane remains authoritative.</div>)}
       </div>
     </div>
 
@@ -83,8 +87,8 @@ export default async function CampaignDetail({params}:{params:Promise<{id:string
         <div className="card-head"><div><h2 className="card-title">Maintenance window</h2><div className="card-description">Explicit window and time zone</div></div><Clock3 size={15} color="#718198"/></div>
         <div className="card-body">
           {campaign.spec.windows.map((window,index)=><div className="rollout-item" key={index}>
-            <span className="rollout-step">{index+1}</span><span><span className="rollout-name" style={{display:'block'}}>{date(window.start)}</span><span className="rollout-meta">Until {date(window.end)} · {window.timeZone}</span></span>
-            <Status value={new Date(window.end)>new Date()?'Scheduled':'Expired'}/>
+            <span className="rollout-step">{index+1}</span><span><span className="rollout-name" style={{display:'block'}}>{dateInTimeZone(window.start,window.timeZone)}</span><span className="rollout-meta">Until {dateInTimeZone(window.end,window.timeZone)} · {window.timeZone}</span></span>
+            <Status value={campaignWindowStatus(campaign.phase,window.start,window.end)}/>
           </div>)}
           <div className="banner info" style={{marginTop:15}}><Shield size={14}/>The cluster operator independently checks health, workload disruption budgets, node identity and local policy before any disruptive step.</div>
           <Link className="table-link" href={`/campaigns/${id}/operations`}>View signed operation history →</Link>

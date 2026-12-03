@@ -32,8 +32,16 @@ type FleetRepository interface {
 	OrganizationsForSubject(context.Context, string, int, int) ([]store.Organization, error)
 }
 
+type WorkloadInventoryRepository interface {
+	ClusterWorkloadInventory(context.Context, string, string) (store.WorkloadInventorySnapshot, error)
+}
+
+type MembershipListRepository interface {
+	ListMemberships(context.Context, string, int, int) ([]store.MembershipRecord, error)
+}
+
 func (s *Server) registerFleetRoutes(mux *http.ServeMux) {
-	for _, route := range []string{"GET /v1/organizations/{organizationID}/fleets", "POST /v1/organizations/{organizationID}/fleets", "GET /v1/organizations/{organizationID}/clusters", "POST /v1/organizations/{organizationID}/clusters", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/revoke", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/nodes", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-policies", "PUT /v1/organizations/{organizationID}/memberships"} {
+	for _, route := range []string{"GET /v1/organizations/{organizationID}/fleets", "POST /v1/organizations/{organizationID}/fleets", "GET /v1/organizations/{organizationID}/clusters", "POST /v1/organizations/{organizationID}/clusters", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/revoke", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/nodes", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-policies", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads", "GET /v1/organizations/{organizationID}/memberships", "PUT /v1/organizations/{organizationID}/memberships"} {
 		mux.Handle(route, s.auth(http.HandlerFunc(s.fleetAdmin)))
 	}
 	for _, method := range []string{"GET", "POST"} {
@@ -76,6 +84,22 @@ func (s *Server) fleetAdmin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.Pattern {
+	case "GET /v1/organizations/{organizationID}/memberships":
+		limit, offset, ok := page(w, r)
+		if !ok {
+			return
+		}
+		listRepo, ok := s.repo.(MembershipListRepository)
+		if !ok {
+			problem(w, 503, "inventory_unavailable")
+			return
+		}
+		items, err := listRepo.ListMemberships(r.Context(), org, limit, offset)
+		if err != nil {
+			s.failure(w, r, err)
+			return
+		}
+		write(w, 200, map[string]any{"items": items, "limit": limit, "offset": offset})
 	case "PUT /v1/organizations/{organizationID}/memberships":
 		var input struct {
 			Subject string `json:"subject"`
@@ -188,6 +212,18 @@ func (s *Server) fleetAdmin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		write(w, 200, catalog)
+	case "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads":
+		wlRepo, ok := s.repo.(WorkloadInventoryRepository)
+		if !ok {
+			problem(w, 503, "inventory_unavailable")
+			return
+		}
+		snapshot, err := wlRepo.ClusterWorkloadInventory(r.Context(), org, cluster)
+		if err != nil {
+			s.failure(w, r, err)
+			return
+		}
+		write(w, 200, snapshot)
 	}
 }
 func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
@@ -326,6 +362,9 @@ func validReport(v protocol.Report, now time.Time) bool {
 		return false
 	}
 	if v.ClusterCapabilities != nil && v.ClusterCapabilities.Validate(now) != nil {
+		return false
+	}
+	if v.WorkloadInventory != nil && v.WorkloadInventory.Validate(now) != nil {
 		return false
 	}
 	uids := map[string]bool{}

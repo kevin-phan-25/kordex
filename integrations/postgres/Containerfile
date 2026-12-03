@@ -1,6 +1,46 @@
 ARG KORDEX_POSTGRES_BASE
-FROM ${KORDEX_POSTGRES_BASE}
+ARG KORDEX_GOSU_BUILD_BASE=docker.io/library/golang:1.27.3-alpine3.24@sha256:fa3d596898d9f126af7c01d14ee7597bab3f39cccf392ef36b69fe77cd681f18
 
+FROM --platform=$BUILDPLATFORM ${KORDEX_GOSU_BUILD_BASE} AS gosu-build
+ARG TARGETARCH
+WORKDIR /src
+COPY vendor/gosu-1.20.tar.gz /tmp/gosu-1.20.tar.gz
+RUN echo "207a2045e890d3ca3326027c5f585733085960b401a49dbc00e3bb628c054cf8  /tmp/gosu-1.20.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/gosu-1.20.tar.gz --strip-components=1 -C /src \
+    && mkdir -p /out \
+    && GOTOOLCHAIN=local GOOS=linux GOARCH="${TARGETARCH}" CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o /out/gosu . \
+    && go version -m /out/gosu | grep -F 'go1.27.3' \
+    && go version -m /out/gosu | grep -F "GOARCH=${TARGETARCH}"
+
+FROM ${KORDEX_POSTGRES_BASE} AS runtime
+ARG TARGETARCH
 ARG KORDEX_POSTGRES_BASE
-LABEL org.opencontainers.image.title="Kordex offline PostgreSQL test image" \
-      org.opencontainers.image.base.name="${KORDEX_POSTGRES_BASE}"
+ARG KORDEX_GOSU_BUILD_BASE
+LABEL org.opencontainers.image.title="Kordex PostgreSQL 17 runtime candidate with hash-locked updates" \
+      org.opencontainers.image.base.name="${KORDEX_POSTGRES_BASE}" \
+      org.opencontainers.image.source="https://github.com/kevin-phan-25/kordex" \
+      io.kordex.gosu.source.sha256="207a2045e890d3ca3326027c5f585733085960b401a49dbc00e3bb628c054cf8" \
+      io.kordex.gosu.builder="${KORDEX_GOSU_BUILD_BASE}"
+COPY apk-packages-amd64.lock apk-packages-arm64.lock /usr/share/kordex/
+COPY --from=gosu-build --chown=0:0 --chmod=0555 /out/gosu /usr/local/bin/gosu
+RUN set -eux; \
+    case "$(apk --print-arch)" in \
+      x86_64) target_arch=amd64; alpine_arch=x86_64 ;; \
+      aarch64) target_arch=arm64; alpine_arch=aarch64 ;; \
+      *) echo "unsupported target architecture" >&2; exit 1 ;; \
+    esac; \
+    mkdir -p /tmp/kordex-apks; \
+    cp "/usr/share/kordex/apk-packages-${target_arch}.lock" /tmp/kordex-apks/lock.tsv; \
+    while read -r name version digest; do \
+      file="${name}-${version}.apk"; \
+      wget -q -O "/tmp/kordex-apks/${file}" "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/${alpine_arch}/${file}"; \
+      printf '%s  %s\n' "${digest}" "/tmp/kordex-apks/${file}" | sha256sum -c -; \
+    done < /tmp/kordex-apks/lock.tsv; \
+    apk add --no-network --no-cache --upgrade /tmp/kordex-apks/*.apk; \
+    test "$(apk list --installed busybox | cut -d' ' -f1)" = "busybox-1.37.0-r32"; \
+    test "$(apk list --installed libcrypto3 | cut -d' ' -f1)" = "libcrypto3-3.5.10-r0"; \
+    test "$(apk list --installed libssl3 | cut -d' ' -f1)" = "libssl3-3.5.10-r0"; \
+    test "$(apk list --installed libxml2 | cut -d' ' -f1)" = "libxml2-2.13.9-r5"; \
+    gosu --version | grep -F 'go1.27.3'; \
+    postgres --version | grep -F '17.12'; \
+    rm -rf /tmp/kordex-apks

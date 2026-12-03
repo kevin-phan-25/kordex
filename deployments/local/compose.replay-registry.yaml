@@ -43,6 +43,7 @@ services:
       - "--tls-key-file=/var/run/kordex-replay-registry/server.key"
       - "--client-ca-file=/var/run/kordex-replay-registry/client-ca.crt"
       - "--allowed-client-subjects=${KORDEX_REPLAY_ALLOWED_SUBJECTS:-kordex-replay-client}"
+      - "--authorization-policy-file=/var/run/kordex-replay-registry/authorization-policy.json"
       - "--allow-projected-secret-key"
     ports:
       - "127.0.0.1:8445:8443"

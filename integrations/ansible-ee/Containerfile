@@ -5,30 +5,67 @@ ARG KORDEX_EE_BASE
 ARG KORDEX_DEBIAN_PLAYBOOK_SHA256
 ARG KORDEX_RHEL_PLAYBOOK_SHA256
 ARG KORDEX_COLLECTIONS_SHA256
+ARG KORDEX_REQUIREMENTS_SHA256
 ARG KORDEX_ACTION_MARKER_VERSION=1
 
 LABEL org.opencontainers.image.title="Kordex fixed-catalog Linux upgrade execution environment" \
+      org.opencontainers.image.base.name="${KORDEX_EE_BASE}" \
+      org.opencontainers.image.source="https://github.com/kevin-phan-25/kordex" \
       io.kordex.catalogs="kordex.os-upgrade.debian.v2,kordex.os-upgrade.rhel.v1" \
-      io.kordex.playbook.debian.sha256="${KORDEX_DEBIAN_PLAYBOOK_SHA256}" \
-      io.kordex.playbook.rhel.sha256="${KORDEX_RHEL_PLAYBOOK_SHA256}" \
-      io.kordex.collections.sha256="${KORDEX_COLLECTIONS_SHA256}" \
-      io.kordex.base.image="${KORDEX_EE_BASE}"
+      io.kordex.python.requirements.sha256="${KORDEX_REQUIREMENTS_SHA256}"
 
 USER 0
+COPY requirements.lock /usr/share/kordex/requirements.lock
+COPY apk-packages-amd64.lock apk-packages-arm64.lock /usr/share/kordex/
+RUN set -eux; \
+    case "$(python3 -c 'import platform; print(platform.machine())')" in \
+      x86_64) target_arch=amd64; alpine_arch=x86_64 ;; \
+      aarch64) target_arch=arm64; alpine_arch=aarch64 ;; \
+      *) echo "unsupported target architecture" >&2; exit 1 ;; \
+    esac; \
+    test "$(sha256sum /usr/share/kordex/requirements.lock | cut -d' ' -f1)" = "${KORDEX_REQUIREMENTS_SHA256}"; \
+    mkdir -p /tmp/kordex-apks; \
+    cp "/usr/share/kordex/apk-packages-${target_arch}.lock" /tmp/kordex-apks/lock.tsv; \
+    while read -r name version digest; do \
+      file="${name}-${version}.apk"; \
+      wget -q -O "/tmp/kordex-apks/${file}" "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/${alpine_arch}/${file}"; \
+      printf '%s  %s\n' "${digest}" "/tmp/kordex-apks/${file}" | sha256sum -c -; \
+    done < /tmp/kordex-apks/lock.tsv; \
+    apk add --no-network --no-cache --upgrade /tmp/kordex-apks/*.apk; \
+    python3 -m pip install --disable-pip-version-check --no-cache-dir --no-compile --only-binary=:all: --require-hashes -r /usr/share/kordex/requirements.lock; \
+    test "$(apk list --installed busybox | cut -d' ' -f1)" = "busybox-1.37.0-r32"; \
+    test "$(apk list --installed krb5-libs | cut -d' ' -f1)" = "krb5-libs-1.22.3-r0"; \
+    test "$(apk list --installed libcrypto3 | cut -d' ' -f1)" = "libcrypto3-3.5.10-r0"; \
+    test "$(apk list --installed libssl3 | cut -d' ' -f1)" = "libssl3-3.5.10-r0"; \
+    test "$(apk list --installed openssh-client-default | cut -d' ' -f1)" = "openssh-client-default-10.3_p1-r2"; \
+    python3 -c 'import locale, ssl; assert locale.setlocale(locale.LC_ALL, "C.UTF-8"); assert locale.getpreferredencoding(False).upper() == "UTF-8"; ssl.create_default_context()'; \
+    env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 LC_ALL=C.UTF-8 HOME=/tmp ansible-playbook --version | grep -F 'ansible-playbook [core 2.21.7]'; \
+    ssh -V 2>&1 | grep -F 'OpenSSH_10.3p1'; \
+    rm -rf /tmp/kordex-apks
+
 COPY upgrade.py /usr/local/bin/kordex-upgrade
 COPY upgrade-debian.yml /usr/share/kordex/upgrade-debian.yml
 COPY upgrade-rhel.yml /usr/share/kordex/upgrade-rhel.yml
 COPY collections.lock /usr/share/kordex/collections.lock
-RUN chmod 0555 /usr/local/bin/kordex-upgrade \
+RUN addgroup -S -g 1000 kordex \
+    && adduser -S -D -H -u 1000 -G kordex -s /sbin/nologin kordex \
+    && python3 -c 'import grp, pwd; assert pwd.getpwuid(1000).pw_name == "kordex"; assert grp.getgrgid(1000).gr_name == "kordex"' \
+    && mkdir -p /etc/kordex /run/kordex-ssh /run/kordex-known-hosts \
+    && chmod 0555 /usr/local/bin/kordex-upgrade \
     && test -x "$(command -v ansible-playbook)" \
-    && printf '%s\n' "${KORDEX_EE_BASE}" | grep -Eq '^[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9._/-]+@sha256:[a-f0-9]{64}$' \
+    && printf '%s\n' "${KORDEX_EE_BASE}" | grep -Eq '^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?(/[a-z0-9]+([._-][a-z0-9]+)*)+@sha256:[a-f0-9]{64}$' \
     && test "$(sha256sum /usr/share/kordex/upgrade-debian.yml | cut -d' ' -f1)" = "${KORDEX_DEBIAN_PLAYBOOK_SHA256}" \
     && test "$(sha256sum /usr/share/kordex/upgrade-rhel.yml | cut -d' ' -f1)" = "${KORDEX_RHEL_PLAYBOOK_SHA256}" \
     && test "$(sha256sum /usr/share/kordex/collections.lock | cut -d' ' -f1)" = "${KORDEX_COLLECTIONS_SHA256}" \
+    && test "$(sha256sum /usr/share/kordex/requirements.lock | cut -d' ' -f1)" = "${KORDEX_REQUIREMENTS_SHA256}" \
     && ANSIBLE_VERSION="$(ansible-playbook --version | sed -n '1p')" \
-    && test -n "${ANSIBLE_VERSION}" \
     && test "${KORDEX_ACTION_MARKER_VERSION}" = 1 \
     && printf '{"schemaVersion":1,"actionMarkerVersion":%s,"collectionsDigest":"%s","baseImage":"%s","ansibleVersion":"%s","catalogs":{"kordex.os-upgrade.debian.v2":{"osFamily":"debian","osReleases":[{"osId":"ubuntu","major":"24","minor":"04"},{"osId":"debian","major":"13","minor":""}],"playbook":"upgrade-debian.yml","playbookDigest":"%s","collectionsDigest":"%s"},"kordex.os-upgrade.rhel.v1":{"osFamily":"rhel","osReleases":[{"osId":"rhel","major":"9","minor":"8"},{"osId":"amzn","major":"2023","minor":""}],"minimumMinor":"8","playbook":"upgrade-rhel.yml","playbookDigest":"%s","collectionsDigest":"%s"}}}\n' "${KORDEX_ACTION_MARKER_VERSION}" "${KORDEX_COLLECTIONS_SHA256}" "${KORDEX_EE_BASE}" "${ANSIBLE_VERSION}" "${KORDEX_DEBIAN_PLAYBOOK_SHA256}" "${KORDEX_COLLECTIONS_SHA256}" "${KORDEX_RHEL_PLAYBOOK_SHA256}" "${KORDEX_COLLECTIONS_SHA256}" > /usr/share/kordex/catalog.json \
-    && chmod 0444 /usr/share/kordex/catalog.json /usr/share/kordex/upgrade-debian.yml /usr/share/kordex/upgrade-rhel.yml /usr/share/kordex/collections.lock
+    && chmod 0444 /usr/share/kordex/catalog.json /usr/share/kordex/requirements.lock /usr/share/kordex/upgrade-debian.yml /usr/share/kordex/upgrade-rhel.yml /usr/share/kordex/collections.lock
 
+ENV HOME=/var/run/kordex/home \
+    ANSIBLE_HOME=/var/run/kordex/ansible \
+    ANSIBLE_LOCAL_TEMP=/var/run/kordex/tmp \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8
 USER 1000:1000

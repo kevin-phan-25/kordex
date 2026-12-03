@@ -66,6 +66,17 @@ type PolicyCatalogSnapshot struct {
 	Items        []protocol.MaintenancePolicyCatalogEntry `json:"items"`
 }
 
+type WorkloadInventorySnapshot struct {
+	ObservedAt *time.Time                         `json:"observedAt"`
+	Fresh      bool                               `json:"fresh"`
+	Inventory  *protocol.ClusterWorkloadInventory `json:"inventory,omitempty"`
+}
+
+type MembershipRecord struct {
+	Subject string `json:"subject"`
+	Role    string `json:"role"`
+}
+
 func (s *Store) CreateFleet(ctx context.Context, org, name, actor, request string) (Fleet, error) {
 	v := Fleet{ID: NewID(), OrganizationID: org, Name: name}
 	tx, err := s.Pool.Begin(ctx)
@@ -450,6 +461,8 @@ func (s *Store) AcceptReport(ctx context.Context, cluster, key, nonce string, v 
 	var catalog any
 	var catalogObserved any
 	var capabilities any
+	var workloads any
+	var workloadsObserved any
 	if v.ClusterCapabilities != nil {
 		data, marshalErr := json.Marshal(v.ClusterCapabilities)
 		if marshalErr != nil {
@@ -465,11 +478,21 @@ func (s *Store) AcceptReport(ctx context.Context, cluster, key, nonce string, v 
 		catalog = string(data)
 		catalogObserved = v.PolicyCatalog.ObservedAt
 	}
+	if v.WorkloadInventory != nil {
+		data, marshalErr := json.Marshal(v.WorkloadInventory)
+		if marshalErr != nil {
+			return marshalErr
+		}
+		workloads = string(data)
+		workloadsObserved = v.WorkloadInventory.ObservedAt
+	}
 	tag, err := tx.Exec(ctx, `UPDATE clusters SET snapshot_version=$2,observed_at=$3,last_heartbeat_at=now(),kubernetes_version=$4,
  maintenance_policy_catalog=coalesce($6::jsonb,maintenance_policy_catalog),
  maintenance_policy_catalog_observed_at=CASE WHEN $6::jsonb IS NULL THEN maintenance_policy_catalog_observed_at ELSE $7 END,
- cluster_capabilities=coalesce($8::jsonb,cluster_capabilities)
- WHERE id=$1 AND cluster_uid=$5 AND snapshot_version<$2 AND (observed_at IS NULL OR observed_at<=$3)`, cluster, v.Version, v.ObservedAt, v.KubernetesVersion, v.ClusterUID, catalog, catalogObserved, capabilities)
+ cluster_capabilities=coalesce($8::jsonb,cluster_capabilities),
+ workload_inventory=coalesce($9::jsonb,workload_inventory),
+ workload_inventory_observed_at=CASE WHEN $9::jsonb IS NULL THEN workload_inventory_observed_at ELSE $10 END
+ WHERE id=$1 AND cluster_uid=$5 AND snapshot_version<$2 AND (observed_at IS NULL OR observed_at<=$3)`, cluster, v.Version, v.ObservedAt, v.KubernetesVersion, v.ClusterUID, catalog, catalogObserved, capabilities, workloads, workloadsObserved)
 	if err != nil {
 		return err
 	}
@@ -609,6 +632,46 @@ func (s *Store) MaintenancePolicyCatalog(ctx context.Context, org, cluster strin
 		result.Items = []protocol.MaintenancePolicyCatalogEntry{}
 	}
 	return result, nil
+}
+
+func (s *Store) ClusterWorkloadInventory(ctx context.Context, org, cluster string) (WorkloadInventorySnapshot, error) {
+	result := WorkloadInventorySnapshot{}
+	var data []byte
+	err := s.Pool.QueryRow(ctx, `SELECT workload_inventory,workload_inventory_observed_at,
+ coalesce(workload_inventory_observed_at>now()-interval '90 seconds',false)
+ FROM clusters WHERE organization_id=$1 AND id=$2`, org, cluster).Scan(&data, &result.ObservedAt, &result.Fresh)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return result, ErrNotFound
+	}
+	if err != nil {
+		return result, err
+	}
+	if len(data) == 0 {
+		return result, nil
+	}
+	var inv protocol.ClusterWorkloadInventory
+	if err = json.Unmarshal(data, &inv); err != nil {
+		return result, err
+	}
+	result.Inventory = &inv
+	return result, nil
+}
+
+func (s *Store) ListMemberships(ctx context.Context, org string, limit, offset int) ([]MembershipRecord, error) {
+	rows, err := s.Pool.Query(ctx, "SELECT subject,role FROM memberships WHERE organization_id=$1 ORDER BY role,subject LIMIT $2 OFFSET $3", org, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []MembershipRecord{}
+	for rows.Next() {
+		var item MembershipRecord
+		if err = rows.Scan(&item.Subject, &item.Role); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
 }
 
 func (s *Store) Membership(ctx context.Context, org, subject string) (string, error) {

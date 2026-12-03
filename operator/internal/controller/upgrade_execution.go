@@ -27,7 +27,7 @@ func (r *Reconciler) reconcileUpgradePreflight(ctx context.Context, m *operation
 	}
 	observation, err := r.runUpgradeJob(ctx, m, permit, node, request)
 	if err != nil {
-		r.cancelPreparedJob(ctx, request, checkpoint.ExecutionReference)
+		r.cancelUpgradeJobUnlessTerminal(ctx, observation, request, checkpoint.ExecutionReference)
 		return r.failUpgradeJob(ctx, m, "Preflight", err)
 	}
 	switch observation.Phase {
@@ -36,7 +36,7 @@ func (r *Reconciler) reconcileUpgradePreflight(ctx context.Context, m *operation
 	case "Blocked":
 		return nil
 	case "RecoveryRequired":
-		r.cancelPreparedJob(ctx, request, checkpoint.ExecutionReference)
+		r.cancelUpgradeJobUnlessTerminal(ctx, observation, request, checkpoint.ExecutionReference)
 		return r.failUpgradeJob(ctx, m, "Preflight", errors.New(observation.Reason))
 	case "Succeeded":
 		if observation.Receipt == nil || observation.Receipt.MachineID == "" || observation.Receipt.BootIDBefore != checkpoint.BootID || observation.Receipt.BootIDAfter != checkpoint.BootID || !protocol.ValidKernelVersion(observation.Receipt.KernelVersion) || observation.Receipt.ExpectedKernelVersion != policy.ExpectedKernelVersion {
@@ -77,7 +77,7 @@ func (r *Reconciler) reconcileUpgradeJob(ctx context.Context, m *operations.Node
 	}
 	observation, err := r.runUpgradeJob(ctx, m, permit, node, request)
 	if err != nil {
-		r.cancelPreparedJob(ctx, request, checkpoint.ExecutionReference)
+		r.cancelUpgradeJobUnlessTerminal(ctx, observation, request, checkpoint.ExecutionReference)
 		return r.failUpgradeJob(ctx, m, phase, err)
 	}
 	switch observation.Phase {
@@ -86,7 +86,7 @@ func (r *Reconciler) reconcileUpgradeJob(ctx context.Context, m *operations.Node
 	case "Blocked":
 		return nil
 	case "RecoveryRequired":
-		r.cancelPreparedJob(ctx, request, checkpoint.ExecutionReference)
+		r.cancelUpgradeJobUnlessTerminal(ctx, observation, request, checkpoint.ExecutionReference)
 		return r.failUpgradeJob(ctx, m, phase, errors.New(observation.Reason))
 	case "Succeeded":
 		if observation.Receipt == nil {
@@ -233,6 +233,15 @@ func (r *Reconciler) cancelPreparedJob(ctx context.Context, request execution.An
 	}
 }
 
+// Terminal failed Jobs are retained for the configured Kubernetes TTL and
+// must remain available while their bounded diagnostic is persisted. Deleting
+// them here would erase the only source of the sanitized task-level evidence.
+func (r *Reconciler) cancelUpgradeJobUnlessTerminal(ctx context.Context, observation execution.AnsibleJobObservation, request execution.AnsibleJobRequest, reference string) {
+	if !observation.JobTerminal {
+		r.cancelPreparedJob(ctx, request, reference)
+	}
+}
+
 func (r *Reconciler) failUpgradeJob(ctx context.Context, m *operations.NodeMaintenance, phase string, cause error) error {
 	reason := "UpgradeExecutionAmbiguous"
 	if classified := classifiedUpgradeFailure(cause); classified != "" {
@@ -350,9 +359,7 @@ func (r *Reconciler) interruptUpgrade(ctx context.Context, m *operations.NodeMai
 					r.Logger.ErrorContext(ctx, "completed upgrade receipt could not be committed; outcome remains fenced", "operation_id", permit.OperationID, "phase", phase, "error", receiptErr.Error())
 				}
 			}
-			if err = r.Upgrader.Cancel(ctx, request, checkpoint.ExecutionReference); err != nil && r.Logger != nil {
-				r.Logger.ErrorContext(ctx, "failed to cancel Ansible maintenance Job; outcome remains fenced", "operation_id", permit.OperationID, "phase", phase, "error", err.Error())
-			}
+			r.cancelUpgradeJobUnlessTerminal(ctx, observation, request, checkpoint.ExecutionReference)
 		}
 	}
 	if checkpoint.Phase == protocol.UpgradeDraining {

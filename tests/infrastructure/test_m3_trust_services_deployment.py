@@ -55,11 +55,18 @@ class TestM3TrustAndReplayDeployments(unittest.TestCase):
                     text=True,
                 ).stdout
                 docs = [d for d in yaml.safe_load_all(rendered) if d]
-                by_kind = {d["kind"]: d for d in docs}
-                self.assertEqual(set(by_kind), {"Deployment", "Service", "NetworkPolicy"})
+                expected_kinds = {"Deployment", "Service", "NetworkPolicy"}
+                if comp_name == "trust-state":
+                    expected_kinds.add("ServiceAccount")
+                self.assertEqual({d["kind"] for d in docs}, expected_kinds)
 
-                dep = by_kind["Deployment"]
-                self.assertEqual(dep["metadata"]["name"], expected_app)
+                deployments = [d for d in docs if d["kind"] == "Deployment"]
+                expected_deployments = {expected_app}
+                if comp_name == "trust-state":
+                    expected_deployments.add("kordex-recovery-signer")
+                self.assertEqual({d["metadata"]["name"] for d in deployments}, expected_deployments)
+
+                dep = next(d for d in deployments if d["metadata"]["name"] == expected_app)
                 self.assertGreaterEqual(dep["spec"]["replicas"], 2)
                 pod_spec = dep["spec"]["template"]["spec"]
                 self.assertIs(pod_spec["automountServiceAccountToken"], False)
@@ -73,17 +80,31 @@ class TestM3TrustAndReplayDeployments(unittest.TestCase):
                 self.assertEqual(container["livenessProbe"]["httpGet"]["path"], "/healthz")
                 self.assertEqual(container["readinessProbe"]["httpGet"]["path"], "/readyz")
                 self.assertIn("--allow-projected-secret-key", container["args"])
+                if comp_name == "replay-registry":
+                    self.assertIn(
+                        "--authorization-policy-file=/var/run/kordex-replay-registry/authz/policy.json",
+                        container["args"],
+                    )
+                    authz_volume = next(v for v in pod_spec["volumes"] if v["name"] == "authz-policy")
+                    self.assertEqual(
+                        authz_volume["configMap"]["name"],
+                        "REPLACE_WITH_REPLAY_REGISTRY_AUTHORIZATION_POLICY_CONFIGMAP",
+                    )
                 for vm in container["volumeMounts"]:
                     self.assertIs(vm["readOnly"], True)
 
-                netpol = by_kind["NetworkPolicy"]
+                netpol = next(
+                    d for d in docs
+                    if d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == expected_app
+                )
                 self.assertEqual(set(netpol["spec"]["policyTypes"]), {"Ingress", "Egress"})
                 egress_ports = {
                     p["port"]
                     for rule in netpol["spec"]["egress"]
                     for p in rule.get("ports", [])
                 }
-                self.assertEqual(egress_ports, {5432, 53})
+                expected_egress_ports = {5432, 53, 8444} if comp_name == "trust-state" else {5432, 53}
+                self.assertEqual(egress_ports, expected_egress_ports)
 
     def test_helm_charts_enforce_digest_pinning_pdb_probes_and_non_universal_networkpolicy(self) -> None:
         helm = shutil.which("helm")
@@ -114,6 +135,8 @@ class TestM3TrustAndReplayDeployments(unittest.TestCase):
                     "recoveryWitnessBindingConfigMapName",
                     "checkpointAuthorityKeySecretName",
                     "recoveryWitnessCIDRs",
+                    "config.authorizationPolicyConfigMapName with explicit namespace/action grants is mandatory",
+                    "--authorization-policy-file=/var/run/kordex-replay-registry/authz/policy.json",
                 ),
             ),
         ):
@@ -144,11 +167,22 @@ class TestM3TrustAndReplayDeployments(unittest.TestCase):
             app_services = [
                 (name, svc) for name, svc in doc["services"].items() if name.startswith("kordex-")
             ]
-            self.assertEqual(len(app_services), 1)
-            _, svc = app_services[0]
-            self.assertIs(svc["read_only"], True)
-            self.assertEqual(svc["cap_drop"], ["ALL"])
-            self.assertIn("no-new-privileges:true", svc["security_opt"])
+            expected_services = (
+                {"kordex-trust-state", "kordex-recovery-signer"}
+                if fname == "compose.trust-services.yaml"
+                else {"kordex-replay-registry"}
+            )
+            self.assertEqual({name for name, _ in app_services}, expected_services)
+            for _, svc in app_services:
+                self.assertIs(svc["read_only"], True)
+                self.assertEqual(svc["cap_drop"], ["ALL"])
+                self.assertIn("no-new-privileges:true", svc["security_opt"])
+            if fname == "compose.replay-registry.yaml":
+                svc = dict(app_services)["kordex-replay-registry"]
+                self.assertIn(
+                    "--authorization-policy-file=/var/run/kordex-replay-registry/authorization-policy.json",
+                    svc["command"],
+                )
 
     def test_compiled_binaries_fail_closed_on_missing_required_credentials_or_config(self) -> None:
         if shutil.which("go") is None:
@@ -165,7 +199,8 @@ class TestM3TrustAndReplayDeployments(unittest.TestCase):
                 clean_env = {"PATH": os.environ.get("PATH", "")}
                 res = subprocess.run([str(bin_path)], env=clean_env, capture_output=True, text=True)
                 self.assertNotEqual(res.returncode, 0, f"{cmd_name} unexpectedly succeeded with empty config")
-                self.assertRegex(res.stderr, re.compile(r"database URL is required", re.IGNORECASE))
+                expected = r"authorization-policy-file is mandatory" if cmd_name == "kordex-replay-registry" else r"database URL is required"
+                self.assertRegex(res.stderr, re.compile(expected, re.IGNORECASE))
 
 
 if __name__ == "__main__":

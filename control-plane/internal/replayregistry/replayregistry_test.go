@@ -138,15 +138,54 @@ func TestNewServerEnforcesAuthMandatoryProductionFloorAndWitness(t *testing.T) {
 		t.Fatal("expected short bearer token to fail closed")
 	}
 
-	// Valid config succeeds.
+	// Authenticated clients without an explicit action policy must not receive
+	// implicit access to every registry action.
 	if _, err := NewServer(store, ServerConfig{
 		RegistryIdentity:      "kiqt-replay-unit-v1",
 		ProductionNamespace:   "production",
 		RequireClientCert:     true,
 		AllowedClientSubjects: []string{"CN=kordex-replay-client"},
 		BearerToken:           "unit-bearer-token-0123456789",
+	}); err == nil || !strings.Contains(err.Error(), "authorization policy") {
+		t.Fatalf("valid authentication without an explicit action policy must be rejected, got %v", err)
+	}
+
+	// A valid configuration includes exact namespace/action grants.
+	if _, err := NewServer(store, ServerConfig{
+		RegistryIdentity:      "kiqt-replay-unit-v1",
+		ProductionNamespace:   "production",
+		RequireClientCert:     true,
+		AllowedClientSubjects: []string{"CN=kordex-replay-client"},
+		BearerToken:           "unit-bearer-token-0123456789",
+		SubjectAuthorizations: map[string]SubjectAuthorization{
+			"CN=kordex-replay-client": {Namespaces: []string{"production"}, Actions: []string{"lookup-run"}},
+		},
 	}); err != nil {
 		t.Fatalf("valid server config rejected: %v", err)
+	}
+}
+
+func TestAuthorizeRequiresExplicitNamespaceAndActionGrant(t *testing.T) {
+	s := &Server{
+		cfg: ServerConfig{ProductionNamespace: "production", EnableConformanceNamespace: true},
+		subjectAuthz: map[string]compiledAuthz{
+			"reader": {
+				namespaces: map[string]struct{}{"production": {}},
+				actions:    map[string]struct{}{"lookup-run": {}},
+			},
+		},
+	}
+	if !s.authorize("reader", "production", "lookup-run") {
+		t.Fatal("explicitly granted action was denied")
+	}
+	for _, tc := range []struct{ subject, namespace, action string }{
+		{"reader", "production", "accept-run"},
+		{"reader", "other", "lookup-run"},
+		{"unlisted", "production", "lookup-run"},
+	} {
+		if s.authorize(tc.subject, tc.namespace, tc.action) {
+			t.Fatalf("unauthorized request was allowed: subject=%q namespace=%q action=%q", tc.subject, tc.namespace, tc.action)
+		}
 	}
 }
 

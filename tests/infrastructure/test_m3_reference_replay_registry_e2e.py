@@ -257,6 +257,24 @@ class TestReplayRegistryRealPostgresE2E(unittest.TestCase):
             wrong_floor_file.write_text(json.dumps([{"namespace": "unrelated-ns", "minSequence": 0}]) + "\n", encoding="utf-8")
             os.chmod(wrong_floor_file, 0o644)
 
+            authorization_policy_file = keys_dir / "authorization-policy.json"
+            authorization_policy_file.write_text(
+                json.dumps(
+                    {
+                        "CN=kordex-replay-client": {
+                            "namespaces": ["production"],
+                            "allowConformance": True,
+                            "actions": ["reserve-run", "accept-run", "lookup-run", "resolve-operation"],
+                        }
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            os.chmod(authorization_policy_file, 0o644)
+
             port = _free_port()
             base_url = f"https://127.0.0.1:{port}"
             log_path = root / "replay.log"
@@ -284,6 +302,7 @@ class TestReplayRegistryRealPostgresE2E(unittest.TestCase):
                     "--tls-key-file", str(pki["server_key"]),
                     "--client-ca-file", str(pki["ca_cert"]),
                     "--allowed-client-subjects-json", json.dumps(["CN=kordex-replay-client"], separators=(",", ":")),
+                    "--authorization-policy-file", str(authorization_policy_file),
                     "--auth-token-file", str(token_file),
                 ]
 

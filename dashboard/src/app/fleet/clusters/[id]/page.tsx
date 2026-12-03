@@ -1,12 +1,14 @@
 import Link from 'next/link'
 import {notFound} from 'next/navigation'
-import {ArrowLeft} from 'lucide-react'
+import {ArrowLeft,Shield} from 'lucide-react'
 import {Shell} from '../../../../components/shell'
 import {Status} from '../../../../components/status'
+import {ClusterWorkloadSafetyPanel} from '../../../../components/workload-safety-panel'
 import {api} from '../../../../lib/api'
 import {publicBrand,requireSession} from '../../../../lib/auth'
 import {date,shortID} from '../../../../lib/format'
-import type {Cluster,InventoryNode,Page} from '../../../../lib/types'
+import {formatLabelSelector} from '../../../../lib/safety-visibility'
+import type {Cluster,InventoryNode,Page,PolicyCatalog,WorkloadInventorySnapshot} from '../../../../lib/types'
 
 export const dynamic='force-dynamic'
 export const metadata={title:'Cluster detail'}
@@ -27,17 +29,29 @@ export default async function ClusterDetailPage({params}:{params:Promise<{id:str
 
   let nodes:InventoryNode[]=[]
   let nodesUnavailable=false
+  let policyCatalog:PolicyCatalog|undefined
+  let policyCatalogUnavailable=false
+  let workloadSnapshot:WorkloadInventorySnapshot|undefined
+  let workloadsUnavailable=false
   if(cluster){
-    try{
-      const result=await api<Page<InventoryNode>>(session,`/nodes?clusterId=${encodeURIComponent(id)}&limit=500`)
-      nodes=result.items
-    }catch{nodesUnavailable=true}
+    const [nodeResult,policyResult,workloadResult]=await Promise.allSettled([
+      api<Page<InventoryNode>>(session,`/nodes?clusterId=${encodeURIComponent(id)}&limit=500`),
+      api<PolicyCatalog>(session,`/clusters/${encodeURIComponent(id)}/maintenance-policies`),
+      api<WorkloadInventorySnapshot>(session,`/clusters/${encodeURIComponent(id)}/workloads`),
+    ])
+    if(nodeResult.status==='fulfilled')nodes=nodeResult.value.items;else nodesUnavailable=true
+    if(policyResult.status==='fulfilled')policyCatalog=policyResult.value;else policyCatalogUnavailable=true
+    if(workloadResult.status==='fulfilled')workloadSnapshot=workloadResult.value;else workloadsUnavailable=true
   }
   const nodeCount=nodes.filter(item=>item.present).length
   const readyCount=nodes.filter(item=>item.present&&item.fresh&&item.node.ready).length
   const notReadyCount=nodes.filter(item=>item.present&&item.fresh&&!item.node.ready).length
   const staleCount=nodes.filter(item=>item.present&&!item.fresh).length
   const absentCount=nodes.filter(item=>!item.present).length
+  const drainPolicies=(policyCatalog?.items??[]).filter(item=>!item.suspended&&item.allowedActions?.includes('DrainAndVerify'))
+  const supportedOperations=[...new Set((policyCatalog?.items??[]).filter(item=>!item.suspended).flatMap(item=>item.allowedActions??[]))]
+  const hostPlans=(policyCatalog?.items??[]).filter(item=>item.upgrade&&!item.upgradePlanInvalid&&item.upgradePlanDigest)
+  const providerPlans=(policyCatalog?.items??[]).filter(item=>item.providerUpgrade&&!item.providerPlanInvalid&&item.providerPlanDigest)
 
   return <Shell brand={publicBrand()} identity={{name:session.name,email:session.email,role:session.role,subject:session.sub}} organization={session.organizationID} organizationName={session.organizationName}>
     <div className="eyebrow">INVENTORY / CLUSTER DETAIL</div>
@@ -47,7 +61,7 @@ export default async function ClusterDetailPage({params}:{params:Promise<{id:str
         {cluster&&<div className="detail-id">{cluster.provider} · {shortID(cluster.id)}</div>}
         <p className="page-subtitle">Organization-scoped cluster and agent-reported node inventory.</p>
       </div>
-      <Link className="button" href="/fleet?tab=clusters"><ArrowLeft size={14}/>Back to fleet</Link>
+      <div style={{display:'flex',gap:8,flexWrap:'wrap'}}>{session.role==='administrator'&&<Link className="button" href="/settings/admin?tab=clusters"><Shield size={14}/>Manage cluster &amp; agent</Link>}<Link className="button" href="/fleet?tab=clusters"><ArrowLeft size={14}/>Back to fleet</Link></div>
     </div>
     {clusterUnavailable&&<div className="banner warning">Cluster inventory is temporarily unavailable. Check organization access and API health.</div>}
     {cluster&&<>
@@ -57,6 +71,20 @@ export default async function ClusterDetailPage({params}:{params:Promise<{id:str
         <div className="card metric"><div className="metric-top">Kubernetes</div><div className="metric-value" style={{fontSize:16}}>{value(cluster.kubernetesVersion)}</div><div className="metric-foot">Last inventory {date(cluster.observedAt)}</div></div>
         <div className="card metric"><div className="metric-top">Location</div><div className="metric-value" style={{fontSize:16}}>{value(cluster.providerMetadata?.location)}</div><div className="metric-foot">Project {value(cluster.providerMetadata?.gcpProjectId)}</div></div>
       </div>
+      <section className="card" style={{marginBottom:16}}>
+        <div className="card-head"><div><h2 className="card-title">Maintenance readiness</h2><div className="card-description">Agent-reported policy catalog and executor capability</div></div><span className={`status ${cluster.connected&&policyCatalog?.fresh?'green':'amber'}`}>{policyCatalogUnavailable?'Unavailable':!cluster.connected?'Agent disconnected':policyCatalog?.fresh?'Fresh':'Stale'}</span></div>
+        <div className="card-body"><div className="detail-stats">
+          <div><div className="detail-stat-label">Agent</div><div className="detail-stat-value">{cluster.connected?'Connected':'Disconnected'}</div><div className="secondary-cell">Heartbeat {date(cluster.lastHeartbeatAt)}</div></div>
+          <div><div className="detail-stat-label">Inventory</div><div className="detail-stat-value">{cluster.observedAt?date(cluster.observedAt):'Not reported'}</div><div className="secondary-cell">{staleCount?`${staleCount} stale node reports`:nodesUnavailable?'Inventory unavailable':'Current node reports'}</div></div>
+          <div><div className="detail-stat-label">Drain maintenance</div><div className="detail-stat-value">{policyCatalog?.fresh&&drainPolicies.length?'Enabled':'Unavailable'}</div><div className="secondary-cell">{policyCatalog?.fresh?`${drainPolicies.length} eligible policy${drainPolicies.length===1?'':'ies'}`:'Policy catalog is not fresh'}</div></div>
+          <div><div className="detail-stat-label">Executor capabilities</div><div className="detail-stat-value">{policyCatalog?.operatorCapabilities?`${policyCatalog.operatorCapabilities.nodeMaintenance?'Node maintenance':'No node maintenance'}`:'Not reported'}</div><div className="secondary-cell">Host upgrades {policyCatalog?.operatorCapabilities?.hostUpgrades?'enabled':'unavailable'} · GKE upgrades {policyCatalog?.operatorCapabilities?.gkeNodePoolUpgrade?'enabled':'unavailable'}</div></div>
+        </div>
+        {policyCatalogUnavailable&&<div className="banner warning" role="status">Maintenance policy discovery is unavailable. Check agent connectivity and cluster catalog permissions. No policy identity can be entered manually.</div>}
+        {!policyCatalogUnavailable&&!policyCatalog?.fresh&&<div className="banner warning" role="status">The policy catalog is stale or no fresh catalog has been reported. Restore agent reporting and refresh this page before planning maintenance.</div>}
+        {policyCatalog?.fresh&&drainPolicies.length===0&&<div className="banner warning" role="status">No discovered policy allows drain and verify. Manage the MaintenancePolicy through the cluster’s approved configuration workflow, then wait for a fresh agent catalog. Kordex does not provide a policy mutation endpoint here.</div>}
+        <div className="grid-two" style={{marginTop:12}}><div><h3 className="card-title">Discovered policies (read-only local authority)</h3>{policyCatalog?.items.map(item=><div className="event" key={item.policy.uid}><span className="event-marker"/><div><div className="event-title">{item.policy.name}{item.suspended?' · suspended':''} <span className="monospace">UID {shortID(item.policy.uid)} · gen {item.policy.generation}</span></div><div className="event-meta">Actions: {item.allowedActions?.length?item.allowedActions.join(', '):'None (deny all)'}{item.upgrade?` · ${item.upgrade.osFamily} host plan (${shortID(item.upgradePlanDigest??'')})`:''}{item.providerUpgrade?` · provider upgrade plan (${shortID(item.providerPlanDigest??'')})`:''}</div><div className="secondary-cell monospace">nodeSelector: {formatLabelSelector(item.nodeSelector)}</div><div className="secondary-cell monospace">protectedNodeSelector: {item.protectedNodeSelector?formatLabelSelector(item.protectedNodeSelector):'None configured'}</div></div></div>)}{!policyCatalog?.items.length&&<div className="empty">No maintenance policies reported.</div>}<div className="form-note" style={{marginTop:8}}>MaintenancePolicy resources are cluster-local authorization ceilings and cannot be mutated directly from the hub. Safe hub-driven policy mutation requires an explicit opt-in, independently approved, signed PolicyChangeProposal validated by kordex-operator.</div></div><div><h3 className="card-title">Supported operations and plans</h3><div className="form-note">Operations: {supportedOperations.length?supportedOperations.join(', '):'None reported'}</div><div className="form-note" style={{marginTop:8}}>Signed host plans: {hostPlans.length} · provider plans: {providerPlans.length}</div>{(hostPlans.length>0||providerPlans.length>0)&&<div className="form-note">Upgrade capability is revalidated by the agent and local operator at execution time.</div>}<div style={{display:'flex',gap:8,flexWrap:'wrap',marginTop:12}}><Link className="button primary" href={`/campaigns/new?clusterId=${encodeURIComponent(id)}`}>Plan maintenance</Link>{session.role==='administrator'&&<Link className="button" href="/settings/admin?tab=policies">Policy &amp; exclusion audit</Link>}</div></div></div></div>
+      </section>
+      <ClusterWorkloadSafetyPanel clusterId={id} snapshot={workloadSnapshot} capabilities={cluster.capabilities} unavailable={workloadsUnavailable}/>
       <section className="card" style={{marginBottom:16}}>
         <div className="card-head"><div><h2 className="card-title">Cluster metadata</h2><div className="card-description">Registration and latest successful inventory</div></div></div>
         <div className="table-wrap"><table><tbody>

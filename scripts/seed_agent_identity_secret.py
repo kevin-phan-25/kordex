@@ -3,7 +3,7 @@
 
 This installer helper never prints Secret data. It uses a resourceVersion test
 so concurrent seed attempts cannot replace identity written by another actor.
-The agent itself retains patch-only access and never reads the Secret API.
+The agent reads and patches only this name-scoped Secret; it has no Secret list/watch access.
 """
 
 from __future__ import annotations

@@ -37,7 +37,7 @@ for path, item in spec['paths'].items():
             phase = next(parameter for parameter in operation['parameters'] if parameter['name'] == 'phase')
             assert phase['required'] is True
             assert set(phase['schema']['enum']) == {'Blocked', 'RecoveryRequired', 'Failed'}
-assert len(identifiers) == 60
+assert len(identifiers) == 61
 operation_schema = spec['components']['schemas']['NodeOperation']
 assert operation_schema['properties']['evidence']['$ref'] == '#/components/schemas/OperationEvidence'
 status_schema = operation_schema['properties']['status']
@@ -57,4 +57,17 @@ assert set(policy_items['properties']['allowedActions']['items']['enum']) == {'V
 assert policy_items['properties']['allowedActions']['minItems'] == 1 and policy_items['properties']['allowedActions']['uniqueItems'] is True
 inventory_filters = {parameter['name'] for parameter in spec['paths']['/v1/organizations/{organizationID}/nodes']['get']['parameters']}
 assert 'nodeUid' in inventory_filters and 'clusterId' in inventory_filters
-print('Contract sanity checks passed (60 operations, local refs, auth declarations).')
+workload_path = '/v1/organizations/{organizationID}/clusters/{clusterID}/workloads'
+workload_operation = spec['paths'][workload_path]['get']
+assert workload_operation['operationId'] == 'getClusterWorkloadInventory'
+assert workload_operation['security'] == [{'bootstrapBearer': []}, {'oidcBearer': []}]
+assert {'200', '401', '403', '404', '503'} <= set(workload_operation['responses'])
+assert workload_operation['responses']['200']['content']['application/json']['schema']['$ref'] == '#/components/schemas/WorkloadInventorySnapshot'
+snapshot_schema = spec['components']['schemas']['WorkloadInventorySnapshot']
+assert set(snapshot_schema['required']) == {'observedAt', 'fresh'}
+assert 'inventory' in snapshot_schema['properties'] and snapshot_schema['properties']['inventory']['nullable'] is True
+inventory_schema = spec['components']['schemas']['ClusterWorkloadInventory']
+assert set(inventory_schema['properties']['state']['enum']) == {'Observed', 'Partial', 'Unknown'}
+assert {'workloads', 'podDisruptionBudgets', 'persistentVolumes', 'persistentVolumeClaims', 'nodes'} <= set(inventory_schema['properties'])
+assert 'fresh=false' in workload_operation['responses']['200']['description']
+print('Contract sanity checks passed (61 operations, local refs, auth declarations).')

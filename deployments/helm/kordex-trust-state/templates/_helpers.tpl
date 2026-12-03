@@ -1,6 +1,9 @@
 {{- define "kordex-trust-state.name" -}}
 {{- printf "%s-trust-state" .Release.Name | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
+{{- define "kordex-trust-state.signerName" -}}
+{{- printf "%s-recovery-signer" .Release.Name | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
 {{- define "kordex-trust-state.image" -}}
 {{- $repository := required "image.repository must be set" .Values.image.repository -}}
 {{- $digest := required "image.digest must be a reviewed immutable sha256 digest" .Values.image.digest -}}

@@ -105,6 +105,9 @@ func NewServer(store *Store, cfg ServerConfig) (*Server, error) {
 	if err := store.RequireProductionNamespaceFloor(cfg.ProductionNamespace); err != nil {
 		return nil, err
 	}
+	if len(cfg.SubjectAuthorizations) == 0 {
+		return nil, errors.New("explicit subject namespace/action authorization policy is mandatory")
+	}
 
 	allowedSubj := make(map[string]struct{}, len(cfg.AllowedClientSubjects)+len(cfg.SubjectAuthorizations))
 	for _, s := range cfg.AllowedClientSubjects {
@@ -335,9 +338,6 @@ func (s *Server) authorize(subject, namespace, action string) bool {
 	}
 	if !isConformance && namespace != s.cfg.ProductionNamespace {
 		return false
-	}
-	if len(s.subjectAuthz) == 0 {
-		return true
 	}
 	policy, ok := s.subjectAuthz[subject]
 	if !ok {

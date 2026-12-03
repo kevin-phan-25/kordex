@@ -20,7 +20,7 @@ if find "$ROOT/deployments/kustomize" -type l -print -quit | grep -q .; then
   echo "Kustomize source must not contain symbolic links" >&2
   exit 1
 fi
-for asset in Containerfile README.md build-ee.sh upgrade.py upgrade-debian.yml upgrade-rhel.yml upgrade_test.py collections.lock; do
+for asset in Containerfile README.md build-ee.sh upgrade.py upgrade-debian.yml upgrade-rhel.yml upgrade_test.py collections.lock requirements.lock apk-packages-amd64.lock apk-packages-arm64.lock; do
   source="$ROOT/integrations/ansible-ee/$asset"
   [[ -f "$source" && ! -L "$source" ]] || {
     echo "Ansible EE release asset must be a regular file: $asset" >&2
@@ -69,7 +69,10 @@ cp "$ROOT/integrations/ansible-ee/Containerfile" \
   "$ROOT/integrations/ansible-ee/upgrade-debian.yml" \
   "$ROOT/integrations/ansible-ee/upgrade-rhel.yml" \
   "$ROOT/integrations/ansible-ee/upgrade_test.py" \
-  "$ROOT/integrations/ansible-ee/collections.lock" "$OUT/ansible-ee/"
+  "$ROOT/integrations/ansible-ee/collections.lock" \
+  "$ROOT/integrations/ansible-ee/requirements.lock" \
+  "$ROOT/integrations/ansible-ee/apk-packages-amd64.lock" \
+  "$ROOT/integrations/ansible-ee/apk-packages-arm64.lock" "$OUT/ansible-ee/"
 
 # The identity Secret bootstrap writes only the public empty JSON CAS seed and
 # uses a Kubernetes resourceVersion test. Keep it available in offline installs.

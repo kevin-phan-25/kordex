@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -424,6 +425,10 @@ class CatalogContractTest(unittest.TestCase):
                  patch.object(upgrade, "PLAYBOOK_PATH", playbook), \
                  patch.object(upgrade, "COLLECTIONS_LOCK_PATH", lock), \
                  patch("subprocess.run", return_value=type("Completed", (), {"stdout": version})()):
+                self.assertEqual(policy["executionEnvironment"], "registry.example/kordex/ee@sha256:" + "a" * 64)
+                self.assertRegex(policy["executionEnvironment"], upgrade.IMAGE_DIGEST)
+                initial_catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+                self.assertRegex(initial_catalog["baseImage"], upgrade.IMAGE_DIGEST)
                 upgrade.validate_catalog(policy)
                 marked_policy = dict(policy, actionMarkerVersion=1)
                 catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
@@ -440,6 +445,16 @@ class CatalogContractTest(unittest.TestCase):
                 catalog_path.write_text(json.dumps(catalog), encoding="utf-8")
                 with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
                     upgrade.validate_catalog(policy)
+                for invalid in (
+                    "registry.example/ansible-ee:3.12@sha256:" + "d" * 64,
+                    "registry.example/ansible-ee@sha256:" + "d" * 63,
+                    "registry.example//ansible-ee@sha256:" + "d" * 64,
+                    "Registry.example/ansible-ee@sha256:" + "d" * 64,
+                ):
+                    catalog["baseImage"] = invalid
+                    catalog_path.write_text(json.dumps(catalog), encoding="utf-8")
+                    with self.subTest(base_image=invalid), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+                        upgrade.validate_catalog(policy)
                 catalog["ansibleVersion"] = "ansible-playbook [core 2.17.3]"
                 catalog["baseImage"] = "registry.example/ansible-ee:mutable"
                 catalog_path.write_text(json.dumps(catalog), encoding="utf-8")
@@ -498,10 +513,48 @@ class PlaybookPreflightTest(unittest.TestCase):
                 assertion = plays[0]["tasks"][0]["ansible.builtin.assert"]
                 self.assertIn("(kordex_policy.actionMarkerVersion | default(0) | int) == 1", assertion["that"])
 
+    @unittest.skipUnless(shutil.which("ansible-playbook"), "ansible-playbook is required for identity assertion regression")
+    def test_debian_identity_assertion_accepts_omitted_optional_os_minor(self):
+        """The signed Go request omits empty osMinor; the playbook must treat it as empty."""
+        playbook = yaml.safe_load(Path(__file__).with_name("upgrade-debian.yml").read_text(encoding="utf-8"))[0]
+        identity_task = next(task for task in playbook["tasks"]
+                             if task.get("name") == "Check requested operating system identity")
+        policy = {
+            "osFamily": "debian", "osId": "debian", "osMajor": "13",
+            "osPointRelease": "13.8", "actionMarkerVersion": 1,
+        }
+        self.assertNotIn("osMinor", policy)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            test_play = [{
+                "name": "Omitted Debian minor identity regression",
+                "hosts": "kordex_target", "connection": "local", "gather_facts": False,
+                "vars": {"kordex_policy": policy,
+                         "kordex_os_minor": "{{ kordex_policy.osMinor | default('') }}"},
+                "tasks": [
+                    {"ansible.builtin.set_fact": {"ansible_facts": {
+                        "os_family": "Debian", "distribution": "Debian",
+                        "distribution_major_version": "13", "distribution_version": "13.8",
+                    }}},
+                    identity_task,
+                ],
+            }]
+            path = root / "identity.json"
+            path.write_text(json.dumps(test_play), encoding="utf-8")
+            config = root / "ansible.cfg"
+            config.write_text("[defaults]\nretry_files_enabled=False\n", encoding="utf-8")
+            env = {**os.environ, "ANSIBLE_CONFIG": str(config),
+                   "ANSIBLE_LOCAL_TEMP": str(root / "local"), "ANSIBLE_REMOTE_TEMP": str(root / "remote")}
+            result = subprocess.run(
+                [shutil.which("ansible-playbook"), "-i", "kordex_target,", str(path)],
+                cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, timeout=30, check=False)
+            self.assertEqual(result.returncode, 0, result.stdout)
+
     def test_qualification_profiles_fail_closed_on_point_release_and_rhel_security_state(self) -> None:
         debian = yaml.safe_load(Path(__file__).with_name("upgrade-debian.yml").read_text(encoding="utf-8"))[0]["tasks"]
         debian_identity = debian[0]["ansible.builtin.assert"]["that"]
-        self.assertTrue(any("osMajor == '13'" in condition and "osMinor == ''" in condition for condition in debian_identity))
+        self.assertTrue(any("osMajor == '13'" in condition and "kordex_os_minor == ''" in condition for condition in debian_identity))
         self.assertTrue(any("osId != 'debian' or kordex_policy.osPointRelease is match" in condition
                             for condition in debian_identity))
         self.assertIn("kordex_os_point_release == kordex_policy.osPointRelease",
@@ -974,12 +1027,12 @@ class EntrypointFailureTest(unittest.TestCase):
         self.work = self.root / "work"
         self.ansible_call = None
 
-    def run_entrypoint(self, subprocess_result=None, subprocess_error=None, playbook_path=None) -> None:
+    def run_entrypoint(self, subprocess_result=None, subprocess_error=None, playbook_path=None, diagnostic_output="") -> None:
         with patch.object(upgrade, "validate_catalog", return_value=playbook_path or upgrade.PLAYBOOK_PATH), \
                 patch.object(upgrade, "KEY_SOURCE", self.key), \
                 patch.object(upgrade, "KNOWN_HOSTS", self.known_hosts), \
                 patch.object(upgrade, "Path", side_effect=lambda value: self.work if value == "/var/run/kordex" else Path(value)), \
-                patch.dict(os.environ, {"KORDEX_ANSIBLE_USER": "kordex"}), \
+                patch.dict(os.environ, {"KORDEX_ANSIBLE_USER": "kordex", "KORDEX_EE_DIAGNOSTIC_OUTPUT": diagnostic_output}), \
                 patch.object(upgrade, "run_process_group", side_effect=subprocess_error or [subprocess_result]) as ansible_run:
             upgrade.run(self.request_path, self.result_path)
             self.ansible_call = ansible_run.call_args
@@ -994,6 +1047,19 @@ class EntrypointFailureTest(unittest.TestCase):
             self.run_entrypoint(subprocess.CompletedProcess([], 0))
         self.assertIn("KORDEX_EE_RECEIPT=", output.getvalue())
         self.assertIn(self.payload["planDigest"], output.getvalue())
+        self.assertEqual(self.ansible_call.kwargs["env"]["LANG"], "C.UTF-8")
+        self.assertEqual(self.ansible_call.kwargs["env"]["LC_ALL"], "C.UTF-8")
+        inventory = (self.work / "inventory.ini").read_text(encoding="utf-8")
+        self.assertIn(
+            f"localhost ansible_connection=local ansible_remote_tmp={self.work / 'tmp'}\n",
+            inventory,
+        )
+        target_line = next(line for line in inventory.splitlines() if line.startswith("target "))
+        self.assertNotIn("ansible_remote_tmp", target_line)
+        self.assertEqual(set(self.ansible_call.kwargs["env"]), {
+            "PATH", "LANG", "LC_ALL", "ANSIBLE_CONFIG", "HOME", "ANSIBLE_HOME",
+            "ANSIBLE_LOCAL_TEMP", "TMPDIR", "ANSIBLE_NOCOLOR", "ANSIBLE_HOST_KEY_CHECKING",
+        })
 
     def test_receipt_identity_mismatch_is_rejected(self) -> None:
         self.result_path.write_text(json.dumps({
@@ -1019,6 +1085,33 @@ class EntrypointFailureTest(unittest.TestCase):
         with self.assertRaises(SystemExit), contextlib.redirect_stdout(io.StringIO()) as output:
             self.run_entrypoint(subprocess.CompletedProcess([], 2))
         self.assertIn("KORDEX_EE_ERROR=PlaybookFailedAmbiguous", output.getvalue())
+        self.assertNotIn("KORDEX_EE_ANSIBLE_OUTPUT_BEGIN", output.getvalue())
+
+    def test_preflight_diagnostic_output_is_opt_in_bounded_and_secret_redacted(self) -> None:
+        self.payload["phase"] = "preflight"
+        self.request_path.write_text(json.dumps(self.payload), encoding="utf-8")
+        raw = (
+            "TASK [Write the read-only preflight receipt on the EE controller] ********\n"
+            'fatal: [localhost]: FAILED! => {"msg": "Permission denied creating /var/run/kordex/tmp"}\n'
+            'password: "fixture-password-value"\n'
+            'access_token: "fixture-access-token"\n'
+            "Authorization: Bearer fixture-bearer-value\n"
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nfixture-private-key-material\n"
+            "-----END OPENSSH PRIVATE KEY-----\n"
+            "eyJfixture.payload.signature\n"
+        )
+        with self.assertRaises(SystemExit), contextlib.redirect_stdout(io.StringIO()) as output:
+            self.run_entrypoint(subprocess.CompletedProcess([], 2, stdout=raw), diagnostic_output="true")
+        emitted = output.getvalue()
+        self.assertIn("KORDEX_EE_ANSIBLE_OUTPUT_BEGIN", emitted)
+        self.assertIn("Permission denied creating /var/run/kordex/tmp", emitted)
+        for secret in ("fixture-password-value", "fixture-access-token", "fixture-bearer-value", "fixture-private-key-material", "eyJfixture.payload.signature"):
+            self.assertNotIn(secret, emitted)
+
+    def test_ansible_failure_diagnostic_output_is_bounded(self) -> None:
+        output = upgrade.redacted_ansible_failure_output("x" * (upgrade.DIAGNOSTIC_OUTPUT_LIMIT + 100))
+        self.assertLessEqual(len(output.encode("utf-8")), upgrade.DIAGNOSTIC_OUTPUT_LIMIT + 64)
+        self.assertTrue(output.startswith("[older Ansible output truncated]\n"))
 
     def test_host_key_mismatch_has_safe_structured_failure_code(self) -> None:
         with self.assertRaises(SystemExit), contextlib.redirect_stdout(io.StringIO()) as output:
@@ -1035,6 +1128,63 @@ class EntrypointFailureTest(unittest.TestCase):
             self.run_entrypoint(subprocess.CompletedProcess([], 2, stdout="Permission denied (publickey).\n"))
         self.assertIn("KORDEX_EE_ERROR=SSHAuthenticationFailed", output.getvalue())
 
+    def test_failed_task_diagnostic_is_allowlisted_and_contains_no_raw_output(self) -> None:
+        playbook = Path(__file__).with_name("upgrade-debian.yml")
+        known = "Read machine identity"
+        output = (
+            "TASK [Read installed Debian package versions before mutation] *************\n"
+            "ok: [target]\n"
+            f"TASK [{known}] ******************************************************\n"
+            "fatal: [target]: FAILED! => {\"msg\": \"private-token-should-not-escape\"}\n"
+            "TASK [Untrusted injected name] ****************************************\n"
+            "fatal: [target]: FAILED! => {\"msg\": \"another-secret\"}\n"
+        )
+        diagnostic = upgrade.sanitized_failure_diagnostic(
+            output, playbook, "preflight", "PlaybookFailedAmbiguous", 2,
+            datetime(2026, 12, 1, 12, 30, tzinfo=timezone.utc),
+        )
+        self.assertEqual(diagnostic["taskName"], known)
+        self.assertEqual(diagnostic["exitCode"], 2)
+        self.assertEqual(diagnostic["timestamp"], "2026-12-01T12:30:00Z")
+        self.assertEqual(diagnostic["sanitizedError"], "Ansible task failed; raw output redacted")
+        self.assertNotIn("private-token", json.dumps(diagnostic))
+        self.assertNotIn("another-secret", json.dumps(diagnostic))
+
+    def test_only_a_trusted_task_with_failure_marker_is_reported(self) -> None:
+        playbook = Path(__file__).with_name("upgrade-debian.yml")
+        output = (
+            "TASK [Read installed Debian package versions before mutation] *************\n"
+            "ok: [target]\n"
+            "TASK [Untrusted injected name] ****************************************\n"
+            "fatal: [target]: FAILED! => {\"msg\": \"failure\"}\n"
+        )
+        diagnostic = upgrade.sanitized_failure_diagnostic(output, playbook, "preflight", "PlaybookFailedAmbiguous", 1)
+        self.assertEqual(diagnostic["taskName"], "")
+
+    def test_trusted_task_name_with_commas_is_retained(self) -> None:
+        playbook = Path(__file__).with_name("upgrade-debian.yml")
+        task = "Require systemd, amd64, and usable CPU, memory, and PID cgroups"
+        self.assertIn(task, upgrade.trusted_task_names(playbook))
+        output = f"TASK [{task}] ********\nfatal: [target]: FAILED! => {{\"msg\": \"private ssh detail\"}}\n"
+        diagnostic = upgrade.sanitized_failure_diagnostic(output, playbook, "preflight", "PlaybookFailedAmbiguous", 2)
+        self.assertEqual(diagnostic["taskName"], task)
+        self.assertNotIn("private ssh detail", json.dumps(diagnostic))
+
+    def test_unreachable_marker_retains_only_trusted_task_name(self) -> None:
+        playbook = Path(__file__).with_name("upgrade-debian.yml")
+        task = "Read machine identity"
+        output = (
+            f"TASK [{task}] ******************************************************\n"
+            "fatal: [worker-2]: UNREACHABLE! => {\"msg\": \"private ssh detail\"}\n"
+        )
+        diagnostic = upgrade.sanitized_failure_diagnostic(
+            output, playbook, "preflight", "PlaybookFailedAmbiguous", 1,
+            datetime(2026, 12, 1, 12, 30, tzinfo=timezone.utc),
+        )
+        self.assertEqual(diagnostic["taskName"], task)
+        self.assertEqual(diagnostic["failureCode"], "PlaybookFailedAmbiguous")
+        self.assertNotIn("private ssh detail", json.dumps(diagnostic))
+
     def test_ansible_subprocess_does_not_inherit_environment_overrides(self) -> None:
         self.result_path.write_text(json.dumps({
             "operationId": self.payload["operationId"],
@@ -1046,6 +1196,8 @@ class EntrypointFailureTest(unittest.TestCase):
             "ANSIBLE_CONFIG": "/tmp/untrusted-ansible.cfg",
             "PYTHONPATH": "/tmp/untrusted-python",
             "SSH_AUTH_SOCK": "/tmp/untrusted-agent.sock",
+            "TMPDIR": "/tmp/untrusted-temp",
+            "KORDEX_EE_DIAGNOSTIC_OUTPUT": "true",
         }
         with patch.dict(os.environ, poison), contextlib.redirect_stdout(io.StringIO()):
             self.run_entrypoint(subprocess.CompletedProcess([], 0))
@@ -1053,6 +1205,7 @@ class EntrypointFailureTest(unittest.TestCase):
         for name in poison:
             self.assertNotEqual(env.get(name), poison[name])
         self.assertEqual(env["ANSIBLE_CONFIG"], str(self.work / "ansible.cfg"))
+        self.assertEqual(env["TMPDIR"], str(self.work / "tmp"))
 
     def test_inventory_pins_known_host_lookup_to_kubernetes_node_name(self) -> None:
         self.result_path.write_text(json.dumps({

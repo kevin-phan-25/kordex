@@ -5948,25 +5948,113 @@
       "post": {
         "operationId": "revokeCampaignApproval",
         "security": [
-          {"bootstrapBearer": []},
-          {"oidcBearer": []}
+          {
+            "bootstrapBearer": []
+          },
+          {
+            "oidcBearer": []
+          }
         ],
         "parameters": [
-          {"name":"organizationID","in":"path","required":true,"schema":{"type":"string","format":"uuid"}},
-          {"name":"campaignID","in":"path","required":true,"schema":{"type":"string","format":"uuid"}},
-          {"name":"approvalID","in":"path","required":true,"schema":{"type":"string","format":"uuid"}}
+          {
+            "name": "organizationID",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "campaignID",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "approvalID",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
         ],
         "requestBody": {
           "required": true,
-          "content": {"application/json":{"schema":{"$ref":"#/components/schemas/CampaignApprovalRevocation"}}}
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CampaignApprovalRevocation"
+              }
+            }
+          }
         },
         "responses": {
-          "200":{"description":"Approval revoked","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Campaign"}}}},
-          "400":{"description":"Invalid request","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
-          "401":{"description":"Authentication required","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
-          "403":{"description":"Approver or administrator role required","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
-          "404":{"description":"Campaign or approval not found","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
-          "409":{"description":"Approval expired or campaign state changed","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}}
+          "200": {
+            "description": "Approval revoked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Campaign"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Approver or administrator role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Campaign or approval not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Approval expired or campaign state changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
         }
       }
     },
@@ -7903,6 +7991,93 @@
         }
       }
     },
+    "/v1/organizations/{organizationID}/clusters/{clusterID}/workloads": {
+      "get": {
+        "operationId": "getClusterWorkloadInventory",
+        "summary": "Read bounded workload, disruption budget, storage, and node safety observations for a cluster",
+        "description": "Returns the latest agent-observed workload and storage snapshot with an explicit freshness flag. Partial, unknown, stale, or absent evidence does not imply safety or authorize maintenance; the local operator rechecks live Kubernetes state before mutation.",
+        "security": [
+          {
+            "bootstrapBearer": []
+          },
+          {
+            "oidcBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "organizationID",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "clusterID",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Read-only workload inventory snapshot; stale data is marked fresh=false",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkloadInventorySnapshot"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Organization membership required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Cluster not found in the organization",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Workload inventory capability unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/organizations/{organizationID}/campaigns/preview": {
       "post": {
         "operationId": "previewCampaign",
@@ -8413,10 +8588,23 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "required": ["authorized", "role"],
+                  "required": [
+                    "authorized",
+                    "role"
+                  ],
                   "properties": {
-                    "authorized": {"type": "boolean", "enum": [true]},
-                    "role": {"type": "string", "enum": ["administrator"]}
+                    "authorized": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    },
+                    "role": {
+                      "type": "string",
+                      "enum": [
+                        "administrator"
+                      ]
+                    }
                   },
                   "additionalProperties": false
                 }
@@ -11278,7 +11466,12 @@
           },
           "status": {
             "type": "string",
-            "enum": ["Active", "Expired", "Revoked", "Rejected"]
+            "enum": [
+              "Active",
+              "Expired",
+              "Revoked",
+              "Rejected"
+            ]
           },
           "revokedAt": {
             "type": "string",
@@ -11308,10 +11501,20 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
-          "revision": {"type":"integer","minimum":1},
-          "reason": {"type":"string","minLength":1,"maxLength":512}
+          "revision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          }
         },
-        "required": ["revision","reason"]
+        "required": [
+          "revision",
+          "reason"
+        ]
       },
       "CampaignPage": {
         "type": "object",
@@ -12366,6 +12569,706 @@
             }
           }
         }
+      },
+      "WorkloadInventorySnapshot": {
+        "type": "object",
+        "properties": {
+          "observedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "fresh": {
+            "type": "boolean"
+          },
+          "inventory": {
+            "$ref": "#/components/schemas/ClusterWorkloadInventory",
+            "nullable": true
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "observedAt",
+          "fresh"
+        ]
+      },
+      "ClusterWorkloadInventory": {
+        "type": "object",
+        "properties": {
+          "observedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "Observed",
+              "Partial",
+              "Unknown"
+            ]
+          },
+          "reasonCode": {
+            "type": "string"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/WorkloadInventorySummary"
+          },
+          "storageSystems": {
+            "$ref": "#/components/schemas/ClusterStorageSystems"
+          },
+          "workloads": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkloadControllerEvidence"
+            },
+            "maxItems": 512,
+            "nullable": true
+          },
+          "podDisruptionBudgets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PDBEvidence"
+            },
+            "maxItems": 256,
+            "nullable": true
+          },
+          "persistentVolumes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PersistentVolumeEvidence"
+            },
+            "maxItems": 256,
+            "nullable": true
+          },
+          "persistentVolumeClaims": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PersistentVolumeClaimEvidence"
+            },
+            "maxItems": 512,
+            "nullable": true
+          },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NodeSafetyEvidence"
+            },
+            "nullable": true
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "observedAt",
+          "state",
+          "summary",
+          "storageSystems",
+          "workloads",
+          "podDisruptionBudgets",
+          "persistentVolumes",
+          "persistentVolumeClaims",
+          "nodes"
+        ]
+      },
+      "WorkloadInventorySummary": {
+        "type": "object",
+        "properties": {
+          "deployments": {
+            "type": "integer"
+          },
+          "degradedDeployments": {
+            "type": "integer"
+          },
+          "statefulSets": {
+            "type": "integer"
+          },
+          "daemonSets": {
+            "type": "integer"
+          },
+          "pods": {
+            "type": "integer"
+          },
+          "unhealthyPods": {
+            "type": "integer"
+          },
+          "podDisruptionBudgets": {
+            "type": "integer"
+          },
+          "zeroDisruptionPdbs": {
+            "type": "integer"
+          },
+          "persistentVolumes": {
+            "type": "integer"
+          },
+          "localPersistentVolumes": {
+            "type": "integer"
+          },
+          "persistentVolumeClaims": {
+            "type": "integer"
+          },
+          "hostNetworkPods": {
+            "type": "integer"
+          },
+          "hostPathPods": {
+            "type": "integer"
+          },
+          "nodesWithBlockers": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "deployments",
+          "degradedDeployments",
+          "statefulSets",
+          "daemonSets",
+          "pods",
+          "unhealthyPods",
+          "podDisruptionBudgets",
+          "zeroDisruptionPdbs",
+          "persistentVolumes",
+          "localPersistentVolumes",
+          "persistentVolumeClaims",
+          "hostNetworkPods",
+          "hostPathPods",
+          "nodesWithBlockers"
+        ]
+      },
+      "ClusterStorageSystems": {
+        "type": "object",
+        "properties": {
+          "rookCeph": {
+            "$ref": "#/components/schemas/StorageSystemEvidence"
+          },
+          "longhorn": {
+            "$ref": "#/components/schemas/StorageSystemEvidence"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "rookCeph",
+          "longhorn"
+        ]
+      },
+      "StorageSystemEvidence": {
+        "type": "object",
+        "properties": {
+          "system": {
+            "type": "string",
+            "enum": [
+              "rook-ceph",
+              "longhorn"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "Observed",
+              "NotInstalled",
+              "Unknown"
+            ]
+          },
+          "reasonCode": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "resources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "nullable": true
+          },
+          "pods": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "nullable": true
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "system",
+          "state",
+          "source",
+          "summary",
+          "resources",
+          "pods"
+        ]
+      },
+      "WorkloadControllerEvidence": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "Deployment",
+              "StatefulSet",
+              "DaemonSet"
+            ]
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "replicas": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "readyReplicas": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "availableReplicas": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "healthy": {
+            "type": "boolean"
+          },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "nullable": true
+          },
+          "podCount": {
+            "type": "integer"
+          },
+          "pdbNames": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "nullable": true
+          },
+          "hasRequiredNodeAffinity": {
+            "type": "boolean"
+          },
+          "hasPreferredNodeAffinity": {
+            "type": "boolean"
+          },
+          "hasPodAntiAffinity": {
+            "type": "boolean"
+          },
+          "hasRequiredAntiAffinity": {
+            "type": "boolean"
+          },
+          "hasHostNetwork": {
+            "type": "boolean"
+          },
+          "hasHostPath": {
+            "type": "boolean"
+          },
+          "hasPvc": {
+            "type": "boolean"
+          },
+          "hasLocalPv": {
+            "type": "boolean"
+          },
+          "nodeSelectorSummary": {
+            "type": "string"
+          },
+          "affinitySummary": {
+            "type": "string"
+          },
+          "tolerations": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "nullable": true
+          },
+          "blockers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "nullable": true
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "namespace",
+          "name",
+          "replicas",
+          "readyReplicas",
+          "availableReplicas",
+          "healthy",
+          "nodes",
+          "podCount",
+          "pdbNames",
+          "hasRequiredNodeAffinity",
+          "hasPreferredNodeAffinity",
+          "hasPodAntiAffinity",
+          "hasRequiredAntiAffinity",
+          "hasHostNetwork",
+          "hasHostPath",
+          "hasPvc",
+          "hasLocalPv",
+          "tolerations",
+          "blockers"
+        ]
+      },
+      "PDBEvidence": {
+        "type": "object",
+        "properties": {
+          "namespace": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "minAvailable": {
+            "type": "string"
+          },
+          "maxUnavailable": {
+            "type": "string"
+          },
+          "currentHealthy": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "desiredHealthy": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "expectedPods": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "disruptionsAllowed": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "selectorSummary": {
+            "type": "string"
+          },
+          "blocking": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "namespace",
+          "name",
+          "currentHealthy",
+          "desiredHealthy",
+          "expectedPods",
+          "disruptionsAllowed",
+          "selectorSummary",
+          "blocking"
+        ]
+      },
+      "PersistentVolumeEvidence": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "storageClass": {
+            "type": "string"
+          },
+          "phase": {
+            "type": "string"
+          },
+          "volumeType": {
+            "type": "string",
+            "enum": [
+              "local",
+              "hostPath",
+              "csi",
+              "other"
+            ]
+          },
+          "local": {
+            "type": "boolean"
+          },
+          "provisioner": {
+            "type": "string"
+          },
+          "claimRef": {
+            "type": "string"
+          },
+          "nodeAffinitySummary": {
+            "type": "string"
+          },
+          "matchedNodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "nullable": true
+          },
+          "placementKnown": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "phase",
+          "volumeType",
+          "local",
+          "matchedNodes",
+          "placementKnown"
+        ]
+      },
+      "PersistentVolumeClaimEvidence": {
+        "type": "object",
+        "properties": {
+          "namespace": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "phase": {
+            "type": "string"
+          },
+          "storageClass": {
+            "type": "string"
+          },
+          "volumeName": {
+            "type": "string"
+          },
+          "local": {
+            "type": "boolean"
+          },
+          "mountedByPods": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "nullable": true
+          },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "nullable": true
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "namespace",
+          "name",
+          "phase",
+          "local",
+          "mountedByPods",
+          "nodes"
+        ]
+      },
+      "NodeSafetyEvidence": {
+        "type": "object",
+        "properties": {
+          "nodeName": {
+            "type": "string"
+          },
+          "nodeUid": {
+            "type": "string"
+          },
+          "controlPlane": {
+            "type": "boolean"
+          },
+          "statelessOptIn": {
+            "type": "boolean"
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "unschedulable": {
+            "type": "boolean"
+          },
+          "podCount": {
+            "type": "integer"
+          },
+          "localPvNames": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "nullable": true
+          },
+          "eligibleDestinationNodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "nullable": true
+          },
+          "pods": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NodePodEvidence"
+            },
+            "maxItems": 256,
+            "nullable": true
+          },
+          "blockers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SafetyBlockerEvidence"
+            },
+            "maxItems": 128,
+            "nullable": true
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "nodeName",
+          "nodeUid",
+          "controlPlane",
+          "statelessOptIn",
+          "ready",
+          "unschedulable",
+          "podCount",
+          "localPvNames",
+          "eligibleDestinationNodes",
+          "pods",
+          "blockers"
+        ]
+      },
+      "NodePodEvidence": {
+        "type": "object",
+        "properties": {
+          "namespace": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "ownerKind": {
+            "type": "string"
+          },
+          "ownerName": {
+            "type": "string"
+          },
+          "phase": {
+            "type": "string"
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "hostNetwork": {
+            "type": "boolean"
+          },
+          "hostPathVolumes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "nullable": true
+          },
+          "pvcNames": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "nullable": true
+          },
+          "emptyDirOrEphemeral": {
+            "type": "boolean"
+          },
+          "requiredNodeAffinity": {
+            "type": "string"
+          },
+          "podAntiAffinity": {
+            "type": "string"
+          },
+          "nodeSelector": {
+            "type": "string"
+          },
+          "tolerations": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "nullable": true
+          },
+          "matchingPdbs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "nullable": true
+          },
+          "minPdbDisruptions": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "eligibleDestinations": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "nullable": true
+          },
+          "blockers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "nullable": true
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "namespace",
+          "name",
+          "ownerKind",
+          "phase",
+          "ready",
+          "hostNetwork",
+          "hostPathVolumes",
+          "pvcNames",
+          "emptyDirOrEphemeral",
+          "tolerations",
+          "matchingPdbs",
+          "eligibleDestinations",
+          "blockers"
+        ]
+      },
+      "SafetyBlockerEvidence": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "scheduling",
+              "pdb",
+              "storage",
+              "workload",
+              "cluster",
+              "policy"
+            ]
+          },
+          "resource": {
+            "type": "string"
+          },
+          "explanation": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "code",
+          "category",
+          "explanation"
+        ]
       }
     }
   }

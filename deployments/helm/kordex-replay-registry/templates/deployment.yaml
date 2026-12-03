@@ -9,9 +9,9 @@
 {{- $witnessCACm := required "config.recoveryWitnessCAConfigMapName is required" .Values.config.recoveryWitnessCAConfigMapName -}}
 {{- $witnessClientSecret := required "secrets.recoveryWitnessClientTLSSecretName is required" .Values.secrets.recoveryWitnessClientTLSSecretName -}}
 {{- $floorCm := required "secrets.recoveryFloorConfigMapName covering the production namespace is mandatory" .Values.secrets.recoveryFloorConfigMapName -}}
+{{- $authzCm := required "config.authorizationPolicyConfigMapName with explicit namespace/action grants is mandatory" .Values.config.authorizationPolicyConfigMapName -}}
 {{- $tlsSecret := required "secrets.tlsSecretName is required" .Values.secrets.tlsSecretName -}}
 {{- if and (empty .Values.secrets.clientCASecretName) (empty .Values.secrets.authTokenSecretName) }}{{ fail "at least one of secrets.clientCASecretName or secrets.authTokenSecretName is required" }}{{- end }}
-{{- if and (not (empty .Values.secrets.clientCASecretName)) (empty .Values.config.allowedClientSubjects) (empty .Values.config.authorizationPolicyConfigMapName) }}{{ fail "mTLS requires config.allowedClientSubjects or config.authorizationPolicyConfigMapName" }}{{- end }}
 {{- if eq $sigSecret $cpSecret }}{{ fail "secrets.checkpointAuthorityKeySecretName must be distinct from secrets.signingKeySecretName" }}{{- end }}
 {{- if lt (int .Values.replicas) 1 }}{{ fail "replicas must be at least 1" }}{{- end }}
 apiVersion: apps/v1
@@ -78,9 +78,7 @@ spec:
             {{- if .Values.config.allowedClientSubjects }}
             - {{ printf "--allowed-client-subjects-json=%s" (toJson .Values.config.allowedClientSubjects) | quote }}
             {{- end }}
-            {{- if .Values.config.authorizationPolicyConfigMapName }}
             - "--authorization-policy-file=/var/run/kordex-replay-registry/authz/policy.json"
-            {{- end }}
             {{- if .Values.secrets.authTokenSecretName }}
             - "--auth-token-file=/var/run/kordex-replay-registry/auth/{{ .Values.secrets.authTokenKey }}"
             {{- end }}
@@ -150,11 +148,9 @@ spec:
               mountPath: /var/run/kordex-replay-registry/client-ca
               readOnly: true
             {{- end }}
-            {{- if .Values.config.authorizationPolicyConfigMapName }}
             - name: authz-policy
               mountPath: /var/run/kordex-replay-registry/authz
               readOnly: true
-            {{- end }}
             {{- if .Values.secrets.authTokenSecretName }}
             - name: auth-token
               mountPath: /var/run/kordex-replay-registry/auth
@@ -207,12 +203,10 @@ spec:
             secretName: {{ .Values.secrets.clientCASecretName }}
             defaultMode: 0444
         {{- end }}
-        {{- if .Values.config.authorizationPolicyConfigMapName }}
         - name: authz-policy
           configMap:
-            name: {{ .Values.config.authorizationPolicyConfigMapName }}
+            name: {{ $authzCm }}
             defaultMode: 0444
-        {{- end }}
         {{- if .Values.secrets.authTokenSecretName }}
         - name: auth-token
           secret:

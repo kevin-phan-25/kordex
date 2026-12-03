@@ -103,6 +103,20 @@ func (e *completedUpgradeExecutor) Cancel(context.Context, execution.AnsibleJobR
 	return nil
 }
 
+func TestFailedTerminalUpgradeJobIsNotCancelledBeforeDiagnosticRetention(t *testing.T) {
+	executor := &completedUpgradeExecutor{}
+	reconciler := &Reconciler{Upgrader: executor}
+	request := execution.AnsibleJobRequest{OperationID: testOperation, Phase: execution.EEPhasePreflight}
+	reconciler.cancelUpgradeJobUnlessTerminal(context.Background(), execution.AnsibleJobObservation{JobTerminal: true}, request, "failed-job")
+	if executor.cancelled != 0 {
+		t.Fatalf("terminal failed Job was deleted before its diagnostic could be retained: cancel calls=%d", executor.cancelled)
+	}
+	reconciler.cancelUpgradeJobUnlessTerminal(context.Background(), execution.AnsibleJobObservation{}, request, "prepared-job")
+	if executor.cancelled != 1 {
+		t.Fatalf("nonterminal Job cancellation behavior changed: cancel calls=%d, want 1", executor.cancelled)
+	}
+}
+
 func TestRebootJobRequiresVerifiedPackageCheckpoint(t *testing.T) {
 	policy := protocol.UpgradePolicy{
 		SchemaVersion: 1,

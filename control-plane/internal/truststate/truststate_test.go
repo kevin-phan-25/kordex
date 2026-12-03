@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -31,6 +32,94 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// memoryTestWitness is a test-only protocol peer. It exercises monotonic
+// reconciliation behavior but is not durable production witness evidence.
+type memoryTestWitness struct {
+	mu          sync.Mutex
+	id          string
+	authorityID string
+	authorityFP string
+	heads       map[string]WitnessReceipt
+	failNext    bool
+}
+
+func newMemoryTestWitness(id, authorityID, authorityFP string) *memoryTestWitness {
+	return &memoryTestWitness{id: id, authorityID: authorityID, authorityFP: authorityFP, heads: map[string]WitnessReceipt{}}
+}
+
+func (w *memoryTestWitness) WitnessID() string { return w.id }
+
+func (w *memoryTestWitness) ReadHead(_ context.Context, customerID, namespace string) (WitnessReceipt, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	key := customerID + "/" + namespace
+	if head, ok := w.heads[key]; ok {
+		return head, nil
+	}
+	return WitnessReceipt{WitnessID: w.id, AuthorityID: w.authorityID, AuthorityKeyFingerprint: w.authorityFP,
+		CustomerID: customerID, Namespace: namespace, Sequence: -1, Digest: EmptyDigest, IssuedAt: time.Now().UTC().Format(time.RFC3339Nano)}, nil
+}
+
+func (w *memoryTestWitness) Advance(_ context.Context, checkpoint RecoveryCheckpoint) (WitnessReceipt, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.failNext {
+		w.failNext = false
+		return WitnessReceipt{}, errors.New("test-only injected witness acknowledgement failure")
+	}
+	event := checkpoint.Event
+	key := event.CustomerID + "/" + event.Namespace
+	current, exists := w.heads[key]
+	if !exists {
+		current = WitnessReceipt{WitnessID: w.id, AuthorityID: w.authorityID, AuthorityKeyFingerprint: w.authorityFP,
+			CustomerID: event.CustomerID, Namespace: event.Namespace, Sequence: -1, Digest: EmptyDigest}
+	}
+	requested := WitnessCheckpoint{WitnessID: w.id, AuthorityID: w.authorityID, AuthorityKeyFingerprint: w.authorityFP,
+		CustomerID: event.CustomerID, Namespace: event.Namespace, Sequence: event.Sequence, Digest: checkpoint.Digest,
+		PreviousDigest: event.PreviousDigest, OperationID: event.OperationID, OperationSHA256: event.OperationSHA256}
+	if err := VerifyWitnessAdvance(current, requested); err != nil {
+		return WitnessReceipt{}, err
+	}
+	receipt := WitnessReceipt{WitnessID: w.id, AuthorityID: w.authorityID, AuthorityKeyFingerprint: w.authorityFP,
+		CustomerID: event.CustomerID, Namespace: event.Namespace, Sequence: event.Sequence, Digest: checkpoint.Digest,
+		PreviousDigest: event.PreviousDigest, OperationID: event.OperationID, OperationSHA256: event.OperationSHA256,
+		IssuedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+	w.heads[key] = receipt
+	return receipt, nil
+}
+
+// firstReadGateWitness deterministically holds one read after the caller has
+// already captured its authority snapshot. A concurrent append can then move
+// both durable heads before the delayed read resumes.
+type firstReadGateWitness struct {
+	base    CheckpointWitness
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (w *firstReadGateWitness) WitnessID() string { return w.base.WitnessID() }
+
+func (w *firstReadGateWitness) ReadHead(ctx context.Context, customerID, namespace string) (WitnessReceipt, error) {
+	blocked := false
+	w.once.Do(func() {
+		blocked = true
+		close(w.started)
+	})
+	if blocked {
+		select {
+		case <-w.release:
+		case <-ctx.Done():
+			return WitnessReceipt{}, ctx.Err()
+		}
+	}
+	return w.base.ReadHead(ctx, customerID, namespace)
+}
+
+func (w *firstReadGateWitness) Advance(ctx context.Context, checkpoint RecoveryCheckpoint) (WitnessReceipt, error) {
+	return w.base.Advance(ctx, checkpoint)
+}
 
 func TestCanonicalJSONMatchesPythonRules(t *testing.T) {
 	input := map[string]any{
@@ -172,10 +261,166 @@ func TestCryptoSPKIFingerprintAndProtectedFiles(t *testing.T) {
 	}
 }
 
+func TestNewServerRejectsMissingRecoveryAuthority(t *testing.T) {
+	_, attestorKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := pgxpool.New(context.Background(), "postgres://unused:unused@127.0.0.1:1/unused?sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	store, err := NewStore(pool, "test-backend", attestorKey, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewServer(store, ServerConfig{}); err == nil || !strings.Contains(err.Error(), "recovery authority is mandatory") {
+		t.Fatalf("serving must reject missing independent recovery authority, got %v", err)
+	}
+}
+
+func TestNewServerRejectsRecoveryAuthorityKeyReusedAsConformanceRoot(t *testing.T) {
+	_, attestorKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := pgxpool.New(context.Background(), "postgres://unused:unused@127.0.0.1:1/unused?sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	store, err := NewStore(pool, "test-backend", attestorKey, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, recoveryKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, productionRoot, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recoveryPub := recoveryKey.Public().(ed25519.PublicKey)
+	recoveryFP, err := SPKIFingerprint(recoveryPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authority := &RecoveryAuthority{authorityID: "test-authority", fingerprint: recoveryFP}
+	if err := authority.SetWitness(newMemoryTestWitness("test-witness", authority.authorityID, recoveryFP)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetRecoveryAuthority(authority); err != nil {
+		t.Fatal(err)
+	}
+	_, err = NewServer(store, ServerConfig{
+		CustomerID: "test-customer", BackendIdentity: "test-backend", BearerToken: "test-bearer-token-long-enough",
+		ProductionRootPubKey:  productionRoot.Public().(ed25519.PublicKey),
+		ConformanceRootPubKey: recoveryPub,
+	})
+	if err == nil || !strings.Contains(err.Error(), "distinct from production and conformance") {
+		t.Fatalf("recovery key reused as conformance root was accepted: %v", err)
+	}
+}
+
+func TestStoreRejectsRecoveryAuthorityWithoutIndependentWitness(t *testing.T) {
+	_, attestorKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := pgxpool.New(context.Background(), "postgres://unused:unused@127.0.0.1:1/unused?sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	store, err := NewStore(pool, "test-backend", attestorKey, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, authorityKey, _ := ed25519.GenerateKey(rand.Reader)
+	public := authorityKey.Public().(ed25519.PublicKey)
+	fingerprint, _ := SPKIFingerprint(public)
+	authority := &RecoveryAuthority{authorityID: "test-authority", fingerprint: fingerprint}
+	if err := store.SetRecoveryAuthority(authority); err == nil || !strings.Contains(err.Error(), "witness") {
+		t.Fatalf("production store must reject an authority without independent witness: %v", err)
+	}
+}
+
+func TestRecoveryAuthorityBindingRequiresRootSignatureAndFreshIdentity(t *testing.T) {
+	rootPub, rootKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorityPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootFP, err := SPKIFingerprint(rootPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorityFP, err := SPKIFingerprint(authorityPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 11, 30, 15, 0, 0, 0, time.UTC)
+	fields := map[string]any{
+		"schemaVersion": 2, "protocolVersion": recoveryBindingProtocol, "trustVersion": int64(1),
+		"customerId": "kordex-internal-qualification", "backendIdentity": "kiqt-trust-state-ref-v1",
+		"authorityId": "kiqt-recovery-authority-1", "authorityClusterId": "765611980000000001", "keyFingerprint": authorityFP, "rootFingerprint": rootFP,
+		"issuedAt": now.Add(-time.Minute).Format(time.RFC3339), "expiresAt": now.Add(time.Hour).Format(time.RFC3339),
+	}
+	payload, err := CanonicalJSON(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signature := ed25519.Sign(rootKey, payload)
+	got, err := VerifyRecoveryAuthorityBinding(payload, signature, rootPub, "kordex-internal-qualification", "kiqt-trust-state-ref-v1", now)
+	if err != nil || got.TrustVersion != 1 || got.KeyFingerprint != authorityFP {
+		t.Fatalf("valid binding rejected: %+v %v", got, err)
+	}
+	badSig := append([]byte(nil), signature...)
+	badSig[0] ^= 0x80
+	if _, err := VerifyRecoveryAuthorityBinding(payload, badSig, rootPub, "kordex-internal-qualification", "kiqt-trust-state-ref-v1", now); err == nil {
+		t.Fatal("tampered signature accepted")
+	}
+	if _, err := VerifyRecoveryAuthorityBinding(payload, signature, rootPub, "another-customer", "kiqt-trust-state-ref-v1", now); err == nil {
+		t.Fatal("binding replayed for another customer")
+	}
+	wrongCluster := map[string]any{}
+	for k, v := range fields {
+		wrongCluster[k] = v
+	}
+	wrongCluster["authorityClusterId"] = "not-a-postgres-system-identifier"
+	wrongClusterPayload, _ := CanonicalJSON(wrongCluster)
+	if _, err := VerifyRecoveryAuthorityBinding(wrongClusterPayload, ed25519.Sign(rootKey, wrongClusterPayload), rootPub, "kordex-internal-qualification", "kiqt-trust-state-ref-v1", now); err == nil {
+		t.Fatal("malformed authority cluster identity accepted")
+	}
+	expired := map[string]any{}
+	for k, v := range fields {
+		expired[k] = v
+	}
+	expired["expiresAt"] = now.Add(-time.Second).Format(time.RFC3339)
+	expiredPayload, _ := CanonicalJSON(expired)
+	if _, err := VerifyRecoveryAuthorityBinding(expiredPayload, ed25519.Sign(rootKey, expiredPayload), rootPub, "kordex-internal-qualification", "kiqt-trust-state-ref-v1", now); err == nil {
+		t.Fatal("expired binding accepted")
+	}
+}
+
+func TestRecoveryAuthorityBindingExpiryIsRecheckedDuringRuntime(t *testing.T) {
+	authority := &RecoveryAuthority{validUntil: time.Now().UTC().Add(-time.Second)}
+	if err := authority.checkBindingFresh(); err == nil || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("expired binding remained usable at runtime: %v", err)
+	}
+}
+
 func TestPostgresEndToEndProtocolV2(t *testing.T) {
 	dbURL := strings.TrimSpace(os.Getenv("KORDEX_TEST_DATABASE_URL"))
-	if dbURL == "" {
-		t.Skip("KORDEX_TEST_DATABASE_URL not set; skipping real PostgreSQL integration tests")
+	recoveryDBURL := strings.TrimSpace(os.Getenv("KORDEX_RECOVERY_TEST_DATABASE_URL"))
+	witnessDBURL := strings.TrimSpace(os.Getenv("KORDEX_WITNESS_TEST_DATABASE_URL"))
+	if dbURL == "" || recoveryDBURL == "" || witnessDBURL == "" {
+		t.Skip("KORDEX_TEST_DATABASE_URL, KORDEX_RECOVERY_TEST_DATABASE_URL, and KORDEX_WITNESS_TEST_DATABASE_URL are required for independent real PostgreSQL integration tests")
 	}
 
 	ctx := context.Background()
@@ -184,6 +429,46 @@ func TestPostgresEndToEndProtocolV2(t *testing.T) {
 		t.Fatalf("pgxpool.New: %v", err)
 	}
 	defer pool.Close()
+	recoveryPool, err := pgxpool.New(ctx, recoveryDBURL)
+	if err != nil {
+		t.Fatalf("recovery pgxpool.New: %v", err)
+	}
+	defer recoveryPool.Close()
+	witnessPool, err := pgxpool.New(ctx, witnessDBURL)
+	if err != nil {
+		t.Fatalf("witness pgxpool.New: %v", err)
+	}
+	defer witnessPool.Close()
+	operationalSystemID, err := postgresSystemIdentifier(ctx, pool)
+	if err != nil {
+		t.Fatalf("read operational PostgreSQL system identifier: %v", err)
+	}
+	recoverySystemID, err := postgresSystemIdentifier(ctx, recoveryPool)
+	if err != nil {
+		t.Fatalf("read recovery PostgreSQL system identifier: %v", err)
+	}
+	witnessSystemID, err := postgresSystemIdentifier(ctx, witnessPool)
+	if err != nil {
+		t.Fatalf("read witness PostgreSQL system identifier: %v", err)
+	}
+	if operationalSystemID == recoverySystemID || operationalSystemID == witnessSystemID || recoverySystemID == witnessSystemID {
+		t.Fatal("operational, recovery-authority, and witness test databases must be separate PostgreSQL clusters")
+	}
+	var oldLockA, oldLockB, framedLockA, framedLockB int64
+	if err := recoveryPool.QueryRow(ctx, `SELECT hashtextextended($1 || ':' || $2, 917331),
+hashtextextended(length($1)::text || ':' || $1 || ':' || $2, 917331)`, "tenant:org", "space").Scan(&oldLockA, &framedLockA); err != nil {
+		t.Fatalf("compute recovery lock key A: %v", err)
+	}
+	if err := recoveryPool.QueryRow(ctx, `SELECT hashtextextended($1 || ':' || $2, 917331),
+hashtextextended(length($1)::text || ':' || $1 || ':' || $2, 917331)`, "tenant", "org:space").Scan(&oldLockB, &framedLockB); err != nil {
+		t.Fatalf("compute recovery lock key B: %v", err)
+	}
+	if oldLockA != oldLockB {
+		t.Fatal("test cases no longer collide under the old ambiguous advisory-lock key")
+	}
+	if framedLockA == framedLockB {
+		t.Fatal("length-prefixed recovery advisory-lock key still collides for delimiter-bearing identities")
+	}
 
 	// Clean any prior test tables in isolated test DB.
 	for _, stmt := range []string{
@@ -198,6 +483,23 @@ func TestPostgresEndToEndProtocolV2(t *testing.T) {
 			t.Fatalf("cleanup %s: %v", stmt, err)
 		}
 	}
+	for _, stmt := range []string{
+		`DROP TABLE IF EXISTS kordex_test_witness_events`,
+		`DROP TABLE IF EXISTS kordex_test_witness_heads`,
+	} {
+		if _, err := witnessPool.Exec(ctx, stmt); err != nil {
+			t.Fatalf("witness cleanup %s: %v", stmt, err)
+		}
+	}
+	for _, stmt := range []string{
+		`DROP TABLE IF EXISTS kordex_recovery_events`,
+		`DROP TABLE IF EXISTS kordex_recovery_heads`,
+		`DROP TABLE IF EXISTS kordex_recovery_schema_migrations`,
+	} {
+		if _, err := recoveryPool.Exec(ctx, stmt); err != nil {
+			t.Fatalf("recovery cleanup %s: %v", stmt, err)
+		}
+	}
 
 	attestorPub, attestorPriv, _ := ed25519.GenerateKey(rand.Reader)
 	prodRootPub, prodRootPriv, _ := ed25519.GenerateKey(rand.Reader)
@@ -210,9 +512,84 @@ func TestPostgresEndToEndProtocolV2(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
-	// Apply migrations twice to prove idempotency.
+	// Concurrent replica startup must serialize schema migration and commit one
+	// complete migration history without duplicate DDL or version rows.
+	migrationPeer, err := NewStore(pool, "kiqt-trust-state-migration-peer", attestorPriv, attestorFP)
+	if err != nil {
+		t.Fatalf("NewStore migration peer: %v", err)
+	}
+	startMigrations := make(chan struct{})
+	migrationErrors := make(chan error, 2)
+	var migrationWG sync.WaitGroup
+	for _, candidate := range []*Store{store, migrationPeer} {
+		migrationWG.Add(1)
+		go func(candidate *Store) {
+			defer migrationWG.Done()
+			<-startMigrations
+			migrationErrors <- candidate.ApplyMigrations(ctx)
+		}(candidate)
+	}
+	close(startMigrations)
+	migrationWG.Wait()
+	close(migrationErrors)
+	for err := range migrationErrors {
+		if err != nil {
+			t.Fatalf("concurrent ApplyMigrations: %v", err)
+		}
+	}
 	if err := store.ApplyMigrations(ctx); err != nil {
-		t.Fatalf("ApplyMigrations #1: %v", err)
+		t.Fatalf("ApplyMigrations idempotency: %v", err)
+	}
+	_, recoveryPriv, _ := ed25519.GenerateKey(rand.Reader)
+	recoveryFP, _ := SPKIFingerprint(recoveryPriv.Public().(ed25519.PublicKey))
+	if _, err := NewRecoveryAuthority(ctx, pool, pool, "same-cluster-rejected", "765611980000000001", recoveryFP, 1, time.Now().Add(24*time.Hour), recoveryPriv); err == nil {
+		t.Fatal("recovery authority must reject the operational PostgreSQL cluster")
+	}
+	authorityClusterID, err := postgresSystemIdentifier(ctx, recoveryPool)
+	if err != nil {
+		t.Fatalf("read recovery PostgreSQL system identifier: %v", err)
+	}
+	if _, err := NewRecoveryAuthority(ctx, pool, recoveryPool, "wrong-authority-cluster-rejected", authorityClusterID+"1", recoveryFP, 1, time.Now().Add(24*time.Hour), recoveryPriv); err == nil {
+		t.Fatal("authority cluster replacement must be rejected against the root-authorized identity")
+	}
+	recovery, err := NewRecoveryAuthority(ctx, pool, recoveryPool, "kiqt-recovery-authority-test", authorityClusterID, recoveryFP, 1, time.Now().Add(24*time.Hour), recoveryPriv)
+	if err != nil {
+		t.Fatalf("NewRecoveryAuthority: %v", err)
+	}
+	_, witnessPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testWitness := newPostgresTestWitness(ctx, t, witnessPool, "kiqt-independent-witness-test", "kiqt-recovery-authority-test",
+		recovery.publicKey, recoveryFP, witnessPrivate)
+	if err := recovery.SetWitness(testWitness); err != nil {
+		t.Fatalf("set test-only witness: %v", err)
+	}
+	recoveryPeer, err := NewRecoveryAuthority(ctx, pool, recoveryPool, "kiqt-recovery-authority-test", authorityClusterID, recoveryFP, 1, time.Now().Add(24*time.Hour), recoveryPriv)
+	if err != nil {
+		t.Fatalf("NewRecoveryAuthority migration peer: %v", err)
+	}
+	startAuthorityMigrations := make(chan struct{})
+	authorityMigrationErrors := make(chan error, 2)
+	var authorityMigrationWG sync.WaitGroup
+	for _, candidate := range []*RecoveryAuthority{recovery, recoveryPeer} {
+		authorityMigrationWG.Add(1)
+		go func(candidate *RecoveryAuthority) {
+			defer authorityMigrationWG.Done()
+			<-startAuthorityMigrations
+			authorityMigrationErrors <- candidate.ApplyMigrations(ctx)
+		}(candidate)
+	}
+	close(startAuthorityMigrations)
+	authorityMigrationWG.Wait()
+	close(authorityMigrationErrors)
+	for err := range authorityMigrationErrors {
+		if err != nil {
+			t.Fatalf("concurrent recovery authority migration: %v", err)
+		}
+	}
+	if err := store.SetRecoveryAuthority(recovery); err != nil {
+		t.Fatalf("SetRecoveryAuthority: %v", err)
 	}
 	if err := store.ApplyMigrations(ctx); err != nil {
 		t.Fatalf("ApplyMigrations #2: %v", err)
@@ -225,6 +602,78 @@ func TestPostgresEndToEndProtocolV2(t *testing.T) {
 		confNS     = "kordex-conformance-integration-test"
 		token      = "kordex-test-bearer-token-0123456789abcdef"
 	)
+
+	// A replica can read authority sequence 0, pause before reading the
+	// witness, and resume after another replica has durably advanced both to 1.
+	// This is concurrent progress, not a database restore; refresh the
+	// authoritative snapshot before classifying witness-ahead as rollback.
+	const concurrentWitnessNS = "kordex-concurrent-witness-read"
+	emptyHead := HeadRecord{CustomerID: customerID, Namespace: concurrentWitnessNS, Sequence: 0,
+		ConfigurationSHA256: EmptyDigest, RootFingerprint: EmptyDigest, RootSignatureSHA256: EmptyDigest}
+	genesis, err := recovery.InitializeNamespace(ctx, customerID, concurrentWitnessNS, emptyHead)
+	if err != nil {
+		t.Fatalf("initialize concurrent witness namespace: %v", err)
+	}
+	gatedWitness := &firstReadGateWitness{base: testWitness, started: make(chan struct{}), release: make(chan struct{})}
+	if err := recovery.SetWitness(gatedWitness); err != nil {
+		t.Fatalf("gate witness read: %v", err)
+	}
+	// Use a second authority instance over the same durable stores to model two
+	// service replicas racing a checkpoint read and witness advancement.
+	recoveryReplica, err := NewRecoveryAuthority(ctx, pool, recoveryPool, recovery.authorityID, authorityClusterID,
+		recoveryFP, 1, time.Now().Add(24*time.Hour), recoveryPriv)
+	if err != nil {
+		t.Fatalf("construct second recovery-authority replica: %v", err)
+	}
+	if err := recoveryReplica.SetWitness(testWitness); err != nil {
+		t.Fatalf("attach independent replica witness client: %v", err)
+	}
+	checkpointResult := make(chan struct {
+		checkpoint RecoveryCheckpoint
+		err        error
+	}, 1)
+	go func() {
+		checkpoint, err := recovery.Checkpoint(ctx, customerID, concurrentWitnessNS)
+		checkpointResult <- struct {
+			checkpoint RecoveryCheckpoint
+			err        error
+		}{checkpoint: checkpoint, err: err}
+	}()
+	select {
+	case <-gatedWitness.started:
+	case <-time.After(5 * time.Second):
+		close(gatedWitness.release)
+		t.Fatal("checkpoint did not reach the gated witness read")
+	}
+	releaseGatedRead := sync.OnceFunc(func() { close(gatedWitness.release) })
+	defer releaseGatedRead()
+	operation := CASCommand{CustomerID: customerID, Namespace: concurrentWitnessNS,
+		TransitionID: "concurrent-witness-advance", RequestID: strings.Repeat("f", 64), NewSequence: 1,
+		NewConfigurationSHA256: strings.Repeat("d", 64), RootFingerprint: prodRootFP,
+		RootSignatureSHA256: strings.Repeat("e", 64)}
+	operationSHA := SHA256Hex([]byte("deterministic concurrent witness advancement"))
+	concurrentEvent := makeRecoveryEvent(recoveryReplica.authorityID, recoveryReplica.clusterID, recoveryReplica.fingerprint,
+		recoveryReplica.trustVersion, 1, genesis.Digest, operation, operationSHA, "rejected", emptyHead, time.Now().UTC())
+	concurrentCheckpoint, err := recoveryReplica.signEvent(ctx, concurrentEvent)
+	if err != nil {
+		t.Fatalf("sign concurrent witness advancement: %v", err)
+	}
+	if err := recoveryReplica.Append(ctx, concurrentCheckpoint); err != nil {
+		t.Fatalf("advance authority and witness from concurrent replica during stale checkpoint read: %v", err)
+	}
+	releaseGatedRead()
+	select {
+	case result := <-checkpointResult:
+		if result.err != nil || result.checkpoint.Event.Sequence != 1 || result.checkpoint.Digest != concurrentCheckpoint.Digest {
+			t.Fatalf("concurrent checkpoint should refresh and accept the current authority head: sequence=%d err=%v",
+				result.checkpoint.Event.Sequence, result.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("checkpoint did not finish after releasing the witness read")
+	}
+	if err := recovery.SetWitness(testWitness); err != nil {
+		t.Fatalf("restore base witness after concurrency regression: %v", err)
+	}
 
 	// Generate real mTLS PKI (CA + server + authorized client + unauthorized client).
 	pki := generateTestPKI(t, "kordex-trust-client")
@@ -442,6 +891,9 @@ func TestPostgresEndToEndProtocolV2(t *testing.T) {
 	}
 
 	// 1. Health & readiness work without client cert (kubelet probe compatibility).
+	if err := store.VerifyRecoveryAuthority(ctx, []string{prodNS}, customerID); err != nil {
+		t.Fatalf("initial recovery authority verification: %v", err)
+	}
 	resp, err := noCertClient.Get(ts.URL + "/healthz")
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("/healthz failed: err=%v status=%v", err, resp)
@@ -449,7 +901,8 @@ func TestPostgresEndToEndProtocolV2(t *testing.T) {
 	resp.Body.Close()
 	resp, err = noCertClient.Get(ts.URL + "/readyz")
 	if err != nil || resp.StatusCode != http.StatusOK {
-		t.Fatalf("/readyz failed: err=%v status=%v", err, resp)
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("/readyz failed: err=%v status=%v body=%s", err, resp, raw)
 	}
 	resp.Body.Close()
 
@@ -622,6 +1075,9 @@ func TestPostgresEndToEndProtocolV2(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewStore after restart: %v", err)
 	}
+	if err := store2.SetRecoveryAuthority(recovery); err != nil {
+		t.Fatalf("SetRecoveryAuthority after restart: %v", err)
+	}
 	floors := []RecoveryFloor{{
 		CustomerID:                  customerID,
 		Namespace:                   prodNS,
@@ -666,11 +1122,33 @@ func TestPostgresEndToEndProtocolV2(t *testing.T) {
 	// B commits generation 2, then A resolves its exact durable historical result.
 	const lostAckNS = "kordex-conformance-lost-ack"
 	lostDoc1, lostDigest1 := makeDoc(lostAckNS, 1, "lost-ack-A")
+	genesisRequest := randomHex32()
+	code, raw = postJSON(authClient, "/v2/trust-state/read", token, readReq(lostAckNS, genesisRequest))
+	genesisReceipt := verifySignedReceipt(raw, "read-state", lostAckNS, genesisRequest)
+	genesisSequence, _ := asInt64(genesisReceipt["sequence"])
+	if code != http.StatusOK || genesisSequence != 0 {
+		t.Fatalf("initialize lost-ack namespace before witness fault injection: status=%d body=%s", code, string(raw))
+	}
 	casA, requestA, _ := makeCASReq(lostAckNS, 0, EmptyDigest, 1, lostDoc1, confRootPriv, confRootFP)
 	opA, opASHA := casA["transitionId"].(string), operationSHAForCAS(casA)
+	testWitness.failNextAck.Store(true)
 	code, raw = postJSON(authClient, "/v2/trust-state/cas", token, casA)
-	if code != http.StatusOK || verifySignedReceipt(raw, "compare-and-swap", lostAckNS, requestA)["status"] != "committed" {
-		t.Fatalf("operation A should commit before its acknowledgement is lost: status=%d body=%s", code, string(raw))
+	if code != http.StatusServiceUnavailable {
+		t.Fatalf("operation A must withhold a success receipt when witness advancement is not acknowledged, got status=%d body=%s", code, string(raw))
+	}
+	// The witness PostgreSQL commit precedes the simulated lost response. Build
+	// a fresh adapter object over the third cluster to model witness process restart.
+	testWitness = newPostgresTestWitness(ctx, t, witnessPool, "kiqt-independent-witness-test", "kiqt-recovery-authority-test",
+		recovery.publicKey, recoveryFP, witnessPrivate)
+	if err := recovery.SetWitness(testWitness); err != nil {
+		t.Fatalf("reattach witness after simulated restart: %v", err)
+	}
+	witnessAfterLostAck, err := testWitness.ReadHead(ctx, customerID, lostAckNS)
+	if err != nil || witnessAfterLostAck.Sequence != 1 || witnessAfterLostAck.OperationID != opA || witnessAfterLostAck.Digest == EmptyDigest {
+		t.Fatalf("third PostgreSQL witness did not retain A's committed checkpoint after lost response/restart: receipt=%+v err=%v", witnessAfterLostAck, err)
+	}
+	if err := testWitness.verifyReceiptForTest(witnessAfterLostAck); err != nil {
+		t.Fatalf("persisted witness receipt failed signature verification: %v", err)
 	}
 	ts.Close()
 	pool2.Close()
@@ -682,6 +1160,9 @@ func TestPostgresEndToEndProtocolV2(t *testing.T) {
 	store3, err := NewStore(pool3, backendID, attestorPriv, attestorFP)
 	if err != nil {
 		t.Fatalf("NewStore before operation reconciliation: %v", err)
+	}
+	if err := store3.SetRecoveryAuthority(recovery); err != nil {
+		t.Fatalf("SetRecoveryAuthority before operation reconciliation: %v", err)
 	}
 	if err := store3.ApplyMigrations(ctx); err != nil {
 		t.Fatalf("ApplyMigrations after restart: %v", err)
@@ -821,14 +1302,15 @@ func TestPostgresEndToEndProtocolV2(t *testing.T) {
 		resolveRejectedSHA, resolveRejectedReq)["outcome"] != "rejected" {
 		t.Fatalf("historically rejected operation must remain rejected after head advances: status=%d body=%s", code, string(raw))
 	}
-	// A database restoration that loses the operation row must become unknown,
-	// never an inferred success from the current head or generation table.
+	// A database restoration that loses an operation row must make the
+	// namespace unavailable because its local history no longer matches the
+	// independent authority. It must not infer success or return an unknown result.
 	if _, err := pool3.Exec(ctx, `DELETE FROM trust_state_operations WHERE customer_id=$1 AND namespace=$2 AND operation_id=$3`, customerID, lostAckNS, opA); err != nil {
 		t.Fatalf("simulate restoring a snapshot without operation A: %v", err)
 	}
 	resolveBody["requestId"] = randomHex32()
-	if code, _ := postJSON(authClient, "/v1/trust-state/operation-result", token, resolveBody); code != http.StatusNotFound {
-		t.Fatalf("restored database without operation history must return unknown, got %d", code)
+	if code, _ := postJSON(authClient, "/v1/trust-state/operation-result", token, resolveBody); code != http.StatusServiceUnavailable {
+		t.Fatalf("restored database without authority-matching operation history must fail closed, got %d", code)
 	}
 
 	var auditCount int
@@ -879,6 +1361,39 @@ func TestPostgresEndToEndProtocolV2(t *testing.T) {
 	if !strings.Contains(string(metricsBody), "kordex_trust_state_db_errors_total") {
 		t.Fatalf("metrics missing db_errors_total:\n%s", string(metricsBody))
 	}
+	// A valid signed head must not hide tampering in an earlier authority event.
+	if _, err := recoveryPool.Exec(ctx, `UPDATE kordex_recovery_events SET signature=decode(repeat('00',64),'hex') WHERE customer_id=$1 AND namespace=$2 AND sequence=1`, customerID, prodNS); err != nil {
+		t.Fatalf("tamper historical recovery event fixture: %v", err)
+	}
+	if _, err := recovery.Checkpoint(ctx, customerID, prodNS); err == nil || !strings.Contains(err.Error(), "signature verification failed") {
+		t.Fatalf("historical authority event tampering was not detected: %v", err)
+	}
+	// Restoring only the authority PostgreSQL database to its signed genesis
+	// still cannot roll the independent test witness backwards. This exercises
+	// the real PostgreSQL restore boundary with a separate witness fixture.
+	var genesisPayload, genesisSignature []byte
+	var genesisDigest string
+	if err := recoveryPool.QueryRow(ctx, `SELECT payload,payload_sha256,signature FROM kordex_recovery_events WHERE customer_id=$1 AND namespace=$2 AND sequence=0`, customerID, prodNS).Scan(&genesisPayload, &genesisDigest, &genesisSignature); err != nil {
+		t.Fatalf("load recovery genesis for test restore: %v", err)
+	}
+	restoreTx, err := recoveryPool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restoreTx.Exec(ctx, `DELETE FROM kordex_recovery_events WHERE customer_id=$1 AND namespace=$2 AND sequence>0`, customerID, prodNS); err != nil {
+		_ = restoreTx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if _, err := restoreTx.Exec(ctx, `UPDATE kordex_recovery_heads SET sequence=0,payload=$3,payload_sha256=$4,signature=$5 WHERE customer_id=$1 AND namespace=$2`, customerID, prodNS, genesisPayload, genesisDigest, genesisSignature); err != nil {
+		_ = restoreTx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := restoreTx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := recovery.Checkpoint(ctx, customerID, prodNS); err == nil || !strings.Contains(err.Error(), "witness sequence") {
+		t.Fatalf("restored authority database was not detected against independent witness: %v", err)
+	}
 }
 
 type testPKI struct {
@@ -886,6 +1401,218 @@ type testPKI struct {
 	serverCert      tls.Certificate
 	clientCert      tls.Certificate
 	otherClientCert tls.Certificate
+}
+
+func TestRecoveryAuthorityReconcilesCommittedOperationAfterServiceRestart(t *testing.T) {
+	dbURL := strings.TrimSpace(os.Getenv("KORDEX_TEST_DATABASE_URL"))
+	authorityURL := strings.TrimSpace(os.Getenv("KORDEX_RECOVERY_TEST_DATABASE_URL"))
+	witnessURL := strings.TrimSpace(os.Getenv("KORDEX_WITNESS_TEST_DATABASE_URL"))
+	if dbURL == "" || authorityURL == "" || witnessURL == "" {
+		t.Skip("three independent real PostgreSQL databases are required")
+	}
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	authorityPool, err := pgxpool.New(ctx, authorityURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer authorityPool.Close()
+	witnessPool, err := pgxpool.New(ctx, witnessURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer witnessPool.Close()
+	clusterIDs := make(map[string]bool)
+	for _, candidate := range []*pgxpool.Pool{pool, authorityPool, witnessPool} {
+		clusterID, err := postgresSystemIdentifier(ctx, candidate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if clusterIDs[clusterID] {
+			t.Fatal("operational, authority, and witness databases must use distinct PostgreSQL clusters")
+		}
+		clusterIDs[clusterID] = true
+	}
+	attPub, attKey, _ := ed25519.GenerateKey(rand.Reader)
+	attFP, _ := SPKIFingerprint(attPub)
+	_, recoveryKey, _ := ed25519.GenerateKey(rand.Reader)
+	store, err := NewStore(pool, "kiqt-recovery-crash-test", attKey, attFP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ApplyMigrations(ctx); err != nil {
+		t.Fatal(err)
+	}
+	recoveryFP, _ := SPKIFingerprint(recoveryKey.Public().(ed25519.PublicKey))
+	authorityClusterID, err := postgresSystemIdentifier(ctx, authorityPool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovery, err := NewRecoveryAuthority(ctx, pool, authorityPool, "kiqt-recovery-authority-crash-test", authorityClusterID, recoveryFP, 1, time.Now().Add(24*time.Hour), recoveryKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, witnessKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	witness := newPostgresTestWitness(ctx, t, witnessPool, "kiqt-independent-witness-crash-test",
+		"kiqt-recovery-authority-crash-test", recovery.publicKey, recoveryFP, witnessKey)
+	if err := recovery.SetWitness(witness); err != nil {
+		t.Fatal(err)
+	}
+	if err := recovery.ApplyMigrations(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetRecoveryAuthority(recovery); err != nil {
+		t.Fatal(err)
+	}
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		t.Fatal(err)
+	}
+	namespace := "kordex-conformance-pending-" + hex.EncodeToString(suffix[:])
+	if _, err := recovery.InitializeNamespace(ctx, "kordex-internal-qualification", namespace, HeadRecord{
+		CustomerID: "kordex-internal-qualification", Namespace: namespace, Sequence: 0,
+		ConfigurationSHA256: EmptyDigest, RootFingerprint: EmptyDigest, RootSignatureSHA256: EmptyDigest,
+	}); err != nil {
+		t.Fatalf("initialize recovery genesis before fault injection: %v", err)
+	}
+	// Persist historically timestamped events while the independently stored
+	// witness is unavailable, then reconcile after reconstructing the authority
+	// process. The same real PostgreSQL path covers short and multi-day outages.
+	assertAuthorityPoolReleased := func() error {
+		if acquired := authorityPool.Stat().AcquiredConns(); acquired != 0 {
+			return fmt.Errorf("authority PostgreSQL connection remains acquired during witness RPC: %d", acquired)
+		}
+		return nil
+	}
+	witness.onReadHead = assertAuthorityPoolReleased
+	witness.onAdvance = assertAuthorityPoolReleased
+	for index, age := range []time.Duration{3 * time.Minute, time.Hour, 72 * time.Hour} {
+		ageLabel := []string{"3m", "1h", "72h"}[index]
+		delayedNamespace := "kordex-conformance-delayed-" + ageLabel + "-" + hex.EncodeToString(suffix[:])
+		genesis, err := recovery.InitializeNamespace(ctx, "kordex-internal-qualification", delayedNamespace, HeadRecord{
+			CustomerID: "kordex-internal-qualification", Namespace: delayedNamespace, Sequence: 0,
+			ConfigurationSHA256: EmptyDigest, RootFingerprint: EmptyDigest, RootSignatureSHA256: EmptyDigest,
+		})
+		if err != nil {
+			t.Fatalf("initialize delayed witness namespace: %v", err)
+		}
+		delayedCommand := CASCommand{CustomerID: "kordex-internal-qualification", Namespace: delayedNamespace,
+			TransitionID: "delayed-witness-recovery-" + ageLabel, RequestID: strings.Repeat("a", 64), NewSequence: 1,
+			NewConfigurationSHA256: strings.Repeat("b", 64), RootFingerprint: strings.Repeat("c", 64), RootSignatureSHA256: strings.Repeat("d", 64)}
+		delayedEvent := makeRecoveryEvent(recovery.authorityID, recovery.clusterID, recovery.fingerprint, recovery.trustVersion,
+			1, genesis.Digest, delayedCommand, SHA256Hex([]byte("delayed witness event "+ageLabel)), "rejected",
+			HeadRecord{CustomerID: delayedCommand.CustomerID, Namespace: delayedNamespace, Sequence: 0,
+				ConfigurationSHA256: EmptyDigest, RootFingerprint: EmptyDigest, RootSignatureSHA256: EmptyDigest}, time.Now().UTC().Add(-age))
+		delayedCheckpoint, err := eventCheckpoint(delayedEvent, recoveryKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		witness.failNextAdvance.Store(true)
+		if err := recovery.Append(ctx, delayedCheckpoint); err == nil {
+			t.Fatalf("%s delayed append should preserve the committed authority event but report unavailable witness", ageLabel)
+		}
+		restartedRecovery, err := NewRecoveryAuthority(ctx, pool, authorityPool, recovery.authorityID, authorityClusterID,
+			recoveryFP, 1, time.Now().Add(24*time.Hour), recoveryKey)
+		if err != nil {
+			t.Fatalf("construct restarted authority after %s outage: %v", ageLabel, err)
+		}
+		if err := restartedRecovery.SetWitness(witness); err != nil {
+			t.Fatal(err)
+		}
+		reconciled, err := restartedRecovery.Checkpoint(ctx, delayedCommand.CustomerID, delayedNamespace)
+		if err != nil || reconciled.Digest != delayedCheckpoint.Digest || reconciled.Event.DecidedAt != delayedEvent.DecidedAt {
+			t.Fatalf("%s historical event did not reconcile after restart: digest=%s err=%v", ageLabel, reconciled.Digest, err)
+		}
+	}
+	rootPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	rootFP, _ := SPKIFingerprint(rootPub)
+	config := "{\"schemaVersion\":1,\"namespace\":\"" + namespace + "\"}"
+	digest := SHA256Hex([]byte(config))
+	rootSignature := strings.Repeat("a", 128)
+	rootSignatureSHA := SHA256Hex([]byte(rootSignature))
+	var requestBytes, operationBytes [32]byte
+	_, _ = rand.Read(requestBytes[:])
+	_, _ = rand.Read(operationBytes[:])
+	command := CASCommand{CustomerID: "kordex-internal-qualification", Namespace: namespace, TransitionID: hex.EncodeToString(operationBytes[:]), RequestID: hex.EncodeToString(requestBytes[:]),
+		ExpectedSequence: 0, ExpectedConfigurationSHA256: EmptyDigest, NewSequence: 1, NewConfigurationSHA256: digest, CanonicalConfigJSON: config,
+		RootFingerprint: rootFP, RootSignatureSHA256: rootSignatureSHA, RootSignatureHex: rootSignature, ClientSubject: "integration-test"}
+	_, _ = authorityPool.Exec(ctx, "DROP TRIGGER IF EXISTS kordex_test_fail_recovery_append ON kordex_recovery_events")
+	_, _ = authorityPool.Exec(ctx, "DROP FUNCTION IF EXISTS kordex_test_fail_recovery_append()")
+	if _, err := authorityPool.Exec(ctx, "CREATE OR REPLACE FUNCTION kordex_test_fail_recovery_append() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected authority outage'; END $$"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authorityPool.Exec(ctx, "CREATE TRIGGER kordex_test_fail_recovery_append BEFORE INSERT ON kordex_recovery_events FOR EACH ROW EXECUTE FUNCTION kordex_test_fail_recovery_append()"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CompareAndSwap(ctx, command); err == nil {
+		t.Fatal("CAS returned success while authority append failed")
+	}
+	var localCount int
+	if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM trust_state_operations WHERE customer_id=$1 AND namespace=$2", command.CustomerID, namespace).Scan(&localCount); err != nil {
+		t.Fatal(err)
+	}
+	if localCount != 1 {
+		t.Fatalf("expected one committed local outcome pending authority reconciliation, got %d", localCount)
+	}
+	var authorityCount int
+	if err := authorityPool.QueryRow(ctx, "SELECT COUNT(*) FROM kordex_recovery_events WHERE customer_id=$1 AND namespace=$2", command.CustomerID, namespace).Scan(&authorityCount); err != nil {
+		t.Fatal(err)
+	}
+	if authorityCount != 1 {
+		t.Fatalf("authority genesis is missing or injected operation was accepted: event count %d", authorityCount)
+	}
+	if _, err := authorityPool.Exec(ctx, "DROP TRIGGER kordex_test_fail_recovery_append ON kordex_recovery_events"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authorityPool.Exec(ctx, "DROP FUNCTION kordex_test_fail_recovery_append()"); err != nil {
+		t.Fatal(err)
+	}
+	// A fresh Store models process restart. Its first read must reconcile the
+	// locally committed, signed pending event before returning any receipt.
+	restarted, err := NewStore(pool, "kiqt-recovery-crash-test", attKey, attFP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.SetRecoveryAuthority(recovery); err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := restarted.ReadState(ctx, command.CustomerID, namespace, command.TransitionID, strings.Repeat("b", 64), "integration-test")
+	if err != nil {
+		t.Fatalf("read did not reconcile pending operation: %v", err)
+	}
+	if receipt.Sequence != 1 || receipt.ConfigurationSHA256 != digest {
+		t.Fatalf("unexpected reconciled head: %+v", receipt)
+	}
+	operationSHA, err := CASOperationSHA256("kiqt-recovery-crash-test", command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := restarted.ResolveOperation(ctx, command.CustomerID, namespace, command.TransitionID, operationSHA, strings.Repeat("c", 64), "integration-test")
+	if err != nil {
+		t.Fatalf("resolve exact outcome after restart: %v", err)
+	}
+	if resolved.Outcome != "committed" || resolved.OperationSHA256 != operationSHA || resolved.ResultSequence != 1 {
+		t.Fatalf("wrong reconciled outcome: %+v", resolved)
+	}
+	checkpoint, err := recovery.Checkpoint(ctx, command.CustomerID, namespace)
+	if err != nil || checkpoint.Event.Sequence != 1 {
+		t.Fatalf("authority did not persist reconciled checkpoint: seq=%d err=%v", checkpoint.Event.Sequence, err)
+	}
+	// A stale operational PostgreSQL restore must not be accepted even when
+	// the service process restarts and the authority database remains available.
+	if _, err := pool.Exec(ctx, `DELETE FROM trust_state_heads WHERE customer_id=$1 AND namespace=$2`, command.CustomerID, namespace); err != nil {
+		t.Fatalf("simulate stale operational database restore: %v", err)
+	}
+	if err := restarted.VerifyRecoveryAuthority(ctx, []string{namespace}, command.CustomerID); err == nil {
+		t.Fatal("stale operational PostgreSQL state was accepted against the independent recovery authority")
+	}
 }
 
 func generateTestPKI(t *testing.T, allowedCN string) testPKI {

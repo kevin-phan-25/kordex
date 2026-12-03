@@ -1,0 +1,173 @@
+{{- $customerId := required "config.customerId is required" .Values.config.customerId -}}
+{{- $backendId := required "config.backendIdentity is required" .Values.config.backendIdentity -}}
+{{- $rootCM := required "secrets.rootKeysConfigMapName is required" .Values.secrets.rootKeysConfigMapName -}}
+{{- $authorityBinding := required "config.recoveryAuthorityBindingConfigMapName is required" .Values.config.recoveryAuthorityBindingConfigMapName -}}
+{{- $witnessBinding := required "config.recoveryWitnessBindingConfigMapName is required" .Values.config.recoveryWitnessBindingConfigMapName -}}
+{{- $authorityKey := required "secrets.recoveryAuthorityKeySecretName is required; this Secret is mounted only in the signer pod" .Values.secrets.recoveryAuthorityKeySecretName -}}
+{{- $signerTLS := required "secrets.recoverySignerTLSSecretName is required" .Values.secrets.recoverySignerTLSSecretName -}}
+{{- $clientCA := required "config.recoverySignerClientCAConfigMapName is required" .Values.config.recoverySignerClientCAConfigMapName -}}
+{{- if ne (int .Values.recoverySigner.replicas) 1 }}{{ fail "recoverySigner.replicas must be exactly 1 until a shared transactional signer-audit backend is implemented" }}{{- end }}
+{{- if not .Values.recoverySigner.allowedClientSubjects }}{{ fail "recoverySigner.allowedClientSubjects must explicitly authorize the trust-state mTLS identity" }}{{- end }}
+{{- if not .Values.config.allowedNamespaces }}{{ fail "config.allowedNamespaces must explicitly bind the signer to production trust namespaces" }}{{- end }}
+{{- if not .Values.recoverySigner.auditPersistentVolumeClaimName }}{{ fail "recoverySigner.auditPersistentVolumeClaimName must identify durable signer audit storage" }}{{- end }}
+{{- if or (eq .Values.recoverySigner.auditDirectoryName ".") (eq .Values.recoverySigner.auditDirectoryName "..") (not (regexMatch "^[A-Za-z0-9._-]+$" .Values.recoverySigner.auditDirectoryName)) }}{{ fail "recoverySigner.auditDirectoryName must be a plain directory name" }}{{- end }}
+{{- if or (eq .Values.recoverySigner.auditFileName ".") (eq .Values.recoverySigner.auditFileName "..") (not (regexMatch "^[A-Za-z0-9._-]+$" .Values.recoverySigner.auditFileName)) }}{{ fail "recoverySigner.auditFileName must be a plain filename" }}{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "kordex-trust-state.signerName" . }}
+  labels:
+    app.kubernetes.io/name: kordex-recovery-signer
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kordex-recovery-signer
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kordex-recovery-signer
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      serviceAccountName: {{ include "kordex-trust-state.signerName" . }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 15
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: initialize-signer-audit-directory
+          image: {{ include "kordex-trust-state.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/kordex-recovery-signer"]
+          args:
+            - "--initialize-audit-directory=/var/lib/kordex-recovery-signer/{{ .Values.recoverySigner.auditDirectoryName }}"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: signer-audit
+              mountPath: /var/lib/kordex-recovery-signer
+      containers:
+        - name: recovery-signer
+          image: {{ include "kordex-trust-state.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/kordex-recovery-signer"]
+          args:
+            - "--listen=:{{ .Values.recoverySigner.port }}"
+            - "--probe-listen=:{{ .Values.recoverySigner.probePort }}"
+            - "--tls-cert-file=/var/run/kordex-recovery-signer/tls/tls.crt"
+            - "--tls-key-file=/var/run/kordex-recovery-signer/tls/tls.key"
+            - "--client-ca-file=/var/run/kordex-recovery-signer/client-ca/ca.crt"
+            - {{ printf "--allowed-client-subjects-json=%s" (toJson .Values.recoverySigner.allowedClientSubjects) | quote }}
+            - "--customer-id={{ $customerId }}"
+            - "--backend-identity={{ $backendId }}"
+            - "--production-root-pub-file=/var/run/kordex-recovery-signer/roots/{{ .Values.secrets.productionRootKey }}"
+            - "--recovery-authority-binding-file=/var/run/kordex-recovery-signer/authority-binding/binding.json"
+            - "--recovery-authority-binding-signature-file=/var/run/kordex-recovery-signer/authority-binding/binding.sig"
+            - "--recovery-witness-binding-file=/var/run/kordex-recovery-signer/witness-binding/binding.json"
+            - "--recovery-witness-binding-signature-file=/var/run/kordex-recovery-signer/witness-binding/binding.sig"
+            - "--recovery-authority-key-file=/var/run/kordex-recovery-signer/key/{{ .Values.secrets.recoveryAuthorityKeyKey }}"
+            - "--audit-log-file=/var/lib/kordex-recovery-signer/{{ .Values.recoverySigner.auditDirectoryName }}/{{ .Values.recoverySigner.auditFileName }}"
+            - "--allowed-namespaces={{ join "," .Values.config.allowedNamespaces }}"
+            {{- if .Values.recoverySigner.allowedNamespacePrefixes }}
+            - "--allowed-namespace-prefixes={{ join "," .Values.recoverySigner.allowedNamespacePrefixes }}"
+            {{- end }}
+            - "--allow-projected-secret-key"
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          ports:
+            - name: https
+              containerPort: {{ .Values.recoverySigner.port }}
+              protocol: TCP
+            - name: probe
+              containerPort: {{ .Values.recoverySigner.probePort }}
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: probe
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: probe
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 2
+          resources:
+            {{- toYaml .Values.recoverySigner.resources | nindent 12 }}
+          volumeMounts:
+            - name: signer-tls
+              mountPath: /var/run/kordex-recovery-signer/tls
+              readOnly: true
+            - name: signer-client-ca
+              mountPath: /var/run/kordex-recovery-signer/client-ca
+              readOnly: true
+            - name: root-keys
+              mountPath: /var/run/kordex-recovery-signer/roots
+              readOnly: true
+            - name: authority-binding
+              mountPath: /var/run/kordex-recovery-signer/authority-binding
+              readOnly: true
+            - name: witness-binding
+              mountPath: /var/run/kordex-recovery-signer/witness-binding
+              readOnly: true
+            - name: authority-key
+              mountPath: /var/run/kordex-recovery-signer/key
+              readOnly: true
+            - name: signer-audit
+              mountPath: /var/lib/kordex-recovery-signer
+      volumes:
+        - name: signer-tls
+          secret:
+            secretName: {{ $signerTLS }}
+            defaultMode: 0440
+        - name: signer-client-ca
+          configMap:
+            name: {{ $clientCA }}
+            defaultMode: 0444
+        - name: root-keys
+          configMap:
+            name: {{ $rootCM }}
+            defaultMode: 0444
+        - name: authority-binding
+          configMap:
+            name: {{ $authorityBinding }}
+            defaultMode: 0444
+        - name: witness-binding
+          configMap:
+            name: {{ $witnessBinding }}
+            defaultMode: 0444
+        - name: authority-key
+          secret:
+            secretName: {{ $authorityKey }}
+            defaultMode: 0440
+        - name: signer-audit
+          persistentVolumeClaim:
+            claimName: {{ .Values.recoverySigner.auditPersistentVolumeClaimName }}
