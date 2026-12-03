@@ -4,7 +4,39 @@ The authoritative [matrix, lab prerequisites and evidence rules](production-upgr
 remain unchanged. All 22 canonical M3 acceptance rows remain NOT RUN. There is
 no lab-qualified or production-qualified upgrade driver.
 
-## Disposable lab package attempt — 2026-12-03
+## Real-host package demo (lab) — PASS — 2026-12-03 UTC
+
+Kordex completed one package maintenance campaign on disposable Debian 13
+worker `kordex-dev-k3s-worker-2`:
+
+- Campaign `2bcdb0f8-33e2-4058-aef2-846377a5d81f`; operation
+  `1d5ed821-5a0b-44fa-8a1c-ca5f758b931a`.
+- `google-cloud-cli` changed from `593.0.0-0` to `594.0.1-0` under the
+  `IfNeeded` reboot policy. Kordex verified the reboot and recovery; the host
+  booted kernel `6.12.118+deb13-cloud-amd64`, returned Ready and schedulable,
+  and the campaign ended `Succeeded` / `RecoveryVerified`.
+- The receipt/TMPDIR fix is present in candidate
+  `51b383f3cbaace7cebc5d1e020ff1eb69f08e51b` (`ansible_remote_tmp` and
+  `TMPDIR` use the writable `/var/run/kordex/tmp` path).
+- Owner-held evidence archive (not included in this source change):
+  `qualification/evidence/real-host-package-20261203/campaign-2bcdb0f8-33e2-4058-aef2-846377a5d81f/`
+  with 55/55 checksums verified.
+
+This is evidence of one package transaction, controlled reboot, and host
+recovery in this lab only. Worker-2 had no application pods, so this is not
+workload-drain or zero-downtime evidence. It is not production qualification,
+does not meet the Debian/RHEL M3 matrix, and does not accept any M3 row. M3
+remains NOT COMPLETE with 0/22 accepted. The lab upgrade gate is off and the
+repository default remains disabled.
+
+Traceability only (no requirement completion claimed): UPG-02, UPG-03,
+UPG-09, UPG-12, and UPG-18. The single demonstration does not satisfy their
+full acceptance criteria.
+
+## Earlier failed disposable lab package attempt — 2026-12-03
+
+This historical attempt was superseded by the successful demonstration above;
+its failure record and evidence remain preserved.
 
 Kordex created and independently approved a fresh signed campaign for
 `google-cloud-cli` on disposable Debian 13 worker-2, with reboot policy
