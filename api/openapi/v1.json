@@ -12610,6 +12610,14 @@
           "reasonCode": {
             "type": "string"
           },
+          "resourceVersions": {
+            "type": "object",
+            "maxProperties": 12,
+            "additionalProperties": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
           "summary": {
             "$ref": "#/components/schemas/WorkloadInventorySummary"
           },

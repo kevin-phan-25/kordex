@@ -1387,6 +1387,23 @@ and discard partial counts. Local inventory/registry tests and the Helm plus
 Kustomize RBAC render script passed. This remains a capability hint, not proof
 of active admission enforcement; no qualification row changed.
 
+Workload inventory pagination — 2026-12-03 (partial UPG-14): the agent now
+follows continuation tokens for Pods, controllers, PDBs, PVs/PVCs, and the
+Rook/Ceph and Longhorn lists. Pages in each resource list must retain one
+resource version. The paginated Node list establishes the report's exact
+Kubernetes resource-version snapshot; Pods, controllers, storage, and other
+resource lists request that same snapshot. If it expires or the API cannot serve it, the report is
+`Partial`, never silently refreshed at a different version. Collection has a
+45-second deadline, bounded retries, one full restart on an expired initial
+list snapshot, and a 10,000-item per-resource cap. API failures, inconsistent
+pages, and output caps report `Partial` (or `Unknown` if no list succeeded)
+with a reason; older reports without matching version metadata display
+completeness as unknown. Agent tests cover multiple typed and dynamic pages,
+failed continuation, expired snapshots, version changes, retries, and bounds; the
+protocol and HTTP/OpenAPI tests, dashboard typecheck/lint/tests also passed.
+This remains agent-observed advisory inventory; the local operator still
+rechecks live state, and no lifecycle qualification or scale claim follows.
+
 Tenant membership safety increment — 2026-11-19 (UPG-16, UPG-18): organization
 membership role changes now serialize on the organization's limits row, and
 the store rejects demotion of the last administrator. The authenticated API

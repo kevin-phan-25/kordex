@@ -14,6 +14,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
@@ -28,85 +29,116 @@ var (
 
 const statelessOptInLabel = protocol.OperationGroup + "/maintenance"
 
-func (c Collector) collectWorkloadInventory(ctx context.Context, rawNodes []corev1.Node) protocol.ClusterWorkloadInventory {
-	observed := time.Now().UTC()
+func (c Collector) collectWorkloadInventory(ctx context.Context, rawNodes []corev1.Node, nodeResourceVersion string) protocol.ClusterWorkloadInventory {
+	ctx, cancel := context.WithTimeout(ctx, workloadInventoryTimeout)
+	defer cancel()
 	out := protocol.ClusterWorkloadInventory{
-		ObservedAt:             observed,
 		State:                  "Observed",
+		ResourceVersions:       map[string]string{},
 		Workloads:              []protocol.WorkloadControllerEvidence{},
 		PodDisruptionBudgets:   []protocol.PDBEvidence{},
 		PersistentVolumes:      []protocol.PersistentVolumeEvidence{},
 		PersistentVolumeClaims: []protocol.PersistentVolumeClaimEvidence{},
 		Nodes:                  []protocol.NodeSafetyEvidence{},
 	}
-
-	pods, podsErr := c.Client.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{Limit: 1000})
-	if podsErr != nil {
-		out.State = "Unknown"
-		out.ReasonCode = capabilityReason(podsErr)
-		out.StorageSystems = protocol.ClusterStorageSystems{
-			RookCeph: protocol.StorageSystemEvidence{System: "rook-ceph", State: "Unknown", ReasonCode: out.ReasonCode, Source: "kubernetes-api", Summary: "Pod and CRD inspection unavailable", Resources: []string{}, Pods: []string{}},
-			Longhorn: protocol.StorageSystemEvidence{System: "longhorn", State: "Unknown", ReasonCode: out.ReasonCode, Source: "kubernetes-api", Summary: "Pod and CRD inspection unavailable", Resources: []string{}, Pods: []string{}},
-		}
-		return out
-	}
-
 	partialReason := ""
-	markPartial := func(err error) {
+	successfulReads := 0
+	markRead := func(resource string, err error) {
 		if err != nil {
 			out.State = "Partial"
 			if partialReason == "" {
-				partialReason = capabilityReason(err)
+				partialReason = inventoryListReason(err)
 			}
+			if c.Logger != nil {
+				c.Logger.WarnContext(ctx, "workload inventory list incomplete", "resource", resource, "reason", inventoryListReason(err), "error", err.Error())
+			}
+			return
+		}
+		successfulReads++
+	}
+	readTyped := func(resource string, versionKey string, rv string, err error) {
+		markRead(resource, err)
+		if err == nil {
+			out.ResourceVersions[versionKey] = rv
 		}
 	}
 
-	deployments, err := c.Client.AppsV1().Deployments(metav1.NamespaceAll).List(ctx, metav1.ListOptions{Limit: 500})
-	markPartial(err)
-	replicaSets, err := c.Client.AppsV1().ReplicaSets(metav1.NamespaceAll).List(ctx, metav1.ListOptions{Limit: 1000})
-	markPartial(err)
-	statefulSets, err := c.Client.AppsV1().StatefulSets(metav1.NamespaceAll).List(ctx, metav1.ListOptions{Limit: 500})
-	markPartial(err)
-	daemonSets, err := c.Client.AppsV1().DaemonSets(metav1.NamespaceAll).List(ctx, metav1.ListOptions{Limit: 500})
-	markPartial(err)
-	pdbs, err := c.Client.PolicyV1().PodDisruptionBudgets(metav1.NamespaceAll).List(ctx, metav1.ListOptions{Limit: 500})
-	markPartial(err)
-	pvs, err := c.Client.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{Limit: 500})
-	markPartial(err)
-	pvcs, err := c.Client.CoreV1().PersistentVolumeClaims(metav1.NamespaceAll).List(ctx, metav1.ListOptions{Limit: 500})
-	markPartial(err)
-	if partialReason != "" {
-		out.ReasonCode = partialReason
+	pods, podsRV, podsErr := collectInventoryPages(ctx, func(ctx context.Context, options metav1.ListOptions) (inventoryListPage[corev1.Pod], error) {
+		list, err := c.Client.CoreV1().Pods(metav1.NamespaceAll).List(ctx, options)
+		if err != nil {
+			return inventoryListPage[corev1.Pod]{}, err
+		}
+		return inventoryListPage[corev1.Pod]{Items: list.Items, Meta: list.ListMeta}, nil
+	}, workloadInventoryMaxItems, nodeResourceVersion)
+	readTyped("pods", "pods", podsRV, podsErr)
+	// The first list establishes one exact read timestamp for all remaining
+	// resource types. This prevents a report from combining safety evidence
+	// gathered at different points in a changing cluster.
+	snapshotResourceVersion := nodeResourceVersion
+	if snapshotResourceVersion == "" {
+		snapshotResourceVersion = podsRV
 	}
-
-	deployItems := []appsv1.Deployment{}
-	if deployments != nil {
-		deployItems = deployments.Items
+	if nodeResourceVersion != "" {
+		out.ResourceVersions["nodes"] = nodeResourceVersion
 	}
-	rsItems := []appsv1.ReplicaSet{}
-	if replicaSets != nil {
-		rsItems = replicaSets.Items
-	}
-	stsItems := []appsv1.StatefulSet{}
-	if statefulSets != nil {
-		stsItems = statefulSets.Items
-	}
-	dsItems := []appsv1.DaemonSet{}
-	if daemonSets != nil {
-		dsItems = daemonSets.Items
-	}
-	pdbItems := []policyv1.PodDisruptionBudget{}
-	if pdbs != nil {
-		pdbItems = pdbs.Items
-	}
-	pvItems := []corev1.PersistentVolume{}
-	if pvs != nil {
-		pvItems = pvs.Items
-	}
-	pvcItems := []corev1.PersistentVolumeClaim{}
-	if pvcs != nil {
-		pvcItems = pvcs.Items
-	}
+	deployments, deploymentsRV, deploymentsErr := collectInventoryPages(ctx, func(ctx context.Context, options metav1.ListOptions) (inventoryListPage[appsv1.Deployment], error) {
+		list, err := c.Client.AppsV1().Deployments(metav1.NamespaceAll).List(ctx, options)
+		if err != nil {
+			return inventoryListPage[appsv1.Deployment]{}, err
+		}
+		return inventoryListPage[appsv1.Deployment]{Items: list.Items, Meta: list.ListMeta}, nil
+	}, workloadInventoryMaxItems, snapshotResourceVersion)
+	readTyped("deployments", "deployments", deploymentsRV, deploymentsErr)
+	replicaSets, replicaSetsRV, replicaSetsErr := collectInventoryPages(ctx, func(ctx context.Context, options metav1.ListOptions) (inventoryListPage[appsv1.ReplicaSet], error) {
+		list, err := c.Client.AppsV1().ReplicaSets(metav1.NamespaceAll).List(ctx, options)
+		if err != nil {
+			return inventoryListPage[appsv1.ReplicaSet]{}, err
+		}
+		return inventoryListPage[appsv1.ReplicaSet]{Items: list.Items, Meta: list.ListMeta}, nil
+	}, workloadInventoryMaxItems, snapshotResourceVersion)
+	readTyped("replicaSets", "replicaSets", replicaSetsRV, replicaSetsErr)
+	statefulSets, statefulSetsRV, statefulSetsErr := collectInventoryPages(ctx, func(ctx context.Context, options metav1.ListOptions) (inventoryListPage[appsv1.StatefulSet], error) {
+		list, err := c.Client.AppsV1().StatefulSets(metav1.NamespaceAll).List(ctx, options)
+		if err != nil {
+			return inventoryListPage[appsv1.StatefulSet]{}, err
+		}
+		return inventoryListPage[appsv1.StatefulSet]{Items: list.Items, Meta: list.ListMeta}, nil
+	}, workloadInventoryMaxItems, snapshotResourceVersion)
+	readTyped("statefulSets", "statefulSets", statefulSetsRV, statefulSetsErr)
+	daemonSets, daemonSetsRV, daemonSetsErr := collectInventoryPages(ctx, func(ctx context.Context, options metav1.ListOptions) (inventoryListPage[appsv1.DaemonSet], error) {
+		list, err := c.Client.AppsV1().DaemonSets(metav1.NamespaceAll).List(ctx, options)
+		if err != nil {
+			return inventoryListPage[appsv1.DaemonSet]{}, err
+		}
+		return inventoryListPage[appsv1.DaemonSet]{Items: list.Items, Meta: list.ListMeta}, nil
+	}, workloadInventoryMaxItems, snapshotResourceVersion)
+	readTyped("daemonSets", "daemonSets", daemonSetsRV, daemonSetsErr)
+	pdbs, pdbsRV, pdbsErr := collectInventoryPages(ctx, func(ctx context.Context, options metav1.ListOptions) (inventoryListPage[policyv1.PodDisruptionBudget], error) {
+		list, err := c.Client.PolicyV1().PodDisruptionBudgets(metav1.NamespaceAll).List(ctx, options)
+		if err != nil {
+			return inventoryListPage[policyv1.PodDisruptionBudget]{}, err
+		}
+		return inventoryListPage[policyv1.PodDisruptionBudget]{Items: list.Items, Meta: list.ListMeta}, nil
+	}, workloadInventoryMaxItems, snapshotResourceVersion)
+	readTyped("podDisruptionBudgets", "podDisruptionBudgets", pdbsRV, pdbsErr)
+	pvs, pvsRV, pvsErr := collectInventoryPages(ctx, func(ctx context.Context, options metav1.ListOptions) (inventoryListPage[corev1.PersistentVolume], error) {
+		list, err := c.Client.CoreV1().PersistentVolumes().List(ctx, options)
+		if err != nil {
+			return inventoryListPage[corev1.PersistentVolume]{}, err
+		}
+		return inventoryListPage[corev1.PersistentVolume]{Items: list.Items, Meta: list.ListMeta}, nil
+	}, workloadInventoryMaxItems, snapshotResourceVersion)
+	readTyped("persistentVolumes", "persistentVolumes", pvsRV, pvsErr)
+	pvcs, pvcsRV, pvcsErr := collectInventoryPages(ctx, func(ctx context.Context, options metav1.ListOptions) (inventoryListPage[corev1.PersistentVolumeClaim], error) {
+		list, err := c.Client.CoreV1().PersistentVolumeClaims(metav1.NamespaceAll).List(ctx, options)
+		if err != nil {
+			return inventoryListPage[corev1.PersistentVolumeClaim]{}, err
+		}
+		return inventoryListPage[corev1.PersistentVolumeClaim]{Items: list.Items, Meta: list.ListMeta}, nil
+	}, workloadInventoryMaxItems, snapshotResourceVersion)
+	readTyped("persistentVolumeClaims", "persistentVolumeClaims", pvcsRV, pvcsErr)
+	deployItems, rsItems, stsItems, dsItems := deployments, replicaSets, statefulSets, daemonSets
+	pdbItems, pvItems, pvcItems := pdbs, pvs, pvcs
 
 	// Build RS -> Deployment map and deployment health map
 	rsToDeploy := map[string]string{}
@@ -137,6 +169,9 @@ func (c Collector) collectWorkloadInventory(ctx context.Context, rawNodes []core
 		ev       protocol.PDBEvidence
 	}
 	parsedPDBs := make([]parsedPDB, 0, len(pdbItems))
+	if len(pdbItems) > protocol.MaxWorkloadInventoryPDBs {
+		markRead("podDisruptionBudgetsEvidence", errInventoryItemLimit)
+	}
 	for i := range pdbItems {
 		p := pdbItems[i]
 		sel, selErr := metav1.LabelSelectorAsSelector(p.Spec.Selector)
@@ -178,6 +213,9 @@ func (c Collector) collectWorkloadInventory(ctx context.Context, rawNodes []core
 	localPVsByNode := map[string][]string{}
 	unknownLocalPVs := []string{}
 	localPVSet := map[string]bool{}
+	if len(pvItems) > protocol.MaxWorkloadInventoryPVs {
+		markRead("persistentVolumesEvidence", errInventoryItemLimit)
+	}
 	for i := range pvItems {
 		pv := &pvItems[i]
 		isLocal := pv.Spec.Local != nil || isOpenEBSLocalPV(pv)
@@ -237,12 +275,15 @@ func (c Collector) collectWorkloadInventory(ctx context.Context, rawNodes []core
 	pvcPods := map[string][]string{}
 	pvcNodes := map[string]map[string]struct{}{}
 	pvcLocalMap := map[string]bool{}
+	if len(pvcItems) > protocol.MaxWorkloadInventoryPVCs {
+		markRead("persistentVolumeClaimsEvidence", errInventoryItemLimit)
+	}
 	for i := range pvcItems {
 		pvc := &pvcItems[i]
 		pvcLocalMap[pvc.Namespace+"/"+pvc.Name] = localPVSet[pvc.Spec.VolumeName]
 	}
 
-	activePods := pods.Items
+	activePods := pods
 	nonReadyClusterPods := []string{}
 	rookPods := []string{}
 	longhornPods := []string{}
@@ -280,12 +321,20 @@ func (c Collector) collectWorkloadInventory(ctx context.Context, rawNodes []core
 		for _, lbl := range []string{pod.Namespace, pod.Labels["app"], pod.Labels["app.kubernetes.io/name"]} {
 			lower := strings.ToLower(lbl)
 			if strings.Contains(lower, "rook-ceph") {
-				rookPods = append(rookPods, pod.Namespace+"/"+pod.Name)
+				if len(rookPods) < protocol.MaxWorkloadInventoryStorageItems {
+					rookPods = append(rookPods, pod.Namespace+"/"+pod.Name)
+				} else {
+					markRead("rookCephPodsEvidence", errInventoryItemLimit)
+				}
 				break
 			}
 		}
 		if isLonghornPod(pod) || strings.Contains(strings.ToLower(pod.Namespace), "longhorn") {
-			longhornPods = append(longhornPods, pod.Namespace+"/"+pod.Name)
+			if len(longhornPods) < protocol.MaxWorkloadInventoryStorageItems {
+				longhornPods = append(longhornPods, pod.Namespace+"/"+pod.Name)
+			} else {
+				markRead("longhornPodsEvidence", errInventoryItemLimit)
+			}
 		}
 	}
 	sort.Strings(rookPods)
@@ -324,10 +373,19 @@ func (c Collector) collectWorkloadInventory(ctx context.Context, rawNodes []core
 	out.Summary.PersistentVolumeClaims = len(pvcItems)
 
 	// Observe Rook/Ceph & Longhorn honestly (never fabricate!)
-	out.StorageSystems = protocol.ClusterStorageSystems{
-		RookCeph: c.observeRookCeph(ctx, rookPods),
-		Longhorn: c.observeLonghorn(ctx, longhornPods),
+	rook, rookRV, rookErr := c.observeRookCeph(ctx, rookPods, snapshotResourceVersion)
+	markRead("rookCephClusters", rookErr)
+	if rookRV != "" && rookErr == nil {
+		out.ResourceVersions["rookCephClusters"] = rookRV
 	}
+	longhorn, longhornVersions, longhornErr := c.observeLonghorn(ctx, longhornPods, snapshotResourceVersion)
+	markRead("longhornResources", longhornErr)
+	if longhornErr == nil {
+		for name, rv := range longhornVersions {
+			out.ResourceVersions[name] = rv
+		}
+	}
+	out.StorageSystems = protocol.ClusterStorageSystems{RookCeph: rook, Longhorn: longhorn}
 
 	// Evaluate per-node safety & workload-to-node relationships
 	readyWorkers := []corev1.Node{}
@@ -347,6 +405,7 @@ func (c Collector) collectWorkloadInventory(ctx context.Context, rawNodes []core
 	workloadPDBsMap := map[string]map[string]struct{}{}
 	workloadBlockersMap := map[string]map[string]struct{}{}
 	workloadFlags := map[string]*protocol.WorkloadControllerEvidence{}
+	evidenceOverflow := false
 
 	ensureWL := func(kind, ns, name string) *protocol.WorkloadControllerEvidence {
 		k := kind + "/" + ns + "/" + name
@@ -442,6 +501,9 @@ func (c Collector) collectWorkloadInventory(ctx context.Context, rawNodes []core
 		addBlocker := func(code, cat, res, expl string) {
 			key := code + "|" + res
 			if seenBlocker[key] || len(nodeEv.Blockers) >= protocol.MaxWorkloadInventoryBlockers {
+				if !seenBlocker[key] {
+					evidenceOverflow = true
+				}
 				return
 			}
 			seenBlocker[key] = true
@@ -666,6 +728,8 @@ func (c Collector) collectWorkloadInventory(ctx context.Context, rawNodes []core
 					EligibleDestinations: podDests,
 					Blockers:             podBlockers,
 				})
+			} else {
+				evidenceOverflow = true
 			}
 		}
 
@@ -693,13 +757,25 @@ func (c Collector) collectWorkloadInventory(ctx context.Context, rawNodes []core
 		w.Blockers = sortedKeys(workloadBlockersMap[k])
 		if len(out.Workloads) < protocol.MaxWorkloadInventoryWorkloads {
 			out.Workloads = append(out.Workloads, *w)
+		} else {
+			evidenceOverflow = true
 		}
 	}
+	if evidenceOverflow {
+		markRead("boundedInventoryEvidence", errInventoryItemLimit)
+	}
+	if partialReason != "" {
+		out.ReasonCode = partialReason
+	}
+	if out.State == "Partial" && successfulReads == 0 {
+		out.State = "Unknown"
+	}
+	out.ObservedAt = time.Now().UTC()
 
 	return out
 }
 
-func (c Collector) observeRookCeph(ctx context.Context, rookPods []string) protocol.StorageSystemEvidence {
+func (c Collector) observeRookCeph(ctx context.Context, rookPods []string, snapshotResourceVersion string) (protocol.StorageSystemEvidence, string, error) {
 	ev := protocol.StorageSystemEvidence{
 		System:    "rook-ceph",
 		State:     "NotInstalled",
@@ -712,28 +788,41 @@ func (c Collector) observeRookCeph(ctx context.Context, rookPods []string) proto
 		if len(rookPods) > 0 {
 			ev.State = "Observed"
 			ev.Summary = fmt.Sprintf("Detected %d rook-ceph pod(s); CRD client not configured.", len(rookPods))
+		} else {
+			ev.State = "Unknown"
+			ev.Summary = "Dynamic Kubernetes client is not configured; Rook/Ceph absence cannot be verified."
 		}
-		return ev
+		return ev, "", fmt.Errorf("dynamic Kubernetes client unavailable for Rook/Ceph discovery")
 	}
-	list, err := c.Dynamic.Resource(rookCephClustersGVR).Namespace(metav1.NamespaceAll).List(ctx, metav1.ListOptions{Limit: 32})
+	items, resourceVersion, err := collectInventoryPages(ctx, func(ctx context.Context, options metav1.ListOptions) (inventoryListPage[unstructured.Unstructured], error) {
+		list, err := c.Dynamic.Resource(rookCephClustersGVR).Namespace(metav1.NamespaceAll).List(ctx, options)
+		if err != nil {
+			return inventoryListPage[unstructured.Unstructured]{}, err
+		}
+		return inventoryListPage[unstructured.Unstructured]{Items: list.Items, Meta: metav1.ListMeta{ResourceVersion: list.GetResourceVersion(), Continue: list.GetContinue()}}, nil
+	}, workloadInventoryMaxItems, snapshotResourceVersion)
 	if err != nil {
 		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
 			if len(rookPods) > 0 {
 				ev.State = "Observed"
 				ev.Summary = fmt.Sprintf("Detected %d rook-ceph pod(s) without cephclusters CRD.", len(rookPods))
+				return ev, "", fmt.Errorf("Rook/Ceph pods exist but CephCluster resources are unavailable")
 			}
-			return ev
+			return ev, "", nil
 		}
 		ev.State = "Unknown"
-		ev.ReasonCode = capabilityReason(err)
+		ev.ReasonCode = inventoryListReason(err)
 		ev.Summary = "Unable to query Rook/Ceph CephCluster resources (" + ev.ReasonCode + ")."
-		return ev
+		return ev, "", err
 	}
-	if len(list.Items) == 0 && len(rookPods) == 0 {
-		return ev
+	if len(items) == 0 && len(rookPods) == 0 {
+		return ev, resourceVersion, nil
 	}
 	ev.State = "Observed"
-	for _, item := range list.Items {
+	for i, item := range items {
+		if i >= protocol.MaxWorkloadInventoryStorageItems {
+			break
+		}
 		health := nestedStr(item.Object, "status", "ceph", "health")
 		phase := nestedStr(item.Object, "status", "phase")
 		if health == "" {
@@ -742,15 +831,18 @@ func (c Collector) observeRookCeph(ctx context.Context, rookPods []string) proto
 		ev.Resources = append(ev.Resources, fmt.Sprintf("%s/%s (phase=%s, health=%s)", item.GetNamespace(), item.GetName(), nonEmpty(phase, "Unknown"), health))
 	}
 	sort.Strings(ev.Resources)
-	ev.Summary = fmt.Sprintf("%d CephCluster resource(s), %d rook-ceph pod(s).", len(ev.Resources), len(rookPods))
-	return ev
+	ev.Summary = fmt.Sprintf("%d CephCluster resource(s), %d rook-ceph pod(s).", len(items), len(rookPods))
+	if len(items) > protocol.MaxWorkloadInventoryStorageItems {
+		return ev, resourceVersion, errInventoryItemLimit
+	}
+	return ev, resourceVersion, nil
 }
 
-func (c Collector) observeLonghorn(ctx context.Context, lhPods []string) protocol.StorageSystemEvidence {
+func (c Collector) observeLonghorn(ctx context.Context, lhPods []string, snapshotResourceVersion string) (protocol.StorageSystemEvidence, map[string]string, error) {
 	ev := protocol.StorageSystemEvidence{
 		System:    "longhorn",
 		State:     "NotInstalled",
-		Source:    "longhorn.io/v1beta2/volumes",
+		Source:    "longhorn.io/v1beta2/volumes,nodes",
 		Summary:   "Longhorn CRD and pods not detected in cluster.",
 		Resources: []string{},
 		Pods:      lhPods,
@@ -759,34 +851,55 @@ func (c Collector) observeLonghorn(ctx context.Context, lhPods []string) protoco
 		if len(lhPods) > 0 {
 			ev.State = "Observed"
 			ev.Summary = fmt.Sprintf("Detected %d Longhorn pod(s); CRD client not configured.", len(lhPods))
+		} else {
+			ev.State = "Unknown"
+			ev.Summary = "Dynamic Kubernetes client is not configured; Longhorn absence cannot be verified."
 		}
-		return ev
+		return ev, nil, fmt.Errorf("dynamic Kubernetes client unavailable for Longhorn discovery")
 	}
-	vols, err := c.Dynamic.Resource(longhornVolumesGVR).Namespace(metav1.NamespaceAll).List(ctx, metav1.ListOptions{Limit: 128})
+	volumes, volumeRV, err := collectInventoryPages(ctx, func(ctx context.Context, options metav1.ListOptions) (inventoryListPage[unstructured.Unstructured], error) {
+		list, err := c.Dynamic.Resource(longhornVolumesGVR).Namespace(metav1.NamespaceAll).List(ctx, options)
+		if err != nil {
+			return inventoryListPage[unstructured.Unstructured]{}, err
+		}
+		return inventoryListPage[unstructured.Unstructured]{Items: list.Items, Meta: metav1.ListMeta{ResourceVersion: list.GetResourceVersion(), Continue: list.GetContinue()}}, nil
+	}, workloadInventoryMaxItems, snapshotResourceVersion)
 	if err != nil {
 		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
 			if len(lhPods) > 0 {
 				ev.State = "Observed"
 				ev.Summary = fmt.Sprintf("Detected %d Longhorn pod(s) without Longhorn volume CRD.", len(lhPods))
+				return ev, nil, fmt.Errorf("Longhorn pods exist but volume resources are unavailable")
 			}
-			return ev
+			return ev, nil, nil
 		}
 		ev.State = "Unknown"
-		ev.ReasonCode = capabilityReason(err)
+		ev.ReasonCode = inventoryListReason(err)
 		ev.Summary = "Unable to query Longhorn volumes (" + ev.ReasonCode + ")."
-		return ev
+		return ev, nil, err
 	}
-	nodes, _ := c.Dynamic.Resource(longhornNodesGVR).Namespace(metav1.NamespaceAll).List(ctx, metav1.ListOptions{Limit: 128})
-	nodeCount := 0
-	if nodes != nil {
-		nodeCount = len(nodes.Items)
+	nodes, nodeRV, err := collectInventoryPages(ctx, func(ctx context.Context, options metav1.ListOptions) (inventoryListPage[unstructured.Unstructured], error) {
+		list, err := c.Dynamic.Resource(longhornNodesGVR).Namespace(metav1.NamespaceAll).List(ctx, options)
+		if err != nil {
+			return inventoryListPage[unstructured.Unstructured]{}, err
+		}
+		return inventoryListPage[unstructured.Unstructured]{Items: list.Items, Meta: metav1.ListMeta{ResourceVersion: list.GetResourceVersion(), Continue: list.GetContinue()}}, nil
+	}, workloadInventoryMaxItems, snapshotResourceVersion)
+	if err != nil {
+		ev.State = "Unknown"
+		ev.ReasonCode = inventoryListReason(err)
+		ev.Summary = "Unable to query Longhorn nodes (" + ev.ReasonCode + ")."
+		return ev, nil, err
 	}
-	if len(vols.Items) == 0 && nodeCount == 0 && len(lhPods) == 0 {
-		return ev
+	if len(volumes) == 0 && len(nodes) == 0 && len(lhPods) == 0 {
+		return ev, map[string]string{"longhornVolumes": volumeRV, "longhornNodes": nodeRV}, nil
 	}
 	ev.State = "Observed"
 	degraded := 0
-	for _, item := range vols.Items {
+	for i, item := range volumes {
+		if i >= protocol.MaxWorkloadInventoryStorageItems {
+			break
+		}
 		rob := nestedStr(item.Object, "status", "robustness")
 		state := nestedStr(item.Object, "status", "state")
 		if rob == "degraded" || rob == "faulted" {
@@ -795,8 +908,12 @@ func (c Collector) observeLonghorn(ctx context.Context, lhPods []string) protoco
 		ev.Resources = append(ev.Resources, fmt.Sprintf("%s/%s (state=%s, robustness=%s)", item.GetNamespace(), item.GetName(), nonEmpty(state, "unknown"), nonEmpty(rob, "unknown")))
 	}
 	sort.Strings(ev.Resources)
-	ev.Summary = fmt.Sprintf("%d Longhorn node(s), %d volume(s) (%d degraded/faulted), %d pod(s).", nodeCount, len(vols.Items), degraded, len(lhPods))
-	return ev
+	ev.Summary = fmt.Sprintf("%d Longhorn node(s), %d volume(s) (%d degraded/faulted), %d pod(s).", len(nodes), len(volumes), degraded, len(lhPods))
+	versions := map[string]string{"longhornVolumes": volumeRV, "longhornNodes": nodeRV}
+	if len(volumes) > protocol.MaxWorkloadInventoryStorageItems {
+		return ev, versions, errInventoryItemLimit
+	}
+	return ev, versions, nil
 }
 
 func isControlPlaneNode(n *corev1.Node) bool {

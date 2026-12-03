@@ -24,6 +24,12 @@ export function ClusterWorkloadSafetyPanel({
 }) {
   const inv = snapshot?.inventory
   const sum = inv?.summary
+  const requiredSnapshotResources = ['nodes','pods','deployments','replicaSets','statefulSets','daemonSets','podDisruptionBudgets','persistentVolumes','persistentVolumeClaims']
+  const snapshotVersion = inv?.resourceVersions?.nodes
+  const snapshotComplete = inv?.state === 'Observed' && Boolean(snapshotVersion) && requiredSnapshotResources.every(name => inv.resourceVersions?.[name] === snapshotVersion)
+  const inventoryStatus = !inv ? 'Not reported' : inv.state === 'Observed' && !snapshotComplete
+    ? `${inv.state} · ${snapshot?.fresh ? 'Fresh' : 'Stale'} · completeness unknown`
+    : `${inv.state} · ${snapshot?.fresh ? 'Fresh' : 'Stale'}`
 
   return <section className="card" style={{marginBottom: 16}} aria-labelledby="workload-storage-safety-title">
     <div className="card-head">
@@ -32,8 +38,8 @@ export function ClusterWorkloadSafetyPanel({
         <div className="card-description">Agent-reported read-only inventory of Deployments, StatefulSets, DaemonSets, Pods, PDBs, affinity, taints/tolerations, PVs/PVCs, hostPath, hostNetwork, Rook/Ceph, and Longhorn. Local operator re-evaluates live API state before any mutation.</div>
       </div>
       <div style={{display: 'flex', gap: 8, alignItems: 'center'}}>
-        <span className={`status ${snapshot?.fresh && inv?.state === 'Observed' ? 'green' : inv?.state === 'Partial' ? 'amber' : 'gray'}`}>
-          {unavailable ? 'Unavailable' : !inv ? 'Not reported' : snapshot?.fresh ? `${inv.state} · Fresh` : `${inv.state} · Stale`}
+        <span className={`status ${unavailable ? 'gray' : snapshot?.fresh && snapshotComplete ? 'green' : inv?.state === 'Partial' || (snapshot?.fresh && inv?.state === 'Observed' && !snapshotComplete) ? 'amber' : 'gray'}`}>
+          {unavailable ? 'Unavailable' : inventoryStatus}
         </span>
       </div>
     </div>
@@ -41,6 +47,7 @@ export function ClusterWorkloadSafetyPanel({
       {unavailable && <div className="banner warning">Workload and storage inventory endpoint is temporarily unavailable.</div>}
       {!unavailable && !inv && <div className="banner info">No workload or storage inventory snapshot has been reported by the cluster agent yet. Ensure the cluster agent runs a build with read-only workload visibility enabled.</div>}
       {inv && inv.state !== 'Observed' && <div className="banner warning">Workload inventory state is <strong>{inv.state}</strong>{inv.reasonCode ? ` (${inv.reasonCode})` : ''}. Missing Kubernetes read permissions or unavailable resources are never fabricated.</div>}
+      {inv?.state === 'Observed' && !snapshotComplete && <div className="banner warning">This inventory predates or lacks a shared resource-version snapshot across required resources. Treat its completeness as unknown; refresh the agent report before using it for planning.</div>}
 
       {inv && sum && <>
         <div className="metrics-grid" style={{marginBottom: 16}}>

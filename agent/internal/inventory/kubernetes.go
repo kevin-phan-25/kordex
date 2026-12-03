@@ -49,6 +49,8 @@ func (c Collector) ClusterUID(ctx context.Context) (string, error) {
 	return string(ns.UID), nil
 }
 func (c Collector) Collect(ctx context.Context) (protocol.Report, error) {
+	ctx, cancel := context.WithTimeout(ctx, workloadInventoryTimeout)
+	defer cancel()
 	report := protocol.Report{ObservedAt: time.Now().UTC(), Nodes: []protocol.Node{}}
 	uid, err := c.ClusterUID(ctx)
 	if err != nil {
@@ -62,59 +64,53 @@ func (c Collector) Collect(ctx context.Context) (protocol.Report, error) {
 	report.KubernetesVersion = version.GitVersion
 	capabilities := c.collectClusterCapabilities(ctx)
 	report.ClusterCapabilities = &capabilities
-	continuation := ""
-	rawNodes := []corev1.Node{}
-	for {
-		list, err := c.Client.CoreV1().Nodes().List(ctx, metav1.ListOptions{Limit: 500, Continue: continuation})
+	rawNodes, nodeResourceVersion, err := collectInventoryPages(ctx, func(ctx context.Context, options metav1.ListOptions) (inventoryListPage[corev1.Node], error) {
+		list, err := c.Client.CoreV1().Nodes().List(ctx, options)
 		if err != nil {
-			return report, err
+			return inventoryListPage[corev1.Node]{}, err
 		}
-		rawNodes = append(rawNodes, list.Items...)
-		for _, node := range list.Items {
-			info := node.Status.NodeInfo
-			osID, osVersion := ClassifyOSImage(info.OSImage)
-			_, cp := node.Labels["node-role.kubernetes.io/control-plane"]
-			_, master := node.Labels["node-role.kubernetes.io/master"]
-			completeLabels := map[string]string{}
-			for key, value := range node.Labels {
-				completeLabels[key] = value
+		return inventoryListPage[corev1.Node]{Items: list.Items, Meta: list.ListMeta}, nil
+	}, protocol.MaxNodes, "")
+	if err != nil {
+		return report, fmt.Errorf("node inventory pagination incomplete; refusing to publish a partial cluster report: %w", err)
+	}
+	for _, node := range rawNodes {
+		info := node.Status.NodeInfo
+		osID, osVersion := ClassifyOSImage(info.OSImage)
+		_, cp := node.Labels["node-role.kubernetes.io/control-plane"]
+		_, master := node.Labels["node-role.kubernetes.io/master"]
+		completeLabels := map[string]string{}
+		for key, value := range node.Labels {
+			completeLabels[key] = value
+		}
+		if !protocol.ValidNodeLabels(completeLabels) {
+			return report, fmt.Errorf("node labels exceed supported evidence bounds")
+		}
+		item := protocol.Node{Labels: completeLabels, UID: string(node.UID), Name: node.Name, OSImage: info.OSImage, OSID: osID, OSVersion: osVersion, OperatingSystem: info.OperatingSystem, KernelVersion: info.KernelVersion, KubeletVersion: info.KubeletVersion, Architecture: info.Architecture, ContainerRuntime: info.ContainerRuntimeVersion, ProviderID: node.Spec.ProviderID, InternalIP: nodeAddress(node.Status.Addresses, corev1.NodeInternalIP), ExternalIP: nodeAddress(node.Status.Addresses, corev1.NodeExternalIP), CreatedAt: node.CreationTimestamp.Time.UTC(), Capacity: resourceMap(node.Status.Capacity), Allocatable: resourceMap(node.Status.Allocatable), Unschedulable: node.Spec.Unschedulable, ControlPlane: cp || master, Zone: node.Labels["topology.kubernetes.io/zone"], Taints: make([]protocol.NodeTaint, 0, len(node.Spec.Taints)), Conditions: make([]protocol.NodeCondition, 0, len(node.Status.Conditions))}
+		for _, taint := range node.Spec.Taints {
+			item.Taints = append(item.Taints, protocol.NodeTaint{Key: taint.Key, Value: taint.Value, Effect: string(taint.Effect)})
+		}
+		for _, condition := range node.Status.Conditions {
+			item.Conditions = append(item.Conditions, protocol.NodeCondition{Type: string(condition.Type), Status: string(condition.Status), Reason: condition.Reason, LastTransitionTime: condition.LastTransitionTime.Time.UTC()})
+		}
+		sort.Slice(item.Taints, func(i, j int) bool {
+			if item.Taints[i].Key != item.Taints[j].Key {
+				return item.Taints[i].Key < item.Taints[j].Key
 			}
-			if !protocol.ValidNodeLabels(completeLabels) {
-				return report, fmt.Errorf("node labels exceed supported evidence bounds")
+			if item.Taints[i].Value != item.Taints[j].Value {
+				return item.Taints[i].Value < item.Taints[j].Value
 			}
-			item := protocol.Node{Labels: completeLabels, UID: string(node.UID), Name: node.Name, OSImage: info.OSImage, OSID: osID, OSVersion: osVersion, OperatingSystem: info.OperatingSystem, KernelVersion: info.KernelVersion, KubeletVersion: info.KubeletVersion, Architecture: info.Architecture, ContainerRuntime: info.ContainerRuntimeVersion, ProviderID: node.Spec.ProviderID, InternalIP: nodeAddress(node.Status.Addresses, corev1.NodeInternalIP), ExternalIP: nodeAddress(node.Status.Addresses, corev1.NodeExternalIP), CreatedAt: node.CreationTimestamp.Time.UTC(), Capacity: resourceMap(node.Status.Capacity), Allocatable: resourceMap(node.Status.Allocatable), Unschedulable: node.Spec.Unschedulable, ControlPlane: cp || master, Zone: node.Labels["topology.kubernetes.io/zone"], Taints: make([]protocol.NodeTaint, 0, len(node.Spec.Taints)), Conditions: make([]protocol.NodeCondition, 0, len(node.Status.Conditions))}
-			for _, taint := range node.Spec.Taints {
-				item.Taints = append(item.Taints, protocol.NodeTaint{Key: taint.Key, Value: taint.Value, Effect: string(taint.Effect)})
-			}
-			for _, condition := range node.Status.Conditions {
-				item.Conditions = append(item.Conditions, protocol.NodeCondition{Type: string(condition.Type), Status: string(condition.Status), Reason: condition.Reason, LastTransitionTime: condition.LastTransitionTime.Time.UTC()})
-			}
-			sort.Slice(item.Taints, func(i, j int) bool {
-				if item.Taints[i].Key != item.Taints[j].Key {
-					return item.Taints[i].Key < item.Taints[j].Key
-				}
-				if item.Taints[i].Value != item.Taints[j].Value {
-					return item.Taints[i].Value < item.Taints[j].Value
-				}
-				return item.Taints[i].Effect < item.Taints[j].Effect
-			})
-			sort.Slice(item.Conditions, func(i, j int) bool { return item.Conditions[i].Type < item.Conditions[j].Type })
-			discovery := lifecycle.DiscoverKubernetes(info.KubeletVersion, info.ContainerRuntimeVersion, node.Spec.ProviderID, completeLabels, cp || master)
-			item.Lifecycle = &discovery
-			for _, condition := range node.Status.Conditions {
-				if condition.Type == corev1.NodeReady {
-					item.Ready = condition.Status == corev1.ConditionTrue
-				}
-			}
-			report.Nodes = append(report.Nodes, item)
-			if len(report.Nodes) > protocol.MaxNodes {
-				return report, fmt.Errorf("cluster exceeds supported inventory bound")
+			return item.Taints[i].Effect < item.Taints[j].Effect
+		})
+		sort.Slice(item.Conditions, func(i, j int) bool { return item.Conditions[i].Type < item.Conditions[j].Type })
+		discovery := lifecycle.DiscoverKubernetes(info.KubeletVersion, info.ContainerRuntimeVersion, node.Spec.ProviderID, completeLabels, cp || master)
+		item.Lifecycle = &discovery
+		for _, condition := range node.Status.Conditions {
+			if condition.Type == corev1.NodeReady {
+				item.Ready = condition.Status == corev1.ConditionTrue
 			}
 		}
-		continuation = list.Continue
-		if continuation == "" {
-			break
-		}
+		report.Nodes = append(report.Nodes, item)
 	}
 	if c.PolicyReader != nil {
 		catalog, err := c.collectPolicyCatalog(ctx)
@@ -142,7 +138,7 @@ func (c Collector) Collect(ctx context.Context) (protocol.Report, error) {
 			report.PolicyCatalog = catalog
 		}
 	}
-	wl := c.collectWorkloadInventory(ctx, rawNodes)
+	wl := c.collectWorkloadInventory(ctx, rawNodes, nodeResourceVersion)
 	report.WorkloadInventory = &wl
 	return report, nil
 }

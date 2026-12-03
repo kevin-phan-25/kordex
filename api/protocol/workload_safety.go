@@ -7,12 +7,14 @@ import (
 )
 
 const (
-	MaxWorkloadInventoryWorkloads = 512
-	MaxWorkloadInventoryPDBs      = 256
-	MaxWorkloadInventoryPVs       = 256
-	MaxWorkloadInventoryPVCs      = 512
-	MaxWorkloadInventoryNodePods  = 256
-	MaxWorkloadInventoryBlockers  = 128
+	MaxWorkloadInventoryWorkloads        = 512
+	MaxWorkloadInventoryPDBs             = 256
+	MaxWorkloadInventoryPVs              = 256
+	MaxWorkloadInventoryPVCs             = 512
+	MaxWorkloadInventoryNodePods         = 256
+	MaxWorkloadInventoryBlockers         = 128
+	MaxWorkloadInventoryResourceVersions = 12
+	MaxWorkloadInventoryStorageItems     = 256
 )
 
 // ClusterWorkloadInventory carries bounded, agent-observed read-only workload,
@@ -23,6 +25,7 @@ type ClusterWorkloadInventory struct {
 	ObservedAt             time.Time                       `json:"observedAt"`
 	State                  string                          `json:"state"` // Observed | Partial | Unknown
 	ReasonCode             string                          `json:"reasonCode,omitempty"`
+	ResourceVersions       map[string]string               `json:"resourceVersions,omitempty"`
 	Summary                WorkloadInventorySummary        `json:"summary"`
 	StorageSystems         ClusterStorageSystems           `json:"storageSystems"`
 	Workloads              []WorkloadControllerEvidence    `json:"workloads"`
@@ -181,6 +184,26 @@ func (w ClusterWorkloadInventory) Validate(now time.Time) error {
 		len(w.PersistentVolumeClaims) > MaxWorkloadInventoryPVCs ||
 		len(w.Nodes) > MaxNodes {
 		return fmt.Errorf("workload inventory exceeds supported bounds")
+	}
+	if len(w.ResourceVersions) > MaxWorkloadInventoryResourceVersions {
+		return fmt.Errorf("workload inventory contains too many resource versions")
+	}
+	if len(w.StorageSystems.RookCeph.Resources) > MaxWorkloadInventoryStorageItems ||
+		len(w.StorageSystems.RookCeph.Pods) > MaxWorkloadInventoryStorageItems ||
+		len(w.StorageSystems.Longhorn.Resources) > MaxWorkloadInventoryStorageItems ||
+		len(w.StorageSystems.Longhorn.Pods) > MaxWorkloadInventoryStorageItems {
+		return fmt.Errorf("workload inventory storage evidence exceeds supported bounds")
+	}
+	snapshotVersion := ""
+	for resource, version := range w.ResourceVersions {
+		if !slices.Contains([]string{"nodes", "pods", "deployments", "replicaSets", "statefulSets", "daemonSets", "podDisruptionBudgets", "persistentVolumes", "persistentVolumeClaims", "rookCephClusters", "longhornVolumes", "longhornNodes"}, resource) || version == "0" || !validEvidenceText(version, 128) {
+			return fmt.Errorf("invalid workload inventory resource version")
+		}
+		if snapshotVersion == "" {
+			snapshotVersion = version
+		} else if version != snapshotVersion {
+			return fmt.Errorf("workload inventory resource versions do not share one snapshot")
+		}
 	}
 	for _, sys := range []StorageSystemEvidence{w.StorageSystems.RookCeph, w.StorageSystems.Longhorn} {
 		if !slices.Contains([]string{"Observed", "NotInstalled", "Unknown"}, sys.State) || !validEvidenceText(sys.System, 64) {

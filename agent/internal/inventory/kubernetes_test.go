@@ -28,6 +28,7 @@ import (
 func TestInventoryIncludesRecoverySignals(t *testing.T) {
 	created := metav1.NewTime(time.Now().Add(-time.Hour))
 	kube := fake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}}, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node1", UID: "node-uid", CreationTimestamp: created, Labels: map[string]string{"node-role.kubernetes.io/control-plane": "", "topology.kubernetes.io/zone": "zone1", "cloud.google.com/gke-nodepool": "ubuntu-pool"}}, Spec: corev1.NodeSpec{ProviderID: "gce://project/zone/node1", Unschedulable: true, Taints: []corev1.Taint{{Key: "dedicated", Value: "control-plane", Effect: corev1.TaintEffectNoSchedule}}}, Status: corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{OperatingSystem: "linux", OSImage: "Ubuntu 24.04.5 LTS", KernelVersion: "6.1", KubeletVersion: "v1.35.0", Architecture: "amd64", ContainerRuntimeVersion: "containerd://2"}, Capacity: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourcePods: resource.MustParse("110")}, Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3900m"), corev1.ResourcePods: resource.MustParse("110")}, Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.1"}, {Type: corev1.NodeExternalIP, Address: "34.1.2.3"}}, Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue, Reason: "KubeletReady", LastTransitionTime: created}}}})
+	addNodeResourceVersionReactor(t, kube, "100")
 	report, err := (Collector{Client: kube}).Collect(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -63,6 +64,7 @@ func TestCollectorKeepsUnknownOSAndNotReadyNodeExplicit(t *testing.T) {
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}},
 		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker-unknown", UID: "worker-uid"}, Status: corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{OSImage: "Unrecognized node image"}, Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse, Reason: "KubeletNotReady"}}}},
 	)
+	addNodeResourceVersionReactor(t, kube, "100")
 	report, err := (Collector{Client: kube}).Collect(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -73,6 +75,36 @@ func TestCollectorKeepsUnknownOSAndNotReadyNodeExplicit(t *testing.T) {
 	node := report.Nodes[0]
 	if node.Ready || node.OSID != "unknown" || node.OSVersion != "" || node.UID != "worker-uid" || node.Name != "worker-unknown" || node.ProviderID != "" || node.InternalIP != "" || node.Labels == nil || len(node.Labels) != 0 {
 		t.Fatalf("missing metadata was not represented safely: %+v", node)
+	}
+}
+
+func TestCollectorFollowsPaginatedNodeInventory(t *testing.T) {
+	kube := fake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}})
+	var continuations []string
+	kube.PrependReactor("list", "nodes", func(action ktesting.Action) (bool, runtime.Object, error) {
+		options := action.(interface{ GetListOptions() metav1.ListOptions }).GetListOptions()
+		continuations = append(continuations, options.Continue)
+		list := &corev1.NodeList{ListMeta: metav1.ListMeta{ResourceVersion: "200"}}
+		switch options.Continue {
+		case "":
+			list.ListMeta.Continue = "page-2"
+			list.Items = []corev1.Node{{ObjectMeta: metav1.ObjectMeta{Name: "node-1", UID: "uid-1"}}}
+		case "page-2":
+			list.Items = []corev1.Node{{ObjectMeta: metav1.ObjectMeta{Name: "node-2", UID: "uid-2"}}}
+		default:
+			return true, nil, fmt.Errorf("unexpected node continuation %q", options.Continue)
+		}
+		return true, list, nil
+	})
+	report, err := (Collector{Client: kube}).Collect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Nodes) != 2 {
+		t.Fatalf("node inventory omitted a continuation page: got %d node(s)", len(report.Nodes))
+	}
+	if !slices.Equal(continuations, []string{"", "page-2"}) {
+		t.Fatalf("node continuation pages were not followed: %v", continuations)
 	}
 }
 
@@ -220,6 +252,7 @@ func TestInventoryRelaysFreshOperatorCapabilities(t *testing.T) {
 		"operations.kordex.local/node-maintenance": "true", "operations.kordex.local/host-upgrades": "true", "operations.kordex.local/gke-node-pool-upgrade": "false",
 	}}, Spec: coordinationv1.LeaseSpec{HolderIdentity: &holder, LeaseDurationSeconds: &duration, RenewTime: &now}}
 	kube := fake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}}, lease)
+	addNodeResourceVersionReactor(t, kube, "100")
 	policies := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{MaintenancePoliciesGVR: "MaintenancePolicyList"})
 	report, err := (Collector{Client: kube, OperatorLease: kube.CoordinationV1().Leases("kordex-system"), PolicyReader: policies.Resource(MaintenancePoliciesGVR).Namespace("kordex-system")}).Collect(context.Background())
 	if err != nil {
@@ -240,6 +273,7 @@ func TestInventoryDoesNotTrustMalformedOperatorCapabilityLease(t *testing.T) {
 			now := metav1.NewMicroTime(time.Now().UTC())
 			lease := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: "kordex-operator-capabilities", Namespace: "kordex-system", Annotations: map[string]string{"operations.kordex.local/host-upgrades": "true"}}, Spec: coordinationv1.LeaseSpec{HolderIdentity: &test.holder, LeaseDurationSeconds: &test.life, RenewTime: &now}}
 			kube := fake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}}, lease)
+			addNodeResourceVersionReactor(t, kube, "100")
 			policies := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{MaintenancePoliciesGVR: "MaintenancePolicyList"})
 			report, err := (Collector{Client: kube, OperatorLease: kube.CoordinationV1().Leases("kordex-system"), PolicyReader: policies.Resource(MaintenancePoliciesGVR).Namespace("kordex-system")}).Collect(context.Background())
 			if err != nil {
@@ -250,4 +284,20 @@ func TestInventoryDoesNotTrustMalformedOperatorCapabilityLease(t *testing.T) {
 			}
 		})
 	}
+}
+
+func addNodeResourceVersionReactor(t *testing.T, client *fake.Clientset, resourceVersion string) {
+	t.Helper()
+	client.PrependReactor("list", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+		object, err := client.Tracker().List(corev1.SchemeGroupVersion.WithResource("nodes"), corev1.SchemeGroupVersion.WithKind("Node"), "", metav1.ListOptions{})
+		if err != nil {
+			return true, nil, err
+		}
+		list, ok := object.(*corev1.NodeList)
+		if !ok {
+			return true, nil, fmt.Errorf("node tracker returned %T", object)
+		}
+		list.ResourceVersion = resourceVersion
+		return true, list, nil
+	})
 }

@@ -7,8 +7,10 @@ import (
 	"log/slog"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/getkin/kin-openapi/openapi3"
+	"kordex.local/api/protocol"
 	"kordex.local/control-plane/internal/store"
 )
 
@@ -21,7 +23,18 @@ type workloadContractRepo struct {
 }
 
 func (workloadContractRepo) ClusterWorkloadInventory(context.Context, string, string) (store.WorkloadInventorySnapshot, error) {
-	return store.WorkloadInventorySnapshot{Fresh: false}, nil
+	now := time.Now().UTC()
+	return store.WorkloadInventorySnapshot{Fresh: true, ObservedAt: &now, Inventory: &protocol.ClusterWorkloadInventory{
+		ObservedAt: now, State: "Observed", ResourceVersions: map[string]string{"pods": "123"},
+		Summary: protocol.WorkloadInventorySummary{},
+		StorageSystems: protocol.ClusterStorageSystems{
+			RookCeph: protocol.StorageSystemEvidence{System: "rook-ceph", State: "NotInstalled", Resources: []string{}, Pods: []string{}},
+			Longhorn: protocol.StorageSystemEvidence{System: "longhorn", State: "NotInstalled", Resources: []string{}, Pods: []string{}},
+		},
+		Workloads: []protocol.WorkloadControllerEvidence{}, PodDisruptionBudgets: []protocol.PDBEvidence{},
+		PersistentVolumes: []protocol.PersistentVolumeEvidence{}, PersistentVolumeClaims: []protocol.PersistentVolumeClaimEvidence{},
+		Nodes: []protocol.NodeSafetyEvidence{},
+	}}, nil
 }
 
 func TestClusterWorkloadInventoryContract(t *testing.T) {
