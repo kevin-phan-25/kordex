@@ -1,0 +1,6 @@
+apiVersion: v2
+name: kordex-replay-registry
+description: Portable HTTPS+PostgreSQL durable replay registry v1 service for Kordex M3
+type: application
+version: 0.1.0
+appVersion: 0.1.0

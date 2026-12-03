@@ -63,9 +63,14 @@ LOCK_BASENAME="$(basename -- "$LOCK_FILE_INPUT")"
 LOCK_PARENT="$(cd -- "$LOCK_PARENT_INPUT" && pwd -P)"
 LOCK_FILE="$LOCK_PARENT/$LOCK_BASENAME"
 LOCK_SIGNATURE="${LOCK_FILE}.sig"
+SUPPORTING_LOCK_FILE="${LOCK_FILE}.supporting.tsv"
+SUPPORTING_LOCK_SIGNATURE="${SUPPORTING_LOCK_FILE}.sig"
 require_outside_bundle_source "$LOCK_FILE" "image lock file"
 require_outside_bundle_source "$LOCK_SIGNATURE" "image lock signature"
+require_outside_bundle_source "$SUPPORTING_LOCK_FILE" "supporting image lock file"
+require_outside_bundle_source "$SUPPORTING_LOCK_SIGNATURE" "supporting image lock signature"
 [[ ! -L "$LOCK_FILE" && ! -L "$LOCK_SIGNATURE" ]] || { echo "image lock and signature cannot be symlinks" >&2; exit 2; }
+[[ ! -L "$SUPPORTING_LOCK_FILE" && ! -L "$SUPPORTING_LOCK_SIGNATURE" ]] || { echo "supporting image lock and signature cannot be symlinks" >&2; exit 2; }
 [[ -r "$KORDEX_RELEASE_PRIVATE_KEY" ]] || { echo "release private signing key is not readable" >&2; exit 2; }
 [[ -f "$TRUSTED_VERIFIER_INPUT" && -x "$TRUSTED_VERIFIER_INPUT" && ! -L "$TRUSTED_VERIFIER_INPUT" ]] || {
   echo "trusted bundle verifier must be an executable, regular file" >&2; exit 2;
@@ -115,12 +120,16 @@ python3 -I "$SNAPSHOT_HELPER" snapshot -- "$BUNDLE_INPUT" "$BUNDLE"
 python3 -I "$SNAPSHOT_HELPER" validate-staged -- "$BUNDLE"
 LOCK_TMP="$(mktemp "${LOCK_FILE}.tmp.XXXXXX")"
 SIGNATURE_TMP="$(mktemp "${LOCK_SIGNATURE}.tmp.XXXXXX")"
+SUPPORTING_LOCK_TMP=""
+SUPPORTING_SIGNATURE_TMP=""
 digest_file=""
 manifest_tags=()
 cleanup() {
   [[ -z "$digest_file" ]] || rm -f "$digest_file"
   rm -f "$LOCK_TMP"
   rm -f "$SIGNATURE_TMP"
+  [[ -z "$SUPPORTING_LOCK_TMP" ]] || rm -f "$SUPPORTING_LOCK_TMP"
+  [[ -z "$SUPPORTING_SIGNATURE_TMP" ]] || rm -f "$SUPPORTING_SIGNATURE_TMP"
   cleanup_staging_dir
   for manifest_tag in "${manifest_tags[@]}"; do
     "$ENGINE" manifest rm "$manifest_tag" >/dev/null 2>&1 || true
@@ -141,6 +150,31 @@ done < "$BUNDLE/images.txt"
 for required in control-plane agent operator dashboard ansible-ee postgres; do
   [[ -n "${seen_images[$required]:-}" ]] || { echo "required bundle image is missing: $required" >&2; exit 1; }
 done
+
+supporting_present=false
+if [[ -e "$BUNDLE/supporting-images.tsv" || -L "$BUNDLE/supporting-images.tsv" ]]; then
+  [[ -f "$BUNDLE/supporting-images.tsv" && ! -L "$BUNDLE/supporting-images.tsv" ]] || {
+    echo "supporting image inventory must be a regular file" >&2; exit 1;
+  }
+  mapfile -t supporting_rows < "$BUNDLE/supporting-images.tsv"
+  [[ "${#supporting_rows[@]}" -eq 1 ]] || { echo "supporting image inventory must contain exactly one trust-state row" >&2; exit 1; }
+  [[ "${supporting_rows[0]//$'\t'/}" != "${supporting_rows[0]}" ]] || {
+    echo "supporting image inventory row is malformed" >&2; exit 1;
+  }
+  IFS=$'\t' read -r support_name support_source support_relative support_archive_sha support_extra <<< "${supporting_rows[0]}"
+  support_tab_count="$(tr -cd '\t' < "$BUNDLE/supporting-images.tsv" | wc -c | tr -d '[:space:]')"
+  [[ "$support_tab_count" == 3 && "$support_name" == trust-state && -z "${support_extra:-}" \
+     && "$support_source" =~ ^ghcr\.io/kevin-phan-25/kordex-trust-state@sha256:[a-f0-9]{64}$ \
+     && "$support_relative" == images/supporting/trust-state/trust-state.oci.tar \
+     && "$support_archive_sha" =~ ^[a-f0-9]{64}$ ]] || {
+    echo "supporting image inventory has an invalid trust-state binding" >&2; exit 1;
+  }
+  support_archive="$BUNDLE/$support_relative"
+  [[ -f "$support_archive" && ! -L "$support_archive" ]] || { echo "supporting trust-state OCI archive is missing or unsafe" >&2; exit 1; }
+  actual_support_archive_sha="$(sha256sum -- "$support_archive" | awk '{print $1}')"
+  [[ "$actual_support_archive_sha" == "$support_archive_sha" ]] || { echo "supporting trust-state OCI archive checksum mismatch" >&2; exit 1; }
+  supporting_present=true
+fi
 
 while IFS=$'\t' read -r name source; do
   [[ -n "$name" && -n "$source" ]] || continue
@@ -165,11 +199,41 @@ while IFS=$'\t' read -r name source; do
   [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "registry did not return a valid digest for $target" >&2; exit 1; }
   printf '%s\t%s@%s\n' "$name" "${target%:*}" "$digest" | tee -a "$LOCK_TMP"
 done < "$BUNDLE/images.txt"
+if [[ "$supporting_present" == true ]]; then
+  support_image_digest="${support_source##*@sha256:}"
+  support_tag="offline-${support_image_digest:0:16}"
+  support_target="$REGISTRY/kordex/trust-state:$support_tag"
+  support_manifest="localhost/kordex-mirror/trust-state:${support_tag}-$$"
+  manifest_tags+=("$support_manifest")
+  "$ENGINE" manifest create --all "$support_manifest" "oci-archive:$support_archive"
+  digest_file="$(mktemp)"
+  "$ENGINE" manifest push --all --digestfile "$digest_file" \
+    --tls-verify="$REGISTRY_TLS_VERIFY" "$support_manifest" "docker://$support_target"
+  support_mirror_digest="$(tr -d '\r\n' < "$digest_file")"
+  rm -f "$digest_file"
+  digest_file=""
+  [[ "$support_mirror_digest" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "registry did not return a valid digest for supporting trust-state image" >&2; exit 1; }
+  SUPPORTING_LOCK_TMP="$(mktemp "${SUPPORTING_LOCK_FILE}.tmp.XXXXXX")"
+  SUPPORTING_SIGNATURE_TMP="$(mktemp "${SUPPORTING_LOCK_SIGNATURE}.tmp.XXXXXX")"
+  printf 'trust-state\t%s@%s\n' "${support_target%:*}" "$support_mirror_digest" > "$SUPPORTING_LOCK_TMP"
+fi
 openssl pkeyutl -sign -rawin -inkey "$KORDEX_RELEASE_PRIVATE_KEY" -in "$LOCK_TMP" -out "$SIGNATURE_TMP"
 chmod 0444 "$SIGNATURE_TMP"
+if [[ "$supporting_present" == true ]]; then
+  openssl pkeyutl -sign -rawin -inkey "$KORDEX_RELEASE_PRIVATE_KEY" \
+    -in "$SUPPORTING_LOCK_TMP" -out "$SUPPORTING_SIGNATURE_TMP"
+  chmod 0444 "$SUPPORTING_SIGNATURE_TMP"
+fi
 mv "$SIGNATURE_TMP" "$LOCK_SIGNATURE"
 mv "$LOCK_TMP" "$LOCK_FILE"
+if [[ "$supporting_present" == true ]]; then
+  mv "$SUPPORTING_SIGNATURE_TMP" "$SUPPORTING_LOCK_SIGNATURE"
+  mv "$SUPPORTING_LOCK_TMP" "$SUPPORTING_LOCK_FILE"
+fi
 cleanup_staging_dir
 trap - EXIT
 
 echo "Push complete. Signed registry digest lock written to $LOCK_FILE and $LOCK_SIGNATURE"
+if [[ "$supporting_present" == true ]]; then
+  echo "Supporting trust-state image mirrored separately; signed lock written to $SUPPORTING_LOCK_FILE and $SUPPORTING_LOCK_SIGNATURE"
+fi

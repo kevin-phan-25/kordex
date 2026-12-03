@@ -12,8 +12,8 @@ trap 'rm -f "$args_file"' EXIT
 
 validate_digest_reference() {
   local value="$1" name="$2"
-  [[ "$value" =~ ^[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[a-f0-9]{64}$ ]] || {
-    echo "$name must be a repository-qualified sha256-pinned OCI reference" >&2
+  [[ "$value" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?(/[a-z0-9]+([._-][a-z0-9]+)*)+@sha256:[a-f0-9]{64}$ ]] || {
+    echo "$name must be a repository-qualified tagless OCI reference pinned by 64 lowercase sha256 hex characters" >&2
     exit 2
   }
 }
@@ -24,14 +24,16 @@ case "$component" in
     printf 'KORDEX_EE_BASE=%s\n' "$KORDEX_ANSIBLE_EE_BASE" > "$args_file"
     printf 'KORDEX_DEBIAN_PLAYBOOK_SHA256=%s\n' "$(sha256sum integrations/ansible-ee/upgrade-debian.yml | awk '{print $1}')" >> "$args_file"
     printf 'KORDEX_RHEL_PLAYBOOK_SHA256=%s\n' "$(sha256sum integrations/ansible-ee/upgrade-rhel.yml | awk '{print $1}')" >> "$args_file"
-    printf 'KORDEX_COLLECTIONS_SHA256=%s\nKORDEX_ACTION_MARKER_VERSION=1\n' \
+    printf 'KORDEX_COLLECTIONS_SHA256=%s\n' \
       "$(sha256sum integrations/ansible-ee/collections.lock | awk '{print $1}')" >> "$args_file"
+    printf 'KORDEX_REQUIREMENTS_SHA256=%s\nKORDEX_ACTION_MARKER_VERSION=1\n' \
+      "$(sha256sum integrations/ansible-ee/requirements.lock | awk '{print $1}')" >> "$args_file"
     ;;
   postgres)
     validate_digest_reference "${KORDEX_POSTGRES_BASE:-}" KORDEX_POSTGRES_BASE
     printf 'KORDEX_POSTGRES_BASE=%s\n' "$KORDEX_POSTGRES_BASE" > "$args_file"
     ;;
-  control-plane|agent|operator|dashboard|agent-relay|trust-state)
+  control-plane|agent|operator|dashboard|agent-relay|trust-state|replay-registry)
     : > "$args_file"
     ;;
   *)

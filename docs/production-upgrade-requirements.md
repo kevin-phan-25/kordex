@@ -39,6 +39,22 @@ trust, backend, independent approval, GCP operation, or host execution was
 provided; all 22 real-host rows remain NOT RUN and UPG-12/UPG-18 remain
 incomplete.
 
+Recovery witness integrity increment — 2026-12-01 (partial UPG-12/UPG-18):
+trust-state serving now requires a root-pinned HTTPS witness client, rejects
+malformed or replayed checkpoint advancement, and reconciles authority history
+forward-only against the witness head. The PostgreSQL integration path now uses
+three distinct PostgreSQL clusters and covers committed witness state after a
+lost acknowledgment, fixture reconstruction, and stale authority-database
+restore detection. The complete `make test` target passed with all three test
+database URLs set; the trust-state `-race` integration and `go vet` also passed.
+This does not provide a production non-rollback witness: an ordinary third
+PostgreSQL database can itself be restored, no independently administered
+witness service is deployed. The current implementation candidate separates
+authority signing into a restricted mTLS signer process; no production signer,
+key custody, independently retained signing audit, or signer deployment has
+been configured or independently reviewed. UPG-12/UPG-18 remain incomplete; no customer trust,
+production acceptance, or M3 scenario row is established.
+
 This document is the single source of truth for capability and qualification
 status. Roadmap phases describe implementation history, not release support.
 **No upgrade executor is production-qualified. Both execution gates default off.**

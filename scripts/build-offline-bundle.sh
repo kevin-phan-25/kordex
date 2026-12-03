@@ -49,9 +49,12 @@ HELM_BIN="${KORDEX_HELM_BIN:-$(command -v helm || true)}"
 : "${KORDEX_NODE_BASE:?set digest-pinned Node build image}"
 : "${KORDEX_NODE_RUNTIME_BASE:?set digest-pinned Node runtime image}"
 : "${KORDEX_POSTGRES_BASE:?set digest-pinned PostgreSQL image}"
+: "${KORDEX_TRUST_STATE_RELEASE_EVIDENCE_DIR:?set the downloaded trust-state supporting-image release evidence directory}"
+: "${KORDEX_SIGSTORE_TRUSTED_ROOT:?set independently delivered Sigstore trusted-root material}"
+: "${KORDEX_SIGSTORE_TRUSTED_ROOT_SHA256:?set the independently approved Sigstore trusted-root SHA-256}"
 for base in KORDEX_ANSIBLE_EE_BASE KORDEX_GO_BUILDER_BASE KORDEX_RUNTIME_BASE KORDEX_NODE_BASE KORDEX_NODE_RUNTIME_BASE KORDEX_POSTGRES_BASE; do
   value="${!base}"
-  if [[ ! "$value" =~ ^[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9._/-]+@sha256:[a-f0-9]{64}$ ]]; then
+  if [[ ! "$value" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?(/[a-z0-9]+([._-][a-z0-9]+)*)+@sha256:[a-f0-9]{64}$ ]]; then
     echo "$base must be a repository-qualified OCI reference pinned by sha256 digest" >&2
     exit 2
   fi
@@ -226,6 +229,32 @@ POSTGRES_TAG="localhost/kordex/postgres:17-alpine"
 save_image_manifest "$POSTGRES_TAG" "$OUT/images/postgres-17-alpine.oci.tar"
 printf 'postgres\t%s\n' "$POSTGRES_TAG" >> "$OUT/images.txt"
 
+# trust-state is a separately verified supporting deployable and does not enter
+# images.txt or the frozen six-image M3 qualification lock.
+mkdir -p "$OUT/images/supporting"
+python3 -I "$ROOT/scripts/prepare_offline_supporting_image.py" \
+  --evidence-dir "$KORDEX_TRUST_STATE_RELEASE_EVIDENCE_DIR" \
+  --trusted-root "$KORDEX_SIGSTORE_TRUSTED_ROOT" \
+  --trusted-root-sha256 "$KORDEX_SIGSTORE_TRUSTED_ROOT_SHA256" \
+  --output-dir "$OUT/images/supporting/trust-state"
+python3 - "$OUT/images/supporting/trust-state/verification.json" "$OUT/supporting-images.tsv" <<'PY'
+import json
+import re
+import sys
+from pathlib import Path
+
+report_path, output_path = map(Path, sys.argv[1:])
+report = json.loads(report_path.read_text(encoding="utf-8"))
+if (report.get("kind") != "kordex-offline-supporting-image-verification"
+        or report.get("status") != "PASS" or report.get("component") != "trust-state"
+        or not re.fullmatch(r"ghcr\.io/kevin-phan-25/kordex-trust-state@sha256:[a-f0-9]{64}", report.get("imageReference", ""))
+        or not re.fullmatch(r"[a-f0-9]{64}", report.get("ociArchiveSha256", ""))):
+    raise SystemExit("supporting trust-state verification result is incomplete")
+output_path.write_text(
+    "trust-state\t" + report["imageReference"] + "\timages/supporting/trust-state/trust-state.oci.tar\t"
+    + report["ociArchiveSha256"] + "\n", encoding="ascii")
+PY
+
 for chart in "$ROOT"/deployments/helm/kordex-*; do
   "$HELM_BIN" package "$chart" --destination "$OUT/charts"
 done
@@ -276,7 +305,7 @@ cp "$ROOT/scripts/build-offline-bundle.sh" "$ROOT/scripts/acquire-offline-tools.
   "$ROOT/scripts/verify-offline-tools-lock.sh" \
   "$ROOT/scripts/sign-offline-bundle.sh" "$ROOT/scripts/verify-offline-bundle.sh" \
   "$ROOT/scripts/verify-offline-checksums.sh" "$ROOT/scripts/check-offline-manifest.sh" \
-  "$ROOT/scripts/snapshot_offline_bundle.py" "$OUT/scripts/"
+  "$ROOT/scripts/snapshot_offline_bundle.py" "$ROOT/scripts/prepare_offline_supporting_image.py" "$OUT/scripts/"
 cp -a "$ROOT/docs/air-gapped-deployment.md" "$ROOT/docs/architecture.md" "$ROOT/docs/security.md" \
   "$ROOT/docs/production-upgrade-requirements.md" "$ROOT/docs/kustomize-hub.md" "$OUT/docs/"
 cp "$ROOT/tests/integration/self_managed_upgrade_smoke.py" \
@@ -302,7 +331,7 @@ done < "$OUT/images.txt"
 
 (
   cd "$OUT"
-  manifest_paths=(images bin charts manifests ansible-ee docs helm-values scripts qualification README.md images.txt)
+  manifest_paths=(images bin charts manifests ansible-ee docs helm-values scripts qualification README.md images.txt supporting-images.tsv)
   [[ ! -d tools ]] || manifest_paths+=(tools)
   find "${manifest_paths[@]}" -type f -print0 \
     | sort -z | xargs -0 sha256sum > SHA256SUMS

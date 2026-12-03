@@ -33,6 +33,20 @@ spec:
             - "--listen=:8443"
             - "--probe-listen=:8081"
             - "--database-url-file=/var/run/kordex-trust-state/db/database-url"
+            - "--recovery-database-url-file=/var/run/kordex-trust-state/recovery-db/database-url"
+            - "--recovery-authority-binding-file=/var/run/kordex-trust-state/recovery-binding/binding.json"
+            - "--recovery-authority-binding-signature-file=/var/run/kordex-trust-state/recovery-binding/binding.sig"
+            - "--recovery-authority-public-key-file=/var/run/kordex-trust-state/recovery-authority-public/recovery-authority.pub.pem"
+            - "--recovery-signer-endpoint=https://kordex-recovery-signer:8444"
+            - "--recovery-signer-ca-file=/var/run/kordex-trust-state/recovery-signer-ca/ca.crt"
+            - "--recovery-signer-client-cert-file=/var/run/kordex-trust-state/recovery-signer-client/client.crt"
+            - "--recovery-signer-client-key-file=/var/run/kordex-trust-state/recovery-signer-client/client.key"
+            - "--recovery-witness-binding-file=/var/run/kordex-trust-state/recovery-witness-binding/binding.json"
+            - "--recovery-witness-binding-signature-file=/var/run/kordex-trust-state/recovery-witness-binding/binding.sig"
+            - "--recovery-witness-public-key-file=/var/run/kordex-trust-state/recovery-witness-public/witness.pub.pem"
+            - "--recovery-witness-ca-file=/var/run/kordex-trust-state/recovery-witness-ca/ca.pem"
+            - "--recovery-witness-client-cert-file=/var/run/kordex-trust-state/recovery-witness-client/client.crt"
+            - "--recovery-witness-client-key-file=/var/run/kordex-trust-state/recovery-witness-client/client.key"
             - "--customer-id=REPLACE_WITH_CUSTOMER_ID"
             - "--backend-identity=REPLACE_WITH_BACKEND_IDENTITY"
             - "--allowed-namespaces=kordex-prod-trust"
@@ -77,6 +91,33 @@ spec:
             - name: db-url
               mountPath: /var/run/kordex-trust-state/db
               readOnly: true
+            - name: recovery-db-url
+              mountPath: /var/run/kordex-trust-state/recovery-db
+              readOnly: true
+            - name: recovery-authority-public
+              mountPath: /var/run/kordex-trust-state/recovery-authority-public
+              readOnly: true
+            - name: recovery-signer-ca
+              mountPath: /var/run/kordex-trust-state/recovery-signer-ca
+              readOnly: true
+            - name: recovery-signer-client
+              mountPath: /var/run/kordex-trust-state/recovery-signer-client
+              readOnly: true
+            - name: recovery-authority-binding
+              mountPath: /var/run/kordex-trust-state/recovery-binding
+              readOnly: true
+            - name: recovery-witness-binding
+              mountPath: /var/run/kordex-trust-state/recovery-witness-binding
+              readOnly: true
+            - name: recovery-witness-public
+              mountPath: /var/run/kordex-trust-state/recovery-witness-public
+              readOnly: true
+            - name: recovery-witness-ca
+              mountPath: /var/run/kordex-trust-state/recovery-witness-ca
+              readOnly: true
+            - name: recovery-witness-client
+              mountPath: /var/run/kordex-trust-state/recovery-witness-client
+              readOnly: true
             - name: attestor-key
               mountPath: /var/run/kordex-trust-state/attestor
               readOnly: true
@@ -93,6 +134,42 @@ spec:
         - name: db-url
           secret:
             secretName: kordex-trust-state-db
+            defaultMode: 0440
+        - name: recovery-db-url
+          secret:
+            secretName: kordex-trust-state-recovery-db
+            defaultMode: 0440
+        - name: recovery-authority-public
+          configMap:
+            name: kordex-trust-state-recovery-authority-public
+            defaultMode: 0444
+        - name: recovery-signer-ca
+          configMap:
+            name: kordex-trust-state-recovery-signer-client-ca
+            defaultMode: 0444
+        - name: recovery-signer-client
+          secret:
+            secretName: kordex-trust-state-recovery-signer-client
+            defaultMode: 0440
+        - name: recovery-authority-binding
+          configMap:
+            name: kordex-trust-state-recovery-authority-binding
+            defaultMode: 0444
+        - name: recovery-witness-binding
+          configMap:
+            name: kordex-trust-state-recovery-witness-binding
+            defaultMode: 0444
+        - name: recovery-witness-public
+          configMap:
+            name: kordex-trust-state-recovery-witness-public
+            defaultMode: 0444
+        - name: recovery-witness-ca
+          configMap:
+            name: kordex-trust-state-recovery-witness-ca
+            defaultMode: 0444
+        - name: recovery-witness-client
+          secret:
+            secretName: kordex-trust-state-recovery-witness-client
             defaultMode: 0440
         - name: attestor-key
           secret:

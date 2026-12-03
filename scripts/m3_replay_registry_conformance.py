@@ -149,17 +149,35 @@ def run_conformance(adapter) -> dict:
              "acceptance commit was not durably recoverable after lost acknowledgement")
     retry = adapter.accept(accept)
     _require(adapter.verify_receipt("accept-run", retry) is True
+             and retry.get("claim") == "already-accepted"
+             and retry.get("sequence") == accept_winner.get("sequence")
+             and retry.get("manifestSha256") == accept["manifestSha256"]
+             and retry.get("reviewSha256") == accept["reviewSha256"]
              and retry.get("runId") == run_id and retry.get("runNonce") == nonce,
-             "exact acceptance retry did not return authenticated idempotent state")
+             "exact acceptance retry did not return authenticated idempotent state bound to original evidence")
 
-    changed_accept = dict(accept, challenge=secrets.token_hex(32), manifestSha256=hashlib.sha256(b"other").hexdigest())
-    changed_receipt = adapter.accept(changed_accept)
-    _require(adapter.verify_receipt("accept-run", changed_receipt) is True
-             and changed_receipt.get("claim") == "already-accepted",
-             "accepted run must not be accepted again under a changed challenge or package")
+    changed_manifest = dict(accept, challenge=secrets.token_hex(32), manifestSha256=hashlib.sha256(b"other-manifest").hexdigest())
+    changed_manifest_receipt = adapter.accept(changed_manifest)
+    _require(adapter.verify_receipt("accept-run", changed_manifest_receipt) is True
+             and changed_manifest_receipt.get("claim") in {"conflict", "rejected"},
+             "accepted run must reject a changed manifest digest (never return already-accepted or newly-accepted)")
+
+    changed_review = dict(accept, challenge=secrets.token_hex(32), reviewSha256=hashlib.sha256(b"other-review").hexdigest())
+    changed_review_receipt = adapter.accept(changed_review)
+    _require(adapter.verify_receipt("accept-run", changed_review_receipt) is True
+             and changed_review_receipt.get("claim") in {"conflict", "rejected"},
+             "accepted run must reject a changed review digest (never return already-accepted or newly-accepted)")
+
+    changed_reservation = dict(accept, challenge=secrets.token_hex(32), reservationSha256=hashlib.sha256(b"other-reservation").hexdigest())
+    changed_reservation_receipt = adapter.accept(changed_reservation)
+    _require(adapter.verify_receipt("accept-run", changed_reservation_receipt) is True
+             and changed_reservation_receipt.get("claim") in {"conflict", "rejected"},
+             "accepted run must reject a changed reservation digest")
+
     return {"protocolVersion": PROTOCOL_VERSION, "registryIdentity": identity["registryIdentity"],
             "endpoint": identity["endpoint"], "isolatedTestEndpoint": True,
             "tests": ["concurrent-reservation", "durability-after-restart", "run-nonce-uniqueness",
                       "concurrent-acceptance", "lost-ack-retry-reservation", "lost-ack-retry-acceptance",
-                      "changed-acceptance-replay"],
+                      "changed-acceptance-manifest-rejected", "changed-acceptance-review-rejected",
+                      "changed-acceptance-reservation-rejected"],
             "qualificationAccepted": False}

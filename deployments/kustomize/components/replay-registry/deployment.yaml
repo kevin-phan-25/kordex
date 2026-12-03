@@ -1,0 +1,171 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kordex-replay-registry
+  labels:
+    app.kubernetes.io/name: kordex-replay-registry
+    app.kubernetes.io/component: replay-registry
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kordex-replay-registry
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kordex-replay-registry
+        app.kubernetes.io/component: replay-registry
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: replay-registry
+          image: kordex/replay-registry:REPLACE_WITH_PINNED_DIGEST
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--listen=:8443"
+            - "--probe-listen=:8081"
+            - "--database-url-file=/var/run/kordex-replay-registry/db/database-url"
+            - "--customer-id=REPLACE_WITH_CUSTOMER_ID"
+            - "--registry-identity=REPLACE_WITH_REGISTRY_IDENTITY"
+            - "--namespace=production"
+            - "--signing-key-file=/var/run/kordex-replay-registry/signing/replay-registry.key.pem"
+            - "--checkpoint-authority-key-file=/var/run/kordex-replay-registry/checkpoint-key/replay-checkpoint-authority.key.pem"
+            - "--production-root-pub-file=/var/run/kordex-replay-registry/roots/qualification-root.pub.pem"
+            - "--recovery-witness-binding-file=/var/run/kordex-replay-registry/witness-binding/binding.json"
+            - "--recovery-witness-binding-signature-file=/var/run/kordex-replay-registry/witness-binding/binding.sig"
+            - "--recovery-witness-public-key-file=/var/run/kordex-replay-registry/witness-public/witness.pub.pem"
+            - "--recovery-witness-ca-file=/var/run/kordex-replay-registry/witness-ca/ca.pem"
+            - "--recovery-witness-client-cert-file=/var/run/kordex-replay-registry/witness-client/client.crt"
+            - "--recovery-witness-client-key-file=/var/run/kordex-replay-registry/witness-client/client.key"
+            - "--recovery-floor-file=/var/run/kordex-replay-registry/floors/recovery-floors.json"
+            - "--tls-cert-file=/var/run/kordex-replay-registry/tls/tls.crt"
+            - "--tls-key-file=/var/run/kordex-replay-registry/tls/tls.key"
+            - "--client-ca-file=/var/run/kordex-replay-registry/client-ca/ca.crt"
+            - "--allowed-client-subjects-json=[\"REPLACE_WITH_EXACT_CLIENT_SUBJECT\"]"
+            - "--authorization-policy-file=/var/run/kordex-replay-registry/authz/policy.json"
+            - "--allow-projected-secret-key"
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          ports:
+            - name: https
+              containerPort: 8443
+              protocol: TCP
+            - name: probe
+              containerPort: 8081
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: probe
+            periodSeconds: 10
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: probe
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: db-url
+              mountPath: /var/run/kordex-replay-registry/db
+              readOnly: true
+            - name: signing-key
+              mountPath: /var/run/kordex-replay-registry/signing
+              readOnly: true
+            - name: checkpoint-key
+              mountPath: /var/run/kordex-replay-registry/checkpoint-key
+              readOnly: true
+            - name: root-keys
+              mountPath: /var/run/kordex-replay-registry/roots
+              readOnly: true
+            - name: witness-binding
+              mountPath: /var/run/kordex-replay-registry/witness-binding
+              readOnly: true
+            - name: witness-public
+              mountPath: /var/run/kordex-replay-registry/witness-public
+              readOnly: true
+            - name: witness-ca
+              mountPath: /var/run/kordex-replay-registry/witness-ca
+              readOnly: true
+            - name: witness-client
+              mountPath: /var/run/kordex-replay-registry/witness-client
+              readOnly: true
+            - name: recovery-floors
+              mountPath: /var/run/kordex-replay-registry/floors
+              readOnly: true
+            - name: authz-policy
+              mountPath: /var/run/kordex-replay-registry/authz
+              readOnly: true
+            - name: server-tls
+              mountPath: /var/run/kordex-replay-registry/tls
+              readOnly: true
+            - name: client-ca
+              mountPath: /var/run/kordex-replay-registry/client-ca
+              readOnly: true
+      volumes:
+        - name: db-url
+          secret:
+            secretName: kordex-replay-registry-db
+            defaultMode: 0440
+        - name: signing-key
+          secret:
+            secretName: kordex-replay-registry-signing-key
+            defaultMode: 0440
+        - name: checkpoint-key
+          secret:
+            secretName: kordex-replay-registry-checkpoint-key
+            defaultMode: 0440
+        - name: root-keys
+          configMap:
+            name: kordex-replay-registry-roots
+            defaultMode: 0444
+        - name: witness-binding
+          configMap:
+            name: kordex-replay-registry-witness-binding
+            defaultMode: 0444
+        - name: witness-public
+          configMap:
+            name: kordex-replay-registry-witness-public
+            defaultMode: 0444
+        - name: witness-ca
+          configMap:
+            name: kordex-replay-registry-witness-ca
+            defaultMode: 0444
+        - name: witness-client
+          secret:
+            secretName: kordex-replay-registry-witness-client
+            defaultMode: 0440
+        - name: recovery-floors
+          configMap:
+            name: kordex-replay-registry-recovery-floors
+            defaultMode: 0444
+        - name: authz-policy
+          configMap:
+            name: REPLACE_WITH_REPLAY_REGISTRY_AUTHORIZATION_POLICY_CONFIGMAP
+          defaultMode: 0444
+        - name: server-tls
+          secret:
+            secretName: kordex-replay-registry-tls
+            defaultMode: 0440
+        - name: client-ca
+          secret:
+            secretName: kordex-replay-registry-client-ca
+            defaultMode: 0444

@@ -1,0 +1,10 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kordex-m3-replay-registry-adapter"
+version = "1.0.0"
+description = "Portable HTTPS client and conformance adapter for the Kordex M3 durable replay registry v1 service"
+requires-python = ">=3.11"
+dependencies = []

@@ -1,0 +1,302 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kordex.local/schemas/m3-host-inventory-v1.json",
+  "title": "Kordex M3 Provider-Neutral Host Qualification Inventory v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "inventoryId",
+    "environmentType",
+    "provisioningMode",
+    "disposable",
+    "cluster",
+    "connectivity",
+    "artifactSources",
+    "evidenceCollection",
+    "hosts"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1
+    },
+    "inventoryId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$"
+    },
+    "environmentType": {
+      "type": "string",
+      "enum": [
+        "bare-metal",
+        "on-premises-vm",
+        "proxmox",
+        "vmware",
+        "gcp",
+        "aws",
+        "azure",
+        "air-gapped"
+      ]
+    },
+    "provisioningMode": {
+      "type": "string",
+      "enum": [
+        "existing-hosts",
+        "disposable-lab"
+      ]
+    },
+    "disposable": {
+      "type": "boolean"
+    },
+    "cluster": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "clusterId",
+        "kubernetesDistribution",
+        "kubernetesVersion",
+        "controlPlaneEndpoint",
+        "podCidr",
+        "serviceCidr"
+      ],
+      "properties": {
+        "clusterId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$"
+        },
+        "kubernetesDistribution": {
+          "type": "string",
+          "enum": ["k3s", "kubeadm", "rke2", "openshift", "other"]
+        },
+        "kubernetesVersion": {
+          "type": "string",
+          "pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+([+-][A-Za-z0-9._-]+)?$"
+        },
+        "controlPlaneEndpoint": {
+          "type": "string",
+          "pattern": "^https://[^\\s@?#]+$"
+        },
+        "podCidr": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F:.]+/[0-9]{1,3}$"
+        },
+        "serviceCidr": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F:.]+/[0-9]{1,3}$"
+        }
+      }
+    },
+    "connectivity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "airGapped",
+        "requiresPublicInternet",
+        "privateRegistryEndpoint",
+        "packageMirrorEndpoints",
+        "dnsServers"
+      ],
+      "properties": {
+        "airGapped": { "type": "boolean" },
+        "requiresPublicInternet": { "type": "boolean", "const": false },
+        "privateRegistryEndpoint": {
+          "type": "string",
+          "pattern": "^https://[^\\s@?#]+$"
+        },
+        "packageMirrorEndpoints": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "pattern": "^https?://[^\\s@?#]+$"
+          }
+        },
+        "dnsServers": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 64
+          }
+        },
+        "bastionHost": {
+          "type": ["string", "null"],
+          "maxLength": 255
+        }
+      }
+    },
+    "artifactSources": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ociRegistry",
+        "k3sVersion",
+        "osPackageMirrorUrl",
+        "digestPinned"
+      ],
+      "properties": {
+        "ociRegistry": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9.-]*(:[0-9]{1,5})?(/[a-z0-9._-]+)*$"
+        },
+        "k3sVersion": {
+          "type": "string",
+          "pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+\\+k3s[0-9]+$"
+        },
+        "osPackageMirrorUrl": {
+          "type": "string",
+          "pattern": "^https?://[^\\s@?#]+$"
+        },
+        "offlineBundlePath": {
+          "type": ["string", "null"],
+          "maxLength": 512
+        },
+        "digestPinned": {
+          "type": "boolean",
+          "const": true
+        }
+      }
+    },
+    "evidenceCollection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "outputDirectory",
+        "collectorIdentity",
+        "corroborationMode",
+        "trustStateEndpoint",
+        "replayRegistryEndpoint"
+      ],
+      "properties": {
+        "outputDirectory": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 512
+        },
+        "collectorIdentity": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@/-]{2,127}$"
+        },
+        "corroborationMode": {
+          "type": "string",
+          "enum": ["host-and-cluster", "external-audit", "provider-adapter"]
+        },
+        "trustStateEndpoint": {
+          "type": "string",
+          "pattern": "^https://[^\\s@?#]+$"
+        },
+        "replayRegistryEndpoint": {
+          "type": "string",
+          "pattern": "^https://[^\\s@?#]+$"
+        }
+      }
+    },
+    "providerMetadata": {
+      "type": ["object", "null"],
+      "description": "Optional isolated provider-adapter metadata. Portable qualification execution never requires this field."
+    },
+    "hosts": {
+      "type": "array",
+      "minItems": 3,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "hostId",
+          "hostname",
+          "clusterRole",
+          "maintenanceRole",
+          "site",
+          "operatingSystem",
+          "architecture",
+          "network",
+          "storage"
+        ],
+        "properties": {
+          "hostId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{2,127}$"
+          },
+          "hostname": {
+            "type": "string",
+            "pattern": "^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$"
+          },
+          "machineId": {
+            "type": ["string", "null"],
+            "pattern": "^[a-f0-9]{32}$"
+          },
+          "clusterRole": {
+            "type": "string",
+            "enum": ["control-plane", "worker"]
+          },
+          "maintenanceRole": {
+            "type": "string",
+            "enum": ["control-plane-pinned", "maintenance-target", "maintenance-peer"]
+          },
+          "site": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["siteId", "region", "availabilityZone", "failureDomain"],
+            "properties": {
+              "siteId": { "type": "string", "minLength": 1, "maxLength": 128 },
+              "region": { "type": "string", "minLength": 1, "maxLength": 128 },
+              "availabilityZone": { "type": "string", "minLength": 1, "maxLength": 128 },
+              "failureDomain": { "type": "string", "minLength": 1, "maxLength": 128 },
+              "rack": { "type": ["string", "null"], "maxLength": 128 }
+            }
+          },
+          "operatingSystem": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["family", "distribution", "exactVersion", "kernelVersion", "licenseVerification"],
+            "properties": {
+              "family": { "type": "string", "enum": ["debian", "rhel"] },
+              "distribution": { "type": "string", "minLength": 2, "maxLength": 128 },
+              "exactVersion": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+([.+-][A-Za-z0-9._-]+)?$" },
+              "kernelVersion": { "type": "string", "minLength": 3, "maxLength": 128 },
+              "licenseVerification": {
+                "type": "string",
+                "enum": ["debian-free", "rhel-subscription", "rhel-payg-eus", "rhel-disconnected-mirror"]
+              }
+            }
+          },
+          "architecture": {
+            "type": "string",
+            "enum": ["amd64", "arm64"]
+          },
+          "network": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["managementAddress", "sshPort", "sshUser", "hasPublicIp", "interfaceName"],
+            "properties": {
+              "managementAddress": { "type": "string", "minLength": 3, "maxLength": 128 },
+              "sshPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+              "sshUser": { "type": "string", "pattern": "^[a-z_][a-z0-9_-]{0,31}$" },
+              "hasPublicIp": { "type": "boolean" },
+              "interfaceName": { "type": "string", "minLength": 1, "maxLength": 64 }
+            }
+          },
+          "storage": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["rootDevice", "rootFilesystem", "dataVolumes", "snapshotCapable", "backupDomain"],
+            "properties": {
+              "rootDevice": { "type": "string", "minLength": 2, "maxLength": 128 },
+              "rootFilesystem": { "type": "string", "enum": ["ext4", "xfs", "btrfs", "zfs"] },
+              "dataVolumes": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1, "maxLength": 128 }
+              },
+              "snapshotCapable": { "type": "boolean" },
+              "backupDomain": { "type": "string", "minLength": 2, "maxLength": 128 }
+            }
+          },
+          "providerMetadata": {
+            "type": ["object", "null"]
+          }
+        }
+      }
+    }
+  }
+}

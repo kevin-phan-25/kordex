@@ -3,10 +3,46 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
 	"testing"
 
 	"github.com/getkin/kin-openapi/openapi3"
+	"kordex.local/control-plane/internal/store"
 )
+
+// workloadContractRepo supplies only the optional read-only workload
+// capability under test. The embedded FleetRepository is intentionally not
+// called by the bootstrap-authenticated request.
+type workloadContractRepo struct {
+	*fakeRepo
+	FleetRepository
+}
+
+func (workloadContractRepo) ClusterWorkloadInventory(context.Context, string, string) (store.WorkloadInventorySnapshot, error) {
+	return store.WorkloadInventorySnapshot{Fresh: false}, nil
+}
+
+func TestClusterWorkloadInventoryContract(t *testing.T) {
+	loader := openapi3.NewLoader()
+	doc, err := loader.LoadFromFile("../../../api/openapi/v1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := New(workloadContractRepo{fakeRepo: &fakeRepo{}}, token, "Kordex", slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	w := request(h, http.MethodGet, "/v1/organizations/80bd80f9-f097-4474-86f4-b80986fd5423/clusters/fe1c481b-9400-4c84-9e96-42e004ba4c09/workloads", "", token)
+	if w.Code != http.StatusOK {
+		t.Fatalf("workload inventory returned %d: %s", w.Code, w.Body.String())
+	}
+	var data any
+	if err = json.Unmarshal(w.Body.Bytes(), &data); err != nil {
+		t.Fatal(err)
+	}
+	if err = doc.Components.Schemas["WorkloadInventorySnapshot"].Value.VisitJSON(data); err != nil {
+		t.Fatalf("workload inventory response violates OpenAPI contract: %v", err)
+	}
+}
 
 func TestContractDocumentAndResponses(t *testing.T) {
 	loader := openapi3.NewLoader()

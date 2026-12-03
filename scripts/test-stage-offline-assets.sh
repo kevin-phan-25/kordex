@@ -43,7 +43,7 @@ cat > "$FIXTURE/scripts/seed_agent_identity_secret.py" <<'EOF_SEED'
 #!/usr/bin/env python3
 print('fixture only')
 EOF_SEED
-for file in Containerfile README.md build-ee.sh upgrade.py upgrade-debian.yml upgrade-rhel.yml upgrade_test.py collections.lock; do
+for file in Containerfile README.md build-ee.sh upgrade.py upgrade-debian.yml upgrade-rhel.yml upgrade_test.py collections.lock requirements.lock apk-packages-amd64.lock apk-packages-arm64.lock; do
   printf '%s\n' "$file" > "$FIXTURE/integrations/ansible-ee/$file"
 done
 printf 'compiled python bytecode\n' > "$FIXTURE/integrations/ansible-ee/__pycache__/upgrade.cpython.pyc"
@@ -117,7 +117,7 @@ bash "$ROOT/scripts/stage-offline-assets.sh" "$FIXTURE" "$OUT" 1.2.3
 grep -Fq 'newTag: "1.2.3"' "$OUT/manifests/kustomize/overlays/self-managed/kustomization.yaml"
 grep -Fq 'newTag: "1.2.3"' "$OUT/manifests/kustomize/overlays/gke-operator/kustomization.yaml"
 grep -Fq 'newTag: "1.2.3"' "$OUT/manifests/kustomize/hub/overlays/self-hosted/kustomization.yaml"
-for file in Containerfile README.md build-ee.sh upgrade.py upgrade-debian.yml upgrade-rhel.yml upgrade_test.py collections.lock; do
+for file in Containerfile README.md build-ee.sh upgrade.py upgrade-debian.yml upgrade-rhel.yml upgrade_test.py collections.lock requirements.lock apk-packages-amd64.lock apk-packages-arm64.lock; do
   [[ -f "$OUT/ansible-ee/$file" ]]
 done
 if find "$OUT/ansible-ee" -type f | grep -Eq '__pycache__|\.py[co]$'; then

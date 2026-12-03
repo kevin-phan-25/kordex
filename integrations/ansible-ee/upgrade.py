@@ -14,6 +14,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import yaml
+
 CATALOG_PATH = Path("/usr/share/kordex/catalog.json")
 PLAYBOOK_PATH = Path("/usr/share/kordex/upgrade-debian.yml")
 RHEL_PLAYBOOK_PATH = Path("/usr/share/kordex/upgrade-rhel.yml")
@@ -27,9 +29,13 @@ SUPPORTED_OS_RELEASES = {
     ("amzn", "2023", ""): "rhel",
 }
 COLLECTIONS_LOCK_PATH = Path("/usr/share/kordex/collections.lock")
-KEY_SOURCE = Path("/run/kordex/ssh/id_ed25519")
-KNOWN_HOSTS = Path("/run/kordex/known-hosts/known_hosts")
+# Keep projected credentials outside /run/kordex. The Job's writable work
+# volume is mounted at /var/run/kordex, which aliases /run/kordex on supported
+# Linux images and would otherwise shadow nested credential mounts.
+KEY_SOURCE = Path("/run/kordex-ssh/id_ed25519")
+KNOWN_HOSTS = Path("/run/kordex-known-hosts/known_hosts")
 RECEIPT_PREFIX = "KORDEX_EE_RECEIPT="
+DIAGNOSTIC_PREFIX = "KORDEX_EE_DIAGNOSTIC="
 
 
 def supported_os_release(identity: tuple[str, str, str], family: str | None) -> bool:
@@ -42,7 +48,7 @@ def supported_os_release(identity: tuple[str, str, str], family: str | None) -> 
 PACKET = re.compile(r"^[a-z0-9][a-z0-9+_.-]{0,127}(?::[a-z0-9][a-z0-9_-]{0,31})?$")
 VERSION = re.compile(r"^([0-9]+:)?[0-9][A-Za-z0-9.+:~_-]{0,127}$")
 RPM_EVR = re.compile(r"^([0-9]+:)?[0-9][A-Za-z0-9.+~_^]*-[A-Za-z0-9][A-Za-z0-9.+~_^.-]*$")
-IMAGE_DIGEST = re.compile(r"^[A-Za-z0-9.-]+(?::[0-9]+)?/[A-Za-z0-9._/-]+@sha256:[a-f0-9]{64}$")
+IMAGE_DIGEST = re.compile(r"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(?::[0-9]{1,5})?(/[a-z0-9]+([._-][a-z0-9]+)*)+@sha256:[a-f0-9]{64}$")
 MACHINE_ID = re.compile(r"^[0-9a-fA-F]{32}$")
 BOOT_ID = re.compile(r"^[0-9a-fA-F-]{36}$")
 KERNEL_VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+~^-]{0,127}$")
@@ -54,6 +60,82 @@ NODE_NAME = re.compile(r"^" + DNS_LABEL + r"(?:\." + DNS_LABEL + r")*$")
 def fail(message: str) -> None:
     print("KORDEX_EE_ERROR=" + message, flush=True)
     raise SystemExit(1)
+
+
+def trusted_task_names(playbook_path: Path) -> set[str]:
+    """Return task names from the already digest-verified fixed playbook."""
+    try:
+        play = yaml.safe_load(playbook_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return set()
+    names: set[str] = {"Gathering Facts"}
+
+    def collect(tasks: object) -> None:
+        if not isinstance(tasks, list):
+            return
+        for task in tasks:
+            if not isinstance(task, dict):
+                continue
+            name = task.get("name")
+            if isinstance(name, str) and 1 <= len(name) <= 160 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _./:(),'-]*", name):
+                names.add(name)
+            for key in ("block", "rescue", "always"):
+                collect(task.get(key))
+
+    if isinstance(play, list):
+        for entry in play:
+            if isinstance(entry, dict):
+                collect(entry.get("tasks"))
+    return names
+
+
+def sanitized_failure_diagnostic(output: str, playbook_path: Path, phase: str,
+                                 failure_code: str, exit_code: int,
+                                 now: datetime | None = None) -> dict:
+    """Extract bounded, non-secret task evidence; never retain Ansible output."""
+    names = trusted_task_names(playbook_path)
+    task_name = failed_trusted_task_name(output, names)
+    if not task_name and failure_code.startswith("SSH"):
+        task_name = "SSH connectivity"
+    safe_errors = {
+        "SSHHostKeyVerificationFailed": "SSH host key verification failed; raw output redacted",
+        "SSHAuthenticationFailed": "SSH public-key authentication failed; raw output redacted",
+        "SSHTransportUnavailable": "SSH transport failed; raw output redacted",
+        "PlaybookFailedAmbiguous": "Ansible task failed; raw output redacted",
+    }
+    if failure_code not in safe_errors:
+        failure_code = "PlaybookFailedAmbiguous"
+    stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    return {
+        "schemaVersion": 1,
+        "phase": phase,
+        "taskName": task_name,
+        "failureCode": failure_code,
+        "exitCode": max(1, min(255, int(exit_code))),
+        "sanitizedError": safe_errors[failure_code],
+        "timestamp": stamp.isoformat().replace("+00:00", "Z"),
+    }
+
+
+def failed_trusted_task_name(output: str, trusted_names: set[str]) -> str:
+    """Return the last allowlisted Ansible task with a failure marker."""
+    current = ""
+    failed = ""
+    for line in output.splitlines():
+        header = re.match(r"^TASK \[([^\]\r\n]{1,160})\]\s+\*+\s*$", line)
+        if header:
+            current = header.group(1) if header.group(1) in trusted_names else ""
+            continue
+        # Ansible's default callback reports host transport failures as
+        # ``fatal: [host]: UNREACHABLE!`` rather than ``unreachable: ...
+        # FAILED!``. Treat both forms as a failed trusted task while retaining
+        # only its allowlisted name; the raw result remains redacted.
+        if current and re.match(
+            r"^(?:fatal|unreachable):\s+\[[^\]\r\n]{1,128}\]:\s+(?:FAILED!|UNREACHABLE!)",
+            line,
+        ):
+            failed = current
+    return failed
 
 
 class ExecutionInterrupted(Exception):
@@ -416,8 +498,8 @@ def run(request_path: Path, result_path: Path) -> None:
     # Python modules, SSH agents, or alternate configuration.
     env = {
         "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        "LANG": "C",
-        "LC_ALL": "C",
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
         "ANSIBLE_CONFIG": str(ansible_cfg),
         "HOME": str(work / "home"),
         "ANSIBLE_HOME": str(work / "ansible"),
@@ -439,12 +521,16 @@ def run(request_path: Path, result_path: Path) -> None:
     if completed.returncode != 0:
         output = (completed.stdout or "").casefold()
         if "host key verification failed" in output or "remote host identification has changed" in output:
-            fail("SSHHostKeyVerificationFailed")
-        if "permission denied" in output and "publickey" in output:
-            fail("SSHAuthenticationFailed")
-        if any(message in output for message in ("connection timed out", "no route to host", "connection refused", "network is unreachable")):
-            fail("SSHTransportUnavailable")
-        fail("PlaybookFailedAmbiguous")
+            failure_code = "SSHHostKeyVerificationFailed"
+        elif "permission denied" in output and "publickey" in output:
+            failure_code = "SSHAuthenticationFailed"
+        elif any(message in output for message in ("connection timed out", "no route to host", "connection refused", "network is unreachable")):
+            failure_code = "SSHTransportUnavailable"
+        else:
+            failure_code = "PlaybookFailedAmbiguous"
+        diagnostic = sanitized_failure_diagnostic(completed.stdout or "", playbook_path, request["phase"], failure_code, completed.returncode)
+        print(DIAGNOSTIC_PREFIX + json.dumps(diagnostic, separators=(",", ":"), sort_keys=True), flush=True)
+        fail(failure_code)
     try:
         receipt = json.loads(result_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):

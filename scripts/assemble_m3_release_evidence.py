@@ -29,9 +29,9 @@ except ImportError:
 
 COMPONENTS = ("agent", "operator", "control-plane", "dashboard", "ansible-ee", "postgres")
 SUPPLEMENTAL = "agent-relay"
-# The supporting trust-state service follows the same release attestation path,
-# but remains outside the frozen six-image qualification lock.
-SUPPORTING_COMPONENTS = ("trust-state",)
+# The supporting trust-state and replay-registry services follow the same release
+# attestation path, while remaining outside the frozen six-image qualification lock.
+SUPPORTING_COMPONENTS = ("trust-state", "replay-registry")
 TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
 COMMIT_RE = re.compile(r"^(?:[a-f0-9]{40}|[a-f0-9]{64})$")
 SHA256_RE = re.compile(r"^[a-f0-9]{64}$")

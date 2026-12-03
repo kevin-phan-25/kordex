@@ -1,0 +1,62 @@
+name: kordex-replay-registry-local
+# Portable local/lab Podman or Docker Compose stack for the Kordex M3 durable replay registry.
+# Vendor-neutral: uses PostgreSQL 17, distinct receipt/checkpoint signing keys, mandatory recovery floor,
+# and an independently administered kordex-recovery-witness-v1 HTTPS witness endpoint.
+services:
+  replay-postgres:
+    image: ${KORDEX_POSTGRES_IMAGE:-docker.io/library/postgres:17-alpine}
+    environment:
+      POSTGRES_DB: ${KORDEX_REPLAY_DB:-kordex_replay}
+      POSTGRES_USER: ${KORDEX_REPLAY_DB_USER:-kordex}
+      POSTGRES_PASSWORD: ${KORDEX_REPLAY_DB_PASSWORD:?Set KORDEX_REPLAY_DB_PASSWORD}
+    volumes:
+      - replay-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${KORDEX_REPLAY_DB_USER:-kordex} -d ${KORDEX_REPLAY_DB:-kordex_replay}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  kordex-replay-registry:
+    build:
+      context: ../..
+      dockerfile: control-plane/Dockerfile.replay-registry
+    command:
+      - "--listen=:8443"
+      - "--probe-listen=:8081"
+      - "--database-url-file=/var/run/kordex-replay-registry/db-url"
+      - "--customer-id=${KORDEX_CUSTOMER_ID:-kordex-internal-qualification}"
+      - "--registry-identity=${KORDEX_REPLAY_REGISTRY_ID:-kiqt-replay-registry-v1}"
+      - "--namespace=${KORDEX_REPLAY_NAMESPACE:-production}"
+      - "--signing-key-file=/var/run/kordex-replay-registry/replay-registry.key.pem"
+      - "--checkpoint-authority-key-file=/var/run/kordex-replay-registry/replay-checkpoint-authority.key.pem"
+      - "--production-root-pub-file=/var/run/kordex-replay-registry/qualification-root.pub.pem"
+      - "--recovery-witness-binding-file=/var/run/kordex-replay-registry/witness-binding.json"
+      - "--recovery-witness-binding-signature-file=/var/run/kordex-replay-registry/witness-binding.sig"
+      - "--recovery-witness-public-key-file=/var/run/kordex-replay-registry/witness.pub.pem"
+      - "--recovery-witness-ca-file=/var/run/kordex-replay-registry/witness-ca.pem"
+      - "--recovery-witness-client-cert-file=/var/run/kordex-replay-registry/witness-client.crt"
+      - "--recovery-witness-client-key-file=/var/run/kordex-replay-registry/witness-client.key"
+      - "--recovery-floor-file=/var/run/kordex-replay-registry/recovery-floors.json"
+      - "--tls-cert-file=/var/run/kordex-replay-registry/server.crt"
+      - "--tls-key-file=/var/run/kordex-replay-registry/server.key"
+      - "--client-ca-file=/var/run/kordex-replay-registry/client-ca.crt"
+      - "--allowed-client-subjects=${KORDEX_REPLAY_ALLOWED_SUBJECTS:-kordex-replay-client}"
+      - "--authorization-policy-file=/var/run/kordex-replay-registry/authorization-policy.json"
+      - "--allow-projected-secret-key"
+    ports:
+      - "127.0.0.1:8445:8443"
+      - "127.0.0.1:8085:8081"
+    volumes:
+      - "${KORDEX_REPLAY_SECRETS_DIR:-./replay-secrets}:/var/run/kordex-replay-registry:ro,Z"
+    depends_on:
+      replay-postgres:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+
+volumes:
+  replay-postgres-data:

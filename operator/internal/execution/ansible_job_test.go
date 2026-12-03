@@ -117,8 +117,23 @@ func TestEnvtestJobDefaultsAndGeneratedLabels(t *testing.T) {
 		data, _ := json.MarshalIndent(actual, "", "  ")
 		t.Fatalf("API-server-defaulted Job was rejected: %v\n%s", err, data)
 	}
+	if actual.Spec.TTLSecondsAfterFinished == nil || *actual.Spec.TTLSecondsAfterFinished != eeDiagnosticTTL {
+		t.Fatalf("failed Job retention TTL = %v, want %d seconds", actual.Spec.TTLSecondsAfterFinished, eeDiagnosticTTL)
+	}
 	if actual.Spec.Selector == nil || len(actual.Spec.Selector.MatchLabels) != 1 || actual.Spec.Selector.MatchLabels["batch.kubernetes.io/controller-uid"] != string(actual.UID) || len(actual.Spec.Selector.MatchExpressions) != 0 {
 		t.Fatalf("unexpected generated selector: %#v", actual.Spec.Selector)
+	}
+	affinity := actual.Spec.Template.Spec.Affinity
+	if affinity == nil || affinity.NodeAffinity == nil || affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil {
+		t.Fatal("executor pod must be required to schedule away from its maintenance target")
+	}
+	terms := affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+	if len(terms) != 1 || len(terms[0].MatchFields) != 1 {
+		t.Fatalf("unexpected executor node affinity: %#v", affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution)
+	}
+	requirement := terms[0].MatchFields[0]
+	if requirement.Key != "metadata.name" || requirement.Operator != corev1.NodeSelectorOpNotIn || len(requirement.Values) != 1 || requirement.Values[0] != request.NodeName {
+		t.Fatalf("executor pod is not excluded from target node %q: %#v", request.NodeName, requirement)
 	}
 	for key, value := range map[string]string{
 		"batch.kubernetes.io/controller-uid": string(actual.UID),
@@ -132,10 +147,15 @@ func TestEnvtestJobDefaultsAndGeneratedLabels(t *testing.T) {
 		"selector UID": func(job *batchv1.Job) {
 			job.Spec.Selector.MatchLabels["batch.kubernetes.io/controller-uid"] = "another-job"
 		},
-		"generated label":    func(job *batchv1.Job) { job.Spec.Template.Labels["job-name"] = "another-job" },
-		"scheduler":          func(job *batchv1.Job) { job.Spec.Template.Spec.SchedulerName = "unapproved-scheduler" },
-		"termination path":   func(job *batchv1.Job) { job.Spec.Template.Spec.Containers[0].TerminationMessagePath = "/tmp/result" },
-		"privileged network": func(job *batchv1.Job) { job.Spec.Template.Spec.HostNetwork = true },
+		"generated label":      func(job *batchv1.Job) { job.Spec.Template.Labels["job-name"] = "another-job" },
+		"scheduler":            func(job *batchv1.Job) { job.Spec.Template.Spec.SchedulerName = "unapproved-scheduler" },
+		"target-node affinity": func(job *batchv1.Job) { job.Spec.Template.Spec.Affinity = nil },
+		"termination path":     func(job *batchv1.Job) { job.Spec.Template.Spec.Containers[0].TerminationMessagePath = "/tmp/result" },
+		"privileged network":   func(job *batchv1.Job) { job.Spec.Template.Spec.HostNetwork = true },
+		"diagnostic TTL": func(job *batchv1.Job) {
+			changed := *job.Spec.TTLSecondsAfterFinished + 60
+			job.Spec.TTLSecondsAfterFinished = &changed
+		},
 	}
 	for name, mutate := range mutations {
 		t.Run(name, func(t *testing.T) {
@@ -145,6 +165,42 @@ func TestEnvtestJobDefaultsAndGeneratedLabels(t *testing.T) {
 				t.Fatal("modified Job identity was accepted")
 			}
 		})
+	}
+}
+
+func TestExecutorJobCannotScheduleOnMaintenanceTarget(t *testing.T) {
+	image := "registry.example/kordex/ee@sha256:" + strings.Repeat("a", 64)
+	executor := &AnsibleJobExecutor{
+		Client:    newExecutionFakeClient(),
+		Namespace: "kordex-system", ServiceAccount: "kordex-upgrade-runner", SSHUser: "kordex",
+		SSHCredentialSecret: "kordex-ssh", KnownHostsConfigMap: "kordex-known-hosts", AllowedExecutionEnvironments: []string{image},
+	}
+	request := AnsibleJobRequest{
+		OperationID: "2e15e264-6bc4-4574-8e13-11a135b90e58", OwnerName: "op-2e15e264-6bc4-4574-8e13-11a135b90e58",
+		OwnerUID: types.UID("b9fdd230-06be-4a45-8b7e-88e5fa25669e"), NodeName: "worker-01",
+		NodeUID: "00c85ae4-f827-42c8-b43b-b1b0085b1781", Address: "10.0.0.10", PlanDigest: strings.Repeat("b", 64),
+		Phase: EEPhasePreflight, Policy: protocol.UpgradePolicy{ExecutionEnvironment: image, ExecutionTimeout: time.Minute, RebootTimeout: time.Minute, VerificationTimeout: time.Minute},
+	}
+	job, err := executor.Client.BatchV1().Jobs(executor.Namespace).Create(context.Background(), executor.job(request, eeJobNameForRequest(request)), metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := executor.verifyEEJobIdentity(job, request); err != nil {
+		t.Fatalf("generated target-excluding Job failed identity validation: %v", err)
+	}
+	terms := job.Spec.Template.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+	if len(terms) != 1 || len(terms[0].MatchFields) != 1 {
+		t.Fatalf("unexpected node selector terms: %#v", terms)
+	}
+	requirement := terms[0].MatchFields[0]
+	if requirement.Key != "metadata.name" || requirement.Operator != corev1.NodeSelectorOpNotIn || len(requirement.Values) != 1 || requirement.Values[0] != request.NodeName {
+		t.Fatalf("executor job may run on target node %q: %#v", request.NodeName, requirement)
+	}
+
+	tampered := job.DeepCopy()
+	tampered.Spec.Template.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms[0].MatchFields[0].Values[0] = "some-other-node"
+	if err := executor.verifyEEJobIdentity(tampered, request); !errors.Is(err, ErrExecutionIdentity) {
+		t.Fatalf("tampered target exclusion was not rejected as an identity failure: %v", err)
 	}
 }
 
@@ -341,17 +397,207 @@ func TestEEFailureReasonUsesOnlyKnownStructuredCodes(t *testing.T) {
 	}
 }
 
-func TestFailedJobReasonReadsContainerTerminationMessage(t *testing.T) {
+func TestParseEEFailureDiagnosticIsStrictAndSanitized(t *testing.T) {
+	valid := `KORDEX_EE_DIAGNOSTIC={"schemaVersion":1,"phase":"preflight","taskName":"Read machine identity","failureCode":"PlaybookFailedAmbiguous","exitCode":2,"sanitizedError":"Ansible task failed; raw output redacted","timestamp":"2026-12-01T12:30:00Z"}`
+	parsed := parseEEFailureDiagnostic(valid)
+	if parsed == nil || parsed.TaskName != "Read machine identity" || parsed.ExitCode != 2 || parsed.EEGeneratedAt == nil || parsed.EEGeneratedAt.Format(time.RFC3339) != "2026-12-01T12:30:00Z" {
+		t.Fatalf("valid bounded EE diagnostic was rejected or changed: %+v", parsed)
+	}
+	for name, message := range map[string]string{
+		"unknown field": strings.Replace(valid, `"exitCode":2`, `"exitCode":2,"raw":"credential"`, 1),
+		"trailing data": valid + ` {"credential":"secret"}`,
+		"unsafe task":   strings.Replace(valid, "Read machine identity", "task token=secret", 1),
+		"wrong error":   strings.Replace(valid, "raw output redacted", "password=secret", 1),
+		"bad time":      strings.Replace(valid, "2026-12-01T12:30:00Z", "yesterday", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := parseEEFailureDiagnostic(message); got != nil {
+				t.Fatalf("untrusted diagnostic was accepted: %+v", got)
+			}
+		})
+	}
+	commaTask := "Require systemd, amd64, and usable CPU, memory, and PID cgroups"
+	commaDiagnostic := strings.Replace(valid, "Read machine identity", commaTask, 1)
+	if parsed := parseEEFailureDiagnostic(commaDiagnostic); parsed == nil || parsed.TaskName != commaTask {
+		t.Fatalf("trusted diagnostic task name containing commas was rejected: %+v", parsed)
+	}
+}
+
+func TestFailedJobDiagnosticIsPersistedAndJobRetained(t *testing.T) {
 	ctx := context.Background()
-	client := newExecutionFakeClient(&corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "kordex-system", Labels: map[string]string{eeJobLabel: "job-1"}},
-		Status: corev1.PodStatus{Phase: corev1.PodFailed, ContainerStatuses: []corev1.ContainerStatus{{
-			Name: "ansible-ee", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Message: "KORDEX_EE_ERROR=SSHHostKeyVerificationFailed"}},
-		}}},
-	})
+	client := newExecutionFakeClient()
+	image := "registry.example/kordex/ee@sha256:" + strings.Repeat("a", 64)
+	executor := &AnsibleJobExecutor{Client: client, Namespace: "kordex-system", ServiceAccount: "kordex-upgrade-runner", SSHUser: "kordex", SSHCredentialSecret: "kordex-ssh", KnownHostsConfigMap: "kordex-known-hosts", AllowedExecutionEnvironments: []string{image}}
+	policy := protocol.UpgradePolicy{
+		SchemaVersion: 1, ID: "debian-test", OSFamily: "debian", OSID: "ubuntu", OSMajor: "24", OSMinor: "04", ExecutionBackend: "ansible-ee", ActionMarkerVersion: 1,
+		PlaybookCatalogID: "kordex.os-upgrade.debian.v2", ExecutionEnvironment: image, PlaybookDigest: strings.Repeat("b", 64), CollectionsDigest: strings.Repeat("c", 64),
+		Packages: []protocol.PackagePin{{Name: "curl", Version: "8.5.0-1"}}, Channel: "stable", Reboot: protocol.RebootNever,
+		ExecutionTimeout: time.Minute, RebootTimeout: time.Minute, VerificationTimeout: time.Minute, MaxAttempts: 1,
+	}
+	digest, err := policy.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := AnsibleJobRequest{OperationID: "2e15e264-6bc4-4574-8e13-11a135b90e58", OwnerName: "op-2e15e264-6bc4-4574-8e13-11a135b90e58", OwnerUID: types.UID("b9fdd230-06be-4a45-8b7e-88e5fa25669e"), NodeName: "worker-01", NodeUID: "00c85ae4-f827-42c8-b43b-b1b0085b1781", Address: "10.0.0.10", PlanDigest: digest, Phase: EEPhasePreflight, Policy: policy}
+	name, err := executor.Ensure(ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := executor.Start(ctx, request, name); err != nil {
+		t.Fatal(err)
+	}
+	job, err := client.BatchV1().Jobs(executor.Namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job.Status.Failed = 1
+	job, err = client.BatchV1().Jobs(executor.Namespace).Update(ctx, job, metav1.UpdateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	generated := time.Date(2026, 12, 1, 12, 30, 0, 0, time.UTC)
+	wire, err := json.Marshal(map[string]any{"schemaVersion": 1, "phase": EEPhasePreflight, "taskName": "Read machine identity", "failureCode": "PlaybookFailedAmbiguous", "exitCode": 2, "sanitizedError": sanitizedFailureMessage("PlaybookFailedAmbiguous"), "timestamp": generated.Format(time.RFC3339Nano)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	controller, blockOwnerDeletion := false, false
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: executor.Namespace, Name: name + "-pod", Labels: map[string]string{eeJobLabel: name, eeOperationLabel: request.OperationID, eePhaseLabel: request.Phase}, OwnerReferences: []metav1.OwnerReference{{APIVersion: batchv1.SchemeGroupVersion.String(), Kind: "Job", Name: name, UID: job.UID, Controller: &controller, BlockOwnerDeletion: &blockOwnerDeletion}}}, Status: corev1.PodStatus{Phase: corev1.PodFailed, ContainerStatuses: []corev1.ContainerStatus{{Name: "ansible-ee", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error", Message: eeDiagnosticPrefix + string(wire) + "\nsecret-from-raw-output"}}}}}}
+	if _, err = client.CoreV1().Pods(executor.Namespace).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	observation, err := executor.Observe(ctx, request, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if observation.Phase != "RecoveryRequired" || !observation.JobTerminal || observation.Diagnostic == nil || observation.Diagnostic.TaskName != "Read machine identity" || observation.Diagnostic.FailureCode != "PlaybookFailedAmbiguous" {
+		t.Fatalf("failed Job diagnostic was not reported: %+v", observation)
+	}
+	if observation.Diagnostic.ExitCode != 1 || observation.Diagnostic.AnsibleExitCode != 2 {
+		t.Fatalf("container and Ansible exit codes were not kept distinct: %+v", observation.Diagnostic)
+	}
+	if _, err := client.BatchV1().Jobs(executor.Namespace).Get(ctx, name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("terminal failed Job was deleted before TTL: %v", err)
+	}
+	config, err := client.CoreV1().ConfigMaps(executor.Namespace).Get(ctx, eeFailureDiagnosticName(name), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.Immutable == nil || !*config.Immutable || !hasOwnerUID(config.OwnerReferences, request.OwnerUID) || strings.Contains(config.Data["diagnostic.json"], "secret-from-raw-output") {
+		t.Fatalf("diagnostic is mutable, incorrectly owned, or contains raw output: %+v", config)
+	}
+	if err := client.BatchV1().Jobs(executor.Namespace).Delete(ctx, name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if recreated, err := executor.Ensure(ctx, request); err != nil || recreated != name {
+		t.Fatalf("Ensure did not preserve the terminal failure after TTL deletion: name=%q err=%v", recreated, err)
+	}
+	if _, err := client.BatchV1().Jobs(executor.Namespace).Get(ctx, name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("Ensure recreated a failed operation after its Job TTL: err=%v", err)
+	}
+	recovered, err := executor.Observe(ctx, request, name)
+	if err != nil || recovered.Diagnostic == nil || recovered.Diagnostic.TaskName != "Read machine identity" {
+		t.Fatalf("diagnostic did not survive TTL-style Job deletion: observation=%+v err=%v", recovered, err)
+	}
+}
+
+func newFailedDiagnosticFixture() (*AnsibleJobExecutor, AnsibleJobRequest, *batchv1.Job, *fake.Clientset) {
+	request := AnsibleJobRequest{
+		OperationID: "2e15e264-6bc4-4574-8e13-11a135b90e58",
+		OwnerName:   "op-2e15e264-6bc4-4574-8e13-11a135b90e58",
+		OwnerUID:    types.UID("b9fdd230-06be-4a45-8b7e-88e5fa25669e"),
+		NodeName:    "worker-01",
+		NodeUID:     "00c85ae4-f827-42c8-b43b-b1b0085b1781",
+		PlanDigest:  strings.Repeat("a", 64),
+		Phase:       EEPhasePreflight,
+	}
+	jobName := eeJobNameForRequest(request)
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: "kordex-system", Name: jobName, UID: types.UID("failed-job-uid")}, Status: batchv1.JobStatus{Failed: 1}}
+	client := newExecutionFakeClient(job)
 	executor := &AnsibleJobExecutor{Client: client, Namespace: "kordex-system"}
-	if got := executor.failedJobReason(ctx, "job-1"); got != "SSHHostKeyVerificationFailed" {
-		t.Fatalf("failed job reason = %q", got)
+	return executor, request, job, client
+}
+
+func TestFailedJobWithoutPodPersistsCanonicalFallbackDiagnostic(t *testing.T) {
+	ctx := context.Background()
+	executor, request, job, client := newFailedDiagnosticFixture()
+	diagnostic, err := executor.failedJobDiagnostic(ctx, request, job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diagnostic.FailureCode != "ExecutionJobFailed" || diagnostic.SanitizedError != sanitizedFailureMessage("ExecutionJobFailed") {
+		t.Fatalf("fallback diagnostic did not use canonical sanitized message: %+v", diagnostic)
+	}
+	stored, err := client.CoreV1().ConfigMaps(executor.Namespace).Get(ctx, eeFailureDiagnosticName(job.Name), metav1.GetOptions{})
+	if err != nil || parseStoredFailureDiagnostic(stored.Data["diagnostic.json"]) == nil {
+		t.Fatalf("fallback diagnostic was not durably parseable: config=%v err=%v", stored, err)
+	}
+}
+
+func TestFailedJobWithoutTerminatedContainerPersistsFallbackDiagnostic(t *testing.T) {
+	ctx := context.Background()
+	executor, request, job, client := newFailedDiagnosticFixture()
+	controller, blockOwnerDeletion := false, false
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Namespace: executor.Namespace, Name: job.Name + "-pod",
+		Labels:          map[string]string{eeJobLabel: job.Name, eeOperationLabel: request.OperationID, eePhaseLabel: request.Phase},
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: batchv1.SchemeGroupVersion.String(), Kind: "Job", Name: job.Name, UID: job.UID, Controller: &controller, BlockOwnerDeletion: &blockOwnerDeletion}},
+	}, Status: corev1.PodStatus{Phase: corev1.PodFailed, ContainerStatuses: []corev1.ContainerStatus{{Name: "ansible-ee", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCannotRun"}}}}}}
+	if _, err := client.CoreV1().Pods(executor.Namespace).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	diagnostic, err := executor.failedJobDiagnostic(ctx, request, job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diagnostic.FailureCode != "ExecutionJobFailed" || diagnostic.SanitizedError != sanitizedFailureMessage("ExecutionJobFailed") || diagnostic.PodUID != "" {
+		t.Fatalf("missing termination status did not use canonical sanitized fallback: %+v", diagnostic)
+	}
+}
+
+func TestPersistedDiagnosticSurvivesOperatorRestartAndPodGarbageCollection(t *testing.T) {
+	ctx := context.Background()
+	executor, request, job, client := newFailedDiagnosticFixture()
+	want := &ExecutionFailureDiagnostic{
+		SchemaVersion: 1, OperationID: request.OperationID, PlanDigest: request.PlanDigest,
+		NodeUID: request.NodeUID, NodeName: request.NodeName, Phase: request.Phase,
+		TaskName: "Read machine identity", FailureCode: "PlaybookFailedAmbiguous",
+		SanitizedError: sanitizedFailureMessage("PlaybookFailedAmbiguous"), ExitCode: 1,
+		ContainerReason: "Error", ObservedAt: time.Now().UTC(), JobName: job.Name, JobUID: string(job.UID), PodUID: "collected-pod-uid",
+	}
+	if err := executor.persistFailureDiagnostic(ctx, request, job, want); err != nil {
+		t.Fatal(err)
+	}
+	client.PrependReactor("list", "pods", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("Pod list must not be needed after diagnostic persistence")
+	})
+	restarted := &AnsibleJobExecutor{Client: client, Namespace: executor.Namespace}
+	got, err := restarted.failedJobDiagnostic(ctx, request, job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.TaskName != want.TaskName || got.PodUID != want.PodUID || got.FailureCode != want.FailureCode {
+		t.Fatalf("restart/Pod GC lost the immutable diagnostic: got=%+v want=%+v", got, want)
+	}
+}
+
+func TestRecoveryInspectionAttemptResourceNamesAreBounded(t *testing.T) {
+	operationID := "2e15e264-6bc4-4574-8e13-11a135b90e58"
+	digest := strings.Repeat("a", 64)
+	seen := map[string]struct{}{}
+	for attempt := int32(1); attempt <= 100; attempt++ {
+		jobName := AnsibleInspectionAttemptReference(operationID, digest, attempt)
+		if !validKubernetesResourceName(jobName) {
+			t.Fatalf("attempt %d Job name is invalid or too long: %q", attempt, jobName)
+		}
+		if _, duplicate := seen[jobName]; duplicate {
+			t.Fatalf("attempt %d reused a prior Job name: %q", attempt, jobName)
+		}
+		seen[jobName] = struct{}{}
+		for _, name := range []string{eeRequestName(jobName), eeReceiptName(jobName), eeFailureDiagnosticName(jobName), eeCancellationName(jobName), eeNetworkPolicyName(jobName)} {
+			if !validKubernetesResourceName(name) {
+				t.Fatalf("attempt %d generated invalid Kubernetes resource name %q", attempt, name)
+			}
+		}
 	}
 }
 
@@ -673,6 +919,20 @@ func TestAnsibleJobIsPreparedBeforeItCanRun(t *testing.T) {
 	if jobPod.AutomountServiceAccountToken == nil || *jobPod.AutomountServiceAccountToken {
 		t.Fatal("Ansible EE Job can receive a Kubernetes service account token")
 	}
+	container := jobPod.Containers[0]
+	mountPath := make(map[string]string, len(container.VolumeMounts))
+	for _, mount := range container.VolumeMounts {
+		mountPath[mount.Name] = mount.MountPath
+	}
+	if mountPath["ssh-credentials"] != "/run/kordex-ssh" || mountPath["known-hosts"] != "/run/kordex-known-hosts" || mountPath["work"] != "/var/run/kordex" {
+		t.Fatalf("EE credential mounts must not be shadowed by the /var/run/kordex work volume: %v", mountPath)
+	}
+	for _, name := range []string{"ssh-credentials", "known-hosts"} {
+		path := mountPath[name]
+		if strings.HasPrefix(path, "/run/kordex/") || strings.HasPrefix(path, "/var/run/kordex/") || path == "/run/kordex" || path == "/var/run/kordex" {
+			t.Fatalf("EE %s mount is nested under the workspace's /run alias: %q", name, path)
+		}
+	}
 	if job.Spec.Template.Spec.Containers[0].TerminationMessagePolicy != corev1.TerminationMessageFallbackToLogsOnError {
 		t.Fatal("failed EE container is not configured to expose its structured error code")
 	}
@@ -736,6 +996,18 @@ func TestAnsibleExecutorRequiresExactDigestAllowlist(t *testing.T) {
 	base.AllowedExecutionEnvironments = []string{"registry.example/kordex/ee:latest"}
 	if err := base.Validate(); err == nil {
 		t.Fatal("tag-only image allowlist validated")
+	}
+	for _, invalid := range []string{
+		"registry.example/kordex/ee:1.0@sha256:" + strings.Repeat("a", 64),
+		"registry.example//ee@sha256:" + strings.Repeat("a", 64),
+		"Registry.example/kordex/ee@sha256:" + strings.Repeat("a", 64),
+		"registry.example/kordex/ee@sha256:" + strings.Repeat("A", 64),
+		"registry.example/kordex/ee@sha256:" + strings.Repeat("a", 63),
+	} {
+		base.AllowedExecutionEnvironments = []string{invalid}
+		if err := base.Validate(); err == nil {
+			t.Fatalf("noncanonical execution environment %q validated", invalid)
+		}
 	}
 	base.AllowedExecutionEnvironments = []string{"registry.example/kordex/ee@sha256:" + strings.Repeat("a", 64)}
 	base.ImagePullSecrets = []string{"not valid"}

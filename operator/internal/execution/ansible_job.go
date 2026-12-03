@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"regexp"
 	"strings"
@@ -40,6 +41,9 @@ const (
 	eeTargetAnnotation = "operations.kordex.local/target-address"
 	eeReceiptPrefix    = "KORDEX_EE_RECEIPT="
 	eeErrorPrefix      = "KORDEX_EE_ERROR="
+	eeDiagnosticPrefix = "KORDEX_EE_DIAGNOSTIC="
+	eeDiagnosticTTL    = int32(60 * 60)
+	eeDiagnosticLimit  = 4 << 10
 )
 
 var (
@@ -49,7 +53,7 @@ var (
 	ErrExecutionCancelled = errors.New("Ansible EE operation has a durable cancellation tombstone")
 )
 
-var executionEnvironmentDigest = regexp.MustCompile(`^[A-Za-z0-9.-]+(?::[0-9]+)?/[A-Za-z0-9._/-]+@sha256:[a-f0-9]{64}$`)
+var executionEnvironmentDigest = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(?::[0-9]{1,5})?(/[a-z0-9]+([._-][a-z0-9]+)*)+@sha256:[a-f0-9]{64}$`)
 
 // AnsibleJobExecutor launches a fixed Kordex entrypoint inside the EE image.
 // Job and request names are deterministic, so retries observe existing work
@@ -124,10 +128,39 @@ type AnsibleJobObservation struct {
 	Phase            string
 	Outcome          string
 	Reason           string
+	JobTerminal      bool
+	Diagnostic       *ExecutionFailureDiagnostic
 	Receipt          *AnsibleReceipt
 	ReceiptReference string
 	ReceiptDigest    string
 	ObservedAt       time.Time
+}
+
+// ExecutionFailureDiagnostic contains only allowlisted execution metadata.
+// Raw Ansible output, request bodies, credentials, and host command output are
+// deliberately excluded. The ConfigMap is NodeMaintenance-owned so the Job
+// TTL cannot erase it before operation status is durably updated.
+type ExecutionFailureDiagnostic struct {
+	SchemaVersion       int        `json:"schemaVersion"`
+	OperationID         string     `json:"operationId"`
+	PlanDigest          string     `json:"planDigest"`
+	NodeUID             string     `json:"nodeUid"`
+	NodeName            string     `json:"nodeName"`
+	Phase               string     `json:"phase"`
+	TaskName            string     `json:"taskName,omitempty"`
+	FailureCode         string     `json:"failureCode"`
+	SanitizedError      string     `json:"sanitizedError"`
+	ExitCode            int32      `json:"exitCode"`
+	AnsibleExitCode     int32      `json:"ansibleExitCode,omitempty"`
+	ContainerReason     string     `json:"containerReason"`
+	ContainerStartedAt  time.Time  `json:"containerStartedAt,omitempty"`
+	ContainerFinishedAt time.Time  `json:"containerFinishedAt,omitempty"`
+	ObservedAt          time.Time  `json:"observedAt"`
+	EEGeneratedAt       *time.Time `json:"timestamp,omitempty"`
+	JobName             string     `json:"jobName"`
+	JobUID              string     `json:"jobUid"`
+	PodName             string     `json:"podName,omitempty"`
+	PodUID              string     `json:"podUid,omitempty"`
 }
 
 type eeRequestFile struct {
@@ -239,6 +272,13 @@ func (e *AnsibleJobExecutor) Ensure(ctx context.Context, request AnsibleJobReque
 		return "", err
 	} else if cancelled {
 		return "", ErrExecutionCancelled
+	}
+	if diagnostic, diagnosticErr := e.readFailureDiagnostic(ctx, request); diagnosticErr == nil && diagnostic != nil {
+		// The terminal execution outcome is already durable. In particular, do
+		// not recreate a Job if the TTL controller has removed the failed one.
+		return jobName, nil
+	} else if diagnosticErr != nil && !apierrors.IsNotFound(diagnosticErr) {
+		return "", diagnosticErr
 	}
 	if _, receiptExists, _, receiptErr := e.readStoredReceipt(ctx, request, jobName); receiptErr != nil {
 		return "", receiptErr
@@ -411,6 +451,12 @@ func (e *AnsibleJobExecutor) Observe(ctx context.Context, request AnsibleJobRequ
 	}
 	job, err := e.Client.BatchV1().Jobs(e.Namespace).Get(ctx, reference, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
+		if diagnostic, diagnosticErr := e.readFailureDiagnostic(ctx, request); diagnosticErr == nil && diagnostic != nil {
+			e.removeEgressNetworkPolicyWhenIdle(ctx, request, reference)
+			return AnsibleJobObservation{Name: reference, Phase: "RecoveryRequired", Outcome: "Ambiguous", Reason: diagnostic.FailureCode, JobTerminal: true, Diagnostic: diagnostic, ObservedAt: time.Now().UTC()}, nil
+		} else if diagnosticErr != nil && !apierrors.IsNotFound(diagnosticErr) {
+			return AnsibleJobObservation{}, diagnosticErr
+		}
 		e.removeEgressNetworkPolicyWhenIdle(ctx, request, reference)
 		return AnsibleJobObservation{}, ErrExecutionNotFound
 	}
@@ -446,7 +492,7 @@ func (e *AnsibleJobExecutor) Observe(ctx context.Context, request AnsibleJobRequ
 		}
 		observation.Outcome = "Succeeded"
 		observation.Receipt = receipt
-		observation.ReceiptReference = reference + "-receipt"
+		observation.ReceiptReference = upgradeReceiptNameForRequest(request)
 		observation.ReceiptDigest = receiptDigest
 		e.removeEgressNetworkPolicyWhenIdle(ctx, request, reference)
 		return observation, nil
@@ -455,14 +501,17 @@ func (e *AnsibleJobExecutor) Observe(ctx context.Context, request AnsibleJobRequ
 		observation.Phase = "RecoveryRequired"
 		observation.Outcome = "Ambiguous"
 		observation.Reason = "ExecutionJobFailed"
-		eeReason := e.failedJobReason(ctx, job.Name)
-		if eeReason != "ExecutionJobFailed" {
-			observation.Reason = eeReason
+		observation.JobTerminal = true
+		diagnostic, diagnosticErr := e.failedJobDiagnostic(ctx, request, job)
+		if diagnosticErr != nil {
+			observation.Reason = "FailureDiagnosticPersistenceFailed"
 			e.removeEgressNetworkPolicyWhenIdle(ctx, request, reference)
-			return observation, nil
+			return observation, diagnosticErr
 		}
+		observation.Diagnostic = diagnostic
+		observation.Reason = diagnostic.FailureCode
 		for _, condition := range job.Status.Conditions {
-			if condition.Type == batchv1.JobFailed && condition.Status == corev1.ConditionTrue {
+			if observation.Reason == "ExecutionJobFailed" && condition.Type == batchv1.JobFailed && condition.Status == corev1.ConditionTrue {
 				observation.Reason = safeReason(condition.Reason, "ExecutionJobFailed")
 				break
 			}
@@ -472,25 +521,257 @@ func (e *AnsibleJobExecutor) Observe(ctx context.Context, request AnsibleJobRequ
 	return observation, nil
 }
 
-func (e *AnsibleJobExecutor) failedJobReason(ctx context.Context, jobName string) string {
-	pods, err := e.Client.CoreV1().Pods(e.Namespace).List(ctx, metav1.ListOptions{LabelSelector: labels.Set{eeJobLabel: jobName}.AsSelector().String()})
+func (e *AnsibleJobExecutor) failedJobDiagnostic(ctx context.Context, request AnsibleJobRequest, job *batchv1.Job) (*ExecutionFailureDiagnostic, error) {
+	// A previous reconcile may have persisted the immutable diagnostic and then
+	// restarted before updating NodeMaintenance status. Reuse that verified
+	// record before inspecting Pods, which may already have been garbage-collected.
+	stored, storedErr := e.readFailureDiagnostic(ctx, request)
+	if storedErr == nil && stored != nil {
+		if stored.JobUID != string(job.UID) {
+			return nil, ErrExecutionIdentity
+		}
+		return stored, nil
+	}
+	if storedErr != nil && !apierrors.IsNotFound(storedErr) {
+		return nil, storedErr
+	}
+	pods, err := e.Client.CoreV1().Pods(e.Namespace).List(ctx, metav1.ListOptions{LabelSelector: labels.Set{eeJobLabel: job.Name}.AsSelector().String()})
 	if err != nil {
-		return "ExecutionJobFailed"
+		return nil, fmt.Errorf("list failed Ansible EE Job pods: %w", err)
 	}
 	for i := range pods.Items {
 		pod := &pods.Items[i]
-		if pod.Status.Phase != corev1.PodFailed {
+		if pod.Status.Phase != corev1.PodFailed || pod.Namespace != e.Namespace || pod.Labels[eeJobLabel] != job.Name || pod.Labels[eeOperationLabel] != request.OperationID || pod.Labels[eePhaseLabel] != request.Phase || !hasOwnerUID(pod.OwnerReferences, job.UID) {
 			continue
 		}
 		for _, status := range pod.Status.ContainerStatuses {
 			if status.Name == "ansible-ee" && status.State.Terminated != nil {
-				if reason := eeFailureReason(status.State.Terminated.Message); reason != "" {
-					return reason
+				terminated := status.State.Terminated
+				if terminated.ExitCode < 0 || terminated.ExitCode > 255 {
+					return nil, ErrExecutionIdentity
 				}
+				diagnostic := parseEEFailureDiagnostic(terminated.Message)
+				if diagnostic == nil {
+					failureCode := eeFailureReason(terminated.Message)
+					diagnostic = &ExecutionFailureDiagnostic{SchemaVersion: 1, Phase: request.Phase, FailureCode: failureCode, SanitizedError: sanitizedFailureMessage(failureCode)}
+				}
+				diagnostic.OperationID = request.OperationID
+				diagnostic.PlanDigest = request.PlanDigest
+				diagnostic.NodeUID = request.NodeUID
+				diagnostic.NodeName = request.NodeName
+				diagnostic.JobName = job.Name
+				diagnostic.JobUID = string(job.UID)
+				diagnostic.PodName = pod.Name
+				diagnostic.PodUID = string(pod.UID)
+				if diagnostic.AnsibleExitCode == 0 {
+					diagnostic.AnsibleExitCode = diagnostic.ExitCode
+				}
+				diagnostic.ExitCode = terminated.ExitCode
+				diagnostic.ContainerReason = safeTerminationReason(terminated.Reason)
+				if !terminated.StartedAt.IsZero() {
+					diagnostic.ContainerStartedAt = terminated.StartedAt.Time.UTC()
+				}
+				if !terminated.FinishedAt.IsZero() {
+					diagnostic.ContainerFinishedAt = terminated.FinishedAt.Time.UTC()
+				}
+				diagnostic.ObservedAt = time.Now().UTC()
+				if err := e.persistFailureDiagnostic(ctx, request, job, diagnostic); err != nil {
+					return nil, fmt.Errorf("persist bounded Ansible EE failure diagnostic: %w", err)
+				}
+				return diagnostic, nil
 			}
 		}
 	}
-	return "ExecutionJobFailed"
+	diagnostic := &ExecutionFailureDiagnostic{
+		SchemaVersion: 1, OperationID: request.OperationID, PlanDigest: request.PlanDigest,
+		NodeUID: request.NodeUID, NodeName: request.NodeName, Phase: request.Phase,
+		FailureCode: "ExecutionJobFailed", SanitizedError: sanitizedFailureMessage("ExecutionJobFailed"),
+		ContainerReason: "Unknown", ObservedAt: time.Now().UTC(), JobName: job.Name, JobUID: string(job.UID),
+	}
+	if err := e.persistFailureDiagnostic(ctx, request, job, diagnostic); err != nil {
+		return nil, fmt.Errorf("persist bounded Ansible EE failure diagnostic: %w", err)
+	}
+	return diagnostic, nil
+}
+
+func parseEEFailureDiagnostic(message string) *ExecutionFailureDiagnostic {
+	if len(message) > eeDiagnosticLimit {
+		message = message[len(message)-eeDiagnosticLimit:]
+	}
+	var parsed *ExecutionFailureDiagnostic
+	for _, line := range strings.Split(message, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, eeDiagnosticPrefix) {
+			continue
+		}
+		var candidate ExecutionFailureDiagnostic
+		decoder := json.NewDecoder(strings.NewReader(strings.TrimPrefix(line, eeDiagnosticPrefix)))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&candidate) != nil || decoder.Decode(new(any)) != io.EOF || candidate.SchemaVersion != 1 || !validFailurePhase(candidate.Phase) || !validFailureCode(candidate.FailureCode) || candidate.ExitCode < 1 || candidate.ExitCode > 255 || !validDiagnosticTaskName(candidate.TaskName) || candidate.EEGeneratedAt == nil || candidate.EEGeneratedAt.IsZero() {
+			continue
+		}
+		if candidate.SanitizedError != sanitizedFailureMessage(candidate.FailureCode) {
+			continue
+		}
+		generatedAt := candidate.EEGeneratedAt.UTC()
+		candidate.EEGeneratedAt = &generatedAt
+		parsed = &candidate
+	}
+	return parsed
+}
+
+func validFailurePhase(phase string) bool {
+	return phase == EEPhasePreflight || phase == EEPhaseApply || phase == EEPhaseReboot || phase == EEPhaseInspect
+}
+
+func validFailureCode(code string) bool {
+	switch code {
+	case "SSHHostKeyVerificationFailed", "SSHAuthenticationFailed", "SSHTransportUnavailable", "PlaybookFailedAmbiguous", "ExecutionJobFailed", "ExecutionTimedOutAmbiguous", "ExecutionInterruptedAmbiguous", "ExecutionEnvironmentUnavailable", "ReceiptUnavailable":
+		return true
+	default:
+		return false
+	}
+}
+
+func sanitizedFailureMessage(code string) string {
+	switch code {
+	case "SSHHostKeyVerificationFailed":
+		return "SSH host key verification failed; raw output redacted"
+	case "SSHAuthenticationFailed":
+		return "SSH public-key authentication failed; raw output redacted"
+	case "SSHTransportUnavailable":
+		return "SSH transport failed; raw output redacted"
+	case "PlaybookFailedAmbiguous":
+		return "Ansible task failed; raw output redacted"
+	case "ExecutionJobFailed":
+		return "Execution environment failed; raw output unavailable"
+	case "ExecutionTimedOutAmbiguous":
+		return "Execution exceeded its deadline; remote outcome is ambiguous"
+	case "ExecutionInterruptedAmbiguous":
+		return "Execution was interrupted; remote outcome is ambiguous"
+	case "ExecutionEnvironmentUnavailable":
+		return "Execution environment could not start; raw output unavailable"
+	case "ReceiptUnavailable":
+		return "Execution receipt was unavailable; outcome is ambiguous"
+	default:
+		return ""
+	}
+}
+
+func validDiagnosticTaskName(name string) bool {
+	if len(name) > 160 {
+		return false
+	}
+	for _, r := range name {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == ' ' || strings.ContainsRune("._/:(),'-", r)) {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *AnsibleJobExecutor) persistFailureDiagnostic(ctx context.Context, request AnsibleJobRequest, job *batchv1.Job, diagnostic *ExecutionFailureDiagnostic) error {
+	if job == nil || job.Namespace != e.Namespace || job.Name != eeJobNameForRequest(request) || job.UID == "" || request.OwnerUID == "" || diagnostic == nil || diagnostic.OperationID != request.OperationID || diagnostic.PlanDigest != request.PlanDigest || diagnostic.NodeUID != request.NodeUID || diagnostic.Phase != request.Phase || diagnostic.JobUID != string(job.UID) || diagnostic.JobName != job.Name {
+		return ErrExecutionIdentity
+	}
+	data, err := json.Marshal(diagnostic)
+	if err != nil || len(data) > eeDiagnosticLimit {
+		return ErrExecutionIdentity
+	}
+	immutable := true
+	controller, blockOwnerDeletion := true, false
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+		Namespace: e.Namespace, Name: eeFailureDiagnosticName(job.Name), Labels: eeLabels(request),
+		Annotations:     map[string]string{eeDigestAnnotation: request.PlanDigest},
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: protocol.OperationGroup + "/" + protocol.OperationVersion, Kind: "NodeMaintenance", Name: request.OwnerName, UID: request.OwnerUID, Controller: &controller, BlockOwnerDeletion: &blockOwnerDeletion}},
+	}, Immutable: &immutable, Data: map[string]string{"diagnostic.json": string(data)}}
+	configs := e.Client.CoreV1().ConfigMaps(e.Namespace)
+	_, err = configs.Create(ctx, cm, metav1.CreateOptions{})
+	if err == nil {
+		return nil
+	}
+	if !apierrors.IsAlreadyExists(err) {
+		return fmt.Errorf("create immutable failure diagnostic: %w", err)
+	}
+	actual, getErr := configs.Get(ctx, cm.Name, metav1.GetOptions{})
+	if getErr != nil {
+		return fmt.Errorf("resolve immutable failure diagnostic: %w", getErr)
+	}
+	if actual.Namespace != cm.Namespace || actual.Name != cm.Name || actual.Immutable == nil || !*actual.Immutable || actual.Annotations[eeDigestAnnotation] != request.PlanDigest || !apiequality.Semantic.DeepEqual(actual.Labels, cm.Labels) || actual.Data["diagnostic.json"] == "" || len(actual.Data["diagnostic.json"]) > eeDiagnosticLimit || !hasOwnerUID(actual.OwnerReferences, request.OwnerUID) {
+		return ErrExecutionIdentity
+	}
+	existing := parseStoredFailureDiagnostic(actual.Data["diagnostic.json"])
+	if existing == nil || existing.OperationID != request.OperationID || existing.PlanDigest != request.PlanDigest || existing.NodeUID != request.NodeUID || existing.NodeName != diagnostic.NodeName || existing.Phase != request.Phase || existing.JobUID != string(job.UID) || existing.JobName != job.Name || existing.PodUID != diagnostic.PodUID || existing.ExitCode != diagnostic.ExitCode || existing.AnsibleExitCode != diagnostic.AnsibleExitCode || existing.FailureCode != diagnostic.FailureCode || existing.TaskName != diagnostic.TaskName || !sameOptionalTime(existing.EEGeneratedAt, diagnostic.EEGeneratedAt) {
+		return ErrExecutionIdentity
+	}
+	return nil
+}
+
+func sameOptionalTime(left, right *time.Time) bool {
+	if left == nil || right == nil {
+		return left == nil && right == nil
+	}
+	return left.Equal(*right)
+}
+
+func (e *AnsibleJobExecutor) readFailureDiagnostic(ctx context.Context, request AnsibleJobRequest) (*ExecutionFailureDiagnostic, error) {
+	name := eeFailureDiagnosticName(eeJobNameForRequest(request))
+	cm, err := e.Client.CoreV1().ConfigMaps(e.Namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+	if cm.Namespace != e.Namespace || cm.Name != name || cm.Immutable == nil || !*cm.Immutable || cm.Annotations[eeDigestAnnotation] != request.PlanDigest || !apiequality.Semantic.DeepEqual(cm.Labels, eeLabels(request)) || !hasOwnerUID(cm.OwnerReferences, request.OwnerUID) {
+		return nil, ErrExecutionIdentity
+	}
+	diagnostic := parseStoredFailureDiagnostic(cm.Data["diagnostic.json"])
+	if diagnostic == nil || diagnostic.OperationID != request.OperationID || diagnostic.PlanDigest != request.PlanDigest || diagnostic.NodeUID != request.NodeUID || diagnostic.NodeName != request.NodeName || diagnostic.Phase != request.Phase || diagnostic.JobName != eeJobNameForRequest(request) {
+		return nil, ErrExecutionIdentity
+	}
+	return diagnostic, nil
+}
+
+func parseStoredFailureDiagnostic(data string) *ExecutionFailureDiagnostic {
+	if len(data) == 0 || len(data) > eeDiagnosticLimit {
+		return nil
+	}
+	var diagnostic ExecutionFailureDiagnostic
+	decoder := json.NewDecoder(strings.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&diagnostic) != nil || decoder.Decode(new(any)) != io.EOF || diagnostic.SchemaVersion != 1 || !validFailurePhase(diagnostic.Phase) || !validFailureCode(diagnostic.FailureCode) || diagnostic.SanitizedError != sanitizedFailureMessage(diagnostic.FailureCode) || diagnostic.ExitCode < 0 || diagnostic.ExitCode > 255 || diagnostic.AnsibleExitCode < 0 || diagnostic.AnsibleExitCode > 255 || !validDiagnosticTaskName(diagnostic.TaskName) || diagnostic.ObservedAt.IsZero() || diagnostic.JobUID == "" || diagnostic.JobName == "" || !validKubernetesResourceName(diagnostic.JobName) || diagnostic.NodeName != "" && !validDNSName(diagnostic.NodeName) || diagnostic.PodName != "" && !validDNSName(diagnostic.PodName) || safeTerminationReason(diagnostic.ContainerReason) != diagnostic.ContainerReason {
+		return nil
+	}
+	return &diagnostic
+}
+
+func safeTerminationReason(reason string) string {
+	switch reason {
+	case "Error", "Completed", "OOMKilled", "ContainerCannotRun", "DeadlineExceeded", "StartError", "Unknown":
+		return reason
+	default:
+		return "Unknown"
+	}
+}
+
+func eeFailureDiagnosticName(jobName string) string {
+	return eeAuxiliaryResourceName(jobName, "-diagnostic")
+}
+func eeRequestName(jobName string) string      { return eeAuxiliaryResourceName(jobName, "-request") }
+func eeReceiptName(jobName string) string      { return eeAuxiliaryResourceName(jobName, "-receipt") }
+func eeCancellationName(jobName string) string { return eeAuxiliaryResourceName(jobName, "-cancelled") }
+
+func eeAuxiliaryResourceName(jobName, suffix string) string {
+	candidate := jobName + suffix
+	if validKubernetesResourceName(candidate) {
+		return candidate
+	}
+	prefix := "kordex-ee-"
+	digest := sha256.Sum256([]byte("kordex-ee-resource-v1\x00" + jobName + "\x00" + suffix))
+	hexDigest := hex.EncodeToString(digest[:])
+	hashLength := 63 - len(prefix) - len(suffix)
+	if hashLength < 8 {
+		return ""
+	}
+	return prefix + hexDigest[:hashLength] + suffix
 }
 
 func eeFailureReason(message string) string {
@@ -537,7 +818,7 @@ func (e *AnsibleJobExecutor) createCancellationTombstone(ctx context.Context, re
 	tombstone := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace:   e.Namespace,
-			Name:        jobName + "-cancelled",
+			Name:        eeCancellationName(jobName),
 			Labels:      eeLabels(request),
 			Annotations: map[string]string{eeDigestAnnotation: request.PlanDigest},
 			OwnerReferences: []metav1.OwnerReference{{
@@ -568,7 +849,7 @@ func (e *AnsibleJobExecutor) createCancellationTombstone(ctx context.Context, re
 }
 
 func (e *AnsibleJobExecutor) cancellationTombstone(ctx context.Context, request AnsibleJobRequest, jobName string) (bool, error) {
-	tombstone, err := e.Client.CoreV1().ConfigMaps(e.Namespace).Get(ctx, jobName+"-cancelled", metav1.GetOptions{})
+	tombstone, err := e.Client.CoreV1().ConfigMaps(e.Namespace).Get(ctx, eeCancellationName(jobName), metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return false, nil
 	}
@@ -639,6 +920,12 @@ func (e *AnsibleJobExecutor) validateRequest(request AnsibleJobRequest) error {
 	if err := validateEERequest(request); err != nil {
 		return err
 	}
+	jobName := eeJobNameForRequest(request)
+	for _, resourceName := range []string{jobName, eeRequestName(jobName), eeReceiptName(jobName), eeFailureDiagnosticName(jobName), eeCancellationName(jobName), eeNetworkPolicyName(jobName), recoveryKnownHostsSnapshotName(jobName), upgradeReceiptNameForRequest(request)} {
+		if !validKubernetesResourceName(resourceName) {
+			return ErrExecutionIdentity
+		}
+	}
 	if request.RecoveryTrustDigest != "" {
 		if request.Phase != EEPhaseInspect || request.RecoveryAttempt < 1 || request.RecoveryAttempt > 100 || !protocol.ValidSHA256Digest(request.RecoveryTrustDigest) || request.RecoveryRetryToken != "" && !protocol.ValidUUID(request.RecoveryRetryToken) {
 			return ErrExecutionIdentity
@@ -661,7 +948,7 @@ func (e *AnsibleJobExecutor) ensureRequestConfigMap(ctx context.Context, request
 	cm := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace:   e.Namespace,
-			Name:        jobName + "-request",
+			Name:        eeRequestName(jobName),
 			Labels:      eeLabels(request),
 			Annotations: map[string]string{eeDigestAnnotation: request.PlanDigest},
 			OwnerReferences: []metav1.OwnerReference{{
@@ -714,13 +1001,24 @@ func (e *AnsibleJobExecutor) job(request AnsibleJobRequest, name string) *batchv
 		},
 		Spec: batchv1.JobSpec{
 			BackoffLimit: &backoff, Completions: &completions, Parallelism: &parallelism,
-			ActiveDeadlineSeconds: &deadline, Suspend: &trueValue,
+			ActiveDeadlineSeconds: &deadline, Suspend: &trueValue, TTLSecondsAfterFinished: int32ptr(eeDiagnosticTTL),
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: labelsForJob, Annotations: annotations},
 				Spec: corev1.PodSpec{
-					HostNetwork:                   false,
-					HostPID:                       false,
-					HostIPC:                       false,
+					HostNetwork: false,
+					HostPID:     false,
+					HostIPC:     false,
+					// The executor uses a bounded EmptyDir workspace. Keep that
+					// infrastructure pod off the host whose workloads and storage
+					// are being checked, or Preflight will correctly treat the pod's
+					// own local workspace as data on the maintenance target.
+					Affinity: &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
+						RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+							NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchFields: []corev1.NodeSelectorRequirement{{
+								Key: "metadata.name", Operator: corev1.NodeSelectorOpNotIn, Values: []string{request.NodeName},
+							}}}},
+						},
+					}},
 					ShareProcessNamespace:         boolptr(false),
 					EnableServiceLinks:            boolptr(false),
 					DNSPolicy:                     corev1.DNSClusterFirst,
@@ -741,11 +1039,11 @@ func (e *AnsibleJobExecutor) job(request AnsibleJobRequest, name string) *batchv
 							{Name: "ANSIBLE_LOCAL_TEMP", Value: "/var/run/kordex/tmp"},
 						},
 						SecurityContext: &corev1.SecurityContext{AllowPrivilegeEscalation: &falseValue, ReadOnlyRootFilesystem: &trueValue, Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}},
-						VolumeMounts:    []corev1.VolumeMount{{Name: "request", MountPath: "/etc/kordex", ReadOnly: true}, {Name: "ssh-credentials", MountPath: "/run/kordex/ssh", ReadOnly: true}, {Name: "known-hosts", MountPath: "/run/kordex/known-hosts", ReadOnly: true}, {Name: "work", MountPath: "/var/run/kordex"}},
+						VolumeMounts:    []corev1.VolumeMount{{Name: "request", MountPath: "/etc/kordex", ReadOnly: true}, {Name: "ssh-credentials", MountPath: "/run/kordex-ssh", ReadOnly: true}, {Name: "known-hosts", MountPath: "/run/kordex-known-hosts", ReadOnly: true}, {Name: "work", MountPath: "/var/run/kordex"}},
 						Resources:       corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resourceQuantity("100m"), corev1.ResourceMemory: resourceQuantity("128Mi")}, Limits: corev1.ResourceList{corev1.ResourceCPU: resourceQuantity("2"), corev1.ResourceMemory: resourceQuantity("2Gi")}},
 					}},
 					Volumes: []corev1.Volume{
-						{Name: "request", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: name + "-request"}, DefaultMode: int32ptr(0440)}}},
+						{Name: "request", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: eeRequestName(name)}, DefaultMode: int32ptr(0440)}}},
 						{Name: "ssh-credentials", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: e.SSHCredentialSecret, DefaultMode: int32ptr(0440), Items: []corev1.KeyToPath{{Key: "id_ed25519", Path: "id_ed25519"}}}}},
 						{Name: "known-hosts", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: knownHostsName}, DefaultMode: int32ptr(0444), Items: []corev1.KeyToPath{{Key: "known_hosts", Path: "known_hosts"}}}}},
 						{Name: "work", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: resourceQuantityPtr("128Mi")}}},
@@ -840,7 +1138,7 @@ func (e *AnsibleJobExecutor) rejectOverlappingEgressAllows(ctx context.Context, 
 	return nil
 }
 
-func eeNetworkPolicyName(jobName string) string { return jobName + "-egress" }
+func eeNetworkPolicyName(jobName string) string { return eeAuxiliaryResourceName(jobName, "-egress") }
 
 // Keep a restrictive policy until all Job pods have stopped. A list failure
 // intentionally retains the policy; cleanup failure must never widen access.
@@ -1041,7 +1339,7 @@ func (e *AnsibleJobExecutor) readStoredReceipt(ctx context.Context, request Ansi
 	if apierrors.IsNotFound(err) {
 		// Read receipts written by releases before the independent ledger was
 		// introduced. New receipts are always written to LedgerNamespace.
-		legacy, legacyErr := e.Client.CoreV1().ConfigMaps(e.Namespace).Get(ctx, jobName+"-receipt", metav1.GetOptions{})
+		legacy, legacyErr := e.Client.CoreV1().ConfigMaps(e.Namespace).Get(ctx, eeReceiptName(jobName), metav1.GetOptions{})
 		if apierrors.IsNotFound(legacyErr) {
 			return nil, false, "", nil
 		}
@@ -1183,7 +1481,8 @@ func (e *AnsibleJobExecutor) verifyEEJobIdentity(job *batchv1.Job, request Ansib
 	}
 	if job.Spec.Suspend == nil || job.Spec.BackoffLimit == nil || *job.Spec.BackoffLimit != 0 ||
 		job.Spec.Completions == nil || *job.Spec.Completions != 1 || job.Spec.Parallelism == nil || *job.Spec.Parallelism != 1 ||
-		job.Spec.ActiveDeadlineSeconds == nil || expected.Spec.ActiveDeadlineSeconds == nil || *job.Spec.ActiveDeadlineSeconds != *expected.Spec.ActiveDeadlineSeconds {
+		job.Spec.ActiveDeadlineSeconds == nil || expected.Spec.ActiveDeadlineSeconds == nil || *job.Spec.ActiveDeadlineSeconds != *expected.Spec.ActiveDeadlineSeconds ||
+		job.Spec.TTLSecondsAfterFinished == nil || expected.Spec.TTLSecondsAfterFinished == nil || *job.Spec.TTLSecondsAfterFinished != *expected.Spec.TTLSecondsAfterFinished {
 		return ErrExecutionIdentity
 	}
 	return nil
@@ -1274,7 +1573,11 @@ func AnsibleInspectionReference(operationID, trustDigest string) string {
 	if !protocol.ValidUUID(operationID) || !protocol.ValidSHA256Digest(trustDigest) {
 		return ""
 	}
-	return recoveryInspectionReference(operationID, trustDigest, 1)
+	name := recoveryInspectionReference(operationID, trustDigest, 1)
+	if !validKubernetesResourceName(name) {
+		return ""
+	}
+	return name
 }
 
 // AnsibleInspectionAttemptReference names an immutable read-only inspection
@@ -1283,7 +1586,11 @@ func AnsibleInspectionAttemptReference(operationID, trustDigest string, attempt 
 	if !protocol.ValidUUID(operationID) || !protocol.ValidSHA256Digest(trustDigest) || attempt < 1 || attempt > 100 {
 		return ""
 	}
-	return recoveryInspectionReference(operationID, trustDigest, attempt)
+	name := recoveryInspectionReference(operationID, trustDigest, attempt)
+	if !validKubernetesResourceName(name) {
+		return ""
+	}
+	return name
 }
 
 func eeJobNameForRequest(request AnsibleJobRequest) string {
@@ -1373,6 +1680,10 @@ func validDNSName(value string) bool {
 		}
 	}
 	return true
+}
+
+func validKubernetesResourceName(value string) bool {
+	return len(value) <= 63 && !strings.Contains(value, ".") && validDNSName(value)
 }
 
 func validSSHUser(value string) bool {

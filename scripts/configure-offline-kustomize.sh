@@ -148,6 +148,31 @@ esac
 "$TRUSTED_VERIFIER" "$BUNDLE" "$KORDEX_RELEASE_PUBLIC_KEY"
 "$SCRIPT_DIR/verify-image-lock.sh" "$LOCK" "$LOCK_SIGNATURE" "$KORDEX_RELEASE_PUBLIC_KEY"
 
+supporting_lock="${LOCK}.supporting.tsv"
+supporting_lock_signature="${supporting_lock}.sig"
+supporting_ref=""
+if [[ -e "$BUNDLE/supporting-images.tsv" || -L "$BUNDLE/supporting-images.tsv" ]]; then
+  [[ -f "$BUNDLE/supporting-images.tsv" && ! -L "$BUNDLE/supporting-images.tsv" \
+     && -f "$BUNDLE/images/supporting/trust-state/trust-state.oci.tar" \
+     && ! -L "$BUNDLE/images/supporting/trust-state/trust-state.oci.tar" ]] || {
+    echo "bundle supporting trust-state image inputs are missing or unsafe" >&2; exit 2;
+  }
+  [[ -f "$supporting_lock" && ! -L "$supporting_lock" \
+     && -f "$supporting_lock_signature" && ! -L "$supporting_lock_signature" ]] || {
+    echo "signed supporting trust-state mirror lock is required for this bundle" >&2; exit 2;
+  }
+  "$SCRIPT_DIR/verify-image-lock.sh" "$supporting_lock" "$supporting_lock_signature" "$KORDEX_RELEASE_PUBLIC_KEY"
+  mapfile -t supporting_rows < "$supporting_lock"
+  [[ "${#supporting_rows[@]}" -eq 1 ]] || { echo "supporting image lock must contain one trust-state row" >&2; exit 2; }
+  support_tabs="$(tr -cd '\t' < "$supporting_lock" | wc -c | tr -d '[:space:]')"
+  IFS=$'\t' read -r supporting_name supporting_ref supporting_extra <<< "${supporting_rows[0]}"
+  [[ "$support_tabs" == 1 && "$supporting_name" == trust-state && -z "${supporting_extra:-}" \
+     && "$supporting_ref" =~ ^([a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?(/[a-z0-9]+([._-][a-z0-9]+)*)+)@sha256:([a-f0-9]{64})$ \
+     && "${supporting_ref%@*}" == */kordex/trust-state ]] || {
+    echo "supporting image lock does not bind exactly one immutable trust-state image" >&2; exit 2;
+  }
+fi
+
 declare -A images=()
 while IFS=$'\t' read -r name ref extra; do
   [[ -n "$name" ]] || continue
@@ -192,6 +217,35 @@ CONFIG_OVERLAY="$OUTPUT/overlays/self-managed"
 OVERLAY="$CONFIG_OVERLAY"
 if [[ "$PRIVATE_CA" == true ]]; then
   OVERLAY="$OUTPUT/overlays/self-managed-private-ca"
+fi
+
+if [[ -n "$supporting_ref" ]]; then
+  support_repository="${supporting_ref%@*}"
+  support_digest="${supporting_ref##*@}"
+  mkdir -p "$OUTPUT/overlays/trust-state-supporting"
+  cat > "$OUTPUT/overlays/trust-state-supporting/kustomization.yaml" <<EOF_SUPPORTING
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+components:
+  - ../../components/trust-state
+images:
+  - name: kordex/trust-state
+    newName: $support_repository
+    digest: $support_digest
+patches:
+  - path: trust-state-pull-secret.patch.yaml
+EOF_SUPPORTING
+  cat > "$OUTPUT/overlays/trust-state-supporting/trust-state-pull-secret.patch.yaml" <<EOF_SUPPORTING_PATCH
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kordex-trust-state
+spec:
+  template:
+    spec:
+      imagePullSecrets:
+        - name: $REGISTRY_PULL_SECRET
+EOF_SUPPORTING_PATCH
 fi
 KUSTOMIZATION="$CONFIG_OVERLAY/kustomization.yaml"
 for name in agent operator; do

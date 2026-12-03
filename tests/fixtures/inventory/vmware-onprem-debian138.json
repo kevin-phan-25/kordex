@@ -1,0 +1,152 @@
+{
+  "schemaVersion": 1,
+  "inventoryId": "vmware-onprem-debian138-01",
+  "environmentType": "vmware",
+  "provisioningMode": "existing-hosts",
+  "disposable": true,
+  "cluster": {
+    "clusterId": "vsphere-k3s-debian138-01",
+    "kubernetesDistribution": "k3s",
+    "kubernetesVersion": "v1.36.6+k3s1",
+    "controlPlaneEndpoint": "https://10.60.30.10:6443",
+    "podCidr": "10.42.0.0/16",
+    "serviceCidr": "10.43.0.0/16"
+  },
+  "connectivity": {
+    "airGapped": false,
+    "requiresPublicInternet": false,
+    "privateRegistryEndpoint": "https://harbor.corp.internal:443",
+    "packageMirrorEndpoints": [
+      "https://apt.corp.internal/debian"
+    ],
+    "dnsServers": [
+      "10.60.0.53"
+    ],
+    "bastionHost": null
+  },
+  "artifactSources": {
+    "ociRegistry": "harbor.corp.internal",
+    "k3sVersion": "v1.36.6+k3s1",
+    "osPackageMirrorUrl": "https://apt.corp.internal/debian",
+    "offlineBundlePath": null,
+    "digestPinned": true
+  },
+  "evidenceCollection": {
+    "outputDirectory": "/var/lib/kordex/m3-evidence/vmware-debian138",
+    "collectorIdentity": "kiqt-collector-vsphere",
+    "corroborationMode": "host-and-cluster",
+    "trustStateEndpoint": "https://trust-state.corp.internal:8443",
+    "replayRegistryEndpoint": "https://replay-registry.corp.internal:8443/v1/replay-registry"
+  },
+  "providerMetadata": {
+    "vcenter": "vcenter01.corp.internal",
+    "datacenter": "dc-east"
+  },
+  "hosts": [
+    {
+      "hostId": "vsphere-vm-301",
+      "hostname": "vmw-cp-01.corp.internal",
+      "machineId": null,
+      "clusterRole": "control-plane",
+      "maintenanceRole": "control-plane-pinned",
+      "site": {
+        "siteId": "vsphere-dc-east",
+        "region": "onprem-east",
+        "availabilityZone": "esxi-cluster-a",
+        "failureDomain": "esxi-01"
+      },
+      "operatingSystem": {
+        "family": "debian",
+        "distribution": "Debian GNU/Linux 13 (trixie)",
+        "exactVersion": "13.8",
+        "kernelVersion": "6.12.57+deb13-amd64",
+        "licenseVerification": "debian-free"
+      },
+      "architecture": "amd64",
+      "network": {
+        "managementAddress": "10.60.30.10",
+        "sshPort": 22,
+        "sshUser": "kordex-maint",
+        "hasPublicIp": false,
+        "interfaceName": "ens192"
+      },
+      "storage": {
+        "rootDevice": "/dev/sda2",
+        "rootFilesystem": "ext4",
+        "dataVolumes": ["/dev/sdb"],
+        "snapshotCapable": true,
+        "backupDomain": "vsan-east-01"
+      }
+    },
+    {
+      "hostId": "vsphere-vm-302",
+      "hostname": "vmw-wk-01.corp.internal",
+      "machineId": null,
+      "clusterRole": "worker",
+      "maintenanceRole": "maintenance-target",
+      "site": {
+        "siteId": "vsphere-dc-east",
+        "region": "onprem-east",
+        "availabilityZone": "esxi-cluster-a",
+        "failureDomain": "esxi-02"
+      },
+      "operatingSystem": {
+        "family": "debian",
+        "distribution": "Debian GNU/Linux 13 (trixie)",
+        "exactVersion": "13.8",
+        "kernelVersion": "6.12.57+deb13-amd64",
+        "licenseVerification": "debian-free"
+      },
+      "architecture": "amd64",
+      "network": {
+        "managementAddress": "10.60.30.11",
+        "sshPort": 22,
+        "sshUser": "kordex-maint",
+        "hasPublicIp": false,
+        "interfaceName": "ens192"
+      },
+      "storage": {
+        "rootDevice": "/dev/sda2",
+        "rootFilesystem": "ext4",
+        "dataVolumes": ["/dev/sdb"],
+        "snapshotCapable": true,
+        "backupDomain": "vsan-east-01"
+      }
+    },
+    {
+      "hostId": "vsphere-vm-303",
+      "hostname": "vmw-wk-02.corp.internal",
+      "machineId": null,
+      "clusterRole": "worker",
+      "maintenanceRole": "maintenance-peer",
+      "site": {
+        "siteId": "vsphere-dc-east",
+        "region": "onprem-east",
+        "availabilityZone": "esxi-cluster-b",
+        "failureDomain": "esxi-03"
+      },
+      "operatingSystem": {
+        "family": "debian",
+        "distribution": "Debian GNU/Linux 13 (trixie)",
+        "exactVersion": "13.8",
+        "kernelVersion": "6.12.57+deb13-amd64",
+        "licenseVerification": "debian-free"
+      },
+      "architecture": "amd64",
+      "network": {
+        "managementAddress": "10.60.30.12",
+        "sshPort": 22,
+        "sshUser": "kordex-maint",
+        "hasPublicIp": false,
+        "interfaceName": "ens192"
+      },
+      "storage": {
+        "rootDevice": "/dev/sda2",
+        "rootFilesystem": "ext4",
+        "dataVolumes": ["/dev/sdb"],
+        "snapshotCapable": true,
+        "backupDomain": "vsan-east-02"
+      }
+    }
+  ]
+}

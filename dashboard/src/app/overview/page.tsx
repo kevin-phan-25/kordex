@@ -31,14 +31,14 @@ export default async function Overview(){
   const nodes=nodeLoad.value??{items:[],limit:5,offset:0}
   const activeCampaigns=campaigns.items.filter(c=>!terminal.includes(c.phase))
   const metrics=[
-    ['Fleets',summary?.fleets??'—','Organization inventory',Layers,'teal'],
-    ['Sites',summary?.sites??'—','Geographic locations',Layers,'teal'],
-    ['Clusters',summary?.clusters??'—',summary?`${summary.disconnectedClusters} with stale agent evidence`:'Summary unavailable',Server,'orange'],
-    ['Nodes',summary?.nodes??'—',summary?`${summary.healthyNodes} healthy with fresh reports`:'Summary unavailable',Boxes,''],
-    ['Active campaigns',summary?.activeCampaigns??'—','Across all rollout stages',Workflow,'orange'],
-    ['Unhealthy / unknown',summary?summary.unhealthyNodes+summary.unknownNodes:'—',summary?`${summary.unknownNodes} unknown`:'Summary unavailable',ShieldAlert,'red'],
-    ['Blocked operations',summary?.blockedOperations??'—',summary?`${summary.retainedReservations} reservations retained`:'Summary unavailable',AlertTriangle,'red'],
-    ['Failed operations',summary?.failedOperations??'—',summary?`${summary.pendingOperations} pending delivery`:'Summary unavailable',AlertTriangle,'orange'],
+    ['Fleets',summary?.fleets??'—','Organization inventory',Layers,'teal','/fleet?tab=fleets'],
+    ['Sites',summary?.sites??'—','Geographic locations',Layers,'teal','/fleet?tab=sites'],
+    ['Clusters',summary?.clusters??'—',summary?`${summary.disconnectedClusters} with stale agent evidence`:'Summary unavailable',Server,'orange','/fleet?tab=clusters'],
+    ['Nodes',summary?.nodes??'—',summary?`${summary.healthyNodes} healthy with fresh reports`:'Summary unavailable',Boxes,'','/fleet?tab=nodes'],
+    ['Active campaigns',summary?.activeCampaigns??'—','Across all rollout stages',Workflow,'orange','/campaigns'],
+    ['Unhealthy / unknown',summary?summary.unhealthyNodes+summary.unknownNodes:'—',summary?`${summary.unknownNodes} unknown`:'Summary unavailable',ShieldAlert,'red','/fleet?tab=nodes'],
+    ['Blocked operations',summary?.blockedOperations??'—',summary?`${summary.retainedReservations} reservations retained`:'Summary unavailable',AlertTriangle,'red','/recovery?phase=Blocked'],
+    ['Failed operations',summary?.failedOperations??'—',summary?`${summary.pendingOperations} pending delivery`:'Summary unavailable',AlertTriangle,'orange','/recovery?phase=Failed'],
   ] as const
 
   return <Shell brand={publicBrand()} identity={{name:session.name,email:session.email,role:session.role,subject:session.sub}} organization={session.organizationID} organizationName={session.organizationName}>
@@ -47,8 +47,8 @@ export default async function Overview(){
     {(summaryLoad.failed||campaignLoad.failed||clusterLoad.failed||nodeLoad.failed)&&<div className="banner warning"><AlertTriangle size={16}/><span>Some dashboard data could not be loaded. The affected sections are marked unavailable; empty results are not treated as zero inventory.</span></div>}
     {summary&&(summary.disconnectedClusters>0||summary.blockedOperations>0||summary.retainedReservations>0)&&<div className="banner warning"><AlertTriangle size={16}/><span>{summary.disconnectedClusters>0&&`${summary.disconnectedClusters} clusters have stale agent or inventory evidence. `}{summary.blockedOperations>0&&`${summary.blockedOperations} operations are blocked and need review. `}{summary.retainedReservations>0&&`${summary.retainedReservations} reservations remain held until terminal status is verified.`}</span></div>}
 
-    <div className="metrics-grid">{metrics.slice(0,4).map(([label,value,foot,Icon,tone])=><div className="card metric" key={label}><div className="metric-top"><span>{label}</span><span className={`metric-icon ${tone}`}><Icon size={15}/></span></div><div className="metric-value">{typeof value==='number'?value.toLocaleString():value}</div><div className="metric-foot">{foot}</div></div>)}</div>
-    <div className="metrics-grid">{metrics.slice(4).map(([label,value,foot,Icon,tone])=><div className="card metric" key={label}><div className="metric-top"><span>{label}</span><span className={`metric-icon ${tone}`}><Icon size={15}/></span></div><div className="metric-value">{typeof value==='number'?value.toLocaleString():value}</div><div className="metric-foot">{foot}</div></div>)}</div>
+    <div className="metrics-grid">{metrics.slice(0,4).map(([label,value,foot,Icon,tone,href])=><Link className="card metric" key={label} href={href} aria-label={`${label}: ${typeof value==='number'?value.toLocaleString():value}. ${foot}`}><div className="metric-top"><span>{label}</span><span className={`metric-icon ${tone}`}><Icon size={15}/></span></div><div className="metric-value">{typeof value==='number'?value.toLocaleString():value}</div><div className="metric-foot">{foot}</div></Link>)}</div>
+    <div className="metrics-grid">{metrics.slice(4).map(([label,value,foot,Icon,tone,href])=><Link className="card metric" key={label} href={href} aria-label={`${label}: ${typeof value==='number'?value.toLocaleString():value}. ${foot}`}><div className="metric-top"><span>{label}</span><span className={`metric-icon ${tone}`}><Icon size={15}/></span></div><div className="metric-value">{typeof value==='number'?value.toLocaleString():value}</div><div className="metric-foot">{foot}</div></Link>)}</div>
 
     <div className="grid-two">
       <section className="card"><div className="card-head"><div><h2 className="card-title">Fleet health</h2><div className="card-description">Node readiness using current agent evidence</div></div><Link className="table-link" href="/fleet">View nodes <ArrowRight size={12}/></Link></div><div className="card-body">

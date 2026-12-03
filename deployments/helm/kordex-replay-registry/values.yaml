@@ -1,0 +1,58 @@
+image:
+  repository: kordex/replay-registry
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+replicas: 2
+service:
+  port: 8443
+  probePort: 8081
+config:
+  customerId: ""
+  registryIdentity: ""
+  namespace: production
+  enableConformanceNamespaces: false
+  allowedClientSubjects: []
+  productionRootConfigMapName: ""
+  productionRootKey: qualification-root.pub.pem
+  recoveryWitnessBindingConfigMapName: ""
+  recoveryWitnessPublicKeyConfigMapName: ""
+  recoveryWitnessCAConfigMapName: ""
+  authorizationPolicyConfigMapName: ""
+secrets:
+  databaseUrlSecretName: ""
+  databaseUrlKey: database-url
+  signingKeySecretName: ""
+  signingKeyKey: replay-registry.key.pem
+  checkpointAuthorityKeySecretName: ""
+  checkpointAuthorityKeyKey: replay-checkpoint-authority.key.pem
+  recoveryWitnessClientTLSSecretName: ""
+  recoveryWitnessClientCertKey: client.crt
+  recoveryWitnessClientKeyKey: client.key
+  tlsSecretName: ""
+  clientCASecretName: ""
+  clientCAKey: ca.crt
+  authTokenSecretName: ""
+  authTokenKey: bearer.token
+  recoveryFloorConfigMapName: ""
+  recoveryFloorKey: recovery-floors.json
+networkPolicy:
+  allowedIngressCIDRs: []
+  postgresCIDRs: []
+  recoveryWitnessCIDRs: []
+  postgresPort: 5432
+  recoveryWitnessPort: 443
+  dnsNamespaceSelector:
+    kubernetes.io/metadata.name: kube-system
+  dnsPodSelector:
+    k8s-app: kube-dns
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi

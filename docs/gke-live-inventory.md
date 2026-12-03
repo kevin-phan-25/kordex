@@ -10,9 +10,11 @@ The agent already uses the in-cluster Kubernetes API, a short-lived enrollment
 token, a persisted Ed25519 identity, signed reports, and bounded retry. The API
 provides organization-scoped cluster registration, enrollment, inventory, and
 dashboard endpoints. The GKE inventory-only Kustomize overlay keeps maintenance
-disabled and grants read access to inventory metadata, patch-only access to the
-named identity Secret state key, and access to its own Lease. The identity data
-is read from a read-only kubelet projection, not through the Kubernetes API.
+disabled and grants read access to inventory metadata, name-scoped get/patch
+access to the identity Secret state key, and access to its own Lease. The API
+read obtains the authoritative CAS bytes when kubelet's read-only projected
+volume lags after an update or restart; JSON Patch test/replace remains the
+concurrent-writer guard. No Secret list/watch access is granted.
 
 The live deployment is currently blocked: the local API is published only on
 `127.0.0.1:8081` (OIDC) and `127.0.0.1:8080` (local bootstrap). A GKE Pod cannot
@@ -265,10 +267,12 @@ target.
 
 The agent's cluster role lists Nodes, CSI node records, StorageClasses,
 admission configuration, and API discovery; a namespaced role reads
-`kube-system` DaemonSet names for CNI hints. It reads its own identity through
-a read-only kubelet Secret projection and can patch only the named identity
-Secret, but has no Kubernetes API Secret read permission. It does not grant
-workload mutation. Inventory
+`kube-system` DaemonSet names for CNI hints. Its identity Secret permission is
+limited by `resourceNames` to the single named Secret and verbs `get` and
+`patch`; it has no Secret list/watch access. The agent still uses a read-only
+kubelet projection for the local connectivity diagnostic, while the running
+agent reads authoritative state through the API and updates it with JSON Patch
+CAS. It does not grant workload mutation. Inventory
 contains node labels, taints, conditions, addresses, capacities, allocatable
 resources, provider IDs, and OS/runtime metadata; it does not collect workload
 environment variables, application Secrets, or Secret objects.

@@ -45,6 +45,34 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         self.assertIn('[[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]', self.release)
         self.assertIn(r"^v[0-9]+\.[0-9]+\.[0-9]+$", self.release)
 
+    def test_runtime_image_evaluation_is_non_publishing_and_covers_both_platforms(self) -> None:
+        marker = "  multiarch-runtime-evaluation:\n"
+        self.assertIn(marker, self.workflow)
+        evaluation = self.workflow.split(marker, maxsplit=1)[1].split("\n  release-images:\n", maxsplit=1)[0]
+        for component in ("postgres", "ansible-ee"):
+            for platform, arch in (("linux/amd64", "amd64"), ("linux/arm64", "arm64")):
+                with self.subTest(component=component, platform=platform):
+                    self.assertIn(f"- component: {component}\n            platform: {platform}\n            arch: {arch}", evaluation)
+        self.assertIn("permissions:\n      contents: read", evaluation)
+        self.assertNotIn("packages: write", evaluation)
+        self.assertNotIn("id-token: write", evaluation)
+        self.assertIn("push: false", evaluation)
+        self.assertIn("load: true", evaluation)
+        self.assertIn("BUILD_METADATA: ${{ steps.build.outputs.metadata }}", evaluation)
+        self.assertIn('descriptor.get("platform")', evaluation)
+        self.assertIn('original_config != imported_config', evaluation)
+        self.assertNotIn("metadata-file:", evaluation)
+        self.assertNotIn("provenance: mode=max", evaluation)
+        self.assertIn("severity: HIGH,CRITICAL", evaluation)
+        self.assertIn("format: cyclonedx", evaluation)
+        self.assertIn("output: kordex-${{ matrix.component }}-${{ matrix.arch }}.cdx.json", evaluation)
+        self.assertNotIn("matrix.platform }}.cdx.json", evaluation)
+        self.assertIn("scripts/test_postgres_runtime_image.py", evaluation)
+        self.assertIn("scripts/test_ansible_ee_runtime_container.py", evaluation)
+        self.assertIn("--arch \"${{ matrix.platform == 'linux/arm64' && 'arm64' || 'amd64' }}\"", evaluation)
+        self.assertIn("docker save", evaluation)
+        self.assertIn("docker load", evaluation)
+
     def test_release_waits_for_all_current_ci_jobs(self) -> None:
         required = (
             "terraform-self-managed-lab",
@@ -52,6 +80,7 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
             "offline-oci-podman",
             "go",
             "container",
+            "multiarch-runtime-evaluation",
             "dashboard",
             "envtest",
             "helm",
@@ -85,7 +114,7 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         self.assertIn('docker buildx imagetools create \\\n', self.release)
         self.assertIn("published version tag does not resolve to the scanned and signed manifest digest", self.release)
         self.assertGreaterEqual(self.release.count("could not safely determine"), 2)
-        self.assertIn("component: [control-plane, agent, operator, dashboard, ansible-ee, postgres, agent-relay, trust-state]", self.release)
+        self.assertIn("component: [control-plane, agent, operator, dashboard, ansible-ee, postgres, agent-relay, trust-state, replay-registry]", self.release)
         self.assertIn("integrations/Containerfile.agent-relay", self.release)
         self.assertIn("integrations/ansible-ee/Containerfile", self.release)
         self.assertIn("integrations/postgres/Containerfile", self.release)
@@ -153,17 +182,18 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         self.assertIsNotNone(matrix)
         components = set(matrix.group(1).replace(" ", "").split(","))
         self.assertTrue(required.issubset(components))
-        self.assertEqual(components - required, {"agent-relay", "trust-state"})
+        self.assertEqual(components - required, {"agent-relay", "trust-state", "replay-registry"})
 
     def test_ci_container_job_builds_each_locked_component_with_its_real_context(self) -> None:
         container = self.workflow.split("  container:\n", maxsplit=1)[1].split("\n  dashboard:", maxsplit=1)[0]
-        self.assertIn("component: [control-plane, agent, operator, dashboard, ansible-ee, postgres, agent-relay, trust-state]", container)
+        self.assertIn("component: [control-plane, agent, operator, dashboard, ansible-ee, postgres, agent-relay, trust-state, replay-registry]", container)
         self.assertIn("scripts/prepare-release-image-build-args.sh", container)
         self.assertIn("vars.KORDEX_ANSIBLE_EE_BASE", container)
         self.assertIn("vars.KORDEX_POSTGRES_BASE", container)
         self.assertIn("ansible-ee) file=integrations/ansible-ee/Containerfile; context=integrations/ansible-ee", container)
         self.assertIn("postgres) file=integrations/postgres/Containerfile; context=integrations/postgres", container)
         self.assertIn("control-plane/Dockerfile.trust-state", container)
+        self.assertIn("control-plane/Dockerfile.replay-registry", container)
         self.assertIn('docker build "${build_args[@]}"', container)
 
     def test_ansible_ee_base_build_arg_is_redeclared_after_from(self) -> None:
@@ -171,16 +201,34 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         lines = [line.strip() for line in containerfile.splitlines()]
         from_index = next(i for i, line in enumerate(lines) if line.startswith("FROM "))
         self.assertIn("ARG KORDEX_EE_BASE", lines[from_index + 1:])
+        self.assertIn("ARG KORDEX_REQUIREMENTS_SHA256", lines[from_index + 1:])
+
+    def test_ansible_runtime_dependencies_are_hash_locked_and_arch_scoped(self) -> None:
+        containerfile = (ROOT / "integrations/ansible-ee/Containerfile").read_text(encoding="utf-8")
+        requirements = (ROOT / "integrations/ansible-ee/requirements.lock").read_text(encoding="utf-8")
+        self.assertIn("ansible-core==2.21.7", requirements)
+        self.assertIn("--require-hashes", containerfile)
+        self.assertIn("apk-packages-amd64.lock", containerfile)
+        self.assertIn("apk-packages-arm64.lock", containerfile)
+        self.assertIn("apk add --no-network", containerfile)
+        self.assertIn("USER 1000:1000", containerfile)
 
     def test_supporting_trust_state_release_evidence_is_separate_from_six_image_package(self) -> None:
         component_source = (ROOT / "scripts/assemble_m3_release_evidence.py").read_text()
-        self.assertIn("SUPPORTING_COMPONENTS = (\"trust-state\",)", component_source)
+        self.assertIn('SUPPORTING_COMPONENTS = ("trust-state", "replay-registry")', component_source)
         self.assertIn("control-plane/Dockerfile.trust-state", self.release)
-        self.assertIn("kordex-supporting-image-evidence-trust-state", self.release)
+        self.assertIn("control-plane/Dockerfile.replay-registry", self.release)
+        self.assertIn("kordex-supporting-image-evidence-{0}", self.release)
         self.assertIn("pattern: kordex-m3-image-evidence-*", self.release)
         assembler = self.release.split("  assemble-m3-release-evidence:\n", maxsplit=1)[1]
-        self.assertNotIn("kordex-supporting-image-evidence", assembler)
+        self.assertIn("pattern: kordex-supporting-image-evidence-trust-state-", assembler)
+        self.assertIn("path: release-evidence-supporting-inputs", assembler)
+        self.assertIn("Package supporting trust-state evidence separately", assembler)
+        self.assertIn('"cryptographicVerification": "NOT RUN"', assembler)
+        self.assertIn("kordex-supporting-trust-state-release-", assembler)
+        self.assertIn("retention-days: 90", assembler)
         self.assertIn("supporting trust-state service", self.workflow)
+        self.assertIn("python3 -m unittest scripts.test_prepare_offline_supporting_image -v", self.workflow)
 
     def test_assemble_job_validates_and_excludes_supplemental_agent_relay(self) -> None:
         signer = self.release.split("  assemble-m3-release-evidence:\n", maxsplit=1)[1]

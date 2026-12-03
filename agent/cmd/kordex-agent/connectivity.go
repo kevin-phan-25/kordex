@@ -33,7 +33,7 @@ func runConnectivityCheck(args []string) int {
 	if statePath == "" {
 		return writeConnectivityResult(result)
 	}
-	identity, err := (state.ProjectedSecretStore{Path: statePath}).Load(context.Background())
+	identity, err := (&state.ProjectedSecretStore{Path: statePath}).Load(context.Background())
 	if err != nil {
 		result.Status = "agent_identity_unavailable"
 		return writeConnectivityResult(result)
