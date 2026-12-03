@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github/workflows/ci.yaml"
 RELEASE_JOB = "  release-images:\n"
 ACTION_REF = re.compile(r"^\s+uses:\s+([^\s]+)\s*$", re.MULTILINE)
+ALL_ACTION_REFS = re.compile(r"(?m)^\s*-?\s*uses:\s*([^\s#]+)")
 SHA_PIN = re.compile(r"^[^@]+@[0-9a-f]{40}$")
 
 
@@ -173,6 +174,11 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
 
     def test_release_actions_are_pinned_to_full_commit_shas(self) -> None:
         for action in ACTION_REF.findall(self.release):
+            with self.subTest(action=action):
+                self.assertRegex(action, SHA_PIN)
+
+    def test_every_workflow_action_is_pinned_to_a_full_commit_sha(self) -> None:
+        for action in ALL_ACTION_REFS.findall(self.workflow):
             with self.subTest(action=action):
                 self.assertRegex(action, SHA_PIN)
 
