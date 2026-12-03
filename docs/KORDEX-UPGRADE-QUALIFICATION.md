@@ -20,7 +20,8 @@ reproduction before another authorized campaign.
 The package remained at `593.0.0-0` (candidate `594.0.1-0`); a read-only APT
 simulation proposed one upgrade and no removals. No host package transaction or
 reboot occurred. Kordex recorded `WorkloadRecoveryVerified`, the operation
-reached terminal `Failed`, and the campaign paused on `UpgradePreflightFailed`.
+reached terminal `Failed` with `UpgradePreflightFailed`, and the campaign
+paused with `SafetyViolation`.
 Worker-2 returned Ready and schedulable. It had no application pods before the
 attempt; the two `demo-web` replicas remained on worker-1. This attempt is not
 package-upgrade, drain, or zero-downtime evidence. Automatic APT timers were
