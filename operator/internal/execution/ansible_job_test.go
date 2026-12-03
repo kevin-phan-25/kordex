@@ -1020,6 +1020,35 @@ func TestAnsibleExecutorRequiresExactDigestAllowlist(t *testing.T) {
 	}
 }
 
+func TestEEFailureDiagnosticsRequireExplicitOptIn(t *testing.T) {
+	request := AnsibleJobRequest{
+		OperationID: "2e15e264-6bc4-4574-8e13-11a135b90e58", OwnerName: "op-2e15e264-6bc4-4574-8e13-11a135b90e58",
+		OwnerUID: types.UID("b9fdd230-06be-4a45-8b7e-88e5fa25669e"), NodeName: "worker-01",
+		NodeUID: "00c85ae4-f827-42c8-b43b-b1b0085b1781", Address: "10.0.0.10", PlanDigest: strings.Repeat("b", 64),
+		Phase: EEPhasePreflight,
+		Policy: protocol.UpgradePolicy{
+			ExecutionEnvironment: "registry.example/kordex/ee@sha256:" + strings.Repeat("a", 64),
+			ExecutionTimeout:     time.Minute, RebootTimeout: time.Minute, VerificationTimeout: time.Minute,
+		},
+	}
+	for _, enabled := range []bool{false, true} {
+		executor := &AnsibleJobExecutor{SSHUser: "kordex", DiagnosticOutput: enabled}
+		job := executor.job(request, eeJobName(request.OperationID, request.Phase))
+		found := false
+		for _, env := range job.Spec.Template.Spec.Containers[0].Env {
+			if env.Name == "KORDEX_EE_DIAGNOSTIC_OUTPUT" {
+				found = true
+				if env.Value != "true" {
+					t.Fatalf("diagnostic opt-in value = %q, want true", env.Value)
+				}
+			}
+		}
+		if found != enabled {
+			t.Fatalf("diagnostic env present=%t with feature enabled=%t", found, enabled)
+		}
+	}
+}
+
 func TestReceiptSurvivesJobRemovalAndOperatorRestart(t *testing.T) {
 	ctx := context.Background()
 	client := newExecutionFakeClient()

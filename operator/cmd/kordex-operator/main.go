@@ -236,6 +236,10 @@ func configuredUpgradeExecutor(kube kubernetes.Interface, namespace string) (*ex
 	default:
 		return nil, fmt.Errorf("KORDEX_ENABLE_HOST_UPGRADES must be true or false")
 	}
+	diagnosticOutput := os.Getenv("KORDEX_EE_DIAGNOSTIC_OUTPUT")
+	if diagnosticOutput != "" && diagnosticOutput != "true" && diagnosticOutput != "false" {
+		return nil, fmt.Errorf("KORDEX_EE_DIAGNOSTIC_OUTPUT must be true or false")
+	}
 	executor := &execution.AnsibleJobExecutor{
 		Client:                       kube,
 		Namespace:                    namespace,
@@ -246,6 +250,7 @@ func configuredUpgradeExecutor(kube kubernetes.Interface, namespace string) (*ex
 		KnownHostsConfigMap:          os.Getenv("KORDEX_UPGRADE_KNOWN_HOSTS"),
 		AllowedExecutionEnvironments: configuredCSV(os.Getenv("KORDEX_UPGRADE_EE_ALLOWLIST")),
 		ImagePullSecrets:             configuredCSV(os.Getenv("KORDEX_UPGRADE_IMAGE_PULL_SECRETS")),
+		DiagnosticOutput:             diagnosticOutput == "true",
 	}
 	if err := executor.Validate(); err != nil {
 		return nil, fmt.Errorf("validate optional host upgrade executor configuration: %w", err)
