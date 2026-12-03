@@ -4,6 +4,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"testing"
 
 	"kordex.local/control-plane/internal/store"
@@ -69,13 +70,20 @@ func TestOrganizationRouteAuthorizationIsExactAndDenyByDefault(t *testing.T) {
 	roles := []string{"viewer", "operator", "approver", "administrator"}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			r := &http.Request{Method: http.MethodGet, Pattern: tc.pattern}
+			method, _, _ := strings.Cut(tc.pattern, " ")
+			r := &http.Request{Method: method, Pattern: tc.pattern}
 			for _, role := range roles {
 				if got, want := authorizedRoute(r, role), tc.allowed[role]; got != want {
 					t.Errorf("role %q authorized=%t, want %t for %q", role, got, want, tc.pattern)
 				}
 			}
 		})
+	}
+	if authorizedRoute(&http.Request{Method: http.MethodPost, Pattern: "GET /v1/organizations/{organizationID}/clusters"}, "administrator") {
+		t.Fatal("route policy ignored a mismatch between request method and matched pattern")
+	}
+	if !authorizedRoute(&http.Request{Method: http.MethodHead, Pattern: "GET /v1/organizations/{organizationID}/clusters"}, "viewer") {
+		t.Fatal("HEAD request did not inherit the registered GET read policy")
 	}
 }
 

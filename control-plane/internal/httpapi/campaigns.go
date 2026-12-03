@@ -35,6 +35,10 @@ func authorizedRoute(r *http.Request, role string) bool {
 	if role != "viewer" && role != "operator" && role != "approver" && role != "administrator" {
 		return false
 	}
+	patternMethod, _, hasMethod := strings.Cut(r.Pattern, " ")
+	if !hasMethod || (r.Method != patternMethod && !(r.Method == http.MethodHead && patternMethod == http.MethodGet)) {
+		return false
+	}
 	access, exists := organizationRouteAccess[r.Pattern]
 	if !exists {
 		return false
