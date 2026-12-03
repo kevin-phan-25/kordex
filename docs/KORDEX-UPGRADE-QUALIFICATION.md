@@ -1,8 +1,38 @@
 # Kordex upgrade qualification
 
 The authoritative [matrix, lab prerequisites and evidence rules](production-upgrade-requirements.md)
-remain unchanged. Every disposable-host result is NOT RUN. There is no
-lab-qualified or production-qualified upgrade driver.
+remain unchanged. All 22 canonical M3 acceptance rows remain NOT RUN. There is
+no lab-qualified or production-qualified upgrade driver.
+
+## Disposable lab package attempt — 2026-12-03
+
+Kordex created and independently approved a fresh signed campaign for
+`google-cloud-cli` on disposable Debian 13 worker-2, with reboot policy
+`Never`. The scheduler admitted operation
+`99ac5f04-1338-4a76-9631-99462b6752d8`, but the operation failed in preflight
+before package execution. The Ansible EE diagnostic identifies the task as
+`Write the read-only preflight receipt on the EE controller`; raw task output
+was redacted by the execution wrapper, so the underlying filesystem error is
+not established. The Kubernetes Job used a read-only root filesystem and a
+writable `/var/run/kordex` emptyDir mount; the precise cause needs a focused
+reproduction before another authorized campaign.
+
+The package remained at `593.0.0-0` (candidate `594.0.1-0`); a read-only APT
+simulation proposed one upgrade and no removals. No host package transaction or
+reboot occurred. Kordex recorded `WorkloadRecoveryVerified`, the operation
+reached terminal `Failed`, and the campaign paused on `UpgradePreflightFailed`.
+Worker-2 returned Ready and schedulable. It had no application pods before the
+attempt; the two `demo-web` replicas remained on worker-1. This attempt is not
+package-upgrade, drain, or zero-downtime evidence. Automatic APT timers were
+restored active and enabled after the operation. The independent lab shutdown
+timer was verified active on all four VMs for 2026-12-04 08:00 UTC and was not
+changed.
+
+An owner-only local record and sanitized Job diagnostic are preserved under
+`qualification/evidence/real-host-package-20261203/`. This unsuccessful demo
+does not change the formal matrix: 0/22 accepted, with all 22 rows NOT RUN;
+the qualification controller remains blocked on signed lab inputs, trust,
+corroboration, and independent evidence acceptance.
 
 ## Executable tooling
 
