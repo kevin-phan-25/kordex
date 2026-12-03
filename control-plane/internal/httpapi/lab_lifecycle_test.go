@@ -25,6 +25,60 @@ func TestLabLifecycleMutationsRequireAdministrator(t *testing.T) {
 	}
 }
 
+func TestOrganizationRouteAuthorizationIsExactAndDenyByDefault(t *testing.T) {
+	tests := []struct {
+		name, pattern string
+		allowed       map[string]bool
+	}{
+		{
+			name:    "cluster read permits viewer",
+			pattern: "GET /v1/organizations/{organizationID}/clusters",
+			allowed: map[string]bool{"viewer": true, "operator": true, "approver": true, "administrator": true},
+		},
+		{
+			name:    "cluster creation is operator scoped",
+			pattern: "POST /v1/organizations/{organizationID}/clusters",
+			allowed: map[string]bool{"operator": true, "administrator": true},
+		},
+		{
+			name:    "campaign approval requires approver",
+			pattern: "POST /v1/organizations/{organizationID}/campaigns/{campaignID}/approve",
+			allowed: map[string]bool{"approver": true, "administrator": true},
+		},
+		{
+			name:    "campaign resume permits operator or approver",
+			pattern: "POST /v1/organizations/{organizationID}/campaigns/{campaignID}/resume",
+			allowed: map[string]bool{"operator": true, "approver": true, "administrator": true},
+		},
+		{
+			name:    "membership reads are administrator scoped",
+			pattern: "GET /v1/organizations/{organizationID}/memberships",
+			allowed: map[string]bool{"administrator": true},
+		},
+		{
+			name:    "unknown route denied even to administrator",
+			pattern: "GET /v1/organizations/{organizationID}/new-unreviewed-endpoint",
+			allowed: map[string]bool{},
+		},
+		{
+			name:    "unknown method denied even to administrator",
+			pattern: "PATCH /v1/organizations/{organizationID}/clusters",
+			allowed: map[string]bool{},
+		},
+	}
+	roles := []string{"viewer", "operator", "approver", "administrator"}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &http.Request{Method: http.MethodGet, Pattern: tc.pattern}
+			for _, role := range roles {
+				if got, want := authorizedRoute(r, role), tc.allowed[role]; got != want {
+					t.Errorf("role %q authorized=%t, want %t for %q", role, got, want, tc.pattern)
+				}
+			}
+		})
+	}
+}
+
 func TestLabLifecycleAuthorizationProbeIsReadOnlyAndAdministratorOnly(t *testing.T) {
 	org, cluster := store.NewID(), store.NewID()
 	for _, role := range []string{"viewer", "operator", "approver", "administrator"} {

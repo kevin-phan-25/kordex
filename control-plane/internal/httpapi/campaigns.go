@@ -35,28 +35,112 @@ func authorizedRoute(r *http.Request, role string) bool {
 	if role != "viewer" && role != "operator" && role != "approver" && role != "administrator" {
 		return false
 	}
-	if strings.HasSuffix(r.Pattern, "/lab-lifecycle/authorization") || strings.HasSuffix(r.Pattern, "/memberships") {
-		return role == "administrator"
-	}
-	if r.Method == http.MethodGet || r.Method == http.MethodHead {
-		return true
-	}
-	if strings.Contains(r.Pattern, "/lab-lifecycle") {
-		return role == "administrator"
+	access, exists := organizationRouteAccess[r.Pattern]
+	if !exists {
+		return false
 	}
 	if role == "administrator" {
 		return true
 	}
-	if strings.Contains(r.Pattern, "/campaigns") {
-		if strings.HasSuffix(r.Pattern, "/approve") || strings.HasSuffix(r.Pattern, "/reject") || strings.HasSuffix(r.Pattern, "/revoke") {
-			return role == "approver"
-		}
-		if strings.HasSuffix(r.Pattern, "/resume") {
-			return role == "approver" || role == "operator"
-		}
+	switch access {
+	case routeViewer:
+		return role == "viewer" || role == "operator" || role == "approver"
+	case routeOperator:
 		return role == "operator"
+	case routeApprover:
+		return role == "approver"
+	case routeOperatorOrApprover:
+		return role == "operator" || role == "approver"
+	case routeAdministrator:
+		return false
+	default:
+		return false
 	}
-	return role == "operator" && strings.Contains(r.Pattern, "/operations")
+}
+
+type routeAccess uint8
+
+const (
+	routeViewer routeAccess = iota + 1
+	routeOperator
+	routeApprover
+	routeOperatorOrApprover
+	routeAdministrator
+)
+
+// organizationRouteAccess is an explicit method-and-pattern allowlist. New
+// organization routes remain denied until their access policy is added here.
+var organizationRouteAccess = buildOrganizationRouteAccess()
+
+func buildOrganizationRouteAccess() map[string]routeAccess {
+	access := map[string]routeAccess{}
+	add := func(policy routeAccess, patterns ...string) {
+		for _, pattern := range patterns {
+			access[pattern] = policy
+		}
+	}
+	add(routeViewer,
+		"GET /v1/organizations/{organizationID}",
+		"GET /v1/organizations/{organizationID}/sites",
+		"GET /v1/organizations/{organizationID}/fleets",
+		"GET /v1/organizations/{organizationID}/clusters",
+		"GET /v1/organizations/{organizationID}/clusters/{clusterID}/nodes",
+		"GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-policies",
+		"GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads",
+		"GET /v1/organizations/{organizationID}/clusters/{clusterID}/operations",
+		"GET /v1/organizations/{organizationID}/clusters/{clusterID}/lab-lifecycle",
+		"GET /v1/organizations/{organizationID}/campaigns",
+		"GET /v1/organizations/{organizationID}/campaigns/{campaignID}",
+		"GET /v1/organizations/{organizationID}/campaigns/{campaignID}/targets",
+		"GET /v1/organizations/{organizationID}/campaigns/{campaignID}/operations",
+		"GET /v1/organizations/{organizationID}/campaigns/{campaignID}/events",
+		"GET /v1/organizations/{organizationID}/campaigns/{campaignID}/approvals",
+		"GET /v1/organizations/{organizationID}/operations",
+		"GET /v1/organizations/{organizationID}/concurrency-policy",
+		"GET /v1/organizations/{organizationID}/summary",
+		"GET /v1/organizations/{organizationID}/identity",
+		"GET /v1/organizations/{organizationID}/nodes",
+		"GET /v1/organizations/{organizationID}/audit",
+		"GET /v1/organizations/{organizationID}/audit/export",
+		"GET /v1/organizations/{organizationID}/dashboard/fleets",
+		"GET /v1/organizations/{organizationID}/dashboard/sites",
+		"GET /v1/organizations/{organizationID}/dashboard/clusters",
+		"GET /v1/organizations/{organizationID}/lifecycle-drivers",
+		"GET /v1/organizations/{organizationID}/kubernetes-compatibility",
+	)
+	add(routeOperator,
+		"POST /v1/organizations/{organizationID}/sites",
+		"POST /v1/organizations/{organizationID}/fleets",
+		"POST /v1/organizations/{organizationID}/clusters",
+		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens",
+		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/revoke",
+		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/operations",
+		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/operations/{operationID}/cancel",
+		"POST /v1/organizations/{organizationID}/campaigns",
+		"POST /v1/organizations/{organizationID}/campaigns/preview",
+		"PUT /v1/organizations/{organizationID}/campaigns/{campaignID}",
+		"POST /v1/organizations/{organizationID}/campaigns/{campaignID}/start",
+		"POST /v1/organizations/{organizationID}/campaigns/{campaignID}/pause",
+		"POST /v1/organizations/{organizationID}/campaigns/{campaignID}/cancel",
+	)
+	add(routeApprover,
+		"POST /v1/organizations/{organizationID}/campaigns/{campaignID}/approve",
+		"POST /v1/organizations/{organizationID}/campaigns/{campaignID}/reject",
+		"POST /v1/organizations/{organizationID}/campaigns/{campaignID}/approvals/{approvalID}/revoke",
+	)
+	add(routeOperatorOrApprover, "POST /v1/organizations/{organizationID}/campaigns/{campaignID}/resume")
+	add(routeAdministrator,
+		"GET /v1/organizations/{organizationID}/memberships",
+		"PUT /v1/organizations/{organizationID}/memberships",
+		"GET /v1/organizations/{organizationID}/clusters/{clusterID}/lab-lifecycle/authorization",
+		"PUT /v1/organizations/{organizationID}/concurrency-policy",
+		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/lab-lifecycle/stop",
+		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/lab-lifecycle/stop/started",
+		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/lab-lifecycle/stop/complete",
+		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/lab-lifecycle/start",
+		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/lab-lifecycle/start/complete",
+	)
+	return access
 }
 func (s *Server) registerCampaignRoutes(m *http.ServeMux) {
 	base := "/v1/organizations/{organizationID}"
