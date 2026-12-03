@@ -36,8 +36,9 @@ full acceptance criteria.
 
 ## M3 frozen status — 2026-12-03
 
-Controller snapshot: `qualification/evidence/m3/controller-status-20261203.json`
-(captured 2026-12-03 19:04:40 UTC; SHA-256
+Local-only, uncommitted controller snapshot:
+`qualification/evidence/m3/controller-status-20261203.json` (captured
+2026-12-03 19:04:40 UTC; SHA-256
 `1d9d84162fc2a48cbdcd265a58fe198b0c3b515443a28804a4daadf9fb095b51`), from
 main `ce4d69278f753594c81876f837e6b277432b70b8`. Result: **M3 NOT COMPLETE,
 0/22 accepted, 22 NOT RUN, `qualificationAccepted: false`, 47 missing inputs,
