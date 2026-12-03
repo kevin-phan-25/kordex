@@ -34,6 +34,70 @@ Traceability only (no requirement completion claimed): UPG-02, UPG-03,
 UPG-09, UPG-12, and UPG-18. The single demonstration does not satisfy their
 full acceptance criteria.
 
+## M3 frozen status — 2026-12-03
+
+Controller snapshot: `qualification/evidence/m3/controller-status-20261203.json`
+(captured 2026-12-03 18:57:57 UTC; SHA-256
+`1d9d84162fc2a48cbdcd265a58fe198b0c3b515443a28804a4daadf9fb095b51`), from
+main `ce4d69278f753594c81876f837e6b277432b70b8`. Result: **M3 NOT COMPLETE,
+0/22 accepted, 22 NOT RUN, `qualificationAccepted: false`, 47 missing inputs,
+23 open dependencies**. No row was accepted in this session.
+
+The earlier package archive above exists and its 55 checksums were verified,
+but the controller/evidence verifier does not ingest that single campaign as a
+canonical accepted row; it requires all 22 signed, corroborated matrix records
+and independent acceptance. The worker now has `google-cloud-cli` 594.0.1-0
+installed and as its APT candidate, with no reboot-required marker. No new
+campaign is justified or was started. The four lab VMs were RUNNING, nodes
+Ready, and the shutdown timer remained set for 2026-12-04 08:00 UTC at the
+last read-only check (2026-12-03 19:02 UTC).
+
+All canonical rows remain **NOT RUN — OWNER** (the prerequisite trust,
+artifact, identity, and approval inputs are absent; actual row execution also
+requires the approved lab): `clean-upgrade-debian`, `clean-upgrade-rhel`,
+`cancel-during-executing-debian`, `cancel-during-executing-rhel`,
+`cancel-during-reboot-debian`, `cancel-during-reboot-rhel`,
+`operator-restart-during-executing-debian`,
+`operator-restart-during-executing-rhel`, `ssh-loss-during-apply-debian`,
+`ssh-loss-during-apply-rhel`, `partial-package-application-debian`,
+`partial-package-application-rhel`, `reboot-never-returns-debian`,
+`reboot-never-returns-rhel`, `ssh-loss-after-reboot-request-debian`,
+`ssh-loss-after-reboot-request-rhel`, `wrong-machine-id-debian`,
+`wrong-machine-id-rhel`, `node-replaced-during-recovery-debian`,
+`node-replaced-during-recovery-rhel`, `wrong-kernel-after-reboot-debian`,
+`wrong-kernel-after-reboot-rhel`.
+
+Missing-input classification (all 47 controller inputs): **OWNER_ARTIFACT** —
+`applyApproval`, `collectorIdentity`, `debianAptMetadata`,
+`debianArtifactPreflightInputs`, `debianArtifactPreflightReport`,
+`debianImageApproval`, `debianPackageArtifacts`, `debianPackagePolicy`,
+`evidenceCustody`, `executionWindow`, `faultInjectionApprovals`,
+`gcpApiIamReview`, `gcpBillingBudget`, `gcpDisposableLabDesignation`,
+`gcpIapOsLoginSerial`, `gcpPrincipalAttestation`, `gcpProjectOwnership`,
+`gcpQuotaCapacity`, `helmSignerAllowlist`, `k3sBinaryLockAndSignature`,
+`k3sSystemImagesAndLock`, `kordexOciDigestLock`, `labDesignApproval`,
+`maintenanceApproval`, `maintenanceTrustConfiguration`, `networkApproval`,
+`planReviewApproval`, `relayPkiEvidence`, `replayRegistryConformance`,
+`reviewerIdentity`, `rhelArtifactPreflightInputs`,
+`rhelArtifactPreflightReport`, `rhelEntitlement`, `rhelImageApproval`,
+`rhelPackageArtifacts`, `rhelPackagePolicy`, `rhelRpmMetadata`,
+`signedReleaseBundle`, `toolProvenance`, `trustStateBackendConformance`.
+**LAB** — `connectivityEvidence`, `debianImageIdentityEvidence`,
+`hostInventory`, `networkConfiguration`, `postCreationImageEvidence`,
+`privateRegistryVerification`, `rhelImageIdentityEvidence`. **CODE: none;
+TIME: none** among the 47 inputs. The evidence-binding path intentionally
+fails closed; no acceptance shortcut was added.
+
+Open dependencies: **NOT PROVIDED** — `M3-TRUST-ROOTS`, `M3-IDENTITIES`,
+`M3-DEBIAN-IMAGE`, `M3-RHEL-IMAGE`, `M3-PACKAGE-ARTIFACTS`,
+`M3-K3S-ARTIFACTS`, `M3-KORDEX-ARTIFACTS`, `M3-LAB-DESIGN`,
+`M3-IMAGE-RISK-ACCEPTANCE`, `M3-FAULT-MECHANISMS`; **BLOCKED** —
+`M3-TRUST-STATE-BACKEND`, `M3-REPLAY-REGISTRY`, `M3-PRIVATE-REGISTRY`,
+`M3-GCP-IDENTITY`, `M3-BILLING-COST`, `M3-NETWORK-PKI`,
+`M3-PLAN-APPLY-AUTH`; **NOT RUN** — `M3-POSTCREATE-IDENTITY`,
+`M3-CONNECTIVITY-RECOVERY`, `M3-QUAL-PREFLIGHT`, `M3-22-REAL-HOST-ROWS`,
+`M3-EVIDENCE-ACCEPTANCE`, `M3-FINAL-SIGNOFF`.
+
 ## Earlier failed disposable lab package attempt — 2026-12-03
 
 This historical attempt was superseded by the successful demonstration above;

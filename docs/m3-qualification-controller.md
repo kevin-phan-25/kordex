@@ -150,8 +150,10 @@ protocol, backend, endpoint, conformance namespace, suite digest, reviewer,
 decision and expiry must match the root-signed configuration. Production
 loading goes through `m3_trust_state.load_customer_trust(transport, ...)`,
 which verifies root signature and the report before asking the adapter to
-advance the monotonic state. There is no selected internal reference transport adapter in this repository,
-so the internal lab trust stage remains blocked.
+advance the monotonic state. The transport adapter implementation exists in
+the repository, but no internal reference backend has been selected,
+configured, or operated for the lab. The internal lab trust stage therefore
+remains blocked until the backend passes conformance and independent review.
 
 The internal reference adapter can call the test harness in its isolated
 conformance namespace. The entry point is
