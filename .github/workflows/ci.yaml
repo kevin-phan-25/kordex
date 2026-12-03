@@ -337,8 +337,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        component: [postgres, ansible-ee]
-        platform: ["linux/amd64", "linux/arm64"]
+        include:
+          - component: postgres
+            platform: linux/amd64
+            arch: amd64
+          - component: postgres
+            platform: linux/arm64
+            arch: arm64
+          - component: ansible-ee
+            platform: linux/amd64
+            arch: amd64
+          - component: ansible-ee
+            platform: linux/arm64
+            arch: arm64
     steps:
       - uses: actions/checkout@v4
       - name: Require checked-out source to match the workflow event
@@ -451,30 +462,30 @@ jobs:
         with:
           image-ref: kordex:${{ matrix.component }}-evaluation
           format: cyclonedx
-          output: kordex-${{ matrix.component }}-${{ matrix.platform }}.cdx.json
+          output: kordex-${{ matrix.component }}-${{ matrix.arch }}.cdx.json
           exit-code: '0'
       - name: Validate SBOM and bind it to the source and platform image
         env:
           KORDEX_IMAGE_COMPONENT: ${{ matrix.component }}
         run: |
           set -euo pipefail
-          python3 scripts/validate_image_sbom.py "kordex-${KORDEX_IMAGE_COMPONENT}-${{ matrix.platform }}.cdx.json"
+          python3 scripts/validate_image_sbom.py "kordex-${KORDEX_IMAGE_COMPONENT}-${{ matrix.arch }}.cdx.json"
           image_config_digest="$(docker image inspect "kordex:${KORDEX_IMAGE_COMPONENT}-evaluation" --format '{{.Id}}')"
           python3 scripts/create_image_sbom_manifest.py \
             --component "$KORDEX_IMAGE_COMPONENT" \
             --source-commit "$GITHUB_SHA" \
             --image-config-digest "$image_config_digest" \
-            --sbom "kordex-${KORDEX_IMAGE_COMPONENT}-${{ matrix.platform }}.cdx.json" \
-            --output "kordex-${KORDEX_IMAGE_COMPONENT}-${{ matrix.platform }}.sbom-manifest.json"
+            --sbom "kordex-${KORDEX_IMAGE_COMPONENT}-${{ matrix.arch }}.cdx.json" \
+            --output "kordex-${KORDEX_IMAGE_COMPONENT}-${{ matrix.arch }}.sbom-manifest.json"
       - name: Retain non-publishing platform evaluation evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: kordex-${{ matrix.component }}-${{ matrix.platform }}-evaluation-${{ github.sha }}
+          name: kordex-${{ matrix.component }}-${{ matrix.arch }}-evaluation-${{ github.sha }}
           path: |
             runtime-image-evaluation.json
             kordex-build-metadata.json
-            kordex-${{ matrix.component }}-${{ matrix.platform }}.cdx.json
-            kordex-${{ matrix.component }}-${{ matrix.platform }}.sbom-manifest.json
+            kordex-${{ matrix.component }}-${{ matrix.arch }}.cdx.json
+            kordex-${{ matrix.component }}-${{ matrix.arch }}.sbom-manifest.json
           if-no-files-found: error
           retention-days: 30
 

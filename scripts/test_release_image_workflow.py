@@ -49,8 +49,10 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         marker = "  multiarch-runtime-evaluation:\n"
         self.assertIn(marker, self.workflow)
         evaluation = self.workflow.split(marker, maxsplit=1)[1].split("\n  release-images:\n", maxsplit=1)[0]
-        self.assertIn("component: [postgres, ansible-ee]", evaluation)
-        self.assertIn('platform: ["linux/amd64", "linux/arm64"]', evaluation)
+        for component in ("postgres", "ansible-ee"):
+            for platform, arch in (("linux/amd64", "amd64"), ("linux/arm64", "arm64")):
+                with self.subTest(component=component, platform=platform):
+                    self.assertIn(f"- component: {component}\n            platform: {platform}\n            arch: {arch}", evaluation)
         self.assertIn("permissions:\n      contents: read", evaluation)
         self.assertNotIn("packages: write", evaluation)
         self.assertNotIn("id-token: write", evaluation)
@@ -63,6 +65,8 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         self.assertNotIn("provenance: mode=max", evaluation)
         self.assertIn("severity: HIGH,CRITICAL", evaluation)
         self.assertIn("format: cyclonedx", evaluation)
+        self.assertIn("output: kordex-${{ matrix.component }}-${{ matrix.arch }}.cdx.json", evaluation)
+        self.assertNotIn("matrix.platform }}.cdx.json", evaluation)
         self.assertIn("scripts/test_postgres_runtime_image.py", evaluation)
         self.assertIn("scripts/test_ansible_ee_runtime_container.py", evaluation)
         self.assertIn("--arch \"${{ matrix.platform == 'linux/arm64' && 'arm64' || 'amd64' }}\"", evaluation)
