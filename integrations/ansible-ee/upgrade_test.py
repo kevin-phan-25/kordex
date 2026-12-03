@@ -1049,6 +1049,13 @@ class EntrypointFailureTest(unittest.TestCase):
         self.assertIn(self.payload["planDigest"], output.getvalue())
         self.assertEqual(self.ansible_call.kwargs["env"]["LANG"], "C.UTF-8")
         self.assertEqual(self.ansible_call.kwargs["env"]["LC_ALL"], "C.UTF-8")
+        inventory = (self.work / "inventory.ini").read_text(encoding="utf-8")
+        self.assertIn(
+            f"localhost ansible_connection=local ansible_remote_tmp={self.work / 'tmp'}\n",
+            inventory,
+        )
+        target_line = next(line for line in inventory.splitlines() if line.startswith("target "))
+        self.assertNotIn("ansible_remote_tmp", target_line)
         self.assertEqual(set(self.ansible_call.kwargs["env"]), {
             "PATH", "LANG", "LC_ALL", "ANSIBLE_CONFIG", "HOME", "ANSIBLE_HOME",
             "ANSIBLE_LOCAL_TEMP", "ANSIBLE_NOCOLOR", "ANSIBLE_HOST_KEY_CHECKING",

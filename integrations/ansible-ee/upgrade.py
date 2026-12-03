@@ -467,7 +467,9 @@ def run(request_path: Path, result_path: Path) -> None:
         + " ansible_user=" + ssh_user
         + " ansible_ssh_private_key_file=" + str(key_path)
         + " ansible_ssh_common_args='-o HostKeyAlias=" + request["node"]["name"] + "'"
-        + " ansible_python_interpreter=auto_silent\n",
+        + " ansible_python_interpreter=auto_silent\n"
+        + "\n[kordex_execution_environment]\n"
+        + "localhost ansible_connection=local ansible_remote_tmp=" + str(work / "tmp") + "\n",
         encoding="utf-8",
     )
     inventory.chmod(0o600)
