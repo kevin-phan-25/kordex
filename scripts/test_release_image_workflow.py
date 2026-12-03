@@ -65,6 +65,7 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         self.assertIn("format: cyclonedx", evaluation)
         self.assertIn("scripts/test_postgres_runtime_image.py", evaluation)
         self.assertIn("scripts/test_ansible_ee_runtime_container.py", evaluation)
+        self.assertIn("--arch \"${{ matrix.platform == 'linux/arm64' && 'arm64' || 'amd64' }}\"", evaluation)
         self.assertIn("docker save", evaluation)
         self.assertIn("docker load", evaluation)
 

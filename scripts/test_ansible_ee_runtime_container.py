@@ -35,11 +35,15 @@ def main() -> int:
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--image", required=True, help="already-built local Ansible EE image")
+    parser.add_argument("--arch", choices=("amd64", "arm64"), help="target image architecture to execute")
     args = parser.parse_args()
     image = args.image
     image_info = json.loads(run(["podman", "image", "inspect", image], capture=True).stdout)[0]
     if image_info["Config"].get("User") != "1000:1000":
         raise RuntimeError(f"EE image has unexpected configured user: {image_info['Config'].get('User')!r}")
+    if args.arch and image_info.get("Architecture") != args.arch:
+        raise RuntimeError(f"EE image architecture differs from requested runtime architecture {args.arch!r}")
+    target_arch_args = ["--arch", args.arch] if args.arch else []
     digest = image_info.get("Digest", "")
     if not digest.startswith("sha256:") or len(digest) != 71:
         raise RuntimeError("Podman did not report a local manifest digest for the built EE image")
@@ -145,13 +149,13 @@ def main() -> int:
                 )
                 run([
                     "podman", "run", "--rm", "--passwd=false", "--user", "1000:1000", "--read-only",
-                    "--cap-drop=all", "--security-opt=no-new-privileges", "--network", network,
+                    *target_arch_args, "--cap-drop=all", "--security-opt=no-new-privileges", "--network", network,
                     "-v", f"{private_dir}:/run/kordex-ssh:ro,Z",
                     "-v", f"{runtime_dir}:/var/run/kordex:rw,Z",
                     "--entrypoint", "/bin/sh", image, "-ec", probe_script,
                 ])
                 result = run([
-                    "podman", "run", "--rm", "--passwd=false", "--user", "1000:1000",
+                    "podman", "run", "--rm", *target_arch_args, "--passwd=false", "--user", "1000:1000",
                     "--read-only", "--cap-drop=all", "--security-opt=no-new-privileges",
                     "--network", network, "-e", "KORDEX_ANSIBLE_USER=root",
                     "-v", f"{request_file}:/etc/kordex/request.json:ro,Z",

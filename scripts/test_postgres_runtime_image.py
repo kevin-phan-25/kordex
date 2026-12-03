@@ -56,9 +56,9 @@ def main() -> int:
     try:
         # This disposable volume starts empty. Prepare its numeric owner explicitly,
         # then run PostgreSQL as the same UID/GID used by the GKE deployment.
-        docker(["run", "--rm", "--user", "0:0", "--volume", f"{volume}:/volume",
+        docker(["run", "--rm", "--platform", args.platform, "--user", "0:0", "--volume", f"{volume}:/volume",
                 "--entrypoint", "/bin/sh", args.image, "-ec", "chown 999:999 /volume"], capture=True)
-        docker(["run", "--detach", "--name", name, "--network", network,
+        docker(["run", "--detach", "--platform", args.platform, "--name", name, "--network", network,
                 "--network-alias", "pg-evaluation", "--user", "999:999",
                 "--mount", f"type=volume,src={volume},dst=/var/lib/postgresql/data",
                 "--env", "POSTGRES_USER", "--env", "POSTGRES_PASSWORD", "--env", "POSTGRES_DB",
@@ -76,7 +76,7 @@ def main() -> int:
             raise RuntimeError("PostgreSQL did not become ready; container logs follow:\n" + logs[-8000:])
 
         def psql(sql: str) -> str:
-            result = docker(["run", "--rm", "--network", network, "--env", "PGPASSWORD",
+            result = docker(["run", "--rm", "--platform", args.platform, "--network", network, "--env", "PGPASSWORD",
                              "--entrypoint", "psql", args.image, "-X", "-h", "pg-evaluation",
                              "-U", "kordex_eval", "-d", "kordex_eval", "-At", "-v", "ON_ERROR_STOP=1",
                              "-c", sql], env={"PGPASSWORD": password}, capture=True)
@@ -102,7 +102,7 @@ def main() -> int:
                       "SELECT max(version) FROM schema_migrations;")
         if "Kordex α résumé Ångström" not in before or not before.rstrip().endswith("17"):
             raise RuntimeError("initial SQL, UTF-8 data, or migration marker verification failed")
-        rejected = docker(["run", "--rm", "--network", network, "--env", "PGPASSWORD",
+        rejected = docker(["run", "--rm", "--platform", args.platform, "--network", network, "--env", "PGPASSWORD",
                            "--entrypoint", "psql", args.image, "-X", "-h", "pg-evaluation",
                            "-U", "kordex_eval", "-d", "kordex_eval", "-At", "-c", "SELECT 1;"],
                           env={"PGPASSWORD": "intentionally-invalid"}, capture=True, check=False)
