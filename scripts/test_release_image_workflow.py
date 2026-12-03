@@ -45,6 +45,24 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         self.assertIn('[[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]', self.release)
         self.assertIn(r"^v[0-9]+\.[0-9]+\.[0-9]+$", self.release)
 
+    def test_runtime_image_evaluation_is_non_publishing_and_covers_both_platforms(self) -> None:
+        marker = "  multiarch-runtime-evaluation:\n"
+        self.assertIn(marker, self.workflow)
+        evaluation = self.workflow.split(marker, maxsplit=1)[1].split("\n  release-images:\n", maxsplit=1)[0]
+        self.assertIn("component: [postgres, ansible-ee]", evaluation)
+        self.assertIn('platform: ["linux/amd64", "linux/arm64"]', evaluation)
+        self.assertIn("permissions:\n      contents: read", evaluation)
+        self.assertNotIn("packages: write", evaluation)
+        self.assertNotIn("id-token: write", evaluation)
+        self.assertIn("push: false", evaluation)
+        self.assertIn("load: true", evaluation)
+        self.assertIn("severity: HIGH,CRITICAL", evaluation)
+        self.assertIn("format: cyclonedx", evaluation)
+        self.assertIn("scripts/test_postgres_runtime_image.py", evaluation)
+        self.assertIn("scripts/test_ansible_ee_runtime_container.py", evaluation)
+        self.assertIn("docker save", evaluation)
+        self.assertIn("docker load", evaluation)
+
     def test_release_waits_for_all_current_ci_jobs(self) -> None:
         required = (
             "terraform-self-managed-lab",
@@ -52,6 +70,7 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
             "offline-oci-podman",
             "go",
             "container",
+            "multiarch-runtime-evaluation",
             "dashboard",
             "envtest",
             "helm",
