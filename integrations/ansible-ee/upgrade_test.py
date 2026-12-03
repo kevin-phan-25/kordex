@@ -513,10 +513,48 @@ class PlaybookPreflightTest(unittest.TestCase):
                 assertion = plays[0]["tasks"][0]["ansible.builtin.assert"]
                 self.assertIn("(kordex_policy.actionMarkerVersion | default(0) | int) == 1", assertion["that"])
 
+    @unittest.skipUnless(shutil.which("ansible-playbook"), "ansible-playbook is required for identity assertion regression")
+    def test_debian_identity_assertion_accepts_omitted_optional_os_minor(self):
+        """The signed Go request omits empty osMinor; the playbook must treat it as empty."""
+        playbook = yaml.safe_load(Path(__file__).with_name("upgrade-debian.yml").read_text(encoding="utf-8"))[0]
+        identity_task = next(task for task in playbook["tasks"]
+                             if task.get("name") == "Check requested operating system identity")
+        policy = {
+            "osFamily": "debian", "osId": "debian", "osMajor": "13",
+            "osPointRelease": "13.8", "actionMarkerVersion": 1,
+        }
+        self.assertNotIn("osMinor", policy)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            test_play = [{
+                "name": "Omitted Debian minor identity regression",
+                "hosts": "kordex_target", "connection": "local", "gather_facts": False,
+                "vars": {"kordex_policy": policy,
+                         "kordex_os_minor": "{{ kordex_policy.osMinor | default('') }}"},
+                "tasks": [
+                    {"ansible.builtin.set_fact": {"ansible_facts": {
+                        "os_family": "Debian", "distribution": "Debian",
+                        "distribution_major_version": "13", "distribution_version": "13.8",
+                    }}},
+                    identity_task,
+                ],
+            }]
+            path = root / "identity.json"
+            path.write_text(json.dumps(test_play), encoding="utf-8")
+            config = root / "ansible.cfg"
+            config.write_text("[defaults]\nretry_files_enabled=False\n", encoding="utf-8")
+            env = {**os.environ, "ANSIBLE_CONFIG": str(config),
+                   "ANSIBLE_LOCAL_TEMP": str(root / "local"), "ANSIBLE_REMOTE_TEMP": str(root / "remote")}
+            result = subprocess.run(
+                [shutil.which("ansible-playbook"), "-i", "kordex_target,", str(path)],
+                cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, timeout=30, check=False)
+            self.assertEqual(result.returncode, 0, result.stdout)
+
     def test_qualification_profiles_fail_closed_on_point_release_and_rhel_security_state(self) -> None:
         debian = yaml.safe_load(Path(__file__).with_name("upgrade-debian.yml").read_text(encoding="utf-8"))[0]["tasks"]
         debian_identity = debian[0]["ansible.builtin.assert"]["that"]
-        self.assertTrue(any("osMajor == '13'" in condition and "osMinor == ''" in condition for condition in debian_identity))
+        self.assertTrue(any("osMajor == '13'" in condition and "kordex_os_minor == ''" in condition for condition in debian_identity))
         self.assertTrue(any("osId != 'debian' or kordex_policy.osPointRelease is match" in condition
                             for condition in debian_identity))
         self.assertIn("kordex_os_point_release == kordex_policy.osPointRelease",
