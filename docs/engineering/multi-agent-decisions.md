@@ -29,3 +29,7 @@ superseded ID; do not erase prior rationale.
 
 Disagreements and amendments are recorded here and in the event journal; no
 entry should be deleted or rewritten to hide superseded findings.
+
+## MAD-022 — Owner-authorized solo-maintainer development integration (2026-12-03)
+
+The repository owner authorized PR #1 candidate `b1625663ceafd6bd79aebc08052fbff7b82d3e2d` for development integration under the policy of successful mandatory CI, separate Codex automated review, no unresolved P0/P1 findings, documented limitations, and explicit owner authorization. The owner accepted the non-blocking P2 workload-inventory pagination limitation; it is tracked in [issue #2](https://github.com/kevin-phan-25/kordex/issues/2). PR #1 merged as `8c345dd93458049b739a9863661bc2ee4961e173`; post-merge run [47073836368](https://github.com/kevin-phan-25/kordex/actions/runs/47073836368) passed 23 jobs with zero failures and skipped only release publication and M3 evidence assembly. The owner decision is recorded in [the PR comment](https://github.com/kevin-phan-25/kordex/pull/1#issuecomment-7373336783). This development policy does not waive human production security review, M3 acceptance, commercial qualification, production signing, or runtime-maintenance authorization.
