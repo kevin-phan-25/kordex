@@ -373,7 +373,6 @@ jobs:
       - name: Verify platform manifest and offline image archive round trip
         env:
           BUILD_DIGEST: ${{ steps.build.outputs.digest }}
-          BUILD_IMAGE_ID: ${{ steps.build.outputs.imageid }}
           BUILD_METADATA: ${{ steps.build.outputs.metadata }}
           KORDEX_ANSIBLE_EE_BASE: ${{ vars.KORDEX_ANSIBLE_EE_BASE }}
           KORDEX_POSTGRES_BASE: ${{ vars.KORDEX_POSTGRES_BASE }}
@@ -384,7 +383,6 @@ jobs:
           actual="$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')"
           [[ "$actual" == "$expected" ]]
           [[ "$BUILD_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
-          [[ "$BUILD_IMAGE_ID" =~ ^sha256:[a-f0-9]{64}$ ]]
           [[ "$(docker image inspect "$image" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" == "$GITHUB_SHA" ]]
           base_image="$KORDEX_POSTGRES_BASE"
           [[ "${{ matrix.component }}" == postgres ]] || base_image="$KORDEX_ANSIBLE_EE_BASE"
@@ -393,31 +391,36 @@ jobs:
             ansible-ee) [[ "$base_image" == 'docker.io/library/python@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89' ]] ;;
           esac
           [[ "$(docker image inspect "$image" --format '{{ index .Config.Labels "org.opencontainers.image.base.name" }}')" == "$base_image" ]]
+          before_config_digest="$(docker image inspect "$image" --format '{{.Id}}')"
+          [[ "$before_config_digest" =~ ^sha256:[a-f0-9]{64}$ ]]
           docker save "$image" -o /tmp/kordex-runtime-evaluation.tar
           docker image rm "$image"
           docker load -i /tmp/kordex-runtime-evaluation.tar
           [[ "$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')" == "$expected" ]]
-          image_config_digest="$(docker image inspect "$image" --format '{{.Id}}')"
-          python3 - "$image_config_digest" "$BUILD_DIGEST" "$BUILD_IMAGE_ID" "$base_image" "$actual" <<'PY'
+          after_config_digest="$(docker image inspect "$image" --format '{{.Id}}')"
+          python3 - "$before_config_digest" "$after_config_digest" "$BUILD_DIGEST" "$base_image" "$actual" <<'PY'
           import json, os, re, sys
           from pathlib import Path
-          config, manifest, build_image_id, base, platform = sys.argv[1:]
+          original_config, imported_config, manifest, base, platform = sys.argv[1:]
           digest = re.compile(r"sha256:[a-f0-9]{64}\Z")
-          if not digest.fullmatch(config) or not digest.fullmatch(manifest) or not digest.fullmatch(build_image_id):
+          if not digest.fullmatch(original_config) or not digest.fullmatch(imported_config) or not digest.fullmatch(manifest):
               raise SystemExit("image config or single-platform manifest digest is invalid")
-          if config != build_image_id:
-              raise SystemExit("Docker image ID changed during offline archive round trip")
+          if original_config != imported_config:
+              raise SystemExit("Docker image config changed during offline archive round trip")
           if not re.fullmatch(r"[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}", base):
               raise SystemExit("configured base image is not immutable")
           metadata = json.loads(os.environ["BUILD_METADATA"])
           if metadata.get("containerimage.digest") != manifest:
               raise SystemExit("Buildx metadata manifest digest differs from the action output")
-          if metadata.get("containerimage.config.digest") != build_image_id:
-              raise SystemExit("Buildx metadata config digest differs from the action image ID")
+          descriptor = metadata.get("containerimage.descriptor", {})
+          if descriptor.get("digest") != manifest:
+              raise SystemExit("Buildx descriptor digest differs from the action output")
+          if descriptor.get("platform") != {"architecture": platform.split("/")[1], "os": "linux"}:
+              raise SystemExit("Buildx descriptor platform differs from the runtime image")
           Path("runtime-image-evaluation.json").write_text(json.dumps({
               "schemaVersion": 1, "sourceCommit": os.environ["GITHUB_SHA"],
               "platform": platform, "baseImage": base,
-              "platformManifestDigest": manifest, "imageConfigDigest": config,
+              "platformManifestDigest": manifest, "imageConfigDigest": imported_config,
               "offlineDockerArchiveRoundTrip": "PASS",
               "provenance": "No signed provenance attestation is claimed for this non-publishing local image export; Buildx metadata and workflow build record are retained"
           }, sort_keys=True, indent=2) + "\n")
