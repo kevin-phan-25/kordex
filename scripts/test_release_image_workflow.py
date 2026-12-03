@@ -56,6 +56,8 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         self.assertNotIn("id-token: write", evaluation)
         self.assertIn("push: false", evaluation)
         self.assertIn("load: true", evaluation)
+        self.assertIn("BUILD_METADATA: ${{ steps.build.outputs.metadata }}", evaluation)
+        self.assertNotIn("metadata-file:", evaluation)
         self.assertIn("severity: HIGH,CRITICAL", evaluation)
         self.assertIn("format: cyclonedx", evaluation)
         self.assertIn("scripts/test_postgres_runtime_image.py", evaluation)

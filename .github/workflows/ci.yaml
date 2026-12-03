@@ -371,10 +371,10 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
           provenance: mode=max
-          metadata-file: /tmp/kordex-build-metadata.json
       - name: Verify platform manifest and offline image archive round trip
         env:
           BUILD_DIGEST: ${{ steps.build.outputs.digest }}
+          BUILD_METADATA: ${{ steps.build.outputs.metadata }}
           KORDEX_ANSIBLE_EE_BASE: ${{ vars.KORDEX_ANSIBLE_EE_BASE }}
           KORDEX_POSTGRES_BASE: ${{ vars.KORDEX_POSTGRES_BASE }}
         run: |
@@ -406,7 +406,7 @@ jobs:
               raise SystemExit("image config or single-platform manifest digest is invalid")
           if not re.fullmatch(r"[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}", base):
               raise SystemExit("configured base image is not immutable")
-          metadata = json.loads(Path("/tmp/kordex-build-metadata.json").read_text())
+          metadata = json.loads(os.environ["BUILD_METADATA"])
           if metadata.get("containerimage.digest") != manifest:
               raise SystemExit("Buildx metadata manifest digest differs from the action output")
           if metadata.get("containerimage.config.digest") != config:
@@ -419,7 +419,7 @@ jobs:
               "provenance": "BuildKit max-mode provenance requested; no signed hosted attestation is claimed for the local exporter"
           }, sort_keys=True, indent=2) + "\n")
           PY
-          cp /tmp/kordex-build-metadata.json ./kordex-build-metadata.json
+          printf '%s\n' "$BUILD_METADATA" > ./kordex-build-metadata.json
       - name: Verify PostgreSQL initialization, authentication and persistence as UID 999
         if: matrix.component == 'postgres'
         run: python3 scripts/test_postgres_runtime_image.py --image kordex:postgres-evaluation --platform "${{ matrix.platform }}"
