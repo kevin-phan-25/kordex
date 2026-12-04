@@ -80,6 +80,10 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("Kubernetes metadata client creation failed")
 	}
+	dynamicClient, err := dynamic.NewForConfig(cfg)
+	if err != nil {
+		return fmt.Errorf("Kubernetes dynamic client creation failed")
+	}
 	mtlsEnabled, err := configuredMTLSEnabled(
 		os.Getenv("KORDEX_MTLS_ENABLED"),
 		os.Getenv("KORDEX_MTLS_CLIENT_CERT_FILE"),
@@ -153,14 +157,9 @@ func run(logger *slog.Logger) error {
 		}
 		durable = &state.ProjectedSecretStore{Client: kube, Namespace: namespace, Name: name, Path: path}
 	}
-	collector := inventory.Collector{Client: kube, Metadata: metadata, Namespace: namespace, Logger: logger}
+	collector := inventory.Collector{Client: kube, Metadata: metadata, Dynamic: dynamicClient, Namespace: namespace, Logger: logger}
 	worker := &runner.Runner{Client: remote, Store: durable, Collector: collector, EnrollmentToken: enrollment, Logger: logger}
 	if os.Getenv("KORDEX_ENABLE_MAINTENANCE") == "true" {
-		dynamicClient, err := dynamic.NewForConfig(cfg)
-		if err != nil {
-			return err
-		}
-		collector.Dynamic = dynamicClient
 		collector.PolicyReader = dynamicClient.Resource(inventory.MaintenancePoliciesGVR).Namespace(namespace)
 		collector.OperatorLease = kube.CoordinationV1().Leases(namespace)
 		worker.Collector = collector
