@@ -55,6 +55,44 @@ func TestValidateOperationReportBindsLocalUpgradeCheckpoint(t *testing.T) {
 	}
 }
 
+func TestValidateOperationReportBindsK3sCheckpointAndAuditsIt(t *testing.T) {
+	request := protocol.MaintenanceRequest{Action: protocol.UpgradeK3s, PlanDigest: strings.Repeat("a", 64), NodeUID: "node-uid"}
+	checkpoint := protocol.K3sUpgradeCheckpoint{
+		PlanDigest: request.PlanDigest, NodeUID: request.NodeUID, Phase: protocol.K3sCheckpointReserved,
+		Sequence: 1, UpdatedAt: metav1.NewTime(time.Now().UTC()), PlanName: "kordex-123e4567e89b12d3a456426614174000",
+		TargetVersion: "v1.36.7+k3s1", ArtifactDigest: strings.Repeat("c", 64),
+		SUCControllerUID: "11111111-1111-4111-8111-111111111111",
+	}
+	report := validOperationReport("Pending", nil, nil)
+	report.K3sUpgradeCheckpoint = &checkpoint
+	if err := validateOperationReport(nil, request, report); err != nil {
+		t.Fatalf("valid K3s execution checkpoint rejected: %v", err)
+	}
+
+	wrongAction := request
+	wrongAction.Action = protocol.UpgradePackages
+	if err := validateOperationReport(nil, wrongAction, report); err == nil {
+		t.Fatal("K3s checkpoint accepted for a different action")
+	}
+
+	wrongTarget := checkpoint
+	wrongTarget.NodeUID = "replacement-node-uid"
+	replacement := validOperationReport("Pending", nil, nil)
+	replacement.K3sUpgradeCheckpoint = &wrongTarget
+	if err := validateOperationReport(nil, request, replacement); err == nil {
+		t.Fatal("K3s checkpoint for a different target node was accepted")
+	}
+
+	action, metadata, changed, err := operationCheckpointAudit(report, nil)
+	if err != nil || !changed || action != "maintenance.k3s_upgrade_checkpoint" {
+		t.Fatalf("K3s checkpoint audit missing: action=%q changed=%t err=%v", action, changed, err)
+	}
+	var decoded map[string]json.RawMessage
+	if err = json.Unmarshal(metadata, &decoded); err != nil || len(decoded["k3sUpgradeCheckpoint"]) == 0 {
+		t.Fatalf("K3s execution evidence missing from audit metadata: %s err=%v", metadata, err)
+	}
+}
+
 func TestTerminalRecoveryTransitionRequiresPriorSuccessfulIdentity(t *testing.T) {
 	request := protocol.MaintenanceRequest{Action: protocol.ValidateOnly}
 	status := protocol.OperationReport{OperationID: "123e4567-e89b-12d3-a456-426614174000", Sequence: 4, Phase: "Succeeded", Reason: "verified"}

@@ -95,6 +95,9 @@ func validateOperationReport(previous *protocol.OperationReport, request protoco
 	if report.UpgradeCheckpoint != nil && (request.Action != protocol.UpgradePackages || report.UpgradeCheckpoint.PlanDigest != request.PlanDigest || report.UpgradeCheckpoint.NodeUID != request.NodeUID) {
 		return ErrConflict
 	}
+	if report.K3sUpgradeCheckpoint != nil && (request.Action != protocol.UpgradeK3s || report.K3sUpgradeCheckpoint.PlanDigest != request.PlanDigest || report.K3sUpgradeCheckpoint.NodeUID != request.NodeUID) {
+		return ErrConflict
+	}
 	if report.ProviderUpgradeCheckpoint != nil && (request.Action != protocol.UpgradeNodePool || report.ProviderUpgradeCheckpoint.PlanDigest != request.PlanDigest) {
 		return ErrConflict
 	}
@@ -115,15 +118,18 @@ func terminalRecoveryTransition(op NodeOperation, report protocol.OperationRepor
 }
 
 func operationCheckpointAudit(report protocol.OperationReport, previous *protocol.OperationReport) (string, json.RawMessage, bool, error) {
-	if report.UpgradeCheckpoint == nil && report.ProviderUpgradeCheckpoint == nil {
+	if report.UpgradeCheckpoint == nil && report.K3sUpgradeCheckpoint == nil && report.ProviderUpgradeCheckpoint == nil {
 		return "", nil, false, nil
 	}
-	if previous != nil && reflect.DeepEqual(previous.UpgradeCheckpoint, report.UpgradeCheckpoint) && reflect.DeepEqual(previous.ProviderUpgradeCheckpoint, report.ProviderUpgradeCheckpoint) {
+	if previous != nil && reflect.DeepEqual(previous.UpgradeCheckpoint, report.UpgradeCheckpoint) && reflect.DeepEqual(previous.K3sUpgradeCheckpoint, report.K3sUpgradeCheckpoint) && reflect.DeepEqual(previous.ProviderUpgradeCheckpoint, report.ProviderUpgradeCheckpoint) {
 		return "", nil, false, nil
 	}
 	action := "maintenance.upgrade_checkpoint"
 	metadata := map[string]any{"upgradeCheckpoint": report.UpgradeCheckpoint}
-	if report.ProviderUpgradeCheckpoint != nil {
+	if report.K3sUpgradeCheckpoint != nil {
+		action = "maintenance.k3s_upgrade_checkpoint"
+		metadata = map[string]any{"k3sUpgradeCheckpoint": report.K3sUpgradeCheckpoint}
+	} else if report.ProviderUpgradeCheckpoint != nil {
 		action = "maintenance.provider_upgrade_checkpoint"
 		metadata = map[string]any{"providerUpgradeCheckpoint": report.ProviderUpgradeCheckpoint}
 	}

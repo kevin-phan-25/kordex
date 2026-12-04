@@ -281,6 +281,10 @@ func (in *NodeMaintenanceStatus) DeepCopyInto(out *NodeMaintenanceStatus) {
 		in, out := &in.UpgradeCheckpoint, &out.UpgradeCheckpoint
 		*out = (*in).DeepCopy()
 	}
+	if in.K3sUpgradeCheckpoint != nil {
+		in, out := &in.K3sUpgradeCheckpoint, &out.K3sUpgradeCheckpoint
+		*out = (*in).DeepCopy()
+	}
 	if in.ProviderUpgradeCheckpoint != nil {
 		in, out := &in.ProviderUpgradeCheckpoint, &out.ProviderUpgradeCheckpoint
 		*out = (*in).DeepCopy()

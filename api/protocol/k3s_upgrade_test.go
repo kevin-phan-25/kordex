@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func validK3sUpgradePolicy() K3sUpgradePolicy {
@@ -150,6 +152,137 @@ func TestK3sUpgradeTransitionMustMatchLiveInventory(t *testing.T) {
 			mutate(&candidateTransition, &candidateTarget, &candidateNodes)
 			if err := ValidateK3sUpgradeTransitionInventory(candidateTransition, candidateTarget, candidateNodes); err == nil {
 				t.Fatal("changed K3s authorization/inventory state was accepted")
+			}
+		})
+	}
+}
+
+func validK3sCheckpoint() K3sUpgradeCheckpoint {
+	return K3sUpgradeCheckpoint{
+		PlanDigest: strings.Repeat("a", 64), NodeUID: "node-uid", Phase: K3sCheckpointReserved,
+		Sequence: 1, UpdatedAt: metav1.NewTime(time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)),
+		PlanName: "kordex-8e831f24456746c889951e8b17ed473e", TargetVersion: "v1.36.7+k3s1",
+		ArtifactDigest: strings.Repeat("c", 64), SUCControllerUID: "51e36c72-061d-4f75-8191-8a12bcbd5d51",
+	}
+}
+
+func TestK3sUpgradeCheckpointPersistsAmbiguousNativeExecutionWithoutResubmission(t *testing.T) {
+	checkpoint := validK3sCheckpoint()
+	advance := func(phase K3sCheckpointPhase, update func(*K3sUpgradeCheckpoint)) {
+		t.Helper()
+		next := checkpoint
+		next.Sequence++
+		next.Phase = phase
+		next.UpdatedAt = metav1.NewTime(checkpoint.UpdatedAt.Add(time.Second))
+		if update != nil {
+			update(&next)
+		}
+		if err := ValidateK3sUpgradeCheckpointAdvance(checkpoint, next); err != nil {
+			t.Fatalf("advance %s -> %s: %v", checkpoint.Phase, phase, err)
+		}
+		checkpoint = next
+	}
+
+	advance(K3sCheckpointPlanSubmission, func(next *K3sUpgradeCheckpoint) { next.MutationMayHaveStarted = true })
+	advance(K3sCheckpointOutcomeUnknown, nil)
+	resubmit := checkpoint
+	resubmit.Sequence++
+	resubmit.Phase = K3sCheckpointPlanSubmission
+	resubmit.UpdatedAt = metav1.NewTime(checkpoint.UpdatedAt.Add(time.Second))
+	if err := ValidateK3sUpgradeCheckpointAdvance(checkpoint, resubmit); err == nil {
+		t.Fatal("ambiguous SUC outcome allowed a new Plan submission")
+	}
+	advance(K3sCheckpointVerifying, func(next *K3sUpgradeCheckpoint) {
+		next.PlanUID = "c0ffee00-0000-4000-8000-000000000001"
+		next.JobName = "apply-kordex-8e831f24-on-worker-1-with-approved"
+		next.JobUID = "c0ffee00-0000-4000-8000-000000000002"
+		next.RunningVersion = "v1.36.7+k3s1"
+		next.NodeReady = true
+		next.ControlPlaneHealthy = true
+		next.WorkloadsRecovered = true
+		next.CleanupCompleted = true
+	})
+	advance(K3sCheckpointCompleted, nil)
+}
+
+func TestK3sUpgradeCheckpointRejectsIdentityRegressionAndUnprovenCompletion(t *testing.T) {
+	base := validK3sCheckpoint()
+	planIntent := base
+	planIntent.Sequence++
+	planIntent.Phase = K3sCheckpointPlanSubmission
+	planIntent.UpdatedAt = metav1.NewTime(base.UpdatedAt.Add(time.Second))
+	planIntent.MutationMayHaveStarted = true
+	if err := ValidateK3sUpgradeCheckpointAdvance(base, planIntent); err != nil {
+		t.Fatal(err)
+	}
+	planSubmitted := planIntent
+	planSubmitted.Sequence++
+	planSubmitted.Phase = K3sCheckpointPlanSubmitted
+	planSubmitted.UpdatedAt = metav1.NewTime(planIntent.UpdatedAt.Add(time.Second))
+	planSubmitted.PlanUID = "c0ffee00-0000-4000-8000-000000000001"
+	if err := ValidateK3sUpgradeCheckpointAdvance(planIntent, planSubmitted); err != nil {
+		t.Fatal(err)
+	}
+
+	changed := planSubmitted
+	changed.Sequence++
+	changed.Phase = K3sCheckpointJobAdmitted
+	changed.UpdatedAt = metav1.NewTime(planSubmitted.UpdatedAt.Add(time.Second))
+	changed.JobName = "apply-kordex-on-worker-with-approved"
+	changed.JobUID = "c0ffee00-0000-4000-8000-000000000002"
+	changed.TargetVersion = "v1.36.8+k3s1"
+	if err := ValidateK3sUpgradeCheckpointAdvance(planSubmitted, changed); err == nil {
+		t.Fatal("checkpoint target version rewrite was accepted")
+	}
+
+	incomplete := validK3sCheckpoint()
+	incomplete.Phase = K3sCheckpointCompleted
+	incomplete.MutationMayHaveStarted = true
+	incomplete.PlanUID = "c0ffee00-0000-4000-8000-000000000001"
+	incomplete.JobName = "apply-kordex-on-worker-with-approved"
+	incomplete.JobUID = "c0ffee00-0000-4000-8000-000000000002"
+	if err := incomplete.Validate(); err == nil {
+		t.Fatal("completed K3s operation without live version and recovery evidence was accepted")
+	}
+}
+
+func TestK3sOperationReportRequiresCompleteNativeAndWorkloadEvidenceForSuccess(t *testing.T) {
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	phases := []string{"Pending", "Validating", "SafetyChecking", "Preflighting", "Cordoning", "Draining", "Executing", "VerifyingNode", "VerifyingWorkloads", "Uncordoning", "Succeeded"}
+	report := OperationReport{OperationID: "123e4567-e89b-12d3-a456-426614174000", Sequence: int64(len(phases)), Phase: "Succeeded", Reason: "verified"}
+	for i, phase := range phases {
+		report.Events = append(report.Events, PhaseEvent{Sequence: int64(i + 1), Phase: phase, Reason: "verified", Time: metav1.NewTime(now.Add(time.Duration(i) * time.Second))})
+	}
+	checkpoint := validK3sCheckpoint()
+	checkpoint.Phase = K3sCheckpointCompleted
+	checkpoint.PlanUID = "c0ffee00-0000-4000-8000-000000000001"
+	checkpoint.JobName = "apply-kordex-on-worker-1-with-approved"
+	checkpoint.JobUID = "c0ffee00-0000-4000-8000-000000000002"
+	checkpoint.MutationMayHaveStarted = true
+	checkpoint.RunningVersion = checkpoint.TargetVersion
+	checkpoint.NodeReady = true
+	checkpoint.ControlPlaneHealthy = true
+	checkpoint.WorkloadsRecovered = true
+	checkpoint.CleanupCompleted = true
+	report.K3sUpgradeCheckpoint = &checkpoint
+	if !report.ValidateForAction(UpgradeK3s) {
+		t.Fatal("fully evidenced K3s operation was rejected")
+	}
+
+	for name, mutate := range map[string]func(*K3sUpgradeCheckpoint){
+		"running version mismatch": func(c *K3sUpgradeCheckpoint) { c.RunningVersion = "v1.36.6+k3s1" },
+		"node not ready":           func(c *K3sUpgradeCheckpoint) { c.NodeReady = false },
+		"control plane unhealthy":  func(c *K3sUpgradeCheckpoint) { c.ControlPlaneHealthy = false },
+		"workloads not recovered":  func(c *K3sUpgradeCheckpoint) { c.WorkloadsRecovered = false },
+		"owned resources remain":   func(c *K3sUpgradeCheckpoint) { c.CleanupCompleted = false },
+	} {
+		t.Run(name, func(t *testing.T) {
+			candidate := report
+			copy := *report.K3sUpgradeCheckpoint
+			mutate(&copy)
+			candidate.K3sUpgradeCheckpoint = &copy
+			if candidate.ValidateForAction(UpgradeK3s) {
+				t.Fatal("K3s success was accepted without complete verification evidence")
 			}
 		})
 	}

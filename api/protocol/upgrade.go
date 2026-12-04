@@ -291,10 +291,12 @@ func ValidateProviderUpgradeCheckpointAdvance(previous, next ProviderUpgradeChec
 // subsequent changes must move forward through reachable phases while keeping
 // identity, cancellation, and receipt evidence immutable.
 func ValidateOperationCheckpointAdvance(previous, next OperationReport) error {
-	if previous.UpgradeCheckpoint != nil && next.UpgradeCheckpoint == nil || previous.ProviderUpgradeCheckpoint != nil && next.ProviderUpgradeCheckpoint == nil {
+	if previous.UpgradeCheckpoint != nil && next.UpgradeCheckpoint == nil || previous.K3sUpgradeCheckpoint != nil && next.K3sUpgradeCheckpoint == nil || previous.ProviderUpgradeCheckpoint != nil && next.ProviderUpgradeCheckpoint == nil {
 		return errors.New("operation checkpoint was removed")
 	}
-	if previous.UpgradeCheckpoint != nil && next.ProviderUpgradeCheckpoint != nil || previous.ProviderUpgradeCheckpoint != nil && next.UpgradeCheckpoint != nil {
+	if previous.UpgradeCheckpoint != nil && (next.K3sUpgradeCheckpoint != nil || next.ProviderUpgradeCheckpoint != nil) ||
+		previous.K3sUpgradeCheckpoint != nil && (next.UpgradeCheckpoint != nil || next.ProviderUpgradeCheckpoint != nil) ||
+		previous.ProviderUpgradeCheckpoint != nil && (next.UpgradeCheckpoint != nil || next.K3sUpgradeCheckpoint != nil) {
 		return errors.New("operation checkpoint type changed")
 	}
 	if previous.UpgradeCheckpoint != nil && next.UpgradeCheckpoint != nil && !reflect.DeepEqual(previous.UpgradeCheckpoint, next.UpgradeCheckpoint) {
@@ -302,6 +304,9 @@ func ValidateOperationCheckpointAdvance(previous, next OperationReport) error {
 	}
 	if previous.ProviderUpgradeCheckpoint != nil && next.ProviderUpgradeCheckpoint != nil && !reflect.DeepEqual(previous.ProviderUpgradeCheckpoint, next.ProviderUpgradeCheckpoint) {
 		return ValidateProviderUpgradeCheckpointAdvance(*previous.ProviderUpgradeCheckpoint, *next.ProviderUpgradeCheckpoint)
+	}
+	if previous.K3sUpgradeCheckpoint != nil && next.K3sUpgradeCheckpoint != nil && !reflect.DeepEqual(previous.K3sUpgradeCheckpoint, next.K3sUpgradeCheckpoint) {
+		return ValidateK3sUpgradeCheckpointAdvance(*previous.K3sUpgradeCheckpoint, *next.K3sUpgradeCheckpoint)
 	}
 	return nil
 }

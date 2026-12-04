@@ -66,6 +66,7 @@ type NodeMaintenanceStatus struct {
 	// UpgradeCheckpoint is the durable upgrade lifecycle record, independent of
 	// the shorter Kubernetes drain phase history above.
 	UpgradeCheckpoint         *protocol.UpgradeCheckpoint         `json:"upgradeCheckpoint,omitempty"`
+	K3sUpgradeCheckpoint      *protocol.K3sUpgradeCheckpoint      `json:"k3sUpgradeCheckpoint,omitempty"`
 	ProviderUpgradeCheckpoint *protocol.ProviderUpgradeCheckpoint `json:"providerUpgradeCheckpoint,omitempty"`
 	OriginalUnschedulable     *bool                               `json:"originalUnschedulable,omitempty"`
 	OriginalBootID            string                              `json:"originalBootId,omitempty"`

@@ -10,10 +10,159 @@ import (
 	"sort"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	"kordex.local/api/lifecycle"
 )
+
+// K3sCheckpointPhase is the durable local SUC execution progression. The
+// checkpoint is reported independently from the outer maintenance phases so
+// a restart can distinguish a never-submitted Plan from a possibly-running
+// privileged native upgrade.
+type K3sCheckpointPhase string
+
+const (
+	K3sCheckpointReserved           K3sCheckpointPhase = "Reserved"
+	K3sCheckpointPlanSubmission     K3sCheckpointPhase = "PlanSubmissionIntent"
+	K3sCheckpointPlanSubmitted      K3sCheckpointPhase = "PlanSubmitted"
+	K3sCheckpointJobAdmitted        K3sCheckpointPhase = "JobAdmitted"
+	K3sCheckpointExecuting          K3sCheckpointPhase = "Executing"
+	K3sCheckpointNodeReconnecting   K3sCheckpointPhase = "NodeReconnecting"
+	K3sCheckpointVerifying          K3sCheckpointPhase = "Verifying"
+	K3sCheckpointWorkloadRecovery   K3sCheckpointPhase = "WorkloadRecovery"
+	K3sCheckpointCompleted          K3sCheckpointPhase = "Completed"
+	K3sCheckpointFailed             K3sCheckpointPhase = "Failed"
+	K3sCheckpointOutcomeUnknown     K3sCheckpointPhase = "OutcomeUnknown"
+	K3sCheckpointRecoveryRequired   K3sCheckpointPhase = "RecoveryRequired"
+	K3sCheckpointManualIntervention K3sCheckpointPhase = "ManualIntervention"
+)
+
+// K3sUpgradeCheckpoint preserves SUC resource identities and the outcome
+// uncertainty boundary across operator/agent restarts. MutationMayHaveStarted
+// becomes true before a Plan API request that could be acknowledged late; an
+// ambiguous result therefore cannot be retried as a fresh upgrade.
+type K3sUpgradeCheckpoint struct {
+	// +kubebuilder:validation:Pattern="^[a-f0-9]{64}$"
+	PlanDigest string `json:"planDigest"`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	NodeUID string `json:"nodeUid"`
+	// +kubebuilder:validation:Enum=Reserved;PlanSubmissionIntent;PlanSubmitted;JobAdmitted;Executing;NodeReconnecting;Verifying;WorkloadRecovery;Completed;Failed;OutcomeUnknown;RecoveryRequired;ManualIntervention
+	Phase K3sCheckpointPhase `json:"phase"`
+	// +kubebuilder:validation:Minimum=1
+	Sequence  int64       `json:"sequence"`
+	UpdatedAt metav1.Time `json:"updatedAt"`
+	// +kubebuilder:validation:MaxLength=253
+	PlanName string `json:"planName"`
+	// +kubebuilder:validation:MaxLength=128
+	PlanUID string `json:"planUid,omitempty"`
+	// +kubebuilder:validation:MaxLength=253
+	JobName string `json:"jobName,omitempty"`
+	// +kubebuilder:validation:MaxLength=128
+	JobUID string `json:"jobUid,omitempty"`
+	// +kubebuilder:validation:Pattern="^v[0-9]+\\.[0-9]+\\.[0-9]+\\+k3s[0-9]+$"
+	TargetVersion string `json:"targetVersion"`
+	// +kubebuilder:validation:Pattern="^[a-f0-9]{64}$"
+	ArtifactDigest string `json:"artifactDigest"`
+	// +kubebuilder:validation:Pattern="^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
+	SUCControllerUID       string `json:"sucControllerUid"`
+	MutationMayHaveStarted bool   `json:"mutationMayHaveStarted,omitempty"`
+	RunningVersion         string `json:"runningVersion,omitempty"`
+	NodeReady              bool   `json:"nodeReady,omitempty"`
+	ControlPlaneHealthy    bool   `json:"controlPlaneHealthy,omitempty"`
+	WorkloadsRecovered     bool   `json:"workloadsRecovered,omitempty"`
+	CleanupCompleted       bool   `json:"cleanupCompleted,omitempty"`
+}
+
+func (in *K3sUpgradeCheckpoint) DeepCopyInto(out *K3sUpgradeCheckpoint) {
+	*out = *in
+	in.UpdatedAt.DeepCopyInto(&out.UpdatedAt)
+}
+
+func (in *K3sUpgradeCheckpoint) DeepCopy() *K3sUpgradeCheckpoint {
+	if in == nil {
+		return nil
+	}
+	out := new(K3sUpgradeCheckpoint)
+	in.DeepCopyInto(out)
+	return out
+}
+
+var k3sTargetVersionPattern = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+\+k3s[0-9]+$`)
+
+var k3sCheckpointEdges = map[K3sCheckpointPhase]map[K3sCheckpointPhase]struct{}{
+	K3sCheckpointReserved:         {K3sCheckpointPlanSubmission: {}, K3sCheckpointFailed: {}},
+	K3sCheckpointPlanSubmission:   {K3sCheckpointPlanSubmitted: {}, K3sCheckpointOutcomeUnknown: {}, K3sCheckpointFailed: {}},
+	K3sCheckpointPlanSubmitted:    {K3sCheckpointJobAdmitted: {}, K3sCheckpointOutcomeUnknown: {}, K3sCheckpointFailed: {}},
+	K3sCheckpointJobAdmitted:      {K3sCheckpointExecuting: {}, K3sCheckpointOutcomeUnknown: {}, K3sCheckpointFailed: {}},
+	K3sCheckpointExecuting:        {K3sCheckpointNodeReconnecting: {}, K3sCheckpointVerifying: {}, K3sCheckpointOutcomeUnknown: {}, K3sCheckpointRecoveryRequired: {}},
+	K3sCheckpointNodeReconnecting: {K3sCheckpointVerifying: {}, K3sCheckpointOutcomeUnknown: {}, K3sCheckpointRecoveryRequired: {}},
+	K3sCheckpointVerifying:        {K3sCheckpointWorkloadRecovery: {}, K3sCheckpointCompleted: {}, K3sCheckpointOutcomeUnknown: {}, K3sCheckpointRecoveryRequired: {}, K3sCheckpointFailed: {}},
+	K3sCheckpointWorkloadRecovery: {K3sCheckpointCompleted: {}, K3sCheckpointOutcomeUnknown: {}, K3sCheckpointRecoveryRequired: {}, K3sCheckpointFailed: {}},
+	K3sCheckpointOutcomeUnknown:   {K3sCheckpointExecuting: {}, K3sCheckpointNodeReconnecting: {}, K3sCheckpointVerifying: {}, K3sCheckpointRecoveryRequired: {}, K3sCheckpointManualIntervention: {}},
+	K3sCheckpointRecoveryRequired: {K3sCheckpointVerifying: {}, K3sCheckpointManualIntervention: {}},
+}
+
+func (c K3sUpgradeCheckpoint) Validate() error {
+	if !ValidSHA256Digest(c.PlanDigest) || c.NodeUID == "" || len(c.NodeUID) > 128 || c.Sequence < 1 || c.UpdatedAt.IsZero() ||
+		!validName(c.PlanName, 253) || !k3sTargetVersionPattern.MatchString(c.TargetVersion) ||
+		!k3sControllerUID.MatchString(c.SUCControllerUID) || !ValidSHA256Digest(c.ArtifactDigest) {
+		return errors.New("K3s execution checkpoint identity or artifact is invalid")
+	}
+	if c.PlanUID != "" && (len(c.PlanUID) > 128 || !validName(c.PlanUID, 128)) || c.JobUID != "" && (len(c.JobUID) > 128 || !validName(c.JobUID, 128)) || c.JobName != "" && !validName(c.JobName, 253) {
+		return errors.New("K3s SUC resource identity is invalid")
+	}
+	if _, ok := k3sCheckpointEdges[c.Phase]; !ok {
+		if c.Phase != K3sCheckpointCompleted && c.Phase != K3sCheckpointFailed && c.Phase != K3sCheckpointManualIntervention {
+			return errors.New("K3s execution checkpoint phase is invalid")
+		}
+	}
+	if c.Phase == K3sCheckpointReserved && c.MutationMayHaveStarted || c.Phase != K3sCheckpointReserved && c.Phase != K3sCheckpointFailed && !c.MutationMayHaveStarted {
+		return errors.New("K3s mutation uncertainty flag conflicts with checkpoint phase")
+	}
+	if (c.Phase == K3sCheckpointPlanSubmitted || c.Phase == K3sCheckpointJobAdmitted || c.Phase == K3sCheckpointExecuting || c.Phase == K3sCheckpointNodeReconnecting || c.Phase == K3sCheckpointVerifying || c.Phase == K3sCheckpointWorkloadRecovery || c.Phase == K3sCheckpointCompleted || c.Phase == K3sCheckpointRecoveryRequired || c.Phase == K3sCheckpointManualIntervention) && c.PlanUID == "" {
+		return errors.New("K3s checkpoint phase requires the persisted SUC Plan UID")
+	}
+	if (c.Phase == K3sCheckpointJobAdmitted || c.Phase == K3sCheckpointExecuting || c.Phase == K3sCheckpointNodeReconnecting || c.Phase == K3sCheckpointVerifying || c.Phase == K3sCheckpointWorkloadRecovery || c.Phase == K3sCheckpointCompleted || c.Phase == K3sCheckpointRecoveryRequired || c.Phase == K3sCheckpointManualIntervention) && (c.JobName == "" || c.JobUID == "") {
+		return errors.New("K3s checkpoint phase requires the persisted SUC Job identity")
+	}
+	if c.RunningVersion != "" && !k3sTargetVersionPattern.MatchString(c.RunningVersion) {
+		return errors.New("K3s checkpoint running version is invalid")
+	}
+	if c.Phase == K3sCheckpointCompleted && (!c.MutationMayHaveStarted || c.RunningVersion != c.TargetVersion || !c.NodeReady || !c.ControlPlaneHealthy || !c.WorkloadsRecovered || !c.CleanupCompleted) {
+		return errors.New("completed K3s checkpoint lacks running-version, health, recovery, or cleanup proof")
+	}
+	return nil
+}
+
+func ValidateK3sUpgradeCheckpointAdvance(previous, next K3sUpgradeCheckpoint) error {
+	if err := next.Validate(); err != nil {
+		return err
+	}
+	if previous.Sequence == 0 {
+		if next.Sequence != 1 || next.Phase != K3sCheckpointReserved || next.MutationMayHaveStarted {
+			return errors.New("invalid initial K3s execution checkpoint")
+		}
+		return nil
+	}
+	if err := previous.Validate(); err != nil {
+		return err
+	}
+	if previous.PlanDigest != next.PlanDigest || previous.NodeUID != next.NodeUID || previous.PlanName != next.PlanName || previous.TargetVersion != next.TargetVersion || previous.ArtifactDigest != next.ArtifactDigest || previous.SUCControllerUID != next.SUCControllerUID {
+		return errors.New("K3s execution checkpoint operation identity changed")
+	}
+	if next.Sequence != previous.Sequence+1 || !next.UpdatedAt.Rfc3339Copy().After(previous.UpdatedAt.Rfc3339Copy().Time) {
+		return errors.New("K3s execution checkpoint sequence or timestamp did not advance")
+	}
+	if _, ok := k3sCheckpointEdges[previous.Phase][next.Phase]; !ok {
+		return errors.New("invalid K3s execution checkpoint phase transition")
+	}
+	if previous.MutationMayHaveStarted && !next.MutationMayHaveStarted || previous.PlanUID != "" && previous.PlanUID != next.PlanUID || previous.JobName != "" && previous.JobName != next.JobName || previous.JobUID != "" && previous.JobUID != next.JobUID || previous.RunningVersion != "" && previous.RunningVersion != next.RunningVersion || previous.NodeReady && !next.NodeReady || previous.ControlPlaneHealthy && !next.ControlPlaneHealthy || previous.WorkloadsRecovered && !next.WorkloadsRecovered || previous.CleanupCompleted && !next.CleanupCompleted {
+		return errors.New("K3s execution checkpoint evidence regressed or changed")
+	}
+	return nil
+}
 
 // K3sUpgradePolicy is the cluster-local, immutable execution contract for a
 // K3s SUC Plan. The signed operation separately binds the observed node role,
