@@ -4,7 +4,7 @@ name: kordex-replay-registry-local
 # and an independently administered kordex-recovery-witness-v1 HTTPS witness endpoint.
 services:
   replay-postgres:
-    image: ${KORDEX_POSTGRES_IMAGE:-docker.io/library/postgres:17-alpine}
+    image: ${KORDEX_POSTGRES_IMAGE:-docker.io/library/postgres@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73}
     environment:
       POSTGRES_DB: ${KORDEX_REPLAY_DB:-kordex_replay}
       POSTGRES_USER: ${KORDEX_REPLAY_DB_USER:-kordex}
