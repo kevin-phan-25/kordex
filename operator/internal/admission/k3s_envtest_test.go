@@ -132,15 +132,16 @@ func TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed(t *testing.T) {
 	}
 
 	operatorDynamic, sucDynamic, expectedPlan := setupValidK3sAdmissionOperation(t, ctx, cfg, boundaryClient, adminKube, boundary)
-	// The webhook watches the SUC namespace, but it must not block unrelated
-	// Plans that cannot target a Node reserved by an active Kordex operation.
+	// The SUC namespace is dedicated to Kordex because any Plan can cause SUC
+	// to create a privileged host-mutating Job. Even a Plan that currently
+	// selects another Node is rejected unless it is bound to a live operation.
 	unrelatedPlan := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "upgrade.cattle.io/v1", "kind": "Plan",
 		"metadata": map[string]any{"name": "other-suc-plan", "namespace": "system-upgrade"},
 		"spec":     map[string]any{"version": "v1.36.8+k3s1", "nodeSelector": map[string]any{"matchLabels": map[string]any{"kubernetes.io/hostname": "another-node"}}},
 	}}
-	if _, err := adminDynamic.Resource(sucPlanGVR).Namespace("system-upgrade").Create(ctx, unrelatedPlan, metav1.CreateOptions{}); err != nil {
-		t.Fatalf("API server blocked an unrelated SUC Plan that cannot select the reserved Node: %v", err)
+	if _, err := adminDynamic.Resource(sucPlanGVR).Namespace("system-upgrade").Create(ctx, unrelatedPlan, metav1.CreateOptions{}); err == nil || !apierrors.IsForbidden(err) {
+		t.Fatalf("API server admitted an unowned SUC Plan that does not select the currently reserved Node: %v", err)
 	}
 	conflictingPlan := unrelatedPlan.DeepCopy()
 	conflictingPlan.SetName("conflicting-suc-plan")
@@ -148,7 +149,7 @@ func TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := adminDynamic.Resource(sucPlanGVR).Namespace("system-upgrade").Create(ctx, conflictingPlan, metav1.CreateOptions{}); err == nil || !apierrors.IsForbidden(err) {
-		t.Fatalf("API server admitted an unrelated SUC Plan that selects a Kordex-reserved Node: %v", err)
+		t.Fatalf("API server admitted an unowned SUC Plan that selects a Kordex-reserved Node: %v", err)
 	}
 	unrelatedJob := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: "system-upgrade", Name: "unrelated-job"}, Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{RestartPolicy: corev1.RestartPolicyNever, Containers: []corev1.Container{{Name: "plain", Image: "busybox:1.36"}}}}}}
 	if _, err := api.BatchV1().Jobs("system-upgrade").Create(ctx, unrelatedJob, metav1.CreateOptions{}); err != nil {

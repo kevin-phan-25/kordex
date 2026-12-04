@@ -91,10 +91,12 @@ func (b *K3sBoundary) handlePlan(ctx context.Context, req admission.Request) adm
 		controlled = controlled || k3sPlanControlled(&oldPlan)
 	}
 	if !controlled {
-		if err := b.rejectUnownedPlanConflict(ctx, plan); err != nil {
-			return denyOrError(err)
-		}
-		return admission.Allowed("unrelated SUC Plan does not select a Kordex-reserved node")
+		// This is a dedicated Kordex execution namespace. SUC Plans can create
+		// privileged host-mutating Jobs, so a Plan that does not carry Kordex
+		// ownership metadata is not safe to classify by its current node
+		// selector: a later node or selector change could escape that check.
+		// Unrelated SUC installations must use a separate namespace.
+		return admission.Denied("every SUC Plan in the dedicated execution namespace must be bound to an authorized Kordex operation")
 	}
 	operationID := plan.GetAnnotations()[K3sOperationAnnotation]
 	state, err := b.loadOperation(ctx, operationID)
@@ -527,44 +529,6 @@ func (b *K3sBoundary) k3sJobControlled(ctx context.Context, job *batchv1.Job) (b
 		return false, fmt.Errorf("classify SUC Job against live Plan: %w", err)
 	}
 	return k3sPlanControlled(plan), nil
-}
-
-func (b *K3sBoundary) rejectUnownedPlanConflict(ctx context.Context, plan *unstructured.Unstructured) error {
-	// Admission decisions cannot use a potentially stale controller-runtime
-	// cache: a Node reservation or replacement could have happened after the
-	// cache's last sync. Read directly from the API server for this conflict
-	// boundary.
-	if b.Kube == nil {
-		return errors.New("Kubernetes client is required for SUC Plan reservation checks")
-	}
-	nodes, err := b.Kube.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return fmt.Errorf("list nodes for SUC Plan reservation check: %w", err)
-	}
-	reserved := false
-	for i := range nodes.Items {
-		if nodes.Items[i].Labels[lifecycle.K3sUpgradeOperationLabel] != "" {
-			reserved = true
-			break
-		}
-	}
-	if !reserved {
-		return nil
-	}
-	for i := range nodes.Items {
-		node := &nodes.Items[i]
-		if node.Labels[lifecycle.K3sUpgradeOperationLabel] == "" {
-			continue
-		}
-		matches, err := lifecycle.K3sSUCPlanSelectsNode(plan, node)
-		if err != nil {
-			return err
-		}
-		if matches {
-			return fmt.Errorf("unowned SUC Plan %s selects a Node reserved by a Kordex operation", plan.GetName())
-		}
-	}
-	return nil
 }
 
 type operationState struct {
