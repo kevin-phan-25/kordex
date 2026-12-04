@@ -46,7 +46,9 @@ spec:
         - name: stage-realm-import
           image: kordex/keycloak-postgres
           command: [/bin/sh, -ec]
-          args: ["mkdir -p /data/import && cp /realm/*.json /data/import/ && chmod 0440 /data/import/*.json"]
+          # install replaces existing read-only destination files, so an init
+          # retry remains safe under UID/GID 1000 after a partial prior attempt.
+          args: ["mkdir -p /data/import && install -m 0440 /realm/*.json /data/import/"]
           resources:
             requests:
               cpu: 10m
