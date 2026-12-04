@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
+import os
 import subprocess
+import tempfile
 from pathlib import Path
 
 import yaml
@@ -74,7 +76,29 @@ postgres_args = pg["spec"]["template"]["spec"]["containers"][0]["args"]
 assert "hostnossl all all all reject" in next(doc for doc in docs if doc.get("kind") == "ConfigMap" and doc["metadata"]["name"] == "kordex-postgres-init")["data"]["pg_hba.conf"]
 assert "hba_file=/etc/postgresql-config/pg_hba.conf" in postgres_args
 stage = keycloak["spec"]["template"]["spec"]["initContainers"][0]
-assert "cp /realm/*.json /data/import/" in stage["args"][0]
+stage_command = stage["args"][0]
+assert "install -m 0440 /realm/*.json /data/import/" in stage_command
+
+# Reproduce an init-container retry after it already left mode-0440 files in
+# the writable emptyDir. Plain cp cannot truncate those files as UID 1000.
+with tempfile.TemporaryDirectory(prefix="kordex-keycloak-import-") as temp_dir:
+    temp = Path(temp_dir)
+    realm_dir = temp / "realm"
+    import_dir = temp / "data" / "import"
+    realm_dir.mkdir()
+    import_dir.mkdir(parents=True)
+    for name, content in (("kordex-realm.json", "new realm"), ("kordex-users-0.json", "new users")):
+        (realm_dir / name).write_text(content)
+        destination = import_dir / name
+        destination.write_text("stale read-only data")
+        destination.chmod(0o440)
+    command = stage_command.replace("/data/import", str(import_dir)).replace("/realm", str(realm_dir))
+    for _ in range(2):
+        subprocess.run(["/bin/sh", "-ec", command], check=True, capture_output=True, text=True)
+        for name, content in (("kordex-realm.json", "new realm"), ("kordex-users-0.json", "new users")):
+            destination = import_dir / name
+            assert destination.read_text() == content
+            assert os.stat(destination).st_mode & 0o777 == 0o440
 
 keycloak_image = (root / "integrations/keycloak/Containerfile").read_text()
 assert "quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3" in keycloak_image
