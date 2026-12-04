@@ -134,8 +134,11 @@ func (s Spec) Normalize() (Spec, error) {
 	if strings.TrimSpace(s.Name) != s.Name || s.Name == "" || len(s.Name) > 128 {
 		return s, fmt.Errorf("invalid campaign name")
 	}
-	if s.Action != protocol.ValidateOnly && s.Action != protocol.DrainAndVerify && s.Action != protocol.UpgradePackages && s.Action != protocol.UpgradeNodePool && s.Action != UpgradeFleet {
+	if s.Action != protocol.ValidateOnly && s.Action != protocol.DrainAndVerify && s.Action != protocol.UpgradePackages && s.Action != protocol.UpgradeNodePool && s.Action != protocol.UpgradeK3s && s.Action != UpgradeFleet {
 		return s, fmt.Errorf("unsupported action")
+	}
+	if s.Action == protocol.UpgradeK3s && s.Selection.NodeSelector != "" {
+		return s, fmt.Errorf("K3s upgrades require a complete cluster node snapshot; node selectors are unsupported")
 	}
 	if len(s.Selection.ClusterIDs) > 500 || len(s.Selection.FleetIDs) > 500 || len(s.Selection.SiteIDs) > 500 || len(s.Selection.NodeSelector) > 2048 {
 		return s, fmt.Errorf("selection too large")
@@ -173,6 +176,9 @@ func (s Spec) Normalize() (Spec, error) {
 			}
 		}
 		request := protocol.MaintenanceRequest{OperationID: "00000000-0000-4000-8000-000000000001", NodeName: "validation", NodeUID: "validation", Policy: binding.Policy, Action: action, PlanDigest: binding.PlanDigest}
+		if action == protocol.UpgradeK3s {
+			request.K3sTransition = &protocol.K3sUpgradeTransition{NodeRole: "agent", CurrentNodeVersion: "v1.36.6+k3s1", TargetVersion: "v1.36.7+k3s1", ControlPlaneVersions: []string{"v1.36.7+k3s1"}}
+		}
 		if !protocol.ValidUUID(binding.ClusterID) || seen[binding.ClusterID] || request.Validate() != nil {
 			return s, fmt.Errorf("invalid or duplicate policy binding")
 		}
@@ -198,6 +204,9 @@ func (s Spec) Normalize() (Spec, error) {
 	if s.Selection.CanaryTopologyKey != "" && s.Action == protocol.UpgradeNodePool {
 		return s, fmt.Errorf("topology canaries are unsupported for provider node-pool actions")
 	}
+	if s.Selection.CanaryTopologyKey != "" && s.Action == protocol.UpgradeK3s {
+		return s, fmt.Errorf("K3s upgrades use server-first sequencing and do not support topology canaries")
+	}
 	if s.Stages[0].Count > 0 && len(s.Selection.Canaries) > s.Stages[0].Count {
 		return s, fmt.Errorf("too many explicit canaries")
 	}
@@ -222,7 +231,7 @@ func (s Spec) Normalize() (Spec, error) {
 	if s.Action == protocol.DrainAndVerify && s.ApprovalMode == "None" {
 		return s, fmt.Errorf("disruptive campaigns require independent approval")
 	}
-	if (s.Action == protocol.UpgradePackages || s.Action == protocol.UpgradeNodePool || s.Action == UpgradeFleet) && s.ApprovalMode == "None" {
+	if (s.Action == protocol.UpgradePackages || s.Action == protocol.UpgradeNodePool || s.Action == protocol.UpgradeK3s || s.Action == UpgradeFleet) && s.ApprovalMode == "None" {
 		return s, fmt.Errorf("upgrade campaigns require independent approval")
 	}
 	if s.Retry.BackoffSeconds == 0 {
@@ -233,7 +242,7 @@ func (s Spec) Normalize() (Spec, error) {
 	}
 	allowed := map[string]bool{"AuthorizationExpired": true, "AuthorizationExpiredBeforeDelivery": true, "APIServerHealthUnknown": true, "NodeHeartbeatStale": true, "ManagementDisconnected": true, "PDBBlocked": true, "EvictionPDBBlocked": true, "WorkloadRecoveryPending": true}
 	if len(s.Retry.Reasons) == 0 {
-		if s.Action == protocol.UpgradePackages || s.Action == protocol.UpgradeNodePool || s.Action == UpgradeFleet {
+		if s.Action == protocol.UpgradePackages || s.Action == protocol.UpgradeNodePool || s.Action == protocol.UpgradeK3s || s.Action == UpgradeFleet {
 			s.Retry.Reasons = []string{"AuthorizationExpiredBeforeDelivery"}
 		} else {
 			s.Retry.Reasons = []string{"AuthorizationExpired", "AuthorizationExpiredBeforeDelivery"}
@@ -244,7 +253,7 @@ func (s Spec) Normalize() (Spec, error) {
 		if !allowed[reason] || reasonSeen[reason] {
 			return s, fmt.Errorf("unsafe or duplicate retry reason")
 		}
-		if (s.Action == protocol.UpgradePackages || s.Action == protocol.UpgradeNodePool || s.Action == UpgradeFleet) && reason != "AuthorizationExpiredBeforeDelivery" {
+		if (s.Action == protocol.UpgradePackages || s.Action == protocol.UpgradeNodePool || s.Action == protocol.UpgradeK3s || s.Action == UpgradeFleet) && reason != "AuthorizationExpiredBeforeDelivery" {
 			return s, fmt.Errorf("upgrade campaigns may retry only operations that expired before delivery")
 		}
 		reasonSeen[reason] = true

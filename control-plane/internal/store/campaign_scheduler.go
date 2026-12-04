@@ -230,7 +230,7 @@ func (s *Store) scheduleCampaign(ctx context.Context, tx pgx.Tx, c *Campaign, li
    WHERE a.campaign_id=$1 AND a.finished_at IS NOT NULL
    ORDER BY a.finished_at,a.operation_id OFFSET $2
  ) recent
- WHERE phase='Failed' AND CASE WHEN action IN ('UpgradePackages','UpgradeNodePool')
+ WHERE phase='Failed' AND CASE WHEN action IN ('UpgradePackages','UpgradeNodePool','UpgradeK3s')
           THEN reason <> 'AuthorizationExpiredBeforeDelivery'
           ELSE reason NOT IN ('AuthorizationExpired','AuthorizationExpiredBeforeDelivery','APIServerHealthUnknown','NodeHeartbeatStale','ManagementDisconnected','PDBBlocked','EvictionPDBBlocked','WorkloadRecoveryPending') END
  LIMIT 1),'')`, c.ID, c.CompletedBaseline).Scan(&unsafe, &unsafeReason)
@@ -372,6 +372,25 @@ func (s *Store) scheduleCampaign(ctx context.Context, tx pgx.Tx, c *Campaign, li
 			return fmt.Errorf("fleet upgrade target snapshot is missing its concrete executor action")
 		}
 		input := protocol.MaintenanceRequest{OperationID: NewID(), NodeName: target.Node.Name, NodeUID: target.Node.UID, Policy: target.Policy, Action: action, PlanDigest: target.PlanDigest}
+		if action == protocol.UpgradeK3s {
+			input.K3sTransition, err = campaignK3sTransitionAtIssue(ctx, tx, c.ID, target)
+			if errors.Is(err, ErrStale) {
+				// A completed K3s operation can precede the agent's next full
+				// inventory report. Leave the campaign eligible for the next tick.
+				continue
+			}
+			if errors.Is(err, ErrUpgradeAdmission) {
+				var admissionErr *UpgradeAdmissionError
+				reason := "K3sUpgradeAdmissionEvidenceUnavailable"
+				if errors.As(err, &admissionErr) && admissionErr.Reason != "" {
+					reason = admissionErr.Reason
+				}
+				return pauseForSafety(ctx, tx, c, reason, actor, request, map[string]any{"targetId": candidate.id, "reason": reason})
+			}
+			if err != nil {
+				return err
+			}
+		}
 		options := admission{OrganizationLimits: limits, CampaignLimits: &c.Spec.Limits, CampaignID: &c.ID, Snapshot: &target, SnapshotDigest: c.SnapshotDigest, PlanGeneration: c.PlanGeneration, Attempt: candidate.attempt + 1, WindowEnd: &window.End, Selector: c.Spec.Selection.NodeSelector}
 		op, err := s.createOperationTx(ctx, tx, c.OrganizationID, target.ClusterID, input, key, actor, request, options)
 		if errors.Is(err, ErrUpgradeAdmission) {

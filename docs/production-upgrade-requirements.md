@@ -37,11 +37,35 @@ Checksummed live evidence is
 `f336010c1c62332fc77527f7ae1ba6ed9b5441f207ca536c5964ef77bf37b5e2`).
 
 This remains admission and executor implementation evidence, not a K3s
-lifecycle qualification. The local cluster has one SQLite control-plane node
-and no worker; campaign/dashboard wiring does not yet issue a K3s transition.
-No native K3s mutation, workload-bearing worker upgrade, application
-availability measurement, or host recovery was performed. K3s mutation remains
-unsupported and disabled by default.
+lifecycle qualification. A single-node SQLite control-plane cluster with no
+worker cannot qualify K3s maintenance; no native K3s mutation, workload-bearing
+worker upgrade, application availability measurement, or host recovery was
+performed. K3s mutation remains unsupported and disabled by default.
+
+K3s campaign-to-signed-operation wiring — 2026-12-04 (partial
+UPG-01/UPG-05/UPG-08/UPG-11/UPG-13/UPG-14/UPG-18): the execution branch now
+accepts an explicitly enabled `UpgradeK3s` campaign only with a complete
+cluster target snapshot, fresh per-cluster K3s artifact policy digest, fresh
+operator capability, and node-maintenance capability. The dashboard presents
+whole-cluster targeting, including servers; the backend rejects node selectors,
+topology canaries, incomplete policy coverage, already-cordoned targets, stale
+inventory, and control-plane/worker identity drift. The immutable campaign plan
+orders server targets before agents. At operation issue, PostgreSQL state and
+fresh full-cluster inventory are checked again; node UID/name/role/readiness,
+schedulability, version, and per-target campaign completion are bound into the
+signed transition. Workers are rejected until each server is both reported at
+the target version and marked successful by its own campaign operation. A
+PostgreSQL-backed integration test exercised two server operations followed by
+a worker operation and rejected out-of-band version and recreated-node
+identity changes without creating an operation. A separate regression test
+holds inventory at the old version after a verified operation report and
+confirms the scheduler waits without pausing, then proceeds after refreshed
+inventory arrives. These are control-plane tests using test-generated terminal
+reports, not execution evidence: the operator gate remains false by default,
+no signed campaign has reached the local agent, and no SUC lifecycle mutation
+occurred. Dashboard typecheck, 71 tests, lint and production build passed;
+full Go suites, PostgreSQL-backed store tests, focused race tests, API-server
+envtest and `go vet` passed.
 
 M3 qualification controller increment — 2026-11-22 (partial UPG-09/UPG-18/UPG-25):
 `scripts/m3_qualification.py` now composes explicit local/customer stages and

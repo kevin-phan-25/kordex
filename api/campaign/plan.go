@@ -20,6 +20,11 @@ type Target struct {
 	Node       protocol.Node            `json:"node"`
 	Policy     protocol.PolicyReference `json:"policy"`
 	PlanDigest string                   `json:"planDigest,omitempty"`
+	// K3sTransition binds the source/target facts observed during campaign
+	// preview. The scheduler refreshes the live transition when each target is
+	// issued, since authorized server operations change the cluster's control-
+	// plane version set before subsequent server and worker operations.
+	K3sTransition *protocol.K3sUpgradeTransition `json:"k3sTransition,omitempty"`
 	// Action is the concrete signed operation selected for this target. It is
 	// populated for UpgradeFleet campaigns so heterogeneous adapters share one
 	// immutable staged campaign while each local operator receives a native action.
@@ -51,6 +56,9 @@ func Plan(input []Target, spec Spec) ([]Target, string, error) {
 		if a.ClusterID != b.ClusterID {
 			return a.ClusterID < b.ClusterID
 		}
+		if spec.Action == protocol.UpgradeK3s && a.Node.ControlPlane != b.Node.ControlPlane {
+			return a.Node.ControlPlane
+		}
 		return a.Node.UID < b.Node.UID
 	})
 	groups := map[string][]Target{}
@@ -58,6 +66,11 @@ func Plan(input []Target, spec Spec) ([]Target, string, error) {
 	all := map[string]Target{}
 	for i := range input {
 		target := input[i]
+		if spec.Action == protocol.UpgradeK3s {
+			if target.K3sTransition == nil || target.K3sTransition.CurrentNodeVersion != target.Node.KubeletVersion || target.K3sTransition.NodeRole != roleForCampaignNode(target.Node) || len(target.K3sTransition.ControlPlaneVersions) == 0 {
+				return nil, "", fmt.Errorf("K3s campaign target lacks a source-bound transition snapshot")
+			}
+		}
 		if spec.Action == UpgradeFleet {
 			if target.Action != protocol.UpgradePackages && target.Action != protocol.UpgradeNodePool {
 				return nil, "", fmt.Errorf("fleet upgrade target has no supported executor action")
@@ -112,6 +125,9 @@ func Plan(input []Target, spec Spec) ([]Target, string, error) {
 		target, ok := all[id]
 		if !ok || chosen[id] {
 			return nil, "", fmt.Errorf("explicit canary is outside the target snapshot")
+		}
+		if spec.Action == protocol.UpgradeK3s && !target.Node.ControlPlane {
+			return nil, "", fmt.Errorf("K3s upgrade canaries must be control-plane nodes; workers follow server completion")
 		}
 		ordered = append(ordered, target)
 		chosen[id] = true
@@ -199,6 +215,13 @@ func Plan(input []Target, spec Spec) ([]Target, string, error) {
 	}
 	digest := sha256.Sum256(data)
 	return ordered, hex.EncodeToString(digest[:]), nil
+}
+
+func roleForCampaignNode(node protocol.Node) string {
+	if node.ControlPlane {
+		return "server"
+	}
+	return "agent"
 }
 
 func topologyDomain(target Target, key string) (string, error) {
