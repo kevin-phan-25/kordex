@@ -1,8 +1,10 @@
 package store_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -14,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"kordex.local/control-plane/internal/auditchain"
 	"kordex.local/control-plane/internal/httpapi"
 	"kordex.local/control-plane/internal/store"
 )
@@ -31,6 +34,49 @@ func (v postgresSubjectVerifier) VerifyWithExpiry(_ context.Context, token strin
 		return "", time.Time{}, errors.New("invalid integration token")
 	}
 	return "tenant-api-integration-user", time.Now().UTC().Add(time.Hour), nil
+}
+
+func verifyOrganizationAuditExport(t *testing.T, ctx context.Context, repo interface {
+	ListAudit(context.Context, string, string, bool, int64, int64, int, int) ([]store.AuditEntry, error)
+}, organization string) {
+	t.Helper()
+	head, err := repo.ListAudit(ctx, organization, "", false, 0, 0, 1, 0)
+	if err != nil || len(head) != 1 {
+		t.Fatalf("read audit high-water: events=%d err=%v", len(head), err)
+	}
+	through := head[0].ID
+	var records bytes.Buffer
+	lastID := int64(0)
+	count := 0
+	for lastID < through {
+		page, listErr := repo.ListAudit(ctx, organization, "", true, lastID, through, 7, 0)
+		if listErr != nil || len(page) == 0 {
+			t.Fatalf("read audit page after %d through %d: events=%d err=%v", lastID, through, len(page), listErr)
+		}
+		for _, entry := range page {
+			line, marshalErr := json.Marshal(auditchain.Record{
+				Event: auditchain.Event{
+					ID: entry.ID, OrganizationID: entry.OrganizationID, Actor: entry.Actor,
+					Action: entry.Action, ResourceID: entry.ResourceID, RequestID: entry.RequestID,
+					OccurredAt: entry.OccurredAt, Metadata: entry.Metadata,
+				},
+				PreviousHash: entry.PreviousHash, EventHash: entry.EventHash,
+			})
+			if marshalErr != nil {
+				t.Fatal(marshalErr)
+			}
+			records.Write(line)
+			records.WriteByte('\n')
+			lastID = entry.ID
+			count++
+		}
+	}
+	if count == 0 || lastID != through {
+		t.Fatalf("audit snapshot ended at %d, expected high-water %d (records=%d)", lastID, through, count)
+	}
+	if _, _, err := auditchain.VerifyExportRecords(records.Bytes(), organization, through, false); err != nil {
+		t.Fatalf("verify PostgreSQL audit chain through event %d: %v", through, err)
+	}
 }
 
 func TestPostgresIntegration(t *testing.T) {
@@ -87,6 +133,31 @@ func TestPostgresIntegration(t *testing.T) {
 	if err != nil || len(items) != 1 || items[0].ID != site.ID {
 		t.Fatalf("missing persisted site: %v %v", items, err)
 	}
+	// Concurrent appends exercise the per-organization transaction lock and
+	// verify the resulting history through the same application export path.
+	auditOrg, err := s.CreateOrganization(ctx, "concurrent-audit-"+store.NewID(), "integration", store.NewID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const concurrentAuditAppends = 12
+	appendErrors := make(chan error, concurrentAuditAppends)
+	var appendWG sync.WaitGroup
+	for i := 0; i < concurrentAuditAppends; i++ {
+		appendWG.Add(1)
+		go func() {
+			defer appendWG.Done()
+			_, createErr := s.CreateSite(ctx, auditOrg.ID, "site-"+store.NewID(), "concurrent", "integration", store.NewID())
+			appendErrors <- createErr
+		}()
+	}
+	appendWG.Wait()
+	close(appendErrors)
+	for appendErr := range appendErrors {
+		if appendErr != nil {
+			t.Fatalf("concurrent audit append failed: %v", appendErr)
+		}
+	}
+	verifyOrganizationAuditExport(t, ctx, s, auditOrg.ID)
 	if _, err = s.CreateSite(ctx, store.NewID(), "dc2", "us-east", "integration", request); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("expected missing org: %v", err)
 	}
@@ -153,6 +224,7 @@ func TestPostgresIntegration(t *testing.T) {
 	if err != nil || len(items) != 1 {
 		t.Fatal("state not durable across pool restart")
 	}
+	verifyOrganizationAuditExport(t, ctx, restarted, auditOrg.ID)
 	if err = restarted.SetMembership(ctx, a.ID, "tenant-api-integration-user", "viewer", "integration", store.NewID()); err != nil {
 		t.Fatalf("seed API token revocation membership: %v", err)
 	}
