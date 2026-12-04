@@ -610,7 +610,11 @@ class PlaybookPreflightTest(unittest.TestCase):
         self.assertEqual(preflight["when"], "kordex_request.phase == 'preflight' and kordex_policy.schemaVersion == 1")
         self.assertIs(preflight["check_mode"], True)
         apt = preflight["ansible.builtin.apt"]
-        self.assertEqual(apt["name"], "{{ item.name }}={{ item.version }}")
+        self.assertEqual(
+            apt["name"],
+            "{{ kordex_policy.packages | map(attribute='name') | zip(kordex_policy.packages | map(attribute='version')) | map('join', '=') | list }}",
+        )
+        self.assertNotIn("loop", preflight, "all pins must be resolved in the same dependency transaction")
         self.assertEqual(apt["state"], "present")
         self.assertIs(apt["update_cache"], False)
         self.assertIs(apt["fail_on_autoremove"], True)
@@ -626,7 +630,6 @@ class PlaybookPreflightTest(unittest.TestCase):
         offline_apply = next(task for task in tasks if task.get("name") == "Install only hash-verified local Debian artifacts without repository downloads")
         self.assertIn("--no-download", offline_apply["ansible.builtin.command"]["argv"])
         self.assertIn("kordex_artifact_paths", offline_apply["ansible.builtin.command"]["argv"])
-        self.assertEqual(preflight["loop"], "{{ kordex_policy.packages }}")
         apply_index = next(
             index for index, task in enumerate(tasks)
             if task.get("name") == "Install exact requested package versions"
