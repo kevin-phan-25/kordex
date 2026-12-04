@@ -19,6 +19,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
@@ -280,6 +281,18 @@ func (b *K3sBoundary) handlePod(ctx context.Context, req admission.Request) admi
 		if pod.Labels[lifecycle.K3sUpgradeManagedLabel] == "true" || pod.Annotations[K3sOperationAnnotation] != "" || strings.HasPrefix(pod.Labels[lifecycle.SUCLabelPlan], "kordex-") {
 			return admission.Denied("Kordex-controlled SUC Pod must be owned by a live admitted Job")
 		}
+		// The pinned SUC controller itself runs in the same namespace as its
+		// generated upgrade Jobs and mounts read-only host CA directories. It is
+		// not an upgrade workload, so admit only its exact ReplicaSet/Deployment
+		// template after verifying the owner chain and its restricted execution
+		// profile. All other host-mounted Pods remain inside the deny boundary.
+		controller, err := b.isSUCControllerPod(ctx, &pod)
+		if err != nil {
+			return denyOrError(err)
+		}
+		if controller {
+			return admission.Allowed("Pod matches the pinned SUC controller Deployment template")
+		}
 		if k3sPrivilegedPod(pod.Spec) {
 			return admission.Denied("unowned privileged Pod is blocked by the Kordex execution namespace boundary")
 		}
@@ -323,6 +336,172 @@ func (b *K3sBoundary) handlePod(ctx context.Context, req admission.Request) admi
 	}
 	_ = plan // operationForPlan already verifies the live Plan and its UID.
 	return admission.Allowed("privileged SUC Pod matches its admitted operation Job")
+}
+
+func (b *K3sBoundary) isSUCControllerPod(ctx context.Context, pod *corev1.Pod) (bool, error) {
+	if pod == nil || pod.Namespace != b.SUCNamespace || pod.Labels["app.kubernetes.io/name"] != "system-upgrade-controller" {
+		return false, nil
+	}
+	var replicaSet *metav1.OwnerReference
+	for i := range pod.OwnerReferences {
+		owner := &pod.OwnerReferences[i]
+		if owner.APIVersion == "apps/v1" && owner.Kind == "ReplicaSet" && owner.Controller != nil && *owner.Controller {
+			replicaSet = owner
+			break
+		}
+	}
+	if replicaSet == nil {
+		return false, nil
+	}
+	var rs appsv1.ReplicaSet
+	if err := b.Reader.Get(ctx, types.NamespacedName{Namespace: pod.Namespace, Name: replicaSet.Name}, &rs); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("read SUC controller ReplicaSet: %w", err)
+	}
+	if string(rs.UID) != string(replicaSet.UID) {
+		return false, nil
+	}
+	var deploymentRef *metav1.OwnerReference
+	for i := range rs.OwnerReferences {
+		owner := &rs.OwnerReferences[i]
+		if owner.APIVersion == "apps/v1" && owner.Kind == "Deployment" && owner.Controller != nil && *owner.Controller {
+			deploymentRef = owner
+			break
+		}
+	}
+	if deploymentRef == nil {
+		return false, nil
+	}
+	var deployment appsv1.Deployment
+	if err := b.Reader.Get(ctx, types.NamespacedName{Namespace: pod.Namespace, Name: deploymentRef.Name}, &deployment); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("read SUC controller Deployment: %w", err)
+	}
+	if string(deployment.UID) != string(deploymentRef.UID) || deployment.Name == "" || pod.Labels["upgrade.cattle.io/controller"] != deployment.Name {
+		return false, nil
+	}
+	if deployment.Spec.Selector == nil {
+		return false, nil
+	}
+	selector, err := metav1.LabelSelectorAsSelector(deployment.Spec.Selector)
+	if err != nil || !selector.Matches(labels.Set(rs.Labels)) || !selector.Matches(labels.Set(pod.Labels)) {
+		return false, nil
+	}
+	if !reflect.DeepEqual(rs.Spec.Template.Spec, deployment.Spec.Template.Spec) || !sucControllerPodSpecMatches(rs.Spec.Template.Spec, pod.Spec) {
+		return false, nil
+	}
+	if !safeSUCControllerTemplate(&deployment.Spec.Template) {
+		return false, nil
+	}
+	return true, nil
+}
+
+func sucControllerPodSpecMatches(template, pod corev1.PodSpec) bool {
+	if pod.ServiceAccountName != template.ServiceAccountName || pod.HostNetwork != template.HostNetwork || pod.HostPID != template.HostPID || pod.HostIPC != template.HostIPC || pod.ShareProcessNamespace != template.ShareProcessNamespace || !reflect.DeepEqual(pod.SecurityContext, template.SecurityContext) || len(pod.Containers) != len(template.Containers) || len(pod.InitContainers) != len(template.InitContainers) || len(pod.EphemeralContainers) != 0 {
+		return false
+	}
+	serviceAccountVolume := ""
+	volumes := make([]corev1.Volume, 0, len(pod.Volumes))
+	for _, volume := range pod.Volumes {
+		if strings.HasPrefix(volume.Name, "kube-api-access-") {
+			if serviceAccountVolume != "" || !isDefaultServiceAccountProjection(volume) {
+				return false
+			}
+			serviceAccountVolume = volume.Name
+			continue
+		}
+		volumes = append(volumes, volume)
+	}
+	if !reflect.DeepEqual(template.Volumes, volumes) {
+		return false
+	}
+	for i := range template.Containers {
+		actual := pod.Containers[i].DeepCopy()
+		mounts := actual.VolumeMounts[:0]
+		serviceAccountMounts := 0
+		for _, mount := range actual.VolumeMounts {
+			if strings.HasPrefix(mount.Name, "kube-api-access-") {
+				if mount.Name != serviceAccountVolume || mount.MountPath != "/var/run/secrets/kubernetes.io/serviceaccount" || !mount.ReadOnly || mount.SubPath != "" || mount.SubPathExpr != "" || mount.MountPropagation != nil {
+					return false
+				}
+				serviceAccountMounts++
+				continue
+			}
+			mounts = append(mounts, mount)
+		}
+		actual.VolumeMounts = mounts
+		if (serviceAccountVolume == "" && serviceAccountMounts != 0) || (serviceAccountVolume != "" && serviceAccountMounts != 1) || !reflect.DeepEqual(template.Containers[i], *actual) {
+			return false
+		}
+	}
+	return true
+}
+
+func isDefaultServiceAccountProjection(volume corev1.Volume) bool {
+	if volume.Projected == nil || len(volume.Projected.Sources) != 3 {
+		return false
+	}
+	token, rootCA, namespace := false, false, false
+	for _, source := range volume.Projected.Sources {
+		switch {
+		case source.ServiceAccountToken != nil:
+			token = source.ServiceAccountToken.Path == "token" && source.ServiceAccountToken.ExpirationSeconds != nil && *source.ServiceAccountToken.ExpirationSeconds > 0
+		case source.ConfigMap != nil:
+			rootCA = source.ConfigMap.Name == "kube-root-ca.crt"
+		case source.DownwardAPI != nil:
+			namespace = len(source.DownwardAPI.Items) == 1 && source.DownwardAPI.Items[0].Path == "namespace" && source.DownwardAPI.Items[0].FieldRef != nil && source.DownwardAPI.Items[0].FieldRef.FieldPath == "metadata.namespace"
+		default:
+			return false
+		}
+	}
+	return token && rootCA && namespace
+}
+
+func safeSUCControllerTemplate(template *corev1.PodTemplateSpec) bool {
+	if template == nil || template.Spec.ServiceAccountName != "system-upgrade" || template.Spec.HostNetwork || template.Spec.HostPID || template.Spec.HostIPC || len(template.Spec.Containers) != 1 || len(template.Spec.InitContainers) != 0 || len(template.Spec.EphemeralContainers) != 0 {
+		return false
+	}
+	container := template.Spec.Containers[0]
+	if container.Name != "system-upgrade-controller" || !strings.Contains(container.Image, "@sha256:") {
+		return false
+	}
+	imageDigest := container.Image[strings.LastIndex(container.Image, "@sha256:")+len("@sha256:"):]
+	if len(imageDigest) != 64 {
+		return false
+	}
+	for _, r := range imageDigest {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
+			return false
+		}
+	}
+	sc := container.SecurityContext
+	if sc == nil || sc.RunAsNonRoot == nil || !*sc.RunAsNonRoot || sc.Privileged != nil && *sc.Privileged || sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation || sc.Capabilities == nil || !slices.Contains(sc.Capabilities.Drop, corev1.Capability("ALL")) || sc.SeccompProfile == nil || sc.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
+		return false
+	}
+	allowedHostPaths := map[string]struct{}{"/etc/ssl": {}, "/etc/pki": {}, "/etc/ca-certificates": {}}
+	for _, volume := range template.Spec.Volumes {
+		if volume.HostPath == nil {
+			continue
+		}
+		if _, ok := allowedHostPaths[volume.HostPath.Path]; !ok {
+			return false
+		}
+		mountedReadOnly := false
+		for _, mount := range container.VolumeMounts {
+			if mount.Name == volume.Name && mount.ReadOnly {
+				mountedReadOnly = true
+				break
+			}
+		}
+		if !mountedReadOnly {
+			return false
+		}
+	}
+	return true
 }
 
 func k3sPlanControlled(plan *unstructured.Unstructured) bool {

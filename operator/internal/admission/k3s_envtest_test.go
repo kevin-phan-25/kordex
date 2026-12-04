@@ -678,7 +678,7 @@ func setupValidK3sAdmissionOperation(t *testing.T, ctx context.Context, cfg *res
 	controllerDigest := "sha256:" + strings.Repeat("b", 64)
 	imageDigest := strings.Repeat("a", 64)
 	controllerImage := "rancher/system-upgrade-controller:v0.20.2@" + controllerDigest
-	controllerLabels := map[string]string{"app.kubernetes.io/name": "system-upgrade-controller"}
+	controllerLabels := map[string]string{"app.kubernetes.io/name": "system-upgrade-controller", "upgrade.cattle.io/controller": "system-upgrade-controller"}
 	if err := c.Create(ctx, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Namespace: "system-upgrade", Name: "system-upgrade"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -686,7 +686,7 @@ func setupValidK3sAdmissionOperation(t *testing.T, ctx context.Context, cfg *res
 		ObjectMeta: metav1.ObjectMeta{Namespace: "system-upgrade", Name: "system-upgrade-controller"},
 		Spec: appsv1.DeploymentSpec{Replicas: ptr.To[int32](1), Selector: &metav1.LabelSelector{MatchLabels: controllerLabels}, Template: corev1.PodTemplateSpec{
 			ObjectMeta: metav1.ObjectMeta{Labels: controllerLabels},
-			Spec:       corev1.PodSpec{ServiceAccountName: "system-upgrade", Containers: []corev1.Container{{Name: "controller", Image: controllerImage, Env: []corev1.EnvVar{{Name: "SYSTEM_UPGRADE_JOB_BACKOFF_LIMIT", Value: "0"}, {Name: "SYSTEM_UPGRADE_JOB_PRIVILEGED", Value: "true"}}}}},
+			Spec:       corev1.PodSpec{ServiceAccountName: "system-upgrade", Containers: []corev1.Container{{Name: "system-upgrade-controller", Image: controllerImage, Env: []corev1.EnvVar{{Name: "SYSTEM_UPGRADE_JOB_BACKOFF_LIMIT", Value: "0"}, {Name: "SYSTEM_UPGRADE_JOB_PRIVILEGED", Value: "true"}}, SecurityContext: &corev1.SecurityContext{RunAsNonRoot: ptr.To(true), AllowPrivilegeEscalation: ptr.To(false), Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}, SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}}, VolumeMounts: []corev1.VolumeMount{{Name: "etc-ssl", MountPath: "/etc/ssl", ReadOnly: true}}}}, Volumes: []corev1.Volume{{Name: "etc-ssl", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/etc/ssl", Type: ptr.To(corev1.HostPathDirectoryOrCreate)}}}}},
 		}},
 	}
 	if err := c.Create(ctx, deployment); err != nil {
@@ -705,10 +705,23 @@ func setupValidK3sAdmissionOperation(t *testing.T, ctx context.Context, cfg *res
 	}
 	controllerPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: deployment.Namespace, Name: "system-upgrade-controller-pod", Labels: controllerLabels, OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: replicas.Name, UID: replicas.UID, Controller: ptr.To(true)}}}, Spec: deployment.Spec.Template.Spec}
 	if err := c.Create(ctx, controllerPod); err != nil {
-		t.Fatal(err)
+		t.Fatalf("API server blocked the exact SUC controller Pod with read-only host CA mounts: %v", err)
+	}
+	tamperedControllerPod := controllerPod.DeepCopy()
+	tamperedControllerPod.Name = "tampered-suc-controller-pod"
+	tamperedControllerPod.Spec.Volumes[0].HostPath.Path = "/"
+	if _, err := kube.CoreV1().Pods("system-upgrade").Create(ctx, tamperedControllerPod, metav1.CreateOptions{}); err == nil || !apierrors.IsForbidden(err) {
+		t.Fatalf("API server admitted an SUC controller Pod with a modified host mount: %v", err)
+	}
+	projectedSecretPod := controllerPod.DeepCopy()
+	projectedSecretPod.Name = "suc-controller-projected-secret-pod"
+	projectedSecretPod.Spec.Volumes = append(projectedSecretPod.Spec.Volumes, corev1.Volume{Name: "kube-api-access-attacker", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{{Secret: &corev1.SecretProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "unrelated-secret"}}}}}}})
+	projectedSecretPod.Spec.Containers[0].VolumeMounts = append(projectedSecretPod.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "kube-api-access-attacker", MountPath: "/var/run/secrets/kubernetes.io/serviceaccount", ReadOnly: true})
+	if _, err := kube.CoreV1().Pods("system-upgrade").Create(ctx, projectedSecretPod, metav1.CreateOptions{}); err == nil || !apierrors.IsForbidden(err) {
+		t.Fatalf("API server admitted an SUC controller Pod with an attacker-controlled projected volume: %v", err)
 	}
 	controllerPod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
-	controllerPod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "controller", Ready: true, ImageID: "docker-pullable://rancher/system-upgrade-controller@" + controllerDigest}}
+	controllerPod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "system-upgrade-controller", Ready: true, ImageID: "docker-pullable://rancher/system-upgrade-controller@" + controllerDigest}}
 	if err := c.Status().Update(ctx, controllerPod); err != nil {
 		t.Fatal(err)
 	}
