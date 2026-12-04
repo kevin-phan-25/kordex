@@ -22,7 +22,9 @@ type K3sSUCPlanRequest struct {
 	NodeName                 string               `json:"nodeName"`
 	NodeUID                  string               `json:"nodeUid"`
 	Transition               K3sUpgradeTransition `json:"transition"`
+	UpstreamUpgradeImage     string               `json:"upstreamUpgradeImage,omitempty"`
 	UpgradeImage             string               `json:"upgradeImage"`
+	SUCControllerName        string               `json:"sucControllerName"`
 	SUCControllerUID         string               `json:"sucControllerUid"`
 	SUCControllerImageDigest string               `json:"sucControllerImageDigest"`
 	RancherManaged           *bool                `json:"rancherManaged"`
@@ -59,6 +61,7 @@ type K3sSUCUpgradeSpec struct {
 
 var uuidText = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$`)
 var k3sUpgradeImagePattern = regexp.MustCompile(`^ghcr\.io/k3s-io/k3s-upgrade:(v[0-9]+\.[0-9]+\.[0-9]+-k3s[0-9]+)@sha256:([a-f0-9]{64})$`)
+var k3sMirrorImagePattern = regexp.MustCompile(`^(?:[a-z0-9][a-z0-9.-]*(?::[0-9]{1,5})?/)?(?:[a-z0-9]+(?:[._-][a-z0-9]+)*/)*k3s-upgrade:(v[0-9]+\.[0-9]+\.[0-9]+-k3s[0-9]+)@sha256:([a-f0-9]{64})$`)
 var sha256DigestText = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 
 // BuildK3sSUCPlan emits an exact-version, single-node, single-concurrency SUC
@@ -77,15 +80,18 @@ func BuildK3sSUCPlan(r K3sSUCPlanRequest) (K3sSUCPlan, error) {
 	if !sha256DigestText.MatchString(r.SUCControllerImageDigest) {
 		return K3sSUCPlan{}, errors.New("K3s SUC controller image digest is required")
 	}
-	if len(validation.IsDNS1123Label(r.Namespace)) != 0 || len(validation.IsDNS1123Subdomain(r.NodeName)) != 0 {
-		return K3sSUCPlan{}, errors.New("K3s Plan namespace or node name is invalid")
+	if len(validation.IsDNS1123Label(r.Namespace)) != 0 || len(validation.IsDNS1123Subdomain(r.NodeName)) != 0 || r.SUCControllerName == "" || len(validation.IsDNS1123Subdomain(r.SUCControllerName)) != 0 {
+		return K3sSUCPlan{}, errors.New("K3s Plan namespace, node name, or SUC controller name is invalid")
 	}
 	if err := ValidateK3sUpgradeTransition(r.Transition); err != nil {
 		return K3sSUCPlan{}, err
 	}
-	image := k3sUpgradeImagePattern.FindStringSubmatch(r.UpgradeImage)
-	if len(image) != 3 || image[1] != strings.ReplaceAll(r.Transition.TargetVersion, "+", "-") {
-		return K3sSUCPlan{}, errors.New("K3s upgrade image must be the immutable official image for the exact target version")
+	if r.UpstreamUpgradeImage == "" {
+		if err := ValidateK3sUpgradeImageReference(r.UpgradeImage, r.Transition.TargetVersion); err != nil {
+			return K3sSUCPlan{}, errors.New("K3s upgrade image must be the immutable official image for the exact target version")
+		}
+	} else if err := ValidateK3sUpgradeArtifactReferences(r.UpstreamUpgradeImage, r.UpgradeImage, r.Transition.TargetVersion); err != nil {
+		return K3sSUCPlan{}, err
 	}
 	operation := strings.ReplaceAll(strings.ToLower(r.OperationID), "-", "")
 	name := "kordex-" + operation
@@ -95,7 +101,10 @@ func BuildK3sSUCPlan(r K3sSUCPlanRequest) (K3sSUCPlan, error) {
 		Metadata: K3sSUCPlanMetadata{
 			Name:      name,
 			Namespace: r.Namespace,
-			Labels:    map[string]string{"app.kubernetes.io/managed-by": "kordex"},
+			Labels: map[string]string{
+				"app.kubernetes.io/managed-by": "kordex",
+				K3sUpgradeManagedLabel:         "true",
+			},
 			Annotations: map[string]string{
 				"kordex.io/operation-id":                strings.ToLower(r.OperationID),
 				"kordex.io/cluster-uid":                 strings.ToLower(r.ClusterUID),
@@ -103,6 +112,9 @@ func BuildK3sSUCPlan(r K3sSUCPlanRequest) (K3sSUCPlan, error) {
 				"kordex.io/target-node-uid":             strings.ToLower(r.NodeUID),
 				"kordex.io/target-node-role":            r.Transition.NodeRole,
 				"kordex.io/target-version":              r.Transition.TargetVersion,
+				"kordex.io/upgrade-image":               r.UpgradeImage,
+				"kordex.io/upstream-upgrade-image":      r.UpstreamUpgradeImage,
+				"kordex.io/suc-controller-name":         r.SUCControllerName,
 				"kordex.io/suc-controller-uid":          strings.ToLower(r.SUCControllerUID),
 				"kordex.io/suc-controller-image-digest": r.SUCControllerImageDigest,
 				"kordex.io/rancher-managed":             "false",
@@ -129,6 +141,23 @@ func ValidateK3sUpgradeImageReference(image, targetVersion string) error {
 	parts := k3sUpgradeImagePattern.FindStringSubmatch(image)
 	if len(parts) != 3 || parts[1] != strings.ReplaceAll(targetVersion, "+", "-") {
 		return fmt.Errorf("K3s upgrade image is not digest-pinned for target %q", targetVersion)
+	}
+	return nil
+}
+
+// ValidateK3sUpgradeArtifactReferences binds a runtime registry image to the
+// exact upstream K3s upgrade artifact. A mirror is accepted only when its
+// immutable OCI manifest digest is byte-for-byte identical to the approved
+// upstream digest and its image name and version remain recognizable.
+func ValidateK3sUpgradeArtifactReferences(upstreamImage, runtimeImage, targetVersion string) error {
+	upstream := k3sUpgradeImagePattern.FindStringSubmatch(upstreamImage)
+	mirror := k3sMirrorImagePattern.FindStringSubmatch(runtimeImage)
+	wantVersion := strings.ReplaceAll(targetVersion, "+", "-")
+	if len(upstream) != 3 || len(mirror) != 3 || upstream[1] != wantVersion || mirror[1] != wantVersion {
+		return errors.New("K3s source and runtime images must be immutable artifacts for the exact target version")
+	}
+	if upstream[2] != mirror[2] {
+		return errors.New("K3s runtime mirror digest differs from the approved upstream artifact")
 	}
 	return nil
 }

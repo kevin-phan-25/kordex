@@ -22,7 +22,11 @@ type CapabilityPublisher struct {
 	NodeMaintenance    bool
 	HostUpgrades       bool
 	GKENodePoolUpgrade bool
-	Logger             *slog.Logger
+	// K3sUpgrade remains false until the SUC lifecycle adapter has been wired
+	// with controller identity, Job-boundary validation, durable checkpoints,
+	// and restart-safe observation.
+	K3sUpgrade bool
+	Logger     *slog.Logger
 }
 
 func (p *CapabilityPublisher) NeedLeaderElection() bool { return true }
@@ -53,6 +57,7 @@ func (p *CapabilityPublisher) publish(ctx context.Context) error {
 	lease.Annotations["operations.kordex.local/node-maintenance"] = strconv.FormatBool(p.NodeMaintenance)
 	lease.Annotations["operations.kordex.local/host-upgrades"] = strconv.FormatBool(p.HostUpgrades)
 	lease.Annotations["operations.kordex.local/gke-node-pool-upgrade"] = strconv.FormatBool(p.GKENodePoolUpgrade)
+	lease.Annotations["operations.kordex.local/k3s-upgrade"] = strconv.FormatBool(p.K3sUpgrade)
 	duration := int32(protocol.OperatorCapabilityLifetime / time.Second)
 	now := metav1.NewMicroTime(time.Now().UTC())
 	lease.Spec.HolderIdentity = stringPointer("kordex-operator")

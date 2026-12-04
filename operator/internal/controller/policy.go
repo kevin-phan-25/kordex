@@ -40,27 +40,37 @@ func (r *PolicyReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 		condition.Reason = "InvalidAllowedActions"
 		condition.Message = "Policy must explicitly allow one or more supported operations"
 	} else if protocol.EvaluateMaintenanceAction(policy.Generation, policy.Spec.AllowedActions, protocol.UpgradePackages).Allowed && policy.Spec.Upgrade == nil ||
-		protocol.EvaluateMaintenanceAction(policy.Generation, policy.Spec.AllowedActions, protocol.UpgradeNodePool).Allowed && policy.Spec.ProviderUpgrade == nil {
+		protocol.EvaluateMaintenanceAction(policy.Generation, policy.Spec.AllowedActions, protocol.UpgradeNodePool).Allowed && policy.Spec.ProviderUpgrade == nil ||
+		protocol.EvaluateMaintenanceAction(policy.Generation, policy.Spec.AllowedActions, protocol.UpgradeK3s).Allowed && policy.Spec.K3sUpgrade == nil {
 		condition.Status = metav1.ConditionFalse
 		condition.Reason = "UpgradeActionPlanMismatch"
 		condition.Message = "Every allowed upgrade action requires its matching local plan"
 	}
-	if policy.Spec.Upgrade != nil && policy.Spec.ProviderUpgrade != nil {
-		condition.Status = metav1.ConditionFalse
-		condition.Reason = "ConflictingUpgradePlans"
-		condition.Message = "Configure either a self-managed or provider-native upgrade plan, not both"
-	} else if policy.Spec.Upgrade != nil {
+	if policy.Spec.Upgrade != nil {
 		if err := policy.Spec.Upgrade.Validate(); err != nil {
 			condition.Status = metav1.ConditionFalse
 			condition.Reason = "InvalidUpgradePlan"
 			condition.Message = "Self-managed upgrade plan failed validation"
 		}
-	} else if policy.Spec.ProviderUpgrade != nil {
+	}
+	if policy.Spec.ProviderUpgrade != nil {
 		if err := policy.Spec.ProviderUpgrade.Validate(); err != nil {
 			condition.Status = metav1.ConditionFalse
 			condition.Reason = "InvalidUpgradePlan"
 			condition.Message = "Provider-native upgrade plan failed validation"
 		}
+	}
+	if policy.Spec.K3sUpgrade != nil {
+		if err := policy.Spec.K3sUpgrade.Validate(); err != nil {
+			condition.Status = metav1.ConditionFalse
+			condition.Reason = "InvalidUpgradePlan"
+			condition.Message = "K3s SUC upgrade plan failed validation"
+		}
+	}
+	if protocol.EvaluateMaintenanceAction(policy.Generation, policy.Spec.AllowedActions, protocol.UpgradeK3s).Allowed && condition.Status == metav1.ConditionTrue {
+		condition.Status = metav1.ConditionFalse
+		condition.Reason = "K3sExecutorUnavailable"
+		condition.Message = "K3s SUC execution is not enabled by this operator build"
 	}
 	if policy.Spec.Suspended {
 		condition.Status = metav1.ConditionFalse

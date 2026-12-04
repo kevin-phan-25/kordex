@@ -144,6 +144,7 @@ type OperatorCapabilities struct {
 	NodeMaintenance    bool      `json:"nodeMaintenance"`
 	HostUpgrades       bool      `json:"hostUpgrades"`
 	GKENodePoolUpgrade bool      `json:"gkeNodePoolUpgrade"`
+	K3sUpgrade         bool      `json:"k3sUpgrade"`
 }
 
 func (c OperatorCapabilities) Fresh(now time.Time) bool {
@@ -162,6 +163,9 @@ type MaintenancePolicyCatalogEntry struct {
 	ProviderUpgrade       *ProviderNodeUpgradePlan `json:"providerUpgrade,omitempty"`
 	ProviderPlanDigest    string                   `json:"providerPlanDigest,omitempty"`
 	ProviderPlanInvalid   bool                     `json:"providerPlanInvalid,omitempty"`
+	K3sUpgrade            *K3sUpgradePolicy        `json:"k3sUpgrade,omitempty"`
+	K3sUpgradePlanDigest  string                   `json:"k3sUpgradePlanDigest,omitempty"`
+	K3sUpgradePlanInvalid bool                     `json:"k3sUpgradePlanInvalid,omitempty"`
 }
 
 const MaxPolicyCatalogItems = 256
@@ -182,6 +186,10 @@ func (c MaintenancePolicyCatalog) Validate(now time.Time) error {
 			return fmt.Errorf("duplicate maintenance policy name")
 		}
 		seen[item.Policy.Name] = struct{}{}
+		// A policy may expose several independently validated native executors.
+		// The signed operation action and plan digest select exactly one at
+		// execution time; rejecting a host plan alongside a managed-provider
+		// plan prevents mixed fleets from choosing a safe executor per target.
 		if _, err := metav1.LabelSelectorAsSelector(&item.NodeSelector); err != nil {
 			return fmt.Errorf("invalid maintenance policy node selector")
 		}
@@ -194,6 +202,13 @@ func (c MaintenancePolicyCatalog) Validate(now time.Time) error {
 			if err := ValidateMaintenancePolicyActions(item.AllowedActions); err != nil {
 				return fmt.Errorf("invalid maintenance policy action allowlist")
 			}
+		}
+		allowsK3s := false
+		for _, action := range item.AllowedActions {
+			allowsK3s = allowsK3s || action == UpgradeK3s
+		}
+		if allowsK3s && item.K3sUpgrade == nil {
+			return fmt.Errorf("K3s upgrade is allowed without a matching execution policy")
 		}
 		if item.Upgrade == nil {
 			if item.UpgradePlanDigest != "" {
@@ -217,6 +232,18 @@ func (c MaintenancePolicyCatalog) Validate(now time.Time) error {
 			digest, err := item.ProviderUpgrade.Digest()
 			if err != nil || digest != item.ProviderPlanDigest {
 				return fmt.Errorf("invalid maintenance provider plan digest")
+			}
+		}
+		if item.K3sUpgrade == nil {
+			if item.K3sUpgradePlanDigest != "" {
+				return fmt.Errorf("K3s upgrade digest without K3s upgrade policy")
+			}
+		} else if item.K3sUpgradePlanInvalid {
+			return fmt.Errorf("K3s upgrade plan cannot be both valid and invalid")
+		} else {
+			digest, err := item.K3sUpgrade.Digest()
+			if err != nil || digest != item.K3sUpgradePlanDigest {
+				return fmt.Errorf("invalid maintenance K3s upgrade plan digest")
 			}
 		}
 	}

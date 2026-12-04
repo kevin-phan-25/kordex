@@ -249,7 +249,7 @@ func TestInventoryRelaysFreshOperatorCapabilities(t *testing.T) {
 	duration := int32(45)
 	holder := "kordex-operator"
 	lease := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: "kordex-operator-capabilities", Namespace: "kordex-system", Annotations: map[string]string{
-		"operations.kordex.local/node-maintenance": "true", "operations.kordex.local/host-upgrades": "true", "operations.kordex.local/gke-node-pool-upgrade": "false",
+		"operations.kordex.local/node-maintenance": "true", "operations.kordex.local/host-upgrades": "true", "operations.kordex.local/gke-node-pool-upgrade": "false", "operations.kordex.local/k3s-upgrade": "true",
 	}}, Spec: coordinationv1.LeaseSpec{HolderIdentity: &holder, LeaseDurationSeconds: &duration, RenewTime: &now}}
 	kube := fake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}}, lease)
 	addNodeResourceVersionReactor(t, kube, "100")
@@ -258,7 +258,7 @@ func TestInventoryRelaysFreshOperatorCapabilities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if report.PolicyCatalog == nil || report.PolicyCatalog.Capabilities == nil || !report.PolicyCatalog.Capabilities.NodeMaintenance || !report.PolicyCatalog.Capabilities.HostUpgrades || report.PolicyCatalog.Capabilities.GKENodePoolUpgrade {
+	if report.PolicyCatalog == nil || report.PolicyCatalog.Capabilities == nil || !report.PolicyCatalog.Capabilities.NodeMaintenance || !report.PolicyCatalog.Capabilities.HostUpgrades || report.PolicyCatalog.Capabilities.GKENodePoolUpgrade || !report.PolicyCatalog.Capabilities.K3sUpgrade {
 		t.Fatalf("fresh operator capabilities were not relayed: %+v", report.PolicyCatalog)
 	}
 }

@@ -7803,13 +7803,17 @@
                         },
                         "gkeNodePoolUpgrade": {
                           "type": "boolean"
+                        },
+                        "k3sUpgrade": {
+                          "type": "boolean"
                         }
                       },
                       "required": [
                         "observedAt",
                         "nodeMaintenance",
                         "hostUpgrades",
-                        "gkeNodePoolUpgrade"
+                        "gkeNodePoolUpgrade",
+                        "k3sUpgrade"
                       ],
                       "additionalProperties": false
                     },
@@ -7831,7 +7835,7 @@
                           "allowedActions": {
                             "type": "array",
                             "minItems": 1,
-                            "maxItems": 4,
+                            "maxItems": 5,
                             "uniqueItems": true,
                             "items": {
                               "type": "string",
@@ -7839,7 +7843,8 @@
                                 "ValidateOnly",
                                 "DrainAndVerify",
                                 "UpgradePackages",
-                                "UpgradeNodePool"
+                                "UpgradeNodePool",
+                                "UpgradeK3s"
                               ]
                             }
                           },
@@ -7907,6 +7912,71 @@
                               }
                             },
                             "additionalProperties": true
+                          },
+                          "k3sUpgradePlanDigest": {
+                            "type": "string"
+                          },
+                          "k3sUpgradePlanInvalid": {
+                            "type": "boolean"
+                          },
+                          "k3sUpgrade": {
+                            "type": "object",
+                            "properties": {
+                              "schemaVersion": {
+                                "type": "integer",
+                                "enum": [
+                                  1,
+                                  2
+                                ]
+                              },
+                              "targetVersion": {
+                                "type": "string",
+                                "pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+\\+k3s[0-9]+$"
+                              },
+                              "upgradeImage": {
+                                "type": "string",
+                                "pattern": "^(?:[a-z0-9][a-z0-9.-]*(?::[0-9]{1,5})?/)?(?:[a-z0-9]+(?:[._-][a-z0-9]+)*/)*k3s-upgrade:v[0-9]+\\.[0-9]+\\.[0-9]+-k3s[0-9]+@sha256:[a-f0-9]{64}$"
+                              },
+                              "sucNamespace": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 63
+                              },
+                              "sucControllerName": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 253
+                              },
+                              "sucControllerUid": {
+                                "type": "string",
+                                "format": "uuid"
+                              },
+                              "sucControllerImageDigest": {
+                                "type": "string",
+                                "pattern": "^sha256:[a-f0-9]{64}$"
+                              },
+                              "timeout": {
+                                "type": "integer",
+                                "format": "int64",
+                                "minimum": 60000000000,
+                                "maximum": 7200000000000
+                              },
+                              "upstreamImage": {
+                                "type": "string",
+                                "pattern": "^ghcr\\.io/k3s-io/k3s-upgrade:v[0-9]+\\.[0-9]+\\.[0-9]+-k3s[0-9]+@sha256:[a-f0-9]{64}$"
+                              }
+                            },
+                            "required": [
+                              "schemaVersion",
+                              "targetVersion",
+                              "upgradeImage",
+                              "sucNamespace",
+                              "sucControllerName",
+                              "sucControllerUid",
+                              "sucControllerImageDigest",
+                              "timeout"
+                            ],
+                            "additionalProperties": false
                           }
                         },
                         "required": [
@@ -10280,7 +10350,8 @@
               "ValidateOnly",
               "DrainAndVerify",
               "UpgradePackages",
-              "UpgradeNodePool"
+              "UpgradeNodePool",
+              "UpgradeK3s"
             ]
           },
           "planDigest": {
@@ -10288,6 +10359,9 @@
             "minLength": 64,
             "maxLength": 64,
             "pattern": "^[a-f0-9]{64}$"
+          },
+          "k3sTransition": {
+            "$ref": "#/components/schemas/K3sUpgradeTransition"
           }
         },
         "required": [
@@ -13277,6 +13351,42 @@
           "category",
           "explanation"
         ]
+      },
+      "K3sUpgradeTransition": {
+        "type": "object",
+        "properties": {
+          "nodeRole": {
+            "type": "string",
+            "enum": [
+              "server",
+              "agent"
+            ]
+          },
+          "currentNodeVersion": {
+            "type": "string",
+            "pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+\\+k3s[0-9]+$"
+          },
+          "targetVersion": {
+            "type": "string",
+            "pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+\\+k3s[0-9]+$"
+          },
+          "controlPlaneVersions": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 1000,
+            "items": {
+              "type": "string",
+              "pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+\\+k3s[0-9]+$"
+            }
+          }
+        },
+        "required": [
+          "nodeRole",
+          "currentNodeVersion",
+          "targetVersion",
+          "controlPlaneVersions"
+        ],
+        "additionalProperties": false
       }
     }
   }

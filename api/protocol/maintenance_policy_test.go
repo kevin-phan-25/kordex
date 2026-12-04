@@ -7,7 +7,7 @@ import (
 )
 
 func TestMaintenancePolicyActionAllowlistFailsClosed(t *testing.T) {
-	valid := []string{ValidateOnly, DrainAndVerify, UpgradePackages, UpgradeNodePool}
+	valid := []string{ValidateOnly, DrainAndVerify, UpgradePackages, UpgradeNodePool, UpgradeK3s}
 	if err := ValidateMaintenancePolicyActions(valid); err != nil {
 		t.Fatal(err)
 	}

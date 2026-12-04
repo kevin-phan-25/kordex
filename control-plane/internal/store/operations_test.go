@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -81,6 +82,49 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 	hubPublic, hubPrivate, _ := ed25519.GenerateKey(rand.Reader)
+	// A signed K3s request with a valid local plan must still be rejected at
+	// hub admission while the operator does not advertise a verified executor.
+	k3sPolicy := protocol.K3sUpgradePolicy{
+		SchemaVersion: 1, TargetVersion: "v1.37.1+k3s1",
+		UpgradeImage: "ghcr.io/k3s-io/k3s-upgrade:v1.37.1-k3s1@sha256:" + strings.Repeat("a", 64),
+		SUCNamespace: "system-upgrade", SUCControllerName: "system-upgrade-controller",
+		SUCControllerUID: "11111111-1111-4111-8111-111111111111", SUCControllerImageDigest: "sha256:" + strings.Repeat("b", 64),
+		Timeout: 30 * time.Minute,
+	}
+	k3sPlanDigest, err := k3sPolicy.Digest()
+	if err != nil {
+		t.Fatalf("prepare valid K3s admission plan: %v", err)
+	}
+	k3sCatalog := &protocol.MaintenancePolicyCatalog{ObservedAt: now, Capabilities: &protocol.OperatorCapabilities{ObservedAt: now, NodeMaintenance: true, K3sUpgrade: false}, Items: []protocol.MaintenancePolicyCatalogEntry{{
+		Policy: policy, AllowedActions: []string{protocol.UpgradeK3s}, K3sUpgrade: &k3sPolicy, K3sUpgradePlanDigest: k3sPlanDigest,
+	}}}
+	k3sCatalogJSON, err := json.Marshal(k3sCatalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Pool.Exec(ctx, `UPDATE clusters SET maintenance_policy_catalog=$2, maintenance_policy_catalog_observed_at=$3 WHERE id=$1`, cluster.ID, k3sCatalogJSON, now); err != nil {
+		t.Fatal(err)
+	}
+	k3sRequest := protocol.MaintenanceRequest{
+		OperationID: store.NewID(), NodeName: "worker1", NodeUID: "worker-uid", Policy: policy,
+		Action: protocol.UpgradeK3s, PlanDigest: k3sPlanDigest,
+		K3sTransition: &protocol.K3sUpgradeTransition{NodeRole: "agent", CurrentNodeVersion: "v1.37.0+k3s1", TargetVersion: "v1.37.1+k3s1", ControlPlaneVersions: []string{"v1.37.1+k3s1"}},
+	}
+	if _, err = db.CreateNodeOperation(ctx, org.ID, cluster.ID, k3sRequest, hubPrivate, "test", requestID); !errors.Is(err, store.ErrUpgradeAdmission) {
+		t.Fatalf("hub admitted K3s mutation without a local executor capability: %v", err)
+	} else {
+		var admission *store.UpgradeAdmissionError
+		if !errors.As(err, &admission) || admission.Reason != "LocalK3sAdapterUnavailableAtAdmission" {
+			t.Fatalf("K3s request was rejected for an unexpected reason: %v", err)
+		}
+	}
+	initialCatalogJSON, err := json.Marshal(catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Pool.Exec(ctx, `UPDATE clusters SET maintenance_policy_catalog=$2, maintenance_policy_catalog_observed_at=$3 WHERE id=$1`, cluster.ID, initialCatalogJSON, now); err != nil {
+		t.Fatal(err)
+	}
 	disallowed := protocol.MaintenanceRequest{OperationID: store.NewID(), NodeName: "worker1", NodeUID: "worker-uid", Policy: policy, Action: protocol.DrainAndVerify}
 	if _, err = db.CreateNodeOperation(ctx, org.ID, cluster.ID, disallowed, hubPrivate, "test", requestID); !errors.Is(err, store.ErrUpgradeAdmission) {
 		t.Fatalf("central admission allowed an action missing from the policy catalog: %v", err)

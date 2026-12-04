@@ -129,6 +129,7 @@ func (c Collector) Collect(ctx context.Context) (protocol.Report, error) {
 							NodeMaintenance:    lease.Annotations["operations.kordex.local/node-maintenance"] == "true",
 							HostUpgrades:       lease.Annotations["operations.kordex.local/host-upgrades"] == "true",
 							GKENodePoolUpgrade: lease.Annotations["operations.kordex.local/gke-node-pool-upgrade"] == "true",
+							K3sUpgrade:         lease.Annotations["operations.kordex.local/k3s-upgrade"] == "true",
 						}
 					}
 				} else if leaseErr != nil && !apierrors.IsNotFound(leaseErr) && c.Logger != nil {
@@ -476,6 +477,15 @@ func maintenancePolicyEntry(object *unstructured.Unstructured) (protocol.Mainten
 		} else {
 			entry.ProviderUpgrade = spec.ProviderUpgrade
 			entry.ProviderPlanDigest = digest
+		}
+	}
+	if spec.K3sUpgrade != nil {
+		digest, digestErr := spec.K3sUpgrade.Digest()
+		if digestErr != nil {
+			entry.K3sUpgradePlanInvalid = true
+		} else {
+			entry.K3sUpgrade = spec.K3sUpgrade
+			entry.K3sUpgradePlanDigest = digest
 		}
 	}
 	return entry, nil

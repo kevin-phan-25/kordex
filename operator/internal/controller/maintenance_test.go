@@ -54,6 +54,59 @@ func TestReconcileErrorClassIsStableAndBounded(t *testing.T) {
 	}
 }
 
+func TestK3sActionFailsClosedBeforeCordonUntilExecutorIsAvailable(t *testing.T) {
+	f := newFixture(t, protocol.UpgradeK3s)
+	if _, err := f.r.Reconcile(f.ctx, ctrl.Request{NamespacedName: f.name}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.r.Reconcile(f.ctx, ctrl.Request{NamespacedName: f.name}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.r.Reconcile(f.ctx, ctrl.Request{NamespacedName: f.name}); err != nil {
+		t.Fatal(err)
+	}
+	m := f.get()
+	if m.Status.Outcome != "Failed" || m.Status.FailureReason != "K3sExecutorUnavailable" {
+		t.Fatalf("unimplemented K3s executor did not fail closed: phase=%s outcome=%s reason=%s", m.Status.Phase, m.Status.Outcome, m.Status.FailureReason)
+	}
+	var node corev1.Node
+	if err := f.client.Get(f.ctx, types.NamespacedName{Name: "worker1"}, &node); err != nil {
+		t.Fatal(err)
+	}
+	if node.Spec.Unschedulable || node.Annotations[execution.OwnerAnnotation] != "" || f.evictions != 0 {
+		t.Fatalf("unsupported K3s action mutated maintenance state: unschedulable=%t owner=%q evictions=%d", node.Spec.Unschedulable, node.Annotations[execution.OwnerAnnotation], f.evictions)
+	}
+	sequence := m.Status.Sequence
+	restarted := *f.r
+	if _, err := restarted.Reconcile(f.ctx, ctrl.Request{NamespacedName: f.name}); err != nil {
+		t.Fatal(err)
+	}
+	if afterRestart := f.get(); afterRestart.Status.Sequence != sequence || afterRestart.Status.FailureReason != "K3sExecutorUnavailable" || f.evictions != 0 {
+		t.Fatalf("operator restart re-executed a terminal K3s operation: status=%+v evictions=%d", afterRestart.Status, f.evictions)
+	}
+}
+
+func TestStaleK3sPermitCannotReachMutation(t *testing.T) {
+	f := newFixture(t, protocol.UpgradeK3s)
+	f.now = f.now.Add(16 * time.Minute)
+	for i := 0; i < 3; i++ {
+		if _, err := f.r.Reconcile(f.ctx, ctrl.Request{NamespacedName: f.name}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := f.get()
+	var node corev1.Node
+	if err := f.client.Get(f.ctx, types.NamespacedName{Name: "worker1"}, &node); err != nil {
+		t.Fatal(err)
+	}
+	if m.Status.Outcome != "Failed" || m.Status.FailureReason != "AuthorizationExpired" {
+		t.Fatalf("stale K3s authorization was not rejected: phase=%s reason=%s", m.Status.Phase, m.Status.FailureReason)
+	}
+	if node.Spec.Unschedulable || node.Annotations[execution.OwnerAnnotation] != "" || f.evictions != 0 {
+		t.Fatalf("stale K3s authorization mutated node or workloads: unschedulable=%t owner=%q evictions=%d", node.Spec.Unschedulable, node.Annotations[execution.OwnerAnnotation], f.evictions)
+	}
+}
+
 const testCluster = "11111111-1111-4111-8111-111111111111"
 const testOperation = "22222222-2222-4222-8222-222222222222"
 const testOrg = "33333333-3333-4333-8333-333333333333"
@@ -137,11 +190,15 @@ func newFixture(t *testing.T, action string) *fixture {
 	deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "web", UID: "deployment-uid", Generation: 1}, Spec: appsv1.DeploymentSpec{Replicas: &replicas}, Status: appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: 2, ReadyReplicas: 2, UpdatedReplicas: 2, AvailableReplicas: 2}}
 	rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "web-rs", UID: "rs-uid", OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: "web", UID: deployment.UID, Controller: &yes}}}}
 	actions := []string{protocol.ValidateOnly, protocol.DrainAndVerify}
-	if action == protocol.UpgradePackages || action == protocol.UpgradeNodePool {
+	if action == protocol.UpgradePackages || action == protocol.UpgradeNodePool || action == protocol.UpgradeK3s {
 		actions = append(actions, action)
 	}
+	policySpec := operations.MaintenancePolicySpec{NodeSelector: metav1.LabelSelector{MatchLabels: map[string]string{safety.StatelessLabel: "stateless"}}, AllowedActions: actions, RecoverySeconds: 10, GracePeriodSeconds: 30}
+	if action == protocol.UpgradeK3s {
+		policySpec.K3sUpgrade = &protocol.K3sUpgradePolicy{SchemaVersion: 1, TargetVersion: "v1.36.7+k3s1", UpgradeImage: "ghcr.io/k3s-io/k3s-upgrade:v1.36.7-k3s1@sha256:" + strings.Repeat("a", 64), SUCNamespace: "system-upgrade", SUCControllerName: "system-upgrade-controller", SUCControllerUID: "11111111-1111-4111-8111-111111111111", SUCControllerImageDigest: "sha256:" + strings.Repeat("b", 64), Timeout: 30 * time.Minute}
+	}
 	var objects []client.Object
-	objects = append(objects, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}}, worker("worker1", f.now), worker("worker2", f.now), deployment, rs, &operations.MaintenancePolicy{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: "safe-workers", UID: "policy-uid", Generation: 1}, Spec: operations.MaintenancePolicySpec{NodeSelector: metav1.LabelSelector{MatchLabels: map[string]string{safety.StatelessLabel: "stateless"}}, AllowedActions: actions, RecoverySeconds: 10, GracePeriodSeconds: 30}}, &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "web", Generation: 1}, Spec: policyv1.PodDisruptionBudgetSpec{MinAvailable: &minAvailable, Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}}}, Status: policyv1.PodDisruptionBudgetStatus{ObservedGeneration: 1, DisruptionsAllowed: 1}})
+	objects = append(objects, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}}, worker("worker1", f.now), worker("worker2", f.now), deployment, rs, &operations.MaintenancePolicy{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: "safe-workers", UID: "policy-uid", Generation: 1}, Spec: policySpec}, &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "web", Generation: 1}, Spec: policyv1.PodDisruptionBudgetSpec{MinAvailable: &minAvailable, Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}}}, Status: policyv1.PodDisruptionBudgetStatus{ObservedGeneration: 1, DisruptionsAllowed: 1}})
 	for i, name := range []string{"worker1", "worker2"} {
 		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: fmt.Sprintf("web-%d", i), UID: types.UID(fmt.Sprintf("pod-%d", i)), Labels: map[string]string{"app": "web"}, OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Controller: &yes}}}, Spec: corev1.PodSpec{NodeName: name, Containers: []corev1.Container{{Name: "web", Image: "example.invalid/web"}}}, Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}}
 		objects = append(objects, pod, &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Namespace: "kube-node-lease", Name: name}, Spec: coordinationv1.LeaseSpec{RenewTime: &metav1.MicroTime{Time: f.now}}})
@@ -154,7 +211,12 @@ func newFixture(t *testing.T, action string) *fixture {
 		t.Fatal(err)
 	}
 	f.key = key
-	permit := protocol.MaintenancePermit{OrganizationID: testOrg, ClusterID: testCluster, ClusterUID: "cluster-uid", MaintenanceRequest: protocol.MaintenanceRequest{OperationID: testOperation, NodeName: "worker1", NodeUID: "worker1-uid", Action: action, Policy: protocol.PolicyReference{Name: "safe-workers", UID: "policy-uid", Generation: 1}}, IssuedAt: f.now, NotBefore: f.now, ExpiresAt: f.now.Add(15 * time.Minute)}
+	request := protocol.MaintenanceRequest{OperationID: testOperation, NodeName: "worker1", NodeUID: "worker1-uid", Action: action, Policy: protocol.PolicyReference{Name: "safe-workers", UID: "policy-uid", Generation: 1}}
+	if action == protocol.UpgradeK3s {
+		request.PlanDigest = strings.Repeat("c", 64)
+		request.K3sTransition = &protocol.K3sUpgradeTransition{NodeRole: "server", CurrentNodeVersion: "v1.36.6+k3s1", TargetVersion: "v1.36.7+k3s1", ControlPlaneVersions: []string{"v1.36.6+k3s1"}}
+	}
+	permit := protocol.MaintenancePermit{OrganizationID: testOrg, ClusterID: testCluster, ClusterUID: "cluster-uid", MaintenanceRequest: request, IssuedAt: f.now, NotBefore: f.now, ExpiresAt: f.now.Add(15 * time.Minute)}
 	command, err := protocol.SignMaintenance(permit, key)
 	if err != nil {
 		t.Fatal(err)

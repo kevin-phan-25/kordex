@@ -66,6 +66,7 @@ type NodeMaintenanceStatus struct {
 	// UpgradeCheckpoint is the durable upgrade lifecycle record, independent of
 	// the shorter Kubernetes drain phase history above.
 	UpgradeCheckpoint         *protocol.UpgradeCheckpoint         `json:"upgradeCheckpoint,omitempty"`
+	K3sUpgradeCheckpoint      *protocol.K3sUpgradeCheckpoint      `json:"k3sUpgradeCheckpoint,omitempty"`
 	ProviderUpgradeCheckpoint *protocol.ProviderUpgradeCheckpoint `json:"providerUpgradeCheckpoint,omitempty"`
 	OriginalUnschedulable     *bool                               `json:"originalUnschedulable,omitempty"`
 	OriginalBootID            string                              `json:"originalBootId,omitempty"`
@@ -105,8 +106,8 @@ type MaintenancePolicySpec struct {
 	// malformed lists deny all operations; a matching upgrade plan is not by
 	// itself permission to execute that action.
 	// +kubebuilder:validation:MinItems=1
-	// +kubebuilder:validation:MaxItems=4
-	// +kubebuilder:validation:items:Enum=ValidateOnly;DrainAndVerify;UpgradePackages;UpgradeNodePool
+	// +kubebuilder:validation:MaxItems=5
+	// +kubebuilder:validation:items:Enum=ValidateOnly;DrainAndVerify;UpgradePackages;UpgradeNodePool;UpgradeK3s
 	AllowedActions []string `json:"allowedActions,omitempty"`
 	// Upgrade is the digest-pinned Ansible EE policy for self-managed Linux nodes.
 	Upgrade *protocol.UpgradePolicy `json:"upgrade,omitempty"`
@@ -114,6 +115,10 @@ type MaintenancePolicySpec struct {
 	// operator requires an enabled provider adapter and validates the live pool
 	// disruption settings against this signed plan before mutation.
 	ProviderUpgrade *protocol.ProviderNodeUpgradePlan `json:"providerUpgrade,omitempty"`
+	// K3sUpgrade binds exact upstream and runtime artifact identities plus the
+	// inspected SUC controller identity. K3s execution remains disabled until
+	// the native executor and privileged workload admission boundary are ready.
+	K3sUpgrade *protocol.K3sUpgradePolicy `json:"k3sUpgrade,omitempty"`
 	// AllowGKESystemWorkloads enables the narrowly scoped GKE add-on evidence
 	// evaluator. It is false by default; ordinary workloads still require PDBs.
 	AllowGKESystemWorkloads bool `json:"allowGKESystemWorkloads,omitempty"`

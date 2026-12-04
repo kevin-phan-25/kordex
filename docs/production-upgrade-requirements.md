@@ -945,6 +945,89 @@ SUC identity/privileged-job verification, Plan submission, execution,
 checkpoint/recovery path, or real cluster upgrade is implemented by this
 increment; K3s mutation remains unsupported.
 
+K3s signed-intent and executor-gate increment — 2026-12-04 (partial UPG-02/UPG-06/UPG-14):
+the candidate protocol now carries the version transition inside the signed
+maintenance request, publishes the K3s executor capability, and rejects
+central operation admission unless a fresh local capability advertises it.
+For a future enabled executor, hub admission also binds the signed role,
+source version, and control-plane version set to the fresh, complete node
+inventory rather than trusting those values from the request.
+The current operator deliberately advertises this capability as false and
+records `K3sExecutorUnavailable`; it cannot report mutation phases or success.
+The API server admits a valid digest-pinned policy while the policy reconciler
+keeps it not-ready. Unit, race, PostgreSQL operation-admission, OpenAPI, CRD
+generation, and Kubernetes API-server checks cover the fail-closed boundary.
+This candidate still does not inspect a live SUC Deployment or generated Job,
+create or observe a Plan, reserve and drain a target node, persist a K3s
+checkpoint, reconcile after restart, verify the running version, or recover an
+ambiguous/failed upgrade. No K3s mutation or cloud operation was run; the K3s
+executor remains unsupported and the capability remains off.
+
+K3s mirrored-artifact binding increment — 2026-12-04 (partial UPG-01/UPG-02/UPG-06):
+policy schema v2 binds the exact official upstream K3s upgrade image and its
+immutable digest to a runtime image reference, requiring the mirror digest and
+exact version tag to match. The policy digest covers both references, and the
+single-node SUC Plan records source and runtime image identity. Existing schema
+v1 remains upstream-only for serialization compatibility. Generated CRDs accept
+both schema versions and constrain runtime references to digest-pinned
+`k3s-upgrade` images. API lifecycle/protocol tests and `go vet` pass. This is
+contract and manifest evidence only: registry content was not fetched or
+cryptographically revalidated at execution time, no offline cluster was used,
+and the SUC executor, privileged-workload admission, recovery, and real K3s
+qualification remain incomplete; K3s mutation stays disabled.
+
+K3s native-result verification increment — 2026-12-04 (partial UPG-01/UPG-04/UPG-05/UPG-24):
+the lifecycle verifier now requires the persisted SUC Plan UID and Job UID,
+operation and controller identity annotations, exact Plan spec, exact target
+Node UID, successful Job state, SUC `Complete=True`, SUC latest target version
+and plan hash, and a Ready target Node whose reported K3s version and
+`plan.upgrade.cattle.io/<plan>` label match that hash. Plan creation, Job
+success, or SUC completion alone cannot be treated as operation success. The
+verifier has negative tests for changed identities/spec, failed Jobs, unknown
+completion, stale node version/hash, and unhealthy nodes. `go test ./api/lifecycle
+./api/protocol -run 'K3s' -count=1` passes. This is not wired to a native
+executor or admission boundary: no live SUC version/controller identity or
+generated privileged Job was available for compatibility validation, and no
+K3s Plan was submitted. K3s mutation remains disabled.
+
+K3s durable checkpoint and privileged-workload guard increment — 2026-12-04
+(partial UPG-02/UPG-06/UPG-14/UPG-24): the signed operation report now carries
+a monotonic K3s SUC checkpoint with immutable Plan, Job, node, artifact, target
+version, and controller identities. The control plane binds it to the signed
+action, node UID, and Plan digest, rejects checkpoint removal/regression, and
+records checkpoint changes in the audit stream. Generated CRDs include the
+checkpoint shape. A strict SUC workload validator checks operation-bound Plan
+annotations, exact node UID and live operation-reservation label, hostname
+affinity, a single privileged upgrade container, the approved host-root and
+identity metadata mounts, no init or
+extra containers, a tokenless execution ServiceAccount, explicit zero Job
+retries, a bounded deadline, and a paused-to-running boundary tied to the
+durable Job UID. The validator has adversarial unit cases; it is not yet wired
+to an API-server admission webhook. Source inspection of SUC v0.20.2
+(`96eced818739186f46a0ce1e343fe0aed6d499c7`) confirmed the upstream generated
+Job defaults to two retries, so a live controller must explicitly be configured
+to zero retries and be verified before Kordex can advertise or execute K3s.
+The pinned v0.20.2 source also defaults the upgrade container pull policy to
+`IfNotPresent`; the workload guard now matches that verified default while
+requiring the exact digest-pinned Plan image. The SUC builder omits the
+downward-API field-reference API version, which Kubernetes defines as v1; the
+guard accepts that source form and its explicit v1 default while rejecting
+other versions. A local generator probe using the pinned SUC v0.20.2 source and
+zero retries produced a Job accepted by the guard. This establishes source
+compatibility only; the generated Job is retained as a regression fixture at
+`api/lifecycle/testdata/suc-v0.20.2-k3s-upgrade-job.json`, not live API-server
+admission or cluster execution. A live override must be checked against the
+admitted execution profile rather than silently accepted.
+`go test ./api/... ./control-plane/... ./agent/... ./operator/... ./integrations/... -count=1`,
+`go vet ./api/... ./control-plane/... ./agent/... ./operator/... ./integrations/...`,
+`make envtest`, and `make test` pass; the broad suite reports environment-based
+skips for PostgreSQL and the local dashboard build. There is still no installed
+admission boundary, SUC Plan executor, durable local checkpoint writer, restart
+reconciliation, or real K3s operation. K3s remains disabled, and no cloud
+resource was started or mutated.
+
+Per-target native executor policy increment — 2026-12-04 (partial UPG-06/UPG-08/UPG-14): a PostgreSQL-backed regression test exposed that policy validation rejected a single policy containing multiple independently pinned lifecycle plans, even though `UpgradeFleet` resolves one action and digest for each target using live OS/provider identity. This paused a mixed Ubuntu, GKE, and air-gapped Amazon Linux campaign at the second approval stage with `PolicyCatalogInvalidAtAdmission`. Protocol catalog and local policy validation now validate each configured plan independently; the signed per-operation action and exact plan digest still select one executor, and K3s remains independently gated off. Protocol and operator tests pass with `-race`; the reproduced PostgreSQL-backed campaign test passes three consecutive runs. This restores mixed-executor campaign admission only and does not qualify any executor lifecycle or change release qualification status.
+
 ## Compatibility and release rules
 
 Signed action payloads, campaign snapshots, CRD fields, and local journals require explicit schema versions. Adding a new action must not make existing `ValidateOnly` or `DrainAndVerify` permits mean something different. Control plane and operator must reject an unknown action until both advertise support. A migration or conversion strategy is required before changing a released persisted format.

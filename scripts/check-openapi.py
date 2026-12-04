@@ -51,9 +51,20 @@ assert set(spec['components']['schemas']['ClusterCapabilities']['required']) == 
 assert set(spec['components']['schemas']['ClusterCompatibility']['properties']['status']['enum']) == {'Unknown', 'MixedSignals', 'Unqualified'}
 assert set(spec['components']['schemas']['ClusterCompatibility']['required']) == {'status', 'distributionHints', 'nodeCount', 'distinctOSImages', 'distinctArchitectures', 'reasonCodes'}
 catalog_capabilities = spec['paths']['/v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-policies']['get']['responses']['200']['content']['application/json']['schema']['properties']['operatorCapabilities']
-assert set(catalog_capabilities['required']) == {'observedAt', 'nodeMaintenance', 'hostUpgrades', 'gkeNodePoolUpgrade'}
+assert set(catalog_capabilities['required']) == {'observedAt', 'nodeMaintenance', 'hostUpgrades', 'gkeNodePoolUpgrade', 'k3sUpgrade'}
 policy_items = spec['paths']['/v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-policies']['get']['responses']['200']['content']['application/json']['schema']['properties']['items']['items']
-assert set(policy_items['properties']['allowedActions']['items']['enum']) == {'ValidateOnly', 'DrainAndVerify', 'UpgradePackages', 'UpgradeNodePool'}
+allowed_actions = policy_items['properties']['allowedActions']['items']['enum']
+assert len(allowed_actions) == len(set(allowed_actions)), 'maintenance action enum contains duplicates'
+assert set(allowed_actions) == {'ValidateOnly', 'DrainAndVerify', 'UpgradePackages', 'UpgradeNodePool', 'UpgradeK3s'}
+request_actions = spec['components']['schemas']['MaintenanceRequest']['properties']['action']['enum']
+assert len(request_actions) == len(set(request_actions)), 'maintenance request action enum contains duplicates'
+assert set(request_actions) == set(allowed_actions)
+assert {'k3sUpgrade', 'k3sUpgradePlanDigest', 'k3sUpgradePlanInvalid'} <= set(policy_items['properties'])
+k3s_policy = policy_items['properties']['k3sUpgrade']
+assert k3s_policy['properties']['schemaVersion']['enum'] == [1, 2]
+assert 'ghcr\\.io/k3s-io/k3s-upgrade' in k3s_policy['properties']['upstreamImage']['pattern']
+assert 'k3s-upgrade:' in k3s_policy['properties']['upgradeImage']['pattern']
+assert '@sha256:' in k3s_policy['properties']['upgradeImage']['pattern']
 assert policy_items['properties']['allowedActions']['minItems'] == 1 and policy_items['properties']['allowedActions']['uniqueItems'] is True
 inventory_filters = {parameter['name'] for parameter in spec['paths']['/v1/organizations/{organizationID}/nodes']['get']['parameters']}
 assert 'nodeUid' in inventory_filters and 'clusterId' in inventory_filters

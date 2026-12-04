@@ -176,6 +176,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, request ctrl.Request) (recon
 	if permit.Action == protocol.UpgradeNodePool {
 		return retry, r.reconcileProviderUpgrade(ctx, &m, permit)
 	}
+	if permit.Action == protocol.UpgradeK3s {
+		// A signed K3s action must never fall through the generic drain-only
+		// state machine, which could otherwise complete without changing the
+		// K3s binary. The SUC executor is deliberately unavailable until its
+		// controller, privileged Job, and restart-recovery boundaries are wired.
+		return retry, r.abort(ctx, &m, "K3sExecutorUnavailable", false)
+	}
 
 	var node corev1.Node
 	if err = r.Reader.Get(ctx, types.NamespacedName{Name: permit.NodeName}, &node); err != nil {

@@ -178,6 +178,92 @@ spec:
                 type: array
               failureReason:
                 type: string
+              k3sUpgradeCheckpoint:
+                description: |-
+                  K3sUpgradeCheckpoint preserves SUC resource identities and the outcome
+                  uncertainty boundary across operator/agent restarts. MutationMayHaveStarted
+                  becomes true before a Plan API request that could be acknowledged late; an
+                  ambiguous result therefore cannot be retried as a fresh upgrade.
+                properties:
+                  artifactDigest:
+                    pattern: ^[a-f0-9]{64}$
+                    type: string
+                  cleanupCompleted:
+                    type: boolean
+                  controlPlaneHealthy:
+                    type: boolean
+                  jobName:
+                    maxLength: 253
+                    type: string
+                  jobUid:
+                    maxLength: 128
+                    type: string
+                  mutationMayHaveStarted:
+                    type: boolean
+                  nodeReady:
+                    type: boolean
+                  nodeUid:
+                    maxLength: 128
+                    minLength: 1
+                    type: string
+                  phase:
+                    description: |-
+                      K3sCheckpointPhase is the durable local SUC execution progression. The
+                      checkpoint is reported independently from the outer maintenance phases so
+                      a restart can distinguish a never-submitted Plan from a possibly-running
+                      privileged native upgrade.
+                    enum:
+                    - Reserved
+                    - PlanSubmissionIntent
+                    - PlanSubmitted
+                    - JobAdmitted
+                    - Executing
+                    - NodeReconnecting
+                    - Verifying
+                    - WorkloadRecovery
+                    - Completed
+                    - Failed
+                    - OutcomeUnknown
+                    - RecoveryRequired
+                    - ManualIntervention
+                    type: string
+                  planDigest:
+                    pattern: ^[a-f0-9]{64}$
+                    type: string
+                  planName:
+                    maxLength: 253
+                    type: string
+                  planUid:
+                    maxLength: 128
+                    type: string
+                  runningVersion:
+                    type: string
+                  sequence:
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  sucControllerUid:
+                    pattern: ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$
+                    type: string
+                  targetVersion:
+                    pattern: ^v[0-9]+\.[0-9]+\.[0-9]+\+k3s[0-9]+$
+                    type: string
+                  updatedAt:
+                    format: date-time
+                    type: string
+                  workloadsRecovered:
+                    type: boolean
+                required:
+                - artifactDigest
+                - nodeUid
+                - phase
+                - planDigest
+                - planName
+                - sequence
+                - sucControllerUid
+                - targetVersion
+                - updatedAt
+                type: object
               observedGeneration:
                 format: int64
                 type: integer

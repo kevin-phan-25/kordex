@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apiMeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -101,6 +103,43 @@ func TestEnvtestCRDAdmissionAndStatus(t *testing.T) {
 	}
 	if err = c.Get(ctx, client.ObjectKeyFromObject(m), m); err != nil || m.DeletionTimestamp.IsZero() {
 		t.Fatal("recovery finalizer did not retain deleting operation")
+	}
+}
+
+func TestEnvtestK3sPlanAdmissionRemainsDisabledWithoutExecutor(t *testing.T) {
+	c := startEnvtestClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testNamespace}}); err != nil {
+		t.Fatal(err)
+	}
+	policy := &operations.MaintenancePolicy{
+		ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: "k3s-upgrade"},
+		Spec: operations.MaintenancePolicySpec{
+			NodeSelector:   metav1.LabelSelector{MatchLabels: map[string]string{"k3s-upgrade": "true"}},
+			AllowedActions: []string{protocol.UpgradeK3s},
+			K3sUpgrade: &protocol.K3sUpgradePolicy{
+				SchemaVersion: 2, TargetVersion: "v1.37.1+k3s1",
+				UpstreamImage: "ghcr.io/k3s-io/k3s-upgrade:v1.37.1-k3s1@sha256:" + strings.Repeat("a", 64),
+				UpgradeImage:  "registry.internal:5000/approved/k3s-io/k3s-upgrade:v1.37.1-k3s1@sha256:" + strings.Repeat("a", 64),
+				SUCNamespace:  "system-upgrade", SUCControllerName: "system-upgrade-controller",
+				SUCControllerUID: "11111111-1111-4111-8111-111111111111", SUCControllerImageDigest: "sha256:" + strings.Repeat("b", 64),
+				Timeout: 30 * time.Minute,
+			},
+		},
+	}
+	if err := c.Create(ctx, policy); err != nil {
+		t.Fatalf("API server rejected valid digest-pinned K3s policy: %v", err)
+	}
+	if _, err := (&PolicyReconciler{Client: c}).Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(policy)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(policy), policy); err != nil {
+		t.Fatal(err)
+	}
+	ready := apiMeta.FindStatusCondition(policy.Status.Conditions, "Ready")
+	if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != "K3sExecutorUnavailable" {
+		t.Fatalf("K3s policy did not remain disabled at the API-server boundary: %+v", ready)
 	}
 }
 

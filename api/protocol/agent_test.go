@@ -94,6 +94,45 @@ func TestMaintenancePolicyCatalogValidation(t *testing.T) {
 	if err := catalog.Validate(now); err == nil {
 		t.Fatal("catalog with an unknown action was accepted")
 	}
+	catalog.Items[0].AllowedActions = []string{UpgradeK3s}
+	if err := catalog.Validate(now); err == nil {
+		t.Fatal("K3s action without an immutable plan was accepted")
+	}
+	k3sPlan := validK3sUpgradePolicy()
+	k3sDigest, err := k3sPlan.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog.Items[0].K3sUpgrade = &k3sPlan
+	catalog.Items[0].K3sUpgradePlanDigest = k3sDigest
+	catalog.ObservedAt = now
+	if err := catalog.Validate(now); err != nil {
+		t.Fatalf("signed-plan catalog entry rejected: %v", err)
+	}
+	providerPlan := ProviderNodeUpgradePlan{
+		SchemaVersion: 2, Provider: "gke",
+		Resource:      "projects/test-project/locations/us-central1-a/clusters/test-cluster/nodePools/default-pool",
+		TargetVersion: "1.36.5-gke.100", MaxSurge: 1, Timeout: 5 * time.Minute,
+	}
+	providerDigest, err := providerPlan.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog.Items[0].AllowedActions = []string{UpgradeK3s, UpgradeNodePool}
+	catalog.Items[0].ProviderUpgrade = &providerPlan
+	catalog.Items[0].ProviderPlanDigest = providerDigest
+	if err := catalog.Validate(now); err != nil {
+		t.Fatalf("policy catalog with independently pinned K3s and provider plans rejected: %v", err)
+	}
+	catalog.Items[0].ProviderUpgrade = nil
+	catalog.Items[0].ProviderPlanDigest = ""
+	catalog.Items[0].AllowedActions = []string{UpgradeK3s}
+	catalog.Items[0].K3sUpgradePlanDigest = strings.Repeat("a", 64)
+	if err := catalog.Validate(now); err == nil {
+		t.Fatal("K3s catalog plan digest substitution was accepted")
+	}
+	catalog.Items[0].K3sUpgrade = nil
+	catalog.Items[0].K3sUpgradePlanDigest = ""
 	catalog.Items[0].AllowedActions = nil
 	catalog.Items[0].ProtectedNodeSelector = &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "maintenance", Operator: "Unknown"}}}
 	catalog.ObservedAt = now

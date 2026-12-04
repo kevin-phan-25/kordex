@@ -10,6 +10,7 @@ import (
 	"io"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"kordex.local/api/lifecycle"
 	"strings"
 	"time"
 )
@@ -18,6 +19,7 @@ const ValidateOnly = "ValidateOnly"
 const DrainAndVerify = "DrainAndVerify"
 const UpgradePackages = "UpgradePackages"
 const UpgradeNodePool = "UpgradeNodePool"
+const UpgradeK3s = "UpgradeK3s"
 const ConnectionLease = "kordex-hub-connection"
 const ConnectionTTL = 45 * time.Second
 const SlotNamespace = "kordex-operations-ledger"
@@ -34,12 +36,13 @@ type PolicyReference struct {
 	Generation int64  `json:"generation"`
 }
 type MaintenanceRequest struct {
-	OperationID string          `json:"operationId"`
-	NodeName    string          `json:"nodeName"`
-	NodeUID     string          `json:"nodeUid"`
-	Policy      PolicyReference `json:"policy"`
-	Action      string          `json:"action"`
-	PlanDigest  string          `json:"planDigest,omitempty"`
+	OperationID   string                `json:"operationId"`
+	NodeName      string                `json:"nodeName"`
+	NodeUID       string                `json:"nodeUid"`
+	Policy        PolicyReference       `json:"policy"`
+	Action        string                `json:"action"`
+	PlanDigest    string                `json:"planDigest,omitempty"`
+	K3sTransition *K3sUpgradeTransition `json:"k3sTransition,omitempty"`
 }
 
 func (r MaintenanceRequest) Validate() error {
@@ -55,8 +58,26 @@ func (r MaintenanceRequest) Validate() error {
 		if !ValidSHA256Digest(r.PlanDigest) {
 			return fmt.Errorf("upgrade action requires a SHA-256 plan digest")
 		}
+		if r.K3sTransition != nil {
+			return fmt.Errorf("K3s transition is valid only for K3s upgrades")
+		}
+	case UpgradeK3s:
+		if !ValidSHA256Digest(r.PlanDigest) || r.K3sTransition == nil {
+			return fmt.Errorf("K3s upgrade requires a SHA-256 plan digest and signed transition")
+		}
+		if err := lifecycle.ValidateK3sUpgradeTransition(*r.K3sTransition); err != nil {
+			return fmt.Errorf("invalid signed K3s transition: %w", err)
+		}
 	default:
+		if r.K3sTransition != nil {
+			return fmt.Errorf("K3s transition is not valid for this action")
+		}
 		return fmt.Errorf("invalid maintenance action")
+	}
+	if r.Action == ValidateOnly || r.Action == DrainAndVerify {
+		if r.K3sTransition != nil {
+			return fmt.Errorf("K3s transition is not valid for this action")
+		}
 	}
 	return nil
 }
@@ -156,6 +177,7 @@ type OperationReport struct {
 	Reason                    string                     `json:"reason"`
 	Events                    []PhaseEvent               `json:"events"`
 	UpgradeCheckpoint         *UpgradeCheckpoint         `json:"upgradeCheckpoint,omitempty"`
+	K3sUpgradeCheckpoint      *K3sUpgradeCheckpoint      `json:"k3sUpgradeCheckpoint,omitempty"`
 	ProviderUpgradeCheckpoint *ProviderUpgradeCheckpoint `json:"providerUpgradeCheckpoint,omitempty"`
 }
 type OperationSync struct {
@@ -274,10 +296,23 @@ func (r OperationReport) Validate() bool {
 	if r.UpgradeCheckpoint != nil && ValidateUpgradeCheckpoint(*r.UpgradeCheckpoint) != nil {
 		return false
 	}
+	if r.K3sUpgradeCheckpoint != nil && r.K3sUpgradeCheckpoint.Validate() != nil {
+		return false
+	}
 	if r.ProviderUpgradeCheckpoint != nil && r.ProviderUpgradeCheckpoint.Validate() != nil {
 		return false
 	}
-	if r.UpgradeCheckpoint != nil && r.ProviderUpgradeCheckpoint != nil {
+	checkpoints := 0
+	if r.UpgradeCheckpoint != nil {
+		checkpoints++
+	}
+	if r.K3sUpgradeCheckpoint != nil {
+		checkpoints++
+	}
+	if r.ProviderUpgradeCheckpoint != nil {
+		checkpoints++
+	}
+	if checkpoints > 1 {
 		return false
 	}
 	return len(r.Events) > 0 && last == r.Sequence && r.Events[len(r.Events)-1].Phase == r.Phase && r.Events[len(r.Events)-1].Reason == r.Reason
@@ -311,6 +346,9 @@ func (r OperationReport) ValidateAt(now time.Time, allowedFutureSkew time.Durati
 			return false
 		}
 	}
+	if checkpoint := r.K3sUpgradeCheckpoint; checkpoint != nil && checkpoint.UpdatedAt.Time.After(latest) {
+		return false
+	}
 	return true
 }
 
@@ -326,6 +364,7 @@ func (r OperationReport) ValidateForAction(action string) bool {
 		DrainAndVerify:  phaseSet("Pending", "Validating", "SafetyChecking", "Blocked", "Cordoning", "Draining", "VerifyingNode", "VerifyingWorkloads", "Uncordoning", "RecoveryRequired", "Succeeded", "Failed", "Cancelled"),
 		UpgradePackages: phaseSet("Pending", "Validating", "SafetyChecking", "Blocked", "Preflighting", "Cordoning", "Draining", "Executing", "Rebooting", "VerifyingNode", "VerifyingWorkloads", "Uncordoning", "RecoveryRequired", "Succeeded", "Failed", "Cancelled"),
 		UpgradeNodePool: phaseSet("Pending", "Validating", "SafetyChecking", "Blocked", "Executing", "VerifyingNode", "VerifyingWorkloads", "RecoveryRequired", "Succeeded", "Failed", "Cancelled"),
+		UpgradeK3s:      phaseSet("Pending", "Validating", "SafetyChecking", "Blocked", "Preflighting", "Cordoning", "Draining", "Executing", "VerifyingNode", "VerifyingWorkloads", "Uncordoning", "RecoveryRequired", "Succeeded", "Failed", "Cancelled"),
 	}
 	phases, ok := allowed[action]
 	if !ok {
@@ -351,7 +390,7 @@ func (r OperationReport) ValidateForAction(action string) bool {
 			return false
 		}
 	}
-	if r.UpgradeCheckpoint != nil && action != UpgradePackages || r.ProviderUpgradeCheckpoint != nil && action != UpgradeNodePool {
+	if r.UpgradeCheckpoint != nil && action != UpgradePackages || r.K3sUpgradeCheckpoint != nil && action != UpgradeK3s || r.ProviderUpgradeCheckpoint != nil && action != UpgradeNodePool {
 		return false
 	}
 	seen := make(map[string]struct{}, len(r.Events))
@@ -368,6 +407,13 @@ func (r OperationReport) ValidateForAction(action string) bool {
 	if action == UpgradeNodePool {
 		for _, phase := range []string{"Executing", "VerifyingNode", "VerifyingWorkloads"} {
 			if _, exists := seen[phase]; exists && r.ProviderUpgradeCheckpoint == nil {
+				return false
+			}
+		}
+	}
+	if action == UpgradeK3s {
+		for _, phase := range []string{"Preflighting", "Cordoning", "Draining", "Executing", "VerifyingNode", "VerifyingWorkloads", "Uncordoning"} {
+			if _, exists := seen[phase]; exists && r.K3sUpgradeCheckpoint == nil {
 				return false
 			}
 		}
@@ -409,6 +455,15 @@ func (r OperationReport) ValidateForAction(action string) bool {
 			}
 			_, executed := seen["Executing"]
 			if !executed && r.ProviderUpgradeCheckpoint.InitialVersion != r.ProviderUpgradeCheckpoint.TargetVersion {
+				return false
+			}
+		case UpgradeK3s:
+			for _, phase := range []string{"Preflighting", "Cordoning", "Draining", "Executing", "VerifyingNode", "VerifyingWorkloads", "Uncordoning"} {
+				if _, ok := seen[phase]; !ok {
+					return false
+				}
+			}
+			if r.K3sUpgradeCheckpoint == nil || r.K3sUpgradeCheckpoint.Phase != K3sCheckpointCompleted || r.K3sUpgradeCheckpoint.RunningVersion != r.K3sUpgradeCheckpoint.TargetVersion || !r.K3sUpgradeCheckpoint.NodeReady || !r.K3sUpgradeCheckpoint.ControlPlaneHealthy || !r.K3sUpgradeCheckpoint.WorkloadsRecovered || !r.K3sUpgradeCheckpoint.CleanupCompleted {
 				return false
 			}
 		}
@@ -468,6 +523,17 @@ func maintenanceActionEdge(action, from, to string) bool {
 			"VerifyingNode":      {"VerifyingWorkloads": {}},
 			"VerifyingWorkloads": {"Succeeded": {}, "Cancelled": {}},
 			"RecoveryRequired":   {"VerifyingNode": {}, "VerifyingWorkloads": {}},
+		},
+		UpgradeK3s: {
+			"SafetyChecking":     {"Preflighting": {}, "Failed": {}, "Cancelled": {}},
+			"Preflighting":       {"Cordoning": {}},
+			"Cordoning":          {"Draining": {}},
+			"Draining":           {"Executing": {}},
+			"Executing":          {"VerifyingNode": {}},
+			"VerifyingNode":      {"VerifyingWorkloads": {}},
+			"VerifyingWorkloads": {"Uncordoning": {}, "Cancelled": {}},
+			"Uncordoning":        {"Succeeded": {}, "Failed": {}, "Cancelled": {}},
+			"RecoveryRequired":   {"VerifyingNode": {}, "VerifyingWorkloads": {}, "Uncordoning": {}},
 		},
 	}
 	byPhase, ok := edges[action]
