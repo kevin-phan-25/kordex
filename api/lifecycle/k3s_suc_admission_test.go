@@ -16,7 +16,7 @@ func validK3sSUCJobForAdmission(t *testing.T) (K3sSUCPlan, *corev1.Node, *batchv
 	plan := operation.ExpectedPlan
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
 		Name: "worker-1", UID: types.UID(operation.TargetNodeUID),
-		Labels: map[string]string{corev1.LabelHostname: "worker-1-host"},
+		Labels: map[string]string{corev1.LabelHostname: "worker-1-host", K3sUpgradeOperationLabel: operation.ExpectedPlan.Metadata.Annotations["kordex.io/operation-id"]},
 	}}
 	latestHash := "approved-suc-plan-hash"
 	labels := map[string]string{
@@ -127,6 +127,14 @@ func TestValidateK3sSUCJobRejectsPrivilegedTemplateMutation(t *testing.T) {
 				t.Fatal("unsafe privileged SUC Job mutation was accepted")
 			}
 		})
+	}
+}
+
+func TestValidateK3sSUCJobRequiresLiveOperationReservation(t *testing.T) {
+	plan, node, job := validK3sSUCJobForAdmission(t)
+	node.Labels[K3sUpgradeOperationLabel] = "different-operation"
+	if err := ValidateK3sSUCJob(plan, "approved-suc-plan-hash", "system-upgrade-controller", node, job, false, ""); err == nil {
+		t.Fatal("SUC Job was accepted after the live target reservation changed")
 	}
 }
 

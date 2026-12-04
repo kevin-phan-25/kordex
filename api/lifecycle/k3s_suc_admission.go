@@ -121,8 +121,9 @@ func ValidateK3sSUCServiceAccount(sa *corev1.ServiceAccount, namespace, name str
 }
 
 func validateK3sSUCPrivilegedPodTemplate(plan K3sSUCPlan, latestHash string, node *corev1.Node, spec *corev1.PodSpec) error {
-	if spec == nil || node.UID == "" || node.Name != plan.Metadata.Annotations["kordex.io/target-node"] || string(node.UID) != plan.Metadata.Annotations["kordex.io/target-node-uid"] {
-		return errors.New("live node name or UID differs from the authorized target")
+	operationID := plan.Metadata.Annotations["kordex.io/operation-id"]
+	if spec == nil || node.UID == "" || node.Name != plan.Metadata.Annotations["kordex.io/target-node"] || string(node.UID) != plan.Metadata.Annotations["kordex.io/target-node-uid"] || node.Labels[K3sUpgradeOperationLabel] != operationID {
+		return errors.New("live node identity or K3s operation reservation differs from the authorized target")
 	}
 	if spec.ServiceAccountName != plan.Spec.ServiceAccountName || spec.RestartPolicy != corev1.RestartPolicyNever || !spec.HostNetwork || !spec.HostPID || !spec.HostIPC || spec.DNSPolicy != corev1.DNSClusterFirstWithHostNet || spec.PriorityClassName != "" || spec.NodeName != "" || spec.NodeSelector != nil || spec.ImagePullSecrets != nil || spec.AutomountServiceAccountToken != nil && *spec.AutomountServiceAccountToken {
 		return errors.New("SUC Pod identity, restart, host namespace, or scheduling settings are unsafe")

@@ -997,8 +997,9 @@ version, and controller identities. The control plane binds it to the signed
 action, node UID, and Plan digest, rejects checkpoint removal/regression, and
 records checkpoint changes in the audit stream. Generated CRDs include the
 checkpoint shape. A strict SUC workload validator checks operation-bound Plan
-annotations, exact node UID and hostname affinity, a single privileged upgrade
-container, the approved host-root and identity metadata mounts, no init or
+annotations, exact node UID and live operation-reservation label, hostname
+affinity, a single privileged upgrade container, the approved host-root and
+identity metadata mounts, no init or
 extra containers, a tokenless execution ServiceAccount, explicit zero Job
 retries, a bounded deadline, and a paused-to-running boundary tied to the
 durable Job UID. The validator has adversarial unit cases; it is not yet wired
