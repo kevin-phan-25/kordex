@@ -60,6 +60,27 @@ worker cannot qualify K3s maintenance; no native K3s mutation, workload-bearing
 worker upgrade, application availability measurement, or host recovery was
 performed. K3s mutation remains unsupported and disabled by default.
 
+PR-head operator deployment and live admission verification — 2026-12-04
+(partial UPG-01/UPG-04/UPG-06/UPG-14/UPG-24): source revision
+`6482ad09fb4cd7fec939fdb333396747ac4c95c6` was built without cache. OCI labels
+bind the image to API tree `d2640c82ba9a68a60fcff0ede1c6ceb5b6ef3a74` and
+operator tree `08041e40bca9f4ae9aac6260d7c1dab0df113209`. The running local K3s
+operator reports image config digest
+`sha256:bd9d05dcafcd101dd5c7ff39a974b495d1f736bf6584dbde1c79e1efae9073d0`
+(manifest digest `sha256:3e6f5177e1147c7bcd08c0d55c662cc6ef114f6f8552528179f2d7bca2446bb5`);
+admission is enabled and the K3s executor is disabled. Against the actual
+Kubernetes API server, unrelated SUC Plan and Pod dry-runs were admitted;
+unauthorized Plan, unowned privileged Job, and unauthorized controlled Pod
+dry-runs were denied. Scaling the webhook Deployment to zero made a controlled
+Plan request fail closed because its service had no endpoint; the operator was
+restored and its webhook endpoint returned Ready. Checksummed owner-only
+records are `local-k3s-pr14-head-image-provenance.json`,
+`local-k3s-pr14-head-admission.txt`, and `local-k3s-pr14-head-outage.txt` in
+the private engineering evidence directory. This proves current-source
+admission deployment and negative boundary behavior only: it does not prove a
+valid signed K3s operation, native upgrade, worker recovery, or workload
+availability.
+
 K3s campaign-to-signed-operation wiring — 2026-12-04 (partial
 UPG-01/UPG-05/UPG-08/UPG-11/UPG-13/UPG-14/UPG-18): the execution branch now
 accepts an explicitly enabled `UpgradeK3s` campaign only with a complete
