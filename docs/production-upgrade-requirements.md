@@ -205,6 +205,34 @@ This document is the single source of truth for capability and qualification
 status. Roadmap phases describe implementation history, not release support.
 **No upgrade executor is production-qualified. Both execution gates default off.**
 
+Live Helm spoke onboarding and inventory report — 2026-12-04 (partial
+UPG-14/UPG-23): a real local K3s `v1.37.2+k3s1` spoke was installed from the
+Helm chart and enrolled with its own machine identity. The first live report
+was rejected because the local control-plane container was older than the
+agent's `workloadInventory` report schema; this was a source/runtime skew, not
+evidence of a current-source API defect. After backing up the PostgreSQL
+database, applying current-source migrations, and deploying the control-plane
+image built from source `5d1b79e0fc4490cc1920905540457be7dcd552e0`, the report
+was accepted. The cluster and node APIs returned the actual cluster UID,
+Kubernetes version, node UID, and Ready state; the workload API returned a
+fresh observed snapshot with six workloads/six pods. The inventory exposed a
+hostPath dependency, so this environment is not eligible evidence for a
+disruptive upgrade. The consumed enrollment token was cleared, the persisted
+machine identity survived an agent restart, and a subsequent report advanced
+the durable snapshot version. Helm release revision 4 is `deployed`; the
+control-plane `/readyz` endpoint returned HTTP 200. The source-built agent and
+control-plane images carry the source revision label; exact local image IDs,
+digests, database backup checksum, API observations, and checksums are
+preserved in
+`~/.local/state/kordex/engineering/2026-12-04/execution/local-spoke-lab/evidence/local-helm-spoke-current-source-20261204/`.
+Regression checks `go test -race ./internal/inventory ./cmd/kordex-agent` and
+`HELM=/tmp/kordex-helm-3.19.0/linux-amd64/helm bash
+scripts/test-agent-inventory-rbac.sh` passed. This is a one-cluster local
+Helm enrollment/inventory demonstration only: it does not verify Kustomize
+installation, multiple independent clusters, K3s admission for a signed
+upgrade, native K3s mutation, workload availability during host maintenance,
+or recovery from a K3s upgrade. The executor remains disabled.
+
 M3 operator execution increment — 2026-11-25 (partial UPG-04/UPG-05/UPG-10):
 Ansible EE Job identity validation now accepts only the Job selector, generated
 labels, and Pod/Job defaults observed from the local kube-apiserver API test;
