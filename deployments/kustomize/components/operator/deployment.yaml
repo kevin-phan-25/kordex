@@ -66,6 +66,28 @@ spec:
                 configMapKeyRef:
                   name: kordex-operator-settings
                   key: gkeUpgradeEnabled
+            - name: KORDEX_ENABLE_K3S_ADMISSION
+              valueFrom:
+                configMapKeyRef:
+                  name: kordex-operator-settings
+                  key: k3sAdmissionEnabled
+            - name: KORDEX_ENABLE_K3S_EXECUTOR
+              valueFrom:
+                configMapKeyRef:
+                  name: kordex-operator-settings
+                  key: k3sExecutorEnabled
+            - name: KORDEX_SUC_NAMESPACE
+              valueFrom:
+                configMapKeyRef:
+                  name: kordex-operator-settings
+                  key: k3sSUCNamespace
+            - name: KORDEX_SUC_JOB_CONTROLLER_PRINCIPAL
+              valueFrom:
+                configMapKeyRef:
+                  name: kordex-operator-settings
+                  key: k3sJobControllerPrincipal
+            - name: KORDEX_ADMISSION_CERT_DIR
+              value: /var/run/kordex-admission/tls
             - name: KORDEX_UPGRADE_SSH_USER
               valueFrom:
                 configMapKeyRef:
@@ -110,6 +132,8 @@ spec:
           ports:
             - name: health
               containerPort: 8081
+            - name: admission
+              containerPort: 9443
           readinessProbe:
             httpGet:
               path: /readyz
@@ -127,6 +151,9 @@ spec:
               readOnly: true
             - name: rook-metrics-ca
               mountPath: /var/run/kordex-rook-metrics
+              readOnly: true
+            - name: k3s-admission-tls
+              mountPath: /var/run/kordex-admission/tls
               readOnly: true
       volumes:
         - name: hub-trust
@@ -151,3 +178,13 @@ spec:
             items:
               - key: ca.crt
                 path: ca.crt
+        - name: k3s-admission-tls
+          secret:
+            secretName: kordex-operator-admission
+            optional: true
+            defaultMode: 0440
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key

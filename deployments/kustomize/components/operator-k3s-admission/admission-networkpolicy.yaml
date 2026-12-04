@@ -1,0 +1,13 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kordex-operator-admission-ingress
+  namespace: kordex-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: kordex-operator
+  policyTypes: [Ingress]
+  # Fail closed until the overlay explicitly adds the Kubernetes API server
+  # source. See README.md before installing this component.
+  ingress: []

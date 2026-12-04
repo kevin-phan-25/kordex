@@ -1792,10 +1792,50 @@ assessment: disruptive previews now require fresh, complete workload inventory,
 match node name and UID, and carry known spoke safety blockers into the preview
 and start snapshot. Regression coverage verifies that local-data evidence blocks
 the preview and a fresh clear snapshot removes the blocker. PostgreSQL-backed
-store and HTTP API suites passed; focused race tests and `go vet` passed. This
-source fix has not yet been deployed to the live hub. Owner-only raw campaign,
-operator result, and probe evidence are under
+store and HTTP API suites passed; focused race tests and `go vet` passed. At the
+time of this campaign, the source fix had not yet been deployed. Owner-only raw
+campaign, operator result, and probe evidence are under
 `~/.local/state/kordex/engineering/2026-12-04/execution/evidence/gcp-k3s-campaign/workload-availability/`.
 The historical audit chain remains explicitly unverified from event 11, so these
 records are preserved as operational evidence and do not certify audit-chain
 integrity. No K3s Plan, SUC Job, or K3s version mutation occurred.
+
+GCP current-source campaign-preview deployment — 2026-12-04 (partial UPG-01,
+UPG-04, UPG-14, UPG-16): PR #15 merged as public main
+`5b34a68ff83b9659a20d46406ca938169fabec53`. The candidate source commit
+`7b88e861ec3cfce8f15732f08371eab165e276ee` has the same Git tree as merged
+main. The control-plane image was built from that source and pushed to the
+existing private lab registry with manifest digest
+`sha256:d763421c39691110be15026f3998806a79ea6df5cebf9721d46f1e792131b493`.
+The control-plane, OIDC API, and scheduler deployments rolled out ready on that
+exact digest. Readiness and Keycloak discovery both returned HTTP 200. A fresh
+authorization-code/PKCE login with the operator test principal called the live
+campaign preview API using the validated dashboard ID token; the API returned
+HTTP 200, `startAllowed=false`, and one blocker,
+`LocalOrPersistentDataPresent` for the selected worker. The previous
+campaign remains cancelled; this was a read-only preview request and created no
+campaign or operation. The access token with audience `account` was rejected
+with HTTP 401, as expected by this deployment's dashboard ID-token API
+contract.
+
+The managed cluster remains K3s `v1.36.6+k3s1` on one SQLite server and two
+workers. All nodes remained Ready and schedulable after deployment. The K3s
+executor and admission gates remain disabled; no native version transition,
+SUC Plan, or SUC Job was run. The exact control-plane image provenance, deployed
+image/source inventory, sanitized OIDC results, preview request/response, and
+checksums are preserved owner-only at
+`~/.local/state/kordex/engineering/2026-12-04/execution/evidence/gcp-k3s-campaign/control-plane-deploy-5b34a68/`.
+The historical audit chain remains unverified from event 11 and has not been
+modified. This deployment verifies the preview safety fix; it does not qualify
+K3s mutation or formal M3 acceptance.
+
+K3s admission Kustomize packaging — 2026-12-04 (partial UPG-06/UPG-24): the
+optional `components/operator-k3s-admission` component now packages the
+API-server webhook, fail-closed namespace-scoped resource rules, TLS Secret
+mount, operation RBAC, and an ingress NetworkPolicy. Its component enables
+admission but leaves the native executor explicitly disabled. A rendering
+regression test verified the CA bundle patch, API-server ingress patch,
+`failurePolicy: Fail`, operator settings, and executor-off default. No fresh
+Kustomize cluster installation or SUC mutation was performed; certificate
+issuance and API-server source allowlisting remain cluster-specific operator
+configuration. The current GCP lab was stopped after read-only verification.
