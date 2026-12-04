@@ -20,7 +20,7 @@ func TestCapabilityPublisherWritesOnlyConfiguredExecutorFlags(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Annotations["operations.kordex.local/node-maintenance"] != "true" || got.Annotations["operations.kordex.local/host-upgrades"] != "true" || got.Annotations["operations.kordex.local/gke-node-pool-upgrade"] != "false" {
+	if got.Annotations["operations.kordex.local/node-maintenance"] != "true" || got.Annotations["operations.kordex.local/host-upgrades"] != "true" || got.Annotations["operations.kordex.local/gke-node-pool-upgrade"] != "false" || got.Annotations["operations.kordex.local/k3s-upgrade"] != "false" {
 		t.Fatalf("unexpected published capabilities: %#v", got.Annotations)
 	}
 	if got.Spec.RenewTime == nil || got.Spec.LeaseDurationSeconds == nil || *got.Spec.LeaseDurationSeconds != 45 {

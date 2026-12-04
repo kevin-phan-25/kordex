@@ -94,6 +94,32 @@ func TestMaintenancePolicyCatalogValidation(t *testing.T) {
 	if err := catalog.Validate(now); err == nil {
 		t.Fatal("catalog with an unknown action was accepted")
 	}
+	catalog.Items[0].AllowedActions = []string{UpgradeK3s}
+	if err := catalog.Validate(now); err == nil {
+		t.Fatal("K3s action without an immutable plan was accepted")
+	}
+	k3sPlan := validK3sUpgradePolicy()
+	k3sDigest, err := k3sPlan.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog.Items[0].K3sUpgrade = &k3sPlan
+	catalog.Items[0].K3sUpgradePlanDigest = k3sDigest
+	catalog.ObservedAt = now
+	if err := catalog.Validate(now); err != nil {
+		t.Fatalf("signed-plan catalog entry rejected: %v", err)
+	}
+	catalog.Items[0].ProviderUpgrade = &ProviderNodeUpgradePlan{}
+	if err := catalog.Validate(now); err == nil {
+		t.Fatal("conflicting K3s and provider lifecycle plans were accepted")
+	}
+	catalog.Items[0].ProviderUpgrade = nil
+	catalog.Items[0].K3sUpgradePlanDigest = strings.Repeat("a", 64)
+	if err := catalog.Validate(now); err == nil {
+		t.Fatal("K3s catalog plan digest substitution was accepted")
+	}
+	catalog.Items[0].K3sUpgrade = nil
+	catalog.Items[0].K3sUpgradePlanDigest = ""
 	catalog.Items[0].AllowedActions = nil
 	catalog.Items[0].ProtectedNodeSelector = &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "maintenance", Operator: "Unknown"}}}
 	catalog.ObservedAt = now

@@ -2,7 +2,9 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"testing"
+	"time"
 
 	apiMeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -27,6 +29,8 @@ func TestPolicyReconcilerRequiresExplicitActionsAndUpgradePlans(t *testing.T) {
 		{name: "safe actions", actions: []string{protocol.ValidateOnly, protocol.DrainAndVerify}, wantStatus: metav1.ConditionTrue, wantReason: "PolicyAccepted"},
 		{name: "invalid protected-node selector", actions: []string{protocol.ValidateOnly}, wantStatus: metav1.ConditionFalse, wantReason: "InvalidProtectedNodeSelector"},
 		{name: "upgrade action without plan", actions: []string{protocol.UpgradePackages}, wantStatus: metav1.ConditionFalse, wantReason: "UpgradeActionPlanMismatch"},
+		{name: "K3s action without plan", actions: []string{protocol.UpgradeK3s}, wantStatus: metav1.ConditionFalse, wantReason: "UpgradeActionPlanMismatch"},
+		{name: "K3s action executor disabled", actions: []string{protocol.UpgradeK3s}, wantStatus: metav1.ConditionFalse, wantReason: "K3sExecutorUnavailable"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -40,6 +44,9 @@ func TestPolicyReconcilerRequiresExplicitActionsAndUpgradePlans(t *testing.T) {
 			}
 			if test.name == "invalid protected-node selector" {
 				policy.Spec.ProtectedNodeSelector = &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "pool", Operator: "Unknown"}}}
+			}
+			if test.name == "K3s action executor disabled" {
+				policy.Spec.K3sUpgrade = &protocol.K3sUpgradePolicy{SchemaVersion: 1, TargetVersion: "v1.36.7+k3s1", UpgradeImage: "ghcr.io/k3s-io/k3s-upgrade:v1.36.7-k3s1@sha256:" + strings.Repeat("a", 64), SUCNamespace: "system-upgrade", SUCControllerName: "system-upgrade-controller", SUCControllerUID: "11111111-1111-4111-8111-111111111111", SUCControllerImageDigest: "sha256:" + strings.Repeat("b", 64), Timeout: 30 * time.Minute}
 			}
 			kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&operations.MaintenancePolicy{}).WithObjects(policy).Build()
 			reconciler := &PolicyReconciler{Client: kubeClient}

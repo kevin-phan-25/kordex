@@ -945,6 +945,24 @@ SUC identity/privileged-job verification, Plan submission, execution,
 checkpoint/recovery path, or real cluster upgrade is implemented by this
 increment; K3s mutation remains unsupported.
 
+K3s signed-intent and executor-gate increment — 2026-12-04 (partial UPG-02/UPG-06/UPG-14):
+the candidate protocol now carries the version transition inside the signed
+maintenance request, publishes the K3s executor capability, and rejects
+central operation admission unless a fresh local capability advertises it.
+For a future enabled executor, hub admission also binds the signed role,
+source version, and control-plane version set to the fresh, complete node
+inventory rather than trusting those values from the request.
+The current operator deliberately advertises this capability as false and
+records `K3sExecutorUnavailable`; it cannot report mutation phases or success.
+The API server admits a valid digest-pinned policy while the policy reconciler
+keeps it not-ready. Unit, race, PostgreSQL operation-admission, OpenAPI, CRD
+generation, and Kubernetes API-server checks cover the fail-closed boundary.
+This candidate still does not inspect a live SUC Deployment or generated Job,
+create or observe a Plan, reserve and drain a target node, persist a K3s
+checkpoint, reconcile after restart, verify the running version, or recover an
+ambiguous/failed upgrade. No K3s mutation or cloud operation was run; the K3s
+executor remains unsupported and the capability remains off.
+
 ## Compatibility and release rules
 
 Signed action payloads, campaign snapshots, CRD fields, and local journals require explicit schema versions. Adding a new action must not make existing `ValidateOnly` or `DrainAndVerify` permits mean something different. Control plane and operator must reject an unknown action until both advertise support. A migration or conversion strategy is required before changing a released persisted format.

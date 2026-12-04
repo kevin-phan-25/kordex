@@ -277,6 +277,9 @@ func TestOperationReportPhasesMatchAuthorizedAction(t *testing.T) {
 		{name: "provider upgrade success", action: UpgradeNodePool, phases: []string{"Pending", "Validating", "SafetyChecking", "Executing", "VerifyingNode", "VerifyingWorkloads", "Succeeded"}, want: true},
 		{name: "provider no-op verifies already-current pool", action: UpgradeNodePool, phases: []string{"Pending", "Validating", "SafetyChecking", "VerifyingNode", "VerifyingWorkloads", "Succeeded"}, want: true},
 		{name: "provider upgrade cannot cordon locally", action: UpgradeNodePool, phases: []string{"Pending", "Validating", "SafetyChecking", "Cordoning", "Draining"}},
+		{name: "K3s executor unavailable failure is reportable", action: UpgradeK3s, phases: []string{"Pending", "Validating", "Failed"}, want: true},
+		{name: "K3s cannot report success before verified executor", action: UpgradeK3s, phases: []string{"Pending", "Validating", "Succeeded"}},
+		{name: "K3s cannot report mutation phases before checkpoint support", action: UpgradeK3s, phases: []string{"Pending", "Validating", "SafetyChecking", "Executing"}},
 		{name: "unknown action", action: "DeleteCluster", phases: []string{"Pending"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

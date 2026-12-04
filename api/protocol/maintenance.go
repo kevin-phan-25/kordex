@@ -10,6 +10,7 @@ import (
 	"io"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"kordex.local/api/lifecycle"
 	"strings"
 	"time"
 )
@@ -18,6 +19,7 @@ const ValidateOnly = "ValidateOnly"
 const DrainAndVerify = "DrainAndVerify"
 const UpgradePackages = "UpgradePackages"
 const UpgradeNodePool = "UpgradeNodePool"
+const UpgradeK3s = "UpgradeK3s"
 const ConnectionLease = "kordex-hub-connection"
 const ConnectionTTL = 45 * time.Second
 const SlotNamespace = "kordex-operations-ledger"
@@ -34,12 +36,13 @@ type PolicyReference struct {
 	Generation int64  `json:"generation"`
 }
 type MaintenanceRequest struct {
-	OperationID string          `json:"operationId"`
-	NodeName    string          `json:"nodeName"`
-	NodeUID     string          `json:"nodeUid"`
-	Policy      PolicyReference `json:"policy"`
-	Action      string          `json:"action"`
-	PlanDigest  string          `json:"planDigest,omitempty"`
+	OperationID   string                `json:"operationId"`
+	NodeName      string                `json:"nodeName"`
+	NodeUID       string                `json:"nodeUid"`
+	Policy        PolicyReference       `json:"policy"`
+	Action        string                `json:"action"`
+	PlanDigest    string                `json:"planDigest,omitempty"`
+	K3sTransition *K3sUpgradeTransition `json:"k3sTransition,omitempty"`
 }
 
 func (r MaintenanceRequest) Validate() error {
@@ -55,8 +58,26 @@ func (r MaintenanceRequest) Validate() error {
 		if !ValidSHA256Digest(r.PlanDigest) {
 			return fmt.Errorf("upgrade action requires a SHA-256 plan digest")
 		}
+		if r.K3sTransition != nil {
+			return fmt.Errorf("K3s transition is valid only for K3s upgrades")
+		}
+	case UpgradeK3s:
+		if !ValidSHA256Digest(r.PlanDigest) || r.K3sTransition == nil {
+			return fmt.Errorf("K3s upgrade requires a SHA-256 plan digest and signed transition")
+		}
+		if err := lifecycle.ValidateK3sUpgradeTransition(*r.K3sTransition); err != nil {
+			return fmt.Errorf("invalid signed K3s transition: %w", err)
+		}
 	default:
+		if r.K3sTransition != nil {
+			return fmt.Errorf("K3s transition is not valid for this action")
+		}
 		return fmt.Errorf("invalid maintenance action")
+	}
+	if r.Action == ValidateOnly || r.Action == DrainAndVerify {
+		if r.K3sTransition != nil {
+			return fmt.Errorf("K3s transition is not valid for this action")
+		}
 	}
 	return nil
 }
@@ -326,6 +347,10 @@ func (r OperationReport) ValidateForAction(action string) bool {
 		DrainAndVerify:  phaseSet("Pending", "Validating", "SafetyChecking", "Blocked", "Cordoning", "Draining", "VerifyingNode", "VerifyingWorkloads", "Uncordoning", "RecoveryRequired", "Succeeded", "Failed", "Cancelled"),
 		UpgradePackages: phaseSet("Pending", "Validating", "SafetyChecking", "Blocked", "Preflighting", "Cordoning", "Draining", "Executing", "Rebooting", "VerifyingNode", "VerifyingWorkloads", "Uncordoning", "RecoveryRequired", "Succeeded", "Failed", "Cancelled"),
 		UpgradeNodePool: phaseSet("Pending", "Validating", "SafetyChecking", "Blocked", "Executing", "VerifyingNode", "VerifyingWorkloads", "RecoveryRequired", "Succeeded", "Failed", "Cancelled"),
+		// Until the native SUC executor is implemented and enabled, a K3s
+		// operation may report only its fenced validation failure. In
+		// particular, it cannot claim a lifecycle phase or success.
+		UpgradeK3s: phaseSet("Pending", "Validating", "Failed", "Cancelled"),
 	}
 	phases, ok := allowed[action]
 	if !ok {

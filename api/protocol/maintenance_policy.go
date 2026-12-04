@@ -12,6 +12,7 @@ var maintenancePolicyActions = map[string]struct{}{
 	DrainAndVerify:  {},
 	UpgradePackages: {},
 	UpgradeNodePool: {},
+	UpgradeK3s:      {},
 }
 
 // ValidateMaintenancePolicyActions validates the operation allowlist shared by
