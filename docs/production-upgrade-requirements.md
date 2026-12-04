@@ -16,10 +16,11 @@ protects event and request rows from ordinary update/delete operations. Its
 first SQL migration is embedded and checksum-recorded; changed or unknown
 migration history causes startup to fail closed.
 
-The development binary built from the current working candidate based on
-`cf510e766e5a09d893aebc2436c6a23ba434d9da` is running as a loopback-only user
-service against the existing dedicated development witness PostgreSQL
-container. A real mTLS `truststate.WitnessClient` appended and read signed
+The development binary and trust/replay image candidates were built from
+source revision `01a856527bf9906cac859eea5a81c01d80590978`, based on public
+main `cf510e766e5a09d893aebc2436c6a23ba434d9da`. The witness is running as a
+loopback-only user service against the existing dedicated development witness
+PostgreSQL container. A real mTLS `truststate.WitnessClient` appended and read signed
 checkpoints at sequences 0 and 1 across a witness-process restart, then at
 sequence 2 after restarting the PostgreSQL container. The exact integration
 test `TestPostgresWitnessHTTPProtocol` also passed under `-race` against that
