@@ -17,6 +17,7 @@ const K3sUpgradeOperationLabel = "kordex.io/upgrade-operation"
 // label to exactly one live Node. This constructor does not submit the Plan.
 type K3sSUCPlanRequest struct {
 	OperationID              string               `json:"operationId"`
+	ClusterUID               string               `json:"clusterUid"`
 	Namespace                string               `json:"namespace"`
 	NodeName                 string               `json:"nodeName"`
 	NodeUID                  string               `json:"nodeUid"`
@@ -67,8 +68,8 @@ var sha256DigestText = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 // verify the installed SUC controller identity, its privileged Job template,
 // operation-label uniqueness, plan immutability, and observed SUC completion.
 func BuildK3sSUCPlan(r K3sSUCPlanRequest) (K3sSUCPlan, error) {
-	if !uuidText.MatchString(r.OperationID) || !uuidText.MatchString(r.NodeUID) || !uuidText.MatchString(r.SUCControllerUID) {
-		return K3sSUCPlan{}, errors.New("K3s operation, target Node UID, and SUC controller UID must be UUIDs")
+	if !uuidText.MatchString(r.OperationID) || !uuidText.MatchString(r.ClusterUID) || !uuidText.MatchString(r.NodeUID) || !uuidText.MatchString(r.SUCControllerUID) {
+		return K3sSUCPlan{}, errors.New("K3s operation, cluster, target Node, and SUC controller identities must be UUIDs")
 	}
 	if r.RancherManaged == nil || *r.RancherManaged {
 		return K3sSUCPlan{}, errors.New("K3s upgrades require verified non-Rancher-managed cluster ownership")
@@ -97,8 +98,10 @@ func BuildK3sSUCPlan(r K3sSUCPlanRequest) (K3sSUCPlan, error) {
 			Labels:    map[string]string{"app.kubernetes.io/managed-by": "kordex"},
 			Annotations: map[string]string{
 				"kordex.io/operation-id":                strings.ToLower(r.OperationID),
+				"kordex.io/cluster-uid":                 strings.ToLower(r.ClusterUID),
 				"kordex.io/target-node":                 r.NodeName,
 				"kordex.io/target-node-uid":             strings.ToLower(r.NodeUID),
+				"kordex.io/target-node-role":            r.Transition.NodeRole,
 				"kordex.io/target-version":              r.Transition.TargetVersion,
 				"kordex.io/suc-controller-uid":          strings.ToLower(r.SUCControllerUID),
 				"kordex.io/suc-controller-image-digest": r.SUCControllerImageDigest,
