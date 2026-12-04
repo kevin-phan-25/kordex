@@ -38,7 +38,7 @@ func validK3sSUCJobForAdmission(t *testing.T) (K3sSUCPlan, *corev1.Node, *batchv
 	hostPathType := corev1.HostPathDirectory
 	mode := int32(420)
 	job := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{Name: "apply-kordex-on-worker-1-with-hash", Namespace: plan.Metadata.Namespace, UID: "job-uid", Labels: labels, Annotations: annotations},
+		ObjectMeta: metav1.ObjectMeta{Name: "apply-kordex-on-worker-1-with-hash", Namespace: plan.Metadata.Namespace, Labels: labels, Annotations: annotations},
 		Spec: batchv1.JobSpec{
 			BackoffLimit: &backoff, Completions: &completions, Parallelism: &parallelism, ActiveDeadlineSeconds: &deadline,
 			Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels, Annotations: annotations}, Spec: corev1.PodSpec{
@@ -67,16 +67,20 @@ func validK3sSUCJobForAdmission(t *testing.T) (K3sSUCPlan, *corev1.Node, *batchv
 func TestValidateK3sSUCJobEnforcesNativeExecutionBoundary(t *testing.T) {
 	plan, node, job := validK3sSUCJobForAdmission(t)
 	latestHash := "approved-suc-plan-hash"
-	if err := ValidateK3sSUCJob(plan, latestHash, "system-upgrade-controller", node, job, false); err != nil {
+	if err := ValidateK3sSUCJob(plan, latestHash, "system-upgrade-controller", node, job, false, ""); err != nil {
 		t.Fatalf("valid paused SUC Job rejected: %v", err)
 	}
 	started := int32(1)
 	job.Spec.Parallelism = &started
-	if err := ValidateK3sSUCJob(plan, latestHash, "system-upgrade-controller", node, job, false); err == nil {
+	if err := ValidateK3sSUCJob(plan, latestHash, "system-upgrade-controller", node, job, false, ""); err == nil {
 		t.Fatal("SUC Job started before the durable Job UID checkpoint")
 	}
-	if err := ValidateK3sSUCJob(plan, latestHash, "system-upgrade-controller", node, job, true); err != nil {
+	job.UID = types.UID("job-uid")
+	if err := ValidateK3sSUCJob(plan, latestHash, "system-upgrade-controller", node, job, true, "job-uid"); err != nil {
 		t.Fatalf("valid SUC Job failed after its start checkpoint: %v", err)
+	}
+	if err := ValidateK3sSUCJob(plan, latestHash, "system-upgrade-controller", node, job, true, ""); err == nil {
+		t.Fatal("SUC Job started without a durable Job UID checkpoint")
 	}
 }
 
@@ -111,7 +115,7 @@ func TestValidateK3sSUCJobRejectsPrivilegedTemplateMutation(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			plan, node, job := validK3sSUCJobForAdmission(t)
 			mutate(job)
-			if err := ValidateK3sSUCJob(plan, "approved-suc-plan-hash", "system-upgrade-controller", node, job, false); err == nil {
+			if err := ValidateK3sSUCJob(plan, "approved-suc-plan-hash", "system-upgrade-controller", node, job, false, ""); err == nil {
 				t.Fatal("unsafe privileged SUC Job mutation was accepted")
 			}
 		})
@@ -121,6 +125,7 @@ func TestValidateK3sSUCJobRejectsPrivilegedTemplateMutation(t *testing.T) {
 func TestValidateK3sSUCPodIsBoundToAdmittedJob(t *testing.T) {
 	plan, node, job := validK3sSUCJobForAdmission(t)
 	jobUID := types.UID("job-uid")
+	job.UID = jobUID
 	controller := true
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
 		Name: "apply-pod", Namespace: job.Namespace,

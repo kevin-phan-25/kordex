@@ -29,9 +29,12 @@ const (
 //
 // allowStart is false for the initial paused Job (parallelism=0), and true
 // only after Kordex has durably recorded the observed Job UID (parallelism=1).
-func ValidateK3sSUCJob(expected K3sSUCPlan, latestHash, controllerName string, node *corev1.Node, job *batchv1.Job, allowStart bool) error {
+func ValidateK3sSUCJob(expected K3sSUCPlan, latestHash, controllerName string, node *corev1.Node, job *batchv1.Job, allowStart bool, checkpointJobUID string) error {
 	if node == nil || job == nil || latestHash == "" || controllerName == "" {
 		return errors.New("K3s SUC Job admission requires a live target, plan hash, controller, and Job")
+	}
+	if allowStart && (checkpointJobUID == "" || string(job.UID) == "" || string(job.UID) != checkpointJobUID) || !allowStart && checkpointJobUID != "" {
+		return errors.New("K3s SUC Job start must match the durable operation checkpoint Job UID")
 	}
 	if expected.APIVersion != "upgrade.cattle.io/v1" || expected.Kind != "Plan" || expected.Metadata.Name == "" || expected.Metadata.Namespace == "" || expected.Spec.Version == "" || expected.Spec.Upgrade.Image == "" {
 		return errors.New("expected K3s SUC Plan is incomplete")
