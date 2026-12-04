@@ -64,9 +64,11 @@ the operator, scheduler, dashboard, CRDs, and agent.
   pinned PostgreSQL image is mirrored into the private lab Artifact Registry;
   its destination digest remains a placeholder.
 - Keycloak 26.8.2 Deployment held at zero replicas until the PostgreSQL restore
-  is verified, plus a private HTTPS ClusterIP Service. It uses PostgreSQL, a
-  TLS trust file, and the existing realm import Secret; its image digest is
-  pinned.
+  is verified, plus a private HTTPS ClusterIP Service. Its image is derived
+  from the pinned upstream image and pre-augmented with the PostgreSQL driver;
+  runtime uses `start --optimized` so the read-only root filesystem is
+  preserved. The final image digest is pinned in the private registry. It uses
+  PostgreSQL, a TLS trust file, and the existing realm import Secret.
 - The existing Kordex API Deployment is rendered at **zero replicas** until
   PostgreSQL restore verification succeeds. After verification, it can be
   explicitly scaled to one replica. Its HTTP listener is on Pod loopback behind
@@ -80,6 +82,25 @@ the operator, scheduler, dashboard, CRDs, and agent.
   `us-east1-docker.pkg.dev/<DISPOSABLE_PROJECT>/kordex-pmlab-images/` and pinned
   by digest. The repository is created by the Terraform module only after
   infrastructure approval. Images have not been mirrored or pushed.
+
+The optimized Keycloak image is built from the pinned upstream digest in
+`integrations/keycloak/Containerfile`. For local evaluation, build it with
+Podman (Docker may also build the same Containerfile):
+
+```bash
+podman build \
+  --file integrations/keycloak/Containerfile \
+  --tag kordex/keycloak-postgres:26.8.2 .
+podman image inspect kordex/keycloak-postgres:26.8.2 \
+  --format '{{.Digest}}'
+```
+
+For the isolated private overlay, mirror that image into the approved private
+registry, record the digest returned by the registry push, and replace only
+the `keycloak-postgres` image digest placeholder in the overlay. Do not put
+registry credentials in source or build arguments. The overlay remains
+unappliable until its full digest and live-network-policy preconditions pass
+the strict validator.
 
 Required Secret names/keys are referenced, not created here:
 
@@ -130,6 +151,8 @@ python3 scripts/gke-private-lab-prepare-db-urls.py \
 
 It writes mode-`0600` `databaseURL` and `migrationDatabaseURL` files using
 `sslmode=verify-full`, the PostgreSQL Service DNS name, and the mounted CA path.
+Generated credential and DSN files contain the exact value without a trailing
+newline because Kubernetes `--from-file` preserves file bytes in the Secret.
 For a new lab-only credential set, create an outside-Git directory with mode
 `0700`, then run the explicit generator; it writes independent random
 PostgreSQL role and Keycloak bootstrap credentials as mode-`0600` files and

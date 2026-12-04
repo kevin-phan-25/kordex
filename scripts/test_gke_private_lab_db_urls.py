@@ -33,4 +33,6 @@ with tempfile.TemporaryDirectory(prefix="kordex-db-url-test-") as directory:
     value, _ = module.build_urls(module.read_password(runtime_file), module.read_password(migration_file))
     module.write_private(output / "databaseURL", value)
     assert (output / "databaseURL").stat().st_mode & 0o777 == 0o600
+    assert (output / "databaseURL").read_bytes() == value.encode("utf-8")
+    assert not (output / "databaseURL").read_bytes().endswith((b"\n", b"\r"))
 print("private lab database URL preparation tests passed")

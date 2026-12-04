@@ -40,7 +40,9 @@ def main() -> None:
         for name, value in values.items():
             fd = os.open(directory / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                stream.write(value + "\n")
+                # Kubernetes --from-file preserves bytes exactly. Do not append
+                # a newline to values later consumed as passwords or usernames.
+                stream.write(value)
             created.append(directory / name)
     except OSError:
         for path in created:
