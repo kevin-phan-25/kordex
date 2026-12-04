@@ -80,7 +80,16 @@ spec:
                     enum:
                     - 1
                     - 2
+                    - 3
                     type: integer
+                  sucControllerConfigDigest:
+                    description: |-
+                      SUCControllerConfigDigest pins the image configuration object reported by
+                      container runtimes that expose the config digest rather than the manifest
+                      digest in Pod status. It is mandatory for schema version 3 and remains
+                      separately signed with the local policy digest.
+                    pattern: ^sha256:[a-f0-9]{64}$
+                    type: string
                   sucControllerImageDigest:
                     pattern: ^sha256:[a-f0-9]{64}$
                     type: string

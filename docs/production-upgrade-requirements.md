@@ -4,30 +4,29 @@ This document tracks the production bar requested for Kordex as an infrastructur
 
 ## Qualification status — authoritative record
 
-K3s SUC executor and API-server admission candidate — 2026-12-04 (partial
-UPG-01/UPG-04/UPG-05/UPG-06/UPG-14/UPG-24): the operator now has a native
-single-node SUC execution reconciler, persists operation checkpoints before
-Plan submission and Job start, observes exact Plan/Job UIDs, and requires the
-live target K3s version, node readiness, SUC completion, control-plane health,
-and workload recovery before success or cleanup. A TLS-backed validating
-webhook is wired into operator startup and the Helm chart for SUC Plans, Jobs,
-and Pods; it verifies operation authorization, live cluster/Node UID,
-reservation, pinned SUC controller identity and image digest, and the exact
-privileged Job/Pod shape. The operator chart now lints with the opt-in boundary
-enabled and disabled. Local Kubernetes API-server envtest exercises allowed
-and denied admission, mutated resources, webhook failure/restart/certificate
-rotation, and unrelated workload scope; operator controller tests exercise
-restart observation, failed/missing Jobs, verified completion, and safe Plan
-cleanup. API, operator, agent, control-plane, and integrations Go test suites
-pass; focused API/operator race tests and vet pass. Candidate source base is
-`82359349bfec220643733dee65f88e59813434b6`; the operator and patched SUC
-images were built locally as amd64 OCI images, but neither image was deployed.
-K3s admission and mutation gates remain off by default. No full local K3s
-cluster, actual K3s version transition, real-host recovery, fresh Helm or
-Kustomize installation, independent multi-cluster operation, or formal
-qualification was performed. The dashboard/campaign flow does not yet expose
-a K3s campaign. This is executor implementation and local API-server evidence,
-not lifecycle qualification; K3s remains unsupported for mutation.
+K3s SUC executor and admission candidate — 2026-12-04 (partial
+UPG-01/UPG-04/UPG-05/UPG-06/UPG-14/UPG-24): source revision
+`215a1fcda2dc8a7e0fb27343475596ff70a48dae` in draft PR #14 adds the native
+single-node SUC execution reconciler, durable NodeMaintenance checkpoints,
+restart observation, ambiguous-result fencing, live version and recovery
+verification, owner-only cleanup, and a TLS-backed validating webhook for
+SUC Plans, Jobs, and Pods. A Rocky Linux 10.3 KVM VM now runs K3s
+`v1.37.2+k3s1`; the current-source operator image
+`localhost/kordex-dev/operator@sha256:8cc8842f8e4018323c8717095b983df4e8b4d8a486e765e25799a936031a4a3f`
+is deployed there with the webhook enabled and mutation disabled. The pinned
+SUC v0.20.2 controller (source commit
+`96eced818739186f46a0ce1e343fe0aed6d499c7`) was admitted by that webhook and
+reached Ready using image manifest digest
+`sha256:958ab323970750992e5f45e76cd04dfab089d405d54fd510805df212256af5a4`.
+Actual API-server requests admitted unrelated SUC Plan/Pod resources and
+denied an unauthorized Plan, an unowned privileged Job, and an orphan Pod.
+With the operator scaled to zero, the API server rejected the controlled Plan
+because the webhook had no endpoints (`failurePolicy: Fail`); operator restart
+restored the webhook. Evidence is preserved in the private lab directory at
+`/home/cyanide/.local/state/kordex/engineering/2026-12-04/local-k3s-vm/`.
+
+The live SUC controller exposed an image-identity incompatibility: containerd
+reports the runtime image config digest (`sha256:117aa2b03eb165b3d0d602828041218b347b61557d3624dd89e5f9e6c1bb473f`) in Pod status, while the policy pins the OCI manifest digest. A local uncommitted fix adds signed policy schema v3 config-digest binding and exact runtime digest checks; protocol, admission, controller, and store tests pass. This fix has not yet been rebuilt or redeployed. K3s admission and mutation gates remain disabled by default. No native K3s version transition, worker upgrade, campaign through the hub, workload availability measurement, or host recovery was performed. The dashboard/campaign flow does not yet expose K3s. This is partial executor and local API-server evidence, not lifecycle qualification; K3s mutation remains unsupported.
 
 M3 qualification controller increment — 2026-11-22 (partial UPG-09/UPG-18/UPG-25):
 `scripts/m3_qualification.py` now composes explicit local/customer stages and

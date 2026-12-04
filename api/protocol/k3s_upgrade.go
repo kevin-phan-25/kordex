@@ -168,7 +168,7 @@ func ValidateK3sUpgradeCheckpointAdvance(previous, next K3sUpgradeCheckpoint) er
 // K3s SUC Plan. The signed operation separately binds the observed node role,
 // source version, target version, and control-plane versions.
 type K3sUpgradePolicy struct {
-	// +kubebuilder:validation:Enum=1;2
+	// +kubebuilder:validation:Enum=1;2;3
 	SchemaVersion int `json:"schemaVersion"`
 	// +kubebuilder:validation:Pattern="^v[0-9]+\\.[0-9]+\\.[0-9]+\\+k3s[0-9]+$"
 	TargetVersion string `json:"targetVersion"`
@@ -181,8 +181,14 @@ type K3sUpgradePolicy struct {
 	// +kubebuilder:validation:Pattern="^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
 	SUCControllerUID string `json:"sucControllerUid"`
 	// +kubebuilder:validation:Pattern="^sha256:[a-f0-9]{64}$"
-	SUCControllerImageDigest string        `json:"sucControllerImageDigest"`
-	Timeout                  time.Duration `json:"timeout"`
+	SUCControllerImageDigest string `json:"sucControllerImageDigest"`
+	// SUCControllerConfigDigest pins the image configuration object reported by
+	// container runtimes that expose the config digest rather than the manifest
+	// digest in Pod status. It is mandatory for schema version 3 and remains
+	// separately signed with the local policy digest.
+	// +kubebuilder:validation:Pattern="^sha256:[a-f0-9]{64}$"
+	SUCControllerConfigDigest string        `json:"sucControllerConfigDigest,omitempty"`
+	Timeout                   time.Duration `json:"timeout"`
 }
 
 // K3sUpgradeTransition is copied into and signed with each one-node permit.
@@ -192,7 +198,7 @@ var k3sControllerDigest = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 var k3sControllerUID = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$`)
 
 func (p K3sUpgradePolicy) Validate() error {
-	if (p.SchemaVersion != 1 && p.SchemaVersion != 2) || p.TargetVersion == "" || len(p.TargetVersion) > 64 || p.Timeout < time.Minute || p.Timeout > 2*time.Hour {
+	if (p.SchemaVersion != 1 && p.SchemaVersion != 2 && p.SchemaVersion != 3) || p.TargetVersion == "" || len(p.TargetVersion) > 64 || p.Timeout < time.Minute || p.Timeout > 2*time.Hour {
 		return errors.New("invalid K3s upgrade policy bounds")
 	}
 	if p.SchemaVersion == 1 {
@@ -205,6 +211,9 @@ func (p K3sUpgradePolicy) Validate() error {
 	if len(validation.IsDNS1123Label(p.SUCNamespace)) != 0 || len(validation.IsDNS1123Subdomain(p.SUCControllerName)) != 0 ||
 		!k3sControllerUID.MatchString(p.SUCControllerUID) || !k3sControllerDigest.MatchString(p.SUCControllerImageDigest) {
 		return errors.New("K3s SUC controller identity and immutable image digest are required")
+	}
+	if p.SUCControllerConfigDigest != "" && !k3sControllerDigest.MatchString(p.SUCControllerConfigDigest) || p.SchemaVersion == 3 && p.SUCControllerConfigDigest == "" {
+		return errors.New("K3s schema version 3 requires the pinned SUC controller image config digest")
 	}
 	return nil
 }

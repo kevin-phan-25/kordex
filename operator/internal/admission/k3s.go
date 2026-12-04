@@ -852,7 +852,7 @@ func (b *K3sBoundary) verifyController(ctx context.Context, policy *protocol.K3s
 			return errors.New("running SUC controller Pod container status is incomplete")
 		}
 		status := pod.Status.ContainerStatuses[0]
-		if status.Name != controller.Name || !status.Ready || !strings.Contains(status.ImageID, policy.SUCControllerImageDigest) {
+		if status.Name != controller.Name || !status.Ready || !k3sControllerImageIDMatches(status.ImageID, policy.SUCControllerImageDigest, policy.SUCControllerConfigDigest) {
 			return errors.New("running SUC controller image identity differs from the approved digest")
 		}
 		verifiedContainers++
@@ -861,6 +861,31 @@ func (b *K3sBoundary) verifyController(ctx context.Context, policy *protocol.K3s
 		return errors.New("exactly one ready SUC controller Pod is required")
 	}
 	return nil
+}
+
+// k3sControllerImageIDMatches accepts only the exact pinned OCI manifest
+// digest or, for runtimes such as containerd that report the config object in
+// Pod status, the config digest that schema version 3 binds into the signed
+// local K3s policy. A config digest without its policy-bound manifest digest
+// is not accepted as a replacement identity.
+func k3sControllerImageIDMatches(imageID, manifestDigest, configDigest string) bool {
+	if imageID == "" || !validControllerDigest(manifestDigest) {
+		return false
+	}
+	observed := ""
+	if at := strings.LastIndex(imageID, "@"); at >= 0 {
+		observed = imageID[at+1:]
+	} else if marker := strings.LastIndex(imageID, "://"); marker >= 0 {
+		observed = imageID[marker+3:]
+	}
+	if observed == manifestDigest {
+		return true
+	}
+	return validControllerDigest(configDigest) && observed == configDigest
+}
+
+func validControllerDigest(digest string) bool {
+	return strings.HasPrefix(digest, "sha256:") && protocol.ValidSHA256Digest(strings.TrimPrefix(digest, "sha256:"))
 }
 
 func (b *K3sBoundary) verifyExecutionServiceAccount(ctx context.Context, namespace, name string) error {

@@ -676,6 +676,7 @@ func setupValidK3sAdmissionOperation(t *testing.T, ctx context.Context, cfg *res
 	serverVersion := "v1.36.7+k3s1"
 	sourceVersion := "v1.36.6+k3s1"
 	controllerDigest := "sha256:" + strings.Repeat("b", 64)
+	controllerConfigDigest := "sha256:" + strings.Repeat("c", 64)
 	imageDigest := strings.Repeat("a", 64)
 	controllerImage := "rancher/system-upgrade-controller:v0.20.2@" + controllerDigest
 	controllerLabels := map[string]string{"app.kubernetes.io/name": "system-upgrade-controller", "upgrade.cattle.io/controller": "system-upgrade-controller"}
@@ -721,7 +722,10 @@ func setupValidK3sAdmissionOperation(t *testing.T, ctx context.Context, cfg *res
 		t.Fatalf("API server admitted an SUC controller Pod with an attacker-controlled projected volume: %v", err)
 	}
 	controllerPod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
-	controllerPod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "system-upgrade-controller", Ready: true, ImageID: "docker-pullable://rancher/system-upgrade-controller@" + controllerDigest}}
+	// containerd reports the image config digest in ImageID. Exercise that
+	// actual runtime form through the API-server webhook rather than only
+	// testing the digest matcher in isolation.
+	controllerPod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "system-upgrade-controller", Ready: true, ImageID: "containerd://" + controllerConfigDigest}}
 	if err := c.Status().Update(ctx, controllerPod); err != nil {
 		t.Fatal(err)
 	}
@@ -748,10 +752,11 @@ func setupValidK3sAdmissionOperation(t *testing.T, ctx context.Context, cfg *res
 	policy := &operations.MaintenancePolicy{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "kordex-system", Name: "k3s-policy"},
 		Spec: operations.MaintenancePolicySpec{NodeSelector: metav1.LabelSelector{MatchLabels: map[string]string{lifecycle.K3sUpgradeOperationLabel: operationID}}, AllowedActions: []string{protocol.UpgradeK3s}, K3sUpgrade: &protocol.K3sUpgradePolicy{
-			SchemaVersion: 2, TargetVersion: serverVersion,
+			SchemaVersion: 3, TargetVersion: serverVersion,
 			UpstreamImage: "ghcr.io/k3s-io/k3s-upgrade:v1.36.7-k3s1@sha256:" + imageDigest,
 			UpgradeImage:  "ghcr.io/k3s-io/k3s-upgrade:v1.36.7-k3s1@sha256:" + imageDigest,
-			SUCNamespace:  "system-upgrade", SUCControllerName: deployment.Name, SUCControllerUID: string(deployment.UID), SUCControllerImageDigest: controllerDigest, Timeout: 30 * time.Minute,
+			SUCNamespace:  "system-upgrade", SUCControllerName: deployment.Name, SUCControllerUID: string(deployment.UID),
+			SUCControllerImageDigest: controllerDigest, SUCControllerConfigDigest: controllerConfigDigest, Timeout: 30 * time.Minute,
 		}},
 	}
 	if err := c.Create(ctx, policy); err != nil {

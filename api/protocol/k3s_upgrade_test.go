@@ -12,12 +12,13 @@ import (
 
 func validK3sUpgradePolicy() K3sUpgradePolicy {
 	return K3sUpgradePolicy{
-		SchemaVersion: 2, TargetVersion: "v1.36.7+k3s1",
+		SchemaVersion: 3, TargetVersion: "v1.36.7+k3s1",
 		UpstreamImage: "ghcr.io/k3s-io/k3s-upgrade:v1.36.7-k3s1@sha256:" + strings.Repeat("a", 64),
 		UpgradeImage:  "ghcr.io/k3s-io/k3s-upgrade:v1.36.7-k3s1@sha256:" + strings.Repeat("a", 64),
 		SUCNamespace:  "system-upgrade", SUCControllerName: "system-upgrade-controller",
-		SUCControllerUID:         "11111111-1111-4111-8111-111111111111",
-		SUCControllerImageDigest: "sha256:" + strings.Repeat("b", 64), Timeout: 30 * time.Minute,
+		SUCControllerUID:          "11111111-1111-4111-8111-111111111111",
+		SUCControllerImageDigest:  "sha256:" + strings.Repeat("b", 64),
+		SUCControllerConfigDigest: "sha256:" + strings.Repeat("c", 64), Timeout: 30 * time.Minute,
 	}
 }
 
@@ -54,6 +55,12 @@ func TestK3sUpgradePolicyDigestBindsImmutableExecutionInputs(t *testing.T) {
 	if err != nil || changedDigest == digest {
 		t.Fatalf("SUC controller identity was not bound by plan digest: digest=%q err=%v", changedDigest, err)
 	}
+	changed = policy
+	changed.SUCControllerConfigDigest = "sha256:" + strings.Repeat("d", 64)
+	changedDigest, err = changed.Digest()
+	if err != nil || changedDigest == digest {
+		t.Fatalf("SUC runtime config digest was not bound by plan digest: digest=%q err=%v", changedDigest, err)
+	}
 	for name, mutate := range map[string]func(*K3sUpgradePolicy){
 		"mutable image": func(p *K3sUpgradePolicy) { p.UpgradeImage = "ghcr.io/k3s-io/k3s-upgrade:latest" },
 		"mirror digest substitution": func(p *K3sUpgradePolicy) {
@@ -63,9 +70,10 @@ func TestK3sUpgradePolicyDigestBindsImmutableExecutionInputs(t *testing.T) {
 		"wrong target image": func(p *K3sUpgradePolicy) {
 			p.UpgradeImage = "ghcr.io/k3s-io/k3s-upgrade:v1.36.6-k3s1@sha256:" + strings.Repeat("a", 64)
 		},
-		"missing controller uid":    func(p *K3sUpgradePolicy) { p.SUCControllerUID = "" },
-		"missing controller digest": func(p *K3sUpgradePolicy) { p.SUCControllerImageDigest = "latest" },
-		"unbounded timeout":         func(p *K3sUpgradePolicy) { p.Timeout = 3 * time.Hour },
+		"missing controller uid":         func(p *K3sUpgradePolicy) { p.SUCControllerUID = "" },
+		"missing controller digest":      func(p *K3sUpgradePolicy) { p.SUCControllerImageDigest = "latest" },
+		"schema 3 missing config digest": func(p *K3sUpgradePolicy) { p.SUCControllerConfigDigest = "" },
+		"unbounded timeout":              func(p *K3sUpgradePolicy) { p.Timeout = 3 * time.Hour },
 	} {
 		t.Run(name, func(t *testing.T) {
 			invalid := validK3sUpgradePolicy()
