@@ -56,6 +56,41 @@ are not connected to the persistent Kordex hub. Current-source replay-registry
 images are built, but a replay-registry service is not deployed in this profile.
 No historical audit data was touched. UPG-12 and UPG-18 remain incomplete.
 
+Replay-registry shared-witness compatibility and live local runtime — 2026-12-04
+(partial UPG-12/UPG-18): a separately isolated current-source replay-registry
+and `kordex-recovery-witness` profile exposed a protocol integration defect:
+the shared witness validated only trust-state recovery events, while the replay
+registry sent its distinct signed checkpoint event through the same witness
+protocol. The witness now accepts the two explicitly versioned canonical event
+formats, checks the authority signature and payload digest, enforces event to
+checkpoint identity binding, validates replay genesis and operation structure,
+and rejects unknown event protocols. Its durable history verifier uses the
+same checks. A regression test covers a signed replay event and rejection of
+an unknown signed format.
+
+`go test ./...`, `go test -race ./internal/truststate ./internal/recoverywitness
+./internal/replayregistry`, and `go vet ./...` passed. The current working-tree
+recovery-witness and replay-registry binaries were then run as loopback-only
+services with mTLS, bearer authentication for the registry, separate
+PostgreSQL 17 clusters, a root-signed development witness binding, and distinct
+registry, checkpoint-authority, and witness keys. The replay-registry
+conformance harness passed all nine checks, including 12-way concurrent
+reservation and acceptance, process restart durability, lost acknowledgements,
+idempotent retry, and modified evidence rejection. It passed in a fresh
+conformance namespace after a cold stop/start of the witness PostgreSQL
+container. Both final database archives passed `pg_restore --list`; the two
+database system identifiers differ. Runtime binary digests, conformance
+results, database archive digests, and sanitized readiness evidence are stored
+under the owner-only `execution/evidence/replay-witness-runtime-20261204/`.
+
+This is isolated local development evidence only. The root, private keys, both
+PostgreSQL clusters, and services remain under one workstation administrator;
+the witness is not independently operated, the profile is not connected to the
+persistent hub, and these runs do not establish non-rollback protection or
+formal qualification. The conformance result intentionally reports
+`qualificationAccepted: false`. No historical audit data or K3s resources
+were changed. UPG-12 and UPG-18 remain incomplete.
+
 This does not connect the witness to the persistent local hub's trust-state,
 recovery-signer, or replay-registry processes. The witness, key material, and
 database remain under the same local owner and host administration; PostgreSQL

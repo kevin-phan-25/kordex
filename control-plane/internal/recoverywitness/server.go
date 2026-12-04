@@ -333,23 +333,14 @@ FROM kordex_recovery_witness_events WHERE customer_id=$1 AND namespace=$2 ORDER 
 		if err := rows.Scan(&seq, &digest, &previousDigest, &operationID, &operationSHA, &payload, &signature); err != nil {
 			return err
 		}
-		parsed, err := truststate.ParseStrictJSON(payload)
-		if err != nil {
-			return fmt.Errorf("witness history event %d has invalid JSON: %w", expected, err)
+		checkpoint := truststate.WitnessCheckpoint{
+			WitnessID: s.cfg.WitnessID, AuthorityID: s.cfg.AuthorityID,
+			AuthorityKeyFingerprint: s.authorityFP, CustomerID: head.CustomerID, Namespace: head.Namespace,
+			Sequence: seq, Digest: digest, PreviousDigest: previousDigest,
+			OperationID: operationID, OperationSHA256: operationSHA,
 		}
-		canonical, err := truststate.CanonicalJSON(parsed)
-		if err != nil || !equalBytes(canonical, payload) {
-			return fmt.Errorf("witness history event %d is not canonical", expected)
-		}
-		var event truststate.RecoveryEvent
-		if err := json.Unmarshal(payload, &event); err != nil {
-			return fmt.Errorf("witness history event %d is malformed", expected)
-		}
-		if seq != expected || event.Sequence != seq || event.AuthorityID != s.cfg.AuthorityID ||
-			event.AuthorityKeyFingerprint != s.authorityFP || event.CustomerID != head.CustomerID ||
-			event.Namespace != head.Namespace || event.PreviousDigest != previous || previousDigest != previous ||
-			truststate.SHA256Hex(payload) != digest || event.OperationID != operationID ||
-			event.OperationSHA256 != operationSHA || !ed25519.Verify(s.cfg.AuthorityKey, payload, signature) {
+		if seq != expected || previousDigest != previous || truststate.SHA256Hex(payload) != digest ||
+			truststate.VerifyWitnessCheckpointPayload(payload, signature, s.cfg.AuthorityKey, checkpoint) != nil {
 			return fmt.Errorf("witness history chain is invalid at sequence %d", expected)
 		}
 		expected++

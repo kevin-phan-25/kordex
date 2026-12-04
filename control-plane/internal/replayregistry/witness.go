@@ -28,7 +28,7 @@ import (
 const (
 	RecoveryWitnessProtocol         = "kordex-recovery-witness-v1"
 	RecoveryWitnessBindingProtocol  = "kordex-recovery-witness-binding-v1"
-	ReplayCheckpointProtocolVersion = "kordex-replay-recovery-authority-v1"
+	ReplayCheckpointProtocolVersion = truststate.ReplayWitnessCheckpointProtocolVersion
 	EmptyDigest                     = truststate.EmptyDigest
 	maxWitnessResponseBytes         = 64 * 1024
 )

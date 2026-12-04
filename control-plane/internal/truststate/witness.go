@@ -1,6 +1,7 @@
 package truststate
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -428,14 +429,127 @@ func VerifyWitnessAdvanceRequest(request WitnessAdvanceRequest, key ed25519.Publ
 	if err != nil || len(checkpointSignature) != ed25519.SignatureSize || !ed25519.Verify(key, payload, checkpointSignature) {
 		return errors.New("witness advance checkpoint signature is invalid")
 	}
-	var event RecoveryEvent
-	if err := jsonUnmarshalStrictRecovery(payload, &event); err != nil {
-		return err
+	return VerifyWitnessCheckpointPayload(payload, checkpointSignature, key, checkpoint)
+}
+
+// VerifyWitnessCheckpointPayload validates a canonical signed checkpoint event
+// carried by the shared recovery-witness protocol. The witness protocol is
+// shared by trust-state recovery and the replay registry, whose signed event
+// schemas have separate protocol versions. Unknown formats fail closed.
+func VerifyWitnessCheckpointPayload(payload, signature []byte, key ed25519.PublicKey, checkpoint WitnessCheckpoint) error {
+	fingerprint, fpErr := SPKIFingerprint(key)
+	if len(key) != ed25519.PublicKeySize || fpErr != nil || fingerprint != checkpoint.AuthorityKeyFingerprint ||
+		!sha256Re.MatchString(checkpoint.Digest) || SHA256Hex(payload) != checkpoint.Digest ||
+		len(signature) != ed25519.SignatureSize || !ed25519.Verify(key, payload, signature) {
+		return errors.New("witness checkpoint event signature or digest is invalid")
 	}
-	if event.ProtocolVersion != recoveryProtocolVersion || event.AuthorityID != checkpoint.AuthorityID || event.AuthorityKeyFingerprint != checkpoint.AuthorityKeyFingerprint ||
-		event.CustomerID != checkpoint.CustomerID || event.Namespace != checkpoint.Namespace || event.Sequence != checkpoint.Sequence || event.PreviousDigest != checkpoint.PreviousDigest ||
-		event.OperationID != checkpoint.OperationID || event.OperationSHA256 != checkpoint.OperationSHA256 {
-		return errors.New("witness advance checkpoint does not bind the signed recovery event")
+	value, err := ParseStrictJSON(payload)
+	if err != nil {
+		return fmt.Errorf("parse witness checkpoint event: %w", err)
+	}
+	canonical, err := CanonicalJSON(value)
+	if err != nil || !bytes.Equal(canonical, payload) {
+		return errors.New("witness checkpoint event is not canonical JSON")
+	}
+	var version struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	if err := json.Unmarshal(payload, &version); err != nil {
+		return errors.New("witness checkpoint event protocol is malformed")
+	}
+	switch version.ProtocolVersion {
+	case recoveryProtocolVersion:
+		var event RecoveryEvent
+		if err := jsonUnmarshalStrictRecovery(payload, &event); err != nil {
+			return err
+		}
+		if event.AuthorityID != checkpoint.AuthorityID || event.AuthorityKeyFingerprint != checkpoint.AuthorityKeyFingerprint ||
+			event.CustomerID != checkpoint.CustomerID || event.Namespace != checkpoint.Namespace || event.Sequence != checkpoint.Sequence || event.PreviousDigest != checkpoint.PreviousDigest ||
+			event.OperationID != checkpoint.OperationID || event.OperationSHA256 != checkpoint.OperationSHA256 {
+			return errors.New("witness checkpoint does not bind the signed trust-state recovery event")
+		}
+		return nil
+	case ReplayWitnessCheckpointProtocolVersion:
+		var event replayWitnessCheckpointEvent
+		if err := json.Unmarshal(payload, &event); err != nil {
+			return fmt.Errorf("decode replay witness checkpoint event: %w", err)
+		}
+		reencoded, err := CanonicalJSON(event)
+		if err != nil || !bytes.Equal(reencoded, payload) {
+			return errors.New("replay witness checkpoint event has missing or unknown fields")
+		}
+		if event.AuthorityID != checkpoint.AuthorityID || event.AuthorityKeyFingerprint != checkpoint.AuthorityKeyFingerprint ||
+			event.CustomerID != checkpoint.CustomerID || event.Namespace != checkpoint.Namespace || event.Sequence != checkpoint.Sequence || event.PreviousDigest != checkpoint.PreviousDigest ||
+			event.OperationID != checkpoint.OperationID || event.OperationSHA256 != checkpoint.OperationSHA256 {
+			return errors.New("witness checkpoint does not bind the signed replay event")
+		}
+		if err := validateReplayWitnessCheckpointEvent(event); err != nil {
+			return err
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported witness checkpoint event protocol %q", version.ProtocolVersion)
+	}
+}
+
+// ReplayWitnessCheckpointProtocolVersion identifies the replay-registry event
+// format accepted by the shared recovery-witness protocol.
+const ReplayWitnessCheckpointProtocolVersion = "kordex-replay-recovery-authority-v1"
+
+// replayWitnessCheckpointEvent mirrors the replay-registry's canonical event
+// wire shape. Keeping this small verifier-side type avoids an import cycle
+// between the common trust-state contract and replayregistry.
+type replayWitnessCheckpointEvent struct {
+	ProtocolVersion          string `json:"protocolVersion"`
+	AuthorityID              string `json:"authorityId"`
+	AuthorityKeyFingerprint  string `json:"authorityKeyFingerprint"`
+	CustomerID               string `json:"customerId"`
+	Namespace                string `json:"namespace"`
+	Sequence                 int64  `json:"sequence"`
+	PreviousDigest           string `json:"previousDigest"`
+	OperationID              string `json:"operationId"`
+	OperationSHA256          string `json:"operationSha256"`
+	Action                   string `json:"action"`
+	RunID                    string `json:"runId"`
+	RunNonce                 string `json:"runNonce"`
+	RegistrySequence         int64  `json:"registrySequence"`
+	ManifestSHA256           string `json:"manifestSha256"`
+	ReviewSHA256             string `json:"reviewSha256"`
+	TrustConfigurationSHA256 string `json:"trustConfigurationSha256"`
+	CanonicalMatrixSHA256    string `json:"canonicalMatrixSha256"`
+	ReservationSHA256        string `json:"reservationSha256"`
+	DecidedAt                string `json:"decidedAt"`
+}
+
+func validateReplayWitnessCheckpointEvent(event replayWitnessCheckpointEvent) error {
+	if event.ProtocolVersion != ReplayWitnessCheckpointProtocolVersion || !identityRe.MatchString(event.AuthorityID) ||
+		!sha256Re.MatchString(event.AuthorityKeyFingerprint) || !identityRe.MatchString(event.CustomerID) || !identityRe.MatchString(event.Namespace) ||
+		!sha256Re.MatchString(event.PreviousDigest) || !sha256Re.MatchString(event.OperationSHA256) {
+		return errors.New("replay witness checkpoint identity or digest is malformed")
+	}
+	decidedAt, err := time.Parse(time.RFC3339Nano, event.DecidedAt)
+	if err != nil || decidedAt.IsZero() {
+		return errors.New("replay witness checkpoint decision time is malformed")
+	}
+	if event.Sequence == 0 {
+		if event.Action != "genesis" || event.OperationID != "" || event.OperationSHA256 != EmptyDigest || event.PreviousDigest != EmptyDigest ||
+			event.RunID != "" || event.RunNonce != EmptyDigest || event.RegistrySequence != 0 || event.ManifestSHA256 != EmptyDigest ||
+			event.ReviewSHA256 != EmptyDigest || event.TrustConfigurationSHA256 != EmptyDigest ||
+			event.CanonicalMatrixSHA256 != EmptyDigest || event.ReservationSHA256 != EmptyDigest {
+			return errors.New("replay witness genesis checkpoint is malformed")
+		}
+		return nil
+	}
+	if event.Sequence < 1 || (event.Action != "reserve-run" && event.Action != "accept-run") ||
+		!identityRe.MatchString(event.OperationID) || !identityRe.MatchString(event.RunID) ||
+		!sha256Re.MatchString(event.RunNonce) || event.RegistrySequence < 1 ||
+		!sha256Re.MatchString(event.TrustConfigurationSHA256) || !sha256Re.MatchString(event.CanonicalMatrixSHA256) {
+		return errors.New("replay witness operation checkpoint is malformed")
+	}
+	for _, digest := range []string{event.ManifestSHA256, event.ReviewSHA256, event.ReservationSHA256} {
+		if !sha256Re.MatchString(digest) {
+			return errors.New("replay witness operation checkpoint contains a malformed digest")
+		}
 	}
 	return nil
 }
