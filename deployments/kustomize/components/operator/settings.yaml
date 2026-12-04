@@ -15,3 +15,7 @@ data:
   etcdEndpoints: ""
   rookMetricsCAFile: ""
   otelExporterOtlpEndpoint: ""
+  k3sAdmissionEnabled: "false"
+  k3sExecutorEnabled: "false"
+  k3sSUCNamespace: system-upgrade
+  k3sJobControllerPrincipal: system:kube-controller-manager

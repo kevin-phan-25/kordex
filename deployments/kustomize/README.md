@@ -239,3 +239,82 @@ gates disabled until their respective qualification evidence is recorded.
 Edit the API types under `api/operations`, then run `make generate`. That
 updates the controller-gen CRDs in `operator/config/crd`, the Helm CRD copies,
 and this Kustomize base. CI checks that all generated copies are current.
+
+## Optional fail-closed K3s SUC admission
+
+The optional `components/operator-k3s-admission` component installs the
+API-server validating webhook for SUC Plans, Jobs, and Pods. It is separate
+from the default operator component. Adding it enables admission enforcement
+but leaves `k3sExecutorEnabled: "false"`; this does not authorize K3s
+mutation.
+
+Before applying it, install the pinned SUC controller and its CRD in the
+dedicated `system-upgrade` namespace. Issue a serving certificate for
+`kordex-operator-admission.kordex-system.svc` and create the referenced Secret
+outside Git:
+
+```sh
+kubectl -n kordex-system create secret tls kordex-operator-admission \
+  --cert=admission.crt --key=admission.key
+```
+
+Add the component to a self-managed overlay and supply the base64-encoded CA
+certificate in a ValidatingWebhookConfiguration patch. Also patch the
+admission NetworkPolicy with the actual API-server source address or pod
+selector for that Kubernetes distribution. The component's base policy has an
+empty ingress list, so it fails closed until that source is explicitly
+configured. Do not allow general cluster-pod ingress to the AdmissionReview
+endpoint.
+
+```yaml
+# k3s-admission-ca.patch.yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: kordex-operator-k3s
+webhooks:
+  - name: plans.k3s-admission.kordex.io
+    clientConfig:
+      caBundle: BASE64_ENCODED_CA_CERTIFICATE
+  - name: jobs.k3s-admission.kordex.io
+    clientConfig:
+      caBundle: BASE64_ENCODED_CA_CERTIFICATE
+  - name: pods.k3s-admission.kordex.io
+    clientConfig:
+      caBundle: BASE64_ENCODED_CA_CERTIFICATE
+```
+
+```yaml
+# k3s-admission-networkpolicy.patch.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kordex-operator-admission-ingress
+  namespace: kordex-system
+spec:
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: API_SERVER_SOURCE_CIDR
+      ports:
+        - protocol: TCP
+          port: 9443
+```
+
+```yaml
+# Merge these entries into the overlay Kustomization, retaining its existing
+# components and patch entries.
+components:
+  - ../../components/operator-k3s-admission
+patches:
+  - path: k3s-admission-ca.patch.yaml
+  - path: k3s-admission-networkpolicy.patch.yaml
+```
+
+The Secret must exist before the operator rollout. Keep admission TLS private
+key material and cluster-specific API-server network details out of Git.
+Kubernetes API-server admission is fail closed (`failurePolicy: Fail`) for the
+dedicated SUC namespace. Keep the native executor disabled until its topology,
+recovery, and real-host qualification requirements have passed. The current
+K3s execution limitations are tracked in
+[`production-upgrade-requirements.md`](../../docs/production-upgrade-requirements.md).

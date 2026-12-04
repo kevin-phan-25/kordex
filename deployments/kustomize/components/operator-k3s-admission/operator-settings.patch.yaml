@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kordex-operator-settings
+  namespace: kordex-system
+data:
+  k3sAdmissionEnabled: "true"
+  k3sExecutorEnabled: "false"

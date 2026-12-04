@@ -1828,3 +1828,14 @@ checksums are preserved owner-only at
 The historical audit chain remains unverified from event 11 and has not been
 modified. This deployment verifies the preview safety fix; it does not qualify
 K3s mutation or formal M3 acceptance.
+
+K3s admission Kustomize packaging — 2026-12-04 (partial UPG-06/UPG-24): the
+optional `components/operator-k3s-admission` component now packages the
+API-server webhook, fail-closed namespace-scoped resource rules, TLS Secret
+mount, operation RBAC, and an ingress NetworkPolicy. Its component enables
+admission but leaves the native executor explicitly disabled. A rendering
+regression test verified the CA bundle patch, API-server ingress patch,
+`failurePolicy: Fail`, operator settings, and executor-off default. No fresh
+Kustomize cluster installation or SUC mutation was performed; certificate
+issuance and API-server source allowlisting remain cluster-specific operator
+configuration. The current GCP lab was stopped after read-only verification.
