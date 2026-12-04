@@ -930,6 +930,16 @@ Acceptance: independent security review, reproducible release, VM and cluster dr
 | UPG-24 | Post-upgrade verification packs | Upgrade 2/5 |
 | UPG-25 | Offline package artifact digest binding, transfer, and staging | Upgrade 1 |
 
+K3s version-transition preflight increment — 2026-12-04 (partial UPG-02/UPG-06/UPG-14):
+`api/lifecycle.ValidateK3sUpgradeTransition` validates exact K3s release syntax,
+forward-only same/next-minor transitions, observed control-plane skew, server
+membership, and the requirement that every server reach the target before
+agents advance. `go test ./api/lifecycle -count=1` passes the focused positive
+and negative cases. This is a pure validation helper only: no signed K3s
+campaign action, artifact verification, SUC Plan adapter, execution,
+checkpoint/recovery path, or real cluster upgrade is implemented by this
+increment; K3s mutation remains unsupported.
+
 ## Compatibility and release rules
 
 Signed action payloads, campaign snapshots, CRD fields, and local journals require explicit schema versions. Adding a new action must not make existing `ValidateOnly` or `DrainAndVerify` permits mean something different. Control plane and operator must reject an unknown action until both advertise support. A migration or conversion strategy is required before changing a released persisted format.
