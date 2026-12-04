@@ -1014,9 +1014,10 @@ downward-API field-reference API version, which Kubernetes defines as v1; the
 guard accepts that source form and its explicit v1 default while rejecting
 other versions. A local generator probe using the pinned SUC v0.20.2 source and
 zero retries produced a Job accepted by the guard. This establishes source
-compatibility only, not live API-server admission or cluster execution. A live
-override must be checked against the admitted execution profile rather than
-silently accepted.
+compatibility only; the generated Job is retained as a regression fixture at
+`api/lifecycle/testdata/suc-v0.20.2-k3s-upgrade-job.json`, not live API-server
+admission or cluster execution. A live override must be checked against the
+admitted execution profile rather than silently accepted.
 `go test ./api/... ./control-plane/... ./agent/... ./operator/... ./integrations/... -count=1`,
 `go vet ./api/... ./control-plane/... ./agent/... ./operator/... ./integrations/...`,
 `make envtest`, and `make test` pass; the broad suite reports environment-based
