@@ -22,9 +22,9 @@ type CapabilityPublisher struct {
 	NodeMaintenance    bool
 	HostUpgrades       bool
 	GKENodePoolUpgrade bool
-	// K3sUpgrade remains false until the SUC lifecycle adapter has been wired
-	// with controller identity, Job-boundary validation, durable checkpoints,
-	// and restart-safe observation.
+	// K3sUpgrade is published only when the native executor and API-server
+	// admission boundary are both explicitly enabled. Both gates default off;
+	// each operation still has to pass live topology and workload safety.
 	K3sUpgrade bool
 	Logger     *slog.Logger
 }

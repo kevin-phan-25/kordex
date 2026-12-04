@@ -68,6 +68,33 @@ worker cannot qualify K3s maintenance; no native K3s mutation, workload-bearing
 worker upgrade, application availability measurement, or host recovery was
 performed. K3s mutation remains unsupported and disabled by default.
 
+GCP API-server admission follow-up — 2026-12-04 (partial
+UPG-01/UPG-04/UPG-14/UPG-24): a server-side dry-run against the actual managed
+K3s API server exposed that an unowned SUC Plan in the dedicated
+`system-upgrade` namespace was admitted by source revision `5d1b79e0`. No
+object was persisted. The admission boundary was changed to deny every Plan
+without a live Kordex operation binding in that dedicated namespace; unrelated
+Pods and unprivileged Jobs remain admissible. Operator revision
+`7cae4e1ca1706998ee0accb9f1787ef9f5e3de87` was deployed and the live API server
+then admitted unrelated Pods/Jobs and denied an unowned Plan, a privileged
+unowned SUC Job, and a privileged unowned Pod. Scaling the webhook service to
+zero caused a controlled Plan request to fail closed; the operator was
+restarted and its endpoint returned. All requests used API-server dry-run and
+left no SUC Plan or Job. Checksummed owner-only evidence is in
+`~/.local/state/kordex/engineering/2026-12-04/execution/gcp-current-source-deploy/evidence/api-server-admission-7cae4e1/`.
+
+The current GCP lab was inspected through IAP: one K3s `v1.36.6+k3s1`
+single-server cluster with two workers is connected to the hub; K3s execution
+capability is still false. The operator gate is still off. The server uses the
+single-control-plane topology for which this operator has no verified quorum
+adapter, so server-first execution must remain blocked. No K3s Plan was
+submitted and no native version transition was attempted. A real
+authorization-code/PKCE login with the existing separate operator and approver
+test identities read the organization, cluster, node, workload, and policy
+APIs through the current hub; the identities and responses are preserved in
+the owner-only evidence store. This is application/API authentication and
+inventory evidence only, not a K3s lifecycle operation.
+
 GCP API-server admission deployment — 2026-12-04 (partial UPG-01/UPG-04/UPG-14):
 the current PR-head operator image
 (`sha256:df7c694c8dd10e48c26ac18b3737c08d40ec183b16bac4bd98d88c96682bc7e5`)
@@ -1750,3 +1777,25 @@ deployment, migration application, production authentication, backup restore,
 or customer audit result; UPG-12 and UPG-18 remain incomplete. No GCP, customer
 Kubernetes, database, or host operation occurred, and no qualification row
 changed.
+
+GCP campaign-preview/local-safety regression — 2026-12-04 (partial UPG-01,
+UPG-04, UPG-14, UPG-16): a fresh OIDC `DrainAndVerify` preview selected the
+workload-bearing K3s worker and reported zero blockers, but the signed operation
+was independently rejected by the live operator with
+`LocalOrPersistentDataPresent` before any cordon or eviction. The operation was
+cancelled through the hub; the node remained Ready and schedulable. A continuous
+probe from the hub observed 92/92 HTTP 200 responses from each worker endpoint
+and 92/92 aggregate application-up samples from 18:16:10Z to 18:17:45Z. This
+was a real signed, independently approved drain attempt and local safety veto,
+not a K3s version upgrade. The mismatch was reproduced and fixed in campaign
+assessment: disruptive previews now require fresh, complete workload inventory,
+match node name and UID, and carry known spoke safety blockers into the preview
+and start snapshot. Regression coverage verifies that local-data evidence blocks
+the preview and a fresh clear snapshot removes the blocker. PostgreSQL-backed
+store and HTTP API suites passed; focused race tests and `go vet` passed. This
+source fix has not yet been deployed to the live hub. Owner-only raw campaign,
+operator result, and probe evidence are under
+`~/.local/state/kordex/engineering/2026-12-04/execution/evidence/gcp-k3s-campaign/workload-availability/`.
+The historical audit chain remains explicitly unverified from event 11, so these
+records are preserved as operational evidence and do not certify audit-chain
+integrity. No K3s Plan, SUC Job, or K3s version mutation occurred.
