@@ -113,3 +113,53 @@ func TestDashboardAuditExportFailsClosedWithoutKeyAndOnInvalidSnapshot(t *testin
 		t.Fatalf("mismatched tenant status=%d body=%s", response.Code, response.Body.String())
 	}
 }
+
+func TestDashboardAuditExportReportsFirstUnverifiableEventWithoutExportingRecords(t *testing.T) {
+	org := "80bd80f9-f097-4474-86f4-b80986fd5423"
+	_, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseTime := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	first, previous := chainedAuditEntry(t, 10, org, "campaign.created", baseTime, make([]byte, sha256.Size))
+	second, _ := chainedAuditEntry(t, 11, org, "campaign.approve", baseTime.Add(time.Minute), previous)
+	callerMetadata, err := json.Marshal(map[string]any{"stage": "approved", "approvalEpoch": 2, "snapshotDigest": "digest", "acknowledgedFailures": 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyEvent := auditchain.Event{ID: second.ID, OrganizationID: org, Actor: second.Actor, Action: second.Action, ResourceID: second.ResourceID,
+		RequestID: second.RequestID, OccurredAt: second.OccurredAt, Metadata: callerMetadata}
+	legacyHash, err := auditchain.Hash(previous, legacyEvent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second.Metadata = json.RawMessage(`{"stage": "approved", "approvalEpoch": 2, "snapshotDigest": "digest", "acknowledgedFailures": 0}`)
+	second.PreviousHash = hex.EncodeToString(previous)
+	second.EventHash = hex.EncodeToString(legacyHash)
+	repo := &auditExportRepo{fakeRepo: &fakeRepo{}, entries: []store.AuditEntry{first, second}}
+	h := NewWithOptions(repo, token, "Kordex", slog.New(slog.NewJSONHandler(io.Discard, nil)), Options{AllowBootstrap: true, AuditKey: private})
+	response := request(h, http.MethodGet, "/v1/organizations/"+org+"/audit/export", "", token)
+	if response.Code != http.StatusConflict {
+		t.Fatalf("unverifiable audit export status=%d body=%s", response.Code, response.Body.String())
+	}
+	var result struct {
+		Error               string `json:"error"`
+		FirstInvalidEventID int64  `json:"firstInvalidEventId"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Error != "audit_integrity_unverified" || result.FirstInvalidEventID != 11 {
+		t.Fatalf("unexpected integrity diagnostic: %+v", result)
+	}
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body) != 2 {
+		t.Fatalf("integrity failure returned record/export data: fields=%v", body)
+	}
+	if response.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("integrity diagnostic cache policy = %q", response.Header().Get("Cache-Control"))
+	}
+}
