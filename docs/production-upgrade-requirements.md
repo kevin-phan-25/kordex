@@ -4,6 +4,41 @@ This document tracks the production bar requested for Kordex as an infrastructur
 
 ## Qualification status — authoritative record
 
+Current-source recovery-witness service and isolated runtime check — 2026-12-04
+(partial UPG-12/UPG-18): the recovery-witness protocol now has a standalone
+PostgreSQL-backed HTTPS service in the current development branch, plus Helm
+and Kustomize deployment definitions. It verifies the root-signed witness
+binding at startup, pins the authority and witness keys, requires verified
+mTLS clients from an exact allowlist, restricts namespaces, validates signed
+canonical requests and events, serializes compare-and-swap updates, records
+consumed request IDs, verifies the complete event history on access, and
+protects event and request rows from ordinary update/delete operations. Its
+first SQL migration is embedded and checksum-recorded; changed or unknown
+migration history causes startup to fail closed.
+
+The development binary built from the current working candidate based on
+`cf510e766e5a09d893aebc2436c6a23ba434d9da` is running as a loopback-only user
+service against the existing dedicated development witness PostgreSQL
+container. A real mTLS `truststate.WitnessClient` appended and read signed
+checkpoints at sequences 0 and 1 across a witness-process restart, then at
+sequence 2 after restarting the PostgreSQL container. The exact integration
+test `TestPostgresWitnessHTTPProtocol` also passed under `-race` against that
+PostgreSQL service after restart. The runtime uses disposable development
+root, authority, witness, and TLS identities; its signed checkpoint events
+are synthetic test data. The live service and checksummed responses are
+preserved under the owner-controlled engineering state directory.
+
+This does not connect the witness to the persistent local hub's trust-state,
+recovery-signer, or replay-registry processes. The witness, key material, and
+database remain under the same local owner and host administration; PostgreSQL
+restore and host rollback can therefore restore the witness too. The runtime
+is not independently administered, production trust, non-rollback evidence,
+or qualification. The Helm chart passed `helm lint`, and the Kustomize
+trust-state-plus-witness composition rendered with the local Kubernetes
+Kustomize renderer. No fresh Kubernetes installation of this component was
+performed. UPG-12 and UPG-18 remain incomplete; historical audit records
+remain unmodified and unverified from event 11.
+
 Application-level restore and audit-integrity disclosure — 2026-12-04
 (partial UPG-18): a private pre-deployment PostgreSQL backup was restored into
 an isolated database, then migrations 015–017 were applied by current source

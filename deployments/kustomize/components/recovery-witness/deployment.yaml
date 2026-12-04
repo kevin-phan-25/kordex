@@ -1,0 +1,136 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kordex-recovery-witness
+  labels:
+    app.kubernetes.io/name: kordex-recovery-witness
+    app.kubernetes.io/component: recovery-witness
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kordex-recovery-witness
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kordex-recovery-witness
+        app.kubernetes.io/component: recovery-witness
+    spec:
+      serviceAccountName: kordex-recovery-witness
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: recovery-witness
+          image: kordex/trust-state@sha256:REPLACE_WITH_PINNED_DIGEST
+          imagePullPolicy: IfNotPresent
+          command: ["/kordex-recovery-witness"]
+          args:
+            - "--listen=:8446"
+            - "--probe-listen=:8081"
+            - "--database-url-file=/var/run/kordex-recovery-witness/database/database-url"
+            - "--witness-id=REPLACE_WITH_ROOT_AUTHORIZED_WITNESS_ID"
+            - "--customer-id=REPLACE_WITH_CUSTOMER_ID"
+            - "--authority-id=REPLACE_WITH_RECOVERY_AUTHORITY_ID"
+            - "--allowed-namespaces=kordex-prod-trust"
+            - "--allowed-client-subjects-json=[\"REPLACE_WITH_EXACT_RECOVERY_AUTHORITY_CLIENT_SUBJECT\"]"
+            - "--endpoint=https://kordex-recovery-witness:8446"
+            - "--authority-public-key-file=/var/run/kordex-recovery-witness/authority/authority.pub.pem"
+            - "--witness-private-key-file=/var/run/kordex-recovery-witness/key/witness.key.pem"
+            - "--production-root-public-key-file=/var/run/kordex-recovery-witness/root/qualification-root.pub.pem"
+            - "--witness-binding-file=/var/run/kordex-recovery-witness/binding/binding.json"
+            - "--witness-binding-signature-file=/var/run/kordex-recovery-witness/binding/binding.sig"
+            - "--tls-cert-file=/var/run/kordex-recovery-witness/tls/tls.crt"
+            - "--tls-key-file=/var/run/kordex-recovery-witness/tls/tls.key"
+            - "--client-ca-file=/var/run/kordex-recovery-witness/client-ca/ca.crt"
+            - "--allow-projected-secret-key"
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          ports:
+            - name: https
+              containerPort: 8446
+              protocol: TCP
+            - name: probe
+              containerPort: 8081
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: probe
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: probe
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: database-url
+              mountPath: /var/run/kordex-recovery-witness/database
+              readOnly: true
+            - name: authority-public
+              mountPath: /var/run/kordex-recovery-witness/authority
+              readOnly: true
+            - name: witness-key
+              mountPath: /var/run/kordex-recovery-witness/key
+              readOnly: true
+            - name: root-public
+              mountPath: /var/run/kordex-recovery-witness/root
+              readOnly: true
+            - name: binding
+              mountPath: /var/run/kordex-recovery-witness/binding
+              readOnly: true
+            - name: tls
+              mountPath: /var/run/kordex-recovery-witness/tls
+              readOnly: true
+            - name: client-ca
+              mountPath: /var/run/kordex-recovery-witness/client-ca
+              readOnly: true
+      volumes:
+        - name: database-url
+          secret:
+            secretName: kordex-recovery-witness-database
+            defaultMode: 0440
+        - name: authority-public
+          configMap:
+            name: kordex-recovery-witness-authority-public
+            defaultMode: 0444
+        - name: witness-key
+          secret:
+            secretName: kordex-recovery-witness-key
+            defaultMode: 0440
+        - name: root-public
+          configMap:
+            name: kordex-recovery-witness-root-public
+            defaultMode: 0444
+        - name: binding
+          configMap:
+            name: kordex-recovery-witness-binding
+            defaultMode: 0444
+        - name: tls
+          secret:
+            secretName: kordex-recovery-witness-tls
+            defaultMode: 0440
+        - name: client-ca
+          configMap:
+            name: kordex-recovery-witness-client-ca
+            defaultMode: 0444
