@@ -110,6 +110,27 @@ The individual steps can also be run separately:
 ./scripts/local-oidc-grant-membership.py --organization <existing-org-uuid> --subject <printed-keycloak-user-id>
 ```
 
+For automated browser and API tests against this loopback-only development
+stack, create a disposable least-privilege identity without entering or printing
+a password:
+
+```sh
+python3 scripts/local_oidc_test_principal.py \
+  --organization <existing-org-uuid> \
+  --role approver \
+  --confirm-loopback-test-profile
+```
+
+The command creates a randomized `kordex-test-*` username with an
+`example.test` address, grants only the selected non-administrator role through
+the local API, and stores its random password under the owner-only
+`test-principals/` directory with mode `0600`. It has no remote endpoint
+overrides and cannot grant administrator. These test principals only exercise
+the local development authorization workflow; they do not represent a human
+approval or production identity. Remove a test principal through the local
+Keycloak administration interface and delete its corresponding password file
+when it is no longer needed.
+
 The grant helper defaults to `viewer`; pass `--role administrator` only when
 that privilege is intended. It verifies the organization using the bootstrap
 API before writing, requires the exact role-specific confirmation, avoids a
