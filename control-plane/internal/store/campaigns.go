@@ -240,8 +240,9 @@ func assessCampaignTargets(ctx context.Context, tx pgx.Tx, org string, spec camp
 			return campaignAssessment{}, ErrNotFound
 		}
 	}
-	rows, err := tx.Query(ctx, `SELECT c.id,c.name,c.provider,c.cluster_uid,c.fleet_id,c.site_id,n.uid,n.inventory,c.maintenance_policy_catalog,
+	rows, err := tx.Query(ctx, `SELECT c.id,c.name,c.provider,c.cluster_uid,c.fleet_id,c.site_id,n.uid,n.inventory,c.maintenance_policy_catalog,c.workload_inventory,
  coalesce(c.maintenance_policy_catalog_observed_at>now()-interval '90 seconds',false),
+ coalesce(c.workload_inventory_observed_at>now()-interval '90 seconds',false),
  coalesce(c.last_heartbeat_at>now()-interval '90 seconds' AND c.observed_at>now()-interval '90 seconds',false)
  FROM clusters c LEFT JOIN nodes n ON n.cluster_id=c.id AND n.present WHERE c.organization_id=$1 AND ($2::uuid[] IS NULL OR c.id=ANY($2)) AND ($3::uuid[] IS NULL OR c.fleet_id=ANY($3)) AND ($4::uuid[] IS NULL OR c.site_id=ANY($4)) ORDER BY c.site_id,c.id,n.uid LIMIT 20001`, org, nilIfEmpty(spec.Selection.ClusterIDs), nilIfEmpty(spec.Selection.FleetIDs), nilIfEmpty(spec.Selection.SiteIDs))
 	if err != nil {
@@ -258,6 +259,8 @@ func assessCampaignTargets(ctx context.Context, tx pgx.Tx, org string, spec camp
 		reason       string
 	}
 	catalogs := map[string]policyCatalogState{}
+	workloadInventories := map[string]campaignWorkloadInventoryState{}
+	observedAt := time.Now().UTC()
 	providerTargets := map[string]struct{}{}
 	type providerPoolCoverage struct {
 		clusterID, nodePool string
@@ -281,9 +284,9 @@ func assessCampaignTargets(ctx context.Context, tx pgx.Tx, org string, spec camp
 		var finding CampaignPreviewNode
 		var uid, nodeUID *string
 		var clusterProvider string
-		var data, catalogData []byte
-		var catalogFresh, fresh bool
-		if err = rows.Scan(&target.ClusterID, &finding.ClusterName, &clusterProvider, &uid, &target.FleetID, &target.SiteID, &nodeUID, &data, &catalogData, &catalogFresh, &fresh); err != nil {
+		var data, catalogData, workloadData []byte
+		var catalogFresh, workloadFresh, fresh bool
+		if err = rows.Scan(&target.ClusterID, &finding.ClusterName, &clusterProvider, &uid, &target.FleetID, &target.SiteID, &nodeUID, &data, &catalogData, &workloadData, &catalogFresh, &workloadFresh, &fresh); err != nil {
 			return campaignAssessment{}, err
 		}
 		finding.ClusterID = target.ClusterID
@@ -432,6 +435,23 @@ func assessCampaignTargets(ctx context.Context, tx pgx.Tx, org string, spec camp
 					continue
 				}
 				target.Action = targetAction
+			}
+			if campaignActionNeedsWorkloadSafety(targetAction) {
+				state, loaded := workloadInventories[target.ClusterID]
+				if !loaded {
+					state = loadCampaignWorkloadInventory(workloadData, workloadFresh, observedAt)
+					workloadInventories[target.ClusterID] = state
+				}
+				reason := state.reason
+				if reason == "" {
+					reason = campaignWorkloadSafetyBlocker(state, target.Node)
+				}
+				if reason != "" {
+					finding.Blocking = true
+					finding.Reason = reason
+					assessment.nodes = append(assessment.nodes, finding)
+					continue
+				}
 			}
 			policyTarget := protocol.EvaluateMaintenanceTarget(entry.NodeSelector, target.Node.Labels)
 			if policyTarget.ReasonCode == "InvalidNodeSelector" {
@@ -672,6 +692,130 @@ func assessCampaignTargets(ctx context.Context, tx pgx.Tx, org string, spec camp
 		}
 	}
 	return assessment, nil
+}
+
+func campaignActionNeedsWorkloadSafety(action string) bool {
+	switch action {
+	case protocol.DrainAndVerify, protocol.UpgradePackages, protocol.UpgradeNodePool, protocol.UpgradeK3s:
+		return true
+	default:
+		return false
+	}
+}
+
+// campaignWorkloadSafetyBlocker mirrors safety-critical findings from the
+// spoke's latest workload inventory into the hub preview. The operator remains
+// authoritative and repeats every check against live Kubernetes state before
+// mutation; the hub must not advertise a target as unblocked when its last
+// synchronized evidence already contains a local veto.
+type campaignWorkloadInventoryState struct {
+	inventory              *protocol.ClusterWorkloadInventory
+	nodesByName            map[string]*protocol.NodeSafetyEvidence
+	nodesByUID             map[string]*protocol.NodeSafetyEvidence
+	workloadBlockersByNode map[string]string
+	reason                 string
+}
+
+func loadCampaignWorkloadInventory(data []byte, fresh bool, now time.Time) campaignWorkloadInventoryState {
+	state := campaignWorkloadInventoryState{}
+	if !fresh || len(data) == 0 {
+		state.reason = "WorkloadInventoryStale"
+		return state
+	}
+	var inventory protocol.ClusterWorkloadInventory
+	if err := json.Unmarshal(data, &inventory); err != nil || inventory.Validate(now) != nil || inventory.State != "Observed" || inventory.ReasonCode != "" {
+		state.reason = "WorkloadInventoryUnknown"
+		return state
+	}
+	state.inventory = &inventory
+	state.nodesByName = make(map[string]*protocol.NodeSafetyEvidence, len(inventory.Nodes))
+	state.nodesByUID = make(map[string]*protocol.NodeSafetyEvidence, len(inventory.Nodes))
+	state.workloadBlockersByNode = map[string]string{}
+	for i := range inventory.Nodes {
+		evidence := &inventory.Nodes[i]
+		if state.nodesByName[evidence.NodeName] != nil || state.nodesByUID[evidence.NodeUID] != nil {
+			state.reason = "WorkloadNodeIdentityAmbiguous"
+			return state
+		}
+		state.nodesByName[evidence.NodeName] = evidence
+		state.nodesByUID[evidence.NodeUID] = evidence
+	}
+	for _, workload := range inventory.Workloads {
+		for _, name := range workload.Nodes {
+			if state.workloadBlockersByNode[name] != "" {
+				continue
+			}
+			for _, blocker := range workload.Blockers {
+				if reason := safeCampaignWorkloadReason(blocker); reason != "" {
+					state.workloadBlockersByNode[name] = reason
+					break
+				}
+			}
+		}
+	}
+	return state
+}
+
+func campaignWorkloadSafetyBlocker(state campaignWorkloadInventoryState, node protocol.Node) string {
+	if state.inventory == nil {
+		return "WorkloadInventoryUnknown"
+	}
+	byName := state.nodesByName[node.Name]
+	byUID := state.nodesByUID[node.UID]
+	if byName == nil && byUID == nil {
+		return "WorkloadNodeInventoryMissing"
+	}
+	if byName == nil || byUID == nil || byName != byUID {
+		return "WorkloadNodeIdentityMismatch"
+	}
+	target := byName
+	if !target.Ready {
+		return "WorkloadNodeNotReady"
+	}
+	if len(target.LocalPVNames) > 0 {
+		return "NodeLocalPersistentVolumePresent"
+	}
+	for _, blocker := range target.Blockers {
+		if reason := safeCampaignWorkloadReason(blocker.Code); reason != "" {
+			return reason
+		}
+	}
+	for _, pod := range target.Pods {
+		if pod.MinPDBDisruptions != nil && *pod.MinPDBDisruptions < 1 {
+			return "PDBBlocked"
+		}
+		for _, blocker := range pod.Blockers {
+			if reason := safeCampaignWorkloadReason(blocker); reason != "" {
+				return reason
+			}
+		}
+	}
+	if reason := state.workloadBlockersByNode[node.Name]; reason != "" {
+		return reason
+	}
+	if state.inventory.StorageSystems.RookCeph.State == "Unknown" || state.inventory.StorageSystems.Longhorn.State == "Unknown" {
+		return "StorageHealthUnknown"
+	}
+	if state.inventory.Summary.DegradedDeployments > 0 || state.inventory.Summary.UnhealthyPods > 0 {
+		return "ClusterWorkloadDegraded"
+	}
+	return ""
+}
+
+func safeCampaignWorkloadReason(code string) string {
+	if len(code) == 0 || len(code) > 128 {
+		return "WorkloadSafetyBlocked"
+	}
+	for _, r := range code {
+		if r < 'A' || r > 'Z' {
+			if r < 'a' || r > 'z' {
+				if r < '0' || r > '9' {
+					return "WorkloadSafetyBlocked"
+				}
+			}
+		}
+	}
+	return code
 }
 
 func snapshotTargets(ctx context.Context, tx pgx.Tx, org string, spec campaign.Spec) ([]campaign.Target, string, error) {

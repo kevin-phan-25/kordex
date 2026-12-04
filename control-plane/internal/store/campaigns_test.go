@@ -135,7 +135,10 @@ func newCampaignLab(t *testing.T, n int) *campaignLab {
 			Policy: policy, NodeSelector: metav1.LabelSelector{MatchLabels: map[string]string{"pool": "worker"}},
 			AllowedActions: []string{protocol.ValidateOnly, protocol.DrainAndVerify, protocol.UpgradePackages, protocol.UpgradeNodePool},
 		}}}
-		if e = db.AcceptReport(ctx, c.ID, protocol.KeyID(pub), store.NewID(), protocol.Report{ClusterUID: en.ClusterUID, Version: 1, ObservedAt: now, KubernetesVersion: "v1.37.0", Nodes: []protocol.Node{{Name: "worker", UID: "node-" + c.ID, Ready: true, Zone: fmt.Sprintf("zone-%d", i), Labels: map[string]string{"pool": "worker"}}}, PolicyCatalog: catalog}); e != nil {
+		if e = db.AcceptReport(ctx, c.ID, protocol.KeyID(pub), store.NewID(), protocol.Report{ClusterUID: en.ClusterUID, Version: 1, ObservedAt: now, KubernetesVersion: "v1.37.0", Nodes: []protocol.Node{{Name: "worker", UID: "node-" + c.ID, Ready: true, Zone: fmt.Sprintf("zone-%d", i), Labels: map[string]string{"pool": "worker"}}}, PolicyCatalog: catalog, WorkloadInventory: &protocol.ClusterWorkloadInventory{
+			ObservedAt: now, State: "Observed", Nodes: []protocol.NodeSafetyEvidence{{NodeName: "worker", NodeUID: "node-" + c.ID, StatelessOptIn: true, Ready: true, Pods: []protocol.NodePodEvidence{}, Blockers: []protocol.SafetyBlockerEvidence{}}},
+			StorageSystems: protocol.ClusterStorageSystems{RookCeph: protocol.StorageSystemEvidence{System: "rook-ceph", State: "NotInstalled"}, Longhorn: protocol.StorageSystemEvidence{System: "longhorn", State: "NotInstalled"}},
+		}}); e != nil {
 			t.Fatal(e)
 		}
 		l.clusters = append(l.clusters, c.ID)
@@ -417,6 +420,10 @@ func (l *campaignLab) advanceK3sInventory(clusterID, nodeUID, version string) {
 	if len(nodes) == 0 {
 		l.t.Fatal("K3s test inventory unexpectedly empty")
 	}
+	workloadNodes := make([]protocol.NodeSafetyEvidence, 0, len(nodes))
+	for _, node := range nodes {
+		workloadNodes = append(workloadNodes, protocol.NodeSafetyEvidence{NodeName: node.Name, NodeUID: node.UID, Ready: node.Ready, Pods: []protocol.NodePodEvidence{}, Blockers: []protocol.SafetyBlockerEvidence{}})
+	}
 	idx := 0
 	for i, id := range l.clusters {
 		if id == clusterID {
@@ -437,6 +444,7 @@ func (l *campaignLab) advanceK3sInventory(clusterID, nodeUID, version string) {
 	if err = l.db.AcceptReport(l.ctx, clusterID, l.keys[idx], store.NewID(), protocol.Report{
 		ClusterUID: clusterUID, Version: snapshot + 1, ObservedAt: now, KubernetesVersion: version,
 		Nodes: nodes, PolicyCatalog: catalog,
+		WorkloadInventory: &protocol.ClusterWorkloadInventory{ObservedAt: now, State: "Observed", Nodes: workloadNodes, StorageSystems: protocol.ClusterStorageSystems{RookCeph: protocol.StorageSystemEvidence{System: "rook-ceph", State: "NotInstalled"}, Longhorn: protocol.StorageSystemEvidence{System: "longhorn", State: "NotInstalled"}}},
 	}); err != nil {
 		l.t.Fatal(err)
 	}
@@ -476,8 +484,13 @@ func configureK3sCampaign(t *testing.T, l *campaignLab, controlPlanes int) {
 		nodes = append(nodes, protocol.Node{Name: fmt.Sprintf("server-%d", i), UID: fmt.Sprintf("server-uid-%d", i), Ready: true, ControlPlane: true, KubeletVersion: "v1.37.0+k3s1", Labels: map[string]string{"kubernetes.io/hostname": fmt.Sprintf("server-%d", i)}})
 	}
 	nodes = append(nodes, protocol.Node{Name: "worker", UID: "worker-uid", Ready: true, KubeletVersion: "v1.37.0+k3s1", Labels: map[string]string{"kubernetes.io/hostname": "worker"}})
+	workloadNodes := make([]protocol.NodeSafetyEvidence, 0, len(nodes))
+	for _, node := range nodes {
+		workloadNodes = append(workloadNodes, protocol.NodeSafetyEvidence{NodeName: node.Name, NodeUID: node.UID, Ready: true, Pods: []protocol.NodePodEvidence{}, Blockers: []protocol.SafetyBlockerEvidence{}})
+	}
 	if err = l.db.AcceptReport(l.ctx, clusterID, l.keys[0], store.NewID(), protocol.Report{
 		ClusterUID: clusterUID, Version: snapshot + 1, ObservedAt: now, KubernetesVersion: "v1.37.0+k3s1", Nodes: nodes, PolicyCatalog: catalog,
+		WorkloadInventory: &protocol.ClusterWorkloadInventory{ObservedAt: now, State: "Observed", Nodes: workloadNodes, StorageSystems: protocol.ClusterStorageSystems{RookCeph: protocol.StorageSystemEvidence{System: "rook-ceph", State: "NotInstalled"}, Longhorn: protocol.StorageSystemEvidence{System: "longhorn", State: "NotInstalled"}}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -2307,6 +2320,68 @@ func TestDrainCampaignPreviewRequiresFreshNodeMaintenanceCapability(t *testing.T
 	campaignRecord = l.get(campaignRecord.ID)
 	if campaignRecord.Phase != "Paused" || campaignRecord.Reason != "LocalOperatorRBACIncompleteAtAdmission" {
 		t.Fatalf("campaign did not stop when node-maintenance RBAC changed: phase=%s reason=%s", campaignRecord.Phase, campaignRecord.Reason)
+	}
+}
+
+func TestDrainCampaignPreviewBlocksLocalDataReportedBySpoke(t *testing.T) {
+	l := newCampaignLab(t, 1)
+	l.spec.Action = protocol.DrainAndVerify
+	clusterID := l.clusters[0]
+	now := time.Now().UTC()
+	policy := l.spec.Policies[0].Policy
+	publish := func(version int64, localData bool) {
+		catalog := &protocol.MaintenancePolicyCatalog{
+			ObservedAt: now, Capabilities: &protocol.OperatorCapabilities{ObservedAt: now, NodeMaintenance: true},
+			Items: []protocol.MaintenancePolicyCatalogEntry{{
+				Policy: policy, NodeSelector: metav1.LabelSelector{MatchLabels: map[string]string{"pool": "worker"}},
+				AllowedActions: []string{protocol.DrainAndVerify},
+			}},
+		}
+		blockers := []string{}
+		nodeBlockers := []protocol.SafetyBlockerEvidence{}
+		if localData {
+			blockers = []string{"LocalOrPersistentDataPresent"}
+			nodeBlockers = []protocol.SafetyBlockerEvidence{{Code: "LocalOrPersistentDataPresent", Category: "storage", Resource: "demo/web-0", Explanation: "pod uses node-local ephemeral storage"}}
+		}
+		inventory := &protocol.ClusterWorkloadInventory{
+			ObservedAt: now, State: "Observed", Summary: protocol.WorkloadInventorySummary{Pods: 1},
+			StorageSystems: protocol.ClusterStorageSystems{RookCeph: protocol.StorageSystemEvidence{System: "rook-ceph", State: "NotInstalled"}, Longhorn: protocol.StorageSystemEvidence{System: "longhorn", State: "NotInstalled"}},
+			Nodes:          []protocol.NodeSafetyEvidence{{NodeName: "worker", NodeUID: "node-" + clusterID, StatelessOptIn: true, Ready: true, PodCount: 1, Pods: []protocol.NodePodEvidence{{Namespace: "demo", Name: "web-0", OwnerKind: "Deployment", OwnerName: "web", Ready: true, EmptyDirOrEphemeral: localData, Blockers: blockers}}, Blockers: nodeBlockers}},
+		}
+		report := protocol.Report{
+			ClusterUID: "kube-" + clusterID, Version: version, ObservedAt: now.Add(time.Duration(version-2) * time.Second), KubernetesVersion: "v1.37.0",
+			Nodes:         []protocol.Node{{Name: "worker", UID: "node-" + clusterID, Ready: true, Zone: "zone-0", Labels: map[string]string{"pool": "worker"}}},
+			PolicyCatalog: catalog, WorkloadInventory: inventory,
+		}
+		if err := l.db.AcceptReport(l.ctx, clusterID, l.keys[0], store.NewID(), report); err != nil {
+			t.Fatalf("publish workload safety evidence: %v", err)
+		}
+	}
+	publish(2, true)
+	preview, err := l.db.PreviewCampaign(l.ctx, l.org, l.spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if preview.StartAllowed || preview.BlockedCount != 1 || len(preview.Nodes) != 1 || preview.Nodes[0].Reason != "LocalOrPersistentDataPresent" {
+		t.Fatalf("drain preview hid a local operator safety veto: %+v", preview)
+	}
+	publish(3, false)
+	preview, err = l.db.PreviewCampaign(l.ctx, l.org, l.spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !preview.StartAllowed || preview.BlockedCount != 0 {
+		t.Fatalf("fresh clear workload evidence did not permit preview: %+v", preview)
+	}
+	if _, err = l.db.Pool.Exec(l.ctx, `UPDATE clusters SET workload_inventory_observed_at=now()-interval '2 minutes' WHERE id=$1`, clusterID); err != nil {
+		t.Fatal(err)
+	}
+	preview, err = l.db.PreviewCampaign(l.ctx, l.org, l.spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if preview.StartAllowed || preview.BlockedCount != 1 || preview.Nodes[0].Reason != "WorkloadInventoryStale" {
+		t.Fatalf("drain preview allowed stale workload safety evidence: %+v", preview)
 	}
 }
 
