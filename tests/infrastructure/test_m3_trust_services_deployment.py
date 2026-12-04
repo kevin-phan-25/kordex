@@ -103,7 +103,7 @@ class TestM3TrustAndReplayDeployments(unittest.TestCase):
                     for rule in netpol["spec"]["egress"]
                     for p in rule.get("ports", [])
                 }
-                expected_egress_ports = {5432, 53, 8444} if comp_name == "trust-state" else {5432, 53}
+                expected_egress_ports = {5432, 53, 8444, 8446} if comp_name == "trust-state" else {5432, 53}
                 self.assertEqual(egress_ports, expected_egress_ports)
 
     def test_helm_charts_enforce_digest_pinning_pdb_probes_and_non_universal_networkpolicy(self) -> None:

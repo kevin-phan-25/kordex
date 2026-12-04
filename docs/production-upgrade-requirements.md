@@ -29,6 +29,33 @@ root, authority, witness, and TLS identities; its signed checkpoint events
 are synthetic test data. The live service and checksummed responses are
 preserved under the owner-controlled engineering state directory.
 
+An additional isolated current-source development profile — 2026-12-04
+(partial UPG-12/UPG-18): current-source trust-state, recovery-signer, and
+recovery-witness binaries were built from `01a856527bf9906cac859eea5a81c01d80590978`
+and run as loopback-only user services against three fresh databases on three
+separate PostgreSQL clusters. Root-signed development bindings pinned the
+authority PostgreSQL system identifier, authority and witness keys, endpoint,
+customer, namespace, and validity. Trust-state, signer, and witness readiness
+all passed with mTLS enabled. The existing Python transport performed a live
+mTLS read; a disposable development-root-signed compare-and-swap committed
+generations 1 and 2; the signed receipts were checked with the trust-state
+attestor key; and a fresh read returned the same sequence and configuration
+digest after restarting all three services and after restarting the witness
+PostgreSQL container. The restarted witness database was backed up with
+`pg_dump -Fc` and its archive catalog was verified with `pg_restore --list`.
+The evidence is checksummed under
+`execution/evidence/trust-stack-current-source-20261204/`.
+
+These API writes use deliberately minimal development-only configuration
+documents: they verify the backend protocol and recovery path, not the complete
+customer trust-document validation flow or customer release authorization.
+The trust-state namespace and all three PostgreSQL clusters still share one
+host and administrator; neither database separation nor the development root
+establishes independent rollback protection or production trust. The services
+are not connected to the persistent Kordex hub. Current-source replay-registry
+images are built, but a replay-registry service is not deployed in this profile.
+No historical audit data was touched. UPG-12 and UPG-18 remain incomplete.
+
 This does not connect the witness to the persistent local hub's trust-state,
 recovery-signer, or replay-registry processes. The witness, key material, and
 database remain under the same local owner and host administration; PostgreSQL
