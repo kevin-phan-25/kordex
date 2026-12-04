@@ -22,6 +22,15 @@ data, whose first mismatch remains event 11. Neither result authorizes rewriting
 or rebaselining history. Evidence is kept in the owner-only engineering state
 directory; no live hub database was modified.
 
+New audit hash-v1 reproducibility — 2026-12-04 (partial UPG-18): the current
+writer/verifier byte encoding is now factored as an explicit version-1 payload
+routine and frozen with a golden payload/digest plus a separate-process test.
+The disposable PostgreSQL JSONB round-trip and full audit store integration
+tests passed under the race detector; the integration suite exercises
+concurrent appends and tamper rejection. The live and restored historical chain
+status is unchanged and remains unverified from event 11 in the GCP evidence;
+no historical row or chain head was modified.
+
 K3s SUC executor and admission candidate — 2026-12-04 (partial
 UPG-01/UPG-04/UPG-05/UPG-06/UPG-14/UPG-24): draft PR #14 revision
 `f1583f409932bcf501cce60bdc3b553cc023116b` adds signed policy schema v3
@@ -49,9 +58,8 @@ Kubernetes API-server envtest exercises the authorized Plan and Job/Pod
 admission path with the runtime config digest as well as negative mutations.
 Protocol, admission, controller, and store Go tests, focused race tests, full
 Go suites, `go vet`, CRD generation, OpenAPI checks, and `make envtest` passed.
-Checksummed live evidence is
-`/home/cyanide/.local/state/kordex/engineering/2026-12-04/local-k3s-vm/admission-f1583f4-live.txt`
-(SHA-256
+Checksummed live evidence is preserved in the owner-controlled qualification
+evidence store (SHA-256
 `f336010c1c62332fc77527f7ae1ba6ed9b5441f207ca536c5964ef77bf37b5e2`).
 
 This remains admission and executor implementation evidence, not a K3s
@@ -59,6 +67,42 @@ lifecycle qualification. A single-node SQLite control-plane cluster with no
 worker cannot qualify K3s maintenance; no native K3s mutation, workload-bearing
 worker upgrade, application availability measurement, or host recovery was
 performed. K3s mutation remains unsupported and disabled by default.
+
+GCP API-server admission deployment — 2026-12-04 (partial UPG-01/UPG-04/UPG-14):
+the current PR-head operator image
+(`sha256:df7c694c8dd10e48c26ac18b3737c08d40ec183b16bac4bd98d88c96682bc7e5`)
+was deployed to the existing private K3s qualification cluster with webhook
+admission enabled and native mutation disabled. The live API server admitted
+unrelated Plans, Jobs, and Pods and rejected an unowned privileged Job, a
+Kordex-labeled Job without matching operation state, and an unauthorized
+privileged Pod. A webhook outage rejected controlled Pods under
+`failurePolicy: Fail`; after restart, admission recovered. Secret rotation was
+exercised by replacing the serving certificate, restricting the webhook CA
+bundle to the new certificate, and restarting the operator before a successful
+API-server request. Evidence and checksums are preserved in the
+owner-controlled store. This does not establish valid signed operation
+admission or native execution. The managed cluster is K3s `v1.36.6+k3s1` with
+one SQLite server and two workers. The current safety report blocks server
+maintenance because cluster quorum evidence is unavailable and Kordex/system-
+critical workloads are pinned to the server without matching disruption
+budgets. SUC is not installed in this cluster, the operator reports K3s
+mutation disabled, and no lifecycle operation was attempted.
+
+GCP signed `ValidateOnly` campaign — 2026-12-04 (partial UPG-12/UPG-14/UPG-23):
+the first real operator validation was correctly blocked with
+`NoEligibleDestinationNode` while the disposable two-replica workload used
+required anti-affinity. After preserving the deployment and making its
+anti-affinity preferred while retaining its `minAvailable: 1` PDB, a fresh
+OIDC authorization-code/PKCE requester previewed a single worker target. A
+distinct approver authorized it; self-approval returned HTTP 403. The real hub
+scheduler delivered the operation to the agent/operator, which completed
+`ValidateOnly` with `ValidationPassed`. The K3s version did not change and no
+node was cordoned. All three K3s nodes remained Ready and schedulable, and an
+in-cluster HTTP probe recorded 51/51 successful responses across the
+validation interval. Checksummed records are in the owner-controlled evidence
+store. This demonstrates API-level approval separation, operation delivery,
+local workload preflight, and safe validation only; it does not demonstrate
+SUC execution, workload evacuation, a K3s upgrade, or recovery.
 
 PR-head operator deployment and live admission verification — 2026-12-04
 (partial UPG-01/UPG-04/UPG-06/UPG-14/UPG-24): source revision
