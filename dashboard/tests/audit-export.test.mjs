@@ -49,6 +49,11 @@ test('rejects cross-tenant and malformed or unsigned bundles', async t => {
   await t.test('server error', async () => {
     await assert.rejects(exportAuditSnapshot(organizationId, async () => Response.json({error: 'audit_export_signing_unavailable'}, {status: 503})), {message: 'audit_export_signing_unavailable'})
   })
+  await t.test('unverified history exposes the first invalid event', async () => {
+    await assert.rejects(exportAuditSnapshot(organizationId, async () => Response.json({
+      error: 'audit_integrity_unverified', firstInvalidEventId: 11,
+    }, {status: 409})), {message: 'audit_integrity_unverified (first invalid event: 11)'})
+  })
   await t.test('oversized response', async () => {
     const response = new Response(null, {headers: {'content-length': String(16 * 1024 * 1024 + 1)}})
     await assert.rejects(exportAuditSnapshot(organizationId, async () => response), {message: 'audit_export_response_too_large'})

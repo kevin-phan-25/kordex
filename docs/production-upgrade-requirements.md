@@ -4,6 +4,24 @@ This document tracks the production bar requested for Kordex as an infrastructur
 
 ## Qualification status — authoritative record
 
+Application-level restore and audit-integrity disclosure — 2026-12-04
+(partial UPG-18): a private pre-deployment PostgreSQL backup was restored into
+an isolated database, then migrations 015–017 were applied by current source
+`6956624044da22a8638e6a27f50a756999eee51b`. The current control-plane image
+(`sha256:09a43fe740ee2cc50649b38e682f4503b2bd2c8edd3b17c47ecfd2a4acae0d9f`)
+returned authenticated readiness. A real Keycloak authorization-code/PKCE
+login as an organization operator read the restored organization, two cluster
+records, four nodes, three historical node operations, and 100 audit events;
+cross-tenant access was denied. This fixture contained no campaign records.
+Audit export correctly refused to sign the incomplete history with
+`audit_integrity_unverified`, identifying event 8 as the first invalid event in
+this separate local database copy. The dashboard now describes row hashes as
+stored but chain-unverified and displays the first invalid event from an export
+failure. This local fixture is distinct from the preserved GCP restore forensic
+data, whose first mismatch remains event 11. Neither result authorizes rewriting
+or rebaselining history. Evidence is kept in the owner-only engineering state
+directory; no live hub database was modified.
+
 K3s SUC executor and admission candidate — 2026-12-04 (partial
 UPG-01/UPG-04/UPG-05/UPG-06/UPG-14/UPG-24): draft PR #14 revision
 `f1583f409932bcf501cce60bdc3b553cc023116b` adds signed policy schema v3
