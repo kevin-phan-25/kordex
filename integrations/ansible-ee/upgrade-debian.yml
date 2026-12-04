@@ -223,12 +223,14 @@
         state: absent
       when: kordex_request.phase == 'preflight' and kordex_policy.schemaVersion == 2
 
-    # Resolve every exact package pin against the host's existing APT cache
-    # before the operator cordons the node. Check mode prevents installation,
-    # and update_cache=false keeps preflight offline and side-effect free.
+    # Resolve all exact package pins as one APT transaction before the operator
+    # cordons the node. Packages can depend on other pinned packages in the same
+    # plan (for example, a kernel image can require a newer linux-base). Check
+    # mode prevents installation, and update_cache=false keeps preflight
+    # offline and side-effect free.
     - name: Verify pinned package versions resolve from the local APT cache
       ansible.builtin.apt:
-        name: "{{ item.name }}={{ item.version }}"
+        name: "{{ kordex_policy.packages | map(attribute='name') | zip(kordex_policy.packages | map(attribute='version')) | map('join', '=') | list }}"
         state: present
         update_cache: false
         fail_on_autoremove: true
@@ -237,7 +239,6 @@
         install_recommends: false
         lock_timeout: 30
       check_mode: true
-      loop: "{{ kordex_policy.packages }}"
       when: kordex_request.phase == 'preflight' and kordex_policy.schemaVersion == 1
 
     - name: Define durable operation marker path
