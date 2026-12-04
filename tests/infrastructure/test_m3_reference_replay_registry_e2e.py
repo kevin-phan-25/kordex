@@ -304,6 +304,7 @@ class TestReplayRegistryRealPostgresE2E(unittest.TestCase):
 
             witness_state: dict[str, subprocess.Popen | None] = {"proc": None}
             witness_log_path = root / "witness.log"
+            witness_cmd: list[str] | None = None
             if witness_binary is not None:
                 witness_cmd = [
                     str(witness_binary),
@@ -436,6 +437,19 @@ class TestReplayRegistryRealPostgresE2E(unittest.TestCase):
                 if p is not None and p.poll() is None:
                     p.terminate()
                     p.wait(timeout=10)
+                if witness_cmd is not None:
+                    _stop_process(witness_state["proc"])
+                    witness_fh = open(witness_log_path, "ab")
+                    witness_proc = subprocess.Popen(witness_cmd, stdout=witness_fh, stderr=subprocess.STDOUT)
+                    witness_fh.close()
+                    witness_state["proc"] = witness_proc
+                    self.addCleanup(_stop_process, witness_proc)
+                    _wait_http_ready(
+                        f"http://127.0.0.1:{witness_probe_port}/readyz",
+                        witness_proc,
+                        witness_log_path,
+                        "restarted recovery witness",
+                    )
                 start_server()
 
             prev_path = list(sys.path)

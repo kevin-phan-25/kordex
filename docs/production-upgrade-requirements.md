@@ -109,12 +109,15 @@ binding, authority key, mTLS identity, namespace allowlist, and durable witness
 store rather than the in-process witness fixture. On 2026-12-04 both the
 trust-state and replay-registry PostgreSQL E2E suites passed; diagnostics are
 preserved in the owner-only dev-trust log
-`~/.local/state/kordex/dev-trust/diagnostics/dev-check-20261204T235109Z-2f09b96b6078a4fb.log`.
-The disposable databases were removed after success. This closes the test gap
-for the replay-registry/shared-witness wire integration, but remains
-single-host development verification; it does not connect the witness to the
-persistent hub or qualify rollback protection, recovery authority independence,
-or K3s execution. UPG-12 and UPG-18 remain incomplete.
+`~/.local/state/kordex/dev-trust/diagnostics/dev-check-20261204T235241Z-544e05382b39b680.log`.
+The replay conformance restart hook stopped and relaunched both the real
+registry and witness processes; the subsequent signed history read succeeded
+from the separate witness PostgreSQL database. The disposable databases were
+removed after success. This closes the test gap for the replay-registry/shared-
+witness wire integration and witness-process restart, but remains single-host
+development verification; it does not connect the witness to the persistent
+hub or qualify rollback protection, recovery authority independence, or K3s
+execution. UPG-12 and UPG-18 remain incomplete.
 
 Application-level restore and audit-integrity disclosure — 2026-12-04
 (partial UPG-18): a private pre-deployment PostgreSQL backup was restored into
