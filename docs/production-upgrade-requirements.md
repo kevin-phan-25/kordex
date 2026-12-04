@@ -990,6 +990,30 @@ executor or admission boundary: no live SUC version/controller identity or
 generated privileged Job was available for compatibility validation, and no
 K3s Plan was submitted. K3s mutation remains disabled.
 
+K3s durable checkpoint and privileged-workload guard increment — 2026-12-04
+(partial UPG-02/UPG-06/UPG-14/UPG-24): the signed operation report now carries
+a monotonic K3s SUC checkpoint with immutable Plan, Job, node, artifact, target
+version, and controller identities. The control plane binds it to the signed
+action, node UID, and Plan digest, rejects checkpoint removal/regression, and
+records checkpoint changes in the audit stream. Generated CRDs include the
+checkpoint shape. A strict SUC workload validator checks operation-bound Plan
+annotations, exact node UID and hostname affinity, a single privileged upgrade
+container, the approved host-root and identity metadata mounts, no init or
+extra containers, a tokenless execution ServiceAccount, explicit zero Job
+retries, a bounded deadline, and a paused-to-running boundary tied to the
+durable Job UID. The validator has adversarial unit cases; it is not yet wired
+to an API-server admission webhook. Source inspection of SUC v0.20.2
+(`96eced818739186f46a0ce1e343fe0aed6d499c7`) confirmed the upstream generated
+Job defaults to two retries, so a live controller must explicitly be configured
+to zero retries and be verified before Kordex can advertise or execute K3s.
+`go test ./api/... ./control-plane/... ./agent/... ./operator/... ./integrations/... -count=1`,
+`go vet ./api/... ./control-plane/... ./agent/... ./operator/... ./integrations/...`,
+`make envtest`, and `make test` pass; the broad suite reports environment-based
+skips for PostgreSQL and the local dashboard build. There is still no installed
+admission boundary, SUC Plan executor, durable local checkpoint writer, restart
+reconciliation, or real K3s operation. K3s remains disabled, and no cloud
+resource was started or mutated.
+
 ## Compatibility and release rules
 
 Signed action payloads, campaign snapshots, CRD fields, and local journals require explicit schema versions. Adding a new action must not make existing `ValidateOnly` or `DrainAndVerify` permits mean something different. Control plane and operator must reject an unknown action until both advertise support. A migration or conversion strategy is required before changing a released persisted format.

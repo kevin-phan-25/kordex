@@ -101,7 +101,10 @@ func BuildK3sSUCPlan(r K3sSUCPlanRequest) (K3sSUCPlan, error) {
 		Metadata: K3sSUCPlanMetadata{
 			Name:      name,
 			Namespace: r.Namespace,
-			Labels:    map[string]string{"app.kubernetes.io/managed-by": "kordex"},
+			Labels: map[string]string{
+				"app.kubernetes.io/managed-by": "kordex",
+				K3sUpgradeManagedLabel:         "true",
+			},
 			Annotations: map[string]string{
 				"kordex.io/operation-id":                strings.ToLower(r.OperationID),
 				"kordex.io/cluster-uid":                 strings.ToLower(r.ClusterUID),

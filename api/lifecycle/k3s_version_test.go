@@ -107,6 +107,9 @@ func TestBuildK3sSUCPlanBindsOneTargetAndUsesNativeSafeDefaults(t *testing.T) {
 	if plan.Spec.Concurrency != 1 || plan.Spec.Cordon || plan.Spec.ServiceAccountName != "system-upgrade" || plan.Spec.Upgrade.Image != request.UpgradeImage {
 		t.Fatalf("unsafe SUC Plan settings: %+v", plan.Spec)
 	}
+	if plan.Metadata.Labels[K3sUpgradeManagedLabel] != "true" {
+		t.Fatalf("SUC Plan is missing the admission-boundary selector label: %+v", plan.Metadata.Labels)
+	}
 	selector, ok := plan.Spec.NodeSelector["matchLabels"].(map[string]string)
 	if !ok || selector[K3sUpgradeOperationLabel] != request.OperationID {
 		t.Fatalf("Plan selector is not unique to the Kordex operation: %#v", plan.Spec.NodeSelector)
