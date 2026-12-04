@@ -963,6 +963,19 @@ checkpoint, reconcile after restart, verify the running version, or recover an
 ambiguous/failed upgrade. No K3s mutation or cloud operation was run; the K3s
 executor remains unsupported and the capability remains off.
 
+K3s mirrored-artifact binding increment — 2026-12-04 (partial UPG-01/UPG-02/UPG-06):
+policy schema v2 binds the exact official upstream K3s upgrade image and its
+immutable digest to a runtime image reference, requiring the mirror digest and
+exact version tag to match. The policy digest covers both references, and the
+single-node SUC Plan records source and runtime image identity. Existing schema
+v1 remains upstream-only for serialization compatibility. Generated CRDs accept
+both schema versions and constrain runtime references to digest-pinned
+`k3s-upgrade` images. API lifecycle/protocol tests and `go vet` pass. This is
+contract and manifest evidence only: registry content was not fetched or
+cryptographically revalidated at execution time, no offline cluster was used,
+and the SUC executor, privileged-workload admission, recovery, and real K3s
+qualification remain incomplete; K3s mutation stays disabled.
+
 ## Compatibility and release rules
 
 Signed action payloads, campaign snapshots, CRD fields, and local journals require explicit schema versions. Adding a new action must not make existing `ValidateOnly` or `DrainAndVerify` permits mean something different. Control plane and operator must reject an unknown action until both advertise support. A migration or conversion strategy is required before changing a released persisted format.

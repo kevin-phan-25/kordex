@@ -10,11 +10,33 @@ import (
 
 func validK3sUpgradePolicy() K3sUpgradePolicy {
 	return K3sUpgradePolicy{
-		SchemaVersion: 1, TargetVersion: "v1.36.7+k3s1",
-		UpgradeImage: "ghcr.io/k3s-io/k3s-upgrade:v1.36.7-k3s1@sha256:" + strings.Repeat("a", 64),
-		SUCNamespace: "system-upgrade", SUCControllerName: "system-upgrade-controller",
+		SchemaVersion: 2, TargetVersion: "v1.36.7+k3s1",
+		UpstreamImage: "ghcr.io/k3s-io/k3s-upgrade:v1.36.7-k3s1@sha256:" + strings.Repeat("a", 64),
+		UpgradeImage:  "ghcr.io/k3s-io/k3s-upgrade:v1.36.7-k3s1@sha256:" + strings.Repeat("a", 64),
+		SUCNamespace:  "system-upgrade", SUCControllerName: "system-upgrade-controller",
 		SUCControllerUID:         "11111111-1111-4111-8111-111111111111",
 		SUCControllerImageDigest: "sha256:" + strings.Repeat("b", 64), Timeout: 30 * time.Minute,
+	}
+}
+
+func TestK3sUpgradePolicyVersionOneRemainsUpstreamOnly(t *testing.T) {
+	policy := validK3sUpgradePolicy()
+	policy.SchemaVersion = 1
+	policy.UpstreamImage = ""
+	if err := policy.Validate(); err != nil {
+		t.Fatalf("legacy version-one policy rejected: %v", err)
+	}
+}
+
+func TestK3sUpgradePolicyAllowsDigestIdenticalPrivateRegistryMirror(t *testing.T) {
+	policy := validK3sUpgradePolicy()
+	policy.UpgradeImage = "registry.internal:5000/approved/k3s-io/k3s-upgrade:v1.36.7-k3s1@sha256:" + strings.Repeat("a", 64)
+	if err := policy.Validate(); err != nil {
+		t.Fatalf("digest-identical private mirror rejected: %v", err)
+	}
+	policy.UpgradeImage = "registry.internal:5000/approved/k3s-io/k3s-upgrade:v1.36.7-k3s1@sha256:" + strings.Repeat("c", 64)
+	if err := policy.Validate(); err == nil {
+		t.Fatal("private mirror with a different digest was accepted")
 	}
 }
 
@@ -32,6 +54,10 @@ func TestK3sUpgradePolicyDigestBindsImmutableExecutionInputs(t *testing.T) {
 	}
 	for name, mutate := range map[string]func(*K3sUpgradePolicy){
 		"mutable image": func(p *K3sUpgradePolicy) { p.UpgradeImage = "ghcr.io/k3s-io/k3s-upgrade:latest" },
+		"mirror digest substitution": func(p *K3sUpgradePolicy) {
+			p.UpgradeImage = "registry.example.test/k3s-io/k3s-upgrade:v1.36.7-k3s1@sha256:" + strings.Repeat("b", 64)
+		},
+		"mutable upstream": func(p *K3sUpgradePolicy) { p.UpstreamImage = "ghcr.io/k3s-io/k3s-upgrade:v1.36.7-k3s1" },
 		"wrong target image": func(p *K3sUpgradePolicy) {
 			p.UpgradeImage = "ghcr.io/k3s-io/k3s-upgrade:v1.36.6-k3s1@sha256:" + strings.Repeat("a", 64)
 		},

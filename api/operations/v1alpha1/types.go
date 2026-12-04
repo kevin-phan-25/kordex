@@ -114,8 +114,9 @@ type MaintenancePolicySpec struct {
 	// operator requires an enabled provider adapter and validates the live pool
 	// disruption settings against this signed plan before mutation.
 	ProviderUpgrade *protocol.ProviderNodeUpgradePlan `json:"providerUpgrade,omitempty"`
-	// K3sUpgrade binds a native SUC upgrade image and controller identity. The
-	// operator currently rejects mutation until the K3s executor is available.
+	// K3sUpgrade binds exact upstream and runtime artifact identities plus the
+	// inspected SUC controller identity. K3s execution remains disabled until
+	// the native executor and privileged workload admission boundary are ready.
 	K3sUpgrade *protocol.K3sUpgradePolicy `json:"k3sUpgrade,omitempty"`
 	// AllowGKESystemWorkloads enables the narrowly scoped GKE add-on evidence
 	// evaluator. It is false by default; ordinary workloads still require PDBs.

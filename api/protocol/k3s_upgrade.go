@@ -19,11 +19,13 @@ import (
 // K3s SUC Plan. The signed operation separately binds the observed node role,
 // source version, target version, and control-plane versions.
 type K3sUpgradePolicy struct {
-	// +kubebuilder:validation:Enum=1
+	// +kubebuilder:validation:Enum=1;2
 	SchemaVersion int `json:"schemaVersion"`
 	// +kubebuilder:validation:Pattern="^v[0-9]+\\.[0-9]+\\.[0-9]+\\+k3s[0-9]+$"
 	TargetVersion string `json:"targetVersion"`
 	// +kubebuilder:validation:Pattern="^ghcr\\.io/k3s-io/k3s-upgrade:v[0-9]+\\.[0-9]+\\.[0-9]+-k3s[0-9]+@sha256:[a-f0-9]{64}$"
+	UpstreamImage string `json:"upstreamImage,omitempty"`
+	// +kubebuilder:validation:Pattern="^(?:[a-z0-9][a-z0-9.-]*(?::[0-9]{1,5})?/)?(?:[a-z0-9]+(?:[._-][a-z0-9]+)*/)*k3s-upgrade:v[0-9]+\\.[0-9]+\\.[0-9]+-k3s[0-9]+@sha256:[a-f0-9]{64}$"
 	UpgradeImage      string `json:"upgradeImage"`
 	SUCNamespace      string `json:"sucNamespace"`
 	SUCControllerName string `json:"sucControllerName"`
@@ -41,10 +43,14 @@ var k3sControllerDigest = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 var k3sControllerUID = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$`)
 
 func (p K3sUpgradePolicy) Validate() error {
-	if p.SchemaVersion != 1 || p.TargetVersion == "" || len(p.TargetVersion) > 64 || p.Timeout < time.Minute || p.Timeout > 2*time.Hour {
+	if (p.SchemaVersion != 1 && p.SchemaVersion != 2) || p.TargetVersion == "" || len(p.TargetVersion) > 64 || p.Timeout < time.Minute || p.Timeout > 2*time.Hour {
 		return errors.New("invalid K3s upgrade policy bounds")
 	}
-	if err := lifecycle.ValidateK3sUpgradeImageReference(p.UpgradeImage, p.TargetVersion); err != nil {
+	if p.SchemaVersion == 1 {
+		if p.UpstreamImage != "" || lifecycle.ValidateK3sUpgradeImageReference(p.UpgradeImage, p.TargetVersion) != nil {
+			return errors.New("K3s schema version 1 requires the immutable upstream upgrade image")
+		}
+	} else if err := lifecycle.ValidateK3sUpgradeArtifactReferences(p.UpstreamImage, p.UpgradeImage, p.TargetVersion); err != nil {
 		return err
 	}
 	if len(validation.IsDNS1123Label(p.SUCNamespace)) != 0 || len(validation.IsDNS1123Subdomain(p.SUCControllerName)) != 0 ||

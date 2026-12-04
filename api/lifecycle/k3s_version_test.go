@@ -87,7 +87,8 @@ func TestBuildK3sSUCPlanBindsOneTargetAndUsesNativeSafeDefaults(t *testing.T) {
 		NodeName:                 "worker-1.lab.example",
 		NodeUID:                  "c0e51398-4d7f-4e3e-8fcf-a3847eb5c2cb",
 		Transition:               K3sUpgradeTransition{NodeRole: "agent", CurrentNodeVersion: "v1.36.6+k3s1", TargetVersion: "v1.36.7+k3s1", ControlPlaneVersions: []string{"v1.36.7+k3s1"}},
-		UpgradeImage:             "ghcr.io/k3s-io/k3s-upgrade:v1.36.7-k3s1@sha256:" + strings.Repeat("a", 64),
+		UpstreamUpgradeImage:     "ghcr.io/k3s-io/k3s-upgrade:v1.36.7-k3s1@sha256:" + strings.Repeat("a", 64),
+		UpgradeImage:             "registry.internal:5000/approved/k3s-io/k3s-upgrade:v1.36.7-k3s1@sha256:" + strings.Repeat("a", 64),
 		SUCControllerUID:         "51e36c72-061d-4f75-8191-1a12bcbd5d51",
 		SUCControllerImageDigest: "sha256:" + strings.Repeat("b", 64),
 		RancherManaged:           &notRancherManaged,
@@ -176,5 +177,24 @@ func TestBuildK3sSUCPlanRequiresExplicitClusterOwnershipAndControllerIdentity(t 
 				t.Fatal("missing K3s controller/ownership evidence accepted")
 			}
 		})
+	}
+}
+
+func TestValidateK3sUpgradeArtifactReferencesRequiresExactUpstreamDigest(t *testing.T) {
+	version := "v1.36.7+k3s1"
+	upstream := "ghcr.io/k3s-io/k3s-upgrade:v1.36.7-k3s1@sha256:" + strings.Repeat("a", 64)
+	valid := "registry.airgap.example:5000/approved/k3s-io/k3s-upgrade:v1.36.7-k3s1@sha256:" + strings.Repeat("a", 64)
+	if err := ValidateK3sUpgradeArtifactReferences(upstream, valid, version); err != nil {
+		t.Fatalf("digest-identical offline mirror rejected: %v", err)
+	}
+	for _, invalid := range []string{
+		"registry.airgap.example/k3s-upgrade:v1.36.7-k3s1@sha256:" + strings.Repeat("b", 64),
+		"registry.airgap.example/k3s-upgrade:latest@sha256:" + strings.Repeat("a", 64),
+		"registry.airgap.example/other:v1.36.7-k3s1@sha256:" + strings.Repeat("a", 64),
+		"registry.airgap.example/k3s-upgrade:v1.36.6-k3s1@sha256:" + strings.Repeat("a", 64),
+	} {
+		if err := ValidateK3sUpgradeArtifactReferences(upstream, invalid, version); err == nil {
+			t.Fatalf("invalid runtime artifact %q accepted", invalid)
+		}
 	}
 }

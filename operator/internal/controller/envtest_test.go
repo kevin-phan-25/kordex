@@ -119,9 +119,10 @@ func TestEnvtestK3sPlanAdmissionRemainsDisabledWithoutExecutor(t *testing.T) {
 			NodeSelector:   metav1.LabelSelector{MatchLabels: map[string]string{"k3s-upgrade": "true"}},
 			AllowedActions: []string{protocol.UpgradeK3s},
 			K3sUpgrade: &protocol.K3sUpgradePolicy{
-				SchemaVersion: 1, TargetVersion: "v1.37.1+k3s1",
-				UpgradeImage: "ghcr.io/k3s-io/k3s-upgrade:v1.37.1-k3s1@sha256:" + strings.Repeat("a", 64),
-				SUCNamespace: "system-upgrade", SUCControllerName: "system-upgrade-controller",
+				SchemaVersion: 2, TargetVersion: "v1.37.1+k3s1",
+				UpstreamImage: "ghcr.io/k3s-io/k3s-upgrade:v1.37.1-k3s1@sha256:" + strings.Repeat("a", 64),
+				UpgradeImage:  "registry.internal:5000/approved/k3s-io/k3s-upgrade:v1.37.1-k3s1@sha256:" + strings.Repeat("a", 64),
+				SUCNamespace:  "system-upgrade", SUCControllerName: "system-upgrade-controller",
 				SUCControllerUID: "11111111-1111-4111-8111-111111111111", SUCControllerImageDigest: "sha256:" + strings.Repeat("b", 64),
 				Timeout: 30 * time.Minute,
 			},

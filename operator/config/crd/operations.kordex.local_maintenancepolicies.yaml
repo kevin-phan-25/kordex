@@ -72,12 +72,14 @@ spec:
                 type: integer
               k3sUpgrade:
                 description: |-
-                  K3sUpgrade binds a native SUC upgrade image and controller identity. The
-                  operator currently rejects mutation until the K3s executor is available.
+                  K3sUpgrade binds exact upstream and runtime artifact identities plus the
+                  inspected SUC controller identity. K3s execution remains disabled until
+                  the native executor and privileged workload admission boundary are ready.
                 properties:
                   schemaVersion:
                     enum:
                     - 1
+                    - 2
                     type: integer
                   sucControllerImageDigest:
                     pattern: ^sha256:[a-f0-9]{64}$
@@ -100,6 +102,9 @@ spec:
                     format: int64
                     type: integer
                   upgradeImage:
+                    pattern: ^(?:[a-z0-9][a-z0-9.-]*(?::[0-9]{1,5})?/)?(?:[a-z0-9]+(?:[._-][a-z0-9]+)*/)*k3s-upgrade:v[0-9]+\.[0-9]+\.[0-9]+-k3s[0-9]+@sha256:[a-f0-9]{64}$
+                    type: string
+                  upstreamImage:
                     pattern: ^ghcr\.io/k3s-io/k3s-upgrade:v[0-9]+\.[0-9]+\.[0-9]+-k3s[0-9]+@sha256:[a-f0-9]{64}$
                     type: string
                 required:
