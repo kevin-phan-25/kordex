@@ -91,6 +91,15 @@ func audit(ctx context.Context, tx pgx.Tx, org, actor, action, resource, request
 	if !json.Valid(metadata) {
 		return errors.New("invalid audit metadata")
 	}
+	// audit_events.metadata is JSONB, which normalizes object-key ordering.
+	// Hash the exact representation that JSONB will return on a later read;
+	// hashing the caller's raw JSON can make an otherwise valid audit record
+	// unverifiable after persistence when metadata came from a struct.
+	var persistedMetadata string
+	if err := tx.QueryRow(ctx, `SELECT $1::jsonb::text`, string(metadata)).Scan(&persistedMetadata); err != nil {
+		return err
+	}
+	metadata = json.RawMessage(persistedMetadata)
 	if _, err := tx.Exec(ctx, "INSERT INTO audit_chain_heads(organization_id) VALUES ($1) ON CONFLICT DO NOTHING", org); err != nil {
 		return err
 	}
