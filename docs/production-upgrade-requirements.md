@@ -102,6 +102,20 @@ Kustomize renderer. No fresh Kubernetes installation of this component was
 performed. UPG-12 and UPG-18 remain incomplete; historical audit records
 remain unmodified and unverified from event 11.
 
+The local disposable `make dev-check` now starts the compiled
+`kordex-recovery-witness` process for the replay-registry PostgreSQL E2E when
+the separate witness database is provided. That run uses the real root-signed
+binding, authority key, mTLS identity, namespace allowlist, and durable witness
+store rather than the in-process witness fixture. On 2026-12-04 both the
+trust-state and replay-registry PostgreSQL E2E suites passed; diagnostics are
+preserved in the owner-only dev-trust log
+`~/.local/state/kordex/dev-trust/diagnostics/dev-check-20261204T235109Z-2f09b96b6078a4fb.log`.
+The disposable databases were removed after success. This closes the test gap
+for the replay-registry/shared-witness wire integration, but remains
+single-host development verification; it does not connect the witness to the
+persistent hub or qualify rollback protection, recovery authority independence,
+or K3s execution. UPG-12 and UPG-18 remain incomplete.
+
 Application-level restore and audit-integrity disclosure — 2026-12-04
 (partial UPG-18): a private pre-deployment PostgreSQL backup was restored into
 an isolated database, then migrations 015–017 were applied by current source

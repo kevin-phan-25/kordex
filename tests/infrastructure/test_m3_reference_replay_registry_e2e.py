@@ -165,6 +165,34 @@ def _wait_ready(url: str, ca_cert: Path, proc: subprocess.Popen, log_path: Path,
     raise AssertionError(f"replay registry not ready at {url}: {last_err}")
 
 
+def _wait_http_ready(url: str, proc: subprocess.Popen, log_path: Path, service: str, timeout_s: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    last_err: Exception | None = None
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            log = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+            raise AssertionError(f"{service} exited early rc={proc.returncode}\n{log}")
+        try:
+            with urllib.request.urlopen(url, timeout=2) as resp:
+                if resp.status == 200:
+                    return
+        except Exception as err:  # noqa: BLE001
+            last_err = err
+        time.sleep(0.2)
+    raise AssertionError(f"{service} not ready at {url}: {last_err}")
+
+
+def _stop_process(proc: subprocess.Popen | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
 class TestReplayRegistryPackaging(unittest.TestCase):
     def test_reproducible_wheel_and_zero_env_or_cloud_sdks(self) -> None:
         src_dir = ADAPTER_PKG_DIR / "src" / "kordex_m3_replay_registry_adapter"
@@ -192,6 +220,7 @@ class TestReplayRegistryPackaging(unittest.TestCase):
 class TestReplayRegistryRealPostgresE2E(unittest.TestCase):
     def test_conformance_and_provenance_wire_compat_against_real_go_and_postgres(self) -> None:
         db_url = os.environ.get("KORDEX_TEST_DATABASE_URL", "").strip()
+        witness_db_url = os.environ.get("KORDEX_WITNESS_TEST_DATABASE_URL", "").strip()
         replay_database_name = os.environ.get("KORDEX_REPLAY_TEST_DATABASE_NAME", "kordex_replay_test").strip()
         if not db_url:
             self.skipTest("KORDEX_TEST_DATABASE_URL not set; skipping real Go+Postgres replay registry E2E")
@@ -205,6 +234,13 @@ class TestReplayRegistryRealPostgresE2E(unittest.TestCase):
                 ["go", "build", "-C", str(REPO_ROOT / "control-plane"), "-o", str(binary), "./cmd/kordex-replay-registry"],
                 check=True,
             )
+            witness_binary: Path | None = None
+            if witness_db_url:
+                witness_binary = root / "kordex-recovery-witness"
+                subprocess.run(
+                    ["go", "build", "-C", str(REPO_ROOT / "control-plane"), "-o", str(witness_binary), "./cmd/kordex-recovery-witness"],
+                    check=True,
+                )
 
             builder = ADAPTER_PKG_DIR / "build_reproducible_wheel.py"
             build_info = json.loads(subprocess.run(
@@ -233,18 +269,16 @@ class TestReplayRegistryRealPostgresE2E(unittest.TestCase):
             db_url_file = keys_dir / "db.url"
             db_url_file.write_text(db_url + "\n", encoding="utf-8")
             os.chmod(db_url_file, 0o600)
+            witness_db_url_file = keys_dir / "witness-db.url"
+            witness_db_url_file.write_text(witness_db_url + "\n", encoding="utf-8")
+            os.chmod(witness_db_url_file, 0o600)
 
             customer_id = "kordex-internal-qualification"
             registry_id = "kiqt-replay-registry-v1"
             witness_id = "kiqt-replay-witness-e2e"
             witness_port = _free_port()
+            witness_probe_port = _free_port()
             witness_endpoint = f"https://127.0.0.1:{witness_port}"
-            test_witness = TestReplayWitness(
-                witness_endpoint, pki["ca_cert"], pki["server_cert"], pki["server_key"],
-                cp_pub, wit_priv, witness_id, registry_id, cp_fp,
-                customer_trust.canonical_json, _sign_ed25519,
-            )
-            self.addCleanup(test_witness.close)
 
             now = dt.datetime.now(dt.timezone.utc)
             witness_binding = {
@@ -267,6 +301,43 @@ class TestReplayRegistryRealPostgresE2E(unittest.TestCase):
             witness_binding_sig_file.write_bytes(_sign_ed25519(root_priv, witness_binding_bytes))
             os.chmod(witness_binding_file, 0o444)
             os.chmod(witness_binding_sig_file, 0o444)
+
+            witness_state: dict[str, subprocess.Popen | None] = {"proc": None}
+            witness_log_path = root / "witness.log"
+            if witness_binary is not None:
+                witness_cmd = [
+                    str(witness_binary),
+                    "--listen", f"127.0.0.1:{witness_port}",
+                    "--probe-listen", f"127.0.0.1:{witness_probe_port}",
+                    "--database-url-file", str(witness_db_url_file),
+                    "--witness-id", witness_id,
+                    "--customer-id", customer_id,
+                    "--authority-id", registry_id,
+                    "--allowed-namespaces", "production,kordex-conformance-e2e-001",
+                    "--endpoint", witness_endpoint,
+                    "--authority-public-key-file", str(cp_pub),
+                    "--witness-private-key-file", str(wit_priv),
+                    "--production-root-public-key-file", str(root_pub),
+                    "--witness-binding-file", str(witness_binding_file),
+                    "--witness-binding-signature-file", str(witness_binding_sig_file),
+                    "--tls-cert-file", str(pki["server_cert"]),
+                    "--tls-key-file", str(pki["server_key"]),
+                    "--client-ca-file", str(pki["ca_cert"]),
+                    "--allowed-client-subjects-json", json.dumps(["CN=kordex-replay-client"], separators=(",", ":")),
+                ]
+                witness_fh = open(witness_log_path, "ab")
+                witness_proc = subprocess.Popen(witness_cmd, stdout=witness_fh, stderr=subprocess.STDOUT)
+                witness_fh.close()
+                witness_state["proc"] = witness_proc
+                self.addCleanup(_stop_process, witness_proc)
+                _wait_http_ready(f"http://127.0.0.1:{witness_probe_port}/readyz", witness_proc, witness_log_path, "recovery witness")
+            else:
+                test_witness = TestReplayWitness(
+                    witness_endpoint, pki["ca_cert"], pki["server_cert"], pki["server_key"],
+                    cp_pub, wit_priv, witness_id, registry_id, cp_fp,
+                    customer_trust.canonical_json, _sign_ed25519,
+                )
+                self.addCleanup(test_witness.close)
 
             prod_floor_file = keys_dir / "prod-floor.json"
             prod_floor_file.write_text(json.dumps([{"namespace": "production", "minSequence": 0}]) + "\n", encoding="utf-8")
@@ -668,6 +739,7 @@ class TestReplayRegistryRealPostgresE2E(unittest.TestCase):
                     self.assertNotEqual(failed_witness.returncode, 0)
                     self.assertIn("rollback detected", failed_witness.stderr)
             finally:
+                _stop_process(witness_state["proc"])
                 p = state["proc"]
                 if p is not None and p.poll() is None:
                     p.terminate()
