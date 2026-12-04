@@ -186,19 +186,10 @@ func (c MaintenancePolicyCatalog) Validate(now time.Time) error {
 			return fmt.Errorf("duplicate maintenance policy name")
 		}
 		seen[item.Policy.Name] = struct{}{}
-		planCount := 0
-		if item.Upgrade != nil {
-			planCount++
-		}
-		if item.ProviderUpgrade != nil {
-			planCount++
-		}
-		if item.K3sUpgrade != nil {
-			planCount++
-		}
-		if planCount > 1 {
-			return fmt.Errorf("maintenance policy contains conflicting lifecycle plans")
-		}
+		// A policy may expose several independently validated native executors.
+		// The signed operation action and plan digest select exactly one at
+		// execution time; rejecting a host plan alongside a managed-provider
+		// plan prevents mixed fleets from choosing a safe executor per target.
 		if _, err := metav1.LabelSelectorAsSelector(&item.NodeSelector); err != nil {
 			return fmt.Errorf("invalid maintenance policy node selector")
 		}

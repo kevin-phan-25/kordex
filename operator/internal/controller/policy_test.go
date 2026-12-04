@@ -31,6 +31,7 @@ func TestPolicyReconcilerRequiresExplicitActionsAndUpgradePlans(t *testing.T) {
 		{name: "upgrade action without plan", actions: []string{protocol.UpgradePackages}, wantStatus: metav1.ConditionFalse, wantReason: "UpgradeActionPlanMismatch"},
 		{name: "K3s action without plan", actions: []string{protocol.UpgradeK3s}, wantStatus: metav1.ConditionFalse, wantReason: "UpgradeActionPlanMismatch"},
 		{name: "K3s action executor disabled", actions: []string{protocol.UpgradeK3s}, wantStatus: metav1.ConditionFalse, wantReason: "K3sExecutorUnavailable"},
+		{name: "multiple native plans accepted", actions: []string{protocol.UpgradePackages, protocol.UpgradeNodePool}, wantStatus: metav1.ConditionTrue, wantReason: "PolicyAccepted"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -47,6 +48,21 @@ func TestPolicyReconcilerRequiresExplicitActionsAndUpgradePlans(t *testing.T) {
 			}
 			if test.name == "K3s action executor disabled" {
 				policy.Spec.K3sUpgrade = &protocol.K3sUpgradePolicy{SchemaVersion: 1, TargetVersion: "v1.36.7+k3s1", UpgradeImage: "ghcr.io/k3s-io/k3s-upgrade:v1.36.7-k3s1@sha256:" + strings.Repeat("a", 64), SUCNamespace: "system-upgrade", SUCControllerName: "system-upgrade-controller", SUCControllerUID: "11111111-1111-4111-8111-111111111111", SUCControllerImageDigest: "sha256:" + strings.Repeat("b", 64), Timeout: 30 * time.Minute}
+			}
+			if test.name == "multiple native plans accepted" {
+				policy.Spec.Upgrade = &protocol.UpgradePolicy{
+					SchemaVersion: 1, ID: "ubuntu-workers", OSFamily: "debian", OSID: "ubuntu", OSMajor: "24", OSMinor: "04",
+					ExecutionBackend: "ansible-ee", ActionMarkerVersion: 1, PlaybookCatalogID: "kordex.os-upgrade.debian.v2",
+					ExecutionEnvironment: "registry.example.com/kordex/ansible-ee@sha256:" + strings.Repeat("a", 64),
+					PlaybookDigest:       strings.Repeat("b", 64), CollectionsDigest: strings.Repeat("c", 64),
+					Packages: []protocol.PackagePin{{Name: "curl", Version: "8.5.0-1"}}, Channel: "stable", Reboot: protocol.RebootNever,
+					ExecutionTimeout: time.Minute, RebootTimeout: time.Minute, VerificationTimeout: time.Minute, MaxAttempts: 1,
+				}
+				policy.Spec.ProviderUpgrade = &protocol.ProviderNodeUpgradePlan{
+					SchemaVersion: 2, Provider: "gke",
+					Resource:      "projects/test-project/locations/us-central1-a/clusters/test-cluster/nodePools/default-pool",
+					TargetVersion: "1.36.5-gke.100", MaxSurge: 1, Timeout: 5 * time.Minute,
+				}
 			}
 			kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&operations.MaintenancePolicy{}).WithObjects(policy).Build()
 			reconciler := &PolicyReconciler{Client: kubeClient}

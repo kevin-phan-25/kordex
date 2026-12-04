@@ -1014,6 +1014,8 @@ admission boundary, SUC Plan executor, durable local checkpoint writer, restart
 reconciliation, or real K3s operation. K3s remains disabled, and no cloud
 resource was started or mutated.
 
+Per-target native executor policy increment — 2026-12-04 (partial UPG-06/UPG-08/UPG-14): a PostgreSQL-backed regression test exposed that policy validation rejected a single policy containing multiple independently pinned lifecycle plans, even though `UpgradeFleet` resolves one action and digest for each target using live OS/provider identity. This paused a mixed Ubuntu, GKE, and air-gapped Amazon Linux campaign at the second approval stage with `PolicyCatalogInvalidAtAdmission`. Protocol catalog and local policy validation now validate each configured plan independently; the signed per-operation action and exact plan digest still select one executor, and K3s remains independently gated off. Protocol and operator tests pass with `-race`; the reproduced PostgreSQL-backed campaign test passes three consecutive runs. This restores mixed-executor campaign admission only and does not qualify any executor lifecycle or change release qualification status.
+
 ## Compatibility and release rules
 
 Signed action payloads, campaign snapshots, CRD fields, and local journals require explicit schema versions. Adding a new action must not make existing `ValidateOnly` or `DrainAndVerify` permits mean something different. Control plane and operator must reject an unknown action until both advertise support. A migration or conversion strategy is required before changing a released persisted format.

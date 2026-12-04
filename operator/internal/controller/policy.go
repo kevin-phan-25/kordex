@@ -46,23 +46,21 @@ func (r *PolicyReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 		condition.Reason = "UpgradeActionPlanMismatch"
 		condition.Message = "Every allowed upgrade action requires its matching local plan"
 	}
-	if policy.Spec.K3sUpgrade != nil && (policy.Spec.Upgrade != nil || policy.Spec.ProviderUpgrade != nil) || policy.Spec.Upgrade != nil && policy.Spec.ProviderUpgrade != nil {
-		condition.Status = metav1.ConditionFalse
-		condition.Reason = "ConflictingUpgradePlans"
-		condition.Message = "Configure only one self-managed or provider-native upgrade plan"
-	} else if policy.Spec.Upgrade != nil {
+	if policy.Spec.Upgrade != nil {
 		if err := policy.Spec.Upgrade.Validate(); err != nil {
 			condition.Status = metav1.ConditionFalse
 			condition.Reason = "InvalidUpgradePlan"
 			condition.Message = "Self-managed upgrade plan failed validation"
 		}
-	} else if policy.Spec.ProviderUpgrade != nil {
+	}
+	if policy.Spec.ProviderUpgrade != nil {
 		if err := policy.Spec.ProviderUpgrade.Validate(); err != nil {
 			condition.Status = metav1.ConditionFalse
 			condition.Reason = "InvalidUpgradePlan"
 			condition.Message = "Provider-native upgrade plan failed validation"
 		}
-	} else if policy.Spec.K3sUpgrade != nil {
+	}
+	if policy.Spec.K3sUpgrade != nil {
 		if err := policy.Spec.K3sUpgrade.Validate(); err != nil {
 			condition.Status = metav1.ConditionFalse
 			condition.Reason = "InvalidUpgradePlan"

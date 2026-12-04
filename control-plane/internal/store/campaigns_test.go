@@ -1712,7 +1712,7 @@ func TestUpgradeFleetCampaignSnapshotsOnPremAirGappedAndGKEHostTargetsTogether(t
 		record = l.control(l.get(record.ID), "approve", "independent-reviewer", "approver")
 		scheduled := l.tick()
 		if len(scheduled.Operations) != 1 {
-			t.Fatalf("mixed campaign stage admitted %d operations, want one: %+v", len(scheduled.Operations), scheduled)
+			t.Fatalf("mixed campaign stage admitted %d operations, want one: result=%+v campaign=%+v", len(scheduled.Operations), scheduled, l.get(record.ID))
 		}
 		operations, listErr := l.db.ListCampaignOperations(l.ctx, l.org, record.ID, 100, 0)
 		if listErr != nil {
