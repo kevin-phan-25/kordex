@@ -89,6 +89,7 @@ func TestBuildK3sSUCPlanBindsOneTargetAndUsesNativeSafeDefaults(t *testing.T) {
 		Transition:               K3sUpgradeTransition{NodeRole: "agent", CurrentNodeVersion: "v1.36.6+k3s1", TargetVersion: "v1.36.7+k3s1", ControlPlaneVersions: []string{"v1.36.7+k3s1"}},
 		UpstreamUpgradeImage:     "ghcr.io/k3s-io/k3s-upgrade:v1.36.7-k3s1@sha256:" + strings.Repeat("a", 64),
 		UpgradeImage:             "registry.internal:5000/approved/k3s-io/k3s-upgrade:v1.36.7-k3s1@sha256:" + strings.Repeat("a", 64),
+		SUCControllerName:        "system-upgrade-controller",
 		SUCControllerUID:         "51e36c72-061d-4f75-8191-1a12bcbd5d51",
 		SUCControllerImageDigest: "sha256:" + strings.Repeat("b", 64),
 		RancherManaged:           &notRancherManaged,
@@ -100,7 +101,7 @@ func TestBuildK3sSUCPlanBindsOneTargetAndUsesNativeSafeDefaults(t *testing.T) {
 	if plan.APIVersion != "upgrade.cattle.io/v1" || plan.Kind != "Plan" || plan.Metadata.Namespace != request.Namespace || plan.Spec.Version != request.Transition.TargetVersion {
 		t.Fatalf("unexpected SUC Plan identity: %+v", plan)
 	}
-	if plan.Metadata.Annotations["kordex.io/cluster-uid"] != request.ClusterUID || plan.Metadata.Annotations["kordex.io/target-node"] != request.NodeName || plan.Metadata.Annotations["kordex.io/target-node-uid"] != request.NodeUID || plan.Metadata.Annotations["kordex.io/target-node-role"] != request.Transition.NodeRole || plan.Metadata.Annotations["kordex.io/operation-id"] != request.OperationID || plan.Metadata.Annotations["kordex.io/suc-controller-uid"] != request.SUCControllerUID || plan.Metadata.Annotations["kordex.io/suc-controller-image-digest"] != request.SUCControllerImageDigest || plan.Metadata.Annotations["kordex.io/rancher-managed"] != "false" {
+	if plan.Metadata.Annotations["kordex.io/cluster-uid"] != request.ClusterUID || plan.Metadata.Annotations["kordex.io/target-node"] != request.NodeName || plan.Metadata.Annotations["kordex.io/target-node-uid"] != request.NodeUID || plan.Metadata.Annotations["kordex.io/target-node-role"] != request.Transition.NodeRole || plan.Metadata.Annotations["kordex.io/operation-id"] != request.OperationID || plan.Metadata.Annotations["kordex.io/suc-controller-name"] != request.SUCControllerName || plan.Metadata.Annotations["kordex.io/suc-controller-uid"] != request.SUCControllerUID || plan.Metadata.Annotations["kordex.io/suc-controller-image-digest"] != request.SUCControllerImageDigest || plan.Metadata.Annotations["kordex.io/rancher-managed"] != "false" {
 		t.Fatalf("Plan annotations are not bound to the operation and target: %+v", plan.Metadata.Annotations)
 	}
 	if plan.Spec.Concurrency != 1 || plan.Spec.Cordon || plan.Spec.ServiceAccountName != "system-upgrade" || plan.Spec.Upgrade.Image != request.UpgradeImage {
@@ -133,8 +134,8 @@ func TestBuildK3sSUCPlanRejectsMutableOrWrongTargetImage(t *testing.T) {
 		OperationID: "8e831f24-4567-46c8-8995-1e8b17ed473e", Namespace: "system-upgrade",
 		ClusterUID: "107a6fe2-9a93-4c1b-9b68-f21e6a807d10",
 		NodeName:   "worker-1", NodeUID: "c0e51398-4d7f-4e3e-8fcf-a3847eb5c2cb",
-		Transition:       K3sUpgradeTransition{NodeRole: "agent", CurrentNodeVersion: "v1.36.6+k3s1", TargetVersion: "v1.36.7+k3s1", ControlPlaneVersions: []string{"v1.36.7+k3s1"}},
-		SUCControllerUID: "51e36c72-061d-4f75-8191-1a12bcbd5d51", SUCControllerImageDigest: "sha256:" + strings.Repeat("b", 64), RancherManaged: &notRancherManaged,
+		Transition:        K3sUpgradeTransition{NodeRole: "agent", CurrentNodeVersion: "v1.36.6+k3s1", TargetVersion: "v1.36.7+k3s1", ControlPlaneVersions: []string{"v1.36.7+k3s1"}},
+		SUCControllerName: "system-upgrade-controller", SUCControllerUID: "51e36c72-061d-4f75-8191-1a12bcbd5d51", SUCControllerImageDigest: "sha256:" + strings.Repeat("b", 64), RancherManaged: &notRancherManaged,
 	}
 	for name, image := range map[string]string{
 		"mutable tag":      "ghcr.io/k3s-io/k3s-upgrade:v1.36.7-k3s1",
@@ -158,15 +159,17 @@ func TestBuildK3sSUCPlanRequiresExplicitClusterOwnershipAndControllerIdentity(t 
 		OperationID: "8e831f24-4567-46c8-8995-1e8b17ed473e", Namespace: "system-upgrade",
 		ClusterUID: "107a6fe2-9a93-4c1b-9b68-f21e6a807d10",
 		NodeName:   "worker-1", NodeUID: "c0e51398-4d7f-4e3e-8fcf-a3847eb5c2cb",
-		Transition:       K3sUpgradeTransition{NodeRole: "agent", CurrentNodeVersion: "v1.36.6+k3s1", TargetVersion: "v1.36.7+k3s1", ControlPlaneVersions: []string{"v1.36.7+k3s1"}},
-		UpgradeImage:     "ghcr.io/k3s-io/k3s-upgrade:v1.36.7-k3s1@sha256:" + strings.Repeat("a", 64),
-		SUCControllerUID: "51e36c72-061d-4f75-8191-1a12bcbd5d51", SUCControllerImageDigest: "sha256:" + strings.Repeat("b", 64), RancherManaged: &notRancherManaged,
+		Transition:        K3sUpgradeTransition{NodeRole: "agent", CurrentNodeVersion: "v1.36.6+k3s1", TargetVersion: "v1.36.7+k3s1", ControlPlaneVersions: []string{"v1.36.7+k3s1"}},
+		UpgradeImage:      "ghcr.io/k3s-io/k3s-upgrade:v1.36.7-k3s1@sha256:" + strings.Repeat("a", 64),
+		SUCControllerName: "system-upgrade-controller", SUCControllerUID: "51e36c72-061d-4f75-8191-1a12bcbd5d51", SUCControllerImageDigest: "sha256:" + strings.Repeat("b", 64), RancherManaged: &notRancherManaged,
 	}
 	tests := map[string]func(*K3sSUCPlanRequest){
 		"ownership was not checked":   func(r *K3sSUCPlanRequest) { r.RancherManaged = nil },
 		"Rancher manages lifecycle":   func(r *K3sSUCPlanRequest) { managed := true; r.RancherManaged = &managed },
 		"cluster UID absent":          func(r *K3sSUCPlanRequest) { r.ClusterUID = "" },
 		"controller UID absent":       func(r *K3sSUCPlanRequest) { r.SUCControllerUID = "" },
+		"controller name absent":      func(r *K3sSUCPlanRequest) { r.SUCControllerName = "" },
+		"controller name invalid":     func(r *K3sSUCPlanRequest) { r.SUCControllerName = "bad/name" },
 		"controller digest malformed": func(r *K3sSUCPlanRequest) { r.SUCControllerImageDigest = "latest" },
 	}
 	for name, mutate := range tests {

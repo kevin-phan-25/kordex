@@ -24,6 +24,7 @@ type K3sSUCPlanRequest struct {
 	Transition               K3sUpgradeTransition `json:"transition"`
 	UpstreamUpgradeImage     string               `json:"upstreamUpgradeImage,omitempty"`
 	UpgradeImage             string               `json:"upgradeImage"`
+	SUCControllerName        string               `json:"sucControllerName"`
 	SUCControllerUID         string               `json:"sucControllerUid"`
 	SUCControllerImageDigest string               `json:"sucControllerImageDigest"`
 	RancherManaged           *bool                `json:"rancherManaged"`
@@ -79,8 +80,8 @@ func BuildK3sSUCPlan(r K3sSUCPlanRequest) (K3sSUCPlan, error) {
 	if !sha256DigestText.MatchString(r.SUCControllerImageDigest) {
 		return K3sSUCPlan{}, errors.New("K3s SUC controller image digest is required")
 	}
-	if len(validation.IsDNS1123Label(r.Namespace)) != 0 || len(validation.IsDNS1123Subdomain(r.NodeName)) != 0 {
-		return K3sSUCPlan{}, errors.New("K3s Plan namespace or node name is invalid")
+	if len(validation.IsDNS1123Label(r.Namespace)) != 0 || len(validation.IsDNS1123Subdomain(r.NodeName)) != 0 || r.SUCControllerName == "" || len(validation.IsDNS1123Subdomain(r.SUCControllerName)) != 0 {
+		return K3sSUCPlan{}, errors.New("K3s Plan namespace, node name, or SUC controller name is invalid")
 	}
 	if err := ValidateK3sUpgradeTransition(r.Transition); err != nil {
 		return K3sSUCPlan{}, err
@@ -110,6 +111,7 @@ func BuildK3sSUCPlan(r K3sSUCPlanRequest) (K3sSUCPlan, error) {
 				"kordex.io/target-version":              r.Transition.TargetVersion,
 				"kordex.io/upgrade-image":               r.UpgradeImage,
 				"kordex.io/upstream-upgrade-image":      r.UpstreamUpgradeImage,
+				"kordex.io/suc-controller-name":         r.SUCControllerName,
 				"kordex.io/suc-controller-uid":          strings.ToLower(r.SUCControllerUID),
 				"kordex.io/suc-controller-image-digest": r.SUCControllerImageDigest,
 				"kordex.io/rancher-managed":             "false",

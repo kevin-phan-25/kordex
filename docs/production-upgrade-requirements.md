@@ -976,6 +976,20 @@ cryptographically revalidated at execution time, no offline cluster was used,
 and the SUC executor, privileged-workload admission, recovery, and real K3s
 qualification remain incomplete; K3s mutation stays disabled.
 
+K3s native-result verification increment — 2026-12-04 (partial UPG-01/UPG-04/UPG-05/UPG-24):
+the lifecycle verifier now requires the persisted SUC Plan UID and Job UID,
+operation and controller identity annotations, exact Plan spec, exact target
+Node UID, successful Job state, SUC `Complete=True`, SUC latest target version
+and plan hash, and a Ready target Node whose reported K3s version and
+`plan.upgrade.cattle.io/<plan>` label match that hash. Plan creation, Job
+success, or SUC completion alone cannot be treated as operation success. The
+verifier has negative tests for changed identities/spec, failed Jobs, unknown
+completion, stale node version/hash, and unhealthy nodes. `go test ./api/lifecycle
+./api/protocol -run 'K3s' -count=1` passes. This is not wired to a native
+executor or admission boundary: no live SUC version/controller identity or
+generated privileged Job was available for compatibility validation, and no
+K3s Plan was submitted. K3s mutation remains disabled.
+
 ## Compatibility and release rules
 
 Signed action payloads, campaign snapshots, CRD fields, and local journals require explicit schema versions. Adding a new action must not make existing `ValidateOnly` or `DrainAndVerify` permits mean something different. Control plane and operator must reject an unknown action until both advertise support. A migration or conversion strategy is required before changing a released persisted format.
