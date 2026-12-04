@@ -1805,14 +1805,14 @@ UPG-04, UPG-14, UPG-16): PR #15 merged as public main
 `5b34a68ff83b9659a20d46406ca938169fabec53`. The candidate source commit
 `7b88e861ec3cfce8f15732f08371eab165e276ee` has the same Git tree as merged
 main. The control-plane image was built from that source and pushed to the
-existing private lab registry as
-`10.78.0.10:5000/kordex/control-plane@sha256:d763421c39691110be15026f3998806a79ea6df5cebf9721d46f1e792131b493`.
+existing private lab registry with manifest digest
+`sha256:d763421c39691110be15026f3998806a79ea6df5cebf9721d46f1e792131b493`.
 The control-plane, OIDC API, and scheduler deployments rolled out ready on that
 exact digest. Readiness and Keycloak discovery both returned HTTP 200. A fresh
 authorization-code/PKCE login with the operator test principal called the live
 campaign preview API using the validated dashboard ID token; the API returned
 HTTP 200, `startAllowed=false`, and one blocker,
-`LocalOrPersistentDataPresent`, for `kordex-dev-k3s-worker-1`. The previous
+`LocalOrPersistentDataPresent` for the selected worker. The previous
 campaign remains cancelled; this was a read-only preview request and created no
 campaign or operation. The access token with audience `account` was rejected
 with HTTP 401, as expected by this deployment's dashboard ID-token API
