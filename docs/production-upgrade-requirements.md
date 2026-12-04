@@ -5,28 +5,43 @@ This document tracks the production bar requested for Kordex as an infrastructur
 ## Qualification status — authoritative record
 
 K3s SUC executor and admission candidate — 2026-12-04 (partial
-UPG-01/UPG-04/UPG-05/UPG-06/UPG-14/UPG-24): source revision
-`215a1fcda2dc8a7e0fb27343475596ff70a48dae` in draft PR #14 adds the native
-single-node SUC execution reconciler, durable NodeMaintenance checkpoints,
-restart observation, ambiguous-result fencing, live version and recovery
-verification, owner-only cleanup, and a TLS-backed validating webhook for
-SUC Plans, Jobs, and Pods. A Rocky Linux 10.3 KVM VM now runs K3s
-`v1.37.2+k3s1`; the current-source operator image
-`localhost/kordex-dev/operator@sha256:8cc8842f8e4018323c8717095b983df4e8b4d8a486e765e25799a936031a4a3f`
-is deployed there with the webhook enabled and mutation disabled. The pinned
-SUC v0.20.2 controller (source commit
-`96eced818739186f46a0ce1e343fe0aed6d499c7`) was admitted by that webhook and
-reached Ready using image manifest digest
-`sha256:958ab323970750992e5f45e76cd04dfab089d405d54fd510805df212256af5a4`.
-Actual API-server requests admitted unrelated SUC Plan/Pod resources and
-denied an unauthorized Plan, an unowned privileged Job, and an orphan Pod.
-With the operator scaled to zero, the API server rejected the controlled Plan
-because the webhook had no endpoints (`failurePolicy: Fail`); operator restart
-restored the webhook. Evidence is preserved in the private lab directory at
-`/home/cyanide/.local/state/kordex/engineering/2026-12-04/local-k3s-vm/`.
+UPG-01/UPG-04/UPG-05/UPG-06/UPG-14/UPG-24): draft PR #14 revision
+`f1583f409932bcf501cce60bdc3b553cc023116b` adds signed policy schema v3
+binding for both the SUC controller OCI manifest and runtime config digests.
+The actual local K3s API server reported the SUC controller's containerd
+`ImageID` as config digest
+`sha256:117aa2b03eb165b3d0d602828041218b347b61557d3624dd89e5f9e6c1bb473f`,
+which a manifest-only check could not match. Exact runtime digest matching now
+accepts only the separately signed manifest or config digest. The change was
+rebuilt and installed using the Kordex operator Helm chart in the disposable
+Rocky Linux 10.3 KVM cluster running K3s `v1.37.2+k3s1`; source image manifest
+digest is
+`sha256:6dcca1aecfde7e70d110f1e60c2599a2add3eef5ed28a765e2cd7c4034f2f37a`.
+The K3s upgrade executor remains disabled.
 
-The live SUC controller exposed an image-identity incompatibility: containerd
-reports the runtime image config digest (`sha256:117aa2b03eb165b3d0d602828041218b347b61557d3624dd89e5f9e6c1bb473f`) in Pod status, while the policy pins the OCI manifest digest. A local uncommitted fix adds signed policy schema v3 config-digest binding and exact runtime digest checks; protocol, admission, controller, and store tests pass. This fix has not yet been rebuilt or redeployed. K3s admission and mutation gates remain disabled by default. No native K3s version transition, worker upgrade, campaign through the hub, workload availability measurement, or host recovery was performed. The dashboard/campaign flow does not yet expose K3s. This is partial executor and local API-server evidence, not lifecycle qualification; K3s mutation remains unsupported.
+The local kube-apiserver admitted an unrelated non-target SUC Plan and an
+unprivileged unrelated Pod. It rejected an unauthorized Plan, an unowned
+privileged SUC Job, and an orphan controlled Pod. With the operator unavailable,
+the API server rejected controlled Plan creation under `failurePolicy: Fail`;
+after operator restart the webhook returned Ready again. The actual SUC v0.20.2
+controller (source commit `96eced818739186f46a0ce1e343fe0aed6d499c7`) is Ready;
+its approved OCI manifest digest is
+`sha256:958ab323970750992e5f45e76cd04dfab089d405d54fd510805df212256af5a4`.
+Kubernetes API-server envtest exercises the authorized Plan and Job/Pod
+admission path with the runtime config digest as well as negative mutations.
+Protocol, admission, controller, and store Go tests, focused race tests, full
+Go suites, `go vet`, CRD generation, OpenAPI checks, and `make envtest` passed.
+Checksummed live evidence is
+`/home/cyanide/.local/state/kordex/engineering/2026-12-04/local-k3s-vm/admission-f1583f4-live.txt`
+(SHA-256
+`f336010c1c62332fc77527f7ae1ba6ed9b5441f207ca536c5964ef77bf37b5e2`).
+
+This remains admission and executor implementation evidence, not a K3s
+lifecycle qualification. The local cluster has one SQLite control-plane node
+and no worker; campaign/dashboard wiring does not yet issue a K3s transition.
+No native K3s mutation, workload-bearing worker upgrade, application
+availability measurement, or host recovery was performed. K3s mutation remains
+unsupported and disabled by default.
 
 M3 qualification controller increment — 2026-11-22 (partial UPG-09/UPG-18/UPG-25):
 `scripts/m3_qualification.py` now composes explicit local/customer stages and
