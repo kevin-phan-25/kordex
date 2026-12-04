@@ -37,8 +37,8 @@ func ValidateK3sUpgradeTransition(t K3sUpgradeTransition) error {
 	if target.major != current.major || target.minor-current.minor > 1 {
 		return errors.New("K3s upgrade cannot change major versions or skip a minor release")
 	}
-	if len(t.ControlPlaneVersions) == 0 || len(t.ControlPlaneVersions) > 5 {
-		return errors.New("K3s control-plane version inventory must contain one to five servers")
+	if len(t.ControlPlaneVersions) == 0 || len(t.ControlPlaneVersions) > 1000 {
+		return errors.New("K3s control-plane version inventory must contain one to 1000 servers")
 	}
 	controlPlane := make([]k3sVersion, 0, len(t.ControlPlaneVersions))
 	for _, raw := range t.ControlPlaneVersions {

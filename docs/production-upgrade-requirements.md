@@ -934,9 +934,12 @@ K3s version-transition preflight increment — 2026-12-04 (partial UPG-02/UPG-06
 `api/lifecycle.ValidateK3sUpgradeTransition` validates exact K3s release syntax,
 forward-only same/next-minor transitions, observed control-plane skew, server
 membership, and the requirement that every server reach the target before
-agents advance. `go test ./api/lifecycle -count=1` passes the focused positive
-and negative cases. This is a pure validation helper only: no signed K3s
-campaign action, artifact verification, SUC Plan adapter, execution,
+agents advance. `BuildK3sSUCPlan` constructs a single-node Plan with an
+operation-unique selector, exact target version, and immutable target-version
+upgrade image; it leaves cordon/drain to Kordex and emits no release channel.
+`go test -race ./api/... -count=1` and `go vet ./api/...` pass. These are
+contract and serialization tests only: no signed K3s campaign action, live
+SUC identity/privileged-job verification, Plan submission, execution,
 checkpoint/recovery path, or real cluster upgrade is implemented by this
 increment; K3s mutation remains unsupported.
 
