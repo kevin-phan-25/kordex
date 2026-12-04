@@ -43,6 +43,19 @@ providerUpgrade:
   # GKE native node-pool updates are separately opt-in and require Workload Identity.
   gkeEnabled: false
   gcpServiceAccount: ""
+k3sAdmission:
+  # Enables only the fail-closed SUC admission boundary. It does not enable the
+  # K3s lifecycle executor or advertise UpgradeK3s capability.
+  enabled: false
+  sucNamespace: system-upgrade
+  jobControllerPrincipal: system:kube-controller-manager
+  tlsSecretName: kordex-operator-admission
+  caBundle: ""
+  # Restrict webhook Service ingress to the Kubernetes API server's source
+  # range/identity. The exact peers are cluster-network specific.
+  ingressPeers: []
+k3sExecutor:
+  enabled: false
 etcd:
   # Configure only for reachable self-managed etcd endpoints. The TLS secret
   # must contain ca.crt, tls.crt, and tls.key. Empty endpoints keep CP work blocked.

@@ -49,7 +49,7 @@ func validObservedK3sOperation(t *testing.T) K3sSUCObservedOperation {
 		TargetNodeReady: true, TargetK3sVersion: "v1.36.7+k3s1", TargetPlanHash: "approved-suc-plan-hash",
 		ExpectedJobUID: "c0ffee00-0000-4000-8000-000000000002", JobUID: "c0ffee00-0000-4000-8000-000000000002",
 		JobSucceeded: true, JobOperationID: annotations["kordex.io/operation-id"],
-		JobPlanName: plan.Metadata.Name, JobNodeName: "worker-1", JobVersion: "v1.36.7+k3s1",
+		JobPlanName: plan.Metadata.Name, JobNodeName: "worker-1", JobVersion: SUCVersionLabelValue("v1.36.7+k3s1"),
 		JobController: "system-upgrade-controller", JobClusterUID: annotations["kordex.io/cluster-uid"],
 		JobTargetNodeUID: annotations["kordex.io/target-node-uid"], JobControllerUID: annotations["kordex.io/suc-controller-uid"],
 		JobControllerImageDigest: annotations["kordex.io/suc-controller-image-digest"],

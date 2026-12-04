@@ -1,0 +1,101 @@
+diff --git a/pkg/apis/upgrade.cattle.io/constants.go b/pkg/apis/upgrade.cattle.io/constants.go
+index b0c1c83..5b1192a 100644
+--- a/pkg/apis/upgrade.cattle.io/constants.go
++++ b/pkg/apis/upgrade.cattle.io/constants.go
+@@ -1,6 +1,10 @@
+ package upgrade
+ 
+-import "path"
++import (
++	"crypto/sha256"
++	"encoding/hex"
++	"path"
++)
+ 
+ const (
+ 	// AnnotationTTLSecondsAfterFinished is used to store a fallback value for job.spec.ttlSecondsAfterFinished
+@@ -34,3 +38,12 @@ const (
+ func LabelPlanName(name string) string {
+ 	return path.Join(LabelPlanSuffix, name)
+ }
++
++// LabelVersionValue provides a Kubernetes-label-safe identity for a plan
++// version. The exact version remains in the Plan and Job environment. A
++// truncated SHA-256 digest avoids invalid characters such as '+' in K3s
++// versions while staying within Kubernetes' 63-character label-value limit.
++func LabelVersionValue(version string) string {
++	digest := sha256.Sum256([]byte(version))
++	return hex.EncodeToString(digest[:30])
++}
+diff --git a/pkg/apis/upgrade.cattle.io/constants_test.go b/pkg/apis/upgrade.cattle.io/constants_test.go
+new file mode 100644
+index 0000000..85c47c9
+--- /dev/null
++++ b/pkg/apis/upgrade.cattle.io/constants_test.go
+@@ -0,0 +1,22 @@
++package upgrade
++
++import "testing"
++
++func TestLabelVersionValueIsStableAndKubernetesLabelSafe(t *testing.T) {
++	version := "v1.36.7+k3s1"
++	got := LabelVersionValue(version)
++	if got != LabelVersionValue(version) {
++		t.Fatal("label value is not deterministic")
++	}
++	if len(got) > 63 {
++		t.Fatalf("label value length %d exceeds Kubernetes limit", len(got))
++	}
++	for _, r := range got {
++		if !((r >= 'a' && r <= 'f') || (r >= '0' && r <= '9')) {
++			t.Fatalf("label value contains invalid character %q", r)
++		}
++	}
++	if got == version || got == LabelVersionValue("v1.36.7+k3s2") {
++		t.Fatal("label value must preserve distinct exact version identities")
++	}
++}
+diff --git a/pkg/upgrade/handle_batch.go b/pkg/upgrade/handle_batch.go
+index 33359ad..691acdd 100644
+--- a/pkg/upgrade/handle_batch.go
++++ b/pkg/upgrade/handle_batch.go
+@@ -61,7 +61,7 @@ func (ctl *Controller) handleJobs(ctx context.Context) error {
+ 		}
+ 		// if this job was applying a different version then just delete it
+ 		// this has the side-effect of only ever retaining one job per node during the TTL window
+-		if planVersion != plan.Status.LatestVersion {
++		if planVersion != upgradeapi.LabelVersionValue(plan.Status.LatestVersion) {
+ 			return obj, deleteJob(jobs, obj, metav1.DeletePropagationBackground)
+ 		}
+ 		// trigger the plan when we're done, might free up a concurrency slot
+diff --git a/pkg/upgrade/job/job.go b/pkg/upgrade/job/job.go
+index c038762..d227c27 100644
+--- a/pkg/upgrade/job/job.go
++++ b/pkg/upgrade/job/job.go
+@@ -169,7 +169,7 @@ func New(plan *upgradeapiv1.Plan, node *corev1.Node, controllerName string) *bat
+ 		upgradeapi.LabelExclusive:  exclusiveString,
+ 		upgradeapi.LabelNode:       node.Name,
+ 		upgradeapi.LabelPlan:       plan.Name,
+-		upgradeapi.LabelVersion:    plan.Status.LatestVersion,
++		upgradeapi.LabelVersion:    upgradeapi.LabelVersionValue(plan.Status.LatestVersion),
+ 		labelPlanName:              plan.Status.LatestHash,
+ 	}
+ 
+diff --git a/pkg/upgrade/job/job_suite_test.go b/pkg/upgrade/job/job_suite_test.go
+index 17317cc..44280d5 100644
+--- a/pkg/upgrade/job/job_suite_test.go
++++ b/pkg/upgrade/job/job_suite_test.go
+@@ -129,4 +129,13 @@ var _ = Describe("Jobs", func() {
+ 			})
+ 		})
+ 	})
++
++	It("uses a Kubernetes-safe version label and keeps the exact K3s version in the native upgrade environment", func() {
++		plan.Status.LatestVersion = "v1.36.7+k3s1"
++		plan.Status.LatestHash = "approved-hash"
++		job := sucjob.New(plan, node, "system-upgrade-controller")
++		Expect(job.Labels["upgrade.cattle.io/version"]).To(Equal("b34241c9626f675185c76f85da3e5b225ba94ca0cf6b8463afc77166e4e6"))
++		Expect(job.Spec.Template.Labels["upgrade.cattle.io/version"]).To(Equal(job.Labels["upgrade.cattle.io/version"]))
++		Expect(job.Spec.Template.Spec.Containers[0].Env).To(ContainElement(corev1.EnvVar{Name: "SYSTEM_UPGRADE_PLAN_LATEST_VERSION", Value: "v1.36.7+k3s1"}))
++	})
+ })

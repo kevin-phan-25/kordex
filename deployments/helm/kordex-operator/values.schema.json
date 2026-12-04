@@ -29,8 +29,65 @@
         }
       },
       "additionalProperties": true
+    },
+    "k3sAdmission": {
+      "type": "object",
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "sucNamespace": {"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"},
+        "jobControllerPrincipal": {"type": "string", "minLength": 1, "maxLength": 253},
+        "tlsSecretName": {"type": "string", "minLength": 1, "maxLength": 253, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"},
+        "caBundle": {"type": "string"},
+        "ingressPeers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "namespaceSelector": {"$ref": "#/definitions/podSelector"},
+              "podSelector": {"$ref": "#/definitions/podSelector"},
+              "ipBlock": {"$ref": "#/definitions/networkPolicyPeer/properties/ipBlock"}
+            },
+            "anyOf": [
+              {"required": ["namespaceSelector"]},
+              {"required": ["podSelector"]},
+              {"required": ["ipBlock"]}
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "allOf": [{
+        "if": {"properties": {"enabled": {"const": true}}, "required": ["enabled"]},
+        "then": {
+          "required": ["caBundle", "ingressPeers", "jobControllerPrincipal"],
+          "properties": {
+            "caBundle": {"minLength": 1},
+            "ingressPeers": {"minItems": 1}
+          }
+        }
+      }],
+      "additionalProperties": false
+    },
+    "k3sExecutor": {
+      "type": "object",
+      "properties": {
+        "enabled": {"type": "boolean"}
+      },
+      "additionalProperties": false
     }
   },
+  "allOf": [{
+    "if": {
+      "properties": {"k3sExecutor": {"properties": {"enabled": {"const": true}}, "required": ["enabled"]}},
+      "required": ["k3sExecutor"]
+    },
+    "then": {
+      "properties": {
+        "k3sAdmission": {"properties": {"enabled": {"const": true}}, "required": ["enabled"]}
+      },
+      "required": ["k3sAdmission"]
+    }
+  }],
   "definitions": {
     "podSelector": {
       "type": "object",

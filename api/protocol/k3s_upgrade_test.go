@@ -287,3 +287,16 @@ func TestK3sOperationReportRequiresCompleteNativeAndWorkloadEvidenceForSuccess(t
 		})
 	}
 }
+
+func TestK3sActionAllowsTerminalFailureBeforeNativeExecutionOnly(t *testing.T) {
+	for _, phase := range []string{"Preflighting", "Cordoning", "Draining"} {
+		if !maintenanceActionEdge(UpgradeK3s, phase, "Failed") {
+			t.Errorf("K3s %s must be able to report a terminal failure when no native execution can continue", phase)
+		}
+	}
+	for _, phase := range []string{"Executing", "VerifyingNode", "VerifyingWorkloads"} {
+		if maintenanceActionEdge(UpgradeK3s, phase, "Failed") {
+			t.Errorf("K3s %s must remain in recovery handling instead of terminal failure", phase)
+		}
+	}
+}

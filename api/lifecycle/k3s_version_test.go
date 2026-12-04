@@ -104,7 +104,7 @@ func TestBuildK3sSUCPlanBindsOneTargetAndUsesNativeSafeDefaults(t *testing.T) {
 	if plan.Metadata.Annotations["kordex.io/cluster-uid"] != request.ClusterUID || plan.Metadata.Annotations["kordex.io/target-node"] != request.NodeName || plan.Metadata.Annotations["kordex.io/target-node-uid"] != request.NodeUID || plan.Metadata.Annotations["kordex.io/target-node-role"] != request.Transition.NodeRole || plan.Metadata.Annotations["kordex.io/operation-id"] != request.OperationID || plan.Metadata.Annotations["kordex.io/suc-controller-name"] != request.SUCControllerName || plan.Metadata.Annotations["kordex.io/suc-controller-uid"] != request.SUCControllerUID || plan.Metadata.Annotations["kordex.io/suc-controller-image-digest"] != request.SUCControllerImageDigest || plan.Metadata.Annotations["kordex.io/rancher-managed"] != "false" {
 		t.Fatalf("Plan annotations are not bound to the operation and target: %+v", plan.Metadata.Annotations)
 	}
-	if plan.Spec.Concurrency != 1 || plan.Spec.Cordon || plan.Spec.ServiceAccountName != "system-upgrade" || plan.Spec.Upgrade.Image != request.UpgradeImage {
+	if plan.Spec.Concurrency != 1 || plan.Spec.Cordon || plan.Spec.ServiceAccountName != K3sExecutionServiceAccount || plan.Spec.Upgrade.Image != request.UpgradeImage {
 		t.Fatalf("unsafe SUC Plan settings: %+v", plan.Spec)
 	}
 	if plan.Metadata.Labels[K3sUpgradeManagedLabel] != "true" {

@@ -94,8 +94,8 @@ var k3sTargetVersionPattern = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+\+k3s[
 var k3sCheckpointEdges = map[K3sCheckpointPhase]map[K3sCheckpointPhase]struct{}{
 	K3sCheckpointReserved:         {K3sCheckpointPlanSubmission: {}, K3sCheckpointFailed: {}},
 	K3sCheckpointPlanSubmission:   {K3sCheckpointPlanSubmitted: {}, K3sCheckpointOutcomeUnknown: {}, K3sCheckpointFailed: {}},
-	K3sCheckpointPlanSubmitted:    {K3sCheckpointJobAdmitted: {}, K3sCheckpointOutcomeUnknown: {}, K3sCheckpointFailed: {}},
-	K3sCheckpointJobAdmitted:      {K3sCheckpointExecuting: {}, K3sCheckpointOutcomeUnknown: {}, K3sCheckpointFailed: {}},
+	K3sCheckpointPlanSubmitted:    {K3sCheckpointJobAdmitted: {}, K3sCheckpointOutcomeUnknown: {}, K3sCheckpointRecoveryRequired: {}, K3sCheckpointFailed: {}},
+	K3sCheckpointJobAdmitted:      {K3sCheckpointExecuting: {}, K3sCheckpointOutcomeUnknown: {}, K3sCheckpointRecoveryRequired: {}, K3sCheckpointFailed: {}},
 	K3sCheckpointExecuting:        {K3sCheckpointNodeReconnecting: {}, K3sCheckpointVerifying: {}, K3sCheckpointOutcomeUnknown: {}, K3sCheckpointRecoveryRequired: {}},
 	K3sCheckpointNodeReconnecting: {K3sCheckpointVerifying: {}, K3sCheckpointOutcomeUnknown: {}, K3sCheckpointRecoveryRequired: {}},
 	K3sCheckpointVerifying:        {K3sCheckpointWorkloadRecovery: {}, K3sCheckpointCompleted: {}, K3sCheckpointOutcomeUnknown: {}, K3sCheckpointRecoveryRequired: {}, K3sCheckpointFailed: {}},
@@ -121,10 +121,10 @@ func (c K3sUpgradeCheckpoint) Validate() error {
 	if c.Phase == K3sCheckpointReserved && c.MutationMayHaveStarted || c.Phase != K3sCheckpointReserved && c.Phase != K3sCheckpointFailed && !c.MutationMayHaveStarted {
 		return errors.New("K3s mutation uncertainty flag conflicts with checkpoint phase")
 	}
-	if (c.Phase == K3sCheckpointPlanSubmitted || c.Phase == K3sCheckpointJobAdmitted || c.Phase == K3sCheckpointExecuting || c.Phase == K3sCheckpointNodeReconnecting || c.Phase == K3sCheckpointVerifying || c.Phase == K3sCheckpointWorkloadRecovery || c.Phase == K3sCheckpointCompleted || c.Phase == K3sCheckpointRecoveryRequired || c.Phase == K3sCheckpointManualIntervention) && c.PlanUID == "" {
+	if (c.Phase == K3sCheckpointPlanSubmitted || c.Phase == K3sCheckpointJobAdmitted || c.Phase == K3sCheckpointExecuting || c.Phase == K3sCheckpointNodeReconnecting || c.Phase == K3sCheckpointVerifying || c.Phase == K3sCheckpointWorkloadRecovery || c.Phase == K3sCheckpointCompleted) && c.PlanUID == "" {
 		return errors.New("K3s checkpoint phase requires the persisted SUC Plan UID")
 	}
-	if (c.Phase == K3sCheckpointJobAdmitted || c.Phase == K3sCheckpointExecuting || c.Phase == K3sCheckpointNodeReconnecting || c.Phase == K3sCheckpointVerifying || c.Phase == K3sCheckpointWorkloadRecovery || c.Phase == K3sCheckpointCompleted || c.Phase == K3sCheckpointRecoveryRequired || c.Phase == K3sCheckpointManualIntervention) && (c.JobName == "" || c.JobUID == "") {
+	if (c.Phase == K3sCheckpointJobAdmitted || c.Phase == K3sCheckpointExecuting || c.Phase == K3sCheckpointNodeReconnecting || c.Phase == K3sCheckpointVerifying || c.Phase == K3sCheckpointWorkloadRecovery || c.Phase == K3sCheckpointCompleted) && (c.JobName == "" || c.JobUID == "") {
 		return errors.New("K3s checkpoint phase requires the persisted SUC Job identity")
 	}
 	if c.RunningVersion != "" && !k3sTargetVersionPattern.MatchString(c.RunningVersion) {

@@ -20,9 +20,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/controller-runtime/pkg/webhook"
+	controlleradmission "sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	operations "kordex.local/api/operations/v1alpha1"
 	"kordex.local/api/protocol"
+	k3sadmission "kordex.local/operator/internal/admission"
 	"kordex.local/operator/internal/controller"
 	"kordex.local/operator/internal/execution"
 	"kordex.local/operator/internal/observability"
@@ -101,6 +104,24 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	webhookEnabled, err := configuredK3sAdmissionEnabled()
+	if err != nil {
+		return err
+	}
+	k3sExecutorEnabled, err := configuredK3sExecutorEnabled(webhookEnabled)
+	if err != nil {
+		return err
+	}
+	var webhookServer webhook.Server
+	if webhookEnabled {
+		certDir := envOrDefault("KORDEX_ADMISSION_CERT_DIR", "/var/run/kordex-admission/tls")
+		for _, name := range []string{"tls.crt", "tls.key"} {
+			if _, err := os.Stat(certDir + "/" + name); err != nil {
+				return fmt.Errorf("K3s admission TLS file %s is unavailable: %w", name, err)
+			}
+		}
+		webhookServer = webhook.NewServer(webhook.Options{Port: 9443, CertDir: certDir, CertName: "tls.crt", KeyName: "tls.key"})
+	}
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		LeaderElection:          true,
 		LeaderElectionID:        "kordex-operator",
@@ -108,6 +129,7 @@ func run(logger *slog.Logger) error {
 		Cache:                   cache.Options{DefaultNamespaces: map[string]cache.Config{namespace: {}}},
 		Metrics:                 metricsserver.Options{BindAddress: envOrDefault("KORDEX_METRICS_ADDR", "127.0.0.1:8082")},
 		HealthProbeBindAddress:  envOrDefault("KORDEX_HEALTH_PROBE_ADDR", ":8081"),
+		WebhookServer:           webhookServer,
 	})
 	if err != nil {
 		return err
@@ -117,6 +139,14 @@ func run(logger *slog.Logger) error {
 	}
 	if err = operations.AddToScheme(mgr.GetScheme()); err != nil {
 		return err
+	}
+	if webhookEnabled {
+		serviceAccount := envOrDefault("KORDEX_OPERATOR_SERVICE_ACCOUNT", "kordex-operator")
+		boundary := &k3sadmission.K3sBoundary{Reader: mgr.GetAPIReader(), Kube: kube, Dynamic: dynamicClient, Keys: keys,
+			ClusterID: cluster, OperationNamespace: namespace, SUCNamespace: os.Getenv("KORDEX_SUC_NAMESPACE"),
+			OperatorServiceAccount: serviceAccount,
+			JobControllerPrincipal: envOrDefault("KORDEX_SUC_JOB_CONTROLLER_PRINCIPAL", k3sadmission.K3sJobControllerUser)}
+		mgr.GetWebhookServer().Register("/validate-k3s-execution", &controlleradmission.Webhook{Handler: boundary})
 	}
 	upgrader, err := configuredUpgradeExecutor(kube, namespace)
 	if err != nil {
@@ -170,11 +200,11 @@ func run(logger *slog.Logger) error {
 		}
 	}()
 	checker := &safety.Checker{Reader: mgr.GetAPIReader(), Storage: safety.RookCephStorage{Reader: mgr.GetAPIReader(), Dynamic: dynamicClient, Metrics: safety.RookServiceMetrics{Reader: mgr.GetAPIReader(), TLSConfig: rookMetricsTLS}}, Quorum: quorum, API: apiHealth{Client: kube.Discovery().RESTClient()}}
-	reconciler := &controller.Reconciler{Client: mgr.GetClient(), Reader: mgr.GetAPIReader(), Checker: checker, Evictor: execution.KubernetesEvictor{Client: kube}, Upgrader: upgrader, Kured: kured, GKE: gkeUpgrader, Keys: keys, ClusterID: cluster, Logger: logger}
+	reconciler := &controller.Reconciler{Client: mgr.GetClient(), Reader: mgr.GetAPIReader(), Checker: checker, Evictor: execution.KubernetesEvictor{Client: kube}, Upgrader: upgrader, Kured: kured, GKE: gkeUpgrader, K3sDynamic: dynamicClient, K3sExecutorEnabled: k3sExecutorEnabled, K3sAdmissionEnabled: webhookEnabled, Keys: keys, ClusterID: cluster, Logger: logger}
 	if err = reconciler.SetupWithManager(mgr); err != nil {
 		return err
 	}
-	if err = (&controller.PolicyReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr); err != nil {
+	if err = (&controller.PolicyReconciler{Client: mgr.GetClient(), K3sEnabled: k3sExecutorEnabled && webhookEnabled}).SetupWithManager(mgr); err != nil {
 		return err
 	}
 	if err = (&controller.CampaignReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr); err != nil {
@@ -182,7 +212,7 @@ func run(logger *slog.Logger) error {
 	}
 	if err = mgr.Add(&controller.CapabilityPublisher{
 		Leases: kube.CoordinationV1().Leases(namespace), NodeMaintenance: nodeMaintenanceReady, HostUpgrades: upgrader != nil,
-		GKENodePoolUpgrade: gkeUpgrader != nil, Logger: logger,
+		GKENodePoolUpgrade: gkeUpgrader != nil, K3sUpgrade: k3sExecutorEnabled && webhookEnabled, Logger: logger,
 	}); err != nil {
 		return err
 	}
@@ -197,7 +227,43 @@ func run(logger *slog.Logger) error {
 	if err = mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
 		return err
 	}
+	if webhookEnabled {
+		if err = mgr.AddReadyzCheck("k3s-admission-webhook", mgr.GetWebhookServer().StartedChecker()); err != nil {
+			return err
+		}
+	}
 	return mgr.Start(ctrl.SetupSignalHandler())
+}
+
+func configuredK3sAdmissionEnabled() (bool, error) {
+	switch os.Getenv("KORDEX_ENABLE_K3S_ADMISSION") {
+	case "", "false":
+		return false, nil
+	case "true":
+	case "other":
+		return false, fmt.Errorf("KORDEX_ENABLE_K3S_ADMISSION must be true or false")
+	default:
+		return false, fmt.Errorf("KORDEX_ENABLE_K3S_ADMISSION must be true or false")
+	}
+	namespace := os.Getenv("KORDEX_SUC_NAMESPACE")
+	if len(validation.IsDNS1123Label(namespace)) != 0 {
+		return false, fmt.Errorf("KORDEX_SUC_NAMESPACE must be a valid DNS label when K3s admission is enabled")
+	}
+	return true, nil
+}
+
+func configuredK3sExecutorEnabled(admissionEnabled bool) (bool, error) {
+	switch os.Getenv("KORDEX_ENABLE_K3S_EXECUTOR") {
+	case "", "false":
+		return false, nil
+	case "true":
+		if !admissionEnabled {
+			return false, fmt.Errorf("KORDEX_ENABLE_K3S_EXECUTOR requires K3s API-server admission to be enabled")
+		}
+		return true, nil
+	default:
+		return false, fmt.Errorf("KORDEX_ENABLE_K3S_EXECUTOR must be true or false")
+	}
 }
 
 func configuredKuredInterlock(kube kubernetes.Interface) (*reboot.Kured, error) {

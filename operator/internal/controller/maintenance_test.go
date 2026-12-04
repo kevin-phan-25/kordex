@@ -17,16 +17,20 @@ import (
 	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	ktesting "k8s.io/client-go/testing"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	"kordex.local/api/lifecycle"
 	operations "kordex.local/api/operations/v1alpha1"
 	"kordex.local/api/protocol"
 	"kordex.local/operator/internal/execution"
@@ -104,6 +108,68 @@ func TestStaleK3sPermitCannotReachMutation(t *testing.T) {
 	}
 	if node.Spec.Unschedulable || node.Annotations[execution.OwnerAnnotation] != "" || f.evictions != 0 {
 		t.Fatalf("stale K3s authorization mutated node or workloads: unschedulable=%t owner=%q evictions=%d", node.Spec.Unschedulable, node.Annotations[execution.OwnerAnnotation], f.evictions)
+	}
+}
+
+func TestK3sExecutorPersistsPlanIntentAndRecoversLostCreateAcknowledgement(t *testing.T) {
+	f := newFixture(t, protocol.UpgradeK3s)
+	f.r.K3sExecutorEnabled = true
+	f.r.K3sAdmissionEnabled = true
+	planGVR := k3sSUCPlans
+	dynamicClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{planGVR: "PlanList"})
+	lostCreateResponse := true
+	dynamicClient.PrependReactor("create", "plans", func(action ktesting.Action) (bool, runtime.Object, error) {
+		created := action.(ktesting.CreateAction).GetObject().(*unstructured.Unstructured).DeepCopy()
+		created.SetUID("77777777-7777-4777-8777-777777777777")
+		created.SetResourceVersion("1")
+		if err := dynamicClient.Tracker().Create(planGVR, created, created.GetNamespace()); err != nil {
+			return true, nil, err
+		}
+		if lostCreateResponse {
+			lostCreateResponse = false
+			return true, nil, errors.New("injected lost SUC Plan create acknowledgement")
+		}
+		return true, created, nil
+	})
+	f.r.K3sDynamic = dynamicClient
+	for i := 0; i < 40; i++ {
+		_, err := f.r.Reconcile(f.ctx, ctrl.Request{NamespacedName: f.name})
+		if err != nil && !strings.Contains(err.Error(), "injected lost SUC Plan create acknowledgement") {
+			t.Fatalf("K3s reconcile %d failed: %v", i, err)
+		}
+		m := f.get()
+		if m.Status.K3sUpgradeCheckpoint != nil && m.Status.K3sUpgradeCheckpoint.Phase == protocol.K3sCheckpointPlanSubmission && !lostCreateResponse {
+			break
+		}
+	}
+	m := f.get()
+	if lostCreateResponse || m.Status.K3sUpgradeCheckpoint == nil || m.Status.K3sUpgradeCheckpoint.Phase != protocol.K3sCheckpointPlanSubmission || !m.Status.K3sUpgradeCheckpoint.MutationMayHaveStarted {
+		t.Fatalf("K3s executor did not persist the ambiguous Plan submission: lostResponse=%t status=%+v", lostCreateResponse, m.Status)
+	}
+	plans, err := dynamicClient.Resource(planGVR).Namespace("system-upgrade").List(f.ctx, metav1.ListOptions{})
+	if err != nil || len(plans.Items) != 1 {
+		t.Fatalf("expected exactly one persisted SUC Plan after the lost response, plans=%d err=%v", len(plans.Items), err)
+	}
+	var target corev1.Node
+	if err := f.client.Get(f.ctx, types.NamespacedName{Name: "worker1"}, &target); err != nil {
+		t.Fatal(err)
+	}
+	if !target.Spec.Unschedulable || target.Annotations[execution.OwnerAnnotation] != "maintenance-uid" || target.Labels[lifecycle.K3sUpgradeOperationLabel] != testOperation {
+		t.Fatalf("ambiguous native operation released its fenced node: %+v", target.ObjectMeta)
+	}
+	// A process restart reconciles the exact deterministic Plan and records its
+	// UID; it must not submit a second Plan or another host mutation.
+	restarted := *f.r
+	if _, err := restarted.Reconcile(f.ctx, ctrl.Request{NamespacedName: f.name}); err != nil {
+		t.Fatalf("restarted operator failed to reconcile the lost Plan acknowledgement: %v", err)
+	}
+	m = f.get()
+	if m.Status.K3sUpgradeCheckpoint.Phase != protocol.K3sCheckpointPlanSubmitted || m.Status.K3sUpgradeCheckpoint.PlanUID != "77777777-7777-4777-8777-777777777777" {
+		t.Fatalf("restarted operator did not checkpoint the observed Plan UID: %+v", m.Status.K3sUpgradeCheckpoint)
+	}
+	plans, err = dynamicClient.Resource(planGVR).Namespace("system-upgrade").List(f.ctx, metav1.ListOptions{})
+	if err != nil || len(plans.Items) != 1 || f.evictions != 1 {
+		t.Fatalf("restart duplicated K3s execution side effects: plans=%d evictions=%d err=%v", len(plans.Items), f.evictions, err)
 	}
 }
 
@@ -198,7 +264,26 @@ func newFixture(t *testing.T, action string) *fixture {
 		policySpec.K3sUpgrade = &protocol.K3sUpgradePolicy{SchemaVersion: 1, TargetVersion: "v1.36.7+k3s1", UpgradeImage: "ghcr.io/k3s-io/k3s-upgrade:v1.36.7-k3s1@sha256:" + strings.Repeat("a", 64), SUCNamespace: "system-upgrade", SUCControllerName: "system-upgrade-controller", SUCControllerUID: "11111111-1111-4111-8111-111111111111", SUCControllerImageDigest: "sha256:" + strings.Repeat("b", 64), Timeout: 30 * time.Minute}
 	}
 	var objects []client.Object
-	objects = append(objects, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}}, worker("worker1", f.now), worker("worker2", f.now), deployment, rs, &operations.MaintenancePolicy{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: "safe-workers", UID: "policy-uid", Generation: 1}, Spec: policySpec}, &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "web", Generation: 1}, Spec: policyv1.PodDisruptionBudgetSpec{MinAvailable: &minAvailable, Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}}}, Status: policyv1.PodDisruptionBudgetStatus{ObservedGeneration: 1, DisruptionsAllowed: 1}})
+	clusterUID := "cluster-uid"
+	workerOne := worker("worker1", f.now)
+	workerTwo := worker("worker2", f.now)
+	if action == protocol.UpgradeK3s {
+		clusterUID = "44444444-4444-4444-8444-444444444444"
+		workerOne.UID = "55555555-5555-4555-8555-555555555555"
+		workerOne.Status.NodeInfo.KubeletVersion = "v1.36.6+k3s1"
+		workerTwo.Status.NodeInfo.KubeletVersion = "v1.36.6+k3s1"
+		server := worker("server1", f.now)
+		server.UID = "66666666-6666-4666-8666-666666666666"
+		server.Labels["node-role.kubernetes.io/control-plane"] = ""
+		server.Status.NodeInfo.KubeletVersion = "v1.36.7+k3s1"
+		objects = append(objects, server, &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Namespace: "kube-node-lease", Name: server.Name}, Spec: coordinationv1.LeaseSpec{RenewTime: &metav1.MicroTime{Time: f.now}}})
+		controllerDigest := "sha256:" + strings.Repeat("b", 64)
+		controllerImage := "registry.invalid/suc:v0.20.2@" + controllerDigest
+		controllerReplicas := int32(1)
+		controller := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: "system-upgrade", Name: "system-upgrade-controller", UID: "11111111-1111-4111-8111-111111111111", Generation: 1}, Spec: appsv1.DeploymentSpec{Replicas: &controllerReplicas, Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app.kubernetes.io/name": "system-upgrade-controller"}}, Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app.kubernetes.io/name": "system-upgrade-controller"}}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "controller", Image: controllerImage}}}}}, Status: appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: 1, ReadyReplicas: 1, UpdatedReplicas: 1, AvailableReplicas: 1}}
+		objects = append(objects, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "system-upgrade"}}, controller)
+	}
+	objects = append(objects, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: types.UID(clusterUID)}}, workerOne, workerTwo, deployment, rs, &operations.MaintenancePolicy{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: "safe-workers", UID: "policy-uid", Generation: 1}, Spec: policySpec}, &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "web", Generation: 1}, Spec: policyv1.PodDisruptionBudgetSpec{MinAvailable: &minAvailable, Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}}}, Status: policyv1.PodDisruptionBudgetStatus{ObservedGeneration: 1, DisruptionsAllowed: 1}})
 	for i, name := range []string{"worker1", "worker2"} {
 		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: fmt.Sprintf("web-%d", i), UID: types.UID(fmt.Sprintf("pod-%d", i)), Labels: map[string]string{"app": "web"}, OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Controller: &yes}}}, Spec: corev1.PodSpec{NodeName: name, Containers: []corev1.Container{{Name: "web", Image: "example.invalid/web"}}}, Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}}
 		objects = append(objects, pod, &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Namespace: "kube-node-lease", Name: name}, Spec: coordinationv1.LeaseSpec{RenewTime: &metav1.MicroTime{Time: f.now}}})
@@ -213,10 +298,11 @@ func newFixture(t *testing.T, action string) *fixture {
 	f.key = key
 	request := protocol.MaintenanceRequest{OperationID: testOperation, NodeName: "worker1", NodeUID: "worker1-uid", Action: action, Policy: protocol.PolicyReference{Name: "safe-workers", UID: "policy-uid", Generation: 1}}
 	if action == protocol.UpgradeK3s {
-		request.PlanDigest = strings.Repeat("c", 64)
-		request.K3sTransition = &protocol.K3sUpgradeTransition{NodeRole: "server", CurrentNodeVersion: "v1.36.6+k3s1", TargetVersion: "v1.36.7+k3s1", ControlPlaneVersions: []string{"v1.36.6+k3s1"}}
+		request.K3sTransition = &protocol.K3sUpgradeTransition{NodeRole: "agent", CurrentNodeVersion: "v1.36.6+k3s1", TargetVersion: "v1.36.7+k3s1", ControlPlaneVersions: []string{"v1.36.7+k3s1"}}
+		request.NodeUID = string(workerOne.UID)
+		request.PlanDigest, _ = policySpec.K3sUpgrade.Digest()
 	}
-	permit := protocol.MaintenancePermit{OrganizationID: testOrg, ClusterID: testCluster, ClusterUID: "cluster-uid", MaintenanceRequest: request, IssuedAt: f.now, NotBefore: f.now, ExpiresAt: f.now.Add(15 * time.Minute)}
+	permit := protocol.MaintenancePermit{OrganizationID: testOrg, ClusterID: testCluster, ClusterUID: clusterUID, MaintenanceRequest: request, IssuedAt: f.now, NotBefore: f.now, ExpiresAt: f.now.Add(15 * time.Minute)}
 	command, err := protocol.SignMaintenance(permit, key)
 	if err != nil {
 		t.Fatal(err)

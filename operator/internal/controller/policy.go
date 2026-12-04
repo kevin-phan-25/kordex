@@ -14,7 +14,10 @@ import (
 	"kordex.local/api/protocol"
 )
 
-type PolicyReconciler struct{ client.Client }
+type PolicyReconciler struct {
+	client.Client
+	K3sEnabled bool
+}
 
 func (r *PolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).For(&operations.MaintenancePolicy{}).WithEventFilter(predicate.GenerationChangedPredicate{}).Complete(r)
@@ -67,7 +70,7 @@ func (r *PolicyReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 			condition.Message = "K3s SUC upgrade plan failed validation"
 		}
 	}
-	if protocol.EvaluateMaintenanceAction(policy.Generation, policy.Spec.AllowedActions, protocol.UpgradeK3s).Allowed && condition.Status == metav1.ConditionTrue {
+	if protocol.EvaluateMaintenanceAction(policy.Generation, policy.Spec.AllowedActions, protocol.UpgradeK3s).Allowed && condition.Status == metav1.ConditionTrue && !r.K3sEnabled {
 		condition.Status = metav1.ConditionFalse
 		condition.Reason = "K3sExecutorUnavailable"
 		condition.Message = "K3s SUC execution is not enabled by this operator build"

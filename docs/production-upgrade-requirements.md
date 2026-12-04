@@ -4,6 +4,31 @@ This document tracks the production bar requested for Kordex as an infrastructur
 
 ## Qualification status — authoritative record
 
+K3s SUC executor and API-server admission candidate — 2026-12-04 (partial
+UPG-01/UPG-04/UPG-05/UPG-06/UPG-14/UPG-24): the operator now has a native
+single-node SUC execution reconciler, persists operation checkpoints before
+Plan submission and Job start, observes exact Plan/Job UIDs, and requires the
+live target K3s version, node readiness, SUC completion, control-plane health,
+and workload recovery before success or cleanup. A TLS-backed validating
+webhook is wired into operator startup and the Helm chart for SUC Plans, Jobs,
+and Pods; it verifies operation authorization, live cluster/Node UID,
+reservation, pinned SUC controller identity and image digest, and the exact
+privileged Job/Pod shape. The operator chart now lints with the opt-in boundary
+enabled and disabled. Local Kubernetes API-server envtest exercises allowed
+and denied admission, mutated resources, webhook failure/restart/certificate
+rotation, and unrelated workload scope; operator controller tests exercise
+restart observation, failed/missing Jobs, verified completion, and safe Plan
+cleanup. API, operator, agent, control-plane, and integrations Go test suites
+pass; focused API/operator race tests and vet pass. Candidate source base is
+`82359349bfec220643733dee65f88e59813434b6`; the operator and patched SUC
+images were built locally as amd64 OCI images, but neither image was deployed.
+K3s admission and mutation gates remain off by default. No full local K3s
+cluster, actual K3s version transition, real-host recovery, fresh Helm or
+Kustomize installation, independent multi-cluster operation, or formal
+qualification was performed. The dashboard/campaign flow does not yet expose
+a K3s campaign. This is executor implementation and local API-server evidence,
+not lifecycle qualification; K3s remains unsupported for mutation.
+
 M3 qualification controller increment — 2026-11-22 (partial UPG-09/UPG-18/UPG-25):
 `scripts/m3_qualification.py` now composes explicit local/customer stages and
 emits all 22 canonical scenario/platform rows as NOT RUN until separately
