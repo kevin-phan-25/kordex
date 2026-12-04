@@ -3,6 +3,7 @@ package auditchain
 import (
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -27,6 +28,23 @@ func TestVerifyExportRecordsAllowsLegacyPrefixAndChecksChainedSuffix(t *testing.
 	data = append(marshalRecordLine(t, chained), marshalRecordLine(t, broken)...)
 	if _, _, err = VerifyExportRecords(data, organization, 9, true); err == nil || !strings.Contains(err.Error(), "incomplete hash chain") {
 		t.Fatalf("unchained event after chain start accepted: %v", err)
+	}
+}
+
+func TestVerifyExportRecordsIdentifiesFirstUnverifiableEvent(t *testing.T) {
+	organization := "12345678-1234-1234-1234-123456789abc"
+	previous := make([]byte, 32)
+	event := Event{ID: 11, OrganizationID: organization, Actor: "test", Action: "campaign.approve", OccurredAt: time.Unix(11, 0).UTC(), Metadata: json.RawMessage(`{"acknowledgedFailures":0,"approvalEpoch":2,"snapshotDigest":"digest","stage":"approved"}`)}
+	hash, err := Hash(previous, event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	event.Metadata = json.RawMessage(`{"stage": "approved", "approvalEpoch": 2, "snapshotDigest": "digest", "acknowledgedFailures": 0}`)
+	record := Record{Event: event, PreviousHash: hex.EncodeToString(previous), EventHash: hex.EncodeToString(hash)}
+	_, _, err = VerifyExportRecords(marshalRecordLine(t, record), organization, 11, true)
+	var verificationErr *RecordVerificationError
+	if !errors.As(err, &verificationErr) || verificationErr.EventID != 11 {
+		t.Fatalf("first invalid event was not identified: type=%T error=%v", err, err)
 	}
 }
 

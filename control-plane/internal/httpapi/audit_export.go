@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"time"
 
@@ -100,6 +101,13 @@ func (s *Server) dashboardAuditExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, _, err = auditchain.VerifyExportRecords(records.Bytes(), org, throughID, true); err != nil {
+		var verificationErr *auditchain.RecordVerificationError
+		if errors.As(err, &verificationErr) {
+			s.logger.ErrorContext(r.Context(), "dashboard audit snapshot integrity unverified", "request_id", requestID(r), "organization_id", org, "first_invalid_event_id", verificationErr.EventID)
+			w.Header().Set("Cache-Control", "no-store")
+			write(w, http.StatusConflict, map[string]any{"error": "audit_integrity_unverified", "firstInvalidEventId": verificationErr.EventID})
+			return
+		}
 		s.logger.ErrorContext(r.Context(), "dashboard audit snapshot verification failed", "request_id", requestID(r), "organization_id", org)
 		problem(w, http.StatusInternalServerError, "audit_export_integrity_failed")
 		return

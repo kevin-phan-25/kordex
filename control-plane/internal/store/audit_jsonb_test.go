@@ -75,6 +75,19 @@ func TestPostgresAuditHashMatchesPersistedJSONBMetadata(t *testing.T) {
 	if bytes.Equal(metadata, event.Metadata) {
 		t.Fatal("test metadata did not exercise PostgreSQL JSONB key-order normalization")
 	}
+	// Before the JSONB fix, audit() hashed the caller's bytes. Reproduce that
+	// historical writer behavior and ensure it is rejected after PostgreSQL has
+	// normalized the metadata that a later reader receives.
+	legacyEvent := event
+	legacyEvent.Metadata = metadata
+	legacyHash, err := auditchain.Hash(make([]byte, sha256.Size), legacyEvent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyRecord := auditchain.Record{Event: event, PreviousHash: hex.EncodeToString(previous), EventHash: hex.EncodeToString(legacyHash)}
+	if _, err := auditchain.Verify(legacyRecord, make([]byte, sha256.Size)); !errors.Is(err, auditchain.ErrInvalidRecord) {
+		t.Fatalf("historical pre-JSONB hash unexpectedly verified against persisted metadata: %v", err)
+	}
 	if _, err := auditchain.Verify(auditchain.Record{
 		Event:        event,
 		PreviousHash: hex.EncodeToString(previous),

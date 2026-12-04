@@ -10,6 +10,20 @@ import (
 	"io"
 )
 
+// RecordVerificationError identifies the first record whose chain link or
+// event hash did not verify. Callers may report the ID while refusing to
+// produce an export that could be mistaken for an intact history.
+type RecordVerificationError struct {
+	EventID int64
+	Cause   error
+}
+
+func (e *RecordVerificationError) Error() string {
+	return fmt.Sprintf("verify audit ID %d: %v", e.EventID, e.Cause)
+}
+
+func (e *RecordVerificationError) Unwrap() error { return e.Cause }
+
 // VerifyExportRecords checks an ordered, tenant-bound NDJSON snapshot and its
 // hash chain. Legacy unchained records may form a prefix when allowLegacy is
 // true; once a hash chain begins, every later record must remain in that chain.
@@ -58,7 +72,7 @@ func VerifyExportRecords(data []byte, organization string, throughID int64, allo
 			} else {
 				actual, verifyErr := Verify(record, previous)
 				if verifyErr != nil {
-					return recordCount, chainedCount, fmt.Errorf("verify audit ID %d: %w", record.ID, verifyErr)
+					return recordCount, chainedCount, &RecordVerificationError{EventID: record.ID, Cause: verifyErr}
 				}
 				previous = actual
 				chainStarted = true
