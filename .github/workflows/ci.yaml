@@ -542,6 +542,8 @@ jobs:
           python-version: '3.12'
       - name: Install YAML parser for deployment contract checks
         run: python3 -m pip install --disable-pip-version-check PyYAML==6.0.2
+      - name: Verify private management overlay and optimized Keycloak runtime contract
+        run: python3 scripts/test_gke_private_management_overlay.py
       - run: >-
           helm lint deployments/helm/kordex-agent
           --set controlPlaneURL=https://hub.example

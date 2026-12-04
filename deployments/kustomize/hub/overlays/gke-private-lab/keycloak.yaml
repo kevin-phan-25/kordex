@@ -44,7 +44,7 @@ spec:
           type: RuntimeDefault
       initContainers:
         - name: stage-realm-import
-          image: quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3
+          image: kordex/keycloak-postgres
           command: [/bin/sh, -ec]
           args: ["mkdir -p /data/import && cp /realm/*.json /data/import/ && chmod 0440 /data/import/*.json"]
           resources:
@@ -66,9 +66,9 @@ spec:
               mountPath: /data
       containers:
         - name: keycloak
-          image: quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3
+          image: kordex/keycloak-postgres
           imagePullPolicy: IfNotPresent
-          args: [start, --import-realm, --https-port=8443]
+          args: [start, --optimized, --import-realm, --https-port=8443]
           env:
             - name: KC_DB
               value: postgres
@@ -118,18 +118,21 @@ spec:
             httpGet:
               path: /health/started
               port: health
+              scheme: HTTPS
             periodSeconds: 5
             failureThreshold: 60
           readinessProbe:
             httpGet:
               path: /health/ready
               port: health
+              scheme: HTTPS
             periodSeconds: 5
             failureThreshold: 3
           livenessProbe:
             httpGet:
               path: /health/live
               port: health
+              scheme: HTTPS
             periodSeconds: 10
             failureThreshold: 3
           resources:

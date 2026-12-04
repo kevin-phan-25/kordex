@@ -43,8 +43,25 @@ assert "KORDEX_LOCAL_DEVELOPMENT" in rendered and 'value: "false"' in rendered
 
 keycloak = next(doc for doc in workloads if doc["metadata"]["name"] == "kordex-keycloak")
 assert keycloak["spec"]["replicas"] == 0
+keycloak_pod = keycloak["spec"]["template"]["spec"]
+assert keycloak_pod["automountServiceAccountToken"] is False
+assert keycloak_pod["securityContext"]["runAsNonRoot"] is True
+assert keycloak_pod["securityContext"]["runAsUser"] == 1000
+assert keycloak_pod["securityContext"]["runAsGroup"] == 1000
 kc_container = keycloak["spec"]["template"]["spec"]["containers"][0]
+assert "keycloak-postgres@sha256:" in kc_container["image"]
+assert "--optimized" in kc_container["args"]
+assert all(kc_container[probe]["httpGet"]["scheme"] == "HTTPS" for probe in ("startupProbe", "readinessProbe", "livenessProbe"))
+assert kc_container["securityContext"]["readOnlyRootFilesystem"] is True
+assert kc_container["securityContext"]["allowPrivilegeEscalation"] is False
+assert kc_container["securityContext"]["capabilities"]["drop"] == ["ALL"]
+assert any(mount["mountPath"] == "/tmp" and mount["name"] == "keycloak-tmp" for mount in kc_container["volumeMounts"])
+assert any(mount["mountPath"] == "/opt/keycloak/data" and mount["name"] == "keycloak-data" for mount in kc_container["volumeMounts"])
+assert any(container["image"] == kc_container["image"] for container in keycloak_pod["initContainers"])
 kc_env = {item["name"]: item.get("value") for item in kc_container["env"]}
+assert kc_env["KC_DB"] == "postgres"
+assert "keycloak" in kc_env["KC_DB_URL"]
+assert "KC_DB_PASSWORD" in kc_env and "valueFrom" in next(item for item in kc_container["env"] if item["name"] == "KC_DB_PASSWORD")
 assert kc_env["KC_DB_TLS_MODE"] == "verify-server"
 assert kc_env["KC_DB_TLS_TRUST_STORE_FILE"] == "/run/postgres-ca/ca.pem"
 assert "kordex-postgres.kordex-management.svc.cluster.local" in kc_env["KC_DB_URL"]
@@ -58,6 +75,10 @@ assert "hostnossl all all all reject" in next(doc for doc in docs if doc.get("ki
 assert "hba_file=/etc/postgresql-config/pg_hba.conf" in postgres_args
 stage = keycloak["spec"]["template"]["spec"]["initContainers"][0]
 assert "cp /realm/*.json /data/import/" in stage["args"][0]
+
+keycloak_image = (root / "integrations/keycloak/Containerfile").read_text()
+assert "quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3" in keycloak_image
+assert "kc.sh build --db=postgres --health-enabled=true" in keycloak_image
 
 policies = {doc["metadata"]["name"]: doc for doc in docs if doc["kind"] == "NetworkPolicy"}
 assert "kordex-management-default-deny" in policies
