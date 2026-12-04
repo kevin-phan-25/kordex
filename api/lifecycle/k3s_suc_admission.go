@@ -134,7 +134,7 @@ func validateK3sSUCPrivilegedPodTemplate(plan K3sSUCPlan, latestHash string, nod
 	if c.Name != "upgrade" || c.Image != plan.Spec.Upgrade.Image || len(c.Command) != 0 || len(c.Args) != 0 || len(c.EnvFrom) != 0 || len(c.Ports) != 0 || c.Lifecycle != nil || c.StartupProbe != nil || c.LivenessProbe != nil || c.ReadinessProbe != nil || c.ImagePullPolicy != corev1.PullIfNotPresent {
 		return errors.New("SUC upgrade container image or executable behavior differs from the approved Plan")
 	}
-	if !reflect.DeepEqual(c.Env, expectedK3sSUCEnvironment(plan, latestHash)) {
+	if !sameK3sSUCEnvironment(c.Env, expectedK3sSUCEnvironment(plan, latestHash)) {
 		return errors.New("SUC upgrade container environment differs from the approved Plan")
 	}
 	privileged := true
@@ -186,13 +186,29 @@ func ptr[T any](value T) *T { return &value }
 
 func expectedK3sSUCEnvironment(plan K3sSUCPlan, latestHash string) []corev1.EnvVar {
 	return []corev1.EnvVar{
-		{Name: "SYSTEM_UPGRADE_NODE_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "spec.nodeName"}}},
-		{Name: "SYSTEM_UPGRADE_POD_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.name"}}},
-		{Name: "SYSTEM_UPGRADE_POD_UID", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.uid"}}},
+		// SUC v0.20.2 omits ObjectFieldSelector.APIVersion; the Kubernetes API
+		// defines the empty value as v1. Admission may observe either form.
+		{Name: "SYSTEM_UPGRADE_NODE_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "spec.nodeName"}}},
+		{Name: "SYSTEM_UPGRADE_POD_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
+		{Name: "SYSTEM_UPGRADE_POD_UID", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.uid"}}},
 		{Name: "SYSTEM_UPGRADE_PLAN_NAME", Value: plan.Metadata.Name},
 		{Name: "SYSTEM_UPGRADE_PLAN_LATEST_HASH", Value: latestHash},
 		{Name: "SYSTEM_UPGRADE_PLAN_LATEST_VERSION", Value: plan.Spec.Version},
 	}
+}
+
+func sameK3sSUCEnvironment(actual, expected []corev1.EnvVar) bool {
+	normalize := func(env []corev1.EnvVar) []corev1.EnvVar {
+		out := make([]corev1.EnvVar, len(env))
+		for i := range env {
+			out[i] = *env[i].DeepCopy()
+			if field := out[i].ValueFrom; field != nil && field.FieldRef != nil && field.FieldRef.APIVersion == "" {
+				field.FieldRef.APIVersion = "v1"
+			}
+		}
+		return out
+	}
+	return reflect.DeepEqual(normalize(actual), normalize(expected))
 }
 
 func pinnedToK3sNode(spec *corev1.PodSpec, node *corev1.Node) bool {

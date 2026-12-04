@@ -1008,8 +1008,14 @@ Job defaults to two retries, so a live controller must explicitly be configured
 to zero retries and be verified before Kordex can advertise or execute K3s.
 The pinned v0.20.2 source also defaults the upgrade container pull policy to
 `IfNotPresent`; the workload guard now matches that verified default while
-requiring the exact digest-pinned Plan image. A live override must be checked
-against the admitted execution profile rather than silently accepted.
+requiring the exact digest-pinned Plan image. The SUC builder omits the
+downward-API field-reference API version, which Kubernetes defines as v1; the
+guard accepts that source form and its explicit v1 default while rejecting
+other versions. A local generator probe using the pinned SUC v0.20.2 source and
+zero retries produced a Job accepted by the guard. This establishes source
+compatibility only, not live API-server admission or cluster execution. A live
+override must be checked against the admitted execution profile rather than
+silently accepted.
 `go test ./api/... ./control-plane/... ./agent/... ./operator/... ./integrations/... -count=1`,
 `go vet ./api/... ./control-plane/... ./agent/... ./operator/... ./integrations/...`,
 `make envtest`, and `make test` pass; the broad suite reports environment-based

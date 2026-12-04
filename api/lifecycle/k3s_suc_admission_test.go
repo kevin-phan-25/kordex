@@ -70,6 +70,11 @@ func TestValidateK3sSUCJobEnforcesNativeExecutionBoundary(t *testing.T) {
 	if err := ValidateK3sSUCJob(plan, latestHash, "system-upgrade-controller", node, job, false, ""); err != nil {
 		t.Fatalf("valid paused SUC Job rejected: %v", err)
 	}
+	job.Spec.Template.Spec.Containers[0].Env[0].ValueFrom.FieldRef.APIVersion = "v1"
+	if err := ValidateK3sSUCJob(plan, latestHash, "system-upgrade-controller", node, job, false, ""); err != nil {
+		t.Fatalf("API-defaulted SUC field reference rejected: %v", err)
+	}
+	job.Spec.Template.Spec.Containers[0].Env[0].ValueFrom.FieldRef.APIVersion = ""
 	started := int32(1)
 	job.Spec.Parallelism = &started
 	if err := ValidateK3sSUCJob(plan, latestHash, "system-upgrade-controller", node, job, false, ""); err == nil {
@@ -110,6 +115,9 @@ func TestValidateK3sSUCJobRejectsPrivilegedTemplateMutation(t *testing.T) {
 		},
 		"job retries mutation":   func(job *batchv1.Job) { retries := int32(1); job.Spec.BackoffLimit = &retries },
 		"job target UID changed": func(job *batchv1.Job) { job.Annotations["kordex.io/target-node-uid"] = strings.Repeat("0", 36) },
+		"unexpected field reference version": func(job *batchv1.Job) {
+			job.Spec.Template.Spec.Containers[0].Env[0].ValueFrom.FieldRef.APIVersion = "v2"
+		},
 	}
 	for name, mutate := range tests {
 		t.Run(name, func(t *testing.T) {
