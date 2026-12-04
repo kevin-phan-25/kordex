@@ -53,7 +53,7 @@ func validK3sSUCJobForAdmission(t *testing.T) (K3sSUCPlan, *corev1.Node, *batchv
 						{Path: "annotations", FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.annotations"}},
 					}}}},
 				},
-				Containers: []corev1.Container{{Name: "upgrade", Image: plan.Spec.Upgrade.Image, ImagePullPolicy: corev1.PullAlways,
+				Containers: []corev1.Container{{Name: "upgrade", Image: plan.Spec.Upgrade.Image, ImagePullPolicy: corev1.PullIfNotPresent,
 					Env:             expectedK3sSUCEnvironment(plan, latestHash),
 					VolumeMounts:    []corev1.VolumeMount{{Name: "host-root", MountPath: "/host"}, {Name: "pod-info", MountPath: "/run/system-upgrade/pod", ReadOnly: true}},
 					SecurityContext: &corev1.SecurityContext{Privileged: &privileged, Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"CAP_SYS_BOOT"}}},

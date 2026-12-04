@@ -128,7 +128,7 @@ func validateK3sSUCPrivilegedPodTemplate(plan K3sSUCPlan, latestHash string, nod
 		return errors.New("SUC Pod contains an unapproved container")
 	}
 	c := spec.Containers[0]
-	if c.Name != "upgrade" || c.Image != plan.Spec.Upgrade.Image || len(c.Command) != 0 || len(c.Args) != 0 || len(c.EnvFrom) != 0 || len(c.Ports) != 0 || c.Lifecycle != nil || c.StartupProbe != nil || c.LivenessProbe != nil || c.ReadinessProbe != nil || c.ImagePullPolicy != corev1.PullAlways {
+	if c.Name != "upgrade" || c.Image != plan.Spec.Upgrade.Image || len(c.Command) != 0 || len(c.Args) != 0 || len(c.EnvFrom) != 0 || len(c.Ports) != 0 || c.Lifecycle != nil || c.StartupProbe != nil || c.LivenessProbe != nil || c.ReadinessProbe != nil || c.ImagePullPolicy != corev1.PullIfNotPresent {
 		return errors.New("SUC upgrade container image or executable behavior differs from the approved Plan")
 	}
 	if !reflect.DeepEqual(c.Env, expectedK3sSUCEnvironment(plan, latestHash)) {
