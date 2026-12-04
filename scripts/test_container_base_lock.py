@@ -8,6 +8,20 @@ from scripts.verify_container_base_lock import BaseImageError, validate_dockerfi
 
 
 class ContainerBaseLockTests(unittest.TestCase):
+    def test_local_postgres_deployments_default_to_immutable_digest(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        pinned = "docker.io/library/postgres@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73"
+        paths = (
+            root / "deployments/local/compose.yaml",
+            root / "deployments/local/compose.trust-services.yaml",
+            root / "deployments/local/compose.replay-registry.yaml",
+            root / "scripts/local-oidc-init.sh",
+        )
+        for path in paths:
+            with self.subTest(path=path.relative_to(root)):
+                self.assertIn(pinned, path.read_text(encoding="utf-8"))
+                self.assertNotIn("postgres:17-alpine}", path.read_text(encoding="utf-8"))
+
     def test_runtime_dockerfiles_use_digest_pinned_indexes(self) -> None:
         root = Path(__file__).resolve().parent.parent
         result = verify_repository(root)

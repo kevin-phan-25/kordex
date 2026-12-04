@@ -36,9 +36,11 @@ TLS_IDENTITIES = {
     "control-plane": ("clientAuth,serverAuth", "DNS:localhost,IP:127.0.0.1"),
     "agent": ("clientAuth", "DNS:kordex-agent"),
     "operator": ("clientAuth", "DNS:kordex-operator"),
-    "trust-state": ("serverAuth", "DNS:kordex-trust-state,DNS:localhost,IP:127.0.0.1"),
-    "recovery-signer": ("clientAuth,serverAuth", "DNS:kordex-recovery-signer"),
-    "replay-registry": ("serverAuth", "DNS:kordex-replay-registry"),
+    "trust-state": ("clientAuth,serverAuth", "DNS:kordex-trust-state,DNS:localhost,IP:127.0.0.1"),
+    "recovery-signer": ("clientAuth,serverAuth", "DNS:kordex-recovery-signer,DNS:localhost,IP:127.0.0.1"),
+    "recovery-witness": ("serverAuth", "DNS:kordex-recovery-witness,DNS:localhost,IP:127.0.0.1"),
+    "replay-registry": ("serverAuth", "DNS:kordex-replay-registry,DNS:localhost,IP:127.0.0.1"),
+    "replay-registry-client": ("clientAuth", "DNS:kordex-replay-registry-client"),
     "development-test-client": ("clientAuth", "DNS:kordex-test-client"),
 }
 
@@ -153,6 +155,7 @@ def generate(output_dir: Path, openssl: str = "openssl") -> dict[str, object]:
             tls[identity] = {
                 "privateKey": f"tls/{key.name}",
                 "certificate": f"tls/{cert.name}",
+                "subject": f"CN=kordex-dev-{identity}",
                 "extendedKeyUsage": usage,
                 "subjectAltNames": sans,
             }

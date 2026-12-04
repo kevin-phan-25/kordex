@@ -54,7 +54,7 @@ chmod 644 "$cert_dir/ca.crt"
 # Discover service UIDs from the configured images instead of assuming a
 # Debian-based PostgreSQL UID; the checked-in local image is Alpine (UID 70).
 keycloak_image="${KORDEX_KEYCLOAK_IMAGE:-quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3}"
-postgres_image="${KORDEX_POSTGRES_IMAGE:-postgres:17-alpine}"
+postgres_image="${KORDEX_POSTGRES_IMAGE:-docker.io/library/postgres@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73}"
 keycloak_uid="$(podman run --rm --entrypoint id "$keycloak_image" -u keycloak)"
 postgres_uid="$(podman run --rm --entrypoint id "$postgres_image" -u postgres)"
 podman unshare chown "$keycloak_uid:0" "$cert_dir/keycloak.key" "$cert_dir/keycloak.crt"

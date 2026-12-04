@@ -51,6 +51,7 @@ See the [Phase 6 hardening guide](docs/phase6-hardening.md) and [verification re
 
 See [Phase 7 integrations](docs/phase7-integrations.md), its [verification record](docs/phase7-verification.md), the [Phase 8 observability work](docs/phase8-operational-observability.md), and the [GCP Terraform foundation](infrastructure/terraform/gcp/README.md).
 
+For real local PostgreSQL-backed development trust-service verification with Podman, see [Local trust development](docs/local-trust-development.md) and run `make dev-up`, `make dev-check`. This is a development integration profile, not production trust bootstrap or M3 evidence.
 
 For the optional GKE lab, follow the [Google Cloud test deployment guide](docs/gcp-test-deployment.md). It creates a disposable GKE cluster and connects it to the local control plane; it is not a cloud-hosted Kordex deployment.
 

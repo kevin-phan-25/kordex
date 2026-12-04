@@ -46,10 +46,25 @@ offline-bundle:
 	@test -n "$$KORDEX_BUNDLE_OUTPUT" || (echo 'Set KORDEX_BUNDLE_OUTPUT'; exit 1)
 	./scripts/build-offline-bundle.sh "$$KORDEX_BUNDLE_VERSION" "$$KORDEX_BUNDLE_OUTPUT"
 
-.PHONY: dev-trust-fixture
+.PHONY: dev-trust-fixture dev-up dev-check dev-down dev-status dev-reset
 dev-trust-fixture:
 	@test -n "$$KORDEX_DEV_TRUST_DIR" || (echo 'Set KORDEX_DEV_TRUST_DIR to a new directory outside the repository'; exit 1)
 	python3 scripts/dev-trust-fixture.py --output-dir "$$KORDEX_DEV_TRUST_DIR"
+
+# Disposable local trust integration profile. All credentials, identities,
+# diagnostics, and PostgreSQL volumes stay outside the repository.
+dev-up:
+	python3 scripts/dev-trust-stack.py up
+dev-check:
+	python3 scripts/dev-trust-stack.py check
+dev-down:
+	python3 scripts/dev-trust-stack.py down
+dev-status:
+	python3 scripts/dev-trust-stack.py status
+# Destructive and deliberately separate from normal shutdown.
+dev-reset:
+	@test -n "$$KORDEX_DEV_RESET_PROJECT_ID" || (echo 'Set KORDEX_DEV_RESET_PROJECT_ID to the exact project ID printed by make dev-up'; exit 1)
+	python3 scripts/dev-trust-stack.py reset --confirm-project "$$KORDEX_DEV_RESET_PROJECT_ID"
 
 .PHONY: generate install-controller-gen envtest
 CONTROLLER_GEN_BIN ?= $(shell go env GOPATH)/bin

@@ -228,6 +228,7 @@ class TestM3ReferenceTrustStateRealPostgresE2E(unittest.TestCase):
         db_url = os.environ.get("KORDEX_TEST_DATABASE_URL", "").strip()
         recovery_db_url = os.environ.get("KORDEX_RECOVERY_TEST_DATABASE_URL", "").strip()
         witness_db_url = os.environ.get("KORDEX_WITNESS_TEST_DATABASE_URL", "").strip()
+        trust_database_name = os.environ.get("KORDEX_TRUST_TEST_DATABASE_NAME", "kordex_trust_test").strip()
         if not db_url or not recovery_db_url or not witness_db_url:
             self.skipTest("KORDEX_TEST_DATABASE_URL, KORDEX_RECOVERY_TEST_DATABASE_URL, and KORDEX_WITNESS_TEST_DATABASE_URL are required for the independent triple-PostgreSQL E2E test")
 
@@ -257,7 +258,7 @@ class TestM3ReferenceTrustStateRealPostgresE2E(unittest.TestCase):
 
             # 3. Generate distinct Ed25519 keys & mTLS PKI.
             keys_dir = root / "keys"
-            keys_dir.mkdir(mode=0o755)
+            keys_dir.mkdir(mode=0o700)
             pki = _generate_mtls_pki(keys_dir)
             root_priv, root_pub, root_pub_bytes, root_fp = _generate_ed25519_pair(keys_dir, "qual-root")
             conf_priv, conf_pub, conf_pub_bytes, _ = _generate_ed25519_pair(keys_dir, "conf-root")
@@ -389,6 +390,22 @@ class TestM3ReferenceTrustStateRealPostgresE2E(unittest.TestCase):
             signer_proc = subprocess.Popen(signer_cmd, stdout=signer_log_fh, stderr=subprocess.STDOUT)
             signer_log_fh.close()
             self.addCleanup(lambda: signer_proc.poll() is None and (signer_proc.terminate(), signer_proc.wait(timeout=10)))
+
+            def wait_signer_ready() -> None:
+                deadline = time.monotonic() + 15
+                last_error: Exception | None = None
+                while time.monotonic() < deadline:
+                    if signer_proc.poll() is not None:
+                        raise AssertionError("recovery signer exited before readiness")
+                    try:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{signer_probe_port}/readyz", timeout=2) as response:
+                            if response.status == 200:
+                                return
+                    except Exception as error:  # noqa: BLE001
+                        last_error = error
+                    time.sleep(0.1)
+                raise AssertionError(f"recovery signer readiness failed: {last_error}")
+
             signer_deadline = time.monotonic() + 15
             while time.monotonic() < signer_deadline:
                 if signer_proc.poll() is not None:
@@ -400,6 +417,28 @@ class TestM3ReferenceTrustStateRealPostgresE2E(unittest.TestCase):
                     time.sleep(0.05)
             else:
                 self.fail("recovery signer did not listen: " + signer_log_path.read_text(encoding="utf-8", errors="replace"))
+            wait_signer_ready()
+
+            def restart_signer() -> None:
+                nonlocal signer_proc
+                if signer_proc.poll() is None:
+                    signer_proc.terminate()
+                    signer_proc.wait(timeout=10)
+                log_fh = open(signer_log_path, "ab")
+                signer_proc = subprocess.Popen(signer_cmd, stdout=log_fh, stderr=subprocess.STDOUT)
+                log_fh.close()
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    if signer_proc.poll() is not None:
+                        raise AssertionError("recovery signer failed after restart")
+                    try:
+                        with socket.create_connection(("127.0.0.1", signer_port), timeout=0.2):
+                            break
+                    except OSError:
+                        time.sleep(0.05)
+                else:
+                    raise AssertionError("recovery signer did not listen after restart")
+                wait_signer_ready()
 
             port = _free_local_port()
             endpoint = f"https://127.0.0.1:{port}"
@@ -647,6 +686,9 @@ class TestM3ReferenceTrustStateRealPostgresE2E(unittest.TestCase):
                 proc.terminate()
                 proc.wait(timeout=10)
                 proc = start_service()
+                # Restart the separate signing process as well; its identity is
+                # pinned by the binding and its audit chain must remain intact.
+                restart_signer()
 
                 doc2 = make_trust_doc(2, conf_report_sha, conf_report["reviewedAt"], conf_report["expiresAt"])
                 doc2_raw = customer_trust.canonical_json(doc2)
@@ -666,7 +708,7 @@ class TestM3ReferenceTrustStateRealPostgresE2E(unittest.TestCase):
                 if pg_container:
                     # Capture pg_dump at sequence 2.
                     dump_sql = subprocess.run(
-                        ["podman", "exec", pg_container, "pg_dump", "-U", "kordex", "-d", "kordex_trust_test", "--clean", "--if-exists"],
+                        ["podman", "exec", pg_container, "pg_dump", "-U", "kordex", "-d", trust_database_name, "--clean", "--if-exists"],
                         check=True,
                         capture_output=True,
                     ).stdout
@@ -680,10 +722,12 @@ class TestM3ReferenceTrustStateRealPostgresE2E(unittest.TestCase):
 
                     # Cold-restart real PostgreSQL 17 container and verify durability of sequence 3 across DB restart.
                     subprocess.run(["podman", "stop", "-t", "5", pg_container], check=True, stdout=subprocess.DEVNULL)
+                    with self.assertRaises(trust_state.TrustStateError):
+                        client2.verify_and_advance(doc3, doc3_sha, root_signature=doc3_sig, root_public_key=root_pub_bytes)
                     subprocess.run(["podman", "start", pg_container], check=True, stdout=subprocess.DEVNULL)
                     for _ in range(40):
                         chk = subprocess.run(
-                            ["podman", "exec", pg_container, "pg_isready", "-U", "kordex", "-d", "kordex_trust_test"],
+                            ["podman", "exec", pg_container, "pg_isready", "-U", "kordex", "-d", trust_database_name],
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,
                         )
@@ -697,7 +741,7 @@ class TestM3ReferenceTrustStateRealPostgresE2E(unittest.TestCase):
                     proc.terminate()
                     proc.wait(timeout=10)
                     subprocess.run(
-                        ["podman", "exec", "-i", pg_container, "psql", "-v", "ON_ERROR_STOP=1", "-U", "kordex", "-d", "kordex_trust_test"],
+                        ["podman", "exec", "-i", pg_container, "psql", "-v", "ON_ERROR_STOP=1", "-U", "kordex", "-d", trust_database_name],
                         input=dump_sql,
                         check=True,
                         stdout=subprocess.DEVNULL,
@@ -764,6 +808,9 @@ class TestM3ReferenceTrustStateRealPostgresE2E(unittest.TestCase):
                     client2.verify_and_advance(doc2, doc2_sha, root_signature=doc2_sig, root_public_key=root_pub_bytes)
                 audit_records = [json.loads(line) for line in signer_audit_file.read_text(encoding="utf-8").splitlines()]
                 self.assertTrue(audit_records, "separate signer must durably audit every signing operation")
+                signer_logs = signer_log_path.read_text(encoding="utf-8", errors="replace")
+                self.assertNotIn(recovery_priv.read_text(encoding="utf-8"), signer_logs, "signing private key leaked into signer logs")
+                self.assertNotIn("BEGIN PRIVATE KEY", signer_logs, "private key material leaked into signer logs")
                 self.assertTrue(any(record["kind"] == "recovery-event" for record in audit_records))
                 self.assertTrue(all(record["keyFingerprint"] == recovery_fp for record in audit_records))
                 previous_audit_digest = "0" * 64

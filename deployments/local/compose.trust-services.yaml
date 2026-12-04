@@ -5,7 +5,7 @@ name: kordex-trust-services
 # the operational trust-state process.
 services:
   trust-postgres:
-    image: ${KORDEX_POSTGRES_IMAGE:-docker.io/library/postgres:17-alpine}
+    image: ${KORDEX_POSTGRES_IMAGE:-docker.io/library/postgres@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73}
     environment:
       POSTGRES_DB: ${KORDEX_TRUST_DB:-kordex_trust}
       POSTGRES_USER: ${KORDEX_TRUST_DB_USER:-kordex}
@@ -20,7 +20,7 @@ services:
     restart: unless-stopped
 
   trust-recovery-postgres:
-    image: ${KORDEX_POSTGRES_IMAGE:-docker.io/library/postgres:17-alpine}
+    image: ${KORDEX_POSTGRES_IMAGE:-docker.io/library/postgres@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73}
     environment:
       POSTGRES_DB: ${KORDEX_RECOVERY_DB:-kordex_recovery}
       POSTGRES_USER: ${KORDEX_RECOVERY_DB_USER:-kordex-recovery}

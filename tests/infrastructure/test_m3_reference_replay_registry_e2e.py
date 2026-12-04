@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import http.client
 import importlib
 import importlib.util
 import json
@@ -114,12 +115,29 @@ def _gen_mtls_pki(directory: Path) -> dict[str, Path]:
     os.chmod(cli_key, 0o600)
     os.chmod(cli_cert, 0o644)
     return {
+        "ca_key": ca_key,
         "ca_cert": ca_cert,
         "server_cert": srv_cert,
         "server_key": srv_key,
         "client_cert": cli_cert,
         "client_key": cli_key,
     }
+
+
+def _gen_client_identity(directory: Path, ca_key: Path, ca_cert: Path, name: str, subject: str, days: int) -> tuple[Path, Path]:
+    directory.mkdir(mode=0o700)
+    key, csr, cert = directory / "client.key.pem", directory / "client.csr.pem", directory / "client.cert.pem"
+    ext = directory / "client.ext"
+    ext.write_text("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n", encoding="utf-8")
+    _openssl("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+             "-keyout", str(key), "-out", str(csr), "-subj", f"/CN={subject}")
+    os.chmod(key, 0o600)
+    _openssl("x509", "-req", "-in", str(csr), "-CA", str(ca_cert), "-CAkey", str(ca_key),
+             "-CAcreateserial", "-out", str(cert), "-days", str(days), "-extfile", str(ext))
+    os.chmod(cert, 0o644)
+    csr.unlink()
+    ext.unlink()
+    return cert, key
 
 
 def _free_port() -> int:
@@ -174,6 +192,7 @@ class TestReplayRegistryPackaging(unittest.TestCase):
 class TestReplayRegistryRealPostgresE2E(unittest.TestCase):
     def test_conformance_and_provenance_wire_compat_against_real_go_and_postgres(self) -> None:
         db_url = os.environ.get("KORDEX_TEST_DATABASE_URL", "").strip()
+        replay_database_name = os.environ.get("KORDEX_REPLAY_TEST_DATABASE_NAME", "kordex_replay_test").strip()
         if not db_url:
             self.skipTest("KORDEX_TEST_DATABASE_URL not set; skipping real Go+Postgres replay registry E2E")
 
@@ -200,7 +219,7 @@ class TestReplayRegistryRealPostgresE2E(unittest.TestCase):
             self.assertEqual(inst_info["adapterTreeSha256"], build_info["adapterTreeSha256"])
 
             keys_dir = root / "keys"
-            keys_dir.mkdir(mode=0o755)
+            keys_dir.mkdir(mode=0o700)
             pki = _gen_mtls_pki(keys_dir)
             root_priv, root_pub, _, root_fp = _gen_ed25519(keys_dir, "prod-root")
             reg_priv, _, reg_pub_bytes, reg_fp = _gen_ed25519(keys_dir, "replay-reg")
@@ -381,6 +400,55 @@ class TestReplayRegistryRealPostgresE2E(unittest.TestCase):
 
                 # 1. Run updated scripts/m3_replay_registry_conformance.py with REAL process restarts!
                 start_server()
+                def post_status(context: ssl.SSLContext, bearer: str | None = None) -> int:
+                    conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=5, context=context)
+                    headers = {"Content-Type": "application/json"}
+                    if bearer is not None:
+                        headers["Authorization"] = f"Bearer {bearer}"
+                    try:
+                        conn.request("POST", "/v1/replay-registry", body=b"{}", headers=headers)
+                        response = conn.getresponse()
+                        response.read()
+                        return response.status
+                    finally:
+                        conn.close()
+
+                anonymous_ctx = ssl.create_default_context(cafile=str(pki["ca_cert"]))
+                try:
+                    anonymous_status = post_status(anonymous_ctx)
+                except (OSError, ssl.SSLError):
+                    anonymous_status = 0
+                self.assertIn(anonymous_status, (0, 401, 403), "anonymous replay-registry request unexpectedly succeeded")
+
+                unauthorized_cert, unauthorized_key = _gen_client_identity(
+                    keys_dir / "unauthorized-client", pki["ca_key"], pki["ca_cert"],
+                    "unauthorized", "kordex-unapproved-client", 2,
+                )
+                unauthorized_ctx = ssl.create_default_context(cafile=str(pki["ca_cert"]))
+                unauthorized_ctx.load_cert_chain(str(unauthorized_cert), str(unauthorized_key))
+                self.assertIn(post_status(unauthorized_ctx, token_file.read_text().strip()), (401, 403))
+
+                untrusted_ca_dir = keys_dir / "untrusted-ca"
+                untrusted_ca_dir.mkdir(mode=0o700)
+                untrusted_pki = _gen_mtls_pki(untrusted_ca_dir)
+                untrusted_cert, untrusted_key = _gen_client_identity(
+                    keys_dir / "untrusted-client", untrusted_pki["ca_key"], untrusted_pki["ca_cert"],
+                    "untrusted", "kordex-replay-client", 2,
+                )
+                untrusted_ctx = ssl.create_default_context(cafile=str(pki["ca_cert"]))
+                untrusted_ctx.load_cert_chain(str(untrusted_cert), str(untrusted_key))
+                with self.assertRaises((OSError, ssl.SSLError)):
+                    post_status(untrusted_ctx, token_file.read_text().strip())
+
+                expired_cert, expired_key = _gen_client_identity(
+                    keys_dir / "expired-client", pki["ca_key"], pki["ca_cert"],
+                    "expired", "kordex-replay-client", 0,
+                )
+                expired_ctx = ssl.create_default_context(cafile=str(pki["ca_cert"]))
+                expired_ctx.load_cert_chain(str(expired_cert), str(expired_key))
+                with self.assertRaises((OSError, ssl.SSLError)):
+                    post_status(expired_ctx, token_file.read_text().strip())
+
                 conf_endpoint = f"{base_url}/v1/conformance/kordex-conformance-e2e-001"
                 conf_adapter = adapter_mod.ConformanceReplayRegistryAdapter(
                     endpoint=conf_endpoint,
@@ -550,7 +618,7 @@ class TestReplayRegistryRealPostgresE2E(unittest.TestCase):
                 pg_container = os.environ.get("KORDEX_TEST_PG_CONTAINER", "").strip()
                 if pg_container:
                     dump_sql = subprocess.run(
-                        ["podman", "exec", pg_container, "pg_dump", "-U", "kordex", "-d", "kordex_replay_test", "--clean", "--if-exists"],
+                        ["podman", "exec", pg_container, "pg_dump", "-U", "kordex", "-d", replay_database_name, "--clean", "--if-exists"],
                         check=True, capture_output=True,
                     ).stdout
                     r2, _ = prod_cli.reserve_wire({
@@ -566,10 +634,16 @@ class TestReplayRegistryRealPostgresE2E(unittest.TestCase):
                     self.assertEqual(r2["status"], "newly-reserved")
 
                     subprocess.run(["podman", "stop", "-t", "5", pg_container], check=True, stdout=subprocess.DEVNULL)
+                    try:
+                        prod_cli.lookup_wire("run-prov-e2e-002", str(r2["runNonce"]))
+                    except (OSError, adapter_mod.ReplayAdapterError):
+                        pass
+                    else:
+                        self.fail("replay registry must fail closed while PostgreSQL is unavailable")
                     subprocess.run(["podman", "start", pg_container], check=True, stdout=subprocess.DEVNULL)
                     for _ in range(40):
                         chk = subprocess.run(
-                            ["podman", "exec", pg_container, "pg_isready", "-U", "kordex", "-d", "kordex_replay_test"],
+                            ["podman", "exec", pg_container, "pg_isready", "-U", "kordex", "-d", replay_database_name],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                         )
                         if chk.returncode == 0:
@@ -584,7 +658,7 @@ class TestReplayRegistryRealPostgresE2E(unittest.TestCase):
                         state["proc"].wait(timeout=10)
                         state["proc"] = None
                     subprocess.run(
-                        ["podman", "exec", "-i", pg_container, "psql", "-v", "ON_ERROR_STOP=1", "-U", "kordex", "-d", "kordex_replay_test"],
+                        ["podman", "exec", "-i", pg_container, "psql", "-v", "ON_ERROR_STOP=1", "-U", "kordex", "-d", replay_database_name],
                         input=dump_sql, check=True, stdout=subprocess.DEVNULL,
                     )
                     failed_witness = subprocess.run(
