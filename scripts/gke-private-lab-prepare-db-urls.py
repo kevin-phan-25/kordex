@@ -31,7 +31,8 @@ def build_urls(runtime_password: str, migration_password: str) -> tuple[str, str
 def write_private(path: Path, value: str) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        stream.write(value + "\n")
+        # The file becomes a Kubernetes Secret value. Preserve the exact DSN.
+        stream.write(value)
 
 
 def main() -> None:

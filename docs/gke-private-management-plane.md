@@ -151,6 +151,8 @@ python3 scripts/gke-private-lab-prepare-db-urls.py \
 
 It writes mode-`0600` `databaseURL` and `migrationDatabaseURL` files using
 `sslmode=verify-full`, the PostgreSQL Service DNS name, and the mounted CA path.
+Generated credential and DSN files contain the exact value without a trailing
+newline because Kubernetes `--from-file` preserves file bytes in the Secret.
 For a new lab-only credential set, create an outside-Git directory with mode
 `0700`, then run the explicit generator; it writes independent random
 PostgreSQL role and Keycloak bootstrap credentials as mode-`0600` files and

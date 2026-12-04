@@ -17,7 +17,9 @@ with tempfile.TemporaryDirectory(prefix="kordex-credential-test-") as temp:
     assert result.returncode == 0, result.stderr
     files = list(output.iterdir())
     assert len(files) == 6
-    values = [path.read_text().strip() for path in files]
+    contents = [path.read_bytes() for path in files]
+    assert all(value and not value.endswith((b"\n", b"\r")) for value in contents)
+    values = [value.decode("utf-8") for value in contents]
     assert all(value and len(value) >= 20 for value in values)
     assert all(path.stat().st_mode & 0o777 == 0o600 for path in files)
     assert not any(value in result.stdout + result.stderr for value in values)
