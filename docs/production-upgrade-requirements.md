@@ -4,6 +4,152 @@ This document tracks the production bar requested for Kordex as an infrastructur
 
 ## Qualification status — authoritative record
 
+Application-level restore and audit-integrity disclosure — 2026-12-04
+(partial UPG-18): a private pre-deployment PostgreSQL backup was restored into
+an isolated database, then migrations 015–017 were applied by current source
+`6956624044da22a8638e6a27f50a756999eee51b`. The current control-plane image
+(`sha256:09a43fe740ee2cc50649b38e682f4503b2bd2c8edd3b17c47ecfd2a4acae0d9f`)
+returned authenticated readiness. A real Keycloak authorization-code/PKCE
+login as an organization operator read the restored organization, two cluster
+records, four nodes, three historical node operations, and 100 audit events;
+cross-tenant access was denied. This fixture contained no campaign records.
+Audit export correctly refused to sign the incomplete history with
+`audit_integrity_unverified`, identifying event 8 as the first invalid event in
+this separate local database copy. The dashboard now describes row hashes as
+stored but chain-unverified and displays the first invalid event from an export
+failure. This local fixture is distinct from the preserved GCP restore forensic
+data, whose first mismatch remains event 11. Neither result authorizes rewriting
+or rebaselining history. Evidence is kept in the owner-only engineering state
+directory; no live hub database was modified.
+
+New audit hash-v1 reproducibility — 2026-12-04 (partial UPG-18): the current
+writer/verifier byte encoding is now factored as an explicit version-1 payload
+routine and frozen with a golden payload/digest plus a separate-process test.
+The disposable PostgreSQL JSONB round-trip and full audit store integration
+tests passed under the race detector; the integration suite exercises
+concurrent appends and tamper rejection. The live and restored historical chain
+status is unchanged and remains unverified from event 11 in the GCP evidence;
+no historical row or chain head was modified.
+
+K3s SUC executor and admission candidate — 2026-12-04 (partial
+UPG-01/UPG-04/UPG-05/UPG-06/UPG-14/UPG-24): draft PR #14 revision
+`f1583f409932bcf501cce60bdc3b553cc023116b` adds signed policy schema v3
+binding for both the SUC controller OCI manifest and runtime config digests.
+The actual local K3s API server reported the SUC controller's containerd
+`ImageID` as config digest
+`sha256:117aa2b03eb165b3d0d602828041218b347b61557d3624dd89e5f9e6c1bb473f`,
+which a manifest-only check could not match. Exact runtime digest matching now
+accepts only the separately signed manifest or config digest. The change was
+rebuilt and installed using the Kordex operator Helm chart in the disposable
+Rocky Linux 10.3 KVM cluster running K3s `v1.37.2+k3s1`; source image manifest
+digest is
+`sha256:6dcca1aecfde7e70d110f1e60c2599a2add3eef5ed28a765e2cd7c4034f2f37a`.
+The K3s upgrade executor remains disabled.
+
+The local kube-apiserver admitted an unrelated non-target SUC Plan and an
+unprivileged unrelated Pod. It rejected an unauthorized Plan, an unowned
+privileged SUC Job, and an orphan controlled Pod. With the operator unavailable,
+the API server rejected controlled Plan creation under `failurePolicy: Fail`;
+after operator restart the webhook returned Ready again. The actual SUC v0.20.2
+controller (source commit `96eced818739186f46a0ce1e343fe0aed6d499c7`) is Ready;
+its approved OCI manifest digest is
+`sha256:958ab323970750992e5f45e76cd04dfab089d405d54fd510805df212256af5a4`.
+Kubernetes API-server envtest exercises the authorized Plan and Job/Pod
+admission path with the runtime config digest as well as negative mutations.
+Protocol, admission, controller, and store Go tests, focused race tests, full
+Go suites, `go vet`, CRD generation, OpenAPI checks, and `make envtest` passed.
+Checksummed live evidence is preserved in the owner-controlled qualification
+evidence store (SHA-256
+`f336010c1c62332fc77527f7ae1ba6ed9b5441f207ca536c5964ef77bf37b5e2`).
+
+This remains admission and executor implementation evidence, not a K3s
+lifecycle qualification. A single-node SQLite control-plane cluster with no
+worker cannot qualify K3s maintenance; no native K3s mutation, workload-bearing
+worker upgrade, application availability measurement, or host recovery was
+performed. K3s mutation remains unsupported and disabled by default.
+
+GCP API-server admission deployment — 2026-12-04 (partial UPG-01/UPG-04/UPG-14):
+the current PR-head operator image
+(`sha256:df7c694c8dd10e48c26ac18b3737c08d40ec183b16bac4bd98d88c96682bc7e5`)
+was deployed to the existing private K3s qualification cluster with webhook
+admission enabled and native mutation disabled. The live API server admitted
+unrelated Plans, Jobs, and Pods and rejected an unowned privileged Job, a
+Kordex-labeled Job without matching operation state, and an unauthorized
+privileged Pod. A webhook outage rejected controlled Pods under
+`failurePolicy: Fail`; after restart, admission recovered. Secret rotation was
+exercised by replacing the serving certificate, restricting the webhook CA
+bundle to the new certificate, and restarting the operator before a successful
+API-server request. Evidence and checksums are preserved in the
+owner-controlled store. This does not establish valid signed operation
+admission or native execution. The managed cluster is K3s `v1.36.6+k3s1` with
+one SQLite server and two workers. The current safety report blocks server
+maintenance because cluster quorum evidence is unavailable and Kordex/system-
+critical workloads are pinned to the server without matching disruption
+budgets. SUC is not installed in this cluster, the operator reports K3s
+mutation disabled, and no lifecycle operation was attempted.
+
+GCP signed `ValidateOnly` campaign — 2026-12-04 (partial UPG-12/UPG-14/UPG-23):
+the first real operator validation was correctly blocked with
+`NoEligibleDestinationNode` while the disposable two-replica workload used
+required anti-affinity. After preserving the deployment and making its
+anti-affinity preferred while retaining its `minAvailable: 1` PDB, a fresh
+OIDC authorization-code/PKCE requester previewed a single worker target. A
+distinct approver authorized it; self-approval returned HTTP 403. The real hub
+scheduler delivered the operation to the agent/operator, which completed
+`ValidateOnly` with `ValidationPassed`. The K3s version did not change and no
+node was cordoned. All three K3s nodes remained Ready and schedulable, and an
+in-cluster HTTP probe recorded 51/51 successful responses across the
+validation interval. Checksummed records are in the owner-controlled evidence
+store. This demonstrates API-level approval separation, operation delivery,
+local workload preflight, and safe validation only; it does not demonstrate
+SUC execution, workload evacuation, a K3s upgrade, or recovery.
+
+PR-head operator deployment and live admission verification — 2026-12-04
+(partial UPG-01/UPG-04/UPG-06/UPG-14/UPG-24): source revision
+`6482ad09fb4cd7fec939fdb333396747ac4c95c6` was built without cache. OCI labels
+bind the image to API tree `d2640c82ba9a68a60fcff0ede1c6ceb5b6ef3a74` and
+operator tree `08041e40bca9f4ae9aac6260d7c1dab0df113209`. The running local K3s
+operator reports image config digest
+`sha256:bd9d05dcafcd101dd5c7ff39a974b495d1f736bf6584dbde1c79e1efae9073d0`
+(manifest digest `sha256:3e6f5177e1147c7bcd08c0d55c662cc6ef114f6f8552528179f2d7bca2446bb5`);
+admission is enabled and the K3s executor is disabled. Against the actual
+Kubernetes API server, unrelated SUC Plan and Pod dry-runs were admitted;
+unauthorized Plan, unowned privileged Job, and unauthorized controlled Pod
+dry-runs were denied. Scaling the webhook Deployment to zero made a controlled
+Plan request fail closed because its service had no endpoint; the operator was
+restored and its webhook endpoint returned Ready. Checksummed owner-only
+records are `local-k3s-pr14-head-image-provenance.json`,
+`local-k3s-pr14-head-admission.txt`, and `local-k3s-pr14-head-outage.txt` in
+the private engineering evidence directory. This proves current-source
+admission deployment and negative boundary behavior only: it does not prove a
+valid signed K3s operation, native upgrade, worker recovery, or workload
+availability.
+
+K3s campaign-to-signed-operation wiring — 2026-12-04 (partial
+UPG-01/UPG-05/UPG-08/UPG-11/UPG-13/UPG-14/UPG-18): the execution branch now
+accepts an explicitly enabled `UpgradeK3s` campaign only with a complete
+cluster target snapshot, fresh per-cluster K3s artifact policy digest, fresh
+operator capability, and node-maintenance capability. The dashboard presents
+whole-cluster targeting, including servers; the backend rejects node selectors,
+topology canaries, incomplete policy coverage, already-cordoned targets, stale
+inventory, and control-plane/worker identity drift. The immutable campaign plan
+orders server targets before agents. At operation issue, PostgreSQL state and
+fresh full-cluster inventory are checked again; node UID/name/role/readiness,
+schedulability, version, and per-target campaign completion are bound into the
+signed transition. Workers are rejected until each server is both reported at
+the target version and marked successful by its own campaign operation. A
+PostgreSQL-backed integration test exercised two server operations followed by
+a worker operation and rejected out-of-band version and recreated-node
+identity changes without creating an operation. A separate regression test
+holds inventory at the old version after a verified operation report and
+confirms the scheduler waits without pausing, then proceeds after refreshed
+inventory arrives. These are control-plane tests using test-generated terminal
+reports, not execution evidence: the operator gate remains false by default,
+no signed campaign has reached the local agent, and no SUC lifecycle mutation
+occurred. Dashboard typecheck, 71 tests, lint and production build passed;
+full Go suites, PostgreSQL-backed store tests, focused race tests, API-server
+envtest and `go vet` passed.
+
 M3 qualification controller increment — 2026-11-22 (partial UPG-09/UPG-18/UPG-25):
 `scripts/m3_qualification.py` now composes explicit local/customer stages and
 emits all 22 canonical scenario/platform rows as NOT RUN until separately
@@ -58,6 +204,34 @@ production acceptance, or M3 scenario row is established.
 This document is the single source of truth for capability and qualification
 status. Roadmap phases describe implementation history, not release support.
 **No upgrade executor is production-qualified. Both execution gates default off.**
+
+Live Helm spoke onboarding and inventory report — 2026-12-04 (partial
+UPG-14/UPG-23): a real local K3s `v1.37.2+k3s1` spoke was installed from the
+Helm chart and enrolled with its own machine identity. The first live report
+was rejected because the local control-plane container was older than the
+agent's `workloadInventory` report schema; this was a source/runtime skew, not
+evidence of a current-source API defect. After backing up the PostgreSQL
+database, applying current-source migrations, and deploying the control-plane
+image built from source `5d1b79e0fc4490cc1920905540457be7dcd552e0`, the report
+was accepted. The cluster and node APIs returned the actual cluster UID,
+Kubernetes version, node UID, and Ready state; the workload API returned a
+fresh observed snapshot with six workloads/six pods. The inventory exposed a
+hostPath dependency, so this environment is not eligible evidence for a
+disruptive upgrade. The consumed enrollment token was cleared, the persisted
+machine identity survived an agent restart, and a subsequent report advanced
+the durable snapshot version. Helm release revision 4 is `deployed`; the
+control-plane `/readyz` endpoint returned HTTP 200. The source-built agent and
+control-plane images carry the source revision label; exact local image IDs,
+digests, database backup checksum, API observations, and checksums are
+preserved in
+`~/.local/state/kordex/engineering/2026-12-04/execution/local-spoke-lab/evidence/local-helm-spoke-current-source-20261204/`.
+Regression checks `go test -race ./internal/inventory ./cmd/kordex-agent` and
+`HELM=/tmp/kordex-helm-3.19.0/linux-amd64/helm bash
+scripts/test-agent-inventory-rbac.sh` passed. This is a one-cluster local
+Helm enrollment/inventory demonstration only: it does not verify Kustomize
+installation, multiple independent clusters, K3s admission for a signed
+upgrade, native K3s mutation, workload availability during host maintenance,
+or recovery from a K3s upgrade. The executor remains disabled.
 
 M3 operator execution increment — 2026-11-25 (partial UPG-04/UPG-05/UPG-10):
 Ansible EE Job identity validation now accepts only the Job selector, generated

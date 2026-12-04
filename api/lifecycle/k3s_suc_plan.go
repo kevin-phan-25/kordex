@@ -10,6 +10,7 @@ import (
 )
 
 const K3sUpgradeOperationLabel = "kordex.io/upgrade-operation"
+const K3sExecutionServiceAccount = "kordex-k3s-upgrade"
 
 // K3sSUCPlanRequest contains the signed operation identity and exact target
 // needed to construct one System Upgrade Controller Plan. Callers must first
@@ -126,7 +127,7 @@ func BuildK3sSUCPlan(r K3sSUCPlanRequest) (K3sSUCPlan, error) {
 			NodeSelector: map[string]any{"matchLabels": map[string]string{
 				K3sUpgradeOperationLabel: strings.ToLower(r.OperationID),
 			}},
-			ServiceAccountName: "system-upgrade",
+			ServiceAccountName: K3sExecutionServiceAccount,
 			Exclusive:          true,
 			Cordon:             false,
 			Version:            r.Transition.TargetVersion,

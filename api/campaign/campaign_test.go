@@ -103,8 +103,47 @@ func TestUpgradeFleetCampaignPinsMixedExecutorActionsPerTarget(t *testing.T) {
 	}
 }
 
+func TestK3sCampaignSnapshotsServersBeforeAgents(t *testing.T) {
+	spec := testSpec()
+	spec.Action = protocol.UpgradeK3s
+	spec.Policies[0].PlanDigest = strings.Repeat("a", 64)
+	normalized, err := spec.Normalize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cluster := spec.Policies[0].ClusterID
+	transition := func(role, current string) *protocol.K3sUpgradeTransition {
+		return &protocol.K3sUpgradeTransition{NodeRole: role, CurrentNodeVersion: current, TargetVersion: "v1.36.7+k3s1", ControlPlaneVersions: []string{"v1.36.6+k3s1"}}
+	}
+	input := []Target{
+		{ClusterID: cluster, ClusterUID: "cluster", SiteID: "site", Node: protocol.Node{UID: "agent-1", Name: "agent-1", KubeletVersion: "v1.36.6+k3s1"}, Policy: spec.Policies[0].Policy, PlanDigest: spec.Policies[0].PlanDigest, K3sTransition: transition("agent", "v1.36.6+k3s1")},
+		{ClusterID: cluster, ClusterUID: "cluster", SiteID: "site", Node: protocol.Node{UID: "server-1", Name: "server-1", ControlPlane: true, KubeletVersion: "v1.36.6+k3s1"}, Policy: spec.Policies[0].Policy, PlanDigest: spec.Policies[0].PlanDigest, K3sTransition: transition("server", "v1.36.6+k3s1")},
+	}
+	planned, _, err := Plan(input, normalized)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if planned[0].Node.UID != "server-1" || planned[0].Stage != 0 || planned[1].Node.UID != "agent-1" {
+		t.Fatalf("K3s target order is not server-first: %+v", planned)
+	}
+	normalized.Selection.Canaries = []NodeReference{{ClusterID: cluster, NodeUID: "agent-1"}}
+	if _, _, err := Plan(input, normalized); err == nil {
+		t.Fatal("K3s worker canary accepted before server completion")
+	}
+}
+
+func TestK3sCampaignRequiresCompleteClusterSnapshot(t *testing.T) {
+	spec := testSpec()
+	spec.Action = protocol.UpgradeK3s
+	spec.Policies[0].PlanDigest = strings.Repeat("a", 64)
+	spec.Selection.NodeSelector = "role=worker"
+	if _, err := spec.Normalize(); err == nil {
+		t.Fatal("partial-node K3s campaign accepted")
+	}
+}
+
 func TestUpgradeCampaignRetriesOnlyBeforeDelivery(t *testing.T) {
-	for _, action := range []string{protocol.UpgradePackages, protocol.UpgradeNodePool, UpgradeFleet} {
+	for _, action := range []string{protocol.UpgradePackages, protocol.UpgradeNodePool, protocol.UpgradeK3s, UpgradeFleet} {
 		t.Run(action, func(t *testing.T) {
 			spec := testSpec()
 			spec.Action = action

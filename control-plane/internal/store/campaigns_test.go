@@ -29,15 +29,17 @@ import (
 )
 
 type campaignLab struct {
-	t        *testing.T
-	ctx      context.Context
-	db       *store.Store
-	dsn      string
-	org      string
-	clusters []string
-	keys     []string
-	hub      ed25519.PrivateKey
-	spec     campaign.Spec
+	t                            *testing.T
+	ctx                          context.Context
+	db                           *store.Store
+	dsn                          string
+	org                          string
+	clusters                     []string
+	keys                         []string
+	hub                          ed25519.PrivateKey
+	spec                         campaign.Spec
+	k3sPolicy                    *protocol.K3sUpgradePolicy
+	skipK3sInventoryAfterSuccess bool
 }
 
 func newCampaignLab(t *testing.T, n int) *campaignLab {
@@ -284,6 +286,8 @@ func (l *campaignLab) finish(id, phase, reason string) {
 		phases = append(phases, "SafetyChecking", "Preflighting", "Cordoning", "Draining", "Executing", "VerifyingNode", "VerifyingWorkloads", "Uncordoning", "Succeeded")
 	case request.Action == protocol.UpgradeNodePool:
 		phases = append(phases, "SafetyChecking", "Executing", "VerifyingNode", "VerifyingWorkloads", "Succeeded")
+	case request.Action == protocol.UpgradeK3s:
+		phases = append(phases, "SafetyChecking", "Preflighting", "Cordoning", "Draining", "Executing", "VerifyingNode", "VerifyingWorkloads", "Uncordoning", "Succeeded")
 	default:
 		l.t.Fatalf("test operation has unsupported lifecycle action %q", request.Action)
 	}
@@ -350,9 +354,267 @@ func (l *campaignLab) finish(id, phase, reason string) {
 				InitialNodeIdentityDigests: []string{strings.Repeat("a", 64)},
 			}
 		}
+	case protocol.UpgradeK3s:
+		if phase == "Succeeded" {
+			if request.K3sTransition == nil || l.k3sPolicy == nil {
+				l.t.Fatal("K3s fixture lacks its signed transition or policy")
+			}
+			running := request.K3sTransition.TargetVersion
+			artifact := strings.TrimPrefix(l.k3sPolicy.UpgradeImage[strings.LastIndex(l.k3sPolicy.UpgradeImage, "sha256:"):], "sha256:")
+			checkpoint := &protocol.K3sUpgradeCheckpoint{
+				PlanDigest: request.PlanDigest, NodeUID: request.NodeUID, Phase: protocol.K3sCheckpointCompleted,
+				Sequence: 1, UpdatedAt: metav1.NewTime(startedAt.Add(time.Duration(len(events)) * time.Second)),
+				PlanName: "kordex-test-plan-" + strings.ReplaceAll(id, "-", ""), PlanUID: "44444444-4444-4444-8444-444444444444",
+				JobName: "kordex-test-job-" + strings.ReplaceAll(id, "-", ""), JobUID: "55555555-5555-4555-8555-555555555555",
+				TargetVersion: running, ArtifactDigest: artifact, SUCControllerUID: l.k3sPolicy.SUCControllerUID,
+				MutationMayHaveStarted: true, RunningVersion: running, NodeReady: true, ControlPlaneHealthy: true,
+				WorkloadsRecovered: true, CleanupCompleted: true,
+			}
+			report.K3sUpgradeCheckpoint = checkpoint
+		}
 	}
 	if _, e := l.db.SyncNodeOperations(l.ctx, cluster, l.keys[idx], store.NewID(), protocol.OperationSync{Reports: []protocol.OperationReport{report}}, store.NewID()); e != nil {
 		l.t.Fatal(e)
+	}
+	if request.Action == protocol.UpgradeK3s && phase == "Succeeded" && !l.skipK3sInventoryAfterSuccess {
+		l.advanceK3sInventory(cluster, request.NodeUID, request.K3sTransition.TargetVersion)
+	}
+}
+
+func (l *campaignLab) advanceK3sInventory(clusterID, nodeUID, version string) {
+	l.t.Helper()
+	var clusterUID string
+	var snapshot int64
+	if err := l.db.Pool.QueryRow(l.ctx, `SELECT cluster_uid,snapshot_version FROM clusters WHERE id=$1`, clusterID).Scan(&clusterUID, &snapshot); err != nil {
+		l.t.Fatal(err)
+	}
+	rows, err := l.db.Pool.Query(l.ctx, `SELECT inventory FROM nodes WHERE cluster_id=$1 AND present ORDER BY name`, clusterID)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	nodes := []protocol.Node{}
+	for rows.Next() {
+		var raw []byte
+		var node protocol.Node
+		if err = rows.Scan(&raw); err != nil {
+			rows.Close()
+			l.t.Fatal(err)
+		}
+		if err = json.Unmarshal(raw, &node); err != nil {
+			rows.Close()
+			l.t.Fatal(err)
+		}
+		if node.UID == nodeUID {
+			node.KubeletVersion = version
+		}
+		nodes = append(nodes, node)
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		l.t.Fatal(err)
+	}
+	rows.Close()
+	if len(nodes) == 0 {
+		l.t.Fatal("K3s test inventory unexpectedly empty")
+	}
+	idx := 0
+	for i, id := range l.clusters {
+		if id == clusterID {
+			idx = i
+		}
+	}
+	now := time.Now().UTC()
+	policy := l.spec.Policies[idx].Policy
+	plan := *l.k3sPolicy
+	digest, err := plan.Digest()
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	catalog := &protocol.MaintenancePolicyCatalog{
+		ObservedAt: now, Capabilities: &protocol.OperatorCapabilities{ObservedAt: now, NodeMaintenance: true, K3sUpgrade: true},
+		Items: []protocol.MaintenancePolicyCatalogEntry{{Policy: policy, AllowedActions: []string{protocol.UpgradeK3s}, K3sUpgrade: &plan, K3sUpgradePlanDigest: digest}},
+	}
+	if err = l.db.AcceptReport(l.ctx, clusterID, l.keys[idx], store.NewID(), protocol.Report{
+		ClusterUID: clusterUID, Version: snapshot + 1, ObservedAt: now, KubernetesVersion: version,
+		Nodes: nodes, PolicyCatalog: catalog,
+	}); err != nil {
+		l.t.Fatal(err)
+	}
+}
+
+func configureK3sCampaign(t *testing.T, l *campaignLab, controlPlanes int) {
+	t.Helper()
+	if len(l.clusters) != 1 || controlPlanes < 1 {
+		t.Fatal("K3s campaign fixture requires one cluster and at least one server")
+	}
+	clusterID := l.clusters[0]
+	var clusterUID string
+	var snapshot int64
+	if err := l.db.Pool.QueryRow(l.ctx, `SELECT cluster_uid,snapshot_version FROM clusters WHERE id=$1`, clusterID).Scan(&clusterUID, &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	policy := l.spec.Policies[0].Policy
+	k3sPolicy := protocol.K3sUpgradePolicy{
+		SchemaVersion: 3, TargetVersion: "v1.37.1+k3s1",
+		UpstreamImage: "ghcr.io/k3s-io/k3s-upgrade:v1.37.1-k3s1@sha256:" + strings.Repeat("a", 64),
+		UpgradeImage:  "ghcr.io/k3s-io/k3s-upgrade:v1.37.1-k3s1@sha256:" + strings.Repeat("a", 64),
+		SUCNamespace:  "system-upgrade", SUCControllerName: "system-upgrade-controller",
+		SUCControllerUID: "11111111-1111-4111-8111-111111111111", SUCControllerImageDigest: "sha256:" + strings.Repeat("b", 64),
+		SUCControllerConfigDigest: "sha256:" + strings.Repeat("c", 64), Timeout: 30 * time.Minute,
+	}
+	digest, err := k3sPolicy.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	catalog := &protocol.MaintenancePolicyCatalog{
+		ObservedAt: now, Capabilities: &protocol.OperatorCapabilities{ObservedAt: now, NodeMaintenance: true, K3sUpgrade: true},
+		Items: []protocol.MaintenancePolicyCatalogEntry{{Policy: policy, NodeSelector: metav1.LabelSelector{}, AllowedActions: []string{protocol.UpgradeK3s}, K3sUpgrade: &k3sPolicy, K3sUpgradePlanDigest: digest}},
+	}
+	nodes := make([]protocol.Node, 0, controlPlanes+1)
+	for i := 0; i < controlPlanes; i++ {
+		nodes = append(nodes, protocol.Node{Name: fmt.Sprintf("server-%d", i), UID: fmt.Sprintf("server-uid-%d", i), Ready: true, ControlPlane: true, KubeletVersion: "v1.37.0+k3s1", Labels: map[string]string{"kubernetes.io/hostname": fmt.Sprintf("server-%d", i)}})
+	}
+	nodes = append(nodes, protocol.Node{Name: "worker", UID: "worker-uid", Ready: true, KubeletVersion: "v1.37.0+k3s1", Labels: map[string]string{"kubernetes.io/hostname": "worker"}})
+	if err = l.db.AcceptReport(l.ctx, clusterID, l.keys[0], store.NewID(), protocol.Report{
+		ClusterUID: clusterUID, Version: snapshot + 1, ObservedAt: now, KubernetesVersion: "v1.37.0+k3s1", Nodes: nodes, PolicyCatalog: catalog,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	l.spec.Action = protocol.UpgradeK3s
+	l.spec.ApprovalMode = "BeforeStart"
+	l.spec.Selection.NodeSelector = ""
+	l.spec.Policies[0].PlanDigest = digest
+	l.k3sPolicy = &k3sPolicy
+}
+
+func TestK3sCampaignIssuesServersBeforeWorkersAndRefreshesSignedTransition(t *testing.T) {
+	l := newCampaignLab(t, 1)
+	configureK3sCampaign(t, l, 2)
+	campaignRecord := l.create()
+	campaignRecord = l.control(campaignRecord, "approve", "independent-reviewer", "approver")
+
+	issueNext := func(wantNode, wantRole string, wantControlPlaneVersions []string) string {
+		t.Helper()
+		result := l.tick()
+		if len(result.Operations) != 1 {
+			t.Fatalf("scheduler emitted %d K3s operations, want one: %+v", len(result.Operations), result)
+		}
+		var requestData []byte
+		if err := l.db.Pool.QueryRow(l.ctx, `SELECT request FROM node_operations WHERE id=$1`, result.Operations[0]).Scan(&requestData); err != nil {
+			t.Fatal(err)
+		}
+		var operation protocol.MaintenanceRequest
+		if err := json.Unmarshal(requestData, &operation); err != nil {
+			t.Fatal(err)
+		}
+		if operation.Action != protocol.UpgradeK3s || operation.NodeName != wantNode || operation.K3sTransition == nil || operation.K3sTransition.NodeRole != wantRole {
+			t.Fatalf("issued unexpected K3s operation: %+v", operation)
+		}
+		if strings.Join(operation.K3sTransition.ControlPlaneVersions, ",") != strings.Join(wantControlPlaneVersions, ",") {
+			t.Fatalf("signed control-plane versions = %v, want %v", operation.K3sTransition.ControlPlaneVersions, wantControlPlaneVersions)
+		}
+		return operation.OperationID
+	}
+
+	first := issueNext("server-0", "server", []string{"v1.37.0+k3s1", "v1.37.0+k3s1"})
+	l.finish(first, "Succeeded", "K3sUpgradeVerified")
+	second := issueNext("server-1", "server", []string{"v1.37.1+k3s1", "v1.37.0+k3s1"})
+	l.finish(second, "Succeeded", "K3sUpgradeVerified")
+	worker := issueNext("worker", "agent", []string{"v1.37.1+k3s1", "v1.37.1+k3s1"})
+	l.finish(worker, "Succeeded", "K3sUpgradeVerified")
+
+	if got := l.get(campaignRecord.ID); got.Phase != "Running" && got.Phase != "Succeeded" {
+		t.Fatalf("campaign left a safe running state after the final target: %+v", got)
+	}
+	result := l.tick()
+	if len(result.Operations) != 0 {
+		t.Fatalf("scheduler emitted a duplicate operation after all nodes completed: %+v", result)
+	}
+	if got := l.get(campaignRecord.ID); got.Phase != "Succeeded" || got.Progress.Succeeded != 3 {
+		t.Fatalf("campaign did not reconcile all verified targets: %+v", got)
+	}
+}
+
+func TestK3sCampaignWaitsForInventoryAfterVerifiedServerOperation(t *testing.T) {
+	l := newCampaignLab(t, 1)
+	configureK3sCampaign(t, l, 2)
+	campaignRecord := l.create()
+	l.control(campaignRecord, "approve", "independent-reviewer", "approver")
+	first := l.tick()
+	if len(first.Operations) != 1 {
+		t.Fatalf("scheduler emitted %d operations, want one server operation", len(first.Operations))
+	}
+	var operationData []byte
+	if err := l.db.Pool.QueryRow(l.ctx, `SELECT request FROM node_operations WHERE id=$1`, first.Operations[0]).Scan(&operationData); err != nil {
+		t.Fatal(err)
+	}
+	var operation protocol.MaintenanceRequest
+	if err := json.Unmarshal(operationData, &operation); err != nil {
+		t.Fatal(err)
+	}
+	if operation.NodeName != "server-0" || operation.K3sTransition == nil {
+		t.Fatalf("first operation was not the first server: %+v", operation)
+	}
+	l.skipK3sInventoryAfterSuccess = true
+	l.finish(operation.OperationID, "Succeeded", "K3sUpgradeVerified")
+	l.skipK3sInventoryAfterSuccess = false
+
+	waiting := l.tick()
+	if len(waiting.Operations) != 0 {
+		t.Fatalf("campaign issued work before refreshed server inventory: %+v", waiting.Operations)
+	}
+	if got := l.get(campaignRecord.ID); got.Phase != "Running" {
+		t.Fatalf("expected reporting lag to leave campaign running, got phase=%q reason=%q", got.Phase, got.Reason)
+	}
+	var succeeded int
+	if err := l.db.Pool.QueryRow(l.ctx, `SELECT count(*) FROM campaign_targets WHERE campaign_id=$1 AND state='Succeeded'`, campaignRecord.ID).Scan(&succeeded); err != nil {
+		t.Fatal(err)
+	}
+	if succeeded != 1 {
+		t.Fatalf("verified operation state was lost while waiting for inventory; succeeded targets=%d", succeeded)
+	}
+
+	l.advanceK3sInventory(l.clusters[0], operation.NodeUID, operation.K3sTransition.TargetVersion)
+	next := l.tick()
+	if len(next.Operations) != 1 {
+		t.Fatalf("scheduler did not continue after target inventory refresh: %+v", next)
+	}
+}
+
+func TestK3sCampaignPausesBeforeDispatchOnOutOfBandVersionOrNodeIdentityChange(t *testing.T) {
+	for _, scenario := range []string{"out-of-band-version", "recreated-node-uid"} {
+		t.Run(scenario, func(t *testing.T) {
+			l := newCampaignLab(t, 1)
+			configureK3sCampaign(t, l, 1)
+			campaignRecord := l.create()
+			l.control(campaignRecord, "approve", "independent-reviewer", "approver")
+			switch scenario {
+			case "out-of-band-version":
+				// The node reached the exact target without this target's operation
+				// succeeding; the campaign must not adopt that mutation as its own.
+				l.advanceK3sInventory(l.clusters[0], "worker-uid", "v1.37.1+k3s1")
+			case "recreated-node-uid":
+				if _, err := l.db.Pool.Exec(l.ctx, `UPDATE nodes SET uid='replacement-worker-uid', inventory=jsonb_set(inventory,'{uid}',to_jsonb('replacement-worker-uid'::text)), last_seen_at=now() WHERE cluster_id=$1 AND uid='worker-uid'`, l.clusters[0]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			result := l.tick()
+			if len(result.Operations) != 0 {
+				t.Fatalf("unsafe changed target received a signed operation: %+v", result.Operations)
+			}
+			got := l.get(campaignRecord.ID)
+			if got.Phase != "Paused" || got.Reason == "" {
+				t.Fatalf("changed K3s target did not pause with a reason: %+v", got)
+			}
+			var issued int
+			if err := l.db.Pool.QueryRow(l.ctx, `SELECT count(*) FROM node_operations WHERE campaign_id=$1`, campaignRecord.ID).Scan(&issued); err != nil {
+				t.Fatal(err)
+			}
+			if issued != 0 {
+				t.Fatalf("K3s campaign created %d operations before detecting changed target", issued)
+			}
+		})
 	}
 }
 func TestCampaignApprovalStagesAndIsolation(t *testing.T) {

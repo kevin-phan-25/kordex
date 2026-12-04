@@ -78,8 +78,15 @@ export async function exportAuditSnapshot(
   let value: unknown
   try { value = JSON.parse(text) } catch { throw new Error('audit_export_response_invalid') }
   if (!response.ok) {
-    if (value && typeof value === 'object' && typeof (value as {error?: unknown}).error === 'string') {
-      throw new Error((value as {error: string}).error)
+    if (value && typeof value === 'object') {
+      const failure = value as {error?: unknown; firstInvalidEventId?: unknown}
+      if (typeof failure.error === 'string') {
+        if (failure.error === 'audit_integrity_unverified' &&
+            Number.isSafeInteger(failure.firstInvalidEventId) && (failure.firstInvalidEventId as number) > 0) {
+          throw new Error(`audit_integrity_unverified (first invalid event: ${failure.firstInvalidEventId})`)
+        }
+        throw new Error(failure.error)
+      }
     }
     throw new Error('audit_export_request_failed')
   }

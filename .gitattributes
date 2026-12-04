@@ -1,0 +1,2 @@
+# Unified diff patch fixtures necessarily carry whitespace prefixes on context lines.
+integrations/system-upgrade-controller/**/*.patch whitespace=-blank-at-eol,-space-before-tab

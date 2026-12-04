@@ -94,8 +94,8 @@ var k3sTargetVersionPattern = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+\+k3s[
 var k3sCheckpointEdges = map[K3sCheckpointPhase]map[K3sCheckpointPhase]struct{}{
 	K3sCheckpointReserved:         {K3sCheckpointPlanSubmission: {}, K3sCheckpointFailed: {}},
 	K3sCheckpointPlanSubmission:   {K3sCheckpointPlanSubmitted: {}, K3sCheckpointOutcomeUnknown: {}, K3sCheckpointFailed: {}},
-	K3sCheckpointPlanSubmitted:    {K3sCheckpointJobAdmitted: {}, K3sCheckpointOutcomeUnknown: {}, K3sCheckpointFailed: {}},
-	K3sCheckpointJobAdmitted:      {K3sCheckpointExecuting: {}, K3sCheckpointOutcomeUnknown: {}, K3sCheckpointFailed: {}},
+	K3sCheckpointPlanSubmitted:    {K3sCheckpointJobAdmitted: {}, K3sCheckpointOutcomeUnknown: {}, K3sCheckpointRecoveryRequired: {}, K3sCheckpointFailed: {}},
+	K3sCheckpointJobAdmitted:      {K3sCheckpointExecuting: {}, K3sCheckpointOutcomeUnknown: {}, K3sCheckpointRecoveryRequired: {}, K3sCheckpointFailed: {}},
 	K3sCheckpointExecuting:        {K3sCheckpointNodeReconnecting: {}, K3sCheckpointVerifying: {}, K3sCheckpointOutcomeUnknown: {}, K3sCheckpointRecoveryRequired: {}},
 	K3sCheckpointNodeReconnecting: {K3sCheckpointVerifying: {}, K3sCheckpointOutcomeUnknown: {}, K3sCheckpointRecoveryRequired: {}},
 	K3sCheckpointVerifying:        {K3sCheckpointWorkloadRecovery: {}, K3sCheckpointCompleted: {}, K3sCheckpointOutcomeUnknown: {}, K3sCheckpointRecoveryRequired: {}, K3sCheckpointFailed: {}},
@@ -121,10 +121,10 @@ func (c K3sUpgradeCheckpoint) Validate() error {
 	if c.Phase == K3sCheckpointReserved && c.MutationMayHaveStarted || c.Phase != K3sCheckpointReserved && c.Phase != K3sCheckpointFailed && !c.MutationMayHaveStarted {
 		return errors.New("K3s mutation uncertainty flag conflicts with checkpoint phase")
 	}
-	if (c.Phase == K3sCheckpointPlanSubmitted || c.Phase == K3sCheckpointJobAdmitted || c.Phase == K3sCheckpointExecuting || c.Phase == K3sCheckpointNodeReconnecting || c.Phase == K3sCheckpointVerifying || c.Phase == K3sCheckpointWorkloadRecovery || c.Phase == K3sCheckpointCompleted || c.Phase == K3sCheckpointRecoveryRequired || c.Phase == K3sCheckpointManualIntervention) && c.PlanUID == "" {
+	if (c.Phase == K3sCheckpointPlanSubmitted || c.Phase == K3sCheckpointJobAdmitted || c.Phase == K3sCheckpointExecuting || c.Phase == K3sCheckpointNodeReconnecting || c.Phase == K3sCheckpointVerifying || c.Phase == K3sCheckpointWorkloadRecovery || c.Phase == K3sCheckpointCompleted) && c.PlanUID == "" {
 		return errors.New("K3s checkpoint phase requires the persisted SUC Plan UID")
 	}
-	if (c.Phase == K3sCheckpointJobAdmitted || c.Phase == K3sCheckpointExecuting || c.Phase == K3sCheckpointNodeReconnecting || c.Phase == K3sCheckpointVerifying || c.Phase == K3sCheckpointWorkloadRecovery || c.Phase == K3sCheckpointCompleted || c.Phase == K3sCheckpointRecoveryRequired || c.Phase == K3sCheckpointManualIntervention) && (c.JobName == "" || c.JobUID == "") {
+	if (c.Phase == K3sCheckpointJobAdmitted || c.Phase == K3sCheckpointExecuting || c.Phase == K3sCheckpointNodeReconnecting || c.Phase == K3sCheckpointVerifying || c.Phase == K3sCheckpointWorkloadRecovery || c.Phase == K3sCheckpointCompleted) && (c.JobName == "" || c.JobUID == "") {
 		return errors.New("K3s checkpoint phase requires the persisted SUC Job identity")
 	}
 	if c.RunningVersion != "" && !k3sTargetVersionPattern.MatchString(c.RunningVersion) {
@@ -168,7 +168,7 @@ func ValidateK3sUpgradeCheckpointAdvance(previous, next K3sUpgradeCheckpoint) er
 // K3s SUC Plan. The signed operation separately binds the observed node role,
 // source version, target version, and control-plane versions.
 type K3sUpgradePolicy struct {
-	// +kubebuilder:validation:Enum=1;2
+	// +kubebuilder:validation:Enum=1;2;3
 	SchemaVersion int `json:"schemaVersion"`
 	// +kubebuilder:validation:Pattern="^v[0-9]+\\.[0-9]+\\.[0-9]+\\+k3s[0-9]+$"
 	TargetVersion string `json:"targetVersion"`
@@ -181,8 +181,14 @@ type K3sUpgradePolicy struct {
 	// +kubebuilder:validation:Pattern="^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
 	SUCControllerUID string `json:"sucControllerUid"`
 	// +kubebuilder:validation:Pattern="^sha256:[a-f0-9]{64}$"
-	SUCControllerImageDigest string        `json:"sucControllerImageDigest"`
-	Timeout                  time.Duration `json:"timeout"`
+	SUCControllerImageDigest string `json:"sucControllerImageDigest"`
+	// SUCControllerConfigDigest pins the image configuration object reported by
+	// container runtimes that expose the config digest rather than the manifest
+	// digest in Pod status. It is mandatory for schema version 3 and remains
+	// separately signed with the local policy digest.
+	// +kubebuilder:validation:Pattern="^sha256:[a-f0-9]{64}$"
+	SUCControllerConfigDigest string        `json:"sucControllerConfigDigest,omitempty"`
+	Timeout                   time.Duration `json:"timeout"`
 }
 
 // K3sUpgradeTransition is copied into and signed with each one-node permit.
@@ -192,7 +198,7 @@ var k3sControllerDigest = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 var k3sControllerUID = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$`)
 
 func (p K3sUpgradePolicy) Validate() error {
-	if (p.SchemaVersion != 1 && p.SchemaVersion != 2) || p.TargetVersion == "" || len(p.TargetVersion) > 64 || p.Timeout < time.Minute || p.Timeout > 2*time.Hour {
+	if (p.SchemaVersion != 1 && p.SchemaVersion != 2 && p.SchemaVersion != 3) || p.TargetVersion == "" || len(p.TargetVersion) > 64 || p.Timeout < time.Minute || p.Timeout > 2*time.Hour {
 		return errors.New("invalid K3s upgrade policy bounds")
 	}
 	if p.SchemaVersion == 1 {
@@ -205,6 +211,9 @@ func (p K3sUpgradePolicy) Validate() error {
 	if len(validation.IsDNS1123Label(p.SUCNamespace)) != 0 || len(validation.IsDNS1123Subdomain(p.SUCControllerName)) != 0 ||
 		!k3sControllerUID.MatchString(p.SUCControllerUID) || !k3sControllerDigest.MatchString(p.SUCControllerImageDigest) {
 		return errors.New("K3s SUC controller identity and immutable image digest are required")
+	}
+	if p.SUCControllerConfigDigest != "" && !k3sControllerDigest.MatchString(p.SUCControllerConfigDigest) || p.SchemaVersion == 3 && p.SUCControllerConfigDigest == "" {
+		return errors.New("K3s schema version 3 requires the pinned SUC controller image config digest")
 	}
 	return nil
 }

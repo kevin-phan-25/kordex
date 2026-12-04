@@ -21,13 +21,19 @@ func validK3sSUCJobForAdmission(t *testing.T) (K3sSUCPlan, *corev1.Node, *batchv
 		Labels: map[string]string{corev1.LabelHostname: "worker-1-host", K3sUpgradeOperationLabel: operation.ExpectedPlan.Metadata.Annotations["kordex.io/operation-id"]},
 	}}
 	latestHash := "approved-suc-plan-hash"
-	labels := map[string]string{
+	labels := make(map[string]string, len(plan.Metadata.Labels)+6)
+	for key, value := range plan.Metadata.Labels {
+		labels[key] = value
+	}
+	for key, value := range map[string]string{
 		SUCLabelController:                    "system-upgrade-controller",
 		SUCLabelNode:                          node.Name,
 		SUCLabelPlan:                          plan.Metadata.Name,
-		SUCLabelVersion:                       plan.Spec.Version,
+		SUCLabelVersion:                       SUCVersionLabelValue(plan.Spec.Version),
 		SUCLabelPlanHash + plan.Metadata.Name: latestHash,
-		K3sUpgradeManagedLabel:                "true",
+		"upgrade.cattle.io/exclusive":         "true",
+	} {
+		labels[key] = value
 	}
 	annotations := map[string]string{}
 	for key, value := range plan.Metadata.Annotations {
@@ -35,18 +41,23 @@ func validK3sSUCJobForAdmission(t *testing.T) (K3sSUCPlan, *corev1.Node, *batchv
 	}
 	annotations[SUCJobTTLAnnotation] = "900"
 	privileged := true
-	backoff, completions, parallelism := int32(0), int32(1), int32(0)
+	backoff, completions, parallelism, ttl := int32(0), int32(1), int32(0), int32(900)
 	deadline := int64(3600)
+	replacementPolicy := batchv1.TerminatingOrFailed
 	hostPathType := corev1.HostPathDirectory
 	mode := int32(420)
 	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{Name: "apply-kordex-on-worker-1-with-hash", Namespace: plan.Metadata.Namespace, Labels: labels, Annotations: annotations},
 		Spec: batchv1.JobSpec{
 			BackoffLimit: &backoff, Completions: &completions, Parallelism: &parallelism, ActiveDeadlineSeconds: &deadline,
+			TTLSecondsAfterFinished: &ttl, PodReplacementPolicy: &replacementPolicy,
 			Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels, Annotations: annotations}, Spec: corev1.PodSpec{
 				RestartPolicy: corev1.RestartPolicyNever, ServiceAccountName: plan.Spec.ServiceAccountName,
 				HostNetwork: true, HostPID: true, HostIPC: true, DNSPolicy: corev1.DNSClusterFirstWithHostNet,
-				Affinity:    &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: corev1.LabelHostname, Operator: corev1.NodeSelectorOpIn, Values: []string{"worker-1-host"}}}}}}}},
+				Affinity: &corev1.Affinity{
+					NodeAffinity:    &corev1.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: corev1.LabelHostname, Operator: corev1.NodeSelectorOpIn, Values: []string{"worker-1-host"}}}}}}},
+					PodAntiAffinity: &corev1.PodAntiAffinity{RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{LabelSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "upgrade.cattle.io/exclusive", Operator: metav1.LabelSelectorOpIn, Values: []string{"true"}}}}, TopologyKey: corev1.LabelHostname}}},
+				},
 				Tolerations: []corev1.Toleration{{Key: corev1.TaintNodeUnschedulable, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule}},
 				Volumes: []corev1.Volume{
 					{Name: "host-root", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/", Type: &hostPathType}}},
@@ -64,6 +75,19 @@ func validK3sSUCJobForAdmission(t *testing.T) (K3sSUCPlan, *corev1.Node, *batchv
 		},
 	}
 	return plan, node, job
+}
+
+func TestSUCVersionLabelValueIsKubernetesSafeAndStable(t *testing.T) {
+	version := "v1.36.7+k3s1"
+	label := SUCVersionLabelValue(version)
+	if len(label) != 60 || label != SUCVersionLabelValue(version) || label == SUCVersionLabelValue("v1.36.7+k3s2") {
+		t.Fatalf("unexpected SUC version label encoding %q", label)
+	}
+	for _, char := range label {
+		if !((char >= 'a' && char <= 'f') || (char >= '0' && char <= '9')) {
+			t.Fatalf("SUC version label contains invalid character %q", char)
+		}
+	}
 }
 
 func TestValidateK3sSUCJobEnforcesNativeExecutionBoundary(t *testing.T) {
@@ -94,8 +118,20 @@ func TestValidateK3sSUCJobEnforcesNativeExecutionBoundary(t *testing.T) {
 func TestValidateK3sSUCJobRejectsPrivilegedTemplateMutation(t *testing.T) {
 	tests := map[string]func(*batchv1.Job){
 		"wrong target":                 func(job *batchv1.Job) { job.Labels[SUCLabelNode] = "replacement-node" },
+		"unexpected job label":         func(job *batchv1.Job) { job.Labels["attacker.invalid/launch"] = "true" },
 		"wrong operation binding":      func(job *batchv1.Job) { job.Annotations["kordex.io/operation-id"] = "other-operation" },
+		"unexpected job annotation":    func(job *batchv1.Job) { job.Annotations["attacker.invalid/launch"] = "true" },
 		"mutable or substituted image": func(job *batchv1.Job) { job.Spec.Template.Spec.Containers[0].Image = "registry.invalid/upgrade:latest" },
+		"changed completed-job TTL":    func(job *batchv1.Job) { *job.Spec.TTLSecondsAfterFinished = 0 },
+		"suspended job":                func(job *batchv1.Job) { suspended := true; job.Spec.Suspend = &suspended },
+		"nonexclusive replacement": func(job *batchv1.Job) {
+			policy := batchv1.TerminatingOrFailed
+			job.Spec.PodReplacementPolicy = &policy
+			job.Spec.Template.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution = nil
+		},
+		"wrong target toleration": func(job *batchv1.Job) {
+			job.Spec.Template.Spec.Tolerations = append(job.Spec.Template.Spec.Tolerations, corev1.Toleration{Key: "node-role.kubernetes.io/control-plane", Operator: corev1.TolerationOpExists})
+		},
 		"extra executable container": func(job *batchv1.Job) {
 			job.Spec.Template.Spec.Containers = append(job.Spec.Template.Spec.Containers, corev1.Container{Name: "sidecar", Image: "attacker"})
 		},
@@ -141,10 +177,10 @@ func TestValidateK3sSUCJobRequiresLiveOperationReservation(t *testing.T) {
 }
 
 func TestPinnedSUCv0202GeneratedJobMatchesK3sAdmissionProfile(t *testing.T) {
-	// This fixture was generated by github.com/rancher/system-upgrade-controller
-	// at 96eced818739186f46a0ce1e343fe0aed6d499c7 with
-	// SYSTEM_UPGRADE_JOB_BACKOFF_LIMIT=0. It guards the pinned upstream resource
-	// shape without adding SUC as a runtime dependency of the API module.
+	// This fixture uses the v0.20.2 Job shape at upstream source
+	// 96eced818739186f46a0ce1e343fe0aed6d499c7 with the narrow Kordex version
+	// label compatibility patch and SYSTEM_UPGRADE_JOB_BACKOFF_LIMIT=0. It
+	// guards the native resource shape without adding SUC as an API dependency.
 	data, err := os.ReadFile("testdata/suc-v0.20.2-k3s-upgrade-job.json")
 	if err != nil {
 		t.Fatal(err)
@@ -206,7 +242,7 @@ func TestValidateK3sSUCPodIsBoundToAdmittedJob(t *testing.T) {
 
 func TestValidateK3sSUCServiceAccountDisablesAPIIdentity(t *testing.T) {
 	disabled := false
-	sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Namespace: "system-upgrade", Name: "system-upgrade"}, AutomountServiceAccountToken: &disabled}
+	sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Namespace: "system-upgrade", Name: K3sExecutionServiceAccount}, AutomountServiceAccountToken: &disabled}
 	if err := ValidateK3sSUCServiceAccount(sa, sa.Namespace, sa.Name); err != nil {
 		t.Fatalf("tokenless SUC runner ServiceAccount rejected: %v", err)
 	}
@@ -220,7 +256,7 @@ func TestValidateK3sSUCServiceAccountDisablesAPIIdentity(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			candidate := sa.DeepCopy()
 			mutate(candidate)
-			if err := ValidateK3sSUCServiceAccount(candidate, "system-upgrade", "system-upgrade"); err == nil {
+			if err := ValidateK3sSUCServiceAccount(candidate, "system-upgrade", K3sExecutionServiceAccount); err == nil {
 				t.Fatal("unsafe SUC execution ServiceAccount was accepted")
 			}
 		})

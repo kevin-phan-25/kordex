@@ -110,7 +110,7 @@ func EvaluateK3sSUCObservedOperation(o K3sSUCObservedOperation) (K3sSUCObservedO
 	}
 	if o.JobOperationID != getString(expectedAnnotations, "kordex.io/operation-id") ||
 		o.JobPlanName != getString(expectedMetadata.Metadata, "name") || o.JobNodeName != o.TargetNodeName ||
-		o.JobVersion != getString(expectedMetadata.Spec, "version") ||
+		o.JobVersion != SUCVersionLabelValue(getString(expectedMetadata.Spec, "version")) ||
 		o.JobController != getString(expectedAnnotations, "kordex.io/suc-controller-name") ||
 		o.JobClusterUID != getString(expectedAnnotations, "kordex.io/cluster-uid") ||
 		o.JobTargetNodeUID != getString(expectedAnnotations, "kordex.io/target-node-uid") ||

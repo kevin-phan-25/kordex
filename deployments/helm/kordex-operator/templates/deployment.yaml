@@ -64,6 +64,20 @@ spec:
               value: {{ .Values.kured.daemonSet | quote }}
             - name: KORDEX_ENABLE_GKE_UPGRADES
               value: {{ .Values.providerUpgrade.gkeEnabled | quote }}
+            - name: KORDEX_OPERATOR_SERVICE_ACCOUNT
+              value: {{ include "kordex-operator.name" . | quote }}
+            - name: KORDEX_ENABLE_K3S_ADMISSION
+              value: {{ .Values.k3sAdmission.enabled | quote }}
+            - name: KORDEX_ENABLE_K3S_EXECUTOR
+              value: {{ .Values.k3sExecutor.enabled | quote }}
+            {{- if .Values.k3sAdmission.enabled }}
+            - name: KORDEX_SUC_NAMESPACE
+              value: {{ .Values.k3sAdmission.sucNamespace | quote }}
+            - name: KORDEX_SUC_JOB_CONTROLLER_PRINCIPAL
+              value: {{ .Values.k3sAdmission.jobControllerPrincipal | quote }}
+            - name: KORDEX_ADMISSION_CERT_DIR
+              value: /var/run/kordex-admission/tls
+            {{- end }}
             {{- if .Values.rookMetrics.caConfigMap }}
             - name: KORDEX_ROOK_METRICS_CA_FILE
               value: /var/run/kordex-rook-metrics/ca.crt
@@ -97,6 +111,10 @@ spec:
             - name: metrics
               containerPort: 8082
             {{- end }}
+            {{- if .Values.k3sAdmission.enabled }}
+            - name: admission
+              containerPort: 9443
+            {{- end }}
           readinessProbe:
             httpGet:
               path: /readyz
@@ -117,6 +135,11 @@ spec:
             {{- if .Values.rookMetrics.caConfigMap }}
             - name: rook-metrics-ca
               mountPath: /var/run/kordex-rook-metrics
+              readOnly: true
+            {{- end }}
+            {{- if .Values.k3sAdmission.enabled }}
+            - name: k3s-admission-tls
+              mountPath: /var/run/kordex-admission/tls
               readOnly: true
             {{- end }}
       volumes:
@@ -143,4 +166,15 @@ spec:
             items:
               - key: ca.crt
                 path: ca.crt
+        {{- end }}
+        {{- if .Values.k3sAdmission.enabled }}
+        - name: k3s-admission-tls
+          secret:
+            secretName: {{ required "k3sAdmission.tlsSecretName required when K3s admission is enabled" .Values.k3sAdmission.tlsSecretName }}
+            defaultMode: 0440
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
         {{- end }}

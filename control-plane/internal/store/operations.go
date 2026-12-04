@@ -257,7 +257,7 @@ func (s *Store) createOperationTx(ctx context.Context, tx pgx.Tx, org, cluster s
 		if err != nil {
 			return empty, err
 		}
-		if !node.Ready || node.ControlPlane || (options.Selector != "" && node.Labels == nil) || !selector.Matches(labels.Set(node.Labels)) {
+		if !node.Ready || node.ControlPlane && input.Action != protocol.UpgradeK3s || (options.Selector != "" && node.Labels == nil) || !selector.Matches(labels.Set(node.Labels)) {
 			return empty, ErrSnapshotChanged
 		}
 	}

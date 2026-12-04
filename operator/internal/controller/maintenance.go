@@ -14,6 +14,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/dynamic"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -27,17 +28,20 @@ import (
 )
 
 type Reconciler struct {
-	Client    client.Client
-	Reader    client.Reader
-	Checker   *safety.Checker
-	Evictor   execution.Evictor
-	Upgrader  UpgradeJobExecutor
-	Kured     *reboot.Kured
-	GKE       GKENodePoolExecutor
-	Keys      map[string]ed25519.PublicKey
-	ClusterID string
-	Logger    *slog.Logger
-	Now       func() time.Time
+	Client              client.Client
+	Reader              client.Reader
+	Checker             *safety.Checker
+	Evictor             execution.Evictor
+	Upgrader            UpgradeJobExecutor
+	Kured               *reboot.Kured
+	GKE                 GKENodePoolExecutor
+	K3sDynamic          dynamic.Interface
+	K3sExecutorEnabled  bool
+	K3sAdmissionEnabled bool
+	Keys                map[string]ed25519.PublicKey
+	ClusterID           string
+	Logger              *slog.Logger
+	Now                 func() time.Time
 }
 
 type UpgradeJobExecutor interface {
@@ -96,6 +100,17 @@ func (r *Reconciler) Reconcile(ctx context.Context, request ctrl.Request) (recon
 			return retry, r.abort(ctx, &m, "DuplicateOperation", false)
 		}
 		return retry, err
+	}
+	// K3s has a dedicated native-execution state machine. It must not pass
+	// through the package-upgrade path or be reported successful by the generic
+	// drain-only state machine.
+	var requested protocol.MaintenancePermit
+	if json.Unmarshal([]byte(m.Spec.Authorization), &requested) == nil && requested.Action == protocol.UpgradeK3s {
+		permit, err := protocol.DecodeMaintenance(m.Spec.Command(), r.Keys)
+		if err != nil {
+			return retry, r.abort(ctx, &m, "InvalidAuthorization", false)
+		}
+		return r.reconcileK3s(ctx, &m, permit)
 	}
 	if raw := m.Annotations[protocol.CancellationAnnotation]; raw != "" && m.Status.Outcome != "Cancelled" && m.Status.FailureReason != "InvalidCancellation" {
 		var control protocol.OperationControl
@@ -176,14 +191,6 @@ func (r *Reconciler) Reconcile(ctx context.Context, request ctrl.Request) (recon
 	if permit.Action == protocol.UpgradeNodePool {
 		return retry, r.reconcileProviderUpgrade(ctx, &m, permit)
 	}
-	if permit.Action == protocol.UpgradeK3s {
-		// A signed K3s action must never fall through the generic drain-only
-		// state machine, which could otherwise complete without changing the
-		// K3s binary. The SUC executor is deliberately unavailable until its
-		// controller, privileged Job, and restart-recovery boundaries are wired.
-		return retry, r.abort(ctx, &m, "K3sExecutorUnavailable", false)
-	}
-
 	var node corev1.Node
 	if err = r.Reader.Get(ctx, types.NamespacedName{Name: permit.NodeName}, &node); err != nil {
 		if apierrors.IsNotFound(err) {

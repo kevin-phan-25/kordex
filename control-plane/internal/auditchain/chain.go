@@ -141,11 +141,7 @@ func Hash(previous []byte, event Event) ([]byte, error) {
 	if len(previous) != sha256.Size || event.ID < 1 || event.OrganizationID == "" || !json.Valid(event.Metadata) {
 		return nil, ErrInvalidRecord
 	}
-	event.OccurredAt = event.OccurredAt.UTC()
-	payload, err := json.Marshal(struct {
-		Version int `json:"version"`
-		Event
-	}{Version: Version, Event: event})
+	payload, err := hashPayloadV1(event)
 	if err != nil {
 		return nil, err
 	}
@@ -154,6 +150,21 @@ func Hash(previous []byte, event Event) ([]byte, error) {
 	input = append(input, payload...)
 	value := sha256.Sum256(input)
 	return value[:], nil
+}
+
+// hashPayloadV1 is the byte-level Kordex audit hash-v1 encoding. It is kept
+// separate from Record's JSON export representation so export evolution cannot
+// silently change the chain hash. The fixed struct field order, UTC timestamp,
+// and compact metadata encoding are part of version 1; the PostgreSQL writer
+// normalizes metadata through JSONB before calling Hash. Do not change this
+// encoding without adding a new hash version and retaining versioned verify
+// support for existing events.
+func hashPayloadV1(event Event) ([]byte, error) {
+	event.OccurredAt = event.OccurredAt.UTC()
+	return json.Marshal(struct {
+		Version int `json:"version"`
+		Event
+	}{Version: Version, Event: event})
 }
 
 func Verify(record Record, previous []byte) ([]byte, error) {

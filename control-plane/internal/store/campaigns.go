@@ -298,7 +298,7 @@ func assessCampaignTargets(ctx context.Context, tx pgx.Tx, org string, spec camp
 		}
 		node := target.Node
 		finding.Node = &node
-		if target.Node.ControlPlane {
+		if target.Node.ControlPlane && spec.Action != protocol.UpgradeK3s {
 			finding.Reason = "ControlPlaneExcluded"
 			assessment.nodes = append(assessment.nodes, finding)
 			continue
@@ -330,6 +330,12 @@ func assessCampaignTargets(ctx context.Context, tx pgx.Tx, org string, spec camp
 		if !target.Node.Ready {
 			finding.Blocking = true
 			finding.Reason = "NodeNotReady"
+			assessment.nodes = append(assessment.nodes, finding)
+			continue
+		}
+		if spec.Action == protocol.UpgradeK3s && target.Node.Unschedulable {
+			finding.Blocking = true
+			finding.Reason = "K3sTargetAlreadyCordoned"
 			assessment.nodes = append(assessment.nodes, finding)
 			continue
 		}
@@ -376,7 +382,7 @@ func assessCampaignTargets(ctx context.Context, tx pgx.Tx, org string, spec camp
 				assessment.nodes = append(assessment.nodes, finding)
 				continue
 			}
-			upgradeAction := spec.Action == protocol.UpgradePackages || spec.Action == protocol.UpgradeNodePool || spec.Action == campaign.UpgradeFleet
+			upgradeAction := spec.Action == protocol.UpgradePackages || spec.Action == protocol.UpgradeNodePool || spec.Action == protocol.UpgradeK3s || spec.Action == campaign.UpgradeFleet
 			maintenanceCapabilityRequired := upgradeAction || spec.Action == protocol.DrainAndVerify
 			if maintenanceCapabilityRequired && (state.capabilities == nil || !state.capabilities.Fresh(time.Now().UTC())) {
 				finding.Blocking = true
@@ -384,17 +390,19 @@ func assessCampaignTargets(ctx context.Context, tx pgx.Tx, org string, spec camp
 				assessment.nodes = append(assessment.nodes, finding)
 				continue
 			}
-			if spec.Action == protocol.UpgradePackages && !state.capabilities.HostUpgrades || spec.Action == protocol.UpgradeNodePool && !state.capabilities.GKENodePoolUpgrade {
+			if spec.Action == protocol.UpgradePackages && !state.capabilities.HostUpgrades || spec.Action == protocol.UpgradeNodePool && !state.capabilities.GKENodePoolUpgrade || spec.Action == protocol.UpgradeK3s && !state.capabilities.K3sUpgrade {
 				finding.Blocking = true
 				if spec.Action == protocol.UpgradePackages {
 					finding.Reason = "LocalUpgradeExecutorUnavailable"
-				} else {
+				} else if spec.Action == protocol.UpgradeNodePool {
 					finding.Reason = "LocalGKENodePoolAdapterUnavailable"
+				} else {
+					finding.Reason = "LocalK3sExecutorUnavailable"
 				}
 				assessment.nodes = append(assessment.nodes, finding)
 				continue
 			}
-			if (spec.Action == protocol.DrainAndVerify || spec.Action == protocol.UpgradePackages) && !state.capabilities.NodeMaintenance {
+			if (spec.Action == protocol.DrainAndVerify || spec.Action == protocol.UpgradePackages || spec.Action == protocol.UpgradeK3s) && !state.capabilities.NodeMaintenance {
 				finding.Blocking = true
 				finding.Reason = "LocalOperatorRBACIncomplete"
 				assessment.nodes = append(assessment.nodes, finding)
@@ -434,7 +442,11 @@ func assessCampaignTargets(ctx context.Context, tx pgx.Tx, org string, spec camp
 			}
 			if !policyTarget.Allowed {
 				finding.Selected = false
+				finding.Blocking = spec.Action == protocol.UpgradeK3s
 				finding.Reason = "PolicySelectorMismatch"
+				if spec.Action == protocol.UpgradeK3s {
+					finding.Reason = "K3sPolicyDoesNotCoverWholeCluster"
+				}
 				assessment.nodes = append(assessment.nodes, finding)
 				continue
 			}
@@ -527,6 +539,29 @@ func assessCampaignTargets(ctx context.Context, tx pgx.Tx, org string, spec camp
 				}
 				providerTargets[providerKey] = struct{}{}
 				coverage.representativeUID = target.Node.UID
+			} else if targetAction == protocol.UpgradeK3s {
+				if entry.K3sUpgrade == nil || entry.K3sUpgradePlanInvalid || entry.K3sUpgradePlanDigest == "" {
+					finding.Blocking = true
+					finding.Reason = "K3sPlanInvalid"
+					assessment.nodes = append(assessment.nodes, finding)
+					continue
+				}
+				digest, digestErr := entry.K3sUpgrade.Digest()
+				if digestErr != nil || digest != entry.K3sUpgradePlanDigest || digest != target.PlanDigest {
+					finding.Blocking = true
+					finding.Reason = "K3sPlanDigestMismatch"
+					assessment.nodes = append(assessment.nodes, finding)
+					continue
+				}
+				// A full cluster inventory is attached to every target in the signed
+				// snapshot. The scheduler refreshes these values before each issued
+				// operation because completed server upgrades intentionally change
+				// the control-plane version set before worker operations are signed.
+				target.K3sTransition = &protocol.K3sUpgradeTransition{
+					NodeRole: roleForK3sNode(target.Node), CurrentNodeVersion: target.Node.KubeletVersion,
+					TargetVersion: entry.K3sUpgrade.TargetVersion,
+				}
+				finding.Action = targetAction
 			} else {
 				finding.Action = targetAction
 			}
@@ -553,6 +588,66 @@ func assessCampaignTargets(ctx context.Context, tx pgx.Tx, org string, spec camp
 				if finding.Node != nil && finding.Node.UID == coverage.representativeUID {
 					finding.Blocking = true
 					finding.Reason = "GKENodePoolSelectorMustCoverAllNodes"
+				}
+			}
+		}
+	}
+	if spec.Action == protocol.UpgradeK3s {
+		inventories := map[string][]protocol.Node{}
+		expectedByCluster := map[string]map[string]campaign.Target{}
+		for _, target := range assessment.targets {
+			if expectedByCluster[target.ClusterID] == nil {
+				expectedByCluster[target.ClusterID] = map[string]campaign.Target{}
+			}
+			expectedByCluster[target.ClusterID][target.Node.UID] = target
+		}
+		for clusterID := range expectedByCluster {
+			live, inventoryErr := freshK3sNodeInventory(ctx, tx, clusterID)
+			if inventoryErr != nil {
+				return campaignAssessment{}, inventoryErr
+			}
+			if len(live) != len(expectedByCluster[clusterID]) {
+				return campaignAssessment{}, ErrStale
+			}
+			inventories[clusterID] = live
+			for _, node := range live {
+				planned, ok := expectedByCluster[clusterID][node.UID]
+				if !ok || planned.Node.Name != node.Name || planned.Node.ControlPlane != node.ControlPlane || planned.Node.Ready != node.Ready || planned.Node.Unschedulable != node.Unschedulable || planned.Node.KubeletVersion != node.KubeletVersion {
+					return campaignAssessment{}, ErrStale
+				}
+			}
+		}
+		for i := range assessment.targets {
+			target := &assessment.targets[i]
+			live := inventories[target.ClusterID]
+			transition := target.K3sTransition
+			if transition == nil {
+				return campaignAssessment{}, ErrInvalid
+			}
+			for _, node := range live {
+				if node.ControlPlane {
+					transition.ControlPlaneVersions = append(transition.ControlPlaneVersions, node.KubeletVersion)
+				}
+			}
+			if len(transition.ControlPlaneVersions) == 0 {
+				return campaignAssessment{}, ErrStale
+			}
+			if transition.NodeRole == "server" {
+				if protocol.ValidateK3sUpgradeTransitionInventory(*transition, target.Node, live) != nil {
+					return campaignAssessment{}, ErrStale
+				}
+			} else {
+				// The immutable preview records the actual server versions, which can
+				// precede the target until the server targets in this same snapshot
+				// complete. Validate the worker's forward version path here; the
+				// scheduler and API admission revalidate server completion at issue.
+				workerTransition := *transition
+				for j := range workerTransition.ControlPlaneVersions {
+					workerTransition.ControlPlaneVersions[j] = workerTransition.TargetVersion
+				}
+				request := protocol.MaintenanceRequest{OperationID: NewID(), NodeName: target.Node.Name, NodeUID: target.Node.UID, Policy: target.Policy, Action: protocol.UpgradeK3s, PlanDigest: target.PlanDigest, K3sTransition: &workerTransition}
+				if request.Validate() != nil {
+					return campaignAssessment{}, ErrStale
 				}
 			}
 		}
