@@ -4,6 +4,121 @@ This document tracks the production bar requested for Kordex as an infrastructur
 
 ## Qualification status — authoritative record
 
+Current-source recovery-witness service and isolated runtime check — 2026-12-04
+(partial UPG-12/UPG-18): the recovery-witness protocol now has a standalone
+PostgreSQL-backed HTTPS service in the current development branch, plus Helm
+and Kustomize deployment definitions. It verifies the root-signed witness
+binding at startup, pins the authority and witness keys, requires verified
+mTLS clients from an exact allowlist, restricts namespaces, validates signed
+canonical requests and events, serializes compare-and-swap updates, records
+consumed request IDs, verifies the complete event history on access, and
+protects event and request rows from ordinary update/delete operations. Its
+first SQL migration is embedded and checksum-recorded; changed or unknown
+migration history causes startup to fail closed.
+
+The development binary and trust/replay image candidates were built from
+source revision `01a856527bf9906cac859eea5a81c01d80590978`, based on public
+main `cf510e766e5a09d893aebc2436c6a23ba434d9da`. The witness is running as a
+loopback-only user service against the existing dedicated development witness
+PostgreSQL container. A real mTLS `truststate.WitnessClient` appended and read signed
+checkpoints at sequences 0 and 1 across a witness-process restart, then at
+sequence 2 after restarting the PostgreSQL container. The exact integration
+test `TestPostgresWitnessHTTPProtocol` also passed under `-race` against that
+PostgreSQL service after restart. The runtime uses disposable development
+root, authority, witness, and TLS identities; its signed checkpoint events
+are synthetic test data. The live service and checksummed responses are
+preserved under the owner-controlled engineering state directory.
+
+An additional isolated current-source development profile — 2026-12-04
+(partial UPG-12/UPG-18): current-source trust-state, recovery-signer, and
+recovery-witness binaries were built from `01a856527bf9906cac859eea5a81c01d80590978`
+and run as loopback-only user services against three fresh databases on three
+separate PostgreSQL clusters. Root-signed development bindings pinned the
+authority PostgreSQL system identifier, authority and witness keys, endpoint,
+customer, namespace, and validity. Trust-state, signer, and witness readiness
+all passed with mTLS enabled. The existing Python transport performed a live
+mTLS read; a disposable development-root-signed compare-and-swap committed
+generations 1 and 2; the signed receipts were checked with the trust-state
+attestor key; and a fresh read returned the same sequence and configuration
+digest after restarting all three services and after restarting the witness
+PostgreSQL container. The restarted witness database was backed up with
+`pg_dump -Fc` and its archive catalog was verified with `pg_restore --list`.
+The evidence is checksummed under
+`execution/evidence/trust-stack-current-source-20261204/`.
+
+These API writes use deliberately minimal development-only configuration
+documents: they verify the backend protocol and recovery path, not the complete
+customer trust-document validation flow or customer release authorization.
+The trust-state namespace and all three PostgreSQL clusters still share one
+host and administrator; neither database separation nor the development root
+establishes independent rollback protection or production trust. The services
+are not connected to the persistent Kordex hub. Current-source replay-registry
+images are built, but a replay-registry service is not deployed in this profile.
+No historical audit data was touched. UPG-12 and UPG-18 remain incomplete.
+
+Replay-registry shared-witness compatibility and live local runtime — 2026-12-04
+(partial UPG-12/UPG-18): a separately isolated current-source replay-registry
+and `kordex-recovery-witness` profile exposed a protocol integration defect:
+the shared witness validated only trust-state recovery events, while the replay
+registry sent its distinct signed checkpoint event through the same witness
+protocol. The witness now accepts the two explicitly versioned canonical event
+formats, checks the authority signature and payload digest, enforces event to
+checkpoint identity binding, validates replay genesis and operation structure,
+and rejects unknown event protocols. Its durable history verifier uses the
+same checks. A regression test covers a signed replay event and rejection of
+an unknown signed format.
+
+`go test ./...`, `go test -race ./internal/truststate ./internal/recoverywitness
+./internal/replayregistry`, and `go vet ./...` passed. The current working-tree
+recovery-witness and replay-registry binaries were then run as loopback-only
+services with mTLS, bearer authentication for the registry, separate
+PostgreSQL 17 clusters, a root-signed development witness binding, and distinct
+registry, checkpoint-authority, and witness keys. The replay-registry
+conformance harness passed all nine checks, including 12-way concurrent
+reservation and acceptance, process restart durability, lost acknowledgements,
+idempotent retry, and modified evidence rejection. It passed in a fresh
+conformance namespace after a cold stop/start of the witness PostgreSQL
+container. Both final database archives passed `pg_restore --list`; the two
+database system identifiers differ. Runtime binary digests, conformance
+results, database archive digests, and sanitized readiness evidence are stored
+under the owner-only `execution/evidence/replay-witness-runtime-20261204/`.
+
+This is isolated local development evidence only. The root, private keys, both
+PostgreSQL clusters, and services remain under one workstation administrator;
+the witness is not independently operated, the profile is not connected to the
+persistent hub, and these runs do not establish non-rollback protection or
+formal qualification. The conformance result intentionally reports
+`qualificationAccepted: false`. No historical audit data or K3s resources
+were changed. UPG-12 and UPG-18 remain incomplete.
+
+This does not connect the witness to the persistent local hub's trust-state,
+recovery-signer, or replay-registry processes. The witness, key material, and
+database remain under the same local owner and host administration; PostgreSQL
+restore and host rollback can therefore restore the witness too. The runtime
+is not independently administered, production trust, non-rollback evidence,
+or qualification. The Helm chart passed `helm lint`, and the Kustomize
+trust-state-plus-witness composition rendered with the local Kubernetes
+Kustomize renderer. No fresh Kubernetes installation of this component was
+performed. UPG-12 and UPG-18 remain incomplete; historical audit records
+remain unmodified and unverified from event 11.
+
+The local disposable `make dev-check` now starts the compiled
+`kordex-recovery-witness` process for the replay-registry PostgreSQL E2E when
+the separate witness database is provided. That run uses the real root-signed
+binding, authority key, mTLS identity, namespace allowlist, and durable witness
+store rather than the in-process witness fixture. On 2026-12-04 both the
+trust-state and replay-registry PostgreSQL E2E suites passed; diagnostics are
+preserved in the owner-only dev-trust log
+`~/.local/state/kordex/dev-trust/diagnostics/dev-check-20261204T235241Z-544e05382b39b680.log`.
+The replay conformance restart hook stopped and relaunched both the real
+registry and witness processes; the subsequent signed history read succeeded
+from the separate witness PostgreSQL database. The disposable databases were
+removed after success. This closes the test gap for the replay-registry/shared-
+witness wire integration and witness-process restart, but remains single-host
+development verification; it does not connect the witness to the persistent
+hub or qualify rollback protection, recovery authority independence, or K3s
+execution. UPG-12 and UPG-18 remain incomplete.
+
 Dashboard navigation, fleet attention, and workload safety visibility —
 2026-12-04 (partial UPG-13/UPG-14/UPG-23): an isolated candidate branch groups
 the existing operational routes into Overview, Clusters, Nodes, Workloads,

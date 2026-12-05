@@ -219,11 +219,13 @@ jobs:
           echo "PostgreSQL integration dependency did not become ready" >&2
           exit 1
       - name: Build the trust-state service
-        run: go build -C control-plane -o /tmp/kordex-trust-state ./cmd/kordex-trust-state
+        run: |
+          go build -C control-plane -o /tmp/kordex-trust-state ./cmd/kordex-trust-state
+          go build -C control-plane -o /tmp/kordex-recovery-witness ./cmd/kordex-recovery-witness
       - name: Run trust-state PostgreSQL tests under the race detector
         run: |
           set -euo pipefail
-          go test -C control-plane -json -race -count=1 ./internal/truststate ./cmd/kordex-trust-state | tee /tmp/trust-state-go-test.jsonl
+          go test -C control-plane -json -race -count=1 ./internal/truststate ./internal/recoverywitness ./cmd/kordex-trust-state ./cmd/kordex-recovery-witness | tee /tmp/trust-state-go-test.jsonl
           python3 - <<'PY'
           import json
           from pathlib import Path
@@ -234,6 +236,11 @@ jobs:
               raise SystemExit("required PostgreSQL integration test did not run")
           if not any(row.get("Action") == "pass" and row.get("Test") == required for row in rows):
               raise SystemExit("required PostgreSQL integration test did not pass")
+          witness = "TestPostgresWitnessHTTPProtocol"
+          if not any(row.get("Action") == "run" and row.get("Test") == witness for row in rows):
+              raise SystemExit("required PostgreSQL witness integration test did not run")
+          if not any(row.get("Action") == "pass" and row.get("Test") == witness for row in rows):
+              raise SystemExit("required PostgreSQL witness integration test did not pass")
           skipped = [row.get("Test", row.get("Package", "<unknown>"))
                      for row in rows if row.get("Action") == "skip" and row.get("Test")]
           if skipped:
@@ -618,6 +625,28 @@ jobs:
           --set secrets.tlsSecretName=ci-test-tls
           --set secrets.rootKeysConfigMapName=ci-test-roots
           --set secrets.clientCASecretName=ci-test-client-ca
+      - name: Lint durable recovery witness chart with test-only identities
+        run: >-
+          helm lint deployments/helm/kordex-recovery-witness
+          --set image.repository=ghcr.io/kevin-phan-25/kordex-trust-state
+          --set-string image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+          --set config.witnessId=ci-witness
+          --set config.customerId=ci-customer
+          --set config.authorityId=ci-authority
+          --set config.endpoint=https://witness.example.internal
+          --set config.allowedNamespaces[0]=production
+          --set-json 'config.allowedClientSubjects=["kordex-trust-state"]'
+          --set config.authorityPublicKeyConfigMapName=ci-authority-public
+          --set config.productionRootPublicKeyConfigMapName=ci-root-public
+          --set config.witnessBindingConfigMapName=ci-witness-binding
+          --set config.clientCAConfigMapName=ci-client-ca
+          --set config.witnessPrivateKeySecretName=ci-witness-private
+          --set config.witnessTLSSecretName=ci-witness-tls
+          --set config.databaseURLSecretName=ci-witness-database
+          --set-json 'networkPolicy.ingressNamespaceSelector={"kubernetes.io/metadata.name":"kordex-trust"}'
+          --set-json 'networkPolicy.ingressPodSelector={"app.kubernetes.io/name":"kordex-trust-state"}'
+          --set-json 'networkPolicy.databaseNamespaceSelector={"kubernetes.io/metadata.name":"kordex-trust"}'
+          --set-json 'networkPolicy.databasePodSelector={"app":"kordex-postgres"}'
       - name: Lint private agent relay chart with customer-owned fixture settings
         run: >-
           helm lint deployments/helm/kordex-agent-relay
@@ -688,6 +717,13 @@ jobs:
         run: bash scripts/test-kustomize-production-image-pin.sh
       - name: Render fail-closed K3s admission Kustomize component
         run: bash scripts/test-kustomize-k3s-admission.sh
+      - name: Render the PostgreSQL-backed recovery-witness component composition
+        run: |
+          kubectl kustomize deployments/kustomize/tests/recovery-witness > /tmp/kordex-recovery-witness-kustomize.yaml
+          grep -Fq 'name: kordex-recovery-witness' /tmp/kordex-recovery-witness-kustomize.yaml
+          grep -Fq '        - /kordex-recovery-witness' /tmp/kordex-recovery-witness-kustomize.yaml
+          grep -Fq 'kordex.io/recovery-witness-client: "true"' /tmp/kordex-recovery-witness-kustomize.yaml
+          grep -Fq 'secretName: kordex-recovery-witness-database' /tmp/kordex-recovery-witness-kustomize.yaml
       - name: Render the GKE validation overlay
         run: kubectl kustomize deployments/kustomize/overlays/gke-validation > /tmp/kordex-gke-validation.yaml
       - name: Render the self-managed overlay with upgrade gates off and host-execution RBAC absent

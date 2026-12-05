@@ -1,0 +1,45 @@
+image:
+  repository: ghcr.io/kevin-phan-25/kordex-trust-state
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+replicas: 2
+service:
+  port: 8446
+  probePort: 8081
+config:
+  witnessId: ""
+  customerId: ""
+  authorityId: ""
+  allowedNamespaces: []
+  allowedClientSubjects: []
+  endpoint: ""
+  authorityPublicKeyConfigMapName: ""
+  productionRootPublicKeyConfigMapName: ""
+  witnessBindingConfigMapName: ""
+  clientCAConfigMapName: ""
+  witnessPrivateKeySecretName: ""
+  witnessPrivateKeyKey: witness.key.pem
+  witnessTLSSecretName: ""
+  databaseURLSecretName: ""
+  databaseURLKey: database-url
+networkPolicy:
+  enabled: true
+  ingressNamespaceSelector: {}
+  ingressPodSelector: {}
+  databaseNamespaceSelector: {}
+  databasePodSelector: {}
+  dnsNamespaceSelector:
+    kubernetes.io/metadata.name: kube-system
+  dnsPodSelector:
+    k8s-app: kube-dns
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
