@@ -2043,3 +2043,24 @@ regression test verified the CA bundle patch, API-server ingress patch,
 Kustomize cluster installation or SUC mutation was performed; certificate
 issuance and API-server source allowlisting remain cluster-specific operator
 configuration. The current GCP lab was stopped after read-only verification.
+
+Fleet-wide indexed pod queries — 2026-12-05 (partial UPG-13/UPG-14/UPG-23):
+Community now has an organization-scoped, server-paginated pod query backed by
+an additive PostgreSQL projection and migration 018. Signed agent reports update
+that projection transactionally with the existing JSON snapshot; complete
+snapshots reconcile deletions while partial snapshots never delete prior rows.
+The endpoint filters by cluster, site, fleet, namespace, node, owner, issue,
+health, freshness, and bounded text search, with stable ordering and bounded
+pages. It reports disconnected, stale, and incomplete observation metadata
+separately, and the dashboard Workloads view now defaults to fleet-wide active
+issues. A PostgreSQL-backed API integration test verified signed report
+ingestion, projection persistence, authorized viewer access, cross-organization
+isolation, and that a partial report does not erase a complete snapshot. The
+dashboard typecheck, lint, 74 tests, and production build passed; OpenAPI
+contract verification, Go API/store tests, `go vet`, and `git diff --check`
+passed. These changes are on `develop` and have not yet been deployed or
+verified in a browser against the persistent hub. Migration 018 has not yet
+been applied to that hub. This is not fleet-scale qualification: event
+ingestion, incident history, bounded logs, metrics, workload recovery, multiple
+live clusters, and maintenance qualification remain incomplete. No UPG
+requirement or lifecycle qualification row is complete.

@@ -122,6 +122,11 @@ test('proxy allows organization-scoped GET workload inventory and pod observatio
   )
   assert.throws(() => scopedProxyTarget('https://hub.example', org, ['clusters', cluster, 'workloads'], 'POST', ''))
   assert.throws(() => scopedProxyTarget('https://hub.example', org, ['clusters', cluster, 'workloads', 'pods'], 'POST', ''))
+  assert.equal(
+    scopedProxyTarget('https://hub.example', org, ['workloads', 'pods'], 'GET', '?issueState=Active').pathname,
+    `/v1/organizations/${org}/workloads/pods`,
+  )
+  assert.throws(() => scopedProxyTarget('https://hub.example', org, ['workloads', 'pods'], 'POST', ''))
 })
 
 test('effectivePermissionsForRole and explainBlockerCode cover key governance and safety codes', () => {
