@@ -37,7 +37,7 @@ for path, item in spec['paths'].items():
             phase = next(parameter for parameter in operation['parameters'] if parameter['name'] == 'phase')
             assert phase['required'] is True
             assert set(phase['schema']['enum']) == {'Blocked', 'RecoveryRequired', 'Failed'}
-assert len(identifiers) == 61
+assert len(identifiers) == 62
 operation_schema = spec['components']['schemas']['NodeOperation']
 assert operation_schema['properties']['evidence']['$ref'] == '#/components/schemas/OperationEvidence'
 status_schema = operation_schema['properties']['status']
@@ -81,4 +81,4 @@ inventory_schema = spec['components']['schemas']['ClusterWorkloadInventory']
 assert set(inventory_schema['properties']['state']['enum']) == {'Observed', 'Partial', 'Unknown'}
 assert {'workloads', 'podDisruptionBudgets', 'persistentVolumes', 'persistentVolumeClaims', 'nodes'} <= set(inventory_schema['properties'])
 assert 'fresh=false' in workload_operation['responses']['200']['description']
-print('Contract sanity checks passed (61 operations, local refs, auth declarations).')
+print('Contract sanity checks passed (62 operations, local refs, auth declarations).')
