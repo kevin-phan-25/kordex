@@ -107,6 +107,11 @@ Use `Authorization: Bearer` with the isolated bootstrap token or the configured 
 
 ## Build and verify
 
+Community development uses the reusable `develop` branch; `main` is the public
+integration baseline. Follow the branch and preservation rules in
+[`AGENTS.md`](AGENTS.md). Keep private Enterprise work on its separate local
+source boundary and never push it to this public repository.
+
 ```sh
 make build
 make vet
