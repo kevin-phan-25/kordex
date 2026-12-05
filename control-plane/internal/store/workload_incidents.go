@@ -42,6 +42,7 @@ type FleetIssueIncident struct {
 
 type FleetIssueIncidentFilter struct {
 	ClusterID string
+	PodUID    string
 	SiteID    string
 	FleetID   string
 	Namespace string
@@ -192,7 +193,7 @@ DO NOTHING`
 
 func (s *Store) FleetWorkloadIncidents(ctx context.Context, organizationID string, filter FleetIssueIncidentFilter) (FleetIssueIncidentPage, error) {
 	page := FleetIssueIncidentPage{Items: []FleetIssueIncident{}, Limit: filter.Limit, Offset: filter.Offset}
-	args := []any{organizationID, filter.ClusterID, filter.SiteID, filter.FleetID, filter.Namespace, filter.Node, filter.Issue, filter.State, filter.Search}
+	args := []any{organizationID, filter.ClusterID, filter.SiteID, filter.FleetID, filter.Namespace, filter.Node, filter.Issue, filter.State, filter.Search, filter.PodUID}
 	base := ` FROM workload_issue_incidents i
  JOIN clusters c ON c.id=i.cluster_id AND c.organization_id=i.organization_id
  JOIN sites s ON s.id=c.site_id AND s.organization_id=c.organization_id
@@ -201,7 +202,8 @@ func (s *Store) FleetWorkloadIncidents(ctx context.Context, organizationID strin
 	where := ` WHERE i.organization_id=$1 AND ($2='' OR i.cluster_id::text=$2) AND ($3='' OR c.site_id::text=$3)
  AND ($4='' OR c.fleet_id::text=$4) AND ($5='' OR i.namespace=$5) AND ($6='' OR i.node_name=$6)
  AND ($7='' OR i.issue_code=$7) AND ($8='All' OR i.state=$8)
- AND ($9='' OR to_tsvector('simple',i.pod_name || ' ' || i.namespace || ' ' || i.issue_code || ' ' || i.owner_name) @@ plainto_tsquery('simple',$9))`
+ AND ($9='' OR to_tsvector('simple',i.pod_name || ' ' || i.namespace || ' ' || i.issue_code || ' ' || i.owner_name) @@ plainto_tsquery('simple',$9))
+ AND ($10='' OR i.pod_uid=$10)`
 	if err := s.Pool.QueryRow(ctx, `SELECT count(*)`+base+where, args...).Scan(&page.Total); err != nil {
 		return page, err
 	}
@@ -209,7 +211,7 @@ func (s *Store) FleetWorkloadIncidents(ctx context.Context, organizationID strin
  i.namespace,i.pod_uid,i.pod_name,i.node_name,i.owner_kind,i.owner_name,i.issue_code,i.severity,i.state,i.recurrence,
  i.first_observed_at,i.last_observed_at,i.last_reported_at,i.resolved_at,i.resolution,i.evidence::text,
  coalesce(c.last_heartbeat_at>now()-interval '90 seconds' AND a.revoked_at IS NULL AND a.expires_at>now(),false),
-		coalesce(i.last_reported_at>now()-interval '90 seconds',false)` + base + where + ` ORDER BY i.last_observed_at DESC,i.incident_id DESC LIMIT $10 OFFSET $11`
+		coalesce(i.last_reported_at>now()-interval '90 seconds',false)` + base + where + ` ORDER BY i.last_observed_at DESC,i.incident_id DESC LIMIT $11 OFFSET $12`
 	rows, err := s.Pool.Query(ctx, query, append(args, filter.Limit, filter.Offset)...)
 	if err != nil {
 		return page, err

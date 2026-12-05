@@ -143,6 +143,14 @@ func TestSignedAgentPodObservationsPersistAndReadThroughAuthorizedAPI(t *testing
 	if fleetPage.Total != 1 || len(fleetPage.Items) != 1 || fleetPage.Items[0].ClusterID != cluster.ID || fleetPage.Items[0].Name != "api-0" || !fleetPage.Items[0].Connected || !fleetPage.Items[0].Fresh || !fleetPage.Items[0].Complete || fleetPage.IssueCounts["CrashLoopBackOff"] != 1 {
 		t.Fatalf("normalized fleet query did not return the indexed pod and its state: %+v", fleetPage)
 	}
+	exactPodPage, err := db.FleetWorkloadPods(ctx, org.ID, store.FleetPodFilter{ClusterID: cluster.ID, Namespace: "apps", PodUID: "pod-uid-123", IssueState: "All", Limit: 1})
+	if err != nil || exactPodPage.Total != 1 || len(exactPodPage.Items) != 1 || exactPodPage.Items[0].UID != "pod-uid-123" {
+		t.Fatalf("stable pod UID filter did not return the exact observed resource: %+v err=%v", exactPodPage, err)
+	}
+	missingPodPage, err := db.FleetWorkloadPods(ctx, org.ID, store.FleetPodFilter{ClusterID: cluster.ID, Namespace: "apps", PodUID: "another-pod-uid", IssueState: "All", Limit: 1})
+	if err != nil || missingPodPage.Total != 0 || len(missingPodPage.Items) != 0 {
+		t.Fatalf("stable pod UID filter returned a different resource: %+v err=%v", missingPodPage, err)
+	}
 	fleetRead := httptest.NewRequest(http.MethodGet, "/v1/organizations/"+org.ID+"/workloads/pods?issue=CrashLoopBackOff&issueState=Active&health=Unhealthy&limit=10", nil)
 	fleetRead.Header.Set("Authorization", "Bearer "+workloadReadToken)
 	fleetResponse := httptest.NewRecorder()
@@ -251,7 +259,7 @@ func TestSignedAgentPodObservationsPersistAndReadThroughAuthorizedAPI(t *testing
 	if err != nil || eventPage.Total != 1 || len(eventPage.Items) != 1 || eventPage.Items[0].ObservationState != "Unknown" || eventPage.Items[0].ObservationComplete {
 		t.Fatalf("incomplete event collection deleted history or claimed completeness: %+v err=%v", eventPage, err)
 	}
-	incidentPage, err := db.FleetWorkloadIncidents(ctx, org.ID, store.FleetIssueIncidentFilter{State: "All", Limit: 10})
+	incidentPage, err := db.FleetWorkloadIncidents(ctx, org.ID, store.FleetIssueIncidentFilter{PodUID: "pod-uid-123", State: "All", Limit: 10})
 	if err != nil || incidentPage.Total != 1 || len(incidentPage.Items) != 1 || incidentPage.Items[0].State != "Active" {
 		t.Fatalf("partial pod snapshot must not resolve an active issue episode: %+v err=%v", incidentPage, err)
 	}

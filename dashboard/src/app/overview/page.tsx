@@ -1,10 +1,11 @@
 import Link from 'next/link'
-import {AlertTriangle,ArrowRight,Boxes,Layers,Plus,Server,ShieldAlert,Workflow} from 'lucide-react'
+import {AlertTriangle,ArrowRight,Boxes,HardDrive,Plus,Server,ShieldAlert,Workflow} from 'lucide-react'
 import {Shell} from '../../components/shell'
 import {Status} from '../../components/status'
+import {HelpTip} from '../../components/help-tip'
 import {api} from '../../lib/api'
 import {publicBrand,publicEdition,requireSession} from '../../lib/auth'
-import type {Campaign,Cluster,InventoryNode,Page,Summary} from '../../lib/types'
+import type {Campaign,Cluster,FleetWorkloadPage,InventoryNode,Page,Summary} from '../../lib/types'
 import {relative,shortID} from '../../lib/format'
 
 export const dynamic='force-dynamic'
@@ -19,40 +20,45 @@ const terminal=['Succeeded','Failed','Cancelled','CompletedWithFailures']
 
 export default async function Overview(){
   const session=await requireSession()
-  const [summaryLoad,campaignLoad,clusterLoad,nodeLoad]=await Promise.all([
+  const [summaryLoad,campaignLoad,clusterLoad,nodeLoad,workloadLoad]=await Promise.all([
     load<Summary>(session,'/summary'),
     load<Page<Campaign>>(session,'/campaigns?limit=6'),
     load<Page<Cluster>>(session,'/dashboard/clusters?limit=5'),
     load<Page<InventoryNode>>(session,'/nodes?limit=5'),
+    load<FleetWorkloadPage>(session,'/workloads/pods?limit=1&offset=0&issueState=Active'),
   ])
   const summary=summaryLoad.value
   const campaigns=campaignLoad.value??{items:[],limit:6,offset:0}
   const clusters=clusterLoad.value??{items:[],limit:5,offset:0}
   const nodes=nodeLoad.value??{items:[],limit:5,offset:0}
   const activeCampaigns=campaigns.items.filter(c=>!terminal.includes(c.phase))
+  const workload=workloadLoad.value?.summary
+  const workloadComplete=Boolean(workload&&workload.staleClusters===0&&workload.incompleteClusters===0)
   const metrics=[
     ['Clusters',summary?.clusters??'—',summary?`${summary.disconnectedClusters} disconnected or stale`:'Summary unavailable',Server,'orange','/fleet?tab=clusters'],
     ['Nodes ready',summary?`${summary.healthyNodes} / ${summary.nodes}`:'—',summary?`${summary.unhealthyNodes+summary.unknownNodes} unhealthy or unknown`:'Summary unavailable',Boxes,'teal','/fleet?tab=nodes'],
+    ['Pod issues',workloadComplete?workload!.criticalIssues+workload!.warningIssues:'Unknown',workload?`${workload.criticalIssues} critical · ${workload.warningIssues} warning · ${workload.unknownPods} unknown${workloadComplete?'':' · coverage incomplete'}`:'Workload observations unavailable',HardDrive,'red','/workloads?issueState=Active'],
     ['Active maintenance',summary?.activeCampaigns??'—','Campaigns across the organization',Workflow,'orange','/campaigns'],
-    ['Needs review',summary?summary.blockedOperations+summary.failedOperations:'—',summary?`${summary.blockedOperations} blocked · ${summary.failedOperations} failed`:'Summary unavailable',ShieldAlert,'red','/recovery'],
-    ['Sites and fleets',summary?`${summary.sites} / ${summary.fleets}`:'—','Organization structure',Layers,'teal','/fleet?tab=sites'],
   ] as const
 
   return <Shell brand={publicBrand()} edition={publicEdition()} identity={{name:session.name,email:session.email,role:session.role,subject:session.sub}} organization={session.organizationID} organizationName={session.organizationName}>
     <div className="eyebrow">FLEET OPERATIONS / OVERVIEW</div>
     <div className="page-title-row"><div><h1 className="page-title">Fleet overview</h1><p className="page-subtitle">See what is connected, what needs attention, and what maintenance is underway.</p></div><div style={{display:'flex',alignItems:'center',gap:10}}><span className="secondary-cell">Updated {summary?relative(summary.observedAt):'—'}</span><Link className="button" href="/settings/admin?tab=clusters"><Plus size={14}/>Connect cluster</Link><Link className="button primary" href="/campaigns/new"><Workflow size={14}/>Plan maintenance</Link></div></div>
-    {(summaryLoad.failed||campaignLoad.failed||clusterLoad.failed||nodeLoad.failed)&&<div className="banner warning"><AlertTriangle size={16}/><span>Some dashboard data could not be loaded. The affected sections are marked unavailable; empty results are not treated as zero inventory.</span></div>}
+    {(summaryLoad.failed||campaignLoad.failed||clusterLoad.failed||nodeLoad.failed||workloadLoad.failed)&&<div className="banner warning"><AlertTriangle size={16}/><span>Some dashboard data could not be loaded. The affected sections are marked unavailable; empty results are not treated as zero inventory.</span></div>}
     {summary&&(summary.disconnectedClusters>0||summary.blockedOperations>0||summary.retainedReservations>0)&&<div className="banner warning"><AlertTriangle size={16}/><span>{summary.disconnectedClusters>0&&`${summary.disconnectedClusters} clusters have stale agent or inventory evidence. `}{summary.blockedOperations>0&&`${summary.blockedOperations} operations are blocked and need review. `}{summary.retainedReservations>0&&`${summary.retainedReservations} reservations remain held until terminal status is verified.`}</span></div>}
 
     <div className="metrics-grid overview-metrics">{metrics.map(([label,value,foot,Icon,tone,href])=><Link className="card metric" key={label} href={href} aria-label={`${label}: ${typeof value==='number'?value.toLocaleString():value}. ${foot}`}><div className="metric-top"><span>{label}</span><span className={`metric-icon ${tone}`}><Icon size={15}/></span></div><div className="metric-value">{typeof value==='number'?value.toLocaleString():value}</div><div className="metric-foot">{foot}</div></Link>)}</div>
 
-    <section className="card attention-card"><div className="card-head"><div><h2 className="card-title">Needs attention</h2><div className="card-description">Items based on the latest available hub observations</div></div><Link className="table-link" href="/recovery">Review operations <ArrowRight size={12}/></Link></div><div className="attention-list">
+    <section className="card attention-card"><div className="card-head"><div><h2 className="card-title">Needs attention <HelpTip label="Needs attention help">These entries come from the latest available hub observations. Stale, incomplete, or disconnected reports stay unknown; current local checks remain authoritative for maintenance.</HelpTip></h2><div className="card-description">Items based on the latest available hub observations</div></div><Link className="table-link" href="/recovery">Review operations <ArrowRight size={12}/></Link></div><div className="attention-list">
       {summaryLoad.failed?<div className="empty"><strong>Attention summary unavailable</strong>Refresh the page or check system health.</div>:<>
         {summary&&summary.disconnectedClusters>0&&<Link className="attention-item" href="/fleet?tab=clusters"><span className="attention-icon warning"><AlertTriangle size={15}/></span><span><strong>{summary.disconnectedClusters} cluster{summary.disconnectedClusters===1?'':'s'} disconnected or stale</strong><small>Review agent connection and last report time.</small></span><ArrowRight size={15}/></Link>}
         {summary&&summary.unhealthyNodes+summary.unknownNodes>0&&<Link className="attention-item" href="/fleet?tab=nodes"><span className="attention-icon warning"><Server size={15}/></span><span><strong>{summary.unhealthyNodes+summary.unknownNodes} node{summary.unhealthyNodes+summary.unknownNodes===1?'':'s'} unhealthy or unknown</strong><small>Unknown includes missing or stale health evidence.</small></span><ArrowRight size={15}/></Link>}
+        {workload&&workload.criticalIssues+workload.warningIssues>0&&<Link className="attention-item" href="/workloads?issueState=Active"><span className="attention-icon danger"><AlertTriangle size={15}/></span><span><strong>{workload.criticalIssues+workload.warningIssues} active pod issue{workload.criticalIssues+workload.warningIssues===1?'':'s'}</strong><small>{workload.criticalIssues} critical · {workload.warningIssues} warning. Open Workloads for observed evidence.</small></span><ArrowRight size={15}/></Link>}
+        {workload&&!workloadComplete&&<Link className="attention-item" href="/workloads?health=Unknown&issueState=All"><span className="attention-icon warning"><ShieldAlert size={15}/></span><span><strong>Workload coverage is incomplete</strong><small>{workload.staleClusters} stale · {workload.incompleteClusters} incomplete clusters. Unknown observations are not healthy.</small></span><ArrowRight size={15}/></Link>}
         {summary&&summary.blockedOperations>0&&<Link className="attention-item" href="/recovery?phase=Blocked"><span className="attention-icon danger"><ShieldAlert size={15}/></span><span><strong>{summary.blockedOperations} operation{summary.blockedOperations===1?'':'s'} blocked</strong><small>Open the operation to read its safety reason.</small></span><ArrowRight size={15}/></Link>}
         {summary&&summary.failedOperations>0&&<Link className="attention-item" href="/recovery?phase=Failed"><span className="attention-icon warning"><AlertTriangle size={15}/></span><span><strong>{summary.failedOperations} operation{summary.failedOperations===1?'':'s'} failed</strong><small>Review the operation result and recovery status.</small></span><ArrowRight size={15}/></Link>}
-        {summary&&summary.disconnectedClusters===0&&summary.unhealthyNodes===0&&summary.unknownNodes===0&&summary.blockedOperations===0&&summary.failedOperations===0&&<div className="empty"><strong>No cluster, node, or operation issues in this summary</strong>Workload observations are reviewed per cluster and are not included in this aggregate yet. <Link className="table-link" href="/workloads">View workload evidence</Link></div>}
+        {summary&&summary.disconnectedClusters===0&&summary.unhealthyNodes===0&&summary.unknownNodes===0&&summary.blockedOperations===0&&summary.failedOperations===0&&(!workload||workload.criticalIssues+workload.warningIssues===0)&&workloadComplete&&<div className="empty"><strong>No cluster, node, workload, or operation issues were observed</strong>Counts reflect current complete observations. <Link className="table-link" href="/workloads">View workloads</Link></div>}
+        {workloadLoad.failed&&<div className="empty"><strong>Workload status unavailable</strong>Reconnect workload observation and retry; no issue count is assumed.</div>}
       </>}
     </div></section>
 

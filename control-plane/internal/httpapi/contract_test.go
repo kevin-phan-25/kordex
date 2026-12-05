@@ -171,7 +171,7 @@ func TestFleetPodObservationsRouteAndContract(t *testing.T) {
 	}
 	repo := &fleetWorkloadContractRepo{workloadContractRepo: workloadContractRepo{fakeRepo: &fakeRepo{}}}
 	h := New(repo, token, "Kordex", slog.New(slog.NewJSONHandler(io.Discard, nil)))
-	path := "/v1/organizations/80bd80f9-f097-4474-86f4-b80986fd5423/workloads/pods?clusterId=fe1c481b-9400-4c84-9e96-42e004ba4c09&namespace=apps&issue=CrashLoopBackOff&issueState=Active&health=Unhealthy&freshness=Fresh&limit=25&offset=0"
+	path := "/v1/organizations/80bd80f9-f097-4474-86f4-b80986fd5423/workloads/pods?clusterId=fe1c481b-9400-4c84-9e96-42e004ba4c09&namespace=apps&podUid=pod-uid&issue=CrashLoopBackOff&issueState=Active&health=Unhealthy&freshness=Fresh&limit=25&offset=0"
 	w := request(h, http.MethodGet, path, "", token)
 	if w.Code != http.StatusOK {
 		t.Fatalf("fleet pod observations returned %d: %s", w.Code, w.Body.String())
@@ -183,7 +183,7 @@ func TestFleetPodObservationsRouteAndContract(t *testing.T) {
 	if err = doc.Components.Schemas["FleetWorkloadPage"].Value.VisitJSON(data); err != nil {
 		t.Fatalf("fleet workload response violates OpenAPI contract: %v", err)
 	}
-	if !repo.called || repo.filter.ClusterID != "fe1c481b-9400-4c84-9e96-42e004ba4c09" || repo.filter.Namespace != "apps" || repo.filter.Issue != "CrashLoopBackOff" || repo.filter.Health != "Unhealthy" || repo.filter.Freshness != "Fresh" || repo.filter.Limit != 25 {
+	if !repo.called || repo.filter.ClusterID != "fe1c481b-9400-4c84-9e96-42e004ba4c09" || repo.filter.Namespace != "apps" || repo.filter.PodUID != "pod-uid" || repo.filter.Issue != "CrashLoopBackOff" || repo.filter.Health != "Unhealthy" || repo.filter.Freshness != "Fresh" || repo.filter.Limit != 25 {
 		t.Fatalf("fleet filter was not forwarded: called=%v filter=%+v", repo.called, repo.filter)
 	}
 	w = request(h, http.MethodGet, "/v1/organizations/80bd80f9-f097-4474-86f4-b80986fd5423/workloads/pods?health=Healthy%3BDROP", "", token)
@@ -229,9 +229,9 @@ func TestFleetWorkloadIncidentsRouteIsAuthorizedBoundedAndDocumented(t *testing.
 	}
 	repo := &fleetWorkloadIncidentContractRepo{workloadContractRepo: workloadContractRepo{fakeRepo: &fakeRepo{}}}
 	h := New(repo, token, "Kordex", slog.New(slog.NewJSONHandler(io.Discard, nil)))
-	path := "/v1/organizations/80bd80f9-f097-4474-86f4-b80986fd5423/workloads/incidents?clusterId=fe1c481b-9400-4c84-9e96-42e004ba4c09&namespace=apps&node=worker-1&issue=CrashLoopBackOff&state=Resolved&search=api-0&limit=10&offset=20"
+	path := "/v1/organizations/80bd80f9-f097-4474-86f4-b80986fd5423/workloads/incidents?clusterId=fe1c481b-9400-4c84-9e96-42e004ba4c09&namespace=apps&node=worker-1&podUid=pod-uid&issue=CrashLoopBackOff&state=Resolved&search=api-0&limit=10&offset=20"
 	w := request(h, http.MethodGet, path, "", token)
-	if w.Code != http.StatusOK || !repo.called || repo.filter.ClusterID != "fe1c481b-9400-4c84-9e96-42e004ba4c09" || repo.filter.Namespace != "apps" || repo.filter.Node != "worker-1" || repo.filter.Issue != "CrashLoopBackOff" || repo.filter.State != "Resolved" || repo.filter.Search != "api-0" || repo.filter.Limit != 10 || repo.filter.Offset != 20 {
+	if w.Code != http.StatusOK || !repo.called || repo.filter.ClusterID != "fe1c481b-9400-4c84-9e96-42e004ba4c09" || repo.filter.Namespace != "apps" || repo.filter.Node != "worker-1" || repo.filter.PodUID != "pod-uid" || repo.filter.Issue != "CrashLoopBackOff" || repo.filter.State != "Resolved" || repo.filter.Search != "api-0" || repo.filter.Limit != 10 || repo.filter.Offset != 20 {
 		t.Fatalf("incident query was not authorized, bounded, or forwarded: status=%d filter=%+v body=%s", w.Code, repo.filter, w.Body.String())
 	}
 	var data any
