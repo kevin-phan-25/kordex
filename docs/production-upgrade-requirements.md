@@ -22,6 +22,36 @@ Pending, image-pull diagnostics, alerts, global search, and the guided
 enrollment workflow remain unimplemented. No UPG requirement is complete and
 no lifecycle qualification status changes.
 
+Bounded pod status observations — 2026-12-04 (partial UPG-13/UPG-14/UPG-23):
+the existing agent workload collector now reports pod identity (including UID),
+owner, node, phase/readiness, conditions, container/init/ephemeral states,
+restart counts, image references and observed image IDs, resource requests and
+limits, and current/previous termination evidence. The collector does not read
+Secrets, environment values, volume contents, logs, or events. A bounded issue
+classifier distinguishes current CrashLoopBackOff, image-pull and container
+waiting reasons, unschedulable pods, non-ready pods, prolonged Pending pods
+(after a two-minute grace), stuck termination, and historical versus active
+OOMKilled evidence; exit code 137 alone is not treated as OOMKilled. Excessive
+restart counts are active only while waiting or with a termination in the last
+30 minutes; otherwise they are historical. Pod, container, condition, report
+limits, and a 768 KiB pod-observation wire budget
+make truncation explicit. The signed
+agent report carries these observations through the existing PostgreSQL-backed
+workload snapshot. An organization-authorized, read-only HTTP endpoint provides
+bounded filtering and pagination, and the Workloads page now defaults to active
+issues with separate all-pods and historical-issue views. API contract, filter,
+agent classifier, paginated collection, dashboard typecheck/lint/tests/build,
+and `git diff --check` passed in an isolated candidate worktree. This endpoint
+filters an existing bounded JSONB snapshot (at most 2,000 pod observations); it
+does not yet provide normalized indexed workload storage or fleet-wide scale
+qualification. Kubernetes event reasons such as probe, mount, quota, or detailed
+scheduler messages, workload-controller health aggregation, metrics, log
+access, multi-cluster issue aggregation, alerts, and detailed per-pod events
+remain incomplete. No live candidate deployment, real unhealthy workload test,
+browser verification, or lifecycle qualification was performed; the persistent
+hub and existing cluster registration were not changed. This remains partial
+evidence only and changes no qualification status.
+
 Application-level restore and audit-integrity disclosure — 2026-12-04
 (partial UPG-18): a private pre-deployment PostgreSQL backup was restored into
 an isolated database, then migrations 015–017 were applied by current source

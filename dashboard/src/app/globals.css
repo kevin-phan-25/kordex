@@ -73,6 +73,12 @@ a.metric:focus-visible{outline:3px solid #4b8fba;outline-offset:2px}
 .workload-metrics{grid-template-columns:repeat(4,minmax(0,1fr))}
 .workload-section{margin-bottom:16px}
 .workload-section .card-head .status{flex:none}
+.workload-issue-categories{display:flex;gap:8px;flex-wrap:wrap;padding:12px 16px}
+.workload-issue-categories .status{text-decoration:none}
+.pod-evidence-details{margin-top:4px;font-size:12px;font-weight:400}
+.pod-evidence-details summary{cursor:pointer;color:var(--muted);width:max-content}
+.pod-evidence-details .event-meta{padding:3px 0}
+.workload-page-controls{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:12px 16px;color:var(--muted);font-size:12px}
 .workload-evidence-grid{padding:18px 20px;margin:0}
 .workload-evidence-grid>div{min-width:0}
 .workload-evidence-grid h3{padding:0 0 10px}
