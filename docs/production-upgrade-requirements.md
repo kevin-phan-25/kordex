@@ -52,6 +52,33 @@ browser verification, or lifecycle qualification was performed; the persistent
 hub and existing cluster registration were not changed. This remains partial
 evidence only and changes no qualification status.
 
+Local candidate deployment and authenticated Workloads-page verification —
+2026-12-05 (partial UPG-13/UPG-14/UPG-23): the persistent local development
+hub's API and dashboard were upgraded in place to candidate source
+`b7a9119c0fdf6e0e28807c2a83924d3a15a5d326`; their predecessor containers were
+retained for rollback. Both candidate containers passed readiness checks. The
+remaining hub services were not upgraded in this step: scheduler and agent
+relay still run the earlier `cf510e7` image, while PostgreSQL and Keycloak
+remain the existing persistent instances. An actual browser completed Keycloak
+OIDC login, received a Secure and HttpOnly session cookie, and opened the
+authenticated `/workloads` route against the live API. The page showed the
+organization and the cluster's workload-safety summary, returned an empty pod
+page as an array, and clearly marked pod-level observations incomplete; it
+reported zero matching pod issues without implying that workloads were healthy.
+This route exposed a null-to-array contract defect in the preceding candidate;
+the API now emits `items: []`, the dashboard defensively normalizes absent items,
+and an HTTP contract regression test covers the response. The API test, dashboard
+typecheck/lint/unit suite/build, and authenticated browser check passed. Private
+owner-only evidence records local image IDs, archive checksums, browser result,
+and rollback container identities. The connected K3s spoke's Kordex agent
+Deployment is scaled to zero and no pod-level reports were present, so this is
+not live pod collection, unhealthy-workload classification, or lifecycle
+execution evidence. No real OOMKilled, CrashLoopBackOff, Pending, or image-pull
+workload was tested. Fleet-wide issue aggregation, normalized indexed storage,
+events, metrics, logs, alerts, onboarding, scale qualification, and lifecycle
+qualification remain incomplete. No UPG requirement is complete and no
+qualification status changes.
+
 Signed pod-report PostgreSQL/API integration — 2026-12-04 (same partial
 UPG-14/UPG-23): a disposable loopback-only PostgreSQL 17 container backed an
 integration test that registered a cluster, enrolled an Ed25519 agent identity,
