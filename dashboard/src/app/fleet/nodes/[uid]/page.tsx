@@ -53,7 +53,7 @@ export default async function NodeDetailPage({params,searchParams}:{params:Promi
     {!clusterId&&<div className="banner warning">A cluster must be selected to look up a node identity.</div>}
     {unavailable&&<div className="banner warning">Node inventory is temporarily unavailable. Check organization access and API health.</div>}
     {clusterId&&!item&&!unavailable&&<div className="banner info">No node with this UID exists in the selected cluster, or its inventory has not been reported.</div>}
-    {item&&node&&(!item.fresh||!item.present)&&<div className="banner warning">Maintenance planning is unavailable from this page because the node inventory is stale or the node is absent from the latest report. Refresh agent inventory before selecting this node.</div>}
+    {item&&node&&(!item.fresh||!item.present)&&<div className="banner warning">Maintenance planning is unavailable because this node is stale or absent from the latest agent report. Restore agent connectivity and wait for a new report. Reloading this page only reads data already stored by Kordex.</div>}
     {item&&node&&<>
       <nav className="tabs" aria-label="Node detail sections">{[['overview','Overview'],['pods','Pods'],['resources','Resources'],['scheduling','Scheduling'],['storage','Storage'],['events','Events'],['maintenance','Maintenance'],['advanced','Advanced']].map(([id,label])=><a className="tab" href={`#${id}`} key={id}>{label}</a>)}</nav>
       <div className="metrics-grid" id="overview">

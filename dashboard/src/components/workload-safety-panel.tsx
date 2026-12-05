@@ -48,7 +48,7 @@ export function ClusterWorkloadSafetyPanel({
       {unavailable && <div className="banner warning">Workload and storage inventory endpoint is temporarily unavailable.</div>}
       {!unavailable && !inv && <div className="banner info">No workload or storage inventory snapshot has been reported by the cluster agent yet. Ensure the cluster agent runs a build with read-only workload visibility enabled.</div>}
       {inv && inv.state !== 'Observed' && <div className="banner warning">Workload inventory state is <strong>{inv.state}</strong>{inv.reasonCode ? ` (${inv.reasonCode})` : ''}. Missing Kubernetes read permissions or unavailable resources are never fabricated.</div>}
-      {inv?.state === 'Observed' && !snapshotComplete && <div className="banner warning">This inventory predates or lacks a shared resource-version snapshot across required resources. Treat its completeness as unknown; refresh the agent report before using it for planning.</div>}
+      {inv?.state === 'Observed' && !snapshotComplete && <div className="banner warning">This inventory predates or lacks a shared resource-version snapshot across required resources. Treat its completeness as unknown; restore agent connectivity and wait for a complete report before planning. Reloading the dashboard cannot request one.</div>}
 
       {inv && sum && <>
         <div className="metrics-grid" style={{marginBottom: 16}}>

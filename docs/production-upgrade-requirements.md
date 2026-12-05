@@ -2119,3 +2119,15 @@ Live Event observations remain blocked by the older connected agent; this UI
 reports unavailable data honestly. Optional pod logs and live resource metrics
 are not implemented in this increment. No UPG requirement or lifecycle
 qualification row is complete.
+
+Campaign inventory refresh semantics — 2026-12-05 (partial UPG-13/UPG-23): the
+campaign form's node and policy reload actions re-fetch the latest report
+already stored by the hub; they do not trigger Kubernetes collection on a
+remote agent. The UI now labels these actions as stored-report reloads, shows
+agent heartbeat and inventory-report timestamps separately, and directs users
+to restore agent connectivity and await a new report when evidence is stale.
+Failed node-report reads preserve previously loaded rows only as stale and
+ineligible instead of presenting an empty list as current. This work does not
+implement an agent-directed refresh command. Dashboard typecheck, lint, 74
+tests, production build, and `git diff --check` passed on the updated source.
+Authenticated runtime verification awaits PR integration and deployment.
