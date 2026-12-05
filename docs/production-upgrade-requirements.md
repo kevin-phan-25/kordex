@@ -2064,3 +2064,26 @@ been applied to that hub. This is not fleet-scale qualification: event
 ingestion, incident history, bounded logs, metrics, workload recovery, multiple
 live clusters, and maintenance qualification remain incomplete. No UPG
 requirement or lifecycle qualification row is complete.
+
+Bounded workload issue episode history — 2026-12-05 (partial UPG-13/UPG-14/UPG-23):
+an additive migration 020 stores tenant- and cluster-scoped issue episodes in
+PostgreSQL, transactionally with accepted signed reports. Complete observations
+can resolve an issue for the same pod UID or mark it `ResourceDeleted` when the
+UID disappears; partial observations cannot resolve or delete it. A later
+recurrence receives a separate episode and recurrence number. Historical issue
+evidence is retained separately, with non-active history bounded to 90 days
+and 50,000 episodes per cluster. The read API is tenant-authorized,
+server-paginated, stably sorted, searchable, filterable by cluster/site/fleet,
+namespace, node, issue, and state, and exposes issue evidence freshness
+separately from current agent connectivity. A signed-report PostgreSQL
+integration test verified active detection, partial-snapshot preservation,
+same-UID recovery, recurrence, deletion distinction, stale issue evidence
+despite a fresh agent heartbeat, and cross-organization denial. API contract
+tests, OpenAPI validation, Go store/API tests, `go vet`, dashboard typecheck,
+lint and tests, and `git diff --check` pass. The dashboard now has an issue
+history view and a read-only proxy route. The feature has not yet been deployed
+to the persistent hub or verified in an authenticated browser. It does not
+reconstruct failures from before collection was enabled and is not a durable
+security audit log or fleet-scale qualification. Workload events, secure
+bounded logs, metrics, and complete workload recovery evidence remain separate
+work. No UPG requirement or lifecycle qualification row is complete.

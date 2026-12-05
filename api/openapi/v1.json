@@ -9671,6 +9671,185 @@
           }
         }
       }
+    },
+    "/v1/organizations/{organizationID}/workloads/incidents": {
+      "get": {
+        "operationId": "listFleetWorkloadIssueIncidents",
+        "summary": "List bounded organization-scoped workload issue history",
+        "description": "Reads retained issue episodes from signed pod observations. Active episodes resolve only from a complete pod snapshot where the same Pod UID remains present without that active issue. A Pod UID absent from a complete snapshot is marked ResourceDeleted, not recovered. firstObservedAt is when Kordex first observed the issue; retained history is operational evidence, not a security audit log.",
+        "security": [
+          {
+            "bootstrapBearer": []
+          },
+          {
+            "oidcBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "organizationID",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "clusterId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "siteId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "fleetId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "namespace",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 253
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "node",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 253
+            }
+          },
+          {
+            "name": "issue",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "All",
+                "Active",
+                "Resolved",
+                "ResourceDeleted",
+                "Historical"
+              ],
+              "default": "All"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 50000,
+              "default": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Bounded workload issue history page and retained-state summary",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FleetIssueIncidentPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Error response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -14800,6 +14979,215 @@
           "offset"
         ],
         "additionalProperties": false
+      },
+      "FleetIssueIncidentSummary": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "active": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "resolved": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "resourceDeleted": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "historical": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "staleClusters": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "disconnectedClusters": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "active",
+          "resolved",
+          "resourceDeleted",
+          "historical",
+          "staleClusters",
+          "disconnectedClusters"
+        ]
+      },
+      "FleetIssueIncident": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "incidentId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "clusterId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "clusterName": {
+            "type": "string"
+          },
+          "siteId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "siteName": {
+            "type": "string"
+          },
+          "fleetId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "fleetName": {
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string",
+            "maxLength": 253
+          },
+          "podUid": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "podName": {
+            "type": "string",
+            "maxLength": 253
+          },
+          "nodeName": {
+            "type": "string",
+            "maxLength": 253
+          },
+          "ownerKind": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "ownerName": {
+            "type": "string",
+            "maxLength": 253
+          },
+          "issueCode": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "Info",
+              "Warning",
+              "Critical"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "Active",
+              "Resolved",
+              "ResourceDeleted",
+              "Historical"
+            ]
+          },
+          "recurrence": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "firstObservedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "lastObservedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "lastReportedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "resolvedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "resolution": {
+            "type": "string"
+          },
+          "evidence": {
+            "type": "object"
+          },
+          "connected": {
+            "type": "boolean"
+          },
+          "fresh": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "incidentId",
+          "clusterId",
+          "clusterName",
+          "siteId",
+          "siteName",
+          "fleetId",
+          "fleetName",
+          "namespace",
+          "podUid",
+          "podName",
+          "nodeName",
+          "ownerKind",
+          "ownerName",
+          "issueCode",
+          "severity",
+          "state",
+          "recurrence",
+          "firstObservedAt",
+          "lastObservedAt",
+          "lastReportedAt",
+          "evidence",
+          "connected",
+          "fresh"
+        ]
+      },
+      "FleetIssueIncidentPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FleetIssueIncident"
+            },
+            "maxItems": 100
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "summary": {
+            "$ref": "#/components/schemas/FleetIssueIncidentSummary"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 50000
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "summary",
+          "limit",
+          "offset"
+        ]
       }
     }
   }

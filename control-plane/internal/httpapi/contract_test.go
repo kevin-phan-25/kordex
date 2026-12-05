@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -36,10 +37,22 @@ type fleetWorkloadEventContractRepo struct {
 	filter store.FleetEventFilter
 }
 
+type fleetWorkloadIncidentContractRepo struct {
+	workloadContractRepo
+	called bool
+	filter store.FleetIssueIncidentFilter
+}
+
 func (r *fleetWorkloadEventContractRepo) FleetWorkloadEvents(_ context.Context, _ string, filter store.FleetEventFilter) (store.FleetEventPage, error) {
 	r.called, r.filter = true, filter
 	now := time.Now().UTC()
 	return store.FleetEventPage{Items: []store.FleetEventObservation{{ClusterID: "fe1c481b-9400-4c84-9e96-42e004ba4c09", ClusterName: "cluster-a", Fresh: true, ObservationState: "Observed", ObservationComplete: true, EventUID: "event-uid", Namespace: "apps", Name: "api.123", ResourceUID: "pod-uid", ResourceKind: "Pod", ResourceName: "api", Type: "Warning", Reason: "BackOff", Message: "back-off restarting container", Count: 2, FirstObservedAt: &now, LastObservedAt: &now, LastReportedAt: now}}, Total: 1, Summary: store.FleetEventSummary{Clusters: 1}, Limit: filter.Limit, Offset: filter.Offset}, nil
+}
+
+func (r *fleetWorkloadIncidentContractRepo) FleetWorkloadIncidents(_ context.Context, _ string, filter store.FleetIssueIncidentFilter) (store.FleetIssueIncidentPage, error) {
+	r.called, r.filter = true, filter
+	now := time.Now().UTC()
+	return store.FleetIssueIncidentPage{Items: []store.FleetIssueIncident{{IncidentID: "d7ec7df3-2f8c-4c3a-a334-8a755d7daeb0", ClusterID: "fe1c481b-9400-4c84-9e96-42e004ba4c09", ClusterName: "cluster-a", SiteID: "a3cbad15-e844-44ee-bf06-41303240b28b", SiteName: "site-a", FleetID: "b1a2c4d6-1122-4ee0-9933-123456789abc", FleetName: "fleet-a", Namespace: "apps", PodUID: "pod-uid", PodName: "api-0", IssueCode: "CrashLoopBackOff", Severity: "Critical", State: "Resolved", Recurrence: 1, FirstObservedAt: now, LastObservedAt: now, LastReportedAt: now, Evidence: json.RawMessage(`{"issue":{"code":"CrashLoopBackOff"}}`), Connected: true, Fresh: true}}, Total: 1, Summary: store.FleetIssueIncidentSummary{Resolved: 1}, Limit: filter.Limit, Offset: filter.Offset}, nil
 }
 
 func (r *fleetWorkloadContractRepo) FleetWorkloadPods(_ context.Context, _ string, filter store.FleetPodFilter) (store.FleetWorkloadPage, error) {
@@ -205,6 +218,37 @@ func TestFleetWorkloadEventsRouteIsAuthorizedBoundedAndDocumented(t *testing.T) 
 	badFilter := request(h, http.MethodGet, "/v1/organizations/80bd80f9-f097-4474-86f4-b80986fd5423/workloads/events?limit=101", "", token)
 	if badFilter.Code != http.StatusBadRequest {
 		t.Fatalf("oversized event page returned %d", badFilter.Code)
+	}
+}
+
+func TestFleetWorkloadIncidentsRouteIsAuthorizedBoundedAndDocumented(t *testing.T) {
+	loader := openapi3.NewLoader()
+	doc, err := loader.LoadFromFile("../../../api/openapi/v1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := &fleetWorkloadIncidentContractRepo{workloadContractRepo: workloadContractRepo{fakeRepo: &fakeRepo{}}}
+	h := New(repo, token, "Kordex", slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	path := "/v1/organizations/80bd80f9-f097-4474-86f4-b80986fd5423/workloads/incidents?clusterId=fe1c481b-9400-4c84-9e96-42e004ba4c09&namespace=apps&node=worker-1&issue=CrashLoopBackOff&state=Resolved&search=api-0&limit=10&offset=20"
+	w := request(h, http.MethodGet, path, "", token)
+	if w.Code != http.StatusOK || !repo.called || repo.filter.ClusterID != "fe1c481b-9400-4c84-9e96-42e004ba4c09" || repo.filter.Namespace != "apps" || repo.filter.Node != "worker-1" || repo.filter.Issue != "CrashLoopBackOff" || repo.filter.State != "Resolved" || repo.filter.Search != "api-0" || repo.filter.Limit != 10 || repo.filter.Offset != 20 {
+		t.Fatalf("incident query was not authorized, bounded, or forwarded: status=%d filter=%+v body=%s", w.Code, repo.filter, w.Body.String())
+	}
+	var data any
+	if err = json.Unmarshal(w.Body.Bytes(), &data); err != nil {
+		t.Fatal(err)
+	}
+	if err = doc.Components.Schemas["FleetIssueIncidentPage"].Value.VisitJSON(data); err != nil {
+		t.Fatalf("incident response violates OpenAPI contract: %v", err)
+	}
+	bad := request(h, http.MethodGet, "/v1/organizations/80bd80f9-f097-4474-86f4-b80986fd5423/workloads/incidents?state=Resolved&offset=50001", "", token)
+	if bad.Code != http.StatusBadRequest {
+		t.Fatalf("incident offset above retention bound returned %d", bad.Code)
+	}
+	unauthenticated := httptest.NewRecorder()
+	h.ServeHTTP(unauthenticated, httptest.NewRequest(http.MethodGet, path, nil))
+	if unauthenticated.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated incident request returned %d", unauthenticated.Code)
 	}
 }
 

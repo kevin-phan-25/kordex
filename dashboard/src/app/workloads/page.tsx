@@ -4,7 +4,7 @@ import {Shell} from '../../components/shell'
 import {Status} from '../../components/status'
 import {api} from '../../lib/api'
 import {publicBrand,publicEdition,requireSession} from '../../lib/auth'
-import type {Cluster,Fleet,FleetEventPage,FleetWorkloadPage,Page,PodObservation,Site,WorkloadInventorySnapshot} from '../../lib/types'
+import type {Cluster,Fleet,FleetEventPage,FleetIssueIncidentPage,FleetWorkloadPage,Page,PodObservation,Site,WorkloadInventorySnapshot} from '../../lib/types'
 import {date,relative} from '../../lib/format'
 
 export const dynamic='force-dynamic'
@@ -21,7 +21,7 @@ function issueAdvice(pod:PodObservation){
   return advice
 }
 
-export default async function WorkloadsPage({searchParams}:{searchParams:Promise<{clusterId?:string;siteId?:string;fleetId?:string;search?:string;namespace?:string;node?:string;ownerKind?:string;ownerName?:string;issue?:string;issueState?:string;health?:string;freshness?:string;resourceUid?:string;eventReason?:string;eventType?:string;eventOffset?:string;offset?:string}>}){
+export default async function WorkloadsPage({searchParams}:{searchParams:Promise<{clusterId?:string;siteId?:string;fleetId?:string;search?:string;namespace?:string;node?:string;ownerKind?:string;ownerName?:string;issue?:string;issueState?:string;health?:string;freshness?:string;resourceUid?:string;eventReason?:string;eventType?:string;eventOffset?:string;incidentState?:string;incidentIssue?:string;incidentSearch?:string;incidentOffset?:string;offset?:string}>}){
   const [session,query]=await Promise.all([requireSession(),searchParams])
   let clusters:Page<Cluster>={items:[],limit:500,offset:0}
   let sites:Page<Site>={items:[],limit:500,offset:0}
@@ -53,6 +53,20 @@ export default async function WorkloadsPage({searchParams}:{searchParams:Promise
   let eventPage:FleetEventPage|undefined
   let eventError=false
   try{eventPage=await api<FleetEventPage>(session,`/workloads/events?${eventParams}`)}catch{eventError=true}
+  const requestedIncidentOffset=Number(query.incidentOffset??0)
+  const incidentOffset=Number.isInteger(requestedIncidentOffset)&&requestedIncidentOffset>=0&&requestedIncidentOffset<=50000?requestedIncidentOffset:0
+  const incidentParams=new URLSearchParams({limit:'50',offset:String(incidentOffset),state:['Active','Resolved','ResourceDeleted','Historical'].includes(query.incidentState??'')?query.incidentState!:'All'})
+  for(const [queryKey,apiKey] of [['clusterId','clusterId'],['siteId','siteId'],['fleetId','fleetId'],['namespace','namespace'],['node','node']] as const){const value=query[queryKey]?.trim();if(value)incidentParams.set(apiKey,value)}
+  if(query.incidentIssue)incidentParams.set('issue',query.incidentIssue)
+  if(query.incidentSearch)incidentParams.set('search',query.incidentSearch)
+  const incidentViewParams=new URLSearchParams()
+  for(const key of ['clusterId','siteId','fleetId','namespace','node'] as const){const value=query[key]?.trim();if(value)incidentViewParams.set(key,value)}
+  if(query.incidentState)incidentViewParams.set('incidentState',query.incidentState)
+  if(query.incidentIssue)incidentViewParams.set('incidentIssue',query.incidentIssue)
+  if(query.incidentSearch)incidentViewParams.set('incidentSearch',query.incidentSearch)
+  let incidentPage:FleetIssueIncidentPage|undefined
+  let incidentError=false
+  try{incidentPage=await api<FleetIssueIncidentPage>(session,`/workloads/incidents?${incidentParams}`)}catch{incidentError=true}
   let selectedSnapshot:WorkloadInventorySnapshot|undefined
   if(selected){try{selectedSnapshot=await api<WorkloadInventorySnapshot>(session,`/clusters/${encodeURIComponent(selected.id)}/workloads`)}catch{}}
   const rows=workloadPage?.items??[]
@@ -118,8 +132,25 @@ export default async function WorkloadsPage({searchParams}:{searchParams:Promise
           <div className="workload-page-controls"><span>{eventPage.total.toLocaleString()} retained events · {eventPage.summary.clusters.toLocaleString()} clusters</span>{eventPage.offset>0&&<Link className="button" href={`/workloads?${new URLSearchParams({...Object.fromEntries(eventViewParams),eventOffset:String(Math.max(0,eventPage.offset-eventPage.limit))})}#workload-events-title`}>Previous</Link>}{eventPage.offset+eventPage.items.length<eventPage.total&&<Link className="button" href={`/workloads?${new URLSearchParams({...Object.fromEntries(eventViewParams),eventOffset:String(eventPage.offset+eventPage.limit)})}#workload-events-title`}>Next</Link>}</div>
         </>}
       </section>
+      <section className="card workload-section" aria-labelledby="workload-incidents-title">
+        <div className="workload-section-heading"><div><h2 id="workload-incidents-title" className="card-title">Issue history</h2><p className="card-description">Retained issue episodes from signed agent observations. A deleted Pod UID is distinct from a verified recovery.</p></div></div>
+        <form className="toolbar workload-toolbar" action="/workloads">
+          {(['clusterId','siteId','fleetId','namespace','node'] as const).map(key=>query[key]&&<input key={key} type="hidden" name={key} value={query[key]}/>)}
+          <label className="sr-only" htmlFor="incident-state">Incident state</label><select className="select" id="incident-state" name="incidentState" defaultValue={query.incidentState??'All'}><option value="All">All states</option><option value="Active">Active</option><option value="Resolved">Resolved</option><option value="ResourceDeleted">Pod deleted</option><option value="Historical">Historical at first observation</option></select>
+          <label className="sr-only" htmlFor="incident-issue">Issue type</label><input className="search" id="incident-issue" name="incidentIssue" placeholder="Issue type" defaultValue={query.incidentIssue}/>
+          <label className="sr-only" htmlFor="incident-search">Search issue history</label><input className="search" id="incident-search" name="incidentSearch" placeholder="Pod, namespace, or issue" defaultValue={query.incidentSearch}/>
+          <input type="hidden" name="incidentOffset" value="0"/><button className="button" type="submit"><Search size={13}/>Filter history</button>
+        </form>
+        {incidentError&&<div className="banner warning"><AlertTriangle size={16}/><span>Issue history is unavailable. Current pod observations and prior episodes are unknown until the history query succeeds.</span></div>}
+        {!incidentError&&incidentPage&&<>
+          <div className="workload-issue-categories"><span className="status amber">Active {incidentPage.summary.active}</span><span className="status green">Resolved {incidentPage.summary.resolved}</span><span className="status gray">Pod deleted {incidentPage.summary.resourceDeleted}</span><span className="status gray">Historical {incidentPage.summary.historical}</span></div>
+          {(incidentPage.summary.staleClusters>0||incidentPage.summary.disconnectedClusters>0)&&<div className="banner warning"><AlertTriangle size={16}/><span>Some retained episodes belong to stale or disconnected clusters: {incidentPage.summary.staleClusters} stale, {incidentPage.summary.disconnectedClusters} disconnected. Active describes the last observed issue state.</span></div>}
+          {incidentPage.items.length===0?<div className="empty"><strong>No retained issue episodes match this scope</strong>History starts when Kordex observes an issue; it does not reconstruct incidents from before collection was enabled.</div>:<div className="table-wrap"><table><thead><tr><th>State</th><th>Issue</th><th>Pod</th><th>Cluster / namespace</th><th>Recurrence</th><th>First observed</th><th>Last observed</th><th>Resolution evidence</th></tr></thead><tbody>{incidentPage.items.map(item=><tr key={item.incidentId}><td><Status value={item.state==='Active'?item.severity:item.state==='Resolved'?'Healthy':item.state==='ResourceDeleted'?'Unknown':'Info'}/>{(!item.fresh||!item.connected)&&<div className="secondary-cell">{!item.connected?'Disconnected': 'Stale observation'}</div>}</td><td>{item.issueCode}</td><td className="primary-cell"><Link className="table-link" href={`/workloads?clusterId=${encodeURIComponent(item.clusterId)}&namespace=${encodeURIComponent(item.namespace)}&search=${encodeURIComponent(item.podName)}&issueState=All`}>{item.podName}</Link><div className="secondary-cell">UID {item.podUid}</div></td><td><Link className="table-link" href={`/fleet/clusters/${encodeURIComponent(item.clusterId)}`}>{item.clusterName}</Link><div className="secondary-cell">{item.namespace}</div></td><td>{item.recurrence}</td><td>{relative(item.firstObservedAt)}</td><td>{relative(item.lastObservedAt)}</td><td>{item.resolution||'Still present in the last observation'}</td></tr>)}</tbody></table></div>}
+          <div className="workload-page-controls"><span>{incidentPage.total.toLocaleString()} retained episodes</span>{incidentPage.offset>0&&<Link className="button" href={`/workloads?${new URLSearchParams({...Object.fromEntries(incidentViewParams),incidentOffset:String(Math.max(0,incidentPage.offset-incidentPage.limit))})}#workload-incidents-title`}>Previous</Link>}{incidentPage.offset+incidentPage.items.length<incidentPage.total&&<Link className="button" href={`/workloads?${new URLSearchParams({...Object.fromEntries(incidentViewParams),incidentOffset:String(incidentPage.offset+incidentPage.limit)})}#workload-incidents-title`}>Next</Link>}</div>
+        </>}
+      </section>
       {selected&&inventory&&<details className="card workload-section"><summary className="card-title">Maintenance context for {selected.name}</summary><div className="banner info"><AlertTriangle size={16}/><span>This last-known cluster snapshot supports planning only. The operator makes a fresh local safety decision before execution.</span></div><div className="grid-equal workload-evidence-grid"><div><h3 className="card-title">Workload controllers</h3>{inventory.workloads.map(item=><div className="event-meta" key={`${item.kind}/${item.namespace}/${item.name}`}>{item.kind}/{item.namespace}/{item.name} · {item.readyReplicas}/{item.replicas} ready{item.blockers.length?` · ${item.blockers.join('; ')}`:''}</div>)}</div><div><h3 className="card-title">Disruption and storage evidence</h3><div>{inventory.podDisruptionBudgets.length} disruption budgets · {inventory.summary.localPersistentVolumes} local PVs · {inventory.summary.nodesWithBlockers} nodes with blockers</div><p className="form-note">Current state: {inventory.state}; pod observations complete: {inventory.podObservationsComplete?'yes':'no'}.</p></div></div></details>}
-      <div className="footer-note">Fleet Kubernetes events are available above. Pod-scoped event views, optional bounded logs, and resource metrics are not yet available. No logs, Secrets, or environment values are collected in workload inventory.</div>
+      <div className="footer-note">Workload events and issue history are available above. Optional bounded logs and resource metrics are not yet available. No logs, Secrets, or environment values are collected in workload inventory.</div>
     </>}
   </Shell>
 }

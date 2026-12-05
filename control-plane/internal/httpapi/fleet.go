@@ -48,12 +48,16 @@ type FleetWorkloadEventRepository interface {
 	FleetWorkloadEvents(context.Context, string, store.FleetEventFilter) (store.FleetEventPage, error)
 }
 
+type FleetWorkloadIncidentRepository interface {
+	FleetWorkloadIncidents(context.Context, string, store.FleetIssueIncidentFilter) (store.FleetIssueIncidentPage, error)
+}
+
 type MembershipListRepository interface {
 	ListMemberships(context.Context, string, int, int) ([]store.MembershipRecord, error)
 }
 
 func (s *Server) registerFleetRoutes(mux *http.ServeMux) {
-	for _, route := range []string{"GET /v1/organizations/{organizationID}/fleets", "POST /v1/organizations/{organizationID}/fleets", "GET /v1/organizations/{organizationID}/clusters", "POST /v1/organizations/{organizationID}/clusters", "GET /v1/organizations/{organizationID}/workloads/pods", "GET /v1/organizations/{organizationID}/workloads/events", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/revoke", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/nodes", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-policies", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads/pods", "GET /v1/organizations/{organizationID}/memberships", "PUT /v1/organizations/{organizationID}/memberships"} {
+	for _, route := range []string{"GET /v1/organizations/{organizationID}/fleets", "POST /v1/organizations/{organizationID}/fleets", "GET /v1/organizations/{organizationID}/clusters", "POST /v1/organizations/{organizationID}/clusters", "GET /v1/organizations/{organizationID}/workloads/pods", "GET /v1/organizations/{organizationID}/workloads/events", "GET /v1/organizations/{organizationID}/workloads/incidents", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/revoke", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/nodes", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-policies", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads/pods", "GET /v1/organizations/{organizationID}/memberships", "PUT /v1/organizations/{organizationID}/memberships"} {
 		mux.Handle(route, s.auth(http.HandlerFunc(s.fleetAdmin)))
 	}
 	for _, method := range []string{"GET", "POST"} {
@@ -123,6 +127,22 @@ func (s *Server) fleetAdmin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		result, err := eventRepo.FleetWorkloadEvents(r.Context(), org, filter)
+		if err != nil {
+			s.failure(w, r, err)
+			return
+		}
+		write(w, 200, result)
+	case "GET /v1/organizations/{organizationID}/workloads/incidents":
+		incidentRepo, ok := s.repo.(FleetWorkloadIncidentRepository)
+		if !ok {
+			problem(w, 503, "inventory_unavailable")
+			return
+		}
+		filter, ok := fleetIssueIncidentFilter(w, r)
+		if !ok {
+			return
+		}
+		result, err := incidentRepo.FleetWorkloadIncidents(r.Context(), org, filter)
 		if err != nil {
 			s.failure(w, r, err)
 			return
@@ -322,6 +342,61 @@ func (s *Server) fleetAdmin(w http.ResponseWriter, r *http.Request) {
 			"items": pageItems, "limit": limit, "offset": offset,
 		})
 	}
+}
+
+func fleetIssueIncidentFilter(w http.ResponseWriter, r *http.Request) (store.FleetIssueIncidentFilter, bool) {
+	filter := store.FleetIssueIncidentFilter{Limit: 50, State: "All"}
+	allowed := []string{"clusterId", "siteId", "fleetId", "namespace", "node", "issue", "state", "search", "limit", "offset"}
+	for key, values := range r.URL.Query() {
+		if !slices.Contains(allowed, key) || len(values) != 1 {
+			problem(w, 400, "invalid_workload_incident_filter")
+			return filter, false
+		}
+		value := values[0]
+		switch key {
+		case "clusterId", "siteId", "fleetId":
+			if value != "" && !validID(value) {
+				problem(w, 400, "invalid_workload_incident_filter")
+				return filter, false
+			}
+			switch key {
+			case "clusterId":
+				filter.ClusterID = value
+			case "siteId":
+				filter.SiteID = value
+			case "fleetId":
+				filter.FleetID = value
+			}
+		case "namespace":
+			filter.Namespace = value
+		case "node":
+			filter.Node = value
+		case "issue":
+			filter.Issue = value
+		case "state":
+			filter.State = value
+		case "search":
+			filter.Search = strings.TrimSpace(value)
+		case "limit", "offset":
+			n, err := strconv.Atoi(value)
+			if err != nil {
+				problem(w, 400, "invalid_pagination")
+				return filter, false
+			}
+			if key == "limit" {
+				filter.Limit = n
+			} else {
+				filter.Offset = n
+			}
+		}
+	}
+	if filter.Limit < 1 || filter.Limit > 100 || filter.Offset < 0 || filter.Offset > 50000 ||
+		len(filter.Namespace) > 253 || len(filter.Node) > 253 || len(filter.Issue) > 64 || len(filter.Search) > 128 ||
+		!slices.Contains([]string{"All", "Active", "Resolved", "ResourceDeleted", "Historical"}, filter.State) {
+		problem(w, 400, "invalid_workload_incident_filter")
+		return filter, false
+	}
+	return filter, true
 }
 
 func fleetPodFilter(w http.ResponseWriter, r *http.Request) (store.FleetPodFilter, bool) {
