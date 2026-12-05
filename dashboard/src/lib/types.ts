@@ -48,6 +48,9 @@ export type PodIssue={code:string;severity:'Info'|'Warning'|'Critical';state:'Ac
 export type PodContainerObservation={name:string;kind:'init'|'container'|'ephemeral';image?:string;imageId?:string;ready:boolean;restartCount:number;state:'Waiting'|'Running'|'Terminated'|'Unknown';waitingReason?:string;terminationReason?:string;exitCode?:number;startedAt?:string;finishedAt?:string;lastTerminationReason?:string;lastExitCode?:number;lastFinishedAt?:string;requests?:Record<string,string>;limits?:Record<string,string>}
 export type PodObservation={uid:string;namespace:string;name:string;ownerKind?:string;ownerName?:string;nodeName?:string;phase:string;ready:boolean;createdAt?:string;deletionAt?:string;qosClass?:string;priorityClass?:string;conditions?:{type:string;status:string;reason?:string;lastTransitionTime?:string}[];containers:PodContainerObservation[];issues:PodIssue[]}
 export type PodObservationsPage={observedAt:string|null;fresh:boolean;state:'Observed'|'Partial'|'Unknown';complete:boolean;total:number;issueCounts:Record<string,number>;items:PodObservation[];limit:number;offset:number}
+export type FleetPodObservation=PodObservation&{clusterId:string;clusterName:string;siteId:string;siteName:string;fleetId:string;fleetName:string;provider:string;observedAt:string|null;fresh:boolean;connected:boolean;state:'Observed'|'Partial'|'Unknown';complete:boolean}
+export type FleetWorkloadSummary={observedPods:number;healthyPods:number;unhealthyPods:number;pendingPods:number;criticalIssues:number;warningIssues:number;unknownPods:number;staleClusters:number;incompleteClusters:number}
+export type FleetWorkloadPage={items:FleetPodObservation[];total:number;issueCounts:Record<string,number>;summary:FleetWorkloadSummary;limit:number;offset:number}
 export type WorkloadInventorySnapshot={observedAt:string|null;fresh:boolean;inventory?:ClusterWorkloadInventory}
 
 export type Page<T>={items:T[];limit:number;offset:number}

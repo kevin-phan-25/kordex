@@ -24,6 +24,21 @@ type workloadContractRepo struct {
 
 type emptyPodWorkloadRepo struct{ workloadContractRepo }
 
+type fleetWorkloadContractRepo struct {
+	workloadContractRepo
+	called bool
+	filter store.FleetPodFilter
+}
+
+func (r *fleetWorkloadContractRepo) FleetWorkloadPods(_ context.Context, _ string, filter store.FleetPodFilter) (store.FleetWorkloadPage, error) {
+	r.called, r.filter = true, filter
+	now := time.Now().UTC()
+	return store.FleetWorkloadPage{
+		Items: []store.FleetPodObservation{{ClusterID: "fe1c481b-9400-4c84-9e96-42e004ba4c09", ClusterName: "cluster-a", SiteID: "a3cbad15-e844-44ee-bf06-41303240b28b", SiteName: "site-a", FleetID: "b1a2c4d6-1122-4ee0-9933-123456789abc", FleetName: "fleet-a", Provider: "self-managed", ObservedAt: &now, Fresh: true, Connected: true, State: "Observed", Complete: true, PodObservation: protocol.PodObservation{UID: "pod-uid", Namespace: "apps", Name: "api-0", Phase: "Running", Ready: true, Containers: []protocol.PodContainerEvidence{}, Issues: []protocol.PodIssueEvidence{}}}},
+		Total: 1, IssueCounts: map[string]int{}, Summary: store.FleetWorkloadSummary{ObservedPods: 1, HealthyPods: 1}, Limit: filter.Limit, Offset: filter.Offset,
+	}, nil
+}
+
 func (emptyPodWorkloadRepo) ClusterWorkloadInventory(context.Context, string, string) (store.WorkloadInventorySnapshot, error) {
 	now := time.Now().UTC()
 	return store.WorkloadInventorySnapshot{Fresh: true, ObservedAt: &now, Inventory: &protocol.ClusterWorkloadInventory{
@@ -120,6 +135,35 @@ func TestClusterPodObservationsEmptyPageUsesEmptyArray(t *testing.T) {
 	}
 	if got := string(data["items"]); got != "[]" {
 		t.Fatalf("empty pod observations items = %s, want []", got)
+	}
+}
+
+func TestFleetPodObservationsRouteAndContract(t *testing.T) {
+	loader := openapi3.NewLoader()
+	doc, err := loader.LoadFromFile("../../../api/openapi/v1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := &fleetWorkloadContractRepo{workloadContractRepo: workloadContractRepo{fakeRepo: &fakeRepo{}}}
+	h := New(repo, token, "Kordex", slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	path := "/v1/organizations/80bd80f9-f097-4474-86f4-b80986fd5423/workloads/pods?clusterId=fe1c481b-9400-4c84-9e96-42e004ba4c09&namespace=apps&issue=CrashLoopBackOff&issueState=Active&health=Unhealthy&freshness=Fresh&limit=25&offset=0"
+	w := request(h, http.MethodGet, path, "", token)
+	if w.Code != http.StatusOK {
+		t.Fatalf("fleet pod observations returned %d: %s", w.Code, w.Body.String())
+	}
+	var data any
+	if err = json.Unmarshal(w.Body.Bytes(), &data); err != nil {
+		t.Fatal(err)
+	}
+	if err = doc.Components.Schemas["FleetWorkloadPage"].Value.VisitJSON(data); err != nil {
+		t.Fatalf("fleet workload response violates OpenAPI contract: %v", err)
+	}
+	if !repo.called || repo.filter.ClusterID != "fe1c481b-9400-4c84-9e96-42e004ba4c09" || repo.filter.Namespace != "apps" || repo.filter.Issue != "CrashLoopBackOff" || repo.filter.Health != "Unhealthy" || repo.filter.Freshness != "Fresh" || repo.filter.Limit != 25 {
+		t.Fatalf("fleet filter was not forwarded: called=%v filter=%+v", repo.called, repo.filter)
+	}
+	w = request(h, http.MethodGet, "/v1/organizations/80bd80f9-f097-4474-86f4-b80986fd5423/workloads/pods?health=Healthy%3BDROP", "", token)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid fleet health filter returned %d", w.Code)
 	}
 }
 

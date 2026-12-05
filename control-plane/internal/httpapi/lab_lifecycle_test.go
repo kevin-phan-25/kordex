@@ -42,6 +42,11 @@ func TestOrganizationRouteAuthorizationIsExactAndDenyByDefault(t *testing.T) {
 			allowed: map[string]bool{"operator": true, "administrator": true},
 		},
 		{
+			name:    "fleet workload reads remain available to read-only members",
+			pattern: "GET /v1/organizations/{organizationID}/workloads/pods",
+			allowed: map[string]bool{"viewer": true, "operator": true, "approver": true, "administrator": true},
+		},
+		{
 			name:    "campaign approval requires approver",
 			pattern: "POST /v1/organizations/{organizationID}/campaigns/{campaignID}/approve",
 			allowed: map[string]bool{"approver": true, "administrator": true},

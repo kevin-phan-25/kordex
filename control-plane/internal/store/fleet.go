@@ -452,7 +452,7 @@ func (s *Store) CheckAgent(ctx context.Context, cluster, key, nonce string) (pro
 	return v, tx.Commit(ctx)
 }
 func (s *Store) AcceptReport(ctx context.Context, cluster, key, nonce string, v protocol.Report) error {
-	tx, _, err := s.beginAgent(ctx, cluster, key, nonce)
+	tx, organizationID, err := s.beginAgent(ctx, cluster, key, nonce)
 	if err != nil {
 		return err
 	}
@@ -498,6 +498,34 @@ func (s *Store) AcceptReport(ctx context.Context, cluster, key, nonce string, v 
 	}
 	if tag.RowsAffected() != 1 {
 		return ErrStale
+	}
+	if v.WorkloadInventory != nil {
+		inventory := v.WorkloadInventory
+		if inventory.PodObservationsComplete {
+			if _, err = tx.Exec(ctx, "DELETE FROM workload_pod_observations WHERE cluster_id=$1", cluster); err != nil {
+				return err
+			}
+		}
+		if len(inventory.PodObservations) > 0 {
+			_, err = tx.Exec(ctx, `INSERT INTO workload_pod_observations (
+ organization_id,cluster_id,namespace,pod_uid,pod_name,node_name,owner_kind,owner_name,phase,ready,observed_at,pod,active_issue_codes,historical_issue_codes,has_active_critical_issue,has_active_warning_issue
+ )
+ SELECT $1,$2,pod->>'namespace',pod->>'uid',pod->>'name',coalesce(pod->>'nodeName',''),coalesce(pod->>'ownerKind',''),coalesce(pod->>'ownerName',''),coalesce(pod->>'phase',''),coalesce((pod->>'ready')::boolean,false),$4,pod,
+ coalesce((SELECT array_agg(DISTINCT issue.value->>'code') FROM jsonb_array_elements(coalesce(pod->'issues','[]'::jsonb)) issue(value) WHERE issue.value->>'state'='Active' AND nullif(issue.value->>'code','') IS NOT NULL),'{}'::text[]),
+ coalesce((SELECT array_agg(DISTINCT issue.value->>'code') FROM jsonb_array_elements(coalesce(pod->'issues','[]'::jsonb)) issue(value) WHERE issue.value->>'state'='Historical' AND nullif(issue.value->>'code','') IS NOT NULL),'{}'::text[]),
+ EXISTS (SELECT 1 FROM jsonb_array_elements(coalesce(pod->'issues','[]'::jsonb)) issue(value) WHERE issue.value->>'state'='Active' AND issue.value->>'severity'='Critical'),
+ EXISTS (SELECT 1 FROM jsonb_array_elements(coalesce(pod->'issues','[]'::jsonb)) issue(value) WHERE issue.value->>'state'='Active' AND issue.value->>'severity'='Warning')
+ FROM jsonb_array_elements(coalesce($3::jsonb->'podObservations','[]'::jsonb)) pod
+ WHERE nullif(pod->>'namespace','') IS NOT NULL AND nullif(pod->>'uid','') IS NOT NULL AND nullif(pod->>'name','') IS NOT NULL
+ ON CONFLICT (cluster_id,namespace,pod_uid) DO UPDATE SET
+ organization_id=excluded.organization_id,pod_name=excluded.pod_name,node_name=excluded.node_name,owner_kind=excluded.owner_kind,owner_name=excluded.owner_name,
+ phase=excluded.phase,ready=excluded.ready,observed_at=excluded.observed_at,pod=excluded.pod,active_issue_codes=excluded.active_issue_codes,historical_issue_codes=excluded.historical_issue_codes,
+ has_active_critical_issue=excluded.has_active_critical_issue,has_active_warning_issue=excluded.has_active_warning_issue
+ WHERE excluded.observed_at>=workload_pod_observations.observed_at`, organizationID, cluster, workloads, inventory.ObservedAt)
+			if err != nil {
+				return err
+			}
+		}
 	}
 	if _, err = tx.Exec(ctx, "UPDATE nodes SET present=false WHERE cluster_id=$1 AND present", cluster); err != nil {
 		return err

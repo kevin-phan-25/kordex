@@ -40,12 +40,16 @@ type WorkloadInventoryRepository interface {
 	ClusterWorkloadInventory(context.Context, string, string) (store.WorkloadInventorySnapshot, error)
 }
 
+type FleetWorkloadRepository interface {
+	FleetWorkloadPods(context.Context, string, store.FleetPodFilter) (store.FleetWorkloadPage, error)
+}
+
 type MembershipListRepository interface {
 	ListMemberships(context.Context, string, int, int) ([]store.MembershipRecord, error)
 }
 
 func (s *Server) registerFleetRoutes(mux *http.ServeMux) {
-	for _, route := range []string{"GET /v1/organizations/{organizationID}/fleets", "POST /v1/organizations/{organizationID}/fleets", "GET /v1/organizations/{organizationID}/clusters", "POST /v1/organizations/{organizationID}/clusters", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/revoke", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/nodes", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-policies", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads/pods", "GET /v1/organizations/{organizationID}/memberships", "PUT /v1/organizations/{organizationID}/memberships"} {
+	for _, route := range []string{"GET /v1/organizations/{organizationID}/fleets", "POST /v1/organizations/{organizationID}/fleets", "GET /v1/organizations/{organizationID}/clusters", "POST /v1/organizations/{organizationID}/clusters", "GET /v1/organizations/{organizationID}/workloads/pods", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/revoke", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/nodes", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-policies", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads/pods", "GET /v1/organizations/{organizationID}/memberships", "PUT /v1/organizations/{organizationID}/memberships"} {
 		mux.Handle(route, s.auth(http.HandlerFunc(s.fleetAdmin)))
 	}
 	for _, method := range []string{"GET", "POST"} {
@@ -88,6 +92,22 @@ func (s *Server) fleetAdmin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.Pattern {
+	case "GET /v1/organizations/{organizationID}/workloads/pods":
+		workloadRepo, ok := s.repo.(FleetWorkloadRepository)
+		if !ok {
+			problem(w, 503, "inventory_unavailable")
+			return
+		}
+		filter, ok := fleetPodFilter(w, r)
+		if !ok {
+			return
+		}
+		result, err := workloadRepo.FleetWorkloadPods(r.Context(), org, filter)
+		if err != nil {
+			s.failure(w, r, err)
+			return
+		}
+		write(w, 200, result)
 	case "GET /v1/organizations/{organizationID}/memberships":
 		limit, offset, ok := page(w, r)
 		if !ok {
@@ -281,6 +301,72 @@ func (s *Server) fleetAdmin(w http.ResponseWriter, r *http.Request) {
 			"items": pageItems, "limit": limit, "offset": offset,
 		})
 	}
+}
+
+func fleetPodFilter(w http.ResponseWriter, r *http.Request) (store.FleetPodFilter, bool) {
+	filter := store.FleetPodFilter{Limit: 50, IssueState: "Active"}
+	allowed := []string{"clusterId", "siteId", "fleetId", "namespace", "node", "ownerKind", "ownerName", "issue", "issueState", "health", "freshness", "search", "limit", "offset"}
+	for key, values := range r.URL.Query() {
+		if !slices.Contains(allowed, key) || len(values) != 1 {
+			problem(w, 400, "invalid_workload_filter")
+			return filter, false
+		}
+		value := values[0]
+		switch key {
+		case "clusterId", "siteId", "fleetId":
+			if value != "" && !validID(value) {
+				problem(w, 400, "invalid_workload_filter")
+				return filter, false
+			}
+			if key == "clusterId" {
+				filter.ClusterID = value
+			}
+			if key == "siteId" {
+				filter.SiteID = value
+			}
+			if key == "fleetId" {
+				filter.FleetID = value
+			}
+		case "namespace":
+			filter.Namespace = value
+		case "node":
+			filter.Node = value
+		case "ownerKind":
+			filter.OwnerKind = value
+		case "ownerName":
+			filter.OwnerName = value
+		case "issue":
+			filter.Issue = value
+		case "issueState":
+			filter.IssueState = value
+		case "health":
+			filter.Health = value
+		case "freshness":
+			filter.Freshness = value
+		case "search":
+			filter.Search = strings.TrimSpace(value)
+		case "limit", "offset":
+			n, err := strconv.Atoi(value)
+			if err != nil {
+				problem(w, 400, "invalid_pagination")
+				return filter, false
+			}
+			if key == "limit" {
+				filter.Limit = n
+			} else {
+				filter.Offset = n
+			}
+		}
+	}
+	if filter.Limit < 1 || filter.Limit > 100 || filter.Offset < 0 || filter.Offset > protocol.MaxWorkloadInventoryPodObservations ||
+		len(filter.Namespace) > 253 || len(filter.Node) > 253 || len(filter.OwnerKind) > 64 || len(filter.OwnerName) > 253 || len(filter.Issue) > 64 || len(filter.Search) > 128 ||
+		!slices.Contains([]string{"Active", "Historical", "All"}, filter.IssueState) ||
+		!slices.Contains([]string{"", "Healthy", "Unhealthy", "Pending", "Unknown"}, filter.Health) ||
+		!slices.Contains([]string{"", "Fresh", "Stale"}, filter.Freshness) || !utf8.ValidString(filter.Namespace+filter.Node+filter.OwnerKind+filter.OwnerName+filter.Issue+filter.Search) {
+		problem(w, 400, "invalid_workload_filter")
+		return filter, false
+	}
+	return filter, true
 }
 
 func podPage(w http.ResponseWriter, r *http.Request) (int, int, bool) {

@@ -9288,6 +9288,217 @@
           }
         }
       }
+    },
+    "/v1/organizations/{organizationID}/workloads/pods": {
+      "get": {
+        "operationId": "listFleetPodObservations",
+        "summary": "List organization-scoped fleet pod observations",
+        "description": "Queries an indexed tenant-scoped pod projection across connected clusters. Stale or incomplete cluster reports are explicitly marked; these observations are not maintenance authorization.",
+        "security": [
+          {
+            "bootstrapBearer": []
+          },
+          {
+            "oidcBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "organizationID",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "clusterId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "siteId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "fleetId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "namespace",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 253
+            }
+          },
+          {
+            "name": "node",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 253
+            }
+          },
+          {
+            "name": "ownerName",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 253
+            }
+          },
+          {
+            "name": "ownerKind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "issue",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "issueState",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "Active",
+                "Historical",
+                "All"
+              ],
+              "default": "Active"
+            }
+          },
+          {
+            "name": "health",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "Healthy",
+                "Unhealthy",
+                "Pending",
+                "Unknown"
+              ]
+            }
+          },
+          {
+            "name": "freshness",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "Fresh",
+                "Stale"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2000,
+              "default": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Bounded fleet pod page and issue summary",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FleetWorkloadPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid workload filter or pagination",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Organization access denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -13911,6 +14122,249 @@
           "total",
           "issueCounts",
           "items",
+          "limit",
+          "offset"
+        ]
+      },
+      "FleetPodObservation": {
+        "type": "object",
+        "properties": {
+          "clusterId": {
+            "type": "string"
+          },
+          "clusterName": {
+            "type": "string"
+          },
+          "siteId": {
+            "type": "string"
+          },
+          "siteName": {
+            "type": "string"
+          },
+          "fleetId": {
+            "type": "string"
+          },
+          "fleetName": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "observedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "fresh": {
+            "type": "boolean"
+          },
+          "complete": {
+            "type": "boolean"
+          },
+          "uid": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "namespace": {
+            "type": "string",
+            "maxLength": 253
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 253
+          },
+          "ownerKind": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "ownerName": {
+            "type": "string",
+            "maxLength": 253
+          },
+          "nodeName": {
+            "type": "string",
+            "maxLength": 253
+          },
+          "phase": {
+            "type": "string",
+            "enum": [
+              "",
+              "Pending",
+              "Running",
+              "Succeeded",
+              "Failed",
+              "Unknown"
+            ]
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "deletionAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "qosClass": {
+            "type": "string",
+            "enum": [
+              "",
+              "Guaranteed",
+              "Burstable",
+              "BestEffort"
+            ]
+          },
+          "priorityClass": {
+            "type": "string"
+          },
+          "conditions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PodConditionEvidence"
+            },
+            "maxItems": 32
+          },
+          "containers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PodContainerEvidence"
+            },
+            "maxItems": 64
+          },
+          "issues": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PodIssueEvidence"
+            },
+            "maxItems": 16
+          },
+          "connected": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "clusterId",
+          "clusterName",
+          "siteId",
+          "siteName",
+          "fleetId",
+          "fleetName",
+          "provider",
+          "fresh",
+          "state",
+          "complete",
+          "uid",
+          "namespace",
+          "name",
+          "phase",
+          "ready",
+          "containers",
+          "issues",
+          "connected"
+        ]
+      },
+      "FleetWorkloadSummary": {
+        "type": "object",
+        "properties": {
+          "observedPods": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "healthyPods": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unhealthyPods": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "pendingPods": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "criticalIssues": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "warningIssues": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unknownPods": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "staleClusters": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "incompleteClusters": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "observedPods",
+          "healthyPods",
+          "unhealthyPods",
+          "pendingPods",
+          "criticalIssues",
+          "warningIssues",
+          "unknownPods",
+          "staleClusters",
+          "incompleteClusters"
+        ]
+      },
+      "FleetWorkloadPage": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FleetPodObservation"
+            },
+            "maxItems": 100
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "issueCounts": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "summary": {
+            "$ref": "#/components/schemas/FleetWorkloadSummary"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2000
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "items",
+          "total",
+          "issueCounts",
+          "summary",
           "limit",
           "offset"
         ]

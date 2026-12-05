@@ -92,6 +92,7 @@ func buildOrganizationRouteAccess() map[string]routeAccess {
 		"GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-policies",
 		"GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads",
 		"GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads/pods",
+		"GET /v1/organizations/{organizationID}/workloads/pods",
 		"GET /v1/organizations/{organizationID}/clusters/{clusterID}/operations",
 		"GET /v1/organizations/{organizationID}/clusters/{clusterID}/lab-lifecycle",
 		"GET /v1/organizations/{organizationID}/campaigns",

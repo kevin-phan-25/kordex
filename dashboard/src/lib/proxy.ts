@@ -13,6 +13,7 @@ const routes: Array<[RegExp, string[]]> = [
   [/^audit\/export$/, ['GET']],
   [/^(sites|fleets|clusters|campaigns)$/, ['GET', 'POST']],
   [/^dashboard\/(sites|fleets|clusters)$/, ['GET']],
+  [/^workloads\/pods$/, ['GET']],
   [/^(memberships|concurrency-policy)$/, ['GET', 'PUT']],
   [/^campaigns\/preview$/, ['POST']],
   [new RegExp(`^campaigns/${uuid}$`), ['GET', 'PUT']],
