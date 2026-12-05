@@ -37,7 +37,7 @@ for path, item in spec['paths'].items():
             phase = next(parameter for parameter in operation['parameters'] if parameter['name'] == 'phase')
             assert phase['required'] is True
             assert set(phase['schema']['enum']) == {'Blocked', 'RecoveryRequired', 'Failed'}
-assert len(identifiers) == 64
+assert len(identifiers) == 65
 operation_schema = spec['components']['schemas']['NodeOperation']
 assert operation_schema['properties']['evidence']['$ref'] == '#/components/schemas/OperationEvidence'
 status_schema = operation_schema['properties']['status']
@@ -83,6 +83,12 @@ assert event_operation['operationId'] == 'listFleetWorkloadEvents'
 assert event_operation['security'] == [{'bootstrapBearer': []}, {'oidcBearer': []}]
 assert event_operation['responses']['200']['content']['application/json']['schema']['$ref'] == '#/components/schemas/FleetEventPage'
 assert {'eventsState', 'eventsComplete', 'eventsObservedAt', 'eventsResourceVersion', 'events'} <= set(inventory_schema['properties'])
+incident_operation = spec['paths']['/v1/organizations/{organizationID}/workloads/incidents']['get']
+assert incident_operation['operationId'] == 'listFleetWorkloadIssueIncidents'
+assert incident_operation['security'] == [{'bootstrapBearer': []}, {'oidcBearer': []}]
+assert incident_operation['responses']['200']['content']['application/json']['schema']['$ref'] == '#/components/schemas/FleetIssueIncidentPage'
+assert set(spec['components']['schemas']['FleetIssueIncident']['properties']['state']['enum']) == {'Active', 'Resolved', 'ResourceDeleted', 'Historical'}
+assert incident_operation['parameters'][-1]['schema']['maximum'] == 50000
 assert set(inventory_schema['properties']['state']['enum']) == {'Observed', 'Partial', 'Unknown'}
 assert {'workloads', 'podDisruptionBudgets', 'persistentVolumes', 'persistentVolumeClaims', 'nodes'} <= set(inventory_schema['properties'])
 assert 'fresh=false' in workload_operation['responses']['200']['description']

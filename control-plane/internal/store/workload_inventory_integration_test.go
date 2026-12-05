@@ -251,6 +251,85 @@ func TestSignedAgentPodObservationsPersistAndReadThroughAuthorizedAPI(t *testing
 	if err != nil || eventPage.Total != 1 || len(eventPage.Items) != 1 || eventPage.Items[0].ObservationState != "Unknown" || eventPage.Items[0].ObservationComplete {
 		t.Fatalf("incomplete event collection deleted history or claimed completeness: %+v err=%v", eventPage, err)
 	}
+	incidentPage, err := db.FleetWorkloadIncidents(ctx, org.ID, store.FleetIssueIncidentFilter{State: "All", Limit: 10})
+	if err != nil || incidentPage.Total != 1 || len(incidentPage.Items) != 1 || incidentPage.Items[0].State != "Active" {
+		t.Fatalf("partial pod snapshot must not resolve an active issue episode: %+v err=%v", incidentPage, err)
+	}
+
+	// A still-present Pod UID with a complete, ready observation resolves the
+	// issue. A later recurrence creates a new episode, and a complete snapshot
+	// that omits the UID marks that episode deleted rather than recovered.
+	recovered := report
+	recovered.WorkloadInventory = cloneWorkloadInventory(report.WorkloadInventory)
+	recovered.Version = 4
+	recovered.ObservedAt = now.Add(3 * time.Second)
+	recovered.WorkloadInventory.ObservedAt = recovered.ObservedAt
+	recovered.WorkloadInventory.PodObservationsComplete = true
+	recovered.WorkloadInventory.PodObservations[0].Phase = "Running"
+	recovered.WorkloadInventory.PodObservations[0].Ready = true
+	recovered.WorkloadInventory.PodObservations[0].Containers[0].State = "Running"
+	recovered.WorkloadInventory.PodObservations[0].Containers[0].Ready = true
+	recovered.WorkloadInventory.PodObservations[0].Containers[0].WaitingReason = ""
+	recovered.WorkloadInventory.PodObservations[0].Issues[0].State = "Historical"
+	acceptSignedWorkloadReport(t, server, cluster.ID, private, recovered)
+	incidentPage, err = db.FleetWorkloadIncidents(ctx, org.ID, store.FleetIssueIncidentFilter{State: "All", Limit: 10})
+	if err != nil || incidentPage.Total != 1 || incidentPage.Items[0].State != "Resolved" || incidentPage.Items[0].Resolution != "ObservedHistorical" || incidentPage.Items[0].ResolvedAt == nil {
+		t.Fatalf("same-UID fresh recovery was not retained as resolved evidence: %+v err=%v", incidentPage, err)
+	}
+
+	recurred := report
+	recurred.WorkloadInventory = cloneWorkloadInventory(report.WorkloadInventory)
+	recurred.Version = 5
+	recurred.ObservedAt = now.Add(4 * time.Second)
+	recurred.WorkloadInventory.ObservedAt = recurred.ObservedAt
+	recurred.WorkloadInventory.PodObservationsComplete = true
+	acceptSignedWorkloadReport(t, server, cluster.ID, private, recurred)
+	incidentPage, err = db.FleetWorkloadIncidents(ctx, org.ID, store.FleetIssueIncidentFilter{State: "All", Limit: 10})
+	if err != nil || incidentPage.Total != 2 || incidentPage.Summary.Active != 1 || incidentPage.Summary.Resolved != 1 || incidentPage.Items[0].State != "Active" || incidentPage.Items[0].Recurrence != 2 {
+		t.Fatalf("recurrence did not create a distinct second episode: %+v err=%v", incidentPage, err)
+	}
+
+	deleted := recurred
+	deleted.WorkloadInventory = cloneWorkloadInventory(recurred.WorkloadInventory)
+	deleted.Version = 6
+	deleted.ObservedAt = now.Add(5 * time.Second)
+	deleted.WorkloadInventory.ObservedAt = deleted.ObservedAt
+	deleted.WorkloadInventory.PodObservations = []protocol.PodObservation{}
+	deleted.WorkloadInventory.PodObservationsComplete = true
+	for resource := range deleted.WorkloadInventory.ResourceVersions {
+		deleted.WorkloadInventory.ResourceVersions[resource] = "124"
+	}
+	deleted.WorkloadInventory.EventsResourceVersion = "124"
+	acceptSignedWorkloadReport(t, server, cluster.ID, private, deleted)
+	incidentPage, err = db.FleetWorkloadIncidents(ctx, org.ID, store.FleetIssueIncidentFilter{State: "All", Limit: 10})
+	if err != nil || incidentPage.Total != 2 || incidentPage.Summary.Active != 0 || incidentPage.Summary.Resolved != 1 || incidentPage.Summary.ResourceDeleted != 1 {
+		t.Fatalf("complete snapshot deletion was incorrectly treated as recovery: %+v err=%v", incidentPage, err)
+	}
+	incidentRead := httptest.NewRequest(http.MethodGet, "/v1/organizations/"+org.ID+"/workloads/incidents?state=ResourceDeleted&issue=CrashLoopBackOff&limit=10", nil)
+	incidentRead.Header.Set("Authorization", "Bearer "+workloadReadToken)
+	incidentResponse := httptest.NewRecorder()
+	server.ServeHTTP(incidentResponse, incidentRead)
+	if incidentResponse.Code != http.StatusOK {
+		t.Fatalf("authorized workload incident query failed: %d %s", incidentResponse.Code, incidentResponse.Body.String())
+	}
+	var incidentAPIPage store.FleetIssueIncidentPage
+	if err = json.Unmarshal(incidentResponse.Body.Bytes(), &incidentAPIPage); err != nil || incidentAPIPage.Total != 1 || len(incidentAPIPage.Items) != 1 || incidentAPIPage.Items[0].Resolution != "PodUIDAbsentFromCompleteSnapshot" {
+		t.Fatalf("tenant-authorized incident API omitted deletion evidence: %+v err=%v", incidentAPIPage, err)
+	}
+	if _, err = db.Pool.Exec(ctx, `UPDATE workload_issue_incidents SET last_reported_at=$2 WHERE cluster_id=$1`, cluster.ID, time.Now().Add(-2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	incidentPage, err = db.FleetWorkloadIncidents(ctx, org.ID, store.FleetIssueIncidentFilter{State: "All", Limit: 10})
+	if err != nil || incidentPage.Summary.StaleClusters != 1 || len(incidentPage.Items) != 2 || incidentPage.Items[0].Fresh {
+		t.Fatalf("fresh agent heartbeat incorrectly made old issue evidence fresh: %+v err=%v", incidentPage, err)
+	}
+	wrongTenantIncidents := httptest.NewRequest(http.MethodGet, "/v1/organizations/"+store.NewID()+"/workloads/incidents", nil)
+	wrongTenantIncidents.Header.Set("Authorization", "Bearer "+workloadReadToken)
+	wrongTenantIncidentResponse := httptest.NewRecorder()
+	server.ServeHTTP(wrongTenantIncidentResponse, wrongTenantIncidents)
+	if wrongTenantIncidentResponse.Code != http.StatusForbidden {
+		t.Fatalf("cross-tenant incident read returned %d", wrongTenantIncidentResponse.Code)
+	}
 	wrongTenant := httptest.NewRequest(http.MethodGet, "/v1/organizations/"+store.NewID()+"/clusters/"+cluster.ID+"/workloads/pods", nil)
 	wrongTenant.Header.Set("Authorization", "Bearer "+workloadReadToken)
 	wrongTenantResponse := httptest.NewRecorder()
@@ -265,4 +344,39 @@ func TestSignedAgentPodObservationsPersistAndReadThroughAuthorizedAPI(t *testing
 	if wrongTenantEventsResponse.Code != http.StatusForbidden {
 		t.Fatalf("cross-tenant Kubernetes event read returned %d", wrongTenantEventsResponse.Code)
 	}
+}
+
+func acceptSignedWorkloadReport(t *testing.T, server http.Handler, clusterID string, private ed25519.PrivateKey, report protocol.Report) {
+	t.Helper()
+	body, err := json.Marshal(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/agent/report", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	protocol.Sign(req, clusterID, private, body, report.ObservedAt)
+	response := httptest.NewRecorder()
+	server.ServeHTTP(response, req)
+	if response.Code != http.StatusOK {
+		t.Fatalf("signed workload report was rejected: %d %s", response.Code, response.Body.String())
+	}
+}
+
+func cloneWorkloadInventory(source *protocol.ClusterWorkloadInventory) *protocol.ClusterWorkloadInventory {
+	if source == nil {
+		return nil
+	}
+	clone := *source
+	clone.PodObservations = append([]protocol.PodObservation{}, source.PodObservations...)
+	for i := range clone.PodObservations {
+		clone.PodObservations[i].Issues = append([]protocol.PodIssueEvidence{}, source.PodObservations[i].Issues...)
+		clone.PodObservations[i].Containers = append([]protocol.PodContainerEvidence{}, source.PodObservations[i].Containers...)
+		clone.PodObservations[i].Conditions = append([]protocol.PodConditionEvidence{}, source.PodObservations[i].Conditions...)
+	}
+	clone.Events = append([]protocol.KubernetesEventObservation{}, source.Events...)
+	clone.ResourceVersions = make(map[string]string, len(source.ResourceVersions))
+	for key, value := range source.ResourceVersions {
+		clone.ResourceVersions[key] = value
+	}
+	return &clone
 }

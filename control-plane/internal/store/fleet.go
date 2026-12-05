@@ -572,6 +572,9 @@ func (s *Store) AcceptReport(ctx context.Context, cluster, key, nonce string, v 
 				return err
 			}
 		}
+		if err = syncWorkloadIssueIncidents(ctx, tx, organizationID, cluster, inventory); err != nil {
+			return err
+		}
 	}
 	if _, err = tx.Exec(ctx, "UPDATE nodes SET present=false WHERE cluster_id=$1 AND present", cluster); err != nil {
 		return err
