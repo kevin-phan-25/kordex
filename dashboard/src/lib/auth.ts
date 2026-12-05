@@ -16,6 +16,8 @@ function env(name: string): string {
   return value
 }
 export function publicBrand() { return process.env.KORDEX_PRODUCT_NAME?.trim() || 'Kordex' }
+// This label is informational only; feature authorization is enforced by the API.
+export function publicEdition() { return process.env.KORDEX_EDITION?.trim() === 'Enterprise' ? 'Enterprise' : 'Community' }
 export function appURL() { return env('KORDEX_DASHBOARD_URL').replace(/\/$/, '') }
 export function apiURL() { return env('KORDEX_API_URL').replace(/\/$/, '') }
 function cookieSettings(maxAge:number) {

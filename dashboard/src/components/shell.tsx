@@ -1,8 +1,183 @@
 'use client'
+
 import Link from 'next/link'
-import {usePathname} from 'next/navigation'
+import {usePathname, useSearchParams} from 'next/navigation'
 import {useState} from 'react'
-import {Activity,Boxes,CheckCheck,Command,Grid2X2,Layers,Menu,PanelLeftClose,Shield,ShieldAlert,SlidersHorizontal,X} from 'lucide-react'
+import {
+  Activity,
+  Boxes,
+  CheckCheck,
+  ChevronDown,
+  Command,
+  Grid2X2,
+  HardDrive,
+  Layers,
+  LogOut,
+  Menu,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Server,
+  Settings,
+  Shield,
+  ShieldAlert,
+  Workflow,
+  X,
+} from 'lucide-react'
 import {OrganizationSwitcher} from './organization-switcher'
-const nav=[{label:'OPERATIONS',items:[['Overview','/overview',Grid2X2],['Fleet inventory','/fleet',Boxes],['Driver compatibility','/compatibility',CheckCheck],['Maintenance campaigns','/campaigns',Layers],['Recovery queue','/recovery',ShieldAlert]]},{label:'GOVERNANCE',items:[['Approvals','/campaigns?filter=approval',CheckCheck],['Audit history','/audit',Activity],['Concurrency policy','/settings/concurrency',SlidersHorizontal],['Administration','/settings/admin',Shield]]} ] as const
-export function Shell({children,brand,identity,organization,organizationName}:{children:React.ReactNode;brand:string;identity:{name:string;email:string;role:string;subject:string};organization:string;organizationName?:string}){const path=usePathname();const[open,setOpen]=useState(false);const active=(href:string)=>href==='/campaigns'?path.startsWith('/campaigns'):path===href;const initials=identity.name.split(/[\s@._-]+/).filter(Boolean).slice(0,2).map(x=>x[0].toUpperCase()).join('')||'K';return <div className="shell"><div className={`mobile-scrim ${open?'show':''}`} onClick={()=>setOpen(false)}/><aside className={`sidebar ${open?'open':''}`}><Link className="brand" href="/overview"><span className="brand-mark"><Command size={16}/></span>{brand}</Link><div className="workspace">Workspace</div><OrganizationSwitcher activeID={organization} activeName={organizationName||'Organization'}/>{nav.map(group=><div key={group.label}><div className="nav-title">{group.label}</div>{group.items.filter(([,href])=>(href!=='/settings/concurrency'&&href!=='/settings/admin')||identity.role==='administrator').map(([label,href,Icon])=><Link key={href} className={`nav-link ${active(href)?'active':''}`} href={href} onClick={()=>setOpen(false)}><Icon size={16}/>{label}{href==='/campaigns'&&path.startsWith('/campaigns')&&<span style={{marginLeft:'auto',fontSize:9,color:'#9aabc0'}}>LIVE</span>}</Link>)}</div>)}<div className="sidebar-foot"><div className="profile"><span className="avatar">{initials}</span><div style={{flex:1,minWidth:0}}><div className="profile-name" style={{overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{identity.name}</div><div className="profile-role">{identity.role} · {identity.email||identity.subject}</div></div><form action="/api/auth/logout" method="post"><button className="icon-button" aria-label="Sign out" title="Sign out"><PanelLeftClose size={15}/></button></form></div></div></aside><main className="main"><header className="topbar"><div className="breadcrumbs"><button className="icon-button mobile-menu" aria-label="Open navigation" onClick={()=>setOpen(!open)}>{open?<X size={18}/>:<Menu size={18}/>}</button><span>Operations</span><span>/</span><strong>{path.startsWith('/settings/admin')?'Administration':path.startsWith('/settings/concurrency')?'Concurrency policy':path.startsWith('/compatibility')?'Driver compatibility':path.startsWith('/fleet')?'Fleet inventory':path.startsWith('/campaigns')?'Maintenance campaigns':path.startsWith('/recovery')?'Recovery queue':path.startsWith('/audit')?'Audit history':'Overview'}</strong></div><div className="top-actions"><Link className="icon-button" href="/audit" aria-label="Audit"><Activity size={16}/></Link><span className="avatar" style={{width:29,height:29}}>{initials}</span></div></header><div className="main-inner">{children}<div className="footer-note">{brand} · Infrastructure lifecycle operations · Inventory freshness is shown per report</div></div></main></div>}
+
+type Identity={name:string;email:string;role:string;subject:string}
+type NavigationItem={label:string;href:string;Icon:typeof Grid2X2}
+type NavigationGroup=NavigationItem&{children?:NavigationItem[];administratorOnly?:boolean}
+
+const navigation:NavigationGroup[]=[
+  {label:'Overview',href:'/overview',Icon:Grid2X2},
+  {
+    label:'Clusters',href:'/fleet?tab=clusters',Icon:Boxes,
+    children:[
+      {label:'Sites & fleets',href:'/fleet?tab=sites',Icon:Layers},
+      {label:'Compatibility',href:'/compatibility',Icon:CheckCheck},
+    ],
+  },
+  {label:'Nodes',href:'/fleet?tab=nodes',Icon:Server},
+  {label:'Workloads',href:'/workloads',Icon:HardDrive},
+  {
+    label:'Maintenance',href:'/campaigns',Icon:Workflow,
+    children:[
+      {label:'Approvals',href:'/campaigns?filter=approval',Icon:CheckCheck},
+      {label:'Recovery',href:'/recovery',Icon:ShieldAlert},
+    ],
+  },
+  {label:'Activity',href:'/audit',Icon:Activity},
+  {
+    label:'Settings',href:'/settings/admin',Icon:Settings,administratorOnly:true,
+    children:[
+      {label:'Concurrency policy',href:'/settings/concurrency',Icon:Layers},
+      {label:'Administration',href:'/settings/admin',Icon:Shield},
+    ],
+  },
+]
+
+function initials(name:string){
+  return name.split(/[\s@._-]+/).filter(Boolean).slice(0,2).map(part=>part[0].toUpperCase()).join('')||'K'
+}
+
+export function Shell({children,brand,edition='Community',identity,organization,organizationName}:{children:React.ReactNode;brand:string;edition?:string;identity:Identity;organization:string;organizationName?:string}){
+  const pathname=usePathname()
+  const searchParams=useSearchParams()
+  const [mobileOpen,setMobileOpen]=useState(false)
+  const [collapsed,setCollapsed]=useState(false)
+  const [expandedGroups,setExpandedGroups]=useState<Record<string,boolean>>({})
+
+  function isActive(href:string){
+    const [path,query='']=href.split('?')
+    if(pathname!==path)return false
+    return [...new URLSearchParams(query).entries()].every(([key,value])=>searchParams.get(key)===value)
+  }
+
+  function itemActive(item:NavigationGroup){
+    if(item.label==='Nodes')return pathname.startsWith('/fleet/nodes')||(pathname==='/fleet'&&searchParams.get('tab')==='nodes')
+    if(item.label==='Clusters')return pathname.startsWith('/fleet/clusters')||pathname==='/compatibility'||(pathname==='/fleet'&&['clusters','sites','fleets'].includes(searchParams.get('tab')??''))
+    return isActive(item.href)
+  }
+
+  function groupActive(group:NavigationGroup){
+    if(pathname===group.href.split('?')[0])return true
+    return group.children?.some(child=>isActive(child.href))??false
+  }
+
+  function pageTitle(){
+    if(pathname==='/workloads')return 'Workloads'
+    if(pathname.startsWith('/settings/admin'))return 'Settings / Administration'
+    if(pathname.startsWith('/settings/concurrency'))return 'Settings / Concurrency policy'
+    if(pathname.startsWith('/compatibility'))return 'Clusters / Compatibility'
+    if(pathname.startsWith('/fleet/clusters'))return 'Clusters / Cluster detail'
+    if(pathname.startsWith('/fleet/nodes'))return 'Nodes / Node detail'
+    if(pathname.startsWith('/fleet'))return ['clusters','sites','fleets'].includes(searchParams.get('tab')??'')?'Clusters':'Nodes'
+    if(pathname.startsWith('/campaigns'))return searchParams.get('filter')==='approval'?'Maintenance / Approvals':'Maintenance / Campaigns'
+    if(pathname.startsWith('/recovery'))return 'Maintenance / Recovery'
+    if(pathname.startsWith('/audit'))return 'Activity / Audit history'
+    return 'Overview'
+  }
+
+  const nameInitials=initials(identity.name)
+  const visibleNavigation=navigation.filter(item=>!item.administratorOnly||identity.role==='administrator')
+
+  return <div className={`shell ${collapsed?'sidebar-collapsed':''}`}>
+    <div className={`mobile-scrim ${mobileOpen?'show':''}`} onClick={()=>setMobileOpen(false)}/>
+    <aside className={`sidebar ${mobileOpen?'open':''}`} aria-label="Main navigation">
+      <Link className="brand" href="/overview" aria-label={`${brand} overview`}>
+        <span className="brand-mark"><Command size={16}/></span>
+        <span className="brand-name">{brand}</span>
+      </Link>
+      <div className="workspace">Workspace</div>
+      <nav className="primary-navigation" aria-label="Primary">
+        {visibleNavigation.map(item=>{
+          const active=itemActive(item)
+          const expanded=Boolean(item.children&&(expandedGroups[item.label]??groupActive(item)))
+          return <div className={`nav-section ${expanded?'expanded':''}`} key={item.label}>
+            <div className="nav-row">
+              <Link
+                className={`nav-link ${active?'active':''}`}
+                href={item.href}
+                aria-current={active?'page':undefined}
+                title={item.label}
+                onClick={()=>setMobileOpen(false)}
+              >
+                <item.Icon size={17}/><span className="nav-text">{item.label}</span>
+              </Link>
+              {item.children&&<button
+                className="nav-expand"
+                type="button"
+                aria-label={`${expanded?'Collapse':'Expand'} ${item.label} links`}
+                aria-expanded={expanded}
+                title={`${expanded?'Collapse':'Expand'} ${item.label}`}
+                onClick={()=>setExpandedGroups(current=>({...current,[item.label]:!expanded}))}
+              ><ChevronDown size={14}/></button>}
+            </div>
+            {item.children&&expanded&&<div className="sub-navigation">
+              {item.children.map(child=><Link
+                key={child.href}
+                className={`sub-nav-link ${isActive(child.href)?'active':''}`}
+                href={child.href}
+                aria-current={isActive(child.href)?'page':undefined}
+                onClick={()=>setMobileOpen(false)}
+              ><child.Icon size={14}/><span>{child.label}</span></Link>)}
+            </div>}
+          </div>
+        })}
+      </nav>
+      <div className="sidebar-foot">
+        <div className="profile">
+          <span className="avatar" aria-hidden="true">{nameInitials}</span>
+          <div className="profile-copy">
+            <div className="profile-name" title={identity.name}>{identity.name}</div>
+            <div className="profile-role">{identity.role} · {identity.email||identity.subject}</div>
+          </div>
+          <form action="/api/auth/logout" method="post">
+            <button className="icon-button" aria-label="Sign out" title="Sign out"><LogOut size={15}/></button>
+          </form>
+        </div>
+      </div>
+    </aside>
+    <main className={`main ${collapsed?'collapsed':''}`}>
+      <header className="topbar">
+        <div className="breadcrumbs">
+          <button className="icon-button mobile-menu" aria-label={mobileOpen?'Close navigation':'Open navigation'} onClick={()=>setMobileOpen(!mobileOpen)}>
+            {mobileOpen?<X size={18}/>:<Menu size={18}/>}
+          </button>
+          <button className="icon-button desktop-collapse" aria-label={collapsed?'Expand navigation':'Collapse navigation'} title={collapsed?'Expand navigation':'Collapse navigation'} onClick={()=>setCollapsed(!collapsed)}>
+            {collapsed?<PanelLeftOpen size={17}/>:<PanelLeftClose size={17}/>}
+          </button>
+          <span className="breadcrumb-root">Kordex</span><span aria-hidden="true">/</span><strong>{pageTitle()}</strong>
+        </div>
+        <div className="top-actions">
+          <span className="edition-badge">{edition}</span>
+          <OrganizationSwitcher activeID={organization} activeName={organizationName||'Organization'}/>
+          <span className="header-identity">{identity.name}</span>
+          <span className="avatar header-avatar" aria-hidden="true">{nameInitials}</span>
+        </div>
+      </header>
+      <div className="main-inner">{children}<div className="footer-note">{brand} · Inventory freshness is shown with each observation</div></div>
+    </main>
+  </div>
+}

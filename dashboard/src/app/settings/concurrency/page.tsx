@@ -2,7 +2,7 @@ import {SlidersHorizontal} from 'lucide-react'
 import {ConcurrencyPolicyForm} from '../../../components/concurrency-policy-form'
 import {Shell} from '../../../components/shell'
 import {api} from '../../../lib/api'
-import {publicBrand, requireSession} from '../../../lib/auth'
+import {publicBrand, publicEdition, requireSession} from '../../../lib/auth'
 import type {ConcurrencyLimits} from '../../../lib/concurrency-policy'
 
 export const metadata = {title: 'Concurrency policy'}
@@ -14,7 +14,7 @@ export default async function ConcurrencyPolicyPage() {
   const policy = await api<ConcurrencyPolicy>(session, '/concurrency-policy')
   const canEdit = session.role === 'administrator'
 
-  return <Shell brand={publicBrand()} identity={{name:session.name,email:session.email,role:session.role,subject:session.sub}} organization={session.organizationID} organizationName={session.organizationName}>
+  return <Shell brand={publicBrand()} edition={publicEdition()} identity={{name:session.name,email:session.email,role:session.role,subject:session.sub}} organization={session.organizationID} organizationName={session.organizationName}>
     <div className="eyebrow">GOVERNANCE / CONCURRENCY POLICY</div>
     <div className="page-title-row">
       <div>

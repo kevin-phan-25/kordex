@@ -4,6 +4,24 @@ This document tracks the production bar requested for Kordex as an infrastructur
 
 ## Qualification status — authoritative record
 
+Dashboard navigation, fleet attention, and workload safety visibility —
+2026-12-04 (partial UPG-13/UPG-14/UPG-23): an isolated candidate branch groups
+the existing operational routes into Overview, Clusters, Nodes, Workloads,
+Maintenance, Activity, and Settings; reduces the overview to five live summary
+cards with links to existing cluster, node, and recovery views; and adds a
+cluster-scoped Workloads page backed by the authenticated workload snapshot
+API. The page reports only the API's existing controller, PDB, storage, PVC,
+node-placement, and safety-blocker fields, and marks stale or incomplete
+evidence as unknown/partial. It states that local operator checks remain the
+maintenance authority. Dashboard typecheck, lint, package tests (72 passed),
+production build, and `git diff --check` passed in the isolated worktree.
+This is not yet deployed or browser-verified against the running hub. The
+current agent protocol does not expose individual pod/container states,
+Kubernetes events, logs, or resource metrics; OOMKilled, CrashLoopBackOff,
+Pending, image-pull diagnostics, alerts, global search, and the guided
+enrollment workflow remain unimplemented. No UPG requirement is complete and
+no lifecycle qualification status changes.
+
 Application-level restore and audit-integrity disclosure — 2026-12-04
 (partial UPG-18): a private pre-deployment PostgreSQL backup was restored into
 an isolated database, then migrations 015–017 were applied by current source
