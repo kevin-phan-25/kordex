@@ -30,6 +30,18 @@ type fleetWorkloadContractRepo struct {
 	filter store.FleetPodFilter
 }
 
+type fleetWorkloadEventContractRepo struct {
+	workloadContractRepo
+	called bool
+	filter store.FleetEventFilter
+}
+
+func (r *fleetWorkloadEventContractRepo) FleetWorkloadEvents(_ context.Context, _ string, filter store.FleetEventFilter) (store.FleetEventPage, error) {
+	r.called, r.filter = true, filter
+	now := time.Now().UTC()
+	return store.FleetEventPage{Items: []store.FleetEventObservation{{ClusterID: "fe1c481b-9400-4c84-9e96-42e004ba4c09", ClusterName: "cluster-a", Fresh: true, ObservationState: "Observed", ObservationComplete: true, EventUID: "event-uid", Namespace: "apps", Name: "api.123", ResourceUID: "pod-uid", ResourceKind: "Pod", ResourceName: "api", Type: "Warning", Reason: "BackOff", Message: "back-off restarting container", Count: 2, FirstObservedAt: &now, LastObservedAt: &now, LastReportedAt: now}}, Total: 1, Summary: store.FleetEventSummary{Clusters: 1}, Limit: filter.Limit, Offset: filter.Offset}, nil
+}
+
 func (r *fleetWorkloadContractRepo) FleetWorkloadPods(_ context.Context, _ string, filter store.FleetPodFilter) (store.FleetWorkloadPage, error) {
 	r.called, r.filter = true, filter
 	now := time.Now().UTC()
@@ -164,6 +176,35 @@ func TestFleetPodObservationsRouteAndContract(t *testing.T) {
 	w = request(h, http.MethodGet, "/v1/organizations/80bd80f9-f097-4474-86f4-b80986fd5423/workloads/pods?health=Healthy%3BDROP", "", token)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("invalid fleet health filter returned %d", w.Code)
+	}
+}
+
+func TestFleetWorkloadEventsRouteIsAuthorizedBoundedAndDocumented(t *testing.T) {
+	loader := openapi3.NewLoader()
+	doc, err := loader.LoadFromFile("../../../api/openapi/v1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := &fleetWorkloadEventContractRepo{workloadContractRepo: workloadContractRepo{fakeRepo: &fakeRepo{}}}
+	h := New(repo, token, "Kordex", slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	path := "/v1/organizations/80bd80f9-f097-4474-86f4-b80986fd5423/workloads/events?clusterId=fe1c481b-9400-4c84-9e96-42e004ba4c09&namespace=apps&resourceUid=pod-uid&reason=BackOff&limit=10&offset=20"
+	w := request(h, http.MethodGet, path, "", token)
+	if w.Code != http.StatusOK {
+		t.Fatalf("fleet workload events returned %d: %s", w.Code, w.Body.String())
+	}
+	if !repo.called || repo.filter.Namespace != "apps" || repo.filter.Resource != "pod-uid" || repo.filter.Reason != "BackOff" || repo.filter.Limit != 10 || repo.filter.Offset != 20 {
+		t.Fatalf("event filters were not propagated: %+v", repo.filter)
+	}
+	var data any
+	if err = json.Unmarshal(w.Body.Bytes(), &data); err != nil {
+		t.Fatal(err)
+	}
+	if err = doc.Components.Schemas["FleetEventPage"].Value.VisitJSON(data); err != nil {
+		t.Fatalf("event response violates OpenAPI contract: %v", err)
+	}
+	badFilter := request(h, http.MethodGet, "/v1/organizations/80bd80f9-f097-4474-86f4-b80986fd5423/workloads/events?limit=101", "", token)
+	if badFilter.Code != http.StatusBadRequest {
+		t.Fatalf("oversized event page returned %d", badFilter.Code)
 	}
 }
 

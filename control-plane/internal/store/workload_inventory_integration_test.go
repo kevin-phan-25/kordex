@@ -86,7 +86,9 @@ func TestSignedAgentPodObservationsPersistAndReadThroughAuthorizedAPI(t *testing
 	report := protocol.Report{
 		ClusterUID: enrollmentRequest.ClusterUID, Version: 1, ObservedAt: now, KubernetesVersion: "v1.37.2", Nodes: []protocol.Node{},
 		WorkloadInventory: &protocol.ClusterWorkloadInventory{
-			ObservedAt: now, State: "Observed", ResourceVersions: map[string]string{"pods": "123"},
+			ObservedAt: now, State: "Observed", ResourceVersions: map[string]string{"pods": "123", "events": "123"},
+			EventsState: "Observed", EventsComplete: true, EventsObservedAt: &now, EventsResourceVersion: "123",
+			Events:  []protocol.KubernetesEventObservation{{EventUID: "event-uid-1", Namespace: "apps", Name: "api-0.1", ResourceUID: "pod-uid-123", ResourceKind: "Pod", ResourceName: "api-0", Type: "Warning", Reason: "BackOff", Message: "Back-off restarting failed container", ReportingController: "kubelet", Count: 3, FirstObservedAt: &now, LastObservedAt: &now}},
 			Summary: protocol.WorkloadInventorySummary{Pods: 1, UnhealthyPods: 1}, PodObservationsComplete: true,
 			PodObservations: []protocol.PodObservation{{
 				UID: "pod-uid-123", Namespace: "apps", Name: "api-0", OwnerKind: "StatefulSet", OwnerName: "api", NodeName: "worker-1", Phase: "Running", Ready: false,
@@ -162,6 +164,52 @@ func TestSignedAgentPodObservationsPersistAndReadThroughAuthorizedAPI(t *testing
 	if fleetAPIPage.Total != 1 || len(fleetAPIPage.Items) != 1 || fleetAPIPage.Items[0].ClusterID != cluster.ID || fleetAPIPage.Items[0].Name != "api-0" || fleetAPIPage.Items[0].Namespace != "apps" {
 		t.Fatalf("fleet API did not expose the indexed pod with cluster identity: %+v", fleetAPIPage)
 	}
+	eventPage, err := db.FleetWorkloadEvents(ctx, org.ID, store.FleetEventFilter{ClusterID: cluster.ID, Namespace: "apps", Reason: "BackOff", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if eventPage.Total != 1 || len(eventPage.Items) != 1 || eventPage.Items[0].EventUID != "event-uid-1" || eventPage.Items[0].ResourceUID != "pod-uid-123" || eventPage.Items[0].Message != "Back-off restarting failed container" {
+		t.Fatalf("normalized event query did not return the signed event: %+v", eventPage)
+	}
+	eventRead := httptest.NewRequest(http.MethodGet, "/v1/organizations/"+org.ID+"/workloads/events?reason=BackOff&namespace=apps&limit=10", nil)
+	eventRead.Header.Set("Authorization", "Bearer "+workloadReadToken)
+	eventResponse := httptest.NewRecorder()
+	server.ServeHTTP(eventResponse, eventRead)
+	if eventResponse.Code != http.StatusOK {
+		t.Fatalf("authorized workload event query returned %d: %s", eventResponse.Code, eventResponse.Body.String())
+	}
+	var eventAPIPage store.FleetEventPage
+	if err = json.Unmarshal(eventResponse.Body.Bytes(), &eventAPIPage); err != nil || eventAPIPage.Total != 1 || len(eventAPIPage.Items) != 1 {
+		t.Fatalf("fleet event API did not return expected event: %+v err=%v", eventAPIPage, err)
+	}
+	otherTenantEvents, err := db.FleetWorkloadEvents(ctx, store.NewID(), store.FleetEventFilter{Limit: 10})
+	if err != nil || otherTenantEvents.Total != 0 || len(otherTenantEvents.Items) != 0 {
+		t.Fatalf("fleet event query exposed another tenant: %+v err=%v", otherTenantEvents, err)
+	}
+	eventUpdate := report
+	eventUpdate.Version = 2
+	eventUpdate.ObservedAt = now.Add(time.Second)
+	eventUpdate.WorkloadInventory.ObservedAt = eventUpdate.ObservedAt
+	eventUpdate.WorkloadInventory.EventsObservedAt = &eventUpdate.ObservedAt
+	eventUpdate.WorkloadInventory.Events[0].Count = 5
+	eventUpdate.WorkloadInventory.Events[0].LastObservedAt = &eventUpdate.ObservedAt
+	eventUpdate.WorkloadInventory.Events[0].Message = "container still restarting"
+	eventUpdateBody, err := json.Marshal(eventUpdate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventUpdateRequest := httptest.NewRequest(http.MethodPost, "/v1/agent/report", bytes.NewReader(eventUpdateBody))
+	eventUpdateRequest.Header.Set("Content-Type", "application/json")
+	protocol.Sign(eventUpdateRequest, cluster.ID, private, eventUpdateBody, eventUpdate.ObservedAt)
+	eventUpdateResponse := httptest.NewRecorder()
+	server.ServeHTTP(eventUpdateResponse, eventUpdateRequest)
+	if eventUpdateResponse.Code != http.StatusOK {
+		t.Fatalf("repeated event report was rejected: %d %s", eventUpdateResponse.Code, eventUpdateResponse.Body.String())
+	}
+	eventPage, err = db.FleetWorkloadEvents(ctx, org.ID, store.FleetEventFilter{Limit: 10})
+	if err != nil || eventPage.Total != 1 || len(eventPage.Items) != 1 || eventPage.Items[0].Count != 5 || eventPage.Items[0].Message != "container still restarting" {
+		t.Fatalf("repeated event observation was not upserted by stable identity: %+v err=%v", eventPage, err)
+	}
 	otherTenantPage, err := db.FleetWorkloadPods(ctx, store.NewID(), store.FleetPodFilter{IssueState: "All", Limit: 10})
 	if err != nil {
 		t.Fatal(err)
@@ -172,8 +220,10 @@ func TestSignedAgentPodObservationsPersistAndReadThroughAuthorizedAPI(t *testing
 
 	// A partial report updates the cluster-level freshness state, but it must
 	// not delete pod rows from the last complete snapshot or call them healthy.
-	partial := protocol.Report{ClusterUID: enrollmentRequest.ClusterUID, Version: 2, ObservedAt: now.Add(time.Second), KubernetesVersion: "v1.37.2",
-		Nodes: []protocol.Node{}, WorkloadInventory: &protocol.ClusterWorkloadInventory{ObservedAt: now.Add(time.Second), State: "Partial", PodObservationsComplete: false,
+	eventAttemptAt := now.Add(2 * time.Second)
+	partial := protocol.Report{ClusterUID: enrollmentRequest.ClusterUID, Version: 3, ObservedAt: eventAttemptAt, KubernetesVersion: "v1.37.2",
+		Nodes: []protocol.Node{}, WorkloadInventory: &protocol.ClusterWorkloadInventory{ObservedAt: eventAttemptAt, State: "Partial", PodObservationsComplete: false,
+			EventsState: "Unknown", EventsObservedAt: &eventAttemptAt, EventsReasonCode: "Forbidden",
 			PodObservations: []protocol.PodObservation{}, Summary: protocol.WorkloadInventorySummary{},
 			StorageSystems: protocol.ClusterStorageSystems{RookCeph: protocol.StorageSystemEvidence{System: "rook-ceph", State: "NotInstalled", Resources: []string{}, Pods: []string{}}, Longhorn: protocol.StorageSystemEvidence{System: "longhorn", State: "NotInstalled", Resources: []string{}, Pods: []string{}}},
 			Workloads:      []protocol.WorkloadControllerEvidence{}, PodDisruptionBudgets: []protocol.PDBEvidence{}, PersistentVolumes: []protocol.PersistentVolumeEvidence{}, PersistentVolumeClaims: []protocol.PersistentVolumeClaimEvidence{}, Nodes: []protocol.NodeSafetyEvidence{},
@@ -197,11 +247,22 @@ func TestSignedAgentPodObservationsPersistAndReadThroughAuthorizedAPI(t *testing
 	if fleetPage.Total != 1 || fleetPage.Summary.HealthyPods != 0 || fleetPage.Summary.UnknownPods != 1 || fleetPage.Items[0].Complete {
 		t.Fatalf("partial report erased or marked the previous pod healthy: %+v", fleetPage)
 	}
+	eventPage, err = db.FleetWorkloadEvents(ctx, org.ID, store.FleetEventFilter{Limit: 10})
+	if err != nil || eventPage.Total != 1 || len(eventPage.Items) != 1 || eventPage.Items[0].ObservationState != "Unknown" || eventPage.Items[0].ObservationComplete {
+		t.Fatalf("incomplete event collection deleted history or claimed completeness: %+v err=%v", eventPage, err)
+	}
 	wrongTenant := httptest.NewRequest(http.MethodGet, "/v1/organizations/"+store.NewID()+"/clusters/"+cluster.ID+"/workloads/pods", nil)
 	wrongTenant.Header.Set("Authorization", "Bearer "+workloadReadToken)
 	wrongTenantResponse := httptest.NewRecorder()
 	server.ServeHTTP(wrongTenantResponse, wrongTenant)
 	if wrongTenantResponse.Code != http.StatusForbidden {
 		t.Fatalf("cross-tenant workload read returned %d", wrongTenantResponse.Code)
+	}
+	wrongTenantEvents := httptest.NewRequest(http.MethodGet, "/v1/organizations/"+store.NewID()+"/workloads/events", nil)
+	wrongTenantEvents.Header.Set("Authorization", "Bearer "+workloadReadToken)
+	wrongTenantEventsResponse := httptest.NewRecorder()
+	server.ServeHTTP(wrongTenantEventsResponse, wrongTenantEvents)
+	if wrongTenantEventsResponse.Code != http.StatusForbidden {
+		t.Fatalf("cross-tenant Kubernetes event read returned %d", wrongTenantEventsResponse.Code)
 	}
 }

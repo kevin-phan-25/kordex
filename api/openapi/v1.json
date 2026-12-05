@@ -9499,6 +9499,178 @@
           }
         }
       }
+    },
+    "/v1/organizations/{organizationID}/workloads/events": {
+      "get": {
+        "operationId": "listFleetWorkloadEvents",
+        "summary": "List bounded organization-scoped Kubernetes event observations",
+        "description": "Reads tenant-scoped, indexed, retained Kubernetes Events reported by agents. Event history is best effort and is not a security audit log. Collector state identifies incomplete, stale, or disconnected clusters.",
+        "security": [
+          {
+            "bootstrapBearer": []
+          },
+          {
+            "oidcBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "organizationID",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "clusterId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "siteId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "fleetId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "namespace",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 253
+            }
+          },
+          {
+            "name": "resourceUid",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "reason",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 32
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 20000,
+              "default": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Bounded event page and collection coverage summary",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FleetEventPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Error response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -13068,7 +13240,7 @@
           },
           "resourceVersions": {
             "type": "object",
-            "maxProperties": 12,
+            "maxProperties": 13,
             "additionalProperties": {
               "type": "string",
               "maxLength": 128
@@ -13128,6 +13300,38 @@
               "$ref": "#/components/schemas/PodObservation"
             },
             "maxItems": 2000,
+            "nullable": true
+          },
+          "eventsState": {
+            "type": "string",
+            "enum": [
+              "Observed",
+              "Partial",
+              "Unknown"
+            ]
+          },
+          "eventsComplete": {
+            "type": "boolean"
+          },
+          "eventsObservedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "eventsResourceVersion": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "eventsReasonCode": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/KubernetesEventObservation"
+            },
+            "maxItems": 256,
             "nullable": true
           }
         },
@@ -14368,6 +14572,234 @@
           "limit",
           "offset"
         ]
+      },
+      "KubernetesEventObservation": {
+        "type": "object",
+        "properties": {
+          "eventUid": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "namespace": {
+            "type": "string",
+            "maxLength": 253
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 253
+          },
+          "resourceUid": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "resourceKind": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "resourceName": {
+            "type": "string",
+            "maxLength": 253
+          },
+          "type": {
+            "type": "string",
+            "maxLength": 32
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "message": {
+            "type": "string",
+            "maxLength": 2048
+          },
+          "reportingController": {
+            "type": "string",
+            "maxLength": 253
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "firstObservedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "lastObservedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          }
+        },
+        "required": [
+          "eventUid",
+          "name",
+          "count"
+        ],
+        "additionalProperties": false
+      },
+      "FleetEventSummary": {
+        "type": "object",
+        "properties": {
+          "clusters": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "incompleteClusters": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "staleClusters": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "disconnectedClusters": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "clusters",
+          "incompleteClusters",
+          "staleClusters",
+          "disconnectedClusters"
+        ],
+        "additionalProperties": false
+      },
+      "FleetEventObservation": {
+        "type": "object",
+        "properties": {
+          "clusterId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "clusterName": {
+            "type": "string"
+          },
+          "siteId": {
+            "type": "string"
+          },
+          "siteName": {
+            "type": "string"
+          },
+          "fleetId": {
+            "type": "string"
+          },
+          "fleetName": {
+            "type": "string"
+          },
+          "fresh": {
+            "type": "boolean"
+          },
+          "observationState": {
+            "type": "string",
+            "enum": [
+              "Observed",
+              "Partial",
+              "Unknown"
+            ]
+          },
+          "observationComplete": {
+            "type": "boolean"
+          },
+          "eventUid": {
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "resourceUid": {
+            "type": "string"
+          },
+          "resourceKind": {
+            "type": "string"
+          },
+          "resourceName": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "reportingController": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "firstObservedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "lastObservedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "lastReportedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "clusterId",
+          "clusterName",
+          "fresh",
+          "observationState",
+          "observationComplete",
+          "eventUid",
+          "name",
+          "count",
+          "lastReportedAt"
+        ],
+        "additionalProperties": false
+      },
+      "FleetEventPage": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FleetEventObservation"
+            },
+            "maxItems": 100
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "summary": {
+            "$ref": "#/components/schemas/FleetEventSummary"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 20000
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "summary",
+          "limit",
+          "offset"
+        ],
+        "additionalProperties": false
       }
     }
   }

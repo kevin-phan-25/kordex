@@ -267,9 +267,10 @@ func BuiltinKubernetesCompatibilityRegistry() *KubernetesCompatibilityRegistry {
 	profiles := []KubernetesPermissionProfile{
 		{
 			ID:          "agent-inventory",
-			Description: "Read-only Kordex agent inventory permissions for node facts, admission configuration counts, storage drivers/classes, Pod Security labels in the Kordex namespace, and advisory CNI DaemonSet name hints in kube-system.",
+			Description: "Read-only Kordex agent inventory permissions for node facts, pod/workload observations, Kubernetes Events, admission configuration counts, storage drivers/classes, Pod Security labels in the Kordex namespace, and advisory CNI DaemonSet name hints in kube-system.",
 			Rules: []KubernetesPermissionRule{
 				{Scope: "cluster", APIGroup: "", Resources: []string{"nodes"}, Verbs: []string{"list"}},
+				{Scope: "cluster", APIGroup: "", Resources: []string{"events"}, Verbs: []string{"list"}},
 				{Scope: "cluster", APIGroup: "", Resources: []string{"namespaces"}, ResourceNames: []string{"kube-system", "Kordex agent namespace"}, Verbs: []string{"get"}},
 				{Scope: "cluster", APIGroup: "storage.k8s.io", Resources: []string{"csinodes", "storageclasses"}, Verbs: []string{"list"}},
 				{Scope: "cluster", APIGroup: "admissionregistration.k8s.io", Resources: []string{"mutatingwebhookconfigurations", "validatingwebhookconfigurations", "validatingadmissionpolicies", "validatingadmissionpolicybindings"}, Verbs: []string{"list"}},

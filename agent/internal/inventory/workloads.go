@@ -71,6 +71,40 @@ func (c Collector) collectWorkloadInventory(ctx context.Context, rawNodes []core
 		return inventoryListPage[corev1.Pod]{Items: list.Items, Meta: list.ListMeta}, nil
 	}, workloadInventoryMaxItems, nodeResourceVersion)
 	readTyped("pods", "pods", podsRV, podsErr)
+	eventObservedAt := time.Now().UTC()
+	eventItems, eventsRV, eventsErr := collectInventoryPages(ctx, func(ctx context.Context, options metav1.ListOptions) (inventoryListPage[corev1.Event], error) {
+		list, err := c.Client.CoreV1().Events(metav1.NamespaceAll).List(ctx, options)
+		if err != nil {
+			return inventoryListPage[corev1.Event]{}, err
+		}
+		return inventoryListPage[corev1.Event]{Items: list.Items, Meta: list.ListMeta}, nil
+	}, protocol.MaxWorkloadInventoryEvents+1, nodeResourceVersion)
+	out.Events = collectEventObservations(eventItems, eventObservedAt)
+	out.EventsObservedAt = &eventObservedAt
+	eventsComplete := eventsErr == nil && len(eventItems) == len(out.Events)
+	if eventsComplete {
+		out.EventsState = "Observed"
+		out.EventsComplete = true
+		out.EventsResourceVersion = eventsRV
+		out.ResourceVersions["events"] = eventsRV
+	} else {
+		out.EventsState = "Unknown"
+		if len(eventItems) > 0 {
+			out.EventsState = "Partial"
+		}
+		if eventsErr != nil {
+			out.EventsReasonCode = inventoryListReason(eventsErr)
+		} else {
+			out.EventsReasonCode = "EvidenceLimitExceeded"
+		}
+		if eventsRV != "" {
+			out.EventsResourceVersion = eventsRV
+			out.ResourceVersions["events"] = eventsRV
+		}
+		if c.Logger != nil {
+			c.Logger.WarnContext(ctx, "Kubernetes event observation incomplete", "reason", out.EventsReasonCode)
+		}
+	}
 	// The first list establishes one exact read timestamp for all remaining
 	// resource types. This prevents a report from combining safety evidence
 	// gathered at different points in a changing cluster.

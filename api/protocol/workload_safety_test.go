@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -77,5 +78,34 @@ func TestClusterWorkloadInventoryValidatesBoundedPodObservations(t *testing.T) {
 	invalid.PodObservations = make([]PodObservation, MaxWorkloadInventoryPodObservations+1)
 	if err := invalid.Validate(now); err == nil {
 		t.Fatal("oversized pod observation list accepted")
+	}
+}
+
+func TestClusterWorkloadInventoryValidatesBoundedKubernetesEvents(t *testing.T) {
+	now := time.Now().UTC()
+	first, last := now.Add(-time.Hour), now.Add(-time.Minute)
+	base := ClusterWorkloadInventory{
+		ObservedAt: now, State: "Observed", ResourceVersions: map[string]string{"events": "42"},
+		EventsState: "Observed", EventsComplete: true, EventsObservedAt: &now, EventsResourceVersion: "42",
+		Events:         []KubernetesEventObservation{{EventUID: "event-uid", Namespace: "apps", Name: "api.123", ResourceUID: "pod-uid", ResourceKind: "Pod", ResourceName: "api", Type: "Warning", Reason: "BackOff", Message: "container restart backoff", ReportingController: "kubelet", Count: 4, FirstObservedAt: &first, LastObservedAt: &last}},
+		StorageSystems: ClusterStorageSystems{RookCeph: StorageSystemEvidence{System: "rook-ceph", State: "NotInstalled"}, Longhorn: StorageSystemEvidence{System: "longhorn", State: "NotInstalled"}},
+	}
+	if err := base.Validate(now); err != nil {
+		t.Fatalf("valid bounded historical event was rejected: %v", err)
+	}
+	invalid := base
+	invalid.EventsResourceVersion = "stale"
+	if err := invalid.Validate(now); err == nil {
+		t.Fatal("event resource version not bound to snapshot was accepted")
+	}
+	invalid = base
+	invalid.Events = []KubernetesEventObservation{{EventUID: "event-uid", Name: "api.123", Message: strings.Repeat("x", MaxWorkloadInventoryEventMessageBytes+1)}}
+	if err := invalid.Validate(now); err == nil {
+		t.Fatal("oversized event message was accepted")
+	}
+	invalid = base
+	invalid.EventsState = "Unknown"
+	if err := invalid.Validate(now); err == nil {
+		t.Fatal("complete marker with unknown event state was accepted")
 	}
 }

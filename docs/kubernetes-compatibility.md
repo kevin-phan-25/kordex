@@ -44,8 +44,8 @@ provider execution qualification.
 The API response includes the Kubernetes RBAC permission profiles represented
 by the checked-in agent and operator Helm/Kustomize manifests:
 
-- `agent-inventory` is the read-only inventory profile: node facts, counts of
-  configured admission webhook/policy objects, CSI node drivers, storage
+- `agent-inventory` is the read-only inventory profile: node and pod facts,
+  bounded Kubernetes Event observations, counts of configured admission webhook/policy objects, CSI node drivers, storage
   provisioners, Pod Security labels on the agent namespace, and advisory CNI
   DaemonSet name hints in `kube-system`.
 

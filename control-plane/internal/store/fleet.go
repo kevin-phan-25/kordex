@@ -463,6 +463,10 @@ func (s *Store) AcceptReport(ctx context.Context, cluster, key, nonce string, v 
 	var capabilities any
 	var workloads any
 	var workloadsObserved any
+	var eventsState any
+	var eventsComplete any
+	var eventsObserved any
+	var eventsResourceVersion any
 	if v.ClusterCapabilities != nil {
 		data, marshalErr := json.Marshal(v.ClusterCapabilities)
 		if marshalErr != nil {
@@ -485,14 +489,24 @@ func (s *Store) AcceptReport(ctx context.Context, cluster, key, nonce string, v 
 		}
 		workloads = string(data)
 		workloadsObserved = v.WorkloadInventory.ObservedAt
+		if v.WorkloadInventory.EventsState != "" {
+			eventsState = v.WorkloadInventory.EventsState
+			eventsComplete = v.WorkloadInventory.EventsComplete
+			eventsObserved = v.WorkloadInventory.EventsObservedAt
+			eventsResourceVersion = v.WorkloadInventory.EventsResourceVersion
+		}
 	}
 	tag, err := tx.Exec(ctx, `UPDATE clusters SET snapshot_version=$2,observed_at=$3,last_heartbeat_at=now(),kubernetes_version=$4,
  maintenance_policy_catalog=coalesce($6::jsonb,maintenance_policy_catalog),
  maintenance_policy_catalog_observed_at=CASE WHEN $6::jsonb IS NULL THEN maintenance_policy_catalog_observed_at ELSE $7 END,
  cluster_capabilities=coalesce($8::jsonb,cluster_capabilities),
  workload_inventory=coalesce($9::jsonb,workload_inventory),
- workload_inventory_observed_at=CASE WHEN $9::jsonb IS NULL THEN workload_inventory_observed_at ELSE $10 END
- WHERE id=$1 AND cluster_uid=$5 AND snapshot_version<$2 AND (observed_at IS NULL OR observed_at<=$3)`, cluster, v.Version, v.ObservedAt, v.KubernetesVersion, v.ClusterUID, catalog, catalogObserved, capabilities, workloads, workloadsObserved)
+ workload_inventory_observed_at=CASE WHEN $9::jsonb IS NULL THEN workload_inventory_observed_at ELSE $10 END,
+ workload_events_state=coalesce($11,workload_events_state),
+ workload_events_complete=coalesce($12,workload_events_complete),
+ workload_events_observed_at=coalesce($13,workload_events_observed_at),
+ workload_events_resource_version=CASE WHEN $11 IS NULL THEN workload_events_resource_version ELSE $14 END
+ WHERE id=$1 AND cluster_uid=$5 AND snapshot_version<$2 AND (observed_at IS NULL OR observed_at<=$3)`, cluster, v.Version, v.ObservedAt, v.KubernetesVersion, v.ClusterUID, catalog, catalogObserved, capabilities, workloads, workloadsObserved, eventsState, eventsComplete, eventsObserved, eventsResourceVersion)
 	if err != nil {
 		return err
 	}
@@ -501,6 +515,38 @@ func (s *Store) AcceptReport(ctx context.Context, cluster, key, nonce string, v 
 	}
 	if v.WorkloadInventory != nil {
 		inventory := v.WorkloadInventory
+		if inventory.EventsObservedAt != nil && (inventory.EventsState == "Observed" || inventory.EventsState == "Partial") {
+			if len(inventory.Events) > 0 {
+				eventData, marshalErr := json.Marshal(inventory.Events)
+				if marshalErr != nil {
+					return marshalErr
+				}
+				_, err = tx.Exec(ctx, `INSERT INTO workload_event_observations (
+ organization_id,cluster_id,event_uid,namespace,event_name,resource_uid,resource_kind,resource_name,event_type,reason,message,reporting_controller,occurrence_count,first_observed_at,last_observed_at,last_reported_at
+ )
+ SELECT $1,$2,e->>'eventUid',coalesce(e->>'namespace',''),e->>'name',coalesce(e->>'resourceUid',''),coalesce(e->>'resourceKind',''),coalesce(e->>'resourceName',''),coalesce(e->>'type',''),coalesce(e->>'reason',''),coalesce(e->>'message',''),coalesce(e->>'reportingController',''),greatest(1,coalesce((e->>'count')::integer,1)),nullif(e->>'firstObservedAt','')::timestamptz,nullif(e->>'lastObservedAt','')::timestamptz,$4
+ FROM jsonb_array_elements($3::jsonb) e
+ WHERE nullif(e->>'eventUid','') IS NOT NULL AND nullif(e->>'name','') IS NOT NULL
+ ON CONFLICT (cluster_id,event_uid) DO UPDATE SET
+ organization_id=excluded.organization_id,namespace=excluded.namespace,event_name=excluded.event_name,resource_uid=excluded.resource_uid,resource_kind=excluded.resource_kind,resource_name=excluded.resource_name,event_type=excluded.event_type,reason=excluded.reason,
+ message=CASE WHEN excluded.last_reported_at>=workload_event_observations.last_reported_at THEN excluded.message ELSE workload_event_observations.message END,
+ reporting_controller=excluded.reporting_controller,occurrence_count=greatest(workload_event_observations.occurrence_count,excluded.occurrence_count),
+ first_observed_at=least(workload_event_observations.first_observed_at,excluded.first_observed_at),last_observed_at=greatest(workload_event_observations.last_observed_at,excluded.last_observed_at),
+ last_reported_at=greatest(workload_event_observations.last_reported_at,excluded.last_reported_at)
+ WHERE excluded.last_reported_at>=workload_event_observations.last_reported_at`, organizationID, cluster, eventData, *inventory.EventsObservedAt)
+				if err != nil {
+					return err
+				}
+			}
+			// Bound both age and per-cluster accumulation. Events are best-effort
+			// troubleshooting evidence, not security audit history.
+			if _, err = tx.Exec(ctx, `DELETE FROM workload_event_observations WHERE cluster_id=$1 AND (
+ last_reported_at<now()-interval '14 days' OR event_uid IN (
+  SELECT event_uid FROM workload_event_observations WHERE cluster_id=$1 ORDER BY last_observed_at DESC NULLS LAST,last_reported_at DESC,event_uid OFFSET 20000
+ ))`, cluster); err != nil {
+				return err
+			}
+		}
 		if inventory.PodObservationsComplete {
 			if _, err = tx.Exec(ctx, "DELETE FROM workload_pod_observations WHERE cluster_id=$1", cluster); err != nil {
 				return err

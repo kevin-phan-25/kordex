@@ -376,6 +376,8 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { border-color
 .workload-metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .workload-section { margin-bottom: 14px; }
 .workload-section .card-head .status { flex: none; }
+.workload-section-heading { display: flex; align-items: flex-start; justify-content: space-between; padding: 14px 16px 10px; border-bottom: 1px solid var(--border); }
+.event-message { max-width: 520px; white-space: normal; overflow-wrap: anywhere; }
 .workload-issue-categories { display: flex; flex-wrap: wrap; gap: 7px; padding: 12px 16px; }
 .workload-issue-categories .status { text-decoration: none; }
 .pod-evidence-details { margin-top: 4px; color: var(--text-secondary); font-size: 11px; }
