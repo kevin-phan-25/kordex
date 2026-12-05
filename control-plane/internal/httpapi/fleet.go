@@ -267,7 +267,10 @@ func (s *Server) fleetAdmin(w http.ResponseWriter, r *http.Request) {
 			offset = len(items)
 		}
 		end := min(offset+limit, len(items))
-		pageItems := append([]protocol.PodObservation(nil), items[offset:end]...)
+		// Keep the JSON collection shape stable for clusters whose agents have
+		// not reported pod-level observations yet. A nil slice would serialize
+		// as null and break clients that render an empty workload state.
+		pageItems := append([]protocol.PodObservation{}, items[offset:end]...)
 		state, complete := "Unknown", false
 		if inventory != nil {
 			state, complete = inventory.State, inventory.PodObservationsComplete

@@ -22,6 +22,15 @@ type workloadContractRepo struct {
 	FleetRepository
 }
 
+type emptyPodWorkloadRepo struct{ workloadContractRepo }
+
+func (emptyPodWorkloadRepo) ClusterWorkloadInventory(context.Context, string, string) (store.WorkloadInventorySnapshot, error) {
+	now := time.Now().UTC()
+	return store.WorkloadInventorySnapshot{Fresh: true, ObservedAt: &now, Inventory: &protocol.ClusterWorkloadInventory{
+		ObservedAt: now, State: "Observed", PodObservationsComplete: true,
+	}}, nil
+}
+
 func (workloadContractRepo) ClusterWorkloadInventory(context.Context, string, string) (store.WorkloadInventorySnapshot, error) {
 	now := time.Now().UTC()
 	return store.WorkloadInventorySnapshot{Fresh: true, ObservedAt: &now, Inventory: &protocol.ClusterWorkloadInventory{
@@ -96,6 +105,21 @@ func TestClusterPodObservationsPaginationAndContract(t *testing.T) {
 	w = request(h, http.MethodGet, "/v1/organizations/80bd80f9-f097-4474-86f4-b80986fd5423/clusters/fe1c481b-9400-4c84-9e96-42e004ba4c09/workloads/pods?limit=101", "", token)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("oversized pod page returned %d", w.Code)
+	}
+}
+
+func TestClusterPodObservationsEmptyPageUsesEmptyArray(t *testing.T) {
+	h := New(emptyPodWorkloadRepo{workloadContractRepo{fakeRepo: &fakeRepo{}}}, token, "Kordex", slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	w := request(h, http.MethodGet, "/v1/organizations/80bd80f9-f097-4474-86f4-b80986fd5423/clusters/fe1c481b-9400-4c84-9e96-42e004ba4c09/workloads/pods", "", token)
+	if w.Code != http.StatusOK {
+		t.Fatalf("empty pod observations returned %d: %s", w.Code, w.Body.String())
+	}
+	var data map[string]json.RawMessage
+	if err := json.Unmarshal(w.Body.Bytes(), &data); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(data["items"]); got != "[]" {
+		t.Fatalf("empty pod observations items = %s, want []", got)
 	}
 }
 
