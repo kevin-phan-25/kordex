@@ -70,14 +70,17 @@ the API now emits `items: []`, the dashboard defensively normalizes absent items
 and an HTTP contract regression test covers the response. The API test, dashboard
 typecheck/lint/unit suite/build, and authenticated browser check passed. Private
 owner-only evidence records local image IDs, archive checksums, browser result,
-and rollback container identities. The connected K3s spoke's Kordex agent
-Deployment is scaled to zero and no pod-level reports were present, so this is
-not live pod collection, unhealthy-workload classification, or lifecycle
-execution evidence. No real OOMKilled, CrashLoopBackOff, Pending, or image-pull
-workload was tested. Fleet-wide issue aggregation, normalized indexed storage,
-events, metrics, logs, alerts, onboarding, scale qualification, and lifecycle
-qualification remain incomplete. No UPG requirement is complete and no
-qualification status changes.
+and rollback container identities. The `kordex-spoke` Deployment is scaled to
+zero; a separate `kordex-current-agent` and operator Deployment are running
+with image digests distinct from the locally built candidate, and their source
+revision was not verified. No candidate pod-level report was present. The
+single-node local K3s cluster therefore does not demonstrate candidate agent
+collection or qualify worker maintenance. This is not live unhealthy-workload
+classification or lifecycle execution evidence. No real OOMKilled,
+CrashLoopBackOff, Pending, or image-pull workload was tested. Fleet-wide issue
+aggregation, normalized indexed storage, events, metrics, logs, alerts,
+onboarding, scale qualification, and lifecycle qualification remain incomplete.
+No UPG requirement is complete and no qualification status changes.
 
 Signed pod-report PostgreSQL/API integration — 2026-12-04 (same partial
 UPG-14/UPG-23): a disposable loopback-only PostgreSQL 17 container backed an
