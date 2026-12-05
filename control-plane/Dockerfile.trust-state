@@ -8,12 +8,14 @@ WORKDIR /src/control-plane
 RUN GOWORK=off go mod download
 COPY control-plane/ ./
 RUN GOWORK=off CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/kordex-trust-state ./cmd/kordex-trust-state \
-    && GOWORK=off CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/kordex-recovery-signer ./cmd/kordex-recovery-signer
+	&& GOWORK=off CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/kordex-recovery-signer ./cmd/kordex-recovery-signer \
+	&& GOWORK=off CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/kordex-recovery-witness ./cmd/kordex-recovery-witness
 
 FROM ${KORDEX_RUNTIME_BASE}
 LABEL org.opencontainers.image.title="Kordex M3 reference monotonic trust-state v2 service"
 COPY --from=build /out/kordex-trust-state /kordex-trust-state
 COPY --from=build /out/kordex-recovery-signer /kordex-recovery-signer
+COPY --from=build /out/kordex-recovery-witness /kordex-recovery-witness
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 USER 65532:65532
 EXPOSE 8443 8081

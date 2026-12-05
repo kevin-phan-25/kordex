@@ -50,6 +50,11 @@ spec:
                 configMapKeyRef:
                   name: kordex-hub-settings
                   key: productName
+            - name: KORDEX_EDITION
+              valueFrom:
+                configMapKeyRef:
+                  name: kordex-hub-settings
+                  key: edition
             - name: KORDEX_DASHBOARD_URL
               valueFrom:
                 configMapKeyRef:

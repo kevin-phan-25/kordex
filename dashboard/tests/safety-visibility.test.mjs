@@ -105,7 +105,7 @@ test('evaluatePolicyNodeExclusions classifies eligible, protected, and excluded 
   assert.ok(evals[2].excludedBy.some(r => r.includes('stateless')))
 })
 
-test('proxy allows GET memberships and GET cluster workloads while rejecting POST', () => {
+test('proxy allows organization-scoped GET workload inventory and pod observations while rejecting POST', () => {
   const org = '80bd80f9-f097-4474-86f4-b80986fd5423'
   const cluster = '90bd80f9-f097-4474-86f4-b80986fd5423'
   assert.equal(
@@ -116,7 +116,12 @@ test('proxy allows GET memberships and GET cluster workloads while rejecting POS
     scopedProxyTarget('https://hub.example', org, ['clusters', cluster, 'workloads'], 'GET', '').pathname,
     `/v1/organizations/${org}/clusters/${cluster}/workloads`,
   )
+  assert.equal(
+    scopedProxyTarget('https://hub.example', org, ['clusters', cluster, 'workloads', 'pods'], 'GET', '?limit=50').pathname,
+    `/v1/organizations/${org}/clusters/${cluster}/workloads/pods`,
+  )
   assert.throws(() => scopedProxyTarget('https://hub.example', org, ['clusters', cluster, 'workloads'], 'POST', ''))
+  assert.throws(() => scopedProxyTarget('https://hub.example', org, ['clusters', cluster, 'workloads', 'pods'], 'POST', ''))
 })
 
 test('effectivePermissionsForRole and explainBlockerCode cover key governance and safety codes', () => {

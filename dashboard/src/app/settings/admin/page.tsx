@@ -2,7 +2,7 @@ import {Shield} from 'lucide-react'
 import {AdminConsole} from '../../../components/admin-console'
 import {Shell} from '../../../components/shell'
 import {api} from '../../../lib/api'
-import {publicBrand,requireSession} from '../../../lib/auth'
+import {publicBrand,publicEdition,requireSession} from '../../../lib/auth'
 import type {ConcurrencyLimits} from '../../../lib/concurrency-policy'
 import {evaluatePolicyNodeExclusions} from '../../../lib/safety-visibility'
 import type {Audit,Campaign,Cluster,Fleet,InventoryNode,Membership,Page,PolicyCatalog,Role,Site} from '../../../lib/types'
@@ -46,7 +46,7 @@ export default async function AdminPage({searchParams}: {searchParams: Promise<{
   const exclusions = evaluatePolicyNodeExclusions(nodes.items, catalogMap)
 
   return <Shell
-    brand={publicBrand()}
+    brand={publicBrand()} edition={publicEdition()}
     identity={{name: session.name, email: session.email, role: session.role, subject: session.sub}}
     organization={session.organizationID}
     organizationName={session.organizationName}

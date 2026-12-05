@@ -22,10 +22,22 @@ type workloadContractRepo struct {
 	FleetRepository
 }
 
+type emptyPodWorkloadRepo struct{ workloadContractRepo }
+
+func (emptyPodWorkloadRepo) ClusterWorkloadInventory(context.Context, string, string) (store.WorkloadInventorySnapshot, error) {
+	now := time.Now().UTC()
+	return store.WorkloadInventorySnapshot{Fresh: true, ObservedAt: &now, Inventory: &protocol.ClusterWorkloadInventory{
+		ObservedAt: now, State: "Observed", PodObservationsComplete: true,
+	}}, nil
+}
+
 func (workloadContractRepo) ClusterWorkloadInventory(context.Context, string, string) (store.WorkloadInventorySnapshot, error) {
 	now := time.Now().UTC()
 	return store.WorkloadInventorySnapshot{Fresh: true, ObservedAt: &now, Inventory: &protocol.ClusterWorkloadInventory{
-		ObservedAt: now, State: "Observed", ResourceVersions: map[string]string{"pods": "123"},
+		ObservedAt: now, State: "Observed", ResourceVersions: map[string]string{"pods": "123"}, PodObservationsComplete: true,
+		PodObservations: []protocol.PodObservation{{UID: "pod-uid", Namespace: "apps", Name: "api-0", NodeName: "worker-1", Phase: "Running", Ready: false,
+			Containers: []protocol.PodContainerEvidence{{Name: "api", Kind: "container", State: "Waiting", WaitingReason: "CrashLoopBackOff", RestartCount: 6}},
+			Issues:     []protocol.PodIssueEvidence{{Code: "CrashLoopBackOff", Severity: "Critical", State: "Active"}}}},
 		Summary: protocol.WorkloadInventorySummary{},
 		StorageSystems: protocol.ClusterStorageSystems{
 			RookCeph: protocol.StorageSystemEvidence{System: "rook-ceph", State: "NotInstalled", Resources: []string{}, Pods: []string{}},
@@ -54,6 +66,60 @@ func TestClusterWorkloadInventoryContract(t *testing.T) {
 	}
 	if err = doc.Components.Schemas["WorkloadInventorySnapshot"].Value.VisitJSON(data); err != nil {
 		t.Fatalf("workload inventory response violates OpenAPI contract: %v", err)
+	}
+	response := data.(map[string]any)
+	inventory := response["inventory"].(map[string]any)
+	if _, exists := inventory["podObservations"]; exists {
+		t.Fatal("summary workload endpoint returned unpaginated pod details")
+	}
+}
+
+func TestClusterPodObservationsPaginationAndContract(t *testing.T) {
+	loader := openapi3.NewLoader()
+	doc, err := loader.LoadFromFile("../../../api/openapi/v1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := New(workloadContractRepo{fakeRepo: &fakeRepo{}}, token, "Kordex", slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	w := request(h, http.MethodGet, "/v1/organizations/80bd80f9-f097-4474-86f4-b80986fd5423/clusters/fe1c481b-9400-4c84-9e96-42e004ba4c09/workloads/pods?issue=CrashLoopBackOff&limit=10", "", token)
+	if w.Code != http.StatusOK {
+		t.Fatalf("pod observations returned %d: %s", w.Code, w.Body.String())
+	}
+	var data any
+	if err = json.Unmarshal(w.Body.Bytes(), &data); err != nil {
+		t.Fatal(err)
+	}
+	if err = doc.Components.Schemas["PodObservationsPage"].Value.VisitJSON(data); err != nil {
+		t.Fatalf("pod observation response violates OpenAPI contract: %v", err)
+	}
+	var page struct {
+		Total int                       `json:"total"`
+		Items []protocol.PodObservation `json:"items"`
+	}
+	if err = json.Unmarshal(w.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	if page.Total != 1 || len(page.Items) != 1 || page.Items[0].UID != "pod-uid" {
+		t.Fatalf("pod filters/pagination did not return expected current pod: %+v", page)
+	}
+	w = request(h, http.MethodGet, "/v1/organizations/80bd80f9-f097-4474-86f4-b80986fd5423/clusters/fe1c481b-9400-4c84-9e96-42e004ba4c09/workloads/pods?limit=101", "", token)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("oversized pod page returned %d", w.Code)
+	}
+}
+
+func TestClusterPodObservationsEmptyPageUsesEmptyArray(t *testing.T) {
+	h := New(emptyPodWorkloadRepo{workloadContractRepo{fakeRepo: &fakeRepo{}}}, token, "Kordex", slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	w := request(h, http.MethodGet, "/v1/organizations/80bd80f9-f097-4474-86f4-b80986fd5423/clusters/fe1c481b-9400-4c84-9e96-42e004ba4c09/workloads/pods", "", token)
+	if w.Code != http.StatusOK {
+		t.Fatalf("empty pod observations returned %d: %s", w.Code, w.Body.String())
+	}
+	var data map[string]json.RawMessage
+	if err := json.Unmarshal(w.Body.Bytes(), &data); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(data["items"]); got != "[]" {
+		t.Fatalf("empty pod observations items = %s, want []", got)
 	}
 }
 

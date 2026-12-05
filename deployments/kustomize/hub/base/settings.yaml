@@ -5,6 +5,7 @@ metadata:
   namespace: kordex-management
 data:
   productName: Kordex
+  edition: Community
   oidcIssuer: https://REPLACE_WITH_INTERNAL_OIDC_ISSUER
   oidcAudience: REPLACE_WITH_OIDC_CLIENT_ID
   oidcClientID: REPLACE_WITH_OIDC_CLIENT_ID

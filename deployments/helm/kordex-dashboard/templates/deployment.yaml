@@ -43,6 +43,7 @@ spec:
           env:
             - {name: NODE_ENV, value: production}
             - {name: KORDEX_PRODUCT_NAME, value: {{ .Values.productName | quote }}}
+            - {name: KORDEX_EDITION, value: {{ .Values.edition | default "Community" | quote }}}
             - {name: KORDEX_DASHBOARD_URL, value: {{ required "dashboardURL must be set" .Values.dashboardURL | quote }}}
             - {name: KORDEX_API_URL, value: {{ required "apiURL must be set" .Values.apiURL | quote }}}
             - {name: KORDEX_OIDC_ISSUER, value: {{ required "oidc.issuer must be set" .Values.oidc.issuer | quote }}}

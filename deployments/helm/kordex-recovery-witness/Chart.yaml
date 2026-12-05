@@ -1,0 +1,6 @@
+apiVersion: v2
+name: kordex-recovery-witness
+description: Kordex durable recovery checkpoint witness service
+type: application
+version: 0.1.0
+appVersion: "development"

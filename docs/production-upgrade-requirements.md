@@ -4,6 +4,210 @@ This document tracks the production bar requested for Kordex as an infrastructur
 
 ## Qualification status — authoritative record
 
+Current-source recovery-witness service and isolated runtime check — 2026-12-04
+(partial UPG-12/UPG-18): the recovery-witness protocol now has a standalone
+PostgreSQL-backed HTTPS service in the current development branch, plus Helm
+and Kustomize deployment definitions. It verifies the root-signed witness
+binding at startup, pins the authority and witness keys, requires verified
+mTLS clients from an exact allowlist, restricts namespaces, validates signed
+canonical requests and events, serializes compare-and-swap updates, records
+consumed request IDs, verifies the complete event history on access, and
+protects event and request rows from ordinary update/delete operations. Its
+first SQL migration is embedded and checksum-recorded; changed or unknown
+migration history causes startup to fail closed.
+
+The development binary and trust/replay image candidates were built from
+source revision `01a856527bf9906cac859eea5a81c01d80590978`, based on public
+main `cf510e766e5a09d893aebc2436c6a23ba434d9da`. The witness is running as a
+loopback-only user service against the existing dedicated development witness
+PostgreSQL container. A real mTLS `truststate.WitnessClient` appended and read signed
+checkpoints at sequences 0 and 1 across a witness-process restart, then at
+sequence 2 after restarting the PostgreSQL container. The exact integration
+test `TestPostgresWitnessHTTPProtocol` also passed under `-race` against that
+PostgreSQL service after restart. The runtime uses disposable development
+root, authority, witness, and TLS identities; its signed checkpoint events
+are synthetic test data. The live service and checksummed responses are
+preserved under the owner-controlled engineering state directory.
+
+An additional isolated current-source development profile — 2026-12-04
+(partial UPG-12/UPG-18): current-source trust-state, recovery-signer, and
+recovery-witness binaries were built from `01a856527bf9906cac859eea5a81c01d80590978`
+and run as loopback-only user services against three fresh databases on three
+separate PostgreSQL clusters. Root-signed development bindings pinned the
+authority PostgreSQL system identifier, authority and witness keys, endpoint,
+customer, namespace, and validity. Trust-state, signer, and witness readiness
+all passed with mTLS enabled. The existing Python transport performed a live
+mTLS read; a disposable development-root-signed compare-and-swap committed
+generations 1 and 2; the signed receipts were checked with the trust-state
+attestor key; and a fresh read returned the same sequence and configuration
+digest after restarting all three services and after restarting the witness
+PostgreSQL container. The restarted witness database was backed up with
+`pg_dump -Fc` and its archive catalog was verified with `pg_restore --list`.
+The evidence is checksummed under
+`execution/evidence/trust-stack-current-source-20261204/`.
+
+These API writes use deliberately minimal development-only configuration
+documents: they verify the backend protocol and recovery path, not the complete
+customer trust-document validation flow or customer release authorization.
+The trust-state namespace and all three PostgreSQL clusters still share one
+host and administrator; neither database separation nor the development root
+establishes independent rollback protection or production trust. The services
+are not connected to the persistent Kordex hub. Current-source replay-registry
+images are built, but a replay-registry service is not deployed in this profile.
+No historical audit data was touched. UPG-12 and UPG-18 remain incomplete.
+
+Replay-registry shared-witness compatibility and live local runtime — 2026-12-04
+(partial UPG-12/UPG-18): a separately isolated current-source replay-registry
+and `kordex-recovery-witness` profile exposed a protocol integration defect:
+the shared witness validated only trust-state recovery events, while the replay
+registry sent its distinct signed checkpoint event through the same witness
+protocol. The witness now accepts the two explicitly versioned canonical event
+formats, checks the authority signature and payload digest, enforces event to
+checkpoint identity binding, validates replay genesis and operation structure,
+and rejects unknown event protocols. Its durable history verifier uses the
+same checks. A regression test covers a signed replay event and rejection of
+an unknown signed format.
+
+`go test ./...`, `go test -race ./internal/truststate ./internal/recoverywitness
+./internal/replayregistry`, and `go vet ./...` passed. The current working-tree
+recovery-witness and replay-registry binaries were then run as loopback-only
+services with mTLS, bearer authentication for the registry, separate
+PostgreSQL 17 clusters, a root-signed development witness binding, and distinct
+registry, checkpoint-authority, and witness keys. The replay-registry
+conformance harness passed all nine checks, including 12-way concurrent
+reservation and acceptance, process restart durability, lost acknowledgements,
+idempotent retry, and modified evidence rejection. It passed in a fresh
+conformance namespace after a cold stop/start of the witness PostgreSQL
+container. Both final database archives passed `pg_restore --list`; the two
+database system identifiers differ. Runtime binary digests, conformance
+results, database archive digests, and sanitized readiness evidence are stored
+under the owner-only `execution/evidence/replay-witness-runtime-20261204/`.
+
+This is isolated local development evidence only. The root, private keys, both
+PostgreSQL clusters, and services remain under one workstation administrator;
+the witness is not independently operated, the profile is not connected to the
+persistent hub, and these runs do not establish non-rollback protection or
+formal qualification. The conformance result intentionally reports
+`qualificationAccepted: false`. No historical audit data or K3s resources
+were changed. UPG-12 and UPG-18 remain incomplete.
+
+This does not connect the witness to the persistent local hub's trust-state,
+recovery-signer, or replay-registry processes. The witness, key material, and
+database remain under the same local owner and host administration; PostgreSQL
+restore and host rollback can therefore restore the witness too. The runtime
+is not independently administered, production trust, non-rollback evidence,
+or qualification. The Helm chart passed `helm lint`, and the Kustomize
+trust-state-plus-witness composition rendered with the local Kubernetes
+Kustomize renderer. No fresh Kubernetes installation of this component was
+performed. UPG-12 and UPG-18 remain incomplete; historical audit records
+remain unmodified and unverified from event 11.
+
+The local disposable `make dev-check` now starts the compiled
+`kordex-recovery-witness` process for the replay-registry PostgreSQL E2E when
+the separate witness database is provided. That run uses the real root-signed
+binding, authority key, mTLS identity, namespace allowlist, and durable witness
+store rather than the in-process witness fixture. On 2026-12-04 both the
+trust-state and replay-registry PostgreSQL E2E suites passed; diagnostics are
+preserved in the owner-only dev-trust log
+`~/.local/state/kordex/dev-trust/diagnostics/dev-check-20261204T235241Z-544e05382b39b680.log`.
+The replay conformance restart hook stopped and relaunched both the real
+registry and witness processes; the subsequent signed history read succeeded
+from the separate witness PostgreSQL database. The disposable databases were
+removed after success. This closes the test gap for the replay-registry/shared-
+witness wire integration and witness-process restart, but remains single-host
+development verification; it does not connect the witness to the persistent
+hub or qualify rollback protection, recovery authority independence, or K3s
+execution. UPG-12 and UPG-18 remain incomplete.
+
+Dashboard navigation, fleet attention, and workload safety visibility —
+2026-12-04 (partial UPG-13/UPG-14/UPG-23): an isolated candidate branch groups
+the existing operational routes into Overview, Clusters, Nodes, Workloads,
+Maintenance, Activity, and Settings; reduces the overview to five live summary
+cards with links to existing cluster, node, and recovery views; and adds a
+cluster-scoped Workloads page backed by the authenticated workload snapshot
+API. The page reports only the API's existing controller, PDB, storage, PVC,
+node-placement, and safety-blocker fields, and marks stale or incomplete
+evidence as unknown/partial. It states that local operator checks remain the
+maintenance authority. Dashboard typecheck, lint, package tests (72 passed),
+production build, and `git diff --check` passed in the isolated worktree.
+This is not yet deployed or browser-verified against the running hub. The
+current agent protocol does not expose individual pod/container states,
+Kubernetes events, logs, or resource metrics; OOMKilled, CrashLoopBackOff,
+Pending, image-pull diagnostics, alerts, global search, and the guided
+enrollment workflow remain unimplemented. No UPG requirement is complete and
+no lifecycle qualification status changes.
+
+Bounded pod status observations — 2026-12-04 (partial UPG-13/UPG-14/UPG-23):
+the existing agent workload collector now reports pod identity (including UID),
+owner, node, phase/readiness, conditions, container/init/ephemeral states,
+restart counts, image references and observed image IDs, resource requests and
+limits, and current/previous termination evidence. The collector does not read
+Secrets, environment values, volume contents, logs, or events. A bounded issue
+classifier distinguishes current CrashLoopBackOff, image-pull and container
+waiting reasons, unschedulable pods, non-ready pods, prolonged Pending pods
+(after a two-minute grace), stuck termination, and historical versus active
+OOMKilled evidence; exit code 137 alone is not treated as OOMKilled. Excessive
+restart counts are active only while waiting or with a termination in the last
+30 minutes; otherwise they are historical. Pod, container, condition, report
+limits, and a 768 KiB pod-observation wire budget
+make truncation explicit. The signed
+agent report carries these observations through the existing PostgreSQL-backed
+workload snapshot. An organization-authorized, read-only HTTP endpoint provides
+bounded filtering and pagination, and the Workloads page now defaults to active
+issues with separate all-pods and historical-issue views. API contract, filter,
+agent classifier, paginated collection, dashboard typecheck/lint/tests/build,
+and `git diff --check` passed in an isolated candidate worktree. This endpoint
+filters an existing bounded JSONB snapshot (at most 2,000 pod observations); it
+does not yet provide normalized indexed workload storage or fleet-wide scale
+qualification. Kubernetes event reasons such as probe, mount, quota, or detailed
+scheduler messages, workload-controller health aggregation, metrics, log
+access, multi-cluster issue aggregation, alerts, and detailed per-pod events
+remain incomplete. No live candidate deployment, real unhealthy workload test,
+browser verification, or lifecycle qualification was performed; the persistent
+hub and existing cluster registration were not changed. This remains partial
+evidence only and changes no qualification status.
+
+Local candidate deployment and authenticated Workloads-page verification —
+2026-12-05 (partial UPG-13/UPG-14/UPG-23): the persistent local development
+hub's API and dashboard were upgraded in place to candidate source
+`b7a9119c0fdf6e0e28807c2a83924d3a15a5d326`; their predecessor containers were
+retained for rollback. Both candidate containers passed readiness checks. The
+remaining hub services were not upgraded in this step: scheduler and agent
+relay still run the earlier `cf510e7` image, while PostgreSQL and Keycloak
+remain the existing persistent instances. An actual browser completed Keycloak
+OIDC login, received a Secure and HttpOnly session cookie, and opened the
+authenticated `/workloads` route against the live API. The page showed the
+organization and the cluster's workload-safety summary, returned an empty pod
+page as an array, and clearly marked pod-level observations incomplete; it
+reported zero matching pod issues without implying that workloads were healthy.
+This route exposed a null-to-array contract defect in the preceding candidate;
+the API now emits `items: []`, the dashboard defensively normalizes absent items,
+and an HTTP contract regression test covers the response. The API test, dashboard
+typecheck/lint/unit suite/build, and authenticated browser check passed. Private
+owner-only evidence records local image IDs, archive checksums, browser result,
+and rollback container identities. The `kordex-spoke` Deployment is scaled to
+zero; a separate `kordex-current-agent` and operator Deployment are running
+with image digests distinct from the locally built candidate, and their source
+revision was not verified. No candidate pod-level report was present. The
+single-node local K3s cluster therefore does not demonstrate candidate agent
+collection or qualify worker maintenance. This is not live unhealthy-workload
+classification or lifecycle execution evidence. No real OOMKilled,
+CrashLoopBackOff, Pending, or image-pull workload was tested. Fleet-wide issue
+aggregation, normalized indexed storage, events, metrics, logs, alerts,
+onboarding, scale qualification, and lifecycle qualification remain incomplete.
+No UPG requirement is complete and no qualification status changes.
+
+Signed pod-report PostgreSQL/API integration — 2026-12-04 (same partial
+UPG-14/UPG-23): a disposable loopback-only PostgreSQL 17 container backed an
+integration test that registered a cluster, enrolled an Ed25519 agent identity,
+accepted a protocol-signed workload report through the real agent HTTP route,
+read the persisted JSONB observations through the organization-authorized
+paginated pod endpoint, and confirmed an unassigned tenant received HTTP 403.
+The integration test passed. Its pod states are synthetic fixtures; it proves
+signature verification, report validation, PostgreSQL persistence, query
+projection, and tenant authorization, not Kubernetes collection on a live
+cluster or dashboard browser rendering. The disposable database was removed.
+
 Application-level restore and audit-integrity disclosure — 2026-12-04
 (partial UPG-18): a private pre-deployment PostgreSQL backup was restored into
 an isolated database, then migrations 015–017 were applied by current source

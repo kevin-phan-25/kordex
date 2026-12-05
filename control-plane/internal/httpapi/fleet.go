@@ -6,6 +6,10 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -41,7 +45,7 @@ type MembershipListRepository interface {
 }
 
 func (s *Server) registerFleetRoutes(mux *http.ServeMux) {
-	for _, route := range []string{"GET /v1/organizations/{organizationID}/fleets", "POST /v1/organizations/{organizationID}/fleets", "GET /v1/organizations/{organizationID}/clusters", "POST /v1/organizations/{organizationID}/clusters", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/revoke", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/nodes", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-policies", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads", "GET /v1/organizations/{organizationID}/memberships", "PUT /v1/organizations/{organizationID}/memberships"} {
+	for _, route := range []string{"GET /v1/organizations/{organizationID}/fleets", "POST /v1/organizations/{organizationID}/fleets", "GET /v1/organizations/{organizationID}/clusters", "POST /v1/organizations/{organizationID}/clusters", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/revoke", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/nodes", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-policies", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads/pods", "GET /v1/organizations/{organizationID}/memberships", "PUT /v1/organizations/{organizationID}/memberships"} {
 		mux.Handle(route, s.auth(http.HandlerFunc(s.fleetAdmin)))
 	}
 	for _, method := range []string{"GET", "POST"} {
@@ -223,8 +227,134 @@ func (s *Server) fleetAdmin(w http.ResponseWriter, r *http.Request) {
 			s.failure(w, r, err)
 			return
 		}
+		// Keep the existing summary/safety endpoint compact. Individual pod
+		// details are served through the paginated read-only endpoint below.
+		if snapshot.Inventory != nil {
+			inventorySummary := *snapshot.Inventory
+			inventorySummary.PodObservations = nil
+			snapshot.Inventory = &inventorySummary
+		}
 		write(w, 200, snapshot)
+	case "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads/pods":
+		wlRepo, ok := s.repo.(WorkloadInventoryRepository)
+		if !ok {
+			problem(w, 503, "inventory_unavailable")
+			return
+		}
+		snapshot, err := wlRepo.ClusterWorkloadInventory(r.Context(), org, cluster)
+		if err != nil {
+			s.failure(w, r, err)
+			return
+		}
+		limit, offset, ok := podPage(w, r)
+		if !ok {
+			return
+		}
+		search, namespace, issue, issueState := r.URL.Query().Get("search"), r.URL.Query().Get("namespace"), r.URL.Query().Get("issue"), r.URL.Query().Get("issueState")
+		if issueState == "" {
+			issueState = "Active"
+		}
+		if len(search) > 128 || len(namespace) > 253 || len(issue) > 64 || !slices.Contains([]string{"Active", "Historical", "All"}, issueState) || !utf8.ValidString(search+namespace+issue) {
+			problem(w, 400, "invalid_workload_filter")
+			return
+		}
+		var inventory *protocol.ClusterWorkloadInventory
+		if snapshot.Inventory != nil {
+			inventory = snapshot.Inventory
+		}
+		items, issueCounts, total := filterPodObservations(inventory, search, namespace, issue, issueState)
+		if offset > len(items) {
+			offset = len(items)
+		}
+		end := min(offset+limit, len(items))
+		// Keep the JSON collection shape stable for clusters whose agents have
+		// not reported pod-level observations yet. A nil slice would serialize
+		// as null and break clients that render an empty workload state.
+		pageItems := append([]protocol.PodObservation{}, items[offset:end]...)
+		state, complete := "Unknown", false
+		if inventory != nil {
+			state, complete = inventory.State, inventory.PodObservationsComplete
+		}
+		write(w, 200, map[string]any{
+			"observedAt": snapshot.ObservedAt, "fresh": snapshot.Fresh, "state": state,
+			"complete": complete, "total": total, "issueCounts": issueCounts,
+			"items": pageItems, "limit": limit, "offset": offset,
+		})
 	}
+}
+
+func podPage(w http.ResponseWriter, r *http.Request) (int, int, bool) {
+	limit, offset := 50, 0
+	for key, values := range r.URL.Query() {
+		if !slices.Contains([]string{"limit", "offset", "search", "namespace", "issue", "issueState"}, key) || len(values) != 1 {
+			problem(w, 400, "invalid_workload_filter")
+			return 0, 0, false
+		}
+		if key != "limit" && key != "offset" {
+			continue
+		}
+		n, err := strconv.Atoi(values[0])
+		if err != nil {
+			problem(w, 400, "invalid_pagination")
+			return 0, 0, false
+		}
+		if key == "limit" {
+			limit = n
+		} else {
+			offset = n
+		}
+	}
+	if limit < 1 || limit > 100 || offset < 0 || offset > protocol.MaxWorkloadInventoryPodObservations {
+		problem(w, 400, "invalid_pagination")
+		return 0, 0, false
+	}
+	return limit, offset, true
+}
+
+func filterPodObservations(inventory *protocol.ClusterWorkloadInventory, search, namespace, issue, issueState string) ([]protocol.PodObservation, map[string]int, int) {
+	issueCounts := map[string]int{}
+	if inventory == nil {
+		return []protocol.PodObservation{}, issueCounts, 0
+	}
+	search, namespace, issue = strings.ToLower(strings.TrimSpace(search)), strings.ToLower(strings.TrimSpace(namespace)), strings.ToLower(strings.TrimSpace(issue))
+	if issueState == "" {
+		issueState = "Active"
+	}
+	filtered := make([]protocol.PodObservation, 0, len(inventory.PodObservations))
+	for _, pod := range inventory.PodObservations {
+		matches := true
+		if namespace != "" && !strings.Contains(strings.ToLower(pod.Namespace), namespace) {
+			matches = false
+		}
+		if search != "" && !strings.Contains(strings.ToLower(strings.Join([]string{pod.Name, pod.Namespace, pod.NodeName, pod.OwnerKind, pod.OwnerName}, " ")), search) {
+			matches = false
+		}
+		if !matches {
+			continue
+		}
+		podIssueMatch := issue == "" && issueState == "All"
+		for _, podIssue := range pod.Issues {
+			if podIssue.State == "Active" {
+				issueCounts[podIssue.Code]++
+			}
+			if (issue == "" || strings.EqualFold(podIssue.Code, issue)) && (issueState == "All" || podIssue.State == issueState) {
+				podIssueMatch = true
+			}
+		}
+		if matches && podIssueMatch {
+			filtered = append(filtered, pod)
+		}
+	}
+	sort.Slice(filtered, func(i, j int) bool {
+		if filtered[i].Namespace != filtered[j].Namespace {
+			return filtered[i].Namespace < filtered[j].Namespace
+		}
+		if filtered[i].Name != filtered[j].Name {
+			return filtered[i].Name < filtered[j].Name
+		}
+		return filtered[i].UID < filtered[j].UID
+	})
+	return filtered, issueCounts, len(filtered)
 }
 func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
 	repo, ok := s.fleetRepo(w)

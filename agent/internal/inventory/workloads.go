@@ -149,6 +149,12 @@ func (c Collector) collectWorkloadInventory(ctx context.Context, rawNodes []core
 			rsToDeploy[rs.Namespace+"/"+rs.Name] = owner.Name
 		}
 	}
+	var podObservationsComplete bool
+	out.PodObservations, podObservationsComplete = collectPodObservations(pods, rsToDeploy, time.Now().UTC())
+	out.PodObservationsComplete = podsErr == nil && podObservationsComplete
+	if !podObservationsComplete {
+		markRead("podObservationEvidence", errInventoryItemLimit)
+	}
 	degradedDeployNames := []string{}
 	deployHealthyMap := map[string]bool{}
 	for i := range deployItems {

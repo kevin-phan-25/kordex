@@ -1,6 +1,6 @@
 import {Shell} from '../../components/shell'
 import {api} from '../../lib/api'
-import {publicBrand, requireSession} from '../../lib/auth'
+import {publicBrand, publicEdition, requireSession} from '../../lib/auth'
 
 type Driver = {
   name: string; version: string; kind: string; mechanism: string; offline: string
@@ -38,7 +38,7 @@ export default async function CompatibilityPage() {
     api<{items: KubernetesDistribution[]; permissionProfiles: PermissionProfile[]}>(session, '/kubernetes-compatibility'),
   ])
 
-  return <Shell brand={publicBrand()} identity={{name: session.name, email: session.email, role: session.role, subject: session.sub}}
+  return <Shell brand={publicBrand()} edition={publicEdition()} identity={{name: session.name, email: session.email, role: session.role, subject: session.sub}}
     organization={session.organizationID} organizationName={session.organizationName}>
     <h1 className="page-title">Compatibility registry</h1>
     <p className="page-subtitle">A listed integration is not qualified by its presence in this registry. Empty version, operating system, and architecture fields mean no combination has passed Kordex qualification.</p>

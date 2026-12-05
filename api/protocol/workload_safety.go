@@ -7,14 +7,19 @@ import (
 )
 
 const (
-	MaxWorkloadInventoryWorkloads        = 512
-	MaxWorkloadInventoryPDBs             = 256
-	MaxWorkloadInventoryPVs              = 256
-	MaxWorkloadInventoryPVCs             = 512
-	MaxWorkloadInventoryNodePods         = 256
-	MaxWorkloadInventoryBlockers         = 128
-	MaxWorkloadInventoryResourceVersions = 12
-	MaxWorkloadInventoryStorageItems     = 256
+	MaxWorkloadInventoryWorkloads           = 512
+	MaxWorkloadInventoryPDBs                = 256
+	MaxWorkloadInventoryPVs                 = 256
+	MaxWorkloadInventoryPVCs                = 512
+	MaxWorkloadInventoryNodePods            = 256
+	MaxWorkloadInventoryBlockers            = 128
+	MaxWorkloadInventoryResourceVersions    = 12
+	MaxWorkloadInventoryStorageItems        = 256
+	MaxWorkloadInventoryPodObservations     = 2000
+	MaxWorkloadInventoryPodContainers       = 8192
+	MaxWorkloadInventoryPodObservationBytes = 768 << 10
+	MaxPodContainerEvidence                 = 64
+	MaxPodIssueEvidence                     = 16
 )
 
 // ClusterWorkloadInventory carries bounded, agent-observed read-only workload,
@@ -22,17 +27,73 @@ const (
 // for operators and administrators; the local operator always re-evaluates live
 // Kubernetes API state before any cluster mutation.
 type ClusterWorkloadInventory struct {
-	ObservedAt             time.Time                       `json:"observedAt"`
-	State                  string                          `json:"state"` // Observed | Partial | Unknown
-	ReasonCode             string                          `json:"reasonCode,omitempty"`
-	ResourceVersions       map[string]string               `json:"resourceVersions,omitempty"`
-	Summary                WorkloadInventorySummary        `json:"summary"`
-	StorageSystems         ClusterStorageSystems           `json:"storageSystems"`
-	Workloads              []WorkloadControllerEvidence    `json:"workloads"`
-	PodDisruptionBudgets   []PDBEvidence                   `json:"podDisruptionBudgets"`
-	PersistentVolumes      []PersistentVolumeEvidence      `json:"persistentVolumes"`
-	PersistentVolumeClaims []PersistentVolumeClaimEvidence `json:"persistentVolumeClaims"`
-	Nodes                  []NodeSafetyEvidence            `json:"nodes"`
+	ObservedAt              time.Time                       `json:"observedAt"`
+	State                   string                          `json:"state"` // Observed | Partial | Unknown
+	ReasonCode              string                          `json:"reasonCode,omitempty"`
+	ResourceVersions        map[string]string               `json:"resourceVersions,omitempty"`
+	Summary                 WorkloadInventorySummary        `json:"summary"`
+	PodObservationsComplete bool                            `json:"podObservationsComplete,omitempty"`
+	PodObservations         []PodObservation                `json:"podObservations,omitempty"`
+	StorageSystems          ClusterStorageSystems           `json:"storageSystems"`
+	Workloads               []WorkloadControllerEvidence    `json:"workloads"`
+	PodDisruptionBudgets    []PDBEvidence                   `json:"podDisruptionBudgets"`
+	PersistentVolumes       []PersistentVolumeEvidence      `json:"persistentVolumes"`
+	PersistentVolumeClaims  []PersistentVolumeClaimEvidence `json:"persistentVolumeClaims"`
+	Nodes                   []NodeSafetyEvidence            `json:"nodes"`
+}
+
+// PodObservation contains bounded status and scheduling evidence from the
+// Kubernetes API. It intentionally excludes Secrets, env values, volume data,
+// and logs. It is inventory, never a substitute for local live safety checks.
+type PodObservation struct {
+	UID           string                 `json:"uid"`
+	Namespace     string                 `json:"namespace"`
+	Name          string                 `json:"name"`
+	OwnerKind     string                 `json:"ownerKind,omitempty"`
+	OwnerName     string                 `json:"ownerName,omitempty"`
+	NodeName      string                 `json:"nodeName,omitempty"`
+	Phase         string                 `json:"phase"`
+	Ready         bool                   `json:"ready"`
+	CreatedAt     *time.Time             `json:"createdAt,omitempty"`
+	DeletionAt    *time.Time             `json:"deletionAt,omitempty"`
+	QoSClass      string                 `json:"qosClass,omitempty"`
+	PriorityClass string                 `json:"priorityClass,omitempty"`
+	Conditions    []PodConditionEvidence `json:"conditions,omitempty"`
+	Containers    []PodContainerEvidence `json:"containers"`
+	Issues        []PodIssueEvidence     `json:"issues"`
+}
+
+type PodConditionEvidence struct {
+	Type               string     `json:"type"`
+	Status             string     `json:"status"`
+	Reason             string     `json:"reason,omitempty"`
+	LastTransitionTime *time.Time `json:"lastTransitionTime,omitempty"`
+}
+
+type PodContainerEvidence struct {
+	Name                  string            `json:"name"`
+	Kind                  string            `json:"kind"` // init | container | ephemeral
+	Image                 string            `json:"image,omitempty"`
+	ImageID               string            `json:"imageId,omitempty"`
+	Ready                 bool              `json:"ready"`
+	RestartCount          int32             `json:"restartCount"`
+	State                 string            `json:"state"` // Waiting | Running | Terminated | Unknown
+	WaitingReason         string            `json:"waitingReason,omitempty"`
+	TerminationReason     string            `json:"terminationReason,omitempty"`
+	ExitCode              *int32            `json:"exitCode,omitempty"`
+	StartedAt             *time.Time        `json:"startedAt,omitempty"`
+	FinishedAt            *time.Time        `json:"finishedAt,omitempty"`
+	LastTerminationReason string            `json:"lastTerminationReason,omitempty"`
+	LastExitCode          *int32            `json:"lastExitCode,omitempty"`
+	LastFinishedAt        *time.Time        `json:"lastFinishedAt,omitempty"`
+	Requests              map[string]string `json:"requests,omitempty"`
+	Limits                map[string]string `json:"limits,omitempty"`
+}
+
+type PodIssueEvidence struct {
+	Code     string `json:"code"`
+	Severity string `json:"severity"` // Info | Warning | Critical
+	State    string `json:"state"`    // Active | Historical
 }
 
 type WorkloadInventorySummary struct {
@@ -179,11 +240,59 @@ func (w ClusterWorkloadInventory) Validate(now time.Time) error {
 		return fmt.Errorf("invalid workload inventory state")
 	}
 	if len(w.Workloads) > MaxWorkloadInventoryWorkloads ||
+		len(w.PodObservations) > MaxWorkloadInventoryPodObservations ||
 		len(w.PodDisruptionBudgets) > MaxWorkloadInventoryPDBs ||
 		len(w.PersistentVolumes) > MaxWorkloadInventoryPVs ||
 		len(w.PersistentVolumeClaims) > MaxWorkloadInventoryPVCs ||
 		len(w.Nodes) > MaxNodes {
 		return fmt.Errorf("workload inventory exceeds supported bounds")
+	}
+	if _, hasPodVersion := w.ResourceVersions["pods"]; w.PodObservationsComplete && !hasPodVersion {
+		return fmt.Errorf("complete pod observations require a pod resource version")
+	}
+	containerCount := 0
+	for _, pod := range w.PodObservations {
+		if !validEvidenceText(pod.UID, 128) || !validEvidenceText(pod.Namespace, 253) || !validEvidenceText(pod.Name, 253) ||
+			!validOptionalEvidenceText(pod.OwnerKind, 128) || !validOptionalEvidenceText(pod.OwnerName, 253) ||
+			!validOptionalEvidenceText(pod.NodeName, 253) || !slices.Contains([]string{"", "Pending", "Running", "Succeeded", "Failed", "Unknown"}, pod.Phase) ||
+			!slices.Contains([]string{"", "Guaranteed", "Burstable", "BestEffort"}, pod.QoSClass) ||
+			len(pod.Containers) > MaxPodContainerEvidence || len(pod.Issues) > MaxPodIssueEvidence || len(pod.Conditions) > 32 {
+			return fmt.Errorf("invalid pod observation")
+		}
+		containerCount += len(pod.Containers)
+		for _, container := range pod.Containers {
+			if !validEvidenceText(container.Name, 253) || !slices.Contains([]string{"init", "container", "ephemeral"}, container.Kind) ||
+				!validOptionalEvidenceText(container.Image, 1024) || !validOptionalEvidenceText(container.ImageID, 2048) ||
+				!slices.Contains([]string{"Waiting", "Running", "Terminated", "Unknown"}, container.State) ||
+				!validOptionalEvidenceText(container.WaitingReason, 128) || !validOptionalEvidenceText(container.TerminationReason, 128) ||
+				!validOptionalEvidenceText(container.LastTerminationReason, 128) || len(container.Requests) > 64 || len(container.Limits) > 64 {
+				return fmt.Errorf("invalid pod container observation")
+			}
+			for name, quantity := range container.Requests {
+				if !validEvidenceText(name, 128) || !validEvidenceText(quantity, 128) {
+					return fmt.Errorf("invalid pod resource request evidence")
+				}
+			}
+			for name, quantity := range container.Limits {
+				if !validEvidenceText(name, 128) || !validEvidenceText(quantity, 128) {
+					return fmt.Errorf("invalid pod resource limit evidence")
+				}
+			}
+		}
+		for _, issue := range pod.Issues {
+			if !slices.Contains([]string{"OOMKilled", "CrashLoopBackOff", "Pending", "Unschedulable", "ImagePullBackOff", "ErrImagePull", "ContainerConfigError", "ContainerCreateError", "ContainerRunError", "ContainerCannotRun", "ContainerError", "UnexpectedTermination", "InvalidImageName", "InitContainerFailure", "ContainerCreating", "PodInitializing", "Failed", "NotReady", "ExcessiveRestarts", "StuckTerminating"}, issue.Code) ||
+				!slices.Contains([]string{"Info", "Warning", "Critical"}, issue.Severity) || !slices.Contains([]string{"Active", "Historical"}, issue.State) {
+				return fmt.Errorf("invalid pod issue evidence")
+			}
+		}
+		for _, condition := range pod.Conditions {
+			if !validEvidenceText(condition.Type, 128) || !slices.Contains([]string{"True", "False", "Unknown"}, condition.Status) || !validOptionalEvidenceText(condition.Reason, 128) {
+				return fmt.Errorf("invalid pod condition evidence")
+			}
+		}
+	}
+	if containerCount > MaxWorkloadInventoryPodContainers {
+		return fmt.Errorf("pod container observations exceed supported bounds")
 	}
 	if len(w.ResourceVersions) > MaxWorkloadInventoryResourceVersions {
 		return fmt.Errorf("workload inventory contains too many resource versions")
@@ -217,4 +326,8 @@ func (w ClusterWorkloadInventory) Validate(now time.Time) error {
 		}
 	}
 	return nil
+}
+
+func validOptionalEvidenceText(value string, limit int) bool {
+	return value == "" || validEvidenceText(value, limit)
 }
