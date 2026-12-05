@@ -1,6 +1,7 @@
 import Link from 'next/link'
 import {Database,HardDrive,Layers,ShieldAlert} from 'lucide-react'
 import {Status} from './status'
+import {HelpTip} from './help-tip'
 import {date} from '../lib/format'
 import {explainBlockerCode} from '../lib/safety-visibility'
 import type {ClusterCapabilities,NodeSafetyEvidence,WorkloadInventorySnapshot} from '../lib/types'
@@ -47,7 +48,7 @@ export function ClusterWorkloadSafetyPanel({
       {unavailable && <div className="banner warning">Workload and storage inventory endpoint is temporarily unavailable.</div>}
       {!unavailable && !inv && <div className="banner info">No workload or storage inventory snapshot has been reported by the cluster agent yet. Ensure the cluster agent runs a build with read-only workload visibility enabled.</div>}
       {inv && inv.state !== 'Observed' && <div className="banner warning">Workload inventory state is <strong>{inv.state}</strong>{inv.reasonCode ? ` (${inv.reasonCode})` : ''}. Missing Kubernetes read permissions or unavailable resources are never fabricated.</div>}
-      {inv?.state === 'Observed' && !snapshotComplete && <div className="banner warning">This inventory predates or lacks a shared resource-version snapshot across required resources. Treat its completeness as unknown; refresh the agent report before using it for planning.</div>}
+      {inv?.state === 'Observed' && !snapshotComplete && <div className="banner warning">This inventory predates or lacks a shared resource-version snapshot across required resources. Treat its completeness as unknown; restore agent connectivity and wait for a complete report before planning. Reloading the dashboard cannot request one.</div>}
 
       {inv && sum && <>
         <div className="metrics-grid" style={{marginBottom: 16}}>
@@ -192,7 +193,7 @@ export function ClusterWorkloadSafetyPanel({
         <div className="grid-equal">
           <div className="card">
             <div className="card-head">
-              <div><h3 className="card-title">PodDisruptionBudgets</h3><div className="card-description">Live disruption allowances observed from policy/v1.</div></div>
+              <div><h3 className="card-title">PodDisruptionBudgets <HelpTip label="Pod disruption budget help">A PDB limits voluntary pod disruption while maintaining the workload’s configured availability. An allowance of zero can block drain; the local operator checks current Kubernetes state again before maintenance.</HelpTip></h3><div className="card-description">Live disruption allowances observed from policy/v1.</div></div>
               <span className="status gray">{inv.podDisruptionBudgets.length}</span>
             </div>
             <div className="table-wrap">
@@ -213,7 +214,7 @@ export function ClusterWorkloadSafetyPanel({
 
           <div className="card">
             <div className="card-head">
-              <div><h3 className="card-title">PersistentVolumes &amp; Claims</h3><div className="card-description">Actual PVs, local PV node affinity, and mounted PVCs.</div></div>
+              <div><h3 className="card-title">PersistentVolumes &amp; Claims <HelpTip label="Local persistent volume help">A local PV is tied to node-local storage and may not move with its pod. Kordex shows observed placement evidence; it does not infer storage replication or repairability.</HelpTip></h3><div className="card-description">Actual PVs, local PV node affinity, and mounted PVCs.</div></div>
               <span className="status gray">{inv.persistentVolumes.length} PV · {inv.persistentVolumeClaims.length} PVC</span>
             </div>
             <div className="table-wrap">

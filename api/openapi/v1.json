@@ -9434,6 +9434,17 @@
             }
           },
           {
+            "name": "podUid",
+            "in": "query",
+            "required": false,
+            "description": "Exact Kubernetes Pod UID for stable resource identity.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
             "name": "limit",
             "in": "query",
             "required": false,
@@ -9772,6 +9783,17 @@
                 "Historical"
               ],
               "default": "All"
+            }
+          },
+          {
+            "name": "podUid",
+            "in": "query",
+            "required": false,
+            "description": "Exact Kubernetes Pod UID for stable resource identity.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
             }
           },
           {

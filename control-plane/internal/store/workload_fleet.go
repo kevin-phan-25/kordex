@@ -12,6 +12,7 @@ import (
 // in SQL. Empty optional fields do not restrict the result.
 type FleetPodFilter struct {
 	ClusterID  string
+	PodUID     string
 	SiteID     string
 	FleetID    string
 	Namespace  string
@@ -91,6 +92,7 @@ WHERE p.organization_id=$1
        ELSE true END)
  AND ($12='' OR CASE $12 WHEN 'Fresh' THEN coalesce(c.workload_inventory_observed_at>now()-interval '90 seconds',false) WHEN 'Stale' THEN NOT coalesce(c.workload_inventory_observed_at>now()-interval '90 seconds',false) ELSE true END)
  AND ($13='' OR p.search_vector @@ plainto_tsquery('simple',$13))
+ AND ($14='' OR p.pod_uid=$14)
 `
 
 // FleetWorkloadPods queries the normalized current-pod projection. It never
@@ -98,7 +100,7 @@ WHERE p.organization_id=$1
 // freshness and completeness are read from the authoritative cluster report.
 func (s *Store) FleetWorkloadPods(ctx context.Context, org string, filter FleetPodFilter) (FleetWorkloadPage, error) {
 	result := FleetWorkloadPage{Items: []FleetPodObservation{}, IssueCounts: map[string]int{}, Limit: filter.Limit, Offset: filter.Offset}
-	args := []any{org, filter.ClusterID, filter.SiteID, filter.FleetID, filter.Namespace, filter.Node, filter.OwnerKind, filter.OwnerName, filter.Issue, filter.IssueState, filter.Health, filter.Freshness, filter.Search}
+	args := []any{org, filter.ClusterID, filter.SiteID, filter.FleetID, filter.Namespace, filter.Node, filter.OwnerKind, filter.OwnerName, filter.Issue, filter.IssueState, filter.Health, filter.Freshness, filter.Search, filter.PodUID}
 	query := `SELECT count(*) ` + fleetPodBase + fleetPodFilterSQL
 	if err := s.Pool.QueryRow(ctx, query, args...).Scan(&result.Total); err != nil {
 		return result, err
@@ -109,7 +111,7 @@ func (s *Store) FleetWorkloadPods(ctx context.Context, org string, filter FleetP
  coalesce(c.last_heartbeat_at>now()-interval '90 seconds' AND a.revoked_at IS NULL AND a.expires_at>now(),false),
  coalesce(c.workload_inventory->>'state','Unknown'),
  coalesce((c.workload_inventory->>'podObservationsComplete')::boolean,false),p.pod
- ` + fleetPodBase + fleetPodFilterSQL + ` ORDER BY c.name,p.namespace,p.pod_name,p.pod_uid LIMIT $14 OFFSET $15`
+ ` + fleetPodBase + fleetPodFilterSQL + ` ORDER BY c.name,p.namespace,p.pod_name,p.pod_uid LIMIT $15 OFFSET $16`
 	args = append(args, filter.Limit, filter.Offset)
 	rows, err := s.Pool.Query(ctx, query, args...)
 	if err != nil {

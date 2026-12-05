@@ -346,7 +346,7 @@ func (s *Server) fleetAdmin(w http.ResponseWriter, r *http.Request) {
 
 func fleetIssueIncidentFilter(w http.ResponseWriter, r *http.Request) (store.FleetIssueIncidentFilter, bool) {
 	filter := store.FleetIssueIncidentFilter{Limit: 50, State: "All"}
-	allowed := []string{"clusterId", "siteId", "fleetId", "namespace", "node", "issue", "state", "search", "limit", "offset"}
+	allowed := []string{"clusterId", "siteId", "fleetId", "namespace", "node", "podUid", "issue", "state", "search", "limit", "offset"}
 	for key, values := range r.URL.Query() {
 		if !slices.Contains(allowed, key) || len(values) != 1 {
 			problem(w, 400, "invalid_workload_incident_filter")
@@ -371,6 +371,8 @@ func fleetIssueIncidentFilter(w http.ResponseWriter, r *http.Request) (store.Fle
 			filter.Namespace = value
 		case "node":
 			filter.Node = value
+		case "podUid":
+			filter.PodUID = value
 		case "issue":
 			filter.Issue = value
 		case "state":
@@ -391,7 +393,7 @@ func fleetIssueIncidentFilter(w http.ResponseWriter, r *http.Request) (store.Fle
 		}
 	}
 	if filter.Limit < 1 || filter.Limit > 100 || filter.Offset < 0 || filter.Offset > 50000 ||
-		len(filter.Namespace) > 253 || len(filter.Node) > 253 || len(filter.Issue) > 64 || len(filter.Search) > 128 ||
+		len(filter.Namespace) > 253 || len(filter.Node) > 253 || len(filter.PodUID) > 128 || !utf8.ValidString(filter.PodUID) || len(filter.Issue) > 64 || len(filter.Search) > 128 ||
 		!slices.Contains([]string{"All", "Active", "Resolved", "ResourceDeleted", "Historical"}, filter.State) {
 		problem(w, 400, "invalid_workload_incident_filter")
 		return filter, false
@@ -401,7 +403,7 @@ func fleetIssueIncidentFilter(w http.ResponseWriter, r *http.Request) (store.Fle
 
 func fleetPodFilter(w http.ResponseWriter, r *http.Request) (store.FleetPodFilter, bool) {
 	filter := store.FleetPodFilter{Limit: 50, IssueState: "Active"}
-	allowed := []string{"clusterId", "siteId", "fleetId", "namespace", "node", "ownerKind", "ownerName", "issue", "issueState", "health", "freshness", "search", "limit", "offset"}
+	allowed := []string{"clusterId", "siteId", "fleetId", "namespace", "node", "podUid", "ownerKind", "ownerName", "issue", "issueState", "health", "freshness", "search", "limit", "offset"}
 	for key, values := range r.URL.Query() {
 		if !slices.Contains(allowed, key) || len(values) != 1 {
 			problem(w, 400, "invalid_workload_filter")
@@ -427,6 +429,8 @@ func fleetPodFilter(w http.ResponseWriter, r *http.Request) (store.FleetPodFilte
 			filter.Namespace = value
 		case "node":
 			filter.Node = value
+		case "podUid":
+			filter.PodUID = value
 		case "ownerKind":
 			filter.OwnerKind = value
 		case "ownerName":
@@ -455,10 +459,10 @@ func fleetPodFilter(w http.ResponseWriter, r *http.Request) (store.FleetPodFilte
 		}
 	}
 	if filter.Limit < 1 || filter.Limit > 100 || filter.Offset < 0 || filter.Offset > protocol.MaxWorkloadInventoryPodObservations ||
-		len(filter.Namespace) > 253 || len(filter.Node) > 253 || len(filter.OwnerKind) > 64 || len(filter.OwnerName) > 253 || len(filter.Issue) > 64 || len(filter.Search) > 128 ||
+		len(filter.Namespace) > 253 || len(filter.Node) > 253 || len(filter.PodUID) > 128 || len(filter.OwnerKind) > 64 || len(filter.OwnerName) > 253 || len(filter.Issue) > 64 || len(filter.Search) > 128 ||
 		!slices.Contains([]string{"Active", "Historical", "All"}, filter.IssueState) ||
 		!slices.Contains([]string{"", "Healthy", "Unhealthy", "Pending", "Unknown"}, filter.Health) ||
-		!slices.Contains([]string{"", "Fresh", "Stale"}, filter.Freshness) || !utf8.ValidString(filter.Namespace+filter.Node+filter.OwnerKind+filter.OwnerName+filter.Issue+filter.Search) {
+		!slices.Contains([]string{"", "Fresh", "Stale"}, filter.Freshness) || !utf8.ValidString(filter.PodUID+filter.Namespace+filter.Node+filter.OwnerKind+filter.OwnerName+filter.Issue+filter.Search) {
 		problem(w, 400, "invalid_workload_filter")
 		return filter, false
 	}

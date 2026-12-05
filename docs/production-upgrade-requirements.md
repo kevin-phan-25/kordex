@@ -2087,3 +2087,47 @@ reconstruct failures from before collection was enabled and is not a durable
 security audit log or fleet-scale qualification. Workload events, secure
 bounded logs, metrics, and complete workload recovery evidence remain separate
 work. No UPG requirement or lifecycle qualification row is complete.
+
+Operational usability correction — 2026-12-05 (partial UPG-13/UPG-14/UPG-23):
+the dashboard source now has a four-screen maintenance draft workflow
+(operation; targets and schedule; safety review; submit). Existing policy
+discovery, target resolution, fresh preview, required approvals, signed plan
+binding, and submit-time revalidation remain in the server path; the final
+button creates a draft and does not start maintenance. Common Workloads filters
+remain visible while less-used scope, owner, observation-state, and freshness
+filters are grouped under More filters. Pod names now open an authenticated,
+organization-authorized detail page using the bounded pod, event, and incident
+APIs. Node detail links to actual filtered pod observations and Kubernetes
+events, separates capacity/allocatable from unavailable utilization metrics,
+and explains inventory-level maintenance eligibility. Cluster detail shows
+workload coverage and recent events; Overview adds a workload-issue summary and
+incomplete-coverage attention entry using real fleet API data. A shared help
+tip supports hover, focus, click/touch, and Escape dismissal and is used on key
+workload, node, safety, and maintenance terms. Pod detail now explains common
+observed issue codes, separates available container/Event evidence from
+possible causes, and gives investigation steps without asserting a root cause.
+Exact Pod UID filters were added to the authorized paginated pod and incident
+APIs so a detail page cannot confuse recreated resources that reuse a name.
+Dashboard typecheck, lint, 74 tests, and production build passed on the final
+working tree; Go API/store tests, vet, OpenAPI validation, and a disposable
+PostgreSQL-backed signed-report test of exact Pod UID query behavior passed.
+Authenticated baseline routes were captured under the owner-only
+`~/.local/state/kordex/engineering/2026-12-05/usability/before-f966268/`
+directory. The current working-tree changes are not yet merged or deployed;
+post-deployment browser acceptance and comparison screenshots remain pending.
+Live Event observations remain blocked by the older connected agent; this UI
+reports unavailable data honestly. Optional pod logs and live resource metrics
+are not implemented in this increment. No UPG requirement or lifecycle
+qualification row is complete.
+
+Campaign inventory refresh semantics — 2026-12-05 (partial UPG-13/UPG-23): the
+campaign form's node and policy reload actions re-fetch the latest report
+already stored by the hub; they do not trigger Kubernetes collection on a
+remote agent. The UI now labels these actions as stored-report reloads, shows
+agent heartbeat and inventory-report timestamps separately, and directs users
+to restore agent connectivity and await a new report when evidence is stale.
+Failed node-report reads preserve previously loaded rows only as stale and
+ineligible instead of presenting an empty list as current. This work does not
+implement an agent-directed refresh command. Dashboard typecheck, lint, 74
+tests, production build, and `git diff --check` passed on the updated source.
+Authenticated runtime verification awaits PR integration and deployment.

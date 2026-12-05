@@ -4,11 +4,12 @@ import {ArrowLeft,Shield} from 'lucide-react'
 import {Shell} from '../../../../components/shell'
 import {Status} from '../../../../components/status'
 import {ClusterWorkloadSafetyPanel} from '../../../../components/workload-safety-panel'
+import {HelpTip} from '../../../../components/help-tip'
 import {api} from '../../../../lib/api'
 import {publicBrand,publicEdition,requireSession} from '../../../../lib/auth'
 import {date,shortID} from '../../../../lib/format'
 import {formatLabelSelector} from '../../../../lib/safety-visibility'
-import type {Cluster,InventoryNode,Page,PolicyCatalog,WorkloadInventorySnapshot} from '../../../../lib/types'
+import type {Cluster,FleetEventPage,FleetWorkloadPage,InventoryNode,Page,PolicyCatalog,WorkloadInventorySnapshot} from '../../../../lib/types'
 
 export const dynamic='force-dynamic'
 export const metadata={title:'Cluster detail'}
@@ -33,21 +34,29 @@ export default async function ClusterDetailPage({params}:{params:Promise<{id:str
   let policyCatalogUnavailable=false
   let workloadSnapshot:WorkloadInventorySnapshot|undefined
   let workloadsUnavailable=false
+  let fleetWorkloads:FleetWorkloadPage|undefined
+  let podEvents:FleetEventPage|undefined
+  let eventsUnavailable=false
   if(cluster){
-    const [nodeResult,policyResult,workloadResult]=await Promise.allSettled([
+    const [nodeResult,policyResult,workloadResult,podResult,eventResult]=await Promise.allSettled([
       api<Page<InventoryNode>>(session,`/nodes?clusterId=${encodeURIComponent(id)}&limit=500`),
       api<PolicyCatalog>(session,`/clusters/${encodeURIComponent(id)}/maintenance-policies`),
       api<WorkloadInventorySnapshot>(session,`/clusters/${encodeURIComponent(id)}/workloads`),
+      api<FleetWorkloadPage>(session,`/workloads/pods?clusterId=${encodeURIComponent(id)}&limit=1&offset=0&issueState=Active`),
+      api<FleetEventPage>(session,`/workloads/events?clusterId=${encodeURIComponent(id)}&limit=10&offset=0`),
     ])
     if(nodeResult.status==='fulfilled')nodes=nodeResult.value.items;else nodesUnavailable=true
     if(policyResult.status==='fulfilled')policyCatalog=policyResult.value;else policyCatalogUnavailable=true
     if(workloadResult.status==='fulfilled')workloadSnapshot=workloadResult.value;else workloadsUnavailable=true
+    if(podResult.status==='fulfilled')fleetWorkloads=podResult.value
+    if(eventResult.status==='fulfilled')podEvents=eventResult.value;else eventsUnavailable=true
   }
   const nodeCount=nodes.filter(item=>item.present).length
   const readyCount=nodes.filter(item=>item.present&&item.fresh&&item.node.ready).length
   const notReadyCount=nodes.filter(item=>item.present&&item.fresh&&!item.node.ready).length
   const staleCount=nodes.filter(item=>item.present&&!item.fresh).length
   const absentCount=nodes.filter(item=>!item.present).length
+  const workloadCoverageComplete=Boolean(fleetWorkloads&&fleetWorkloads.summary.staleClusters===0&&fleetWorkloads.summary.incompleteClusters===0)
   const drainPolicies=(policyCatalog?.items??[]).filter(item=>!item.suspended&&item.allowedActions?.includes('DrainAndVerify'))
   const supportedOperations=[...new Set((policyCatalog?.items??[]).filter(item=>!item.suspended).flatMap(item=>item.allowedActions??[]))]
   const hostPlans=(policyCatalog?.items??[]).filter(item=>item.upgrade&&!item.upgradePlanInvalid&&item.upgradePlanDigest)
@@ -65,13 +74,15 @@ export default async function ClusterDetailPage({params}:{params:Promise<{id:str
     </div>
     {clusterUnavailable&&<div className="banner warning">Cluster inventory is temporarily unavailable. Check organization access and API health.</div>}
     {cluster&&<>
-      <div className="metrics-grid">
-        <div className="card metric"><div className="metric-top">Agent</div><div className="metric-value"><Status value={cluster.connected?'Connected':'Stale'}/></div><div className="metric-foot">Last heartbeat {date(cluster.lastHeartbeatAt)}</div></div>
+      <div className="metrics-grid" id="overview">
+        <div className="card metric"><div className="metric-top">Agent <HelpTip label="Cluster connectivity help">Connected means the hub recently received a valid agent heartbeat. It does not prove Kubernetes workload observations are complete or fresh; those are shown separately.</HelpTip></div><div className="metric-value"><Status value={cluster.connected?'Connected':'Stale'}/></div><div className="metric-foot">Last heartbeat {date(cluster.lastHeartbeatAt)}</div></div>
         <div className="card metric"><div className="metric-top">Current nodes</div><div className="metric-value">{nodesUnavailable?'—':nodeCount}</div><div className="metric-foot">{nodesUnavailable?'Inventory unavailable':`${readyCount} ready · ${notReadyCount} not ready · ${staleCount} stale · ${absentCount} absent`}</div></div>
         <div className="card metric"><div className="metric-top">Kubernetes</div><div className="metric-value" style={{fontSize:16}}>{value(cluster.kubernetesVersion)}</div><div className="metric-foot">Last inventory {date(cluster.observedAt)}</div></div>
         <div className="card metric"><div className="metric-top">Location</div><div className="metric-value" style={{fontSize:16}}>{value(cluster.providerMetadata?.location)}</div><div className="metric-foot">Project {value(cluster.providerMetadata?.gcpProjectId)}</div></div>
+        <Link className="card metric" href={`/workloads?clusterId=${encodeURIComponent(id)}&issueState=Active`}><div className="metric-top">Active pod issues</div><div className="metric-value">{workloadCoverageComplete?fleetWorkloads!.summary.criticalIssues+fleetWorkloads!.summary.warningIssues:'Unknown'}</div><div className="metric-foot">{fleetWorkloads?`${fleetWorkloads.summary.criticalIssues} critical · ${fleetWorkloads.summary.warningIssues} warning · ${fleetWorkloads.summary.unknownPods} unknown${workloadCoverageComplete?'':' · coverage incomplete'}`: 'Workload observations unavailable'}</div></Link>
       </div>
-      <section className="card" style={{marginBottom:16}}>
+      <nav className="tabs" aria-label="Cluster detail sections">{[['overview','Overview'],['nodes','Nodes'],['workloads','Workloads'],['events','Events'],['maintenance','Maintenance'],['configuration','Configuration']].map(([anchor,label])=><a key={anchor} className="tab" href={`#${anchor}`}>{label}</a>)}</nav>
+      <section id="maintenance" className="card" style={{marginBottom:16}}>
         <div className="card-head"><div><h2 className="card-title">Maintenance readiness</h2><div className="card-description">Agent-reported policy catalog and executor capability</div></div><span className={`status ${cluster.connected&&policyCatalog?.fresh?'green':'amber'}`}>{policyCatalogUnavailable?'Unavailable':!cluster.connected?'Agent disconnected':policyCatalog?.fresh?'Fresh':'Stale'}</span></div>
         <div className="card-body"><div className="detail-stats">
           <div><div className="detail-stat-label">Agent</div><div className="detail-stat-value">{cluster.connected?'Connected':'Disconnected'}</div><div className="secondary-cell">Heartbeat {date(cluster.lastHeartbeatAt)}</div></div>
@@ -80,12 +91,13 @@ export default async function ClusterDetailPage({params}:{params:Promise<{id:str
           <div><div className="detail-stat-label">Executor capabilities</div><div className="detail-stat-value">{policyCatalog?.operatorCapabilities?`${policyCatalog.operatorCapabilities.nodeMaintenance?'Node maintenance':'No node maintenance'}`:'Not reported'}</div><div className="secondary-cell">Host upgrades {policyCatalog?.operatorCapabilities?.hostUpgrades?'enabled':'unavailable'} · GKE upgrades {policyCatalog?.operatorCapabilities?.gkeNodePoolUpgrade?'enabled':'unavailable'}</div></div>
         </div>
         {policyCatalogUnavailable&&<div className="banner warning" role="status">Maintenance policy discovery is unavailable. Check agent connectivity and cluster catalog permissions. No policy identity can be entered manually.</div>}
-        {!policyCatalogUnavailable&&!policyCatalog?.fresh&&<div className="banner warning" role="status">The policy catalog is stale or no fresh catalog has been reported. Restore agent reporting and refresh this page before planning maintenance.</div>}
+        {!policyCatalogUnavailable&&!policyCatalog?.fresh&&<div className="banner warning" role="status">The policy catalog is stale or no fresh catalog has been reported. Restore agent connectivity and wait for its next policy report, then reload this page. Reloading does not request an agent report.</div>}
         {policyCatalog?.fresh&&drainPolicies.length===0&&<div className="banner warning" role="status">No discovered policy allows drain and verify. Manage the MaintenancePolicy through the cluster’s approved configuration workflow, then wait for a fresh agent catalog. Kordex does not provide a policy mutation endpoint here.</div>}
         <div className="grid-two" style={{marginTop:12}}><div><h3 className="card-title">Discovered policies (read-only local authority)</h3>{policyCatalog?.items.map(item=><div className="event" key={item.policy.uid}><span className="event-marker"/><div><div className="event-title">{item.policy.name}{item.suspended?' · suspended':''} <span className="monospace">UID {shortID(item.policy.uid)} · gen {item.policy.generation}</span></div><div className="event-meta">Actions: {item.allowedActions?.length?item.allowedActions.join(', '):'None (deny all)'}{item.upgrade?` · ${item.upgrade.osFamily} host plan (${shortID(item.upgradePlanDigest??'')})`:''}{item.providerUpgrade?` · provider upgrade plan (${shortID(item.providerPlanDigest??'')})`:''}</div><div className="secondary-cell monospace">nodeSelector: {formatLabelSelector(item.nodeSelector)}</div><div className="secondary-cell monospace">protectedNodeSelector: {item.protectedNodeSelector?formatLabelSelector(item.protectedNodeSelector):'None configured'}</div></div></div>)}{!policyCatalog?.items.length&&<div className="empty">No maintenance policies reported.</div>}<div className="form-note" style={{marginTop:8}}>MaintenancePolicy resources are cluster-local authorization ceilings and cannot be mutated directly from the hub. Safe hub-driven policy mutation requires an explicit opt-in, independently approved, signed PolicyChangeProposal validated by kordex-operator.</div></div><div><h3 className="card-title">Supported operations and plans</h3><div className="form-note">Operations: {supportedOperations.length?supportedOperations.join(', '):'None reported'}</div><div className="form-note" style={{marginTop:8}}>Signed host plans: {hostPlans.length} · provider plans: {providerPlans.length}</div>{(hostPlans.length>0||providerPlans.length>0)&&<div className="form-note">Upgrade capability is revalidated by the agent and local operator at execution time.</div>}<div style={{display:'flex',gap:8,flexWrap:'wrap',marginTop:12}}><Link className="button primary" href={`/campaigns/new?clusterId=${encodeURIComponent(id)}`}>Plan maintenance</Link>{session.role==='administrator'&&<Link className="button" href="/settings/admin?tab=policies">Policy &amp; exclusion audit</Link>}</div></div></div></div>
       </section>
+      <section id="workloads" className="card workload-section"><div className="card-head"><div><h2 className="card-title">Workload health <HelpTip label="Workload health help">Counts reflect the selected cluster’s bounded pod observations. Unknown includes stale, disconnected, incomplete, or unrecognized reports and is not counted as healthy.</HelpTip></h2><div className="card-description">Current pod observations and last reported disruption and storage evidence.</div></div><Link className="button" href={`/workloads?clusterId=${encodeURIComponent(id)}`}>Open cluster workloads</Link></div><div className="card-body">{!fleetWorkloads?<div className="empty"><strong>Workload observations unavailable</strong>The authorized fleet query failed; no workload count is assumed.</div>:<div className="detail-stats">{[['Observed pods',fleetWorkloads.summary.observedPods],['Healthy',fleetWorkloads.summary.healthyPods],['Unhealthy',fleetWorkloads.summary.unhealthyPods],['Pending',fleetWorkloads.summary.pendingPods],['Unknown',fleetWorkloads.summary.unknownPods]].map(([label,count])=><div key={label}><div className="detail-stat-label">{label}</div><div className="detail-stat-value">{count}</div></div>)}</div>}{(fleetWorkloads?.summary.staleClusters||fleetWorkloads?.summary.incompleteClusters)&&<div className="banner warning">Workload observations are stale or incomplete. These counts do not confirm current cluster health.</div>}</div></section>
       <ClusterWorkloadSafetyPanel clusterId={id} snapshot={workloadSnapshot} capabilities={cluster.capabilities} unavailable={workloadsUnavailable}/>
-      <section className="card" style={{marginBottom:16}}>
+      <section id="configuration" className="card" style={{marginBottom:16}}>
         <div className="card-head"><div><h2 className="card-title">Cluster metadata</h2><div className="card-description">Registration and latest successful inventory</div></div></div>
         <div className="table-wrap"><table><tbody>
           <tr><th scope="row">Provider</th><td>{cluster.provider}</td><th scope="row">Kubernetes version</th><td>{value(cluster.kubernetesVersion)}</td></tr>
@@ -94,7 +106,7 @@ export default async function ClusterDetailPage({params}:{params:Promise<{id:str
           <tr><th scope="row">Last inventory</th><td>{date(cluster.observedAt)}</td><th scope="row">Last agent heartbeat</th><td>{date(cluster.lastHeartbeatAt)}</td></tr>
         </tbody></table></div>
       </section>
-      <section className="card">
+      <section className="card" id="nodes">
         <div className="card-head"><div><h2 className="card-title">Node inventory</h2><div className="card-description">Actual node records reported by the cluster agent</div></div><span className="secondary-cell">{nodesUnavailable?'Inventory unavailable':`${nodeCount} current · ${absentCount} absent retained`}</span></div>
         {nodesUnavailable&&<div className="banner warning">Node inventory is temporarily unavailable. Check API health and organization membership.</div>}
         {!nodesUnavailable&&<div className="table-wrap"><table>
@@ -113,6 +125,7 @@ export default async function ClusterDetailPage({params}:{params:Promise<{id:str
           </tr>})}</tbody>
         </table>{nodes.length===0&&<div className="empty"><strong>No node inventory</strong>Nodes appear here after the agent reports a successful cluster inventory.</div>}</div>}
       </section>
+      <section className="card workload-section" id="events"><div className="card-head"><div><h2 className="card-title">Recent Kubernetes events</h2><div className="card-description">Best-effort cluster event observations; not a durable audit record.</div></div><Link className="table-link" href={`/workloads?clusterId=${encodeURIComponent(id)}#workload-events-title`}>View all events</Link></div>{eventsUnavailable?<div className="empty"><strong>Events unavailable</strong>The event query failed or the agent is not reporting event observations.</div>:podEvents?.items.length?<div className="table-wrap"><table><thead><tr><th>Time</th><th>Type</th><th>Reason</th><th>Resource</th><th>Namespace</th><th>Message</th></tr></thead><tbody>{podEvents.items.map(event=><tr key={event.eventUid}><td>{date(event.lastObservedAt??event.lastReportedAt)}</td><td><Status value={event.type==='Warning'?'Warning':'Info'}/></td><td>{event.reason||'—'}</td><td>{event.resourceKind?`${event.resourceKind}/`:''}{event.resourceName||event.name}</td><td>{event.namespace||'Cluster scope'}</td><td className="event-message">{event.message||'No message reported'}</td></tr>)}</tbody></table></div>:<div className="empty"><strong>No events observed</strong>Event absence does not prove that no event occurred.</div>}</section>
     </>}
   </Shell>
 }
