@@ -52,6 +52,17 @@ browser verification, or lifecycle qualification was performed; the persistent
 hub and existing cluster registration were not changed. This remains partial
 evidence only and changes no qualification status.
 
+Signed pod-report PostgreSQL/API integration — 2026-12-04 (same partial
+UPG-14/UPG-23): a disposable loopback-only PostgreSQL 17 container backed an
+integration test that registered a cluster, enrolled an Ed25519 agent identity,
+accepted a protocol-signed workload report through the real agent HTTP route,
+read the persisted JSONB observations through the organization-authorized
+paginated pod endpoint, and confirmed an unassigned tenant received HTTP 403.
+The integration test passed. Its pod states are synthetic fixtures; it proves
+signature verification, report validation, PostgreSQL persistence, query
+projection, and tenant authorization, not Kubernetes collection on a live
+cluster or dashboard browser rendering. The disposable database was removed.
+
 Application-level restore and audit-integrity disclosure — 2026-12-04
 (partial UPG-18): a private pre-deployment PostgreSQL backup was restored into
 an isolated database, then migrations 015–017 were applied by current source
