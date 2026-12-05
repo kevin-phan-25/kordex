@@ -19,6 +19,6 @@ export function OrganizationSwitcher({activeID,activeName}:{activeID:string;acti
       router.replace('/overview')
     }catch(cause){setError(cause instanceof Error?cause.message:'Could not switch organization.');setBusy(false)}
   }
-  if(organizations.length<2)return <div><div className="org-select" title={activeName}><span><span className="dot"/>{activeName||'Organization'}</span><span>{activeID.slice(0,8)}</span></div>{error&&<span className="org-switcher-error" role="status">{error}</span>}</div>
+  if(organizations.length<2)return <div><div className="org-select" title={activeName}><span><span className="dot"/>{activeName||'Organization'}</span></div>{error&&<span className="org-switcher-error" role="status">{error}</span>}</div>
   return <div className="org-switcher"><label className="sr-only" htmlFor="organization-switcher">Organization</label><select id="organization-switcher" value={activeID} disabled={busy} onChange={event=>void switchOrganization(event.target.value)}>{organizations.map(org=><option key={org.id} value={org.id}>{org.name}</option>)}</select>{busy?<LoaderCircle className="org-switcher-progress" size={13}/>:<ChevronDown className="org-switcher-chevron" size={13} />}{error&&<span className="org-switcher-error" role="alert">{error}</span>}</div>
 }

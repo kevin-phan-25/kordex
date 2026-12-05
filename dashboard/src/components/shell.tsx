@@ -5,6 +5,7 @@ import {usePathname, useSearchParams} from 'next/navigation'
 import {useState} from 'react'
 import {
   Activity,
+  Bell,
   Boxes,
   CheckCheck,
   ChevronDown,
@@ -14,16 +15,20 @@ import {
   Layers,
   LogOut,
   Menu,
+  Moon,
+  Monitor,
   PanelLeftClose,
   PanelLeftOpen,
   Server,
   Settings,
   Shield,
   ShieldAlert,
+  Sun,
   Workflow,
   X,
 } from 'lucide-react'
 import {OrganizationSwitcher} from './organization-switcher'
+import {nextThemePreference, readThemePreference} from '../lib/theme'
 
 type Identity={name:string;email:string;role:string;subject:string}
 type NavigationItem={label:string;href:string;Icon:typeof Grid2X2}
@@ -67,6 +72,12 @@ export function Shell({children,brand,edition='Community',identity,organization,
   const [mobileOpen,setMobileOpen]=useState(false)
   const [collapsed,setCollapsed]=useState(false)
   const [expandedGroups,setExpandedGroups]=useState<Record<string,boolean>>({})
+  function cycleTheme(){
+    const current=readThemePreference(document.documentElement.dataset.theme)
+    const next=nextThemePreference(current)
+    document.documentElement.dataset.theme=next
+    document.cookie=`kordex_theme=${next}; Max-Age=31536000; Path=/; SameSite=Lax${location.protocol==='https:'?'; Secure':''}`
+  }
 
   function isActive(href:string){
     const [path,query='']=href.split('?')
@@ -173,7 +184,10 @@ export function Shell({children,brand,edition='Community',identity,organization,
         <div className="top-actions">
           <span className="edition-badge">{edition}</span>
           <OrganizationSwitcher activeID={organization} activeName={organizationName||'Organization'}/>
-          <span className="header-identity">{identity.name}</span>
+          <Link className="icon-button" href="/audit" aria-label="Activity and notifications" title="Activity"><Bell size={17}/></Link>
+          <button className="icon-button theme-button" type="button" onClick={cycleTheme} aria-label="Cycle color theme" title="Cycle color theme">
+            <Monitor className="theme-icon theme-icon-system" size={17}/><Moon className="theme-icon theme-icon-dark" size={17}/><Sun className="theme-icon theme-icon-light" size={17}/>
+          </button>
           <span className="avatar header-avatar" aria-hidden="true">{nameInitials}</span>
         </div>
       </header>
