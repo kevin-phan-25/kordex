@@ -5,7 +5,7 @@ import {Shell} from '../../../../components/shell'
 import {Status} from '../../../../components/status'
 import {ClusterWorkloadSafetyPanel} from '../../../../components/workload-safety-panel'
 import {api} from '../../../../lib/api'
-import {publicBrand,requireSession} from '../../../../lib/auth'
+import {publicBrand,publicEdition,requireSession} from '../../../../lib/auth'
 import {date,shortID} from '../../../../lib/format'
 import {formatLabelSelector} from '../../../../lib/safety-visibility'
 import type {Cluster,InventoryNode,Page,PolicyCatalog,WorkloadInventorySnapshot} from '../../../../lib/types'
@@ -53,7 +53,7 @@ export default async function ClusterDetailPage({params}:{params:Promise<{id:str
   const hostPlans=(policyCatalog?.items??[]).filter(item=>item.upgrade&&!item.upgradePlanInvalid&&item.upgradePlanDigest)
   const providerPlans=(policyCatalog?.items??[]).filter(item=>item.providerUpgrade&&!item.providerPlanInvalid&&item.providerPlanDigest)
 
-  return <Shell brand={publicBrand()} identity={{name:session.name,email:session.email,role:session.role,subject:session.sub}} organization={session.organizationID} organizationName={session.organizationName}>
+  return <Shell brand={publicBrand()} edition={publicEdition()} identity={{name:session.name,email:session.email,role:session.role,subject:session.sub}} organization={session.organizationID} organizationName={session.organizationName}>
     <div className="eyebrow">INVENTORY / CLUSTER DETAIL</div>
     <div className="page-title-row">
       <div>

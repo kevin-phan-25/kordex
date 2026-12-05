@@ -119,6 +119,95 @@ development verification; it does not connect the witness to the persistent
 hub or qualify rollback protection, recovery authority independence, or K3s
 execution. UPG-12 and UPG-18 remain incomplete.
 
+Dashboard navigation, fleet attention, and workload safety visibility —
+2026-12-04 (partial UPG-13/UPG-14/UPG-23): an isolated candidate branch groups
+the existing operational routes into Overview, Clusters, Nodes, Workloads,
+Maintenance, Activity, and Settings; reduces the overview to five live summary
+cards with links to existing cluster, node, and recovery views; and adds a
+cluster-scoped Workloads page backed by the authenticated workload snapshot
+API. The page reports only the API's existing controller, PDB, storage, PVC,
+node-placement, and safety-blocker fields, and marks stale or incomplete
+evidence as unknown/partial. It states that local operator checks remain the
+maintenance authority. Dashboard typecheck, lint, package tests (72 passed),
+production build, and `git diff --check` passed in the isolated worktree.
+This is not yet deployed or browser-verified against the running hub. The
+current agent protocol does not expose individual pod/container states,
+Kubernetes events, logs, or resource metrics; OOMKilled, CrashLoopBackOff,
+Pending, image-pull diagnostics, alerts, global search, and the guided
+enrollment workflow remain unimplemented. No UPG requirement is complete and
+no lifecycle qualification status changes.
+
+Bounded pod status observations — 2026-12-04 (partial UPG-13/UPG-14/UPG-23):
+the existing agent workload collector now reports pod identity (including UID),
+owner, node, phase/readiness, conditions, container/init/ephemeral states,
+restart counts, image references and observed image IDs, resource requests and
+limits, and current/previous termination evidence. The collector does not read
+Secrets, environment values, volume contents, logs, or events. A bounded issue
+classifier distinguishes current CrashLoopBackOff, image-pull and container
+waiting reasons, unschedulable pods, non-ready pods, prolonged Pending pods
+(after a two-minute grace), stuck termination, and historical versus active
+OOMKilled evidence; exit code 137 alone is not treated as OOMKilled. Excessive
+restart counts are active only while waiting or with a termination in the last
+30 minutes; otherwise they are historical. Pod, container, condition, report
+limits, and a 768 KiB pod-observation wire budget
+make truncation explicit. The signed
+agent report carries these observations through the existing PostgreSQL-backed
+workload snapshot. An organization-authorized, read-only HTTP endpoint provides
+bounded filtering and pagination, and the Workloads page now defaults to active
+issues with separate all-pods and historical-issue views. API contract, filter,
+agent classifier, paginated collection, dashboard typecheck/lint/tests/build,
+and `git diff --check` passed in an isolated candidate worktree. This endpoint
+filters an existing bounded JSONB snapshot (at most 2,000 pod observations); it
+does not yet provide normalized indexed workload storage or fleet-wide scale
+qualification. Kubernetes event reasons such as probe, mount, quota, or detailed
+scheduler messages, workload-controller health aggregation, metrics, log
+access, multi-cluster issue aggregation, alerts, and detailed per-pod events
+remain incomplete. No live candidate deployment, real unhealthy workload test,
+browser verification, or lifecycle qualification was performed; the persistent
+hub and existing cluster registration were not changed. This remains partial
+evidence only and changes no qualification status.
+
+Local candidate deployment and authenticated Workloads-page verification —
+2026-12-05 (partial UPG-13/UPG-14/UPG-23): the persistent local development
+hub's API and dashboard were upgraded in place to candidate source
+`b7a9119c0fdf6e0e28807c2a83924d3a15a5d326`; their predecessor containers were
+retained for rollback. Both candidate containers passed readiness checks. The
+remaining hub services were not upgraded in this step: scheduler and agent
+relay still run the earlier `cf510e7` image, while PostgreSQL and Keycloak
+remain the existing persistent instances. An actual browser completed Keycloak
+OIDC login, received a Secure and HttpOnly session cookie, and opened the
+authenticated `/workloads` route against the live API. The page showed the
+organization and the cluster's workload-safety summary, returned an empty pod
+page as an array, and clearly marked pod-level observations incomplete; it
+reported zero matching pod issues without implying that workloads were healthy.
+This route exposed a null-to-array contract defect in the preceding candidate;
+the API now emits `items: []`, the dashboard defensively normalizes absent items,
+and an HTTP contract regression test covers the response. The API test, dashboard
+typecheck/lint/unit suite/build, and authenticated browser check passed. Private
+owner-only evidence records local image IDs, archive checksums, browser result,
+and rollback container identities. The `kordex-spoke` Deployment is scaled to
+zero; a separate `kordex-current-agent` and operator Deployment are running
+with image digests distinct from the locally built candidate, and their source
+revision was not verified. No candidate pod-level report was present. The
+single-node local K3s cluster therefore does not demonstrate candidate agent
+collection or qualify worker maintenance. This is not live unhealthy-workload
+classification or lifecycle execution evidence. No real OOMKilled,
+CrashLoopBackOff, Pending, or image-pull workload was tested. Fleet-wide issue
+aggregation, normalized indexed storage, events, metrics, logs, alerts,
+onboarding, scale qualification, and lifecycle qualification remain incomplete.
+No UPG requirement is complete and no qualification status changes.
+
+Signed pod-report PostgreSQL/API integration — 2026-12-04 (same partial
+UPG-14/UPG-23): a disposable loopback-only PostgreSQL 17 container backed an
+integration test that registered a cluster, enrolled an Ed25519 agent identity,
+accepted a protocol-signed workload report through the real agent HTTP route,
+read the persisted JSONB observations through the organization-authorized
+paginated pod endpoint, and confirmed an unassigned tenant received HTTP 403.
+The integration test passed. Its pod states are synthetic fixtures; it proves
+signature verification, report validation, PostgreSQL persistence, query
+projection, and tenant authorization, not Kubernetes collection on a live
+cluster or dashboard browser rendering. The disposable database was removed.
+
 Application-level restore and audit-integrity disclosure — 2026-12-04
 (partial UPG-18): a private pre-deployment PostgreSQL backup was restored into
 an isolated database, then migrations 015–017 were applied by current source

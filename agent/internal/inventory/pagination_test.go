@@ -166,6 +166,9 @@ func TestWorkloadInventoryPaginationAndFailedContinuationAreExplicit(t *testing.
 				if _, ok := inventory.ResourceVersions["pods"]; ok {
 					t.Fatal("incomplete pod list published a complete resource version")
 				}
+				if inventory.PodObservationsComplete || len(inventory.PodObservations) != 1 || inventory.PodObservations[0].UID != "pod-uid-1" {
+					t.Fatalf("partial pod status was not retained with incomplete marker: %+v", inventory.PodObservations)
+				}
 			} else {
 				if inventory.Summary.Pods != 2 {
 					t.Fatalf("collector lost paginated pods: got %d state=%s reason=%s versions=%+v", inventory.Summary.Pods, inventory.State, inventory.ReasonCode, inventory.ResourceVersions)
@@ -175,6 +178,9 @@ func TestWorkloadInventoryPaginationAndFailedContinuationAreExplicit(t *testing.
 				}
 				if inventory.ResourceVersions["pods"] != "42" || inventory.ResourceVersions["nodes"] != "42" || len(inventory.ResourceVersions) != 12 {
 					t.Fatalf("complete per-resource snapshot versions missing: %+v", inventory.ResourceVersions)
+				}
+				if !inventory.PodObservationsComplete || len(inventory.PodObservations) != 2 || inventory.PodObservations[1].UID != "pod-uid-2" {
+					t.Fatalf("complete pod status observations missing: %+v", inventory.PodObservations)
 				}
 				for resource, version := range inventory.ResourceVersions {
 					if version != "42" {
@@ -200,14 +206,14 @@ func workloadInventoryClients(t *testing.T, failPodContinuation bool) (*fake.Cli
 			}
 			if options.Continue == "" {
 				return true, &corev1.PodList{ListMeta: metav1.ListMeta{ResourceVersion: "42", Continue: "pods-page-2"}, Items: []corev1.Pod{
-					{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "pod-1"}, Status: corev1.PodStatus{Phase: corev1.PodRunning}},
+					{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "pod-1", UID: "pod-uid-1"}, Status: corev1.PodStatus{Phase: corev1.PodRunning}},
 				}}, nil
 			}
 			if failPodContinuation {
 				return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "", errors.New("fixture continuation denied"))
 			}
 			return true, &corev1.PodList{ListMeta: metav1.ListMeta{ResourceVersion: "42"}, Items: []corev1.Pod{
-				{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "pod-2"}, Status: corev1.PodStatus{Phase: corev1.PodRunning}},
+				{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "pod-2", UID: "pod-uid-2"}, Status: corev1.PodStatus{Phase: corev1.PodRunning}},
 			}}, nil
 		}
 		if options.ResourceVersion != "42" || options.ResourceVersionMatch != metav1.ResourceVersionMatchExact {

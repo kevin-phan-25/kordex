@@ -27,6 +27,7 @@ Set `KORDEX_DASHBOARD_URL=http://127.0.0.1:3000` for loopback development; the a
 | `KORDEX_OIDC_API_SCOPES` | Required API scopes to request in access-token mode |
 | `KORDEX_SESSION_SECRET` | Random key material used to derive the AES-256-GCM session-cookie key |
 | `KORDEX_PRODUCT_NAME` | Configurable product label |
+| `KORDEX_EDITION` | Informational edition badge (`Community` by default; `Enterprise` for private Enterprise deployments). This value does not authorize features. |
 
 OIDC bearer tokens are stored only inside an authenticated encrypted, HTTP-only, secure, same-site cookie. Tokens are never exposed to React client state or browser local storage. The cookie key must be shared across replicas. Organization memberships and roles are checked by the management API on every request. The sidebar lists the signed-in user's authorized organizations; switching revalidates membership with the management API before replacing the encrypted session's active organization and role. The control plane remains the authorization authority.
 

@@ -7,7 +7,7 @@ import {LiveRefresh} from '../../../components/live-refresh'
 import {Shell} from '../../../components/shell'
 import {Status} from '../../../components/status'
 import {api} from '../../../lib/api'
-import {publicBrand,requireSession} from '../../../lib/auth'
+import {publicBrand,publicEdition,requireSession} from '../../../lib/auth'
 import type {Approval,Campaign,CampaignEvent,Page,Target} from '../../../lib/types'
 import {approvalBlockedByParticipation} from '../../../lib/campaign-approval'
 import {campaignWindowStatus} from '../../../lib/campaign-window'
@@ -32,7 +32,7 @@ export default async function CampaignDetail({params}:{params:Promise<{id:string
       : approval.stage===campaign.stage&&approval.epoch===campaign.approvalEpoch
   )
 
-  return <Shell brand={publicBrand()} identity={{name:session.name,email:session.email,role:session.role,subject:session.sub}} organization={session.organizationID} organizationName={session.organizationName}>
+  return <Shell brand={publicBrand()} edition={publicEdition()} identity={{name:session.name,email:session.email,role:session.role,subject:session.sub}} organization={session.organizationID} organizationName={session.organizationName}>
     <div className="eyebrow">OPERATIONS / CAMPAIGNS / DETAIL</div>
     <div className="page-title-row">
       <div>

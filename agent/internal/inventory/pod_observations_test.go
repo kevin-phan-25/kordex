@@ -1,0 +1,144 @@
+package inventory
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	types "k8s.io/apimachinery/pkg/types"
+	"kordex.local/api/protocol"
+)
+
+func TestPodObservationCapturesContainerStateAndHistoricalOOM(t *testing.T) {
+	finished := metav1.NewTime(time.Now().UTC().Add(-time.Minute))
+	pod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "uid-1", Namespace: "apps", Name: "api-0", CreationTimestamp: metav1.NewTime(time.Now().UTC().Add(-time.Hour))},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "api", Image: "registry.example/api@sha256:abcd", Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("128Mi")}, Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("256Mi")}}}}},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning, QOSClass: corev1.PodQOSBurstable,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: "api", Image: "registry.example/api:stable", ImageID: "registry.example/api@sha256:abcd", Ready: true, RestartCount: 1,
+				State:                corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(time.Now().UTC())}},
+				LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Reason: "OOMKilled", ExitCode: 137, FinishedAt: finished}},
+			}},
+		},
+	}
+	observed, complete := observePod(&pod, nil, time.Now().UTC())
+	if !complete {
+		t.Fatal("observation unexpectedly incomplete")
+	}
+	if observed.UID != "uid-1" || observed.Phase != "Running" || !observed.Ready || len(observed.Containers) != 1 {
+		t.Fatalf("pod identity or state lost: %+v", observed)
+	}
+	container := observed.Containers[0]
+	if container.Image != "registry.example/api@sha256:abcd" || container.ImageID != "registry.example/api@sha256:abcd" || container.State != "Running" || container.LastTerminationReason != "OOMKilled" || container.LastExitCode == nil || *container.LastExitCode != 137 || container.Limits["memory"] != "256Mi" {
+		t.Fatalf("container status evidence incomplete: %+v", container)
+	}
+	if len(observed.Issues) != 1 || observed.Issues[0].Code != "OOMKilled" || observed.Issues[0].State != "Historical" {
+		t.Fatalf("recovered OOM incident was not historical: %+v", observed.Issues)
+	}
+}
+
+func TestPodObservationClassifiesCrashLoopSchedulingAndImages(t *testing.T) {
+	crashLoop := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "uid-crash", Namespace: "apps", Name: "crash"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "api", Image: "registry.example/api"}}},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}, ContainerStatuses: []corev1.ContainerStatus{{Name: "api", RestartCount: 8, State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}, LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Reason: "OOMKilled", ExitCode: 137}}}}},
+	}
+	issues := testObservePod(&crashLoop).Issues
+	if !hasPodIssue(issues, "CrashLoopBackOff", "Active") || !hasPodIssue(issues, "OOMKilled", "Active") || !hasPodIssue(issues, "ExcessiveRestarts", "Active") || !hasPodIssue(issues, "NotReady", "Active") {
+		t.Fatalf("crash-loop evidence incomplete: %+v", issues)
+	}
+
+	pending := corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "uid-pending", Namespace: "apps", Name: "pending", CreationTimestamp: metav1.NewTime(time.Now().UTC().Add(-5 * time.Minute))}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "api", Image: "private.example/api:v2"}}}, Status: corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: "Unschedulable"}}}}
+	pendingObservation := testObservePod(&pending)
+	issues = pendingObservation.Issues
+	if !hasPodIssue(issues, "Pending", "Active") || !hasPodIssue(issues, "Unschedulable", "Active") {
+		t.Fatalf("scheduler evidence incomplete: %+v", issues)
+	}
+	if len(pendingObservation.Containers) != 1 || pendingObservation.Containers[0].State != "Unknown" || pendingObservation.Containers[0].Image != "private.example/api:v2" {
+		t.Fatalf("unscheduled pod spec was omitted: %+v", pendingObservation.Containers)
+	}
+
+	imageFailure := corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "uid-image", Namespace: "apps", Name: "image"}, Status: corev1.PodStatus{Phase: corev1.PodPending, ContainerStatuses: []corev1.ContainerStatus{{Name: "api", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}}}}}
+	issues = testObservePod(&imageFailure).Issues
+	if !hasPodIssue(issues, "ImagePullBackOff", "Active") {
+		t.Fatalf("image pull evidence missing: %+v", issues)
+	}
+}
+
+func TestSuccessfulJobPodIsNotUnhealthyAndPodObservationLimitIsExplicit(t *testing.T) {
+	completed := corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "uid-done", Namespace: "apps", Name: "job"}, Status: corev1.PodStatus{Phase: corev1.PodSucceeded, ContainerStatuses: []corev1.ContainerStatus{{Name: "job", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}}}}}}
+	if issues := testObservePod(&completed).Issues; len(issues) != 0 {
+		t.Fatalf("completed job classified as unhealthy: %+v", issues)
+	}
+
+	pods := make([]corev1.Pod, maxPodObservationsPerReport+1)
+	for i := range pods {
+		pods[i] = corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: types.UID(fmt.Sprintf("uid-%d", i)), Namespace: "apps", Name: "pod"}}
+	}
+	observations, complete := collectPodObservations(pods, nil, time.Now().UTC())
+	if complete || len(observations) != maxPodObservationsPerReport {
+		t.Fatalf("truncation was not reported explicitly: complete=%v count=%d", complete, len(observations))
+	}
+}
+
+func TestNewPendingPodIsNotReportedAsAnIncidentBeforeSchedulingGrace(t *testing.T) {
+	pod := corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "uid-new", Namespace: "apps", Name: "new", CreationTimestamp: metav1.NewTime(time.Now().UTC().Add(-30 * time.Second))}, Status: corev1.PodStatus{Phase: corev1.PodPending}}
+	if issues := testObservePod(&pod).Issues; len(issues) != 0 {
+		t.Fatalf("new pod was treated as a scheduling incident: %+v", issues)
+	}
+}
+
+func TestOldRestartBurstIsHistoricalAfterContainerRecovered(t *testing.T) {
+	finished := metav1.NewTime(time.Now().UTC().Add(-time.Hour))
+	pod := corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "uid-recovered", Namespace: "apps", Name: "recovered"}, Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}, ContainerStatuses: []corev1.ContainerStatus{{Name: "app", Ready: true, RestartCount: 9, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}, LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Reason: "Error", FinishedAt: finished}}}}}}
+	issues := testObservePod(&pod).Issues
+	if !hasPodIssue(issues, "ExcessiveRestarts", "Historical") || hasPodIssue(issues, "ExcessiveRestarts", "Active") {
+		t.Fatalf("old restart burst was not represented as historical: %+v", issues)
+	}
+}
+
+func TestPodObservationWireBudgetMakesTruncationExplicit(t *testing.T) {
+	image := "registry.example/" + strings.Repeat("x", 900)
+	pods := make([]corev1.Pod, 1200)
+	for i := range pods {
+		pods[i] = corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: types.UID(fmt.Sprintf("uid-%d", i)), Namespace: "apps", Name: fmt.Sprintf("pod-%04d", i)}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: image}}}, Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{Name: "app", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}}}
+	}
+	observations, complete := collectPodObservations(pods, nil, time.Now().UTC())
+	if complete || len(observations) == 0 || len(observations) >= len(pods) {
+		t.Fatalf("wire budget did not bound pod evidence: complete=%v count=%d", complete, len(observations))
+	}
+}
+
+func TestPodContainerEvidenceLimitIsExplicit(t *testing.T) {
+	pod := corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "uid-many", Namespace: "apps", Name: "many"}}
+	for i := 0; i < protocol.MaxPodContainerEvidence+1; i++ {
+		name := fmt.Sprintf("container-%02d", i)
+		pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{Name: name, Image: "example/image"})
+		pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, corev1.ContainerStatus{Name: name, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}})
+	}
+	observations, complete := collectPodObservations([]corev1.Pod{pod}, nil, time.Now().UTC())
+	if complete || len(observations) != 1 || len(observations[0].Containers) != protocol.MaxPodContainerEvidence {
+		t.Fatalf("per-pod container bound was not explicit: complete=%v observations=%+v", complete, observations)
+	}
+}
+
+func hasPodIssue(issues []protocol.PodIssueEvidence, code, state string) bool {
+	for _, issue := range issues {
+		if issue.Code == code && issue.State == state {
+			return true
+		}
+	}
+	return false
+}
+
+func testObservePod(pod *corev1.Pod) protocol.PodObservation {
+	observation, _ := observePod(pod, nil, time.Now().UTC())
+	return observation
+}

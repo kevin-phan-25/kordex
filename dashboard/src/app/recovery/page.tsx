@@ -3,7 +3,7 @@ import {ArrowLeft,ArrowRight,ShieldAlert} from 'lucide-react'
 import {Shell} from '../../components/shell'
 import {Status} from '../../components/status'
 import {api} from '../../lib/api'
-import {publicBrand,requireSession} from '../../lib/auth'
+import {publicBrand,publicEdition,requireSession} from '../../lib/auth'
 import type {Cluster,Operation,Page} from '../../lib/types'
 import {date,relative,shortID} from '../../lib/format'
 import {explainBlockerCode} from '../../lib/safety-visibility'
@@ -29,7 +29,7 @@ export default async function RecoveryPage({searchParams}:{searchParams:Promise<
   const hasNext=operations.items.length===pageSize
   const previousOffset=Math.max(0,offset-pageSize)
   const nextOffset=offset+pageSize
-  return <Shell brand={publicBrand()} identity={{name:session.name,email:session.email,role:session.role,subject:session.sub}} organization={session.organizationID} organizationName={session.organizationName}>
+  return <Shell brand={publicBrand()} edition={publicEdition()} identity={{name:session.name,email:session.email,role:session.role,subject:session.sub}} organization={session.organizationID} organizationName={session.organizationName}>
     <div className="eyebrow">OPERATIONS / RECOVERY REVIEW</div>
     <div className="page-title-row">
       <div><h1 className="page-title">Recovery and failures</h1><p className="page-subtitle">Review blocked, failed, and recovery-required operations across this organization.</p></div>

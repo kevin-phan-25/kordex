@@ -8069,8 +8069,8 @@
     "/v1/organizations/{organizationID}/clusters/{clusterID}/workloads": {
       "get": {
         "operationId": "getClusterWorkloadInventory",
-        "summary": "Read bounded workload, disruption budget, storage, and node safety observations for a cluster",
-        "description": "Returns the latest agent-observed workload and storage snapshot with an explicit freshness flag. Partial, unknown, stale, or absent evidence does not imply safety or authorize maintenance; the local operator rechecks live Kubernetes state before mutation.",
+        "summary": "Read bounded workload controller, disruption budget, storage, and node safety observations for a cluster",
+        "description": "Returns the latest agent-observed controller and maintenance-safety snapshot with explicit freshness. Individual pod status details are read from the paginated /workloads/pods endpoint. Partial, unknown, stale, or absent evidence does not imply safety or authorize maintenance; the local operator rechecks live Kubernetes state before mutation.",
         "security": [
           {
             "bootstrapBearer": []
@@ -9118,6 +9118,166 @@
           },
           "503": {
             "description": "Lifecycle storage unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/organizations/{organizationID}/clusters/{clusterID}/workloads/pods": {
+      "get": {
+        "operationId": "listClusterPodObservations",
+        "summary": "List bounded pod status and issue observations for a cluster",
+        "description": "Returns organization-authorized, agent-reported pod/container status from the latest bounded workload snapshot. Pagination and filters are applied to that snapshot; incomplete or stale observations remain explicitly marked and are not maintenance authority. Logs, Secret data, and application environment values are never returned.",
+        "security": [
+          {
+            "bootstrapBearer": []
+          },
+          {
+            "oidcBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "organizationID",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "clusterID",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2000,
+              "default": 0
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "namespace",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 253
+            }
+          },
+          {
+            "name": "issue",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "issueState",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "Active",
+                "Historical",
+                "All"
+              ],
+              "default": "Active"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated pod observations from the latest snapshot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PodObservationsPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid pagination or filter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Organization membership required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Cluster not found in the organization",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Workload inventory capability unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -12747,6 +12907,17 @@
               "$ref": "#/components/schemas/NodeSafetyEvidence"
             },
             "nullable": true
+          },
+          "podObservationsComplete": {
+            "type": "boolean"
+          },
+          "podObservations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PodObservation"
+            },
+            "maxItems": 2000,
+            "nullable": true
           }
         },
         "additionalProperties": false,
@@ -13398,6 +13569,351 @@
           "controlPlaneVersions"
         ],
         "additionalProperties": false
+      },
+      "PodObservation": {
+        "type": "object",
+        "properties": {
+          "uid": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "namespace": {
+            "type": "string",
+            "maxLength": 253
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 253
+          },
+          "ownerKind": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "ownerName": {
+            "type": "string",
+            "maxLength": 253
+          },
+          "nodeName": {
+            "type": "string",
+            "maxLength": 253
+          },
+          "phase": {
+            "type": "string",
+            "enum": [
+              "",
+              "Pending",
+              "Running",
+              "Succeeded",
+              "Failed",
+              "Unknown"
+            ]
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "deletionAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "qosClass": {
+            "type": "string",
+            "enum": [
+              "",
+              "Guaranteed",
+              "Burstable",
+              "BestEffort"
+            ]
+          },
+          "priorityClass": {
+            "type": "string"
+          },
+          "conditions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PodConditionEvidence"
+            },
+            "maxItems": 32
+          },
+          "containers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PodContainerEvidence"
+            },
+            "maxItems": 64
+          },
+          "issues": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PodIssueEvidence"
+            },
+            "maxItems": 16
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "uid",
+          "namespace",
+          "name",
+          "phase",
+          "ready",
+          "containers",
+          "issues"
+        ]
+      },
+      "PodConditionEvidence": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "True",
+              "False",
+              "Unknown"
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "lastTransitionTime": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "status"
+        ]
+      },
+      "PodContainerEvidence": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 253
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "init",
+              "container",
+              "ephemeral"
+            ]
+          },
+          "image": {
+            "type": "string",
+            "maxLength": 1024
+          },
+          "imageId": {
+            "type": "string",
+            "maxLength": 2048
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "restartCount": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "Waiting",
+              "Running",
+              "Terminated",
+              "Unknown"
+            ]
+          },
+          "waitingReason": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "terminationReason": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "exitCode": {
+            "type": "integer",
+            "format": "int32",
+            "nullable": true
+          },
+          "startedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "finishedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "lastTerminationReason": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "lastExitCode": {
+            "type": "integer",
+            "format": "int32",
+            "nullable": true
+          },
+          "lastFinishedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "requests": {
+            "type": "object",
+            "maxProperties": 64,
+            "additionalProperties": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          "limits": {
+            "type": "object",
+            "maxProperties": 64,
+            "additionalProperties": {
+              "type": "string",
+              "maxLength": 128
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "kind",
+          "ready",
+          "restartCount",
+          "state"
+        ]
+      },
+      "PodIssueEvidence": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": [
+              "ContainerCannotRun",
+              "ContainerConfigError",
+              "ContainerCreateError",
+              "ContainerCreating",
+              "ContainerError",
+              "ContainerRunError",
+              "CrashLoopBackOff",
+              "ErrImagePull",
+              "ExcessiveRestarts",
+              "Failed",
+              "ImagePullBackOff",
+              "InitContainerFailure",
+              "InvalidImageName",
+              "NotReady",
+              "OOMKilled",
+              "Pending",
+              "PodInitializing",
+              "StuckTerminating",
+              "UnexpectedTermination",
+              "Unschedulable"
+            ]
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "Info",
+              "Warning",
+              "Critical"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "Active",
+              "Historical"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "code",
+          "severity",
+          "state"
+        ]
+      },
+      "PodObservationsPage": {
+        "type": "object",
+        "properties": {
+          "observedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "fresh": {
+            "type": "boolean"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "Observed",
+              "Partial",
+              "Unknown"
+            ]
+          },
+          "complete": {
+            "type": "boolean"
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2000
+          },
+          "issueCounts": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PodObservation"
+            },
+            "maxItems": 100
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2000
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "fresh",
+          "state",
+          "complete",
+          "total",
+          "issueCounts",
+          "items",
+          "limit",
+          "offset"
+        ]
       }
     }
   }

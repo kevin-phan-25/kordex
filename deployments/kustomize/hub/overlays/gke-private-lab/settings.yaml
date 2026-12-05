@@ -5,6 +5,7 @@ metadata:
   namespace: kordex-management
 data:
   productName: Kordex
+  edition: Community
   oidcIssuer: https://keycloak.localhost:8443/realms/kordex
   oidcAudience: kordex-dashboard
   oidcClientID: kordex-dashboard

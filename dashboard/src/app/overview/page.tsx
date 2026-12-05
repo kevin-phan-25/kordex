@@ -1,9 +1,9 @@
 import Link from 'next/link'
-import {AlertTriangle,ArrowRight,Boxes,Layers,Server,ShieldAlert,Workflow} from 'lucide-react'
+import {AlertTriangle,ArrowRight,Boxes,Layers,Plus,Server,ShieldAlert,Workflow} from 'lucide-react'
 import {Shell} from '../../components/shell'
 import {Status} from '../../components/status'
 import {api} from '../../lib/api'
-import {publicBrand,requireSession} from '../../lib/auth'
+import {publicBrand,publicEdition,requireSession} from '../../lib/auth'
 import type {Campaign,Cluster,InventoryNode,Page,Summary} from '../../lib/types'
 import {relative,shortID} from '../../lib/format'
 
@@ -31,24 +31,30 @@ export default async function Overview(){
   const nodes=nodeLoad.value??{items:[],limit:5,offset:0}
   const activeCampaigns=campaigns.items.filter(c=>!terminal.includes(c.phase))
   const metrics=[
-    ['Fleets',summary?.fleets??'—','Organization inventory',Layers,'teal','/fleet?tab=fleets'],
-    ['Sites',summary?.sites??'—','Geographic locations',Layers,'teal','/fleet?tab=sites'],
-    ['Clusters',summary?.clusters??'—',summary?`${summary.disconnectedClusters} with stale agent evidence`:'Summary unavailable',Server,'orange','/fleet?tab=clusters'],
-    ['Nodes',summary?.nodes??'—',summary?`${summary.healthyNodes} healthy with fresh reports`:'Summary unavailable',Boxes,'','/fleet?tab=nodes'],
-    ['Active campaigns',summary?.activeCampaigns??'—','Across all rollout stages',Workflow,'orange','/campaigns'],
-    ['Unhealthy / unknown',summary?summary.unhealthyNodes+summary.unknownNodes:'—',summary?`${summary.unknownNodes} unknown`:'Summary unavailable',ShieldAlert,'red','/fleet?tab=nodes'],
-    ['Blocked operations',summary?.blockedOperations??'—',summary?`${summary.retainedReservations} reservations retained`:'Summary unavailable',AlertTriangle,'red','/recovery?phase=Blocked'],
-    ['Failed operations',summary?.failedOperations??'—',summary?`${summary.pendingOperations} pending delivery`:'Summary unavailable',AlertTriangle,'orange','/recovery?phase=Failed'],
+    ['Clusters',summary?.clusters??'—',summary?`${summary.disconnectedClusters} disconnected or stale`:'Summary unavailable',Server,'orange','/fleet?tab=clusters'],
+    ['Nodes ready',summary?`${summary.healthyNodes} / ${summary.nodes}`:'—',summary?`${summary.unhealthyNodes+summary.unknownNodes} unhealthy or unknown`:'Summary unavailable',Boxes,'teal','/fleet?tab=nodes'],
+    ['Active maintenance',summary?.activeCampaigns??'—','Campaigns across the organization',Workflow,'orange','/campaigns'],
+    ['Needs review',summary?summary.blockedOperations+summary.failedOperations:'—',summary?`${summary.blockedOperations} blocked · ${summary.failedOperations} failed`:'Summary unavailable',ShieldAlert,'red','/recovery'],
+    ['Sites and fleets',summary?`${summary.sites} / ${summary.fleets}`:'—','Organization structure',Layers,'teal','/fleet?tab=sites'],
   ] as const
 
-  return <Shell brand={publicBrand()} identity={{name:session.name,email:session.email,role:session.role,subject:session.sub}} organization={session.organizationID} organizationName={session.organizationName}>
+  return <Shell brand={publicBrand()} edition={publicEdition()} identity={{name:session.name,email:session.email,role:session.role,subject:session.sub}} organization={session.organizationID} organizationName={session.organizationName}>
     <div className="eyebrow">FLEET OPERATIONS / OVERVIEW</div>
-    <div className="page-title-row"><div><h1 className="page-title">Fleet overview</h1><p className="page-subtitle">A live view of infrastructure health and maintenance activity.</p></div><div style={{display:'flex',alignItems:'center',gap:10}}><span className="secondary-cell">Updated {summary?relative(summary.observedAt):'—'}</span><Link className="button primary" href="/campaigns/new"><Workflow size={14}/>Plan maintenance</Link></div></div>
+    <div className="page-title-row"><div><h1 className="page-title">Fleet overview</h1><p className="page-subtitle">See what is connected, what needs attention, and what maintenance is underway.</p></div><div style={{display:'flex',alignItems:'center',gap:10}}><span className="secondary-cell">Updated {summary?relative(summary.observedAt):'—'}</span><Link className="button" href="/settings/admin?tab=clusters"><Plus size={14}/>Connect cluster</Link><Link className="button primary" href="/campaigns/new"><Workflow size={14}/>Plan maintenance</Link></div></div>
     {(summaryLoad.failed||campaignLoad.failed||clusterLoad.failed||nodeLoad.failed)&&<div className="banner warning"><AlertTriangle size={16}/><span>Some dashboard data could not be loaded. The affected sections are marked unavailable; empty results are not treated as zero inventory.</span></div>}
     {summary&&(summary.disconnectedClusters>0||summary.blockedOperations>0||summary.retainedReservations>0)&&<div className="banner warning"><AlertTriangle size={16}/><span>{summary.disconnectedClusters>0&&`${summary.disconnectedClusters} clusters have stale agent or inventory evidence. `}{summary.blockedOperations>0&&`${summary.blockedOperations} operations are blocked and need review. `}{summary.retainedReservations>0&&`${summary.retainedReservations} reservations remain held until terminal status is verified.`}</span></div>}
 
-    <div className="metrics-grid">{metrics.slice(0,4).map(([label,value,foot,Icon,tone,href])=><Link className="card metric" key={label} href={href} aria-label={`${label}: ${typeof value==='number'?value.toLocaleString():value}. ${foot}`}><div className="metric-top"><span>{label}</span><span className={`metric-icon ${tone}`}><Icon size={15}/></span></div><div className="metric-value">{typeof value==='number'?value.toLocaleString():value}</div><div className="metric-foot">{foot}</div></Link>)}</div>
-    <div className="metrics-grid">{metrics.slice(4).map(([label,value,foot,Icon,tone,href])=><Link className="card metric" key={label} href={href} aria-label={`${label}: ${typeof value==='number'?value.toLocaleString():value}. ${foot}`}><div className="metric-top"><span>{label}</span><span className={`metric-icon ${tone}`}><Icon size={15}/></span></div><div className="metric-value">{typeof value==='number'?value.toLocaleString():value}</div><div className="metric-foot">{foot}</div></Link>)}</div>
+    <div className="metrics-grid overview-metrics">{metrics.map(([label,value,foot,Icon,tone,href])=><Link className="card metric" key={label} href={href} aria-label={`${label}: ${typeof value==='number'?value.toLocaleString():value}. ${foot}`}><div className="metric-top"><span>{label}</span><span className={`metric-icon ${tone}`}><Icon size={15}/></span></div><div className="metric-value">{typeof value==='number'?value.toLocaleString():value}</div><div className="metric-foot">{foot}</div></Link>)}</div>
+
+    <section className="card attention-card"><div className="card-head"><div><h2 className="card-title">Needs attention</h2><div className="card-description">Items based on the latest available hub observations</div></div><Link className="table-link" href="/recovery">Review operations <ArrowRight size={12}/></Link></div><div className="attention-list">
+      {summaryLoad.failed?<div className="empty"><strong>Attention summary unavailable</strong>Refresh the page or check system health.</div>:<>
+        {summary&&summary.disconnectedClusters>0&&<Link className="attention-item" href="/fleet?tab=clusters"><span className="attention-icon warning"><AlertTriangle size={15}/></span><span><strong>{summary.disconnectedClusters} cluster{summary.disconnectedClusters===1?'':'s'} disconnected or stale</strong><small>Review agent connection and last report time.</small></span><ArrowRight size={15}/></Link>}
+        {summary&&summary.unhealthyNodes+summary.unknownNodes>0&&<Link className="attention-item" href="/fleet?tab=nodes"><span className="attention-icon warning"><Server size={15}/></span><span><strong>{summary.unhealthyNodes+summary.unknownNodes} node{summary.unhealthyNodes+summary.unknownNodes===1?'':'s'} unhealthy or unknown</strong><small>Unknown includes missing or stale health evidence.</small></span><ArrowRight size={15}/></Link>}
+        {summary&&summary.blockedOperations>0&&<Link className="attention-item" href="/recovery?phase=Blocked"><span className="attention-icon danger"><ShieldAlert size={15}/></span><span><strong>{summary.blockedOperations} operation{summary.blockedOperations===1?'':'s'} blocked</strong><small>Open the operation to read its safety reason.</small></span><ArrowRight size={15}/></Link>}
+        {summary&&summary.failedOperations>0&&<Link className="attention-item" href="/recovery?phase=Failed"><span className="attention-icon warning"><AlertTriangle size={15}/></span><span><strong>{summary.failedOperations} operation{summary.failedOperations===1?'':'s'} failed</strong><small>Review the operation result and recovery status.</small></span><ArrowRight size={15}/></Link>}
+        {summary&&summary.disconnectedClusters===0&&summary.unhealthyNodes===0&&summary.unknownNodes===0&&summary.blockedOperations===0&&summary.failedOperations===0&&<div className="empty"><strong>No cluster, node, or operation issues in this summary</strong>Workload observations are reviewed per cluster and are not included in this aggregate yet. <Link className="table-link" href="/workloads">View workload evidence</Link></div>}
+      </>}
+    </div></section>
 
     <div className="grid-two">
       <section className="card"><div className="card-head"><div><h2 className="card-title">Fleet health</h2><div className="card-description">Node readiness using current agent evidence</div></div><Link className="table-link" href="/fleet">View nodes <ArrowRight size={12}/></Link></div><div className="card-body">

@@ -4,7 +4,7 @@ import {Shell} from '../../../../components/shell'
 import {Status} from '../../../../components/status'
 import {NodeWorkloadSafetyPanel} from '../../../../components/workload-safety-panel'
 import {api} from '../../../../lib/api'
-import {publicBrand,requireSession} from '../../../../lib/auth'
+import {publicBrand,publicEdition,requireSession} from '../../../../lib/auth'
 import type {InventoryNode,Page,WorkloadInventorySnapshot} from '../../../../lib/types'
 import {date} from '../../../../lib/format'
 import {canPlanCampaign,exactNodeCampaignTarget} from '../../../../lib/campaign-target'
@@ -32,7 +32,7 @@ export default async function NodeDetailPage({params,searchParams}:{params:Promi
   const node=item?.node
   const nodeSafety=workloadSnapshot?.inventory?.nodes.find(n=>n.nodeUid===uid||n.nodeName===node?.name)
   const health=item?(item.fresh?(node?.ready?'Healthy':'Unhealthy'):'Unknown'):'Unknown'
-  return <Shell brand={publicBrand()} identity={{name:session.name,email:session.email,role:session.role,subject:session.sub}} organization={session.organizationID} organizationName={session.organizationName}>
+  return <Shell brand={publicBrand()} edition={publicEdition()} identity={{name:session.name,email:session.email,role:session.role,subject:session.sub}} organization={session.organizationID} organizationName={session.organizationName}>
     <div className="eyebrow">INVENTORY / NODE DETAIL</div>
     <div className="page-title-row"><div><div className="detail-heading"><h1 className="page-title">{node?.name??'Node detail'}</h1>{item&&<Status value={health}/>}</div><p className="page-subtitle">Reported metadata is inventory evidence, not a compatibility or maintenance approval.</p><div className="detail-id">UID {uid}</div></div><div style={{display:'flex',gap:8,flexWrap:'wrap'}}>{canPlanCampaign(session.role)&&item&&node&&exactNodeCampaignTarget(item,item.clusterId,node.uid)&&<Link className="button primary" href={`/campaigns/new?clusterId=${encodeURIComponent(item.clusterId)}&nodeUid=${encodeURIComponent(node.uid)}`}><Wrench size={14}/>Plan maintenance</Link>}<Link className="button" href={clusterId?`/fleet?tab=nodes&clusterId=${encodeURIComponent(clusterId)}`:'/fleet'}><ArrowLeft size={14}/>Back to inventory</Link></div></div>
     {!clusterId&&<div className="banner warning">A cluster must be selected to look up a node identity.</div>}
