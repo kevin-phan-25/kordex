@@ -1,0 +1,151 @@
+{{- $db := required "config.databaseURLSecretName is required" .Values.config.databaseURLSecretName -}}
+{{- $witnessKey := required "config.witnessPrivateKeySecretName is required" .Values.config.witnessPrivateKeySecretName -}}
+{{- $tls := required "config.witnessTLSSecretName is required" .Values.config.witnessTLSSecretName -}}
+{{- $authority := required "config.authorityPublicKeyConfigMapName is required" .Values.config.authorityPublicKeyConfigMapName -}}
+{{- $root := required "config.productionRootPublicKeyConfigMapName is required" .Values.config.productionRootPublicKeyConfigMapName -}}
+{{- $binding := required "config.witnessBindingConfigMapName is required" .Values.config.witnessBindingConfigMapName -}}
+{{- $clientCA := required "config.clientCAConfigMapName is required" .Values.config.clientCAConfigMapName -}}
+{{- if not .Values.config.witnessId }}{{ fail "config.witnessId is required" }}{{- end }}
+{{- if not .Values.config.customerId }}{{ fail "config.customerId is required" }}{{- end }}
+{{- if not .Values.config.authorityId }}{{ fail "config.authorityId is required" }}{{- end }}
+{{- if not .Values.config.endpoint }}{{ fail "config.endpoint is required" }}{{- end }}
+{{- if not .Values.config.allowedNamespaces }}{{ fail "config.allowedNamespaces must explicitly list allowed namespaces" }}{{- end }}
+{{- if not .Values.config.allowedClientSubjects }}{{ fail "config.allowedClientSubjects must explicitly list allowed mTLS clients" }}{{- end }}
+{{- if lt (int .Values.replicas) 1 }}{{ fail "replicas must be at least 1" }}{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "kordex-recovery-witness.name" . }}
+  labels:
+    app.kubernetes.io/name: kordex-recovery-witness
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  replicas: {{ .Values.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kordex-recovery-witness
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kordex-recovery-witness
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      serviceAccountName: {{ include "kordex-recovery-witness.name" . }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 15
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: recovery-witness
+          image: {{ include "kordex-recovery-witness.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/kordex-recovery-witness"]
+          args:
+            - "--listen=:{{ .Values.service.port }}"
+            - "--probe-listen=:{{ .Values.service.probePort }}"
+            - "--database-url-file=/var/run/kordex-witness/database-url"
+            - "--witness-id={{ .Values.config.witnessId }}"
+            - "--customer-id={{ .Values.config.customerId }}"
+            - "--authority-id={{ .Values.config.authorityId }}"
+            - "--allowed-namespaces={{ join "," .Values.config.allowedNamespaces }}"
+            - "--allowed-client-subjects-json"
+            - {{ toJson .Values.config.allowedClientSubjects | quote }}
+            - "--endpoint={{ .Values.config.endpoint }}"
+            - "--authority-public-key-file=/var/run/kordex-witness/authority/authority.pub.pem"
+            - "--witness-private-key-file=/var/run/kordex-witness/witness-key/{{ .Values.config.witnessPrivateKeyKey }}"
+            - "--production-root-public-key-file=/var/run/kordex-witness/root/qualification-root.pub.pem"
+            - "--witness-binding-file=/var/run/kordex-witness/binding/witness-binding.json"
+            - "--witness-binding-signature-file=/var/run/kordex-witness/binding/witness-binding.sig"
+            - "--tls-cert-file=/var/run/kordex-witness/tls/tls.crt"
+            - "--tls-key-file=/var/run/kordex-witness/tls/tls.key"
+            - "--client-ca-file=/var/run/kordex-witness/client-ca/ca.crt"
+            - "--allow-projected-secret-key"
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          ports:
+            - name: https
+              containerPort: {{ .Values.service.port }}
+              protocol: TCP
+            - name: probe
+              containerPort: {{ .Values.service.probePort }}
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: probe
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: probe
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: database-url
+              mountPath: /var/run/kordex-witness/database-url
+              subPath: {{ .Values.config.databaseURLKey }}
+              readOnly: true
+            - name: witness-key
+              mountPath: /var/run/kordex-witness/witness-key
+              readOnly: true
+            - name: authority-key
+              mountPath: /var/run/kordex-witness/authority
+              readOnly: true
+            - name: root-key
+              mountPath: /var/run/kordex-witness/root
+              readOnly: true
+            - name: binding
+              mountPath: /var/run/kordex-witness/binding
+              readOnly: true
+            - name: tls
+              mountPath: /var/run/kordex-witness/tls
+              readOnly: true
+            - name: client-ca
+              mountPath: /var/run/kordex-witness/client-ca
+              readOnly: true
+      volumes:
+        - name: database-url
+          secret:
+            secretName: {{ $db }}
+            defaultMode: 0440
+        - name: witness-key
+          secret:
+            secretName: {{ $witnessKey }}
+            defaultMode: 0440
+        - name: authority-key
+          configMap:
+            name: {{ $authority }}
+            defaultMode: 0444
+        - name: root-key
+          configMap:
+            name: {{ $root }}
+            defaultMode: 0444
+        - name: binding
+          configMap:
+            name: {{ $binding }}
+            defaultMode: 0444
+        - name: tls
+          secret:
+            secretName: {{ $tls }}
+            defaultMode: 0440
+        - name: client-ca
+          configMap:
+            name: {{ $clientCA }}
+            defaultMode: 0444

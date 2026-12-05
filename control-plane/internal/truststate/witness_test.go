@@ -210,6 +210,68 @@ func TestWitnessClientAuthenticatesFreshChallengeAndCheckpoint(t *testing.T) {
 	}
 }
 
+func TestVerifyWitnessAdvanceRequestAcceptsSignedReplayRegistryCheckpoint(t *testing.T) {
+	authorityPub, authorityPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorityFP, err := SPKIFingerprint(authorityPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	const replayProtocol = "kordex-replay-recovery-authority-v1"
+	event := replayWitnessCheckpointEvent{
+		ProtocolVersion: replayProtocol, AuthorityID: "replay-authority-1", AuthorityKeyFingerprint: authorityFP,
+		CustomerID: "replay-customer", Namespace: "production", Sequence: 1,
+		PreviousDigest: strings.Repeat("a", 64), OperationID: "reserve-run-1",
+		OperationSHA256: strings.Repeat("b", 64), Action: "reserve-run", RunID: "00000000-0000-4000-8000-000000000001",
+		RunNonce: strings.Repeat("c", 64), RegistrySequence: 1, ManifestSHA256: EmptyDigest,
+		ReviewSHA256: EmptyDigest, TrustConfigurationSHA256: strings.Repeat("d", 64),
+		CanonicalMatrixSHA256: strings.Repeat("e", 64), ReservationSHA256: strings.Repeat("f", 64),
+		DecidedAt: now.Format(time.RFC3339Nano),
+	}
+	payload, err := CanonicalJSON(event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := SHA256Hex(payload)
+	checkpoint := WitnessCheckpoint{
+		ProtocolVersion: RecoveryWitnessProtocol, WitnessID: "replay-witness-1", AuthorityID: event.AuthorityID,
+		AuthorityKeyFingerprint: authorityFP, CustomerID: event.CustomerID, Namespace: event.Namespace,
+		Sequence: event.Sequence, Digest: digest, PreviousDigest: event.PreviousDigest,
+		OperationID: event.OperationID, OperationSHA256: event.OperationSHA256,
+		RequestID: strings.Repeat("1", 64), IssuedAt: now.Format(time.RFC3339Nano),
+	}
+	request := WitnessAdvanceRequest{
+		Checkpoint: checkpoint, Payload: base64.RawStdEncoding.EncodeToString(payload),
+		CheckpointSignature: base64.RawStdEncoding.EncodeToString(ed25519.Sign(authorityPriv, payload)),
+	}
+	unsigned := request
+	unsigned.RequestSignature = ""
+	requestPayload, err := CanonicalJSON(unsigned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.RequestSignature = base64.RawStdEncoding.EncodeToString(ed25519.Sign(authorityPriv, requestPayload))
+	if err := VerifyWitnessAdvanceRequest(request, authorityPub, now); err != nil {
+		t.Fatalf("valid replay-registry checkpoint was rejected by shared witness protocol: %v", err)
+	}
+	if err := VerifyWitnessCheckpointPayload(payload, ed25519.Sign(authorityPriv, payload), authorityPub, checkpoint); err != nil {
+		t.Fatalf("valid replay-registry event failed durable history verification: %v", err)
+	}
+
+	unknownPayload, err := CanonicalJSON(map[string]any{"protocolVersion": "unknown-checkpoint-v9"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unknown := checkpoint
+	unknown.Digest = SHA256Hex(unknownPayload)
+	if err := VerifyWitnessCheckpointPayload(unknownPayload, ed25519.Sign(authorityPriv, unknownPayload), authorityPub, unknown); err == nil {
+		t.Fatal("unknown signed checkpoint event format was accepted")
+	}
+}
+
 func TestWitnessBindingRequiresApprovedHTTPSIdentityAndSignature(t *testing.T) {
 	rootPub, rootPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
