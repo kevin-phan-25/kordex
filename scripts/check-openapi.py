@@ -37,7 +37,7 @@ for path, item in spec['paths'].items():
             phase = next(parameter for parameter in operation['parameters'] if parameter['name'] == 'phase')
             assert phase['required'] is True
             assert set(phase['schema']['enum']) == {'Blocked', 'RecoveryRequired', 'Failed'}
-assert len(identifiers) == 63
+assert len(identifiers) == 64
 operation_schema = spec['components']['schemas']['NodeOperation']
 assert operation_schema['properties']['evidence']['$ref'] == '#/components/schemas/OperationEvidence'
 status_schema = operation_schema['properties']['status']
@@ -78,7 +78,12 @@ snapshot_schema = spec['components']['schemas']['WorkloadInventorySnapshot']
 assert set(snapshot_schema['required']) == {'observedAt', 'fresh'}
 assert 'inventory' in snapshot_schema['properties'] and snapshot_schema['properties']['inventory']['nullable'] is True
 inventory_schema = spec['components']['schemas']['ClusterWorkloadInventory']
+event_operation = spec['paths']['/v1/organizations/{organizationID}/workloads/events']['get']
+assert event_operation['operationId'] == 'listFleetWorkloadEvents'
+assert event_operation['security'] == [{'bootstrapBearer': []}, {'oidcBearer': []}]
+assert event_operation['responses']['200']['content']['application/json']['schema']['$ref'] == '#/components/schemas/FleetEventPage'
+assert {'eventsState', 'eventsComplete', 'eventsObservedAt', 'eventsResourceVersion', 'events'} <= set(inventory_schema['properties'])
 assert set(inventory_schema['properties']['state']['enum']) == {'Observed', 'Partial', 'Unknown'}
 assert {'workloads', 'podDisruptionBudgets', 'persistentVolumes', 'persistentVolumeClaims', 'nodes'} <= set(inventory_schema['properties'])
 assert 'fresh=false' in workload_operation['responses']['200']['description']
-print('Contract sanity checks passed (63 operations, local refs, auth declarations).')
+print(f'Contract sanity checks passed ({len(identifiers)} operations, local refs, auth declarations).')

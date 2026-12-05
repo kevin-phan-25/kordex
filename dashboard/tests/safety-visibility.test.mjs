@@ -126,6 +126,11 @@ test('proxy allows organization-scoped GET workload inventory and pod observatio
     scopedProxyTarget('https://hub.example', org, ['workloads', 'pods'], 'GET', '?issueState=Active').pathname,
     `/v1/organizations/${org}/workloads/pods`,
   )
+  assert.equal(
+    scopedProxyTarget('https://hub.example', org, ['workloads', 'events'], 'GET', '?resourceUid=pod-uid').pathname,
+    `/v1/organizations/${org}/workloads/events`,
+  )
+  assert.throws(() => scopedProxyTarget('https://hub.example', org, ['workloads', 'events'], 'POST', ''))
   assert.throws(() => scopedProxyTarget('https://hub.example', org, ['workloads', 'pods'], 'POST', ''))
 })
 

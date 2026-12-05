@@ -99,6 +99,15 @@ func TestAgentInventoryPermissionProfileIsReadOnlyAndScoped(t *testing.T) {
 	if !containsRule("", "namespaces", "cluster") || !containsRule("apps", "daemonsets", "kube-system namespace") {
 		t.Fatalf("namespace/CNI hint reads are not represented: %+v", profile.Rules)
 	}
+	eventListOnly := false
+	for _, rule := range profile.Rules {
+		if rule.APIGroup == "" && rule.Scope == "cluster" && slices.Contains(rule.Resources, "events") {
+			eventListOnly = slices.Equal(rule.Verbs, []string{"list"})
+		}
+	}
+	if !eventListOnly {
+		t.Fatal("agent event observation must be cluster-scoped list-only")
+	}
 	for _, resource := range []string{"mutatingwebhookconfigurations", "validatingwebhookconfigurations", "validatingadmissionpolicies", "validatingadmissionpolicybindings"} {
 		if !containsRule("admissionregistration.k8s.io", resource, "cluster") {
 			t.Errorf("agent inventory is missing read-only admission permission for %s", resource)

@@ -13,11 +13,14 @@ const (
 	MaxWorkloadInventoryPVCs                = 512
 	MaxWorkloadInventoryNodePods            = 256
 	MaxWorkloadInventoryBlockers            = 128
-	MaxWorkloadInventoryResourceVersions    = 12
+	MaxWorkloadInventoryResourceVersions    = 13
 	MaxWorkloadInventoryStorageItems        = 256
 	MaxWorkloadInventoryPodObservations     = 2000
 	MaxWorkloadInventoryPodContainers       = 8192
 	MaxWorkloadInventoryPodObservationBytes = 768 << 10
+	MaxWorkloadInventoryEvents              = 256
+	MaxWorkloadInventoryEventBytes          = 384 << 10
+	MaxWorkloadInventoryEventMessageBytes   = 2048
 	MaxPodContainerEvidence                 = 64
 	MaxPodIssueEvidence                     = 16
 )
@@ -34,6 +37,12 @@ type ClusterWorkloadInventory struct {
 	Summary                 WorkloadInventorySummary        `json:"summary"`
 	PodObservationsComplete bool                            `json:"podObservationsComplete,omitempty"`
 	PodObservations         []PodObservation                `json:"podObservations,omitempty"`
+	EventsState             string                          `json:"eventsState,omitempty"` // Observed | Partial | Unknown
+	EventsComplete          bool                            `json:"eventsComplete,omitempty"`
+	EventsObservedAt        *time.Time                      `json:"eventsObservedAt,omitempty"`
+	EventsResourceVersion   string                          `json:"eventsResourceVersion,omitempty"`
+	EventsReasonCode        string                          `json:"eventsReasonCode,omitempty"`
+	Events                  []KubernetesEventObservation    `json:"events,omitempty"`
 	StorageSystems          ClusterStorageSystems           `json:"storageSystems"`
 	Workloads               []WorkloadControllerEvidence    `json:"workloads"`
 	PodDisruptionBudgets    []PDBEvidence                   `json:"podDisruptionBudgets"`
@@ -94,6 +103,24 @@ type PodIssueEvidence struct {
 	Code     string `json:"code"`
 	Severity string `json:"severity"` // Info | Warning | Critical
 	State    string `json:"state"`    // Active | Historical
+}
+
+// KubernetesEventObservation is bounded Kubernetes API event evidence. It is
+// best-effort troubleshooting data, never a durable security audit record.
+type KubernetesEventObservation struct {
+	EventUID            string     `json:"eventUid"`
+	Namespace           string     `json:"namespace,omitempty"`
+	Name                string     `json:"name"`
+	ResourceUID         string     `json:"resourceUid,omitempty"`
+	ResourceKind        string     `json:"resourceKind,omitempty"`
+	ResourceName        string     `json:"resourceName,omitempty"`
+	Type                string     `json:"type,omitempty"`
+	Reason              string     `json:"reason,omitempty"`
+	Message             string     `json:"message,omitempty"`
+	ReportingController string     `json:"reportingController,omitempty"`
+	Count               int32      `json:"count"`
+	FirstObservedAt     *time.Time `json:"firstObservedAt,omitempty"`
+	LastObservedAt      *time.Time `json:"lastObservedAt,omitempty"`
 }
 
 type WorkloadInventorySummary struct {
@@ -241,6 +268,7 @@ func (w ClusterWorkloadInventory) Validate(now time.Time) error {
 	}
 	if len(w.Workloads) > MaxWorkloadInventoryWorkloads ||
 		len(w.PodObservations) > MaxWorkloadInventoryPodObservations ||
+		len(w.Events) > MaxWorkloadInventoryEvents ||
 		len(w.PodDisruptionBudgets) > MaxWorkloadInventoryPDBs ||
 		len(w.PersistentVolumes) > MaxWorkloadInventoryPVs ||
 		len(w.PersistentVolumeClaims) > MaxWorkloadInventoryPVCs ||
@@ -249,6 +277,47 @@ func (w ClusterWorkloadInventory) Validate(now time.Time) error {
 	}
 	if _, hasPodVersion := w.ResourceVersions["pods"]; w.PodObservationsComplete && !hasPodVersion {
 		return fmt.Errorf("complete pod observations require a pod resource version")
+	}
+	if w.EventsState != "" && !slices.Contains([]string{"Observed", "Partial", "Unknown"}, w.EventsState) {
+		return fmt.Errorf("invalid Kubernetes event observation state")
+	}
+	if w.EventsState == "Observed" && (w.EventsObservedAt == nil || w.EventsResourceVersion == "") {
+		return fmt.Errorf("observed Kubernetes events require observation time and resource version")
+	}
+	if w.EventsComplete && (w.EventsState != "Observed" || w.EventsObservedAt == nil || w.EventsResourceVersion == "") {
+		return fmt.Errorf("complete Kubernetes event observations require fresh observed state and a resource version")
+	}
+	if !validOptionalEvidenceText(w.EventsReasonCode, 128) {
+		return fmt.Errorf("invalid Kubernetes event observation reason")
+	}
+	if w.EventsResourceVersion != "" && w.ResourceVersions["events"] != w.EventsResourceVersion {
+		return fmt.Errorf("Kubernetes event resource version is not bound to the inventory snapshot")
+	}
+	if w.EventsObservedAt != nil && (w.EventsObservedAt.IsZero() || w.EventsObservedAt.Before(now.Add(-ClockSkew)) || w.EventsObservedAt.After(now.Add(ClockSkew))) {
+		return fmt.Errorf("invalid Kubernetes event observation timestamp")
+	}
+	eventBytes := 0
+	for _, event := range w.Events {
+		if !validEvidenceText(event.EventUID, 128) || !validEvidenceText(event.Name, 253) ||
+			!validOptionalEvidenceText(event.Namespace, 253) || !validOptionalEvidenceText(event.ResourceUID, 128) ||
+			!validOptionalEvidenceText(event.ResourceKind, 128) || !validOptionalEvidenceText(event.ResourceName, 253) ||
+			!validOptionalEvidenceText(event.Type, 32) || !validOptionalEvidenceText(event.Reason, 128) ||
+			!validOptionalEvidenceText(event.Message, MaxWorkloadInventoryEventMessageBytes) ||
+			!validOptionalEvidenceText(event.ReportingController, 253) || event.Count < 0 {
+			return fmt.Errorf("invalid Kubernetes event observation")
+		}
+		for _, at := range []*time.Time{event.FirstObservedAt, event.LastObservedAt} {
+			if at != nil && (at.IsZero() || at.After(now.Add(ClockSkew))) {
+				return fmt.Errorf("invalid Kubernetes event timestamp")
+			}
+		}
+		if event.FirstObservedAt != nil && event.LastObservedAt != nil && event.LastObservedAt.Before(*event.FirstObservedAt) {
+			return fmt.Errorf("Kubernetes event last observation precedes first observation")
+		}
+		eventBytes += len(event.EventUID) + len(event.Namespace) + len(event.Name) + len(event.ResourceUID) + len(event.ResourceKind) + len(event.ResourceName) + len(event.Type) + len(event.Reason) + len(event.Message) + len(event.ReportingController) + 128
+	}
+	if eventBytes > MaxWorkloadInventoryEventBytes {
+		return fmt.Errorf("Kubernetes event observations exceed supported byte limit")
 	}
 	containerCount := 0
 	for _, pod := range w.PodObservations {
@@ -305,7 +374,7 @@ func (w ClusterWorkloadInventory) Validate(now time.Time) error {
 	}
 	snapshotVersion := ""
 	for resource, version := range w.ResourceVersions {
-		if !slices.Contains([]string{"nodes", "pods", "deployments", "replicaSets", "statefulSets", "daemonSets", "podDisruptionBudgets", "persistentVolumes", "persistentVolumeClaims", "rookCephClusters", "longhornVolumes", "longhornNodes"}, resource) || version == "0" || !validEvidenceText(version, 128) {
+		if !slices.Contains([]string{"nodes", "pods", "deployments", "replicaSets", "statefulSets", "daemonSets", "podDisruptionBudgets", "persistentVolumes", "persistentVolumeClaims", "rookCephClusters", "longhornVolumes", "longhornNodes", "events"}, resource) || version == "0" || !validEvidenceText(version, 128) {
 			return fmt.Errorf("invalid workload inventory resource version")
 		}
 		if snapshotVersion == "" {

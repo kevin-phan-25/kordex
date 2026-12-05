@@ -10,7 +10,7 @@ metadata:
   name: kordex-agent
 rules:
   - apiGroups: [""]
-    resources: [nodes, pods, persistentvolumes, persistentvolumeclaims]
+    resources: [nodes, pods, events, persistentvolumes, persistentvolumeclaims]
     verbs: [list]
   - apiGroups: [""]
     resources: [namespaces]

@@ -51,6 +51,8 @@ export type PodObservationsPage={observedAt:string|null;fresh:boolean;state:'Obs
 export type FleetPodObservation=PodObservation&{clusterId:string;clusterName:string;siteId:string;siteName:string;fleetId:string;fleetName:string;provider:string;observedAt:string|null;fresh:boolean;connected:boolean;state:'Observed'|'Partial'|'Unknown';complete:boolean}
 export type FleetWorkloadSummary={observedPods:number;healthyPods:number;unhealthyPods:number;pendingPods:number;criticalIssues:number;warningIssues:number;unknownPods:number;staleClusters:number;incompleteClusters:number}
 export type FleetWorkloadPage={items:FleetPodObservation[];total:number;issueCounts:Record<string,number>;summary:FleetWorkloadSummary;limit:number;offset:number}
+export type FleetEventObservation={clusterId:string;clusterName:string;siteId:string;siteName:string;fleetId:string;fleetName:string;fresh:boolean;observationState:'Observed'|'Partial'|'Unknown';observationComplete:boolean;eventUid:string;namespace?:string;name:string;resourceUid?:string;resourceKind?:string;resourceName?:string;type?:string;reason?:string;message?:string;reportingController?:string;count:number;firstObservedAt?:string;lastObservedAt?:string;lastReportedAt:string}
+export type FleetEventPage={items:FleetEventObservation[];total:number;summary:{clusters:number;incompleteClusters:number;staleClusters:number;disconnectedClusters:number};limit:number;offset:number}
 export type WorkloadInventorySnapshot={observedAt:string|null;fresh:boolean;inventory?:ClusterWorkloadInventory}
 
 export type Page<T>={items:T[];limit:number;offset:number}
