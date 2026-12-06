@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {formatResourceQuantity} from '../src/lib/format.ts'
+import {formatResourceQuantity,resourceQuantityValue} from '../src/lib/format.ts'
 
 test('formats CPU quantities in readable core and millicore units',()=>{
   assert.equal(formatResourceQuantity('cpu','8'),'8 cores')
@@ -18,4 +18,14 @@ test('formats memory quantities without changing unavailable values to zero',()=
 test('formats storage and leaves specialized numeric resources intact',()=>{
   assert.equal(formatResourceQuantity('ephemeral-storage','413574438912'),'413.57 GB')
   assert.equal(formatResourceQuantity('pods','110'),'110')
+})
+
+test('parses only valid CPU and memory quantities for comparable pressure ratios',()=>{
+  assert.equal(resourceQuantityValue('cpu','750m'),0.75)
+  assert.equal(resourceQuantityValue('cpu','2'),2)
+  assert.equal(resourceQuantityValue('memory','1Gi'),1024**3)
+  assert.equal(resourceQuantityValue('memory','512Mi'),512*1024**2)
+  assert.equal(resourceQuantityValue('cpu','wat'),null)
+  assert.equal(resourceQuantityValue('memory','-1Gi'),null)
+  assert.equal(resourceQuantityValue('pods','5'),null)
 })

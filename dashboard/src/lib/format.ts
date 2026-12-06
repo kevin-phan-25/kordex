@@ -36,6 +36,23 @@ export function formatResourceQuantity(resource:string,value?:string|null){
   const numeric=Number(value)
   return Number.isFinite(numeric)&&Number.isInteger(numeric)?new Intl.NumberFormat('en-US').format(numeric):value
 }
+/** Convert the bounded Kubernetes quantity forms emitted by node Metrics API into a common unit. */
+export function resourceQuantityValue(resource:string,value?:string|null):number|null{
+  if(!value)return null
+  const match=/^([+]?(?:\d+(?:\.\d*)?|\.\d+))(n|u|m|Ki|Mi|Gi|Ti|Pi|Ei|k|K|M|G|T|P|E)?$/.exec(value.trim())
+  if(!match)return null
+  const amount=Number(match[1]),unit=match[2]??''
+  if(!Number.isFinite(amount)||amount<0)return null
+  let multiplier=1
+  if(resource==='cpu')multiplier=unit==='n'?1e-9:unit==='u'?1e-6:unit==='m'?1e-3:unit?Number.NaN:1
+  else if(resource==='memory'){
+    const binary=['Ki','Mi','Gi','Ti','Pi','Ei'].indexOf(unit)
+    const decimal=['k','K','M','G','T','P','E'].indexOf(unit)
+    multiplier=binary>=0?1024**(binary+1):decimal>=0?1000**(decimal+1):unit?Number.NaN:1
+  }else return null
+  const result=amount*multiplier
+  return Number.isFinite(result)?result:null
+}
 export const shortID=(value:string)=>`${value.slice(0,8)}…${value.slice(-4)}`
 export const human=(value:string)=>value.replaceAll('_',' ').replace(/([a-z])([A-Z])/g,'$1 $2').replace(/^./,x=>x.toUpperCase())
 export function queryString(values:Record<string,string|number|undefined>){const q=new URLSearchParams();for(const [k,v] of Object.entries(values))if(v!==undefined&&v!=='')q.set(k,String(v));return q.toString()}
