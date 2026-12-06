@@ -237,6 +237,40 @@ func TestInventoryNodeUIDFilterIsExactAndOrganizationScoped(t *testing.T) {
 	}
 }
 
+func TestDashboardPressureClassificationAndFilters(t *testing.T) {
+	l := newCampaignLab(t, 1)
+	setConditions := func(conditions string) {
+		t.Helper()
+		if _, err := l.db.Pool.Exec(l.ctx, `UPDATE nodes SET inventory=jsonb_set(inventory,'{conditions}',$2::jsonb) WHERE cluster_id=$1`, l.clusters[0], conditions); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setConditions(`[{"type":"MemoryPressure","status":"False"},{"type":"DiskPressure","status":"False"},{"type":"PIDPressure","status":"False"}]`)
+	assertCounts := func(healthy, degraded, unhealthy, unknown int) {
+		t.Helper()
+		summary, err := l.db.DashboardSummary(l.ctx, l.org)
+		if err != nil || summary.HealthyNodes != healthy || summary.DegradedNodes != degraded || summary.UnhealthyNodes != unhealthy || summary.UnknownNodes != unknown {
+			t.Fatalf("pressure summary = %+v, err=%v; want healthy=%d degraded=%d unhealthy=%d unknown=%d", summary, err, healthy, degraded, unhealthy, unknown)
+		}
+	}
+	assertFilter := func(health string, expected int) {
+		t.Helper()
+		items, err := l.db.ListInventoryNodes(l.ctx, l.org, store.InventoryFilter{Health: health}, 10, 0)
+		if err != nil || len(items) != expected {
+			t.Fatalf("%s nodes = %d items, err=%v; want %d", health, len(items), err, expected)
+		}
+	}
+	assertCounts(1, 0, 0, 0)
+	assertFilter("healthy", 1)
+	setConditions(`[{"type":"MemoryPressure","status":"True","reason":"KubeletHasInsufficientMemory"},{"type":"DiskPressure","status":"False"},{"type":"PIDPressure","status":"False"}]`)
+	assertCounts(0, 1, 0, 0)
+	assertFilter("degraded", 1)
+	assertFilter("healthy", 0)
+	setConditions(`[{"type":"MemoryPressure","status":"Unknown"},{"type":"DiskPressure","status":"False"},{"type":"PIDPressure","status":"False"}]`)
+	assertCounts(0, 0, 0, 1)
+	assertFilter("unknown", 1)
+}
+
 func (l *campaignLab) control(c store.Campaign, action, actor, role string) store.Campaign {
 	l.t.Helper()
 	c, e := l.db.ControlCampaign(l.ctx, l.org, c.ID, action, store.CampaignControl{Revision: c.Revision, AcknowledgedFailures: c.Progress.FailedAttempts}, actor, role, store.NewID(), l.hub)

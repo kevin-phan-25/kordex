@@ -160,7 +160,7 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if len(f.Search) > 128 || (f.Health != "" && f.Health != "healthy" && f.Health != "unhealthy" && f.Health != "unknown") {
+	if len(f.Search) > 128 || (f.Health != "" && f.Health != "healthy" && f.Health != "degraded" && f.Health != "unhealthy" && f.Health != "unknown") {
 		problem(w, 400, "invalid_filter")
 		return
 	}

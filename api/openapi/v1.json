@@ -7032,9 +7032,15 @@
             "name": "health",
             "in": "query",
             "required": false,
-            "description": "healthy, unhealthy or unknown",
+            "description": "healthy, degraded, unhealthy or unknown",
             "schema": {
-              "type": "string"
+              "type": "string",
+              "enum": [
+                "healthy",
+                "degraded",
+                "unhealthy",
+                "unknown"
+              ]
             }
           },
           {
@@ -12799,6 +12805,9 @@
           "healthyNodes": {
             "type": "integer"
           },
+          "degradedNodes": {
+            "type": "integer"
+          },
           "unhealthyNodes": {
             "type": "integer"
           },
@@ -12840,6 +12849,7 @@
           "clusters",
           "nodes",
           "healthyNodes",
+          "degradedNodes",
           "unhealthyNodes",
           "unknownNodes",
           "disconnectedClusters",
