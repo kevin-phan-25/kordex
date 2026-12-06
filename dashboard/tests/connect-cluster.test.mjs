@@ -1,0 +1,57 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {spawnSync} from 'node:child_process'
+import {buildInstallCommand,validAgentImageDigest,validAgentImageRepository,validHTTPSOrigin,validKubernetesSecretName} from '../src/lib/connect-cluster.ts'
+
+const target={id:'4edf75bf-2f03-4078-88d1-be4914798c6a'}
+const sample={target,method:'helm',hubURL:'https://hub.example.test',repository:'registry.example.test/kordex/agent',digest:`sha256:${'a'.repeat(64)}`}
+
+test('cluster onboarding requires a reachable HTTPS origin and immutable agent image',()=>{
+  assert.equal(validHTTPSOrigin(sample.hubURL),true)
+  assert.equal(validHTTPSOrigin('http://hub.example.test'),false)
+  assert.equal(validHTTPSOrigin('https://hub.example.test/api?token=x'),false)
+  assert.equal(validAgentImageRepository(sample.repository),true)
+  assert.equal(validAgentImageRepository('registry.example.test/agent;touch /tmp/pwned'),false)
+  assert.equal(validAgentImageDigest(sample.digest),true)
+  assert.equal(validAgentImageDigest('latest'),false)
+  assert.equal(validKubernetesSecretName('registry-auth'),true)
+  assert.equal(validKubernetesSecretName('Bad Name'),false)
+})
+
+test('Helm onboarding keeps the token out of release values and pins the image',()=>{
+  const command=buildInstallCommand(sample)
+  assert.match(command,/read -r -s/)
+  assert.match(command,/--from-file=token=/)
+  assert.doesNotMatch(command,/--set[^\n]*token=/i)
+  assert.match(command,/values-production\.yaml/)
+  assert.match(command,/image\.digest/)
+  assert.match(command,/maintenance=false|maintenanceEnabled: "false"|maintenance\.enabled=false/)
+  assert.match(command,/https:\/\/hub\.example\.test/)
+  assert.match(command,/maintenance\.enabled=false/)
+  const syntax=spawnSync('bash',['-n'],{input:command,encoding:'utf8'})
+  assert.equal(syntax.status,0,syntax.stderr)
+})
+
+test('Kustomize onboarding uses the agent-only observe overlay and leaves mutation disabled',()=>{
+  const command=buildInstallCommand({...sample,method:'kustomize'})
+  assert.match(command,/overlays\/observe/)
+  assert.match(command,/components\/agent/)
+  assert.match(command,/maintenanceEnabled: "false"/)
+  assert.match(command,/newName: registry\.example\.test\/kordex\/agent/)
+  assert.match(command,/digest: sha256:/)
+  assert.doesNotMatch(command,/kordex-operator/)
+  assert.match(command,/--from-file=token=/)
+  assert.doesNotMatch(command,/enrollmentToken.*(?:values|kustomization)/i)
+  const syntax=spawnSync('bash',['-n'],{input:command,encoding:'utf8'})
+  assert.equal(syntax.status,0,syntax.stderr)
+})
+
+test('private registry and CA options reference existing Secrets by name only',()=>{
+  const command=buildInstallCommand({...sample,method:'kustomize',caSecretName:'kordex-management-ca',imagePullSecretName:'registry-auth'})
+  assert.match(command,/private-management-ca/)
+  assert.match(command,/agent-pull-secret\.patch\.yaml/)
+  assert.match(command,/name: registry-auth/)
+  assert.doesNotMatch(command,/password|clientSecret|username:/i)
+  const syntax=spawnSync('bash',['-n'],{input:command,encoding:'utf8'})
+  assert.equal(syntax.status,0,syntax.stderr)
+})

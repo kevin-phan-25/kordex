@@ -318,3 +318,26 @@ dedicated SUC namespace. Keep the native executor disabled until its topology,
 recovery, and real-host qualification requirements have passed. The current
 K3s execution limitations are tracked in
 [`production-upgrade-requirements.md`](../../docs/production-upgrade-requirements.md).
+# Read-only agent onboarding
+
+`overlays/observe` installs only the Kordex inventory agent and its read-only
+RBAC. It does not install the maintenance operator or grant workload mutation
+permissions. Set the registered `clusterID`, the reachable HTTPS management
+origin, and an immutable agent image digest in the overlay before applying.
+Create the `kordex-enrollment` Secret separately from a protected, short-lived
+enrollment token; never commit that Secret or token to the overlay.
+
+For each cluster, use a private copy of the `deployments/kustomize` tree so the
+cluster ID, endpoint, image and registry settings cannot overwrite another
+cluster's configuration. The default overlay intentionally uses the invalid
+example registry and zero digest; Kustomize must not be applied until these
+values are replaced with an approved image reference.
+
+The guided dashboard flow adds `components/private-management-ca` only when a
+CA Secret name is supplied, and adds a Deployment pull-secret patch only when
+an image pull Secret name is supplied. Create those Secrets in
+`kordex-system` before applying; only Secret names are written to manifests.
+
+The operator and maintenance capabilities remain separate. Follow the
+maintenance operator guide and independently verify its trust, policy, and
+safety prerequisites before enabling any mutation component.

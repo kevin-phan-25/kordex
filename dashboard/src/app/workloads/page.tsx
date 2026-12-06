@@ -69,7 +69,7 @@ export default async function WorkloadsPage({searchParams}:{searchParams:Promise
     <div className="eyebrow">OPERATIONS / WORKLOAD HEALTH</div>
     <div className="page-title-row"><div><h1 className="page-title">Workloads</h1><p className="page-subtitle">Find unhealthy pods across your connected clusters. Observations are read-only and never replace local maintenance checks.</p></div></div>
     {inventoryError&&<div className="banner warning"><AlertTriangle size={16}/><span>Cluster, site, or fleet filters are unavailable. Workload observations remain unknown until inventory loads.</span></div>}
-    {!inventoryError&&clusters.items.length===0&&<section className="card"><div className="empty"><strong>No clusters connected</strong>Connect an existing cluster to view its pods and workload health.<div style={{marginTop:14}}><Link className="button primary" href="/settings/admin?tab=clusters">Connect cluster</Link></div></div></section>}
+    {!inventoryError&&clusters.items.length===0&&<section className="card"><div className="empty"><strong>No clusters connected</strong>Connect an existing cluster to view its pods and workload health.<div style={{marginTop:14}}><Link className="button primary" href="/connect-cluster">Connect cluster</Link></div></div></section>}
     {clusters.items.length>0&&<>
       <form className="toolbar workload-toolbar" action="/workloads">
         <label className="sr-only" htmlFor="workload-cluster">Cluster</label><select className="select" id="workload-cluster" name="clusterId" defaultValue={query.clusterId??''}><option value="">All clusters</option>{clusters.items.map(cluster=><option key={cluster.id} value={cluster.id}>{cluster.name}</option>)}</select>
