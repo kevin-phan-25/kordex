@@ -158,7 +158,7 @@ func run(logger *slog.Logger) error {
 		durable = &state.ProjectedSecretStore{Client: kube, Namespace: namespace, Name: name, Path: path}
 	}
 	collector := inventory.Collector{Client: kube, Metadata: metadata, Dynamic: dynamicClient, Namespace: namespace, Logger: logger}
-	worker := &runner.Runner{Client: remote, Store: durable, Collector: collector, EnrollmentToken: enrollment, Logger: logger}
+	worker := &runner.Runner{Client: remote, Store: durable, Collector: collector, EnrollmentToken: enrollment, Logger: logger, Logs: &operations.PodLogBridge{Remote: remote, Kubernetes: kube}}
 	if os.Getenv("KORDEX_ENABLE_MAINTENANCE") == "true" {
 		collector.PolicyReader = dynamicClient.Resource(inventory.MaintenancePoliciesGVR).Namespace(namespace)
 		collector.OperatorLease = kube.CoordinationV1().Leases(namespace)

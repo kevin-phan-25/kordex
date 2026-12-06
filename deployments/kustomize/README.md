@@ -341,3 +341,11 @@ an image pull Secret name is supplied. Create those Secrets in
 The operator and maintenance capabilities remain separate. Follow the
 maintenance operator guide and independently verify its trust, policy, and
 safety prerequisites before enabling any mutation component.
+
+On-demand pod logs use the separate `overlays/observe-logs` overlay. This adds
+only `get` permission for pods and pods/log to the read-only agent; the base
+observe overlay remains without that permission. Enable it only when the
+organization explicitly allows operator-initiated log retrieval. Kordex checks
+the exact pod UID at the spoke, limits output, and clears the transient response
+after retrieval or expiry. It adds no shell or exec permission and does not
+collect logs into inventory.

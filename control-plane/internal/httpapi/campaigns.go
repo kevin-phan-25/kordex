@@ -118,6 +118,8 @@ func buildOrganizationRouteAccess() map[string]routeAccess {
 		"GET /v1/organizations/{organizationID}/kubernetes-compatibility",
 	)
 	add(routeOperator,
+		"POST /v1/organizations/{organizationID}/workloads/log-requests",
+		"GET /v1/organizations/{organizationID}/workloads/log-requests/{requestID}",
 		"POST /v1/organizations/{organizationID}/sites",
 		"POST /v1/organizations/{organizationID}/fleets",
 		"POST /v1/organizations/{organizationID}/clusters",

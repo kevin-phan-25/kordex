@@ -538,6 +538,10 @@ func (s *Server) sites(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) failure(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, store.ErrInvalid) {
+		if strings.Contains(r.Pattern, "/workloads/log-requests") {
+			problem(w, 400, "invalid_pod_log_request")
+			return
+		}
 		problem(w, 400, "invalid_campaign")
 		return
 	}
@@ -559,6 +563,11 @@ func (s *Server) failure(w http.ResponseWriter, r *http.Request, err error) {
 	}
 	if errors.Is(err, store.ErrApprovalExpired) {
 		problem(w, 409, "approval_expired")
+		return
+	}
+	if errors.Is(err, store.ErrRateLimited) {
+		w.Header().Set("Retry-After", "60")
+		problem(w, http.StatusTooManyRequests, "pod_log_rate_limited")
 		return
 	}
 	if errors.Is(err, store.ErrUnauthorized) {

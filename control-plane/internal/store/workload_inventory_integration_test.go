@@ -155,6 +155,87 @@ func TestSignedAgentPodObservationsPersistAndReadThroughAuthorizedAPI(t *testing
 	if err != nil || missingPodPage.Total != 0 || len(missingPodPage.Items) != 0 {
 		t.Fatalf("stable pod UID filter returned a different resource: %+v err=%v", missingPodPage, err)
 	}
+	// On-demand logs require an operator membership and traverse the signed
+	// agent synchronization channel. Raw output is returned once, then cleared.
+	logBody := `{"clusterId":"` + cluster.ID + `","namespace":"apps","podUid":"pod-uid-123","container":"api","tailLines":100,"maxBytes":4096}`
+	viewerLogRequest := httptest.NewRequest(http.MethodPost, "/v1/organizations/"+org.ID+"/workloads/log-requests", bytes.NewBufferString(logBody))
+	viewerLogRequest.Header.Set("Authorization", "Bearer "+workloadReadToken)
+	viewerLogRequest.Header.Set("Content-Type", "application/json")
+	viewerLogResponse := httptest.NewRecorder()
+	server.ServeHTTP(viewerLogResponse, viewerLogRequest)
+	if viewerLogResponse.Code != http.StatusForbidden {
+		t.Fatalf("viewer accessed pod log request: %d %s", viewerLogResponse.Code, viewerLogResponse.Body.String())
+	}
+	if err = db.SetMembership(ctx, org.ID, "workload-observer", "operator", "integration", store.NewID()); err != nil {
+		t.Fatal(err)
+	}
+	logRequest := httptest.NewRequest(http.MethodPost, "/v1/organizations/"+org.ID+"/workloads/log-requests", bytes.NewBufferString(logBody))
+	logRequest.Header.Set("Authorization", "Bearer "+workloadReadToken)
+	logRequest.Header.Set("Content-Type", "application/json")
+	logRequestResponse := httptest.NewRecorder()
+	server.ServeHTTP(logRequestResponse, logRequest)
+	if logRequestResponse.Code != http.StatusAccepted {
+		t.Fatalf("operator log request was rejected: %d %s", logRequestResponse.Code, logRequestResponse.Body.String())
+	}
+	var queued store.PodLogStatus
+	if err = json.Unmarshal(logRequestResponse.Body.Bytes(), &queued); err != nil || queued.RequestID == "" || queued.Status != "Pending" {
+		t.Fatalf("invalid queued log status: %+v err=%v", queued, err)
+	}
+	firstSync := signedPodLogSync(t, server, cluster.ID, private, protocol.PodLogSync{})
+	if len(firstSync.Requests) != 1 || firstSync.Requests[0].RequestID != queued.RequestID || firstSync.Requests[0].PodUID != "pod-uid-123" || firstSync.Requests[0].Container != "api" {
+		t.Fatalf("agent did not receive exact bounded pod request: %+v", firstSync.Requests)
+	}
+	logResult := protocol.PodLogResult{RequestID: queued.RequestID, State: "Succeeded", Content: "SENSITIVE_LOG_SENTINEL\n", CompletedAt: time.Now().UTC()}
+	if resultSync := signedPodLogSync(t, server, cluster.ID, private, protocol.PodLogSync{Results: []protocol.PodLogResult{logResult}}); len(resultSync.Requests) != 0 {
+		t.Fatalf("completed request was redelivered: %+v", resultSync.Requests)
+	}
+	readLogs := httptest.NewRequest(http.MethodGet, "/v1/organizations/"+org.ID+"/workloads/log-requests/"+queued.RequestID, nil)
+	readLogs.Header.Set("Authorization", "Bearer "+workloadReadToken)
+	readLogsResponse := httptest.NewRecorder()
+	server.ServeHTTP(readLogsResponse, readLogs)
+	var delivered store.PodLogStatus
+	if readLogsResponse.Code != http.StatusOK || json.Unmarshal(readLogsResponse.Body.Bytes(), &delivered) != nil || delivered.Status != "Succeeded" || delivered.Content != "SENSITIVE_LOG_SENTINEL\n" {
+		t.Fatalf("operator did not receive on-demand logs: %d %+v %s", readLogsResponse.Code, delivered, readLogsResponse.Body.String())
+	}
+	secondRead := httptest.NewRequest(http.MethodGet, "/v1/organizations/"+org.ID+"/workloads/log-requests/"+queued.RequestID, nil)
+	secondRead.Header.Set("Authorization", "Bearer "+workloadReadToken)
+	secondReadResponse := httptest.NewRecorder()
+	server.ServeHTTP(secondReadResponse, secondRead)
+	var redelivered store.PodLogStatus
+	if secondReadResponse.Code != http.StatusOK || json.Unmarshal(secondReadResponse.Body.Bytes(), &redelivered) != nil || redelivered.Content != "" {
+		t.Fatalf("log output was not single-read: %d %+v", secondReadResponse.Code, redelivered)
+	}
+	var leaked int
+	if err = db.Pool.QueryRow(ctx, "SELECT count(*) FROM audit_events WHERE organization_id=$1 AND metadata::text LIKE $2", org.ID, "%SENSITIVE_LOG_SENTINEL%").Scan(&leaked); err != nil || leaked != 0 {
+		t.Fatalf("raw log content was persisted to audit: count=%d err=%v", leaked, err)
+	}
+	cleanupBody := `{"clusterId":"` + cluster.ID + `","namespace":"apps","podUid":"pod-uid-123","container":"api","tailLines":50,"maxBytes":1024}`
+	cleanupRequest := httptest.NewRequest(http.MethodPost, "/v1/organizations/"+org.ID+"/workloads/log-requests", bytes.NewBufferString(cleanupBody))
+	cleanupRequest.Header.Set("Authorization", "Bearer "+workloadReadToken)
+	cleanupRequest.Header.Set("Content-Type", "application/json")
+	cleanupResponse := httptest.NewRecorder()
+	server.ServeHTTP(cleanupResponse, cleanupRequest)
+	var pendingCleanup store.PodLogStatus
+	if cleanupResponse.Code != http.StatusAccepted || json.Unmarshal(cleanupResponse.Body.Bytes(), &pendingCleanup) != nil {
+		t.Fatalf("second operator log request failed: %d %s", cleanupResponse.Code, cleanupResponse.Body.String())
+	}
+	cleanupOffer := signedPodLogSync(t, server, cluster.ID, private, protocol.PodLogSync{})
+	if len(cleanupOffer.Requests) != 1 || cleanupOffer.Requests[0].RequestID != pendingCleanup.RequestID {
+		t.Fatalf("agent did not receive log request for expiry test: %+v", cleanupOffer.Requests)
+	}
+	cleanupResult := protocol.PodLogResult{RequestID: pendingCleanup.RequestID, State: "Succeeded", Content: "EXPIRING_LOG_SENTINEL", CompletedAt: time.Now().UTC()}
+	_ = signedPodLogSync(t, server, cluster.ID, private, protocol.PodLogSync{Results: []protocol.PodLogResult{cleanupResult}})
+	if _, err = db.Pool.Exec(ctx, "UPDATE pod_log_requests SET expires_at=now()-interval '1 second' WHERE id=$1", pendingCleanup.RequestID); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.CleanupPodLogs(ctx); err != nil {
+		t.Fatalf("periodic transient-log cleanup failed: %v", err)
+	}
+	var cleanupStatus string
+	var cleanupContent *string
+	if err = db.Pool.QueryRow(ctx, "SELECT status,response_text FROM pod_log_requests WHERE id=$1", pendingCleanup.RequestID).Scan(&cleanupStatus, &cleanupContent); err != nil || cleanupStatus != "Succeeded" || cleanupContent != nil {
+		t.Fatalf("expired log response was not cleared while retaining result metadata: status=%s content=%v err=%v", cleanupStatus, cleanupContent, err)
+	}
 	fleetRead := httptest.NewRequest(http.MethodGet, "/v1/organizations/"+org.ID+"/workloads/pods?issue=CrashLoopBackOff&issueState=Active&health=Unhealthy&limit=10", nil)
 	fleetRead.Header.Set("Authorization", "Bearer "+workloadReadToken)
 	fleetResponse := httptest.NewRecorder()
@@ -372,6 +453,28 @@ func acceptSignedWorkloadReport(t *testing.T, server http.Handler, clusterID str
 	if response.Code != http.StatusOK {
 		t.Fatalf("signed workload report was rejected: %d %s", response.Code, response.Body.String())
 	}
+}
+
+func signedPodLogSync(t *testing.T, server http.Handler, clusterID string, private ed25519.PrivateKey, input protocol.PodLogSync) protocol.PodLogSyncResult {
+	t.Helper()
+	body, err := json.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	req := httptest.NewRequest(http.MethodPost, "/v1/agent/workload-logs/sync", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	protocol.Sign(req, clusterID, private, body, now)
+	response := httptest.NewRecorder()
+	server.ServeHTTP(response, req)
+	if response.Code != http.StatusOK {
+		t.Fatalf("signed agent pod log sync failed: %d %s", response.Code, response.Body.String())
+	}
+	var result protocol.PodLogSyncResult
+	if err = json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	return result
 }
 
 func cloneWorkloadInventory(source *protocol.ClusterWorkloadInventory) *protocol.ClusterWorkloadInventory {

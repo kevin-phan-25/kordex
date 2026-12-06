@@ -2,14 +2,19 @@
 package operations
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -168,6 +173,120 @@ func (b *Bridge) Sync(ctx context.Context, key ed25519.PrivateKey) error {
 		return kubeRequestError("PUT", "/apis/coordination.k8s.io/v1/namespaces/"+b.Namespace+"/leases/"+protocol.ConnectionLease, err)
 	}
 	return nil
+}
+
+func (b *Bridge) readPodLog(parent context.Context, request protocol.PodLogRequest) protocol.PodLogResult {
+	result := protocol.PodLogResult{RequestID: request.RequestID, State: "Failed", CompletedAt: time.Now().UTC()}
+	now := time.Now()
+	if !request.ValidateAt(now) {
+		result.State = "TimedOut"
+		return result
+	}
+	remaining := time.Until(request.ExpiresAt)
+	if remaining > 8*time.Second {
+		remaining = 8 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(parent, remaining)
+	defer cancel()
+	pods := b.Kubernetes.CoreV1().Pods(request.Namespace)
+	current, err := pods.Get(ctx, request.PodName, metav1.GetOptions{})
+	if err != nil {
+		result.State = logErrorState(ctx, err)
+		return result
+	}
+	if string(current.UID) != request.PodUID {
+		result.State = "StalePod"
+		return result
+	}
+	containerExists := false
+	for _, container := range current.Spec.Containers {
+		if container.Name == request.Container {
+			containerExists = true
+		}
+	}
+	for _, container := range current.Spec.InitContainers {
+		if container.Name == request.Container {
+			containerExists = true
+		}
+	}
+	for _, container := range current.Spec.EphemeralContainers {
+		if container.Name == request.Container {
+			containerExists = true
+		}
+	}
+	if !containerExists {
+		result.State = "InvalidContainer"
+		return result
+	}
+	tail := request.TailLines
+	limit := request.MaxBytes
+	options := &corev1.PodLogOptions{Container: request.Container, Previous: request.Previous, TailLines: &tail, LimitBytes: &limit}
+	stream, err := b.Kubernetes.CoreV1().Pods(request.Namespace).GetLogs(request.PodName, options).Stream(ctx)
+	if err != nil {
+		result.State = logErrorState(ctx, err)
+		return result
+	}
+	data, readErr := io.ReadAll(io.LimitReader(stream, request.MaxBytes+1))
+	closeErr := stream.Close()
+	if readErr != nil {
+		result.State = logErrorState(ctx, readErr)
+		return result
+	}
+	if closeErr != nil {
+		result.State = logErrorState(ctx, closeErr)
+		return result
+	}
+	truncated := int64(len(data)) > request.MaxBytes
+	if truncated {
+		data = data[:request.MaxBytes]
+	}
+	// The API transports text. Replace invalid UTF-8 while keeping the same hard
+	// byte ceiling; do not copy log contents into diagnostics.
+	text := strings.ToValidUTF8(string(data), "�")
+	text = strings.ReplaceAll(text, "\x00", "�")
+	data = []byte(text)
+	if int64(len(data)) > request.MaxBytes {
+		data = trimUTF8(data, int(request.MaxBytes))
+		truncated = true
+	}
+	confirmed, confirmErr := pods.Get(ctx, request.PodName, metav1.GetOptions{})
+	if confirmErr != nil || string(confirmed.UID) != request.PodUID {
+		result.State = "StalePod"
+		return result
+	}
+	if time.Now().After(request.ExpiresAt) {
+		result.State = "TimedOut"
+		return result
+	}
+	result.State = "Succeeded"
+	result.Content = string(data)
+	result.Truncated = truncated
+	result.CompletedAt = time.Now().UTC()
+	return result
+}
+
+func trimUTF8(data []byte, limit int) []byte {
+	if len(data) <= limit {
+		return data
+	}
+	data = data[:limit]
+	for len(data) > 0 && !utf8.Valid(data) {
+		data = data[:len(data)-1]
+	}
+	return bytes.Clone(data)
+}
+
+func logErrorState(ctx context.Context, err error) string {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return "TimedOut"
+	}
+	if apierrors.IsForbidden(err) {
+		return "Denied"
+	}
+	if apierrors.IsNotFound(err) {
+		return "Unavailable"
+	}
+	return "Failed"
 }
 
 // kubeRequestError adds the concrete Kubernetes API operation while keeping

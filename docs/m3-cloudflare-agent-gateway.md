@@ -25,6 +25,7 @@ method/path pairs:
 | `POST` | `/v1/agent/report` | Enrolled Ed25519 request signature |
 | `POST` | `/v1/agent/rotate` | Current-key signature and new-key proof |
 | `POST` | `/v1/agent/operations/sync` | Enrolled Ed25519 request signature; agent maintenance delivery must remain disabled unless separately authorized |
+| `POST` | `/v1/agent/workload-logs/sync` | Enrolled Ed25519 request signature; bounded logs are separately user-authorized and read-only |
 
 Cloudflare Access service-token headers are checked by the gateway and removed
 before forwarding. The existing Kordex enrollment/signature checks remain

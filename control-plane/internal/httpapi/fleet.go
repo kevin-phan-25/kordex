@@ -52,12 +52,21 @@ type FleetWorkloadIncidentRepository interface {
 	FleetWorkloadIncidents(context.Context, string, store.FleetIssueIncidentFilter) (store.FleetIssueIncidentPage, error)
 }
 
+type PodLogRepository interface {
+	RequestPodLogs(context.Context, string, string, string, store.PodLogRequestInput) (store.PodLogStatus, error)
+	ReadPodLogStatus(context.Context, string, string, string, string) (store.PodLogStatus, error)
+}
+
+type PodLogSyncRepository interface {
+	SyncPodLogs(context.Context, string, string, string, protocol.PodLogSync, string) (protocol.PodLogSyncResult, error)
+}
+
 type MembershipListRepository interface {
 	ListMemberships(context.Context, string, int, int) ([]store.MembershipRecord, error)
 }
 
 func (s *Server) registerFleetRoutes(mux *http.ServeMux) {
-	for _, route := range []string{"GET /v1/organizations/{organizationID}/fleets", "POST /v1/organizations/{organizationID}/fleets", "GET /v1/organizations/{organizationID}/clusters", "POST /v1/organizations/{organizationID}/clusters", "GET /v1/organizations/{organizationID}/workloads/pods", "GET /v1/organizations/{organizationID}/workloads/events", "GET /v1/organizations/{organizationID}/workloads/incidents", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/revoke", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/nodes", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-policies", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads/pods", "GET /v1/organizations/{organizationID}/memberships", "PUT /v1/organizations/{organizationID}/memberships"} {
+	for _, route := range []string{"GET /v1/organizations/{organizationID}/fleets", "POST /v1/organizations/{organizationID}/fleets", "GET /v1/organizations/{organizationID}/clusters", "POST /v1/organizations/{organizationID}/clusters", "GET /v1/organizations/{organizationID}/workloads/pods", "GET /v1/organizations/{organizationID}/workloads/events", "GET /v1/organizations/{organizationID}/workloads/incidents", "POST /v1/organizations/{organizationID}/workloads/log-requests", "GET /v1/organizations/{organizationID}/workloads/log-requests/{requestID}", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/revoke", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/nodes", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-policies", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads/pods", "GET /v1/organizations/{organizationID}/memberships", "PUT /v1/organizations/{organizationID}/memberships"} {
 		mux.Handle(route, s.auth(http.HandlerFunc(s.fleetAdmin)))
 	}
 	for _, method := range []string{"GET", "POST"} {
@@ -75,6 +84,7 @@ func (s *Server) registerFleetRoutes(mux *http.ServeMux) {
 		mux.Handle(route, s.auth(http.HandlerFunc(s.labLifecycleAdmin)))
 	}
 	mux.HandleFunc("POST /v1/agent/operations/sync", s.agent)
+	mux.HandleFunc("POST /v1/agent/workload-logs/sync", s.agent)
 	mux.HandleFunc("POST /v1/agent/enroll", s.enroll)
 	for _, route := range []string{"GET /v1/agent/identity", "POST /v1/agent/report", "POST /v1/agent/rotate"} {
 		mux.HandleFunc(route, s.agent)
@@ -100,6 +110,51 @@ func (s *Server) fleetAdmin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.Pattern {
+	case "POST /v1/organizations/{organizationID}/workloads/log-requests":
+		var input struct {
+			ClusterID string `json:"clusterId"`
+			Namespace string `json:"namespace"`
+			PodUID    string `json:"podUid"`
+			Container string `json:"container"`
+			Previous  bool   `json:"previous"`
+			TailLines int    `json:"tailLines"`
+			MaxBytes  int    `json:"maxBytes"`
+		}
+		if !decode(w, r, &input) {
+			return
+		}
+		if !validID(input.ClusterID) || !validText(input.Namespace, 253) || !validText(input.PodUID, 128) || !validText(input.Container, 253) || input.TailLines < 1 || input.TailLines > protocol.MaxPodLogLines || input.MaxBytes < 1 || input.MaxBytes > protocol.MaxPodLogBytes {
+			problem(w, 400, "invalid_pod_log_request")
+			return
+		}
+		logs, ok := s.repo.(PodLogRepository)
+		if !ok {
+			problem(w, 503, "pod_logs_unavailable")
+			return
+		}
+		result, err := logs.RequestPodLogs(r.Context(), org, principal(r).Subject, requestID(r), store.PodLogRequestInput{ClusterID: input.ClusterID, Namespace: input.Namespace, PodUID: input.PodUID, Container: input.Container, Previous: input.Previous, TailLines: input.TailLines, MaxBytes: input.MaxBytes})
+		if err != nil {
+			s.failure(w, r, err)
+			return
+		}
+		write(w, http.StatusAccepted, result)
+	case "GET /v1/organizations/{organizationID}/workloads/log-requests/{requestID}":
+		id := r.PathValue("requestID")
+		if !validID(id) {
+			problem(w, 400, "invalid_request_id")
+			return
+		}
+		logs, ok := s.repo.(PodLogRepository)
+		if !ok {
+			problem(w, 503, "pod_logs_unavailable")
+			return
+		}
+		result, err := logs.ReadPodLogStatus(r.Context(), org, principal(r).Subject, id, requestID(r))
+		if err != nil {
+			s.failure(w, r, err)
+			return
+		}
+		write(w, http.StatusOK, result)
 	case "GET /v1/organizations/{organizationID}/workloads/pods":
 		workloadRepo, ok := s.repo.(FleetWorkloadRepository)
 		if !ok {
@@ -693,6 +748,33 @@ func (s *Server) agent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		result, err := repo.SyncNodeOperations(r.Context(), cluster, key.KeyID, nonce, input, requestID(r))
+		if err != nil {
+			s.failure(w, r, err)
+			return
+		}
+		write(w, 200, result)
+		return
+	}
+	if r.Pattern == "POST /v1/agent/workload-logs/sync" {
+		var input protocol.PodLogSync
+		d := json.NewDecoder(bytes.NewReader(body))
+		d.DisallowUnknownFields()
+		if r.Header.Get("Content-Type") != "application/json" || d.Decode(&input) != nil || d.Decode(new(any)) != io.EOF || len(input.Results) > 1 {
+			problem(w, 400, "invalid_pod_log_sync")
+			return
+		}
+		for _, result := range input.Results {
+			if !result.Validate() {
+				problem(w, 400, "invalid_pod_log_result")
+				return
+			}
+		}
+		repo, ok := s.repo.(PodLogSyncRepository)
+		if !ok {
+			problem(w, 503, "pod_logs_unavailable")
+			return
+		}
+		result, err := repo.SyncPodLogs(r.Context(), cluster, key.KeyID, nonce, input, requestID(r))
 		if err != nil {
 			s.failure(w, r, err)
 			return

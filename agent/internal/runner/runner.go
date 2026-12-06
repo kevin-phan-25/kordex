@@ -27,6 +27,7 @@ type CycleObserver interface {
 }
 type Runner struct {
 	Operations      OperationBridge
+	Logs            OperationBridge
 	Observer        CycleObserver
 	Client          *client.Client
 	Store           state.Store
@@ -148,6 +149,14 @@ func (r *Runner) Step(ctx context.Context) error {
 			return err
 		}
 		private = ed25519.PrivateKey(s.PrivateKey)
+	}
+	if r.Logs != nil {
+		if logErr := r.Logs.Sync(ctx, private); logErr != nil && r.Logger != nil {
+			// Optional log access must not interrupt inventory or maintenance
+			// synchronization. The bridge never includes returned log content in
+			// this diagnostic.
+			r.Logger.Warn("on-demand pod log synchronization unavailable", "reason", logErr.Error())
+		}
 	}
 	if r.Operations != nil {
 		if err = r.Operations.Sync(ctx, private); err != nil {

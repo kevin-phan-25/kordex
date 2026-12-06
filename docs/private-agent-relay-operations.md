@@ -53,6 +53,7 @@ The relay accepts only these method/path pairs:
 | `POST` | `/v1/agent/rotate` | Existing agent signature and rotation proof |
 | `POST` | `/v1/agent/report` | Ed25519 request signature over exact request bytes |
 | `POST` | `/v1/agent/operations/sync` | Ed25519 request signature and API operation authorization |
+| `POST` | `/v1/agent/workload-logs/sync` | Ed25519 request signature; bounded, explicitly requested read-only pod logs |
 
 Queries, escaped or noncanonical targets, path traversal, unsupported methods,
 unknown paths, invalid JSON enrollment identities, and oversized requests are

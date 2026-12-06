@@ -7032,9 +7032,15 @@
             "name": "health",
             "in": "query",
             "required": false,
-            "description": "healthy, unhealthy or unknown",
+            "description": "healthy, degraded, unhealthy or unknown",
             "schema": {
-              "type": "string"
+              "type": "string",
+              "enum": [
+                "healthy",
+                "degraded",
+                "unhealthy",
+                "unknown"
+              ]
             }
           },
           {
@@ -9872,6 +9878,299 @@
           }
         }
       }
+    },
+    "/v1/organizations/{organizationID}/workloads/log-requests": {
+      "post": {
+        "operationId": "requestPodLogs",
+        "security": [
+          {
+            "bootstrapBearer": []
+          },
+          {
+            "oidcBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "organizationID",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PodLogRequestInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Bounded on-demand request accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PodLogStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Operator role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Pod or container not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Inventory stale or incomplete",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Log request rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Log request service unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/organizations/{organizationID}/workloads/log-requests/{requestID}": {
+      "get": {
+        "operationId": "getPodLogRequest",
+        "security": [
+          {
+            "bootstrapBearer": []
+          },
+          {
+            "oidcBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "organizationID",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "requestID",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Request status; successful log content is returned once",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PodLogStatus"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Operator role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Request not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Request status unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/agent/workload-logs/sync": {
+      "post": {
+        "operationId": "syncPodLogRequests",
+        "security": [
+          {
+            "agentSignature": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PodLogSync"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Bounded read-only requests and results synchronized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PodLogSyncResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid sync payload",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Enrolled agent signature required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Request conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Payload too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "JSON required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Pod log synchronization unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -10899,21 +11198,21 @@
               "maxLength": 128
             }
           },
-    "usage": {
-      "type": "object",
-      "nullable": true,
-      "maxProperties": 2,
-      "additionalProperties": {
-        "type": "string",
-        "maxLength": 128
-      },
-      "description": "Optional CPU and memory utilization from the Kubernetes Metrics API; capacity and allocatable values remain separate."
-    },
-    "usageObservedAt": {
-      "type": "string",
-      "format": "date-time",
-      "nullable": true
-    },
+          "usage": {
+            "type": "object",
+            "nullable": true,
+            "maxProperties": 2,
+            "additionalProperties": {
+              "type": "string",
+              "maxLength": 128
+            },
+            "description": "Optional CPU and memory utilization from the Kubernetes Metrics API; capacity and allocatable values remain separate."
+          },
+          "usageObservedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
           "taints": {
             "type": "array",
             "nullable": true,
@@ -12506,6 +12805,9 @@
           "healthyNodes": {
             "type": "integer"
           },
+          "degradedNodes": {
+            "type": "integer"
+          },
           "unhealthyNodes": {
             "type": "integer"
           },
@@ -12547,6 +12849,7 @@
           "clusters",
           "nodes",
           "healthyNodes",
+          "degradedNodes",
           "unhealthyNodes",
           "unknownNodes",
           "disconnectedClusters",
@@ -13441,15 +13744,27 @@
         "properties": {
           "state": {
             "type": "string",
-            "enum": ["Observed", "Partial", "Unknown"]
+            "enum": [
+              "Observed",
+              "Partial",
+              "Unknown"
+            ]
           },
           "source": {
             "type": "string",
-            "enum": ["KubernetesMetricsAPI"]
+            "enum": [
+              "KubernetesMetricsAPI"
+            ]
           },
           "reasonCode": {
             "type": "string",
-            "enum": ["MetricsAPINotInstalled", "PermissionDenied", "QueryFailed", "QueryTimeout", "EvidenceLimitExceeded"]
+            "enum": [
+              "MetricsAPINotInstalled",
+              "PermissionDenied",
+              "QueryFailed",
+              "QueryTimeout",
+              "EvidenceLimitExceeded"
+            ]
           },
           "observedAt": {
             "type": "string",
@@ -13458,7 +13773,10 @@
           }
         },
         "additionalProperties": false,
-        "required": ["state", "source"]
+        "required": [
+          "state",
+          "source"
+        ]
       },
       "ClusterWorkloadInventory": {
         "type": "object",
@@ -13573,9 +13891,9 @@
             },
             "maxItems": 256,
             "nullable": true
-    },
-    "metrics": {
-      "$ref": "#/components/schemas/ResourceMetricsObservation"
+          },
+          "metrics": {
+            "$ref": "#/components/schemas/ResourceMetricsObservation"
           }
         },
         "additionalProperties": false,
@@ -14447,19 +14765,19 @@
               "type": "string",
               "maxLength": 128
             }
-    },
-    "usage": {
-      "type": "object",
-      "maxProperties": 2,
-      "additionalProperties": {
-        "type": "string",
-        "maxLength": 128
-      }
-    },
-    "usageObservedAt": {
-      "type": "string",
-      "format": "date-time",
-      "nullable": true
+          },
+          "usage": {
+            "type": "object",
+            "maxProperties": 2,
+            "additionalProperties": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          "usageObservedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
           }
         },
         "additionalProperties": false,
@@ -15264,6 +15582,218 @@
           "summary",
           "limit",
           "offset"
+        ]
+      },
+      "PodLogRequestInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "clusterId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "namespace": {
+            "type": "string",
+            "maxLength": 253
+          },
+          "podUid": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "container": {
+            "type": "string",
+            "maxLength": 253
+          },
+          "previous": {
+            "type": "boolean"
+          },
+          "tailLines": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2000
+          },
+          "maxBytes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 262144
+          }
+        },
+        "required": [
+          "clusterId",
+          "namespace",
+          "podUid",
+          "container",
+          "previous",
+          "tailLines",
+          "maxBytes"
+        ]
+      },
+      "PodLogStatus": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "requestId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "Pending",
+              "Succeeded",
+              "Denied",
+              "Unavailable",
+              "TimedOut",
+              "StalePod",
+              "InvalidContainer",
+              "Failed",
+              "Expired"
+            ]
+          },
+          "content": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "requestId",
+          "status",
+          "expiresAt"
+        ]
+      },
+      "PodLogSync": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "results": {
+            "type": "array",
+            "maxItems": 1,
+            "items": {
+              "$ref": "#/components/schemas/PodLogResult"
+            }
+          }
+        },
+        "required": [
+          "results"
+        ]
+      },
+      "PodLogSyncResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "requests": {
+            "type": "array",
+            "maxItems": 1,
+            "items": {
+              "$ref": "#/components/schemas/PodLogRequest"
+            }
+          },
+          "serverTime": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "requests",
+          "serverTime"
+        ]
+      },
+      "PodLogRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "requestId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "namespace": {
+            "type": "string",
+            "maxLength": 253
+          },
+          "podName": {
+            "type": "string",
+            "maxLength": 253
+          },
+          "podUid": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "container": {
+            "type": "string",
+            "maxLength": 253
+          },
+          "previous": {
+            "type": "boolean"
+          },
+          "tailLines": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2000
+          },
+          "maxBytes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 262144
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "requestId",
+          "namespace",
+          "podName",
+          "podUid",
+          "container",
+          "previous",
+          "tailLines",
+          "maxBytes",
+          "expiresAt"
+        ]
+      },
+      "PodLogResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "requestId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "Succeeded",
+              "Denied",
+              "Unavailable",
+              "TimedOut",
+              "StalePod",
+              "InvalidContainer",
+              "Failed"
+            ]
+          },
+          "content": {
+            "type": "string",
+            "maxLength": 262144
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "completedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "requestId",
+          "state",
+          "completedAt"
         ]
       }
     }

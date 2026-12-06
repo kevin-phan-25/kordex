@@ -10,6 +10,7 @@ import (
 	"kordex.local/api/protocol"
 	"kordex.local/control-plane/internal/store"
 	"log/slog"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -225,6 +226,23 @@ func TestConcurrencyPolicyMutationRequiresOrganizationAdministrator(t *testing.T
 		}
 		if response.Code != 403 {
 			t.Fatalf("role %q updated concurrency policy: status=%d body=%s", role, response.Code, response.Body.String())
+		}
+	}
+}
+
+func TestPodLogAccessRequiresOperatorOrAdministrator(t *testing.T) {
+	for _, tc := range []struct {
+		role    string
+		allowed bool
+	}{{"viewer", false}, {"approver", false}, {"operator", true}, {"administrator", true}} {
+		for _, route := range []string{
+			"POST /v1/organizations/{organizationID}/workloads/log-requests",
+			"GET /v1/organizations/{organizationID}/workloads/log-requests/{requestID}",
+		} {
+			method := strings.Split(route, " ")[0]
+			if got := authorizedRoute(&http.Request{Method: method, Pattern: route}, tc.role); got != tc.allowed {
+				t.Errorf("role %q access=%t, want %t for %s", tc.role, got, tc.allowed, route)
+			}
 		}
 	}
 }

@@ -171,6 +171,7 @@ func TestMTLSAppliesToEveryAllowlistedAgentOperation(t *testing.T) {
 		{http.MethodPost, "/v1/agent/rotate"},
 		{http.MethodPost, "/v1/agent/report"},
 		{http.MethodPost, "/v1/agent/operations/sync"},
+		{http.MethodPost, "/v1/agent/workload-logs/sync"},
 	}
 	for _, route := range routes {
 		var input any

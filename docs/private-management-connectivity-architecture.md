@@ -75,6 +75,7 @@ management API. `agent/internal/client` limits calls to these exact routes:
 | `POST` | `/v1/agent/report` | Ed25519 signature over method, escaped path, cluster ID, key ID, timestamp, nonce, and body SHA-256 |
 | `POST` | `/v1/agent/rotate` | Current identity signature and proof of possession of the replacement key |
 | `POST` | `/v1/agent/operations/sync` | Ed25519 request signature; used only when the agent maintenance bridge is enabled |
+| `POST` | `/v1/agent/workload-logs/sync` | Ed25519 request signature; bounded on-demand logs, independent of maintenance command delivery |
 
 The API checks active identity, cluster scope, time window, nonce/replay state,
 and organization/cluster ownership before accepting an operation. The runner

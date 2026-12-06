@@ -37,7 +37,7 @@ for path, item in spec['paths'].items():
             phase = next(parameter for parameter in operation['parameters'] if parameter['name'] == 'phase')
             assert phase['required'] is True
             assert set(phase['schema']['enum']) == {'Blocked', 'RecoveryRequired', 'Failed'}
-assert len(identifiers) == 65
+assert len(identifiers) == 68
 operation_schema = spec['components']['schemas']['NodeOperation']
 assert operation_schema['properties']['evidence']['$ref'] == '#/components/schemas/OperationEvidence'
 status_schema = operation_schema['properties']['status']
@@ -92,4 +92,7 @@ assert incident_operation['parameters'][-1]['schema']['maximum'] == 50000
 assert set(inventory_schema['properties']['state']['enum']) == {'Observed', 'Partial', 'Unknown'}
 assert {'workloads', 'podDisruptionBudgets', 'persistentVolumes', 'persistentVolumeClaims', 'nodes'} <= set(inventory_schema['properties'])
 assert 'fresh=false' in workload_operation['responses']['200']['description']
+pod_logs = spec['paths']['/v1/agent/workload-logs/sync']['post']
+assert pod_logs['security'] == [{'agentSignature': []}]
+assert spec['components']['schemas']['PodLogRequest']['properties']['maxBytes']['maximum'] == 262144
 print(f'Contract sanity checks passed ({len(identifiers)} operations, local refs, auth declarations).')

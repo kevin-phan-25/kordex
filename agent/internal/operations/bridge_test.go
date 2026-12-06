@@ -14,16 +14,55 @@ import (
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/kubernetes"
 	kubefake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 
 	remote "kordex.local/agent/internal/client"
 	operations "kordex.local/api/operations/v1alpha1"
 	"kordex.local/api/protocol"
 )
+
+func TestReadPodLogBindsExactPodAndBoundsPreviousLogs(t *testing.T) {
+	logRequests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/apps/pods/api":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(&corev1.Pod{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"}, ObjectMeta: metav1.ObjectMeta{Name: "api", Namespace: "apps", UID: "pod-uid"}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app"}}}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/apps/pods/api/log":
+			logRequests++
+			if r.URL.Query().Get("container") != "app" || r.URL.Query().Get("previous") != "true" || r.URL.Query().Get("tailLines") != "50" || r.URL.Query().Get("limitBytes") != "8" {
+				t.Errorf("log request was not narrowly bounded: %s", r.URL.RawQuery)
+			}
+			_, _ = io.WriteString(w, "123456789")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	kube, err := kubernetes.NewForConfig(&rest.Config{Host: server.URL, QPS: 20, Burst: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	request := protocol.PodLogRequest{RequestID: "be4d03bc-5ca9-45c4-97ac-ade859c7449e", Namespace: "apps", PodName: "api", PodUID: "pod-uid", Container: "app", Previous: true, TailLines: 50, MaxBytes: 8, ExpiresAt: now.Add(time.Minute)}
+	result := (&Bridge{Kubernetes: kube}).readPodLog(context.Background(), request)
+	if result.State != "Succeeded" || result.Content != "12345678" || !result.Truncated || logRequests != 1 {
+		t.Fatalf("unexpected bounded previous log result: %#v, requests=%d", result, logRequests)
+	}
+
+	request.PodUID = "replaced-pod-uid"
+	result = (&Bridge{Kubernetes: kube}).readPodLog(context.Background(), request)
+	if result.State != "StalePod" || result.Content != "" || logRequests != 1 {
+		t.Fatalf("replaced pod UID was not rejected before reading logs: %#v, requests=%d", result, logRequests)
+	}
+}
 
 func TestDurableDeliveryAcknowledgementAndDisconnect(t *testing.T) {
 	ctx := context.Background()

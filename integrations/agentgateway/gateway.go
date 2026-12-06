@@ -41,6 +41,7 @@ var allowedRoutes = [...]Route{
 	{Method: http.MethodPost, Path: "/v1/agent/report"},
 	{Method: http.MethodPost, Path: "/v1/agent/rotate"},
 	{Method: http.MethodPost, Path: "/v1/agent/operations/sync"},
+	{Method: http.MethodPost, Path: "/v1/agent/workload-logs/sync"},
 }
 
 // NewHandler requires the Cloudflare Access service-token pair and always

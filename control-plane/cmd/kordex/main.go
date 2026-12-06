@@ -54,6 +54,7 @@ func run(logger *slog.Logger) error {
 	if err := db.Ready(startup); err != nil {
 		return errors.New("database not ready; run kordex -migrate first")
 	}
+	go cleanupPodLogs(ctx, db, logger)
 	shutdown, err := telemetry.Setup(startup)
 	if err != nil {
 		return errors.New("telemetry setup failed")
@@ -91,6 +92,23 @@ func run(logger *slog.Logger) error {
 	server := &http.Server{Addr: cfg.Address, Handler: httpapi.NewWithOptions(db, cfg.AdminToken, cfg.ProductName, logger, options), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
 	metricsServer := &http.Server{Addr: cfg.MetricsAddress, Handler: httpapi.MetricsHandler(server.Handler), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second}
 	return serve(ctx, server, metricsServer, logger, cfg.ProductName)
+}
+
+func cleanupPodLogs(ctx context.Context, db *store.Store, logger *slog.Logger) {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		cleanupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		if err := db.CleanupPodLogs(cleanupCtx); err != nil && ctx.Err() == nil {
+			logger.Warn("pod log transient data cleanup failed", "error", err.Error())
+		}
+		cancel()
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 func serve(ctx context.Context, api, metrics *http.Server, logger *slog.Logger, product string) error {
