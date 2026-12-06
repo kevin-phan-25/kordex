@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"kordex.local/control-plane/internal/store"
 )
@@ -19,15 +20,42 @@ type DashboardInventoryRepository interface {
 	ListInventorySites(context.Context, string, int, int) ([]store.Site, error)
 	ListInventoryClusters(context.Context, string, int, int) ([]store.Cluster, error)
 }
+type DashboardSearchRepository interface {
+	GlobalSearch(context.Context, string, string) ([]store.GlobalSearchResult, error)
+}
 
 func (s *Server) registerDashboardRoutes(m *http.ServeMux) {
 	s.registerDashboardAuditExport(m)
+	m.Handle("GET /v1/organizations/{organizationID}/dashboard/search", s.auth(http.HandlerFunc(s.dashboardSearch)))
 	for _, name := range []string{"summary", "identity", "nodes", "audit"} {
 		m.Handle("GET /v1/organizations/{organizationID}/"+name, s.auth(http.HandlerFunc(s.dashboard)))
 	}
 	for _, name := range []string{"fleets", "sites", "clusters"} {
 		m.Handle("GET /v1/organizations/{organizationID}/dashboard/"+name, s.auth(http.HandlerFunc(s.dashboardInventory)))
 	}
+}
+func (s *Server) dashboardSearch(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	if len(query) != 1 || len(query["q"]) != 1 {
+		problem(w, 400, "invalid_search")
+		return
+	}
+	term := strings.TrimSpace(query.Get("q"))
+	if len(term) < 2 || len(term) > 80 || !utf8.ValidString(term) {
+		problem(w, 400, "invalid_search")
+		return
+	}
+	repo, ok := s.repo.(DashboardSearchRepository)
+	if !ok {
+		problem(w, 503, "search_unavailable")
+		return
+	}
+	items, err := repo.GlobalSearch(r.Context(), r.PathValue("organizationID"), term)
+	if err != nil {
+		s.failure(w, r, err)
+		return
+	}
+	write(w, 200, map[string]any{"items": items, "query": term})
 }
 func (s *Server) dashboardInventory(w http.ResponseWriter, r *http.Request) {
 	repo, ok := s.repo.(DashboardInventoryRepository)

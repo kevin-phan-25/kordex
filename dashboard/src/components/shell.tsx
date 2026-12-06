@@ -28,6 +28,7 @@ import {
   X,
 } from 'lucide-react'
 import {OrganizationSwitcher} from './organization-switcher'
+import {GlobalSearch} from './global-search'
 import {nextThemePreference, readThemePreference} from '../lib/theme'
 
 type Identity={name:string;email:string;role:string;subject:string}
@@ -97,6 +98,7 @@ export function Shell({children,brand,edition='Community',identity,organization,
   }
 
   function pageTitle(){
+    if(pathname==='/connect-cluster')return 'Connect Cluster'
     if(pathname==='/workloads')return 'Workloads'
     if(pathname.startsWith('/settings/admin'))return 'Settings / Administration'
     if(pathname.startsWith('/settings/concurrency'))return 'Settings / Concurrency policy'
@@ -182,6 +184,7 @@ export function Shell({children,brand,edition='Community',identity,organization,
           <span className="breadcrumb-root">Kordex</span><span aria-hidden="true">/</span><strong>{pageTitle()}</strong>
         </div>
         <div className="top-actions">
+          <GlobalSearch/>
           <span className="edition-badge">{edition}</span>
           <OrganizationSwitcher activeID={organization} activeName={organizationName||'Organization'}/>
           <Link className="icon-button" href="/audit" aria-label="Activity and notifications" title="Activity"><Bell size={17}/></Link>

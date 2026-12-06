@@ -113,6 +113,7 @@ func buildOrganizationRouteAccess() map[string]routeAccess {
 		"GET /v1/organizations/{organizationID}/dashboard/fleets",
 		"GET /v1/organizations/{organizationID}/dashboard/sites",
 		"GET /v1/organizations/{organizationID}/dashboard/clusters",
+		"GET /v1/organizations/{organizationID}/dashboard/search",
 		"GET /v1/organizations/{organizationID}/lifecycle-drivers",
 		"GET /v1/organizations/{organizationID}/kubernetes-compatibility",
 	)

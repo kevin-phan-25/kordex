@@ -104,6 +104,49 @@ func TestOldRestartBurstIsHistoricalAfterContainerRecovered(t *testing.T) {
 	}
 }
 
+func TestRecentPodBackOffEventClassifiesTerminationBetweenRestartAttempts(t *testing.T) {
+	now := time.Now().UTC()
+	exitCode := int32(42)
+	pod := protocol.PodObservation{
+		UID: "pod-uid", Namespace: "apps", Name: "api", Phase: string(corev1.PodRunning), Ready: false,
+		Containers: []protocol.PodContainerEvidence{{Name: "api", Kind: "container", State: "Terminated", ExitCode: &exitCode, RestartCount: 8}},
+		Issues:     []protocol.PodIssueEvidence{{Code: "ContainerError", Severity: "Critical", State: "Active"}},
+	}
+	lastObserved := now.Add(-time.Second)
+	event := protocol.KubernetesEventObservation{
+		Namespace: "apps", ResourceUID: "pod-uid", ResourceKind: "Pod", Type: "Warning", Reason: "BackOff",
+		Message: "Back-off restarting failed container api", LastObservedAt: &lastObserved,
+	}
+	observations := []protocol.PodObservation{pod}
+	applyBackOffEventIssues(observations, []protocol.KubernetesEventObservation{event}, now)
+	if !hasPodIssue(observations[0].Issues, "CrashLoopBackOff", "Active") {
+		t.Fatalf("recent Kubernetes BackOff evidence was not reflected: %+v", observations[0].Issues)
+	}
+}
+
+func TestBackOffEventRequiresFreshExactPodEvidence(t *testing.T) {
+	now := time.Now().UTC()
+	exitCode := int32(42)
+	basePod := protocol.PodObservation{
+		UID: "pod-uid", Namespace: "apps", Name: "api", Phase: string(corev1.PodRunning), Ready: false,
+		Containers: []protocol.PodContainerEvidence{{Name: "api", Kind: "container", State: "Terminated", ExitCode: &exitCode, RestartCount: 8}},
+	}
+	lastObserved := now.Add(-podBackOffEventFreshness - time.Second)
+	stale := protocol.KubernetesEventObservation{Namespace: "apps", ResourceUID: "pod-uid", ResourceKind: "Pod", Type: "Warning", Reason: "BackOff", Message: "Back-off restarting failed container api", LastObservedAt: &lastObserved}
+	wrongUID := stale
+	wrongUID.LastObservedAt = &now
+	wrongUID.ResourceUID = "another-pod"
+	for name, event := range map[string]protocol.KubernetesEventObservation{"stale": stale, "wrong uid": wrongUID} {
+		pod := basePod
+		pod.Issues = nil
+		observations := []protocol.PodObservation{pod}
+		applyBackOffEventIssues(observations, []protocol.KubernetesEventObservation{event}, now)
+		if hasPodIssue(observations[0].Issues, "CrashLoopBackOff", "Active") {
+			t.Fatalf("%s BackOff evidence was incorrectly used: %+v", name, observations[0].Issues)
+		}
+	}
+}
+
 func TestPodObservationWireBudgetMakesTruncationExplicit(t *testing.T) {
 	image := "registry.example/" + strings.Repeat("x", 900)
 	pods := make([]corev1.Pod, 1200)

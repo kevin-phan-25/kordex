@@ -3,6 +3,7 @@ package inventory
 import (
 	"encoding/json"
 	"sort"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -16,7 +17,58 @@ const (
 	excessivePodRestartWindow   = 30 * time.Minute
 	stuckPodTerminationAfter    = 10 * time.Minute
 	podSchedulingGrace          = 2 * time.Minute
+	podBackOffEventFreshness    = 5 * time.Minute
 )
+
+// applyBackOffEventIssues preserves an observed CrashLoopBackOff diagnosis
+// across the brief kubelet interval where the container is Terminated before
+// its status changes to Waiting{Reason: CrashLoopBackOff}. It requires a
+// complete event snapshot, a recent Warning/BackOff event for the exact Pod
+// UID, and an unready pod with a failed container restart. Event text is
+// evidence only; it is never used to infer an underlying application cause.
+func applyBackOffEventIssues(pods []protocol.PodObservation, events []protocol.KubernetesEventObservation, now time.Time) {
+	for i := range pods {
+		pod := &pods[i]
+		if pod.UID == "" || pod.Ready || pod.Phase == string(corev1.PodSucceeded) || pod.Phase == string(corev1.PodFailed) {
+			continue
+		}
+		alreadyClassified := false
+		for _, issue := range pod.Issues {
+			if issue.Code == "CrashLoopBackOff" && issue.State == "Active" {
+				alreadyClassified = true
+				break
+			}
+		}
+		if alreadyClassified {
+			continue
+		}
+		failedRestart := false
+		for _, container := range pod.Containers {
+			if container.RestartCount > 0 && container.State == "Terminated" && container.ExitCode != nil && *container.ExitCode != 0 {
+				failedRestart = true
+				break
+			}
+		}
+		if !failedRestart {
+			continue
+		}
+		for _, event := range events {
+			if event.ResourceKind != "Pod" || event.ResourceUID != pod.UID || event.Namespace != pod.Namespace || event.Type != "Warning" || event.Reason != "BackOff" {
+				continue
+			}
+			if !strings.Contains(strings.ToLower(event.Message), "back-off restarting failed container") || event.LastObservedAt == nil {
+				continue
+			}
+			age := now.Sub(*event.LastObservedAt)
+			if age < 0 || age > podBackOffEventFreshness {
+				continue
+			}
+			pod.Issues = append(pod.Issues, protocol.PodIssueEvidence{Code: "CrashLoopBackOff", Severity: "Critical", State: "Active"})
+			break
+		}
+		sort.Slice(pod.Issues, func(i, j int) bool { return pod.Issues[i].Code < pod.Issues[j].Code })
+	}
+}
 
 func collectPodObservations(pods []corev1.Pod, rsToDeploy map[string]string, now time.Time) ([]protocol.PodObservation, bool) {
 	ordered := append([]corev1.Pod(nil), pods...)
