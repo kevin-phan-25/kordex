@@ -526,6 +526,7 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { border-color
 }
 @media (max-width: 420px) {
   .top-actions .theme-button { display: none; }
+  .breadcrumbs .breadcrumb-root, .breadcrumbs > span[aria-hidden="true"], .breadcrumbs > strong { display: none; }
   .main-inner { padding-right: 11px; padding-left: 11px; }
   .overview-metrics, .metrics-grid, .workload-metrics { grid-template-columns: minmax(0, 1fr); }
   .page-title { font-size: 21px; }
