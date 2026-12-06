@@ -37,6 +37,10 @@ test('allowlist constrains method and organization while preserving queries', as
   assert.equal(deps.calls[0].options.headers.get('authorization'), 'Bearer private-token')
   assert.equal(deps.calls[0].options.redirect, 'manual')
   assert.equal(scopedProxyTarget('https://hub.example', org, ['nodes'], 'GET', '?search=a%2Fb').search, '?search=a%2Fb')
+  const search = dependencies()
+  assert.equal((await proxyManagementRequest(new Request(`${origin}/api/kordex/dashboard/search?q=prod`), ['dashboard','search'], search)).status, 200)
+  assert.equal(search.calls[0].url.pathname, `/v1/organizations/${org}/dashboard/search`)
+  assert.equal(search.calls[0].url.search, '?q=prod')
   assert.equal(scopedProxyTarget('https://hub.example', org, ['operations'], 'GET', '?phase=RecoveryRequired').pathname,
     `/v1/organizations/${org}/operations`)
   assert.equal(scopedProxyTarget('https://hub.example', org, ['kubernetes-compatibility'], 'GET', '').pathname,
