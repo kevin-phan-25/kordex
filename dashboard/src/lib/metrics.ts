@@ -8,3 +8,10 @@ export function metricsReasonMessage(reason?:string):string {
     default: return 'No Metrics API observation is available. Check provider availability and agent permissions.'
   }
 }
+
+/** Only compare a node sample when it belongs to the current Metrics API observation. */
+export function isCurrentMetricsSample(nodeSampleAt?:string,metricsObservedAt?:string):boolean{
+  if(!nodeSampleAt||!metricsObservedAt)return false
+  const nodeTime=Date.parse(nodeSampleAt),metricsTime=Date.parse(metricsObservedAt)
+  return Number.isFinite(nodeTime)&&Number.isFinite(metricsTime)&&Math.abs(nodeTime-metricsTime)<=90_000
+}
