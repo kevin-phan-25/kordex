@@ -740,6 +740,7 @@ func validReport(v protocol.Report, now time.Time) bool {
 	}
 	uids := map[string]bool{}
 	names := map[string]bool{}
+	metricBytes := 0
 	for _, node := range v.Nodes {
 		if !protocol.ValidNodeLabels(node.Labels) || !protocol.ValidNodeDetails(node, now) {
 			return false
@@ -752,6 +753,9 @@ func validReport(v protocol.Report, now time.Time) bool {
 		}
 		uids[node.UID] = true
 		names[node.Name] = true
+		for name, quantity := range node.Usage {
+			metricBytes += len(node.Name) + len(name) + len(quantity) + 32
+		}
 		for _, field := range []struct {
 			value string
 			limit int
@@ -760,6 +764,9 @@ func validReport(v protocol.Report, now time.Time) bool {
 				return false
 			}
 		}
+	}
+	if metricBytes > protocol.MaxWorkloadInventoryMetricUsageBytes {
+		return false
 	}
 	return true
 }

@@ -140,6 +140,7 @@ func (c Collector) Collect(ctx context.Context) (protocol.Report, error) {
 		}
 	}
 	wl := c.collectWorkloadInventory(ctx, rawNodes, nodeResourceVersion)
+	c.collectResourceMetrics(ctx, report.Nodes, &wl)
 	report.WorkloadInventory = &wl
 	return report, nil
 }

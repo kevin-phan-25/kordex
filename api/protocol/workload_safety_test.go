@@ -81,6 +81,39 @@ func TestClusterWorkloadInventoryValidatesBoundedPodObservations(t *testing.T) {
 	}
 }
 
+func TestResourceMetricsAreOptionalButExplicitAndBounded(t *testing.T) {
+	now := time.Now().UTC()
+	base := ClusterWorkloadInventory{ObservedAt: now, State: "Observed", Metrics: &ResourceMetricsObservation{
+		State: "Unknown", Source: "KubernetesMetricsAPI", ReasonCode: "MetricsAPINotInstalled",
+	}, StorageSystems: ClusterStorageSystems{
+		RookCeph: StorageSystemEvidence{System: "rook-ceph", State: "NotInstalled"},
+		Longhorn: StorageSystemEvidence{System: "longhorn", State: "NotInstalled"},
+	}}
+	if err := base.Validate(now); err != nil {
+		t.Fatalf("explicit unavailable optional metrics were rejected: %v", err)
+	}
+	observed := now
+	base.Metrics = &ResourceMetricsObservation{State: "Observed", Source: "KubernetesMetricsAPI", ObservedAt: &observed}
+	base.PodObservations = []PodObservation{{UID: "uid", Namespace: "apps", Name: "api-0", Containers: []PodContainerEvidence{{
+		Name: "api", Kind: "container", State: "Running", Usage: map[string]string{"cpu": "25m", "memory": "32Mi"}, UsageObservedAt: &observed,
+	}}}}
+	if err := base.Validate(now); err != nil {
+		t.Fatalf("valid optional resource usage was rejected: %v", err)
+	}
+	invalid := base
+	invalid.Metrics = &ResourceMetricsObservation{State: "Unknown", Source: "KubernetesMetricsAPI"}
+	if err := invalid.Validate(now); err == nil {
+		t.Fatal("unknown metrics without an unavailable reason were accepted")
+	}
+	invalid = base
+	invalid.PodObservations = []PodObservation{{UID: "uid", Namespace: "apps", Name: "api-0", Containers: []PodContainerEvidence{{
+		Name: "api", Kind: "container", State: "Running", Usage: map[string]string{"cpu": "not-a-quantity"}, UsageObservedAt: &observed,
+	}}}}
+	if err := invalid.Validate(now); err == nil {
+		t.Fatal("malformed utilization quantity was accepted")
+	}
+}
+
 func TestClusterWorkloadInventoryValidatesBoundedKubernetesEvents(t *testing.T) {
 	now := time.Now().UTC()
 	first, last := now.Add(-time.Hour), now.Add(-time.Minute)
