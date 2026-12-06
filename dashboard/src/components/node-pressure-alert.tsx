@@ -3,6 +3,7 @@
 import {useState,useSyncExternalStore} from 'react'
 import {HelpTip} from './help-tip'
 import {date,resourceQuantityValue} from '../lib/format'
+import {isCurrentMetricsSample} from '../lib/metrics'
 import type {Node} from '../lib/types'
 
 const storageKey='kordex.communityPressureAlerts.v1'
@@ -28,11 +29,11 @@ function utilization(resource:'cpu'|'memory',usage?:string,allocatable?:string){
   return used/total*100
 }
 
-export function NodePressureAlert({node,fresh,present,metricsAvailable}:{node:Node;fresh:boolean;present:boolean;metricsAvailable:boolean}){
+export function NodePressureAlert({node,fresh,present,metricsObservedAt}:{node:Node;fresh:boolean;present:boolean;metricsObservedAt?:string}){
   const stored=useSyncExternalStore(subscribe,snapshot,()=> '')
   const thresholds=parseThresholds(stored)
   const [message,setMessage]=useState('')
-  const sampleFresh=Boolean(node.usageObservedAt&&fresh&&present&&metricsAvailable)
+  const sampleFresh=Boolean(fresh&&present&&isCurrentMetricsSample(node.usageObservedAt,metricsObservedAt))
   const cpu=sampleFresh?utilization('cpu',node.usage?.cpu,node.allocatable?.cpu):null
   const memory=sampleFresh?utilization('memory',node.usage?.memory,node.allocatable?.memory):null
   const level=(value:number|null)=>value===null?'unknown':value>=thresholds.critical?'critical':value>=thresholds.warning?'warning':'normal'
