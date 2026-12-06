@@ -32,7 +32,14 @@ func applyBackOffEventIssues(pods []protocol.PodObservation, events []protocol.K
 		if pod.UID == "" || pod.Ready || pod.Phase == string(corev1.PodSucceeded) || pod.Phase == string(corev1.PodFailed) {
 			continue
 		}
-		if hasPodIssue(pod.Issues, "CrashLoopBackOff", "Active") {
+		alreadyClassified := false
+		for _, issue := range pod.Issues {
+			if issue.Code == "CrashLoopBackOff" && issue.State == "Active" {
+				alreadyClassified = true
+				break
+			}
+		}
+		if alreadyClassified {
 			continue
 		}
 		failedRestart := false
