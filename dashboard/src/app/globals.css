@@ -467,7 +467,14 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { border-color
   .grid-two { grid-template-columns: minmax(0, 1fr); }
   .overview-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .header-identity { display: none; }
+  .header-identity, .header-avatar, .edition-badge { display: none; }
+  .top-actions { gap: 5px; }
+  .global-search { min-width: 34px; flex: 0 0 34px; }
+  .global-search-field { width: 34px; padding: 0 9px; transition: width .15s ease; }
+  .global-search-field input { width: 0; padding: 0; opacity: 0; }
+  .global-search-field:focus-within { position: absolute; top: 0; right: 0; width: min(270px,75vw); background: var(--surface); }
+  .global-search-field:focus-within input { width: 100%; opacity: 1; }
+  .global-search-results { position: fixed; top: 52px; right: 10px; left: auto; width: min(330px,calc(100vw - 20px)); }
 }
 @media (max-width: 720px) {
   .sidebar, .sidebar-collapsed .sidebar { width: 260px; padding: 20px 14px 14px; transform: translateX(-100%); }
