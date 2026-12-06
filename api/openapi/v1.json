@@ -10899,6 +10899,21 @@
               "maxLength": 128
             }
           },
+    "usage": {
+      "type": "object",
+      "nullable": true,
+      "maxProperties": 2,
+      "additionalProperties": {
+        "type": "string",
+        "maxLength": 128
+      },
+      "description": "Optional CPU and memory utilization from the Kubernetes Metrics API; capacity and allocatable values remain separate."
+    },
+    "usageObservedAt": {
+      "type": "string",
+      "format": "date-time",
+      "nullable": true
+    },
           "taints": {
             "type": "array",
             "nullable": true,
@@ -13421,6 +13436,30 @@
           "fresh"
         ]
       },
+      "ResourceMetricsObservation": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": ["Observed", "Partial", "Unknown"]
+          },
+          "source": {
+            "type": "string",
+            "enum": ["KubernetesMetricsAPI"]
+          },
+          "reasonCode": {
+            "type": "string",
+            "enum": ["MetricsAPINotInstalled", "PermissionDenied", "QueryFailed", "QueryTimeout", "EvidenceLimitExceeded"]
+          },
+          "observedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          }
+        },
+        "additionalProperties": false,
+        "required": ["state", "source"]
+      },
       "ClusterWorkloadInventory": {
         "type": "object",
         "properties": {
@@ -13534,6 +13573,9 @@
             },
             "maxItems": 256,
             "nullable": true
+    },
+    "metrics": {
+      "$ref": "#/components/schemas/ResourceMetricsObservation"
           }
         },
         "additionalProperties": false,
@@ -14405,6 +14447,19 @@
               "type": "string",
               "maxLength": 128
             }
+    },
+    "usage": {
+      "type": "object",
+      "maxProperties": 2,
+      "additionalProperties": {
+        "type": "string",
+        "maxLength": 128
+      }
+    },
+    "usageObservedAt": {
+      "type": "string",
+      "format": "date-time",
+      "nullable": true
           }
         },
         "additionalProperties": false,

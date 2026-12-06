@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"slices"
 	"time"
+
+	"k8s.io/apimachinery/pkg/api/resource"
 )
 
 const (
@@ -21,6 +23,7 @@ const (
 	MaxWorkloadInventoryEvents              = 256
 	MaxWorkloadInventoryEventBytes          = 384 << 10
 	MaxWorkloadInventoryEventMessageBytes   = 2048
+	MaxWorkloadInventoryMetricUsageBytes    = 256 << 10
 	MaxPodContainerEvidence                 = 64
 	MaxPodIssueEvidence                     = 16
 )
@@ -43,6 +46,7 @@ type ClusterWorkloadInventory struct {
 	EventsResourceVersion   string                          `json:"eventsResourceVersion,omitempty"`
 	EventsReasonCode        string                          `json:"eventsReasonCode,omitempty"`
 	Events                  []KubernetesEventObservation    `json:"events,omitempty"`
+	Metrics                 *ResourceMetricsObservation     `json:"metrics,omitempty"`
 	StorageSystems          ClusterStorageSystems           `json:"storageSystems"`
 	Workloads               []WorkloadControllerEvidence    `json:"workloads"`
 	PodDisruptionBudgets    []PDBEvidence                   `json:"podDisruptionBudgets"`
@@ -97,6 +101,17 @@ type PodContainerEvidence struct {
 	LastFinishedAt        *time.Time        `json:"lastFinishedAt,omitempty"`
 	Requests              map[string]string `json:"requests,omitempty"`
 	Limits                map[string]string `json:"limits,omitempty"`
+	Usage                 map[string]string `json:"usage,omitempty"`
+	UsageObservedAt       *time.Time        `json:"usageObservedAt,omitempty"`
+}
+
+// ResourceMetricsObservation describes optional Kubernetes Metrics API data.
+// It does not affect workload inventory completeness or maintenance admission.
+type ResourceMetricsObservation struct {
+	State      string     `json:"state"` // Observed | Partial | Unknown
+	Source     string     `json:"source"`
+	ReasonCode string     `json:"reasonCode,omitempty"`
+	ObservedAt *time.Time `json:"observedAt,omitempty"`
 }
 
 type PodIssueEvidence struct {
@@ -290,6 +305,11 @@ func (w ClusterWorkloadInventory) Validate(now time.Time) error {
 	if !validOptionalEvidenceText(w.EventsReasonCode, 128) {
 		return fmt.Errorf("invalid Kubernetes event observation reason")
 	}
+	if w.Metrics != nil {
+		if err := w.Metrics.Validate(now); err != nil {
+			return err
+		}
+	}
 	if w.EventsResourceVersion != "" && w.ResourceVersions["events"] != w.EventsResourceVersion {
 		return fmt.Errorf("Kubernetes event resource version is not bound to the inventory snapshot")
 	}
@@ -320,6 +340,7 @@ func (w ClusterWorkloadInventory) Validate(now time.Time) error {
 		return fmt.Errorf("Kubernetes event observations exceed supported byte limit")
 	}
 	containerCount := 0
+	metricBytes := 0
 	for _, pod := range w.PodObservations {
 		if !validEvidenceText(pod.UID, 128) || !validEvidenceText(pod.Namespace, 253) || !validEvidenceText(pod.Name, 253) ||
 			!validOptionalEvidenceText(pod.OwnerKind, 128) || !validOptionalEvidenceText(pod.OwnerName, 253) ||
@@ -347,6 +368,13 @@ func (w ClusterWorkloadInventory) Validate(now time.Time) error {
 					return fmt.Errorf("invalid pod resource limit evidence")
 				}
 			}
+			if !validUsage(container.Usage) || (len(container.Usage) > 0 && container.UsageObservedAt == nil) || (len(container.Usage) == 0 && container.UsageObservedAt != nil) {
+				return fmt.Errorf("invalid pod resource usage evidence")
+			}
+			if container.UsageObservedAt != nil && (container.UsageObservedAt.IsZero() || container.UsageObservedAt.After(now.Add(ClockSkew))) {
+				return fmt.Errorf("invalid pod resource usage timestamp")
+			}
+			metricBytes += usageBytes(container.Usage) + 32
 		}
 		for _, issue := range pod.Issues {
 			if !slices.Contains([]string{"OOMKilled", "CrashLoopBackOff", "Pending", "Unschedulable", "ImagePullBackOff", "ErrImagePull", "ContainerConfigError", "ContainerCreateError", "ContainerRunError", "ContainerCannotRun", "ContainerError", "UnexpectedTermination", "InvalidImageName", "InitContainerFailure", "ContainerCreating", "PodInitializing", "Failed", "NotReady", "ExcessiveRestarts", "StuckTerminating"}, issue.Code) ||
@@ -359,6 +387,9 @@ func (w ClusterWorkloadInventory) Validate(now time.Time) error {
 				return fmt.Errorf("invalid pod condition evidence")
 			}
 		}
+	}
+	if metricBytes > MaxWorkloadInventoryMetricUsageBytes {
+		return fmt.Errorf("resource metric observations exceed supported bounds")
 	}
 	if containerCount > MaxWorkloadInventoryPodContainers {
 		return fmt.Errorf("pod container observations exceed supported bounds")
@@ -399,4 +430,55 @@ func (w ClusterWorkloadInventory) Validate(now time.Time) error {
 
 func validOptionalEvidenceText(value string, limit int) bool {
 	return value == "" || validEvidenceText(value, limit)
+}
+
+func (m ResourceMetricsObservation) Validate(now time.Time) error {
+	if m.State == "" {
+		// Reports from agents predating the optional metrics observation remain
+		// valid and are projected as metrics unavailable by the dashboard.
+		if m.Source != "" || m.ReasonCode != "" || m.ObservedAt != nil {
+			return fmt.Errorf("incomplete resource metrics observation")
+		}
+		return nil
+	}
+	if !slices.Contains([]string{"Observed", "Partial", "Unknown"}, m.State) || m.Source != "KubernetesMetricsAPI" {
+		return fmt.Errorf("invalid resource metrics source or state")
+	}
+	if m.State == "Observed" && (m.ReasonCode != "" || m.ObservedAt == nil) {
+		return fmt.Errorf("observed resource metrics require a timestamp and no error reason")
+	}
+	if m.State == "Partial" && (m.ReasonCode == "" || m.ObservedAt == nil) {
+		return fmt.Errorf("partial resource metrics require a timestamp and reason")
+	}
+	if m.State == "Unknown" && (!slices.Contains([]string{"MetricsAPINotInstalled", "PermissionDenied", "QueryFailed", "QueryTimeout", "EvidenceLimitExceeded"}, m.ReasonCode) || m.ObservedAt != nil) {
+		return fmt.Errorf("unknown resource metrics require an explicit unavailable reason")
+	}
+	if m.ReasonCode != "" && !validEvidenceText(m.ReasonCode, 64) {
+		return fmt.Errorf("invalid resource metrics reason")
+	}
+	if m.ObservedAt != nil && (m.ObservedAt.IsZero() || m.ObservedAt.After(now.Add(ClockSkew))) {
+		return fmt.Errorf("invalid resource metrics observation time")
+	}
+	return nil
+}
+
+func validUsage(usage map[string]string) bool {
+	if len(usage) > 2 {
+		return false
+	}
+	for name, value := range usage {
+		quantity, err := resource.ParseQuantity(value)
+		if !slices.Contains([]string{"cpu", "memory"}, name) || !validEvidenceText(value, 128) || err != nil || quantity.Sign() < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func usageBytes(usage map[string]string) int {
+	total := 0
+	for name, value := range usage {
+		total += len(name) + len(value)
+	}
+	return total
 }

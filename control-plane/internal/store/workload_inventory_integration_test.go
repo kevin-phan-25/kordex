@@ -84,15 +84,19 @@ func TestSignedAgentPodObservationsPersistAndReadThroughAuthorizedAPI(t *testing
 	}
 	now := time.Now().UTC()
 	report := protocol.Report{
-		ClusterUID: enrollmentRequest.ClusterUID, Version: 1, ObservedAt: now, KubernetesVersion: "v1.37.2", Nodes: []protocol.Node{},
+		ClusterUID: enrollmentRequest.ClusterUID, Version: 1, ObservedAt: now, KubernetesVersion: "v1.37.2", Nodes: []protocol.Node{{
+			UID: "node-uid-1", Name: "worker-1", Labels: map[string]string{}, Capacity: map[string]string{"cpu": "4", "memory": "8Gi"},
+			Allocatable: map[string]string{"cpu": "3900m", "memory": "7Gi"}, Usage: map[string]string{"cpu": "250m", "memory": "2Gi"}, UsageObservedAt: &now,
+		}},
 		WorkloadInventory: &protocol.ClusterWorkloadInventory{
 			ObservedAt: now, State: "Observed", ResourceVersions: map[string]string{"pods": "123", "events": "123"},
+			Metrics:     &protocol.ResourceMetricsObservation{State: "Observed", Source: "KubernetesMetricsAPI", ObservedAt: &now},
 			EventsState: "Observed", EventsComplete: true, EventsObservedAt: &now, EventsResourceVersion: "123",
 			Events:  []protocol.KubernetesEventObservation{{EventUID: "event-uid-1", Namespace: "apps", Name: "api-0.1", ResourceUID: "pod-uid-123", ResourceKind: "Pod", ResourceName: "api-0", Type: "Warning", Reason: "BackOff", Message: "Back-off restarting failed container", ReportingController: "kubelet", Count: 3, FirstObservedAt: &now, LastObservedAt: &now}},
 			Summary: protocol.WorkloadInventorySummary{Pods: 1, UnhealthyPods: 1}, PodObservationsComplete: true,
 			PodObservations: []protocol.PodObservation{{
 				UID: "pod-uid-123", Namespace: "apps", Name: "api-0", OwnerKind: "StatefulSet", OwnerName: "api", NodeName: "worker-1", Phase: "Running", Ready: false,
-				Containers: []protocol.PodContainerEvidence{{Name: "api", Kind: "container", Image: "registry.example/api:v2", ImageID: "registry.example/api@sha256:abcd", State: "Waiting", WaitingReason: "CrashLoopBackOff", RestartCount: 7, Limits: map[string]string{"memory": "256Mi"}}},
+				Containers: []protocol.PodContainerEvidence{{Name: "api", Kind: "container", Image: "registry.example/api:v2", ImageID: "registry.example/api@sha256:abcd", State: "Waiting", WaitingReason: "CrashLoopBackOff", RestartCount: 7, Limits: map[string]string{"memory": "256Mi"}, Usage: map[string]string{"cpu": "40m", "memory": "128Mi"}, UsageObservedAt: &now}},
 				Issues:     []protocol.PodIssueEvidence{{Code: "CrashLoopBackOff", Severity: "Critical", State: "Active"}},
 			}},
 			StorageSystems: protocol.ClusterStorageSystems{
@@ -133,7 +137,7 @@ func TestSignedAgentPodObservationsPersistAndReadThroughAuthorizedAPI(t *testing
 	if err = json.Unmarshal(readResponse.Body.Bytes(), &page); err != nil {
 		t.Fatal(err)
 	}
-	if !page.Fresh || !page.Complete || page.Total != 1 || len(page.Items) != 1 || page.Items[0].UID != "pod-uid-123" || page.Items[0].Containers[0].WaitingReason != "CrashLoopBackOff" {
+	if !page.Fresh || !page.Complete || page.Total != 1 || len(page.Items) != 1 || page.Items[0].UID != "pod-uid-123" || page.Items[0].Containers[0].WaitingReason != "CrashLoopBackOff" || page.Items[0].Containers[0].Usage["memory"] != "128Mi" {
 		t.Fatalf("signed pod report did not survive PostgreSQL round-trip and API projection: %+v", page)
 	}
 	fleetPage, err := db.FleetWorkloadPods(ctx, org.ID, store.FleetPodFilter{IssueState: "Active", Limit: 10})

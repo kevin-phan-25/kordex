@@ -44,6 +44,8 @@ type Node struct {
 	Conditions       []NodeCondition      `json:"conditions"`
 	Capacity         map[string]string    `json:"capacity"`
 	Allocatable      map[string]string    `json:"allocatable"`
+	Usage            map[string]string    `json:"usage,omitempty"`
+	UsageObservedAt  *time.Time           `json:"usageObservedAt,omitempty"`
 	UID              string               `json:"uid"`
 	Name             string               `json:"name"`
 	OSImage          string               `json:"osImage"`
@@ -374,6 +376,17 @@ func ValidNodeDetails(node Node, now time.Time) bool {
 		if !validEvidenceText(name, 128) || !validEvidenceText(quantity, 128) {
 			return false
 		}
+	}
+	if len(node.Usage) > 2 || (len(node.Usage) > 0 && node.UsageObservedAt == nil) || (len(node.Usage) == 0 && node.UsageObservedAt != nil) {
+		return false
+	}
+	for name, quantity := range node.Usage {
+		if !slices.Contains([]string{"cpu", "memory"}, name) || !validEvidenceText(quantity, 128) {
+			return false
+		}
+	}
+	if node.UsageObservedAt != nil && (node.UsageObservedAt.IsZero() || node.UsageObservedAt.After(now.Add(ClockSkew))) {
+		return false
 	}
 	for _, taint := range node.Taints {
 		if !validEvidenceText(taint.Key, 253) || len(taint.Value) > 256 || (taint.Value != "" && !validEvidenceText(taint.Value, 256)) || !slices.Contains([]string{"NoSchedule", "PreferNoSchedule", "NoExecute"}, taint.Effect) {
