@@ -98,6 +98,7 @@ export function Shell({children,brand,edition='Community',identity,organization,
   }
 
   function pageTitle(){
+    if(pathname==='/connect-cluster')return 'Connect Cluster'
     if(pathname==='/workloads')return 'Workloads'
     if(pathname.startsWith('/settings/admin'))return 'Settings / Administration'
     if(pathname.startsWith('/settings/concurrency'))return 'Settings / Concurrency policy'
