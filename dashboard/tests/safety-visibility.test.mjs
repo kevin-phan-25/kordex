@@ -134,6 +134,14 @@ test('proxy allows organization-scoped GET workload inventory and pod observatio
     scopedProxyTarget('https://hub.example', org, ['workloads', 'incidents'], 'GET', '?state=Active&limit=50').pathname,
     `/v1/organizations/${org}/workloads/incidents`,
   )
+  assert.equal(
+    scopedProxyTarget('https://hub.example', org, ['workloads', 'log-requests'], 'POST', '').pathname,
+    `/v1/organizations/${org}/workloads/log-requests`,
+  )
+  assert.equal(
+    scopedProxyTarget('https://hub.example', org, ['workloads', 'log-requests', '00000000-0000-4000-8000-000000000001'], 'GET', '').pathname,
+    `/v1/organizations/${org}/workloads/log-requests/00000000-0000-4000-8000-000000000001`,
+  )
   assert.throws(() => scopedProxyTarget('https://hub.example', org, ['workloads', 'events'], 'POST', ''))
   assert.throws(() => scopedProxyTarget('https://hub.example', org, ['workloads', 'pods'], 'POST', ''))
   assert.throws(() => scopedProxyTarget('https://hub.example', org, ['workloads', 'incidents'], 'POST', ''))

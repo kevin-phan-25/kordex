@@ -42,6 +42,7 @@ func Routes() []Route {
 		{http.MethodPost, "/v1/agent/rotate"},
 		{http.MethodPost, "/v1/agent/report"},
 		{http.MethodPost, "/v1/agent/operations/sync"},
+		{http.MethodPost, "/v1/agent/workload-logs/sync"},
 	}
 }
 

@@ -20,6 +20,7 @@ var ErrNotFound = errors.New("resource not found")
 var ErrLastAdministrator = errors.New("organization must retain an administrator")
 var ErrUpgradeAdmission = errors.New("upgrade admission evidence unavailable")
 var ErrApprovalExpired = errors.New("campaign approval expired")
+var ErrRateLimited = errors.New("request rate limited")
 
 type Organization struct {
 	ID        string    `json:"id"`

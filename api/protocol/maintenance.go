@@ -13,6 +13,7 @@ import (
 	"kordex.local/api/lifecycle"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const ValidateOnly = "ValidateOnly"
@@ -188,6 +189,76 @@ type OperationSyncResult struct {
 	Commands     []MaintenanceCommand `json:"commands"`
 	Acknowledged map[string]int64     `json:"acknowledged"`
 	ServerTime   time.Time            `json:"serverTime"`
+}
+
+// PodLogSync is separate from maintenance synchronization so read-only log
+// retrieval remains available while maintenance command delivery is disabled.
+type PodLogSync struct {
+	Results []PodLogResult `json:"results"`
+}
+
+type PodLogSyncResult struct {
+	Requests   []PodLogRequest `json:"requests"`
+	ServerTime time.Time       `json:"serverTime"`
+}
+
+// PodLogRequest is an explicitly authorized, short-lived request for one
+// bounded Kubernetes pods/log response. It cannot express exec or API proxy
+// operations. The spoke revalidates the Pod UID and container immediately
+// before and after reading the log subresource.
+type PodLogRequest struct {
+	RequestID string    `json:"requestId"`
+	Namespace string    `json:"namespace"`
+	PodName   string    `json:"podName"`
+	PodUID    string    `json:"podUid"`
+	Container string    `json:"container"`
+	Previous  bool      `json:"previous"`
+	TailLines int64     `json:"tailLines"`
+	MaxBytes  int64     `json:"maxBytes"`
+	ExpiresAt time.Time `json:"expiresAt"`
+}
+
+const (
+	MaxPodLogBytes = 256 << 10
+	MaxPodLogLines = 2000
+)
+
+func (r PodLogRequest) ValidateAt(now time.Time) bool {
+	return ValidUUID(r.RequestID) && validEvidenceText(r.Namespace, 253) && utf8.ValidString(r.Namespace) && validEvidenceText(r.PodName, 253) && utf8.ValidString(r.PodName) &&
+		validEvidenceText(r.PodUID, 128) && utf8.ValidString(r.PodUID) && validEvidenceText(r.Container, 253) && utf8.ValidString(r.Container) && r.TailLines >= 1 && r.TailLines <= MaxPodLogLines &&
+		r.MaxBytes >= 1 && r.MaxBytes <= MaxPodLogBytes && !r.ExpiresAt.IsZero() && r.ExpiresAt.After(now) && r.ExpiresAt.Before(now.Add(2*time.Minute))
+}
+
+// PodLogResult contains content only for a single explicit request. Content
+// is excluded from audit metadata and is deleted by the hub after retrieval
+// or short TTL expiry.
+type PodLogResult struct {
+	RequestID   string    `json:"requestId"`
+	State       string    `json:"state"`
+	Content     string    `json:"content,omitempty"`
+	Truncated   bool      `json:"truncated,omitempty"`
+	CompletedAt time.Time `json:"completedAt"`
+}
+
+func (r PodLogResult) ValidateAt(now time.Time) bool {
+	return r.Validate() && !r.CompletedAt.After(now.Add(30*time.Second)) && !r.CompletedAt.Before(now.Add(-2*time.Minute))
+}
+
+func (r PodLogResult) Validate() bool {
+	if !ValidUUID(r.RequestID) || r.CompletedAt.IsZero() {
+		return false
+	}
+	if len(r.Content) > MaxPodLogBytes || !utf8.ValidString(r.Content) {
+		return false
+	}
+	switch r.State {
+	case "Succeeded":
+		return true
+	case "Denied", "Unavailable", "TimedOut", "StalePod", "InvalidContainer", "Failed":
+		return r.Content == "" && !r.Truncated
+	default:
+		return false
+	}
 }
 
 func TerminalPhase(phase string) bool {

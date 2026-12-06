@@ -14,6 +14,11 @@ rules:
   - apiGroups: [metrics.k8s.io]
     resources: [nodes, pods]
     verbs: [list]
+{{- if .Values.logs.enabled }}
+  - apiGroups: [""]
+    resources: [pods, pods/log]
+    verbs: [get]
+{{- end }}
   - apiGroups: [""]
     resources: [namespaces]
     resourceNames: [kube-system, {{ .Release.Namespace | quote }}]

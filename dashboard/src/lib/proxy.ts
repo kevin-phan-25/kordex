@@ -17,6 +17,8 @@ const routes: Array<[RegExp, string[]]> = [
   [/^workloads\/pods$/, ['GET']],
   [/^workloads\/events$/, ['GET']],
   [/^workloads\/incidents$/, ['GET']],
+  [/^workloads\/log-requests$/, ['POST']],
+  [new RegExp(`^workloads/log-requests/${uuid}$`), ['GET']],
   [/^(memberships|concurrency-policy)$/, ['GET', 'PUT']],
   [/^campaigns\/preview$/, ['POST']],
   [new RegExp(`^campaigns/${uuid}$`), ['GET', 'PUT']],

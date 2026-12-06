@@ -33,6 +33,11 @@ resources:
 maintenance:
   enabled: false
 
+# Optional permission for explicitly requested, bounded pods/log reads.
+# Disabled by default; this does not grant shell or exec access.
+logs:
+  enabled: false
+
 # Optional pod egress isolation. When enabled, list every required destination
 # (including DNS, the Kubernetes API, and the configured management endpoint).
 networkPolicy:
