@@ -185,6 +185,9 @@ func (c Collector) collectWorkloadInventory(ctx context.Context, rawNodes []core
 	}
 	var podObservationsComplete bool
 	out.PodObservations, podObservationsComplete = collectPodObservations(pods, rsToDeploy, time.Now().UTC())
+	if out.EventsComplete {
+		applyBackOffEventIssues(out.PodObservations, out.Events, time.Now().UTC())
+	}
 	out.PodObservationsComplete = podsErr == nil && podObservationsComplete
 	if !podObservationsComplete {
 		markRead("podObservationEvidence", errInventoryItemLimit)
