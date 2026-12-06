@@ -28,6 +28,7 @@ import {
   X,
 } from 'lucide-react'
 import {OrganizationSwitcher} from './organization-switcher'
+import {GlobalSearch} from './global-search'
 import {nextThemePreference, readThemePreference} from '../lib/theme'
 
 type Identity={name:string;email:string;role:string;subject:string}
@@ -182,6 +183,7 @@ export function Shell({children,brand,edition='Community',identity,organization,
           <span className="breadcrumb-root">Kordex</span><span aria-hidden="true">/</span><strong>{pageTitle()}</strong>
         </div>
         <div className="top-actions">
+          <GlobalSearch/>
           <span className="edition-badge">{edition}</span>
           <OrganizationSwitcher activeID={organization} activeName={organizationName||'Organization'}/>
           <Link className="icon-button" href="/audit" aria-label="Activity and notifications" title="Activity"><Bell size={17}/></Link>
