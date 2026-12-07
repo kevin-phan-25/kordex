@@ -155,7 +155,7 @@ def _hash(path: Path) -> str:
     return digest.hexdigest()
 
 
-def build_release_package(source_root: Path, evidence_dir: Path, output_dir: Path,
+def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path, output_dir: Path,
                           tag: str, source_commit: str) -> dict:
     evidence = collect_evidence(evidence_dir, tag, source_commit)
     if output_dir.exists():
@@ -208,6 +208,12 @@ def build_release_package(source_root: Path, evidence_dir: Path, output_dir: Pat
         })
 
     _build_kustomize(source_root, output_dir, evidence, tag)
+    docs_dir = output_dir / "docs"
+    docs_dir.mkdir()
+    hub_guide = docs_root / "docs" / "kustomize-hub.md"
+    if hub_guide.is_symlink() or not hub_guide.is_file():
+        raise ReleaseError("self-hosted hub installation guide is missing")
+    shutil.copyfile(hub_guide, docs_dir / "kustomize-hub.md")
     _write_installation(output_dir / "INSTALLATION.md", tag, images)
     shutil.rmtree(helm_source)
 
@@ -224,6 +230,7 @@ def build_release_package(source_root: Path, evidence_dir: Path, output_dir: Pat
         "installers": {
             "helmCharts": [entry["helmChart"] for entry in images],
             "kustomize": f"installers/kustomize-community-{tag}.tar.gz",
+            "hubKustomize": f"installers/kustomize-hub-{tag}.tar.gz",
             "instructions": "INSTALLATION.md",
         },
         "files": files,
@@ -289,13 +296,61 @@ def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, di
     with tarfile.open(archive, "w:gz", format=tarfile.PAX_FORMAT) as archive_file:
         archive_file.add(destination, arcname="kustomize", recursive=True)
 
+    # Include the self-hosted management plane, not only the spoke installer.
+    hub_source = source_root / "deployments" / "kustomize" / "hub"
+    hub_destination = output_dir / "hub"
+    shutil.copytree(hub_source, hub_destination, symlinks=False)
+    production_path = hub_destination / "overlays" / "self-hosted-production" / "kustomization.yaml"
+    production = _read_yaml(production_path)
+    expected_hub_images = {"control-plane", "dashboard"}
+    seen_hub_images = set()
+    for entry in production.get("images", []):
+        component = entry.get("name", "").rsplit("/", 1)[-1]
+        if component not in expected_hub_images:
+            raise ReleaseError("self-hosted production overlay contains an unsupported image")
+        row = evidence[component]
+        entry["newName"] = row["image"]
+        entry.pop("newTag", None)
+        entry["digest"] = row["digest"]
+        seen_hub_images.add(component)
+    if seen_hub_images != expected_hub_images:
+        raise ReleaseError("self-hosted production overlay must pin control-plane and dashboard")
+
+    migration_path = hub_destination / "overlays" / "self-hosted-migration" / "kustomization.yaml"
+    migration = _read_yaml(migration_path)
+    migration_images = migration.get("images", [])
+    if len(migration_images) != 1 or "control-plane" not in migration_images[0].get("name", ""):
+        raise ReleaseError("self-hosted migration overlay must contain exactly one control-plane image")
+    control_plane = evidence["control-plane"]
+    migration_images[0].update({"newName": control_plane["image"], "digest": control_plane["digest"]})
+    migration_images[0].pop("newTag", None)
+    _dump_yaml(production_path, production)
+    _dump_yaml(migration_path, migration)
+
+    for overlay in ("self-hosted-production", "self-hosted-migration"):
+        rendered = subprocess.run(["kubectl", "kustomize", str(hub_destination / "overlays" / overlay)],
+                                  check=False, capture_output=True, text=True)
+        if rendered.returncode:
+            raise ReleaseError(f"hub Kustomize overlay failed to render: {overlay}: {rendered.stderr.strip()}")
+        components = (("control-plane", "dashboard") if overlay == "self-hosted-production"
+                      else ("control-plane",))
+        for component in components:
+            row = evidence[component]
+            if f"{row['image']}@{row['digest']}" not in rendered.stdout:
+                raise ReleaseError(f"hub {overlay} does not reference the verified {component} digest")
+
+    hub_archive = installer_dir / f"kustomize-hub-{tag}.tar.gz"
+    with tarfile.open(hub_archive, "w:gz", format=tarfile.PAX_FORMAT) as archive_file:
+        archive_file.add(hub_destination, arcname="hub", recursive=True)
+
 
 def _write_installation(path: Path, tag: str, images: list[dict]) -> None:
     lines = [
         f"# Kordex Community {tag}", "", f"Source revision: `{SOURCE_COMMIT}`", "",
         "This archive contains five Linux/amd64 images, digest-pinned Helm charts, "
-        "and a Kustomize managed-cluster installer. PostgreSQL, the OIDC provider, "
-        "HTTPS gateway, and registry credentials are site-provided prerequisites.", "",
+        "a management-hub Kustomize installer, and a managed-cluster agent/operator "
+        "installer. PostgreSQL, the OIDC provider, HTTPS gateway, certificates, and "
+        "secret management are site-provided prerequisites.", "",
         "## Images", "",
     ]
     lines.extend(f"- `{item['component']}`: `{item['reference']}`" for item in images)
@@ -308,7 +363,20 @@ def _write_installation(path: Path, tag: str, images: list[dict]) -> None:
             f"helm upgrade --install {chart_name} {item['helmChart']} "
             f"--namespace kordex-system --create-namespace --values site-values/{item['component']}.yaml"
         )
-    lines += ["```", "", "## Kustomize", "", "Extract the managed-cluster bundle, add the hub's public "
+    lines += ["```", "", "## Self-hosted management hub", "", "The full hub manifests and migration Job are in "
+              "`hub/` and `installers/kustomize-hub-" + tag + ".tar.gz`. Provision PostgreSQL, OIDC, TLS, "
+              "and referenced Kubernetes Secrets first. Follow `docs/kustomize-hub.md`; apply the migration "
+              "overlay and wait for it to complete before applying `self-hosted-production`. These manifests "
+              "pin API, scheduler, migration, and dashboard images to the exact release digests. No database, "
+              "identity-provider, TLS private-key, or signing-key payload is included.", "",
+              "```sh", "kubectl apply -f hub/overlays/self-hosted-migration/namespace.yaml",
+              "kubectl apply -k hub/overlays/self-hosted-migration",
+              "kubectl wait -n kordex-management --for=condition=complete job/kordex-migrate --timeout=10m",
+              "kubectl apply -k hub/overlays/self-hosted-production",
+              "kubectl rollout status -n kordex-management deployment/kordex-api --timeout=5m",
+              "kubectl rollout status -n kordex-management deployment/kordex-scheduler --timeout=5m",
+              "kubectl rollout status -n kordex-management deployment/kordex-dashboard --timeout=5m", "```", "",
+              "## Managed cluster", "", "Extract the managed-cluster bundle, add the hub's public "
               "verification `keys.json`, and review the site-specific patches and short-lived enrollment secret.", "",
               "```sh",
               f"tar -xzf installers/kustomize-community-{tag}.tar.gz",
@@ -333,6 +401,7 @@ def main(argv: list[str] | None = None) -> int:
     package.add_argument("--release-tag", required=True)
     package.add_argument("--source-commit", required=True)
     package.add_argument("--source-root", type=Path, required=True)
+    package.add_argument("--docs-root", type=Path, required=True)
     package.add_argument("--evidence-dir", type=Path, required=True)
     package.add_argument("--output-dir", type=Path, required=True)
     cosign = sub.add_parser("verify-cosign-output", help="check verified Cosign identity and digest")
@@ -355,7 +424,7 @@ def main(argv: list[str] | None = None) -> int:
             validate_release(args.release_tag, args.source_commit)
             print("Community RC source/tag contract: PASS")
         elif args.command == "package":
-            manifest = build_release_package(args.source_root, args.evidence_dir, args.output_dir,
+            manifest = build_release_package(args.source_root, args.docs_root, args.evidence_dir, args.output_dir,
                                              args.release_tag, args.source_commit)
             print(f"packaged {len(manifest['components'])} Community images for {manifest['architecture']}")
         elif args.command == "verify-cosign-output":

@@ -355,7 +355,7 @@ jobs:
           set -euo pipefail
           python3 workflow-source/scripts/community_rc_release.py package \
             --release-tag "$RELEASE_TAG" --source-commit "$SOURCE_SHA" \
-            --source-root release-source --evidence-dir image-evidence \
+            --source-root release-source --docs-root workflow-source --evidence-dir image-evidence \
             --output-dir community-release
           (cd community-release && sha256sum -c SHA256SUMS)
       - name: Retain reproducible Community release installers and security evidence

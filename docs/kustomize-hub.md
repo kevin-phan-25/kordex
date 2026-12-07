@@ -29,6 +29,17 @@ directory. Do not commit secret values.
    origin. If maintaining manifests manually, set `apiURL` in both settings
    copies to the HTTPS origin reachable by enrolled agents; it may be routed
    through a private Ingress or Gateway.
+   In production mode, the dashboard URL must use HTTPS, including for a
+   loopback-only installation. Configure the identity provider's callback as
+   exactly `${dashboardURL}/api/auth/callback`. A TLS-terminating reverse proxy
+   must preserve the browser-facing `Host` header, forward that authority in
+   `X-Forwarded-Host`, and set `X-Forwarded-Proto: https`. It must also pass the
+   request path, query, and cookies through to the dashboard. Replacing `Host`
+   with an internal upstream name or omitting the forwarded HTTPS scheme can
+   make the dashboard redirect the OIDC login request back to itself. For a
+   local HTTPS gateway, use a certificate with the dashboard host/IP in its
+   subject alternative names and trust its issuing CA in the browser and
+   dashboard runtime; keep OIDC certificate verification enabled.
    The default token mode is `id_token`, where the API audience must equal the
    dashboard client ID. For RFC 9068 JWT access tokens, set
    `KORDEX_HUB_OIDC_TOKEN_MODE=access_token`, use a distinct API audience,

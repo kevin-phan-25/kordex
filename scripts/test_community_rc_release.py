@@ -132,7 +132,7 @@ class CommunityReleaseContractTests(unittest.TestCase):
             temp_path = Path(temp)
             evidence = evidence_fixture(temp_path)
             output = temp_path / "release"
-            manifest = release.build_release_package(SOURCE_ROOT, evidence, output,
+            manifest = release.build_release_package(SOURCE_ROOT, ROOT, evidence, output,
                                                     release.RELEASE_TAG, release.SOURCE_COMMIT)
             self.assertEqual({item["component"] for item in manifest["components"]}, set(release.COMPONENTS))
             self.assertEqual(manifest["architecture"], "linux/amd64")
@@ -187,12 +187,27 @@ class CommunityReleaseContractTests(unittest.TestCase):
                 self.assertEqual(image_map[f"kordex/{name}"]["newName"], evidence_by_component[name]["image"])
                 self.assertEqual(image_map[f"kordex/{name}"]["digest"], evidence_by_component[name]["digest"])
                 self.assertNotIn("newTag", image_map[f"kordex/{name}"])
+            hub_archive_path = output / manifest["installers"]["hubKustomize"]
+            with tarfile.open(hub_archive_path, "r:gz") as archive:
+                production = yaml.safe_load(archive.extractfile(
+                    "hub/overlays/self-hosted-production/kustomization.yaml").read())
+                migration = yaml.safe_load(archive.extractfile(
+                    "hub/overlays/self-hosted-migration/kustomization.yaml").read())
+            hub_images = {item["name"].rsplit("/", 1)[-1]: item for item in production["images"]}
+            for name in ("control-plane", "dashboard"):
+                self.assertEqual(hub_images[name]["newName"], evidence_by_component[name]["image"])
+                self.assertEqual(hub_images[name]["digest"], evidence_by_component[name]["digest"])
+                self.assertNotIn("newTag", hub_images[name])
+            self.assertEqual(migration["images"][0]["newName"], evidence_by_component["control-plane"]["image"])
+            self.assertEqual(migration["images"][0]["digest"], evidence_by_component["control-plane"]["digest"])
             sums = (output / "SHA256SUMS").read_text().splitlines()
             self.assertTrue(any(row.endswith("release-manifest.json") for row in sums))
             self.assertTrue((output / "INSTALLATION.md").is_file())
             installation = (output / "INSTALLATION.md").read_text()
             self.assertIn("helm upgrade --install kordex-control-plane", installation)
             self.assertIn("kubectl kustomize overlays/self-managed > rendered.yaml", installation)
+            self.assertIn("job/kordex-migrate", installation)
+            self.assertTrue((output / "docs/kustomize-hub.md").is_file())
             self.assertFalse((output / ".helm-source").exists())
             for line in sums:
                 digest, relative = line.split("  ", 1)
