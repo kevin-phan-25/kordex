@@ -153,7 +153,8 @@ test('effectivePermissionsForRole and explainBlockerCode cover key governance an
   assert.ok(adminPerms.find(p => p.scope.includes('memberships'))?.allowed)
   assert.equal(viewerPerms.find(p => p.scope.includes('memberships'))?.allowed, false)
   assert.equal(adminPerms.find(p => p.scope.includes('Cluster-local authority'))?.allowed, false)
-  for (const code of ['PDBBlocked', 'HostNetworkWorkloadOnTarget', 'RequiredNodeAffinityBlocksDrain', 'NoEligibleDestinationNode', 'NodeLocalPersistentVolumePresent', 'UnsupportedOrUnmanagedWorkload', 'ClusterDeploymentDegraded', 'ClusterSlotBusy']) {
+  for (const code of ['PDBBlocked', 'HostNetworkWorkloadOnTarget', 'RequiredNodeAffinityBlocksDrain', 'NoEligibleDestinationNode', 'TopologySpreadConstraintRequiresManualReview', 'NodeLocalPersistentVolumePresent', 'UnsupportedOrUnmanagedWorkload', 'ClusterDeploymentDegraded', 'ClusterSlotBusy']) {
     assert.ok(explainBlockerCode(code).length > 20, code)
   }
+  assert.match(explainBlockerCode('TopologySpreadConstraintRequiresManualReview'), /blocked before eviction/)
 })

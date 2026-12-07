@@ -128,4 +128,58 @@ func TestCheckDestinationEligibilityNegativeAndPositiveCases(t *testing.T) {
 			t.Fatalf("got (%+v, %v), want Allowed", res, err)
 		}
 	})
+
+	t.Run("hard topology spread is blocked even when destination appears feasible", func(t *testing.T) {
+		w1 := readyWorker("worker-1", now)
+		w1.Labels = map[string]string{"topology.kubernetes.io/zone": "zone-a"}
+		w2 := readyWorker("worker-2", now)
+		w2.Labels = map[string]string{"topology.kubernetes.io/zone": "zone-b"}
+		p := makePod("spread-0", "worker-1", map[string]string{"app": "spread"})
+		p.Spec.TopologySpreadConstraints = []corev1.TopologySpreadConstraint{{
+			MaxSkew: 1, TopologyKey: "topology.kubernetes.io/zone",
+			WhenUnsatisfiable: corev1.DoNotSchedule,
+			LabelSelector:     &metav1.LabelSelector{MatchLabels: map[string]string{"app": "spread"}},
+		}}
+		reader := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(w1, w2, readyLease("worker-1", now), readyLease("worker-2", now)).Build()
+		c := Checker{Reader: reader, API: readyAPIServer{}, Now: func() time.Time { return now }}
+		res, err := c.CheckDestinationEligibility(context.Background(), w1, &p, []corev1.Pod{p})
+		if err != nil || res.Allowed || res.Reason != "TopologySpreadConstraintRequiresManualReview" {
+			t.Fatalf("got (%+v, %v), want hard-spread fail-closed result", res, err)
+		}
+	})
+
+	t.Run("hard topology spread is blocked when no eligible domain exists", func(t *testing.T) {
+		w1 := readyWorker("worker-1", now)
+		w1.Labels = map[string]string{"topology.kubernetes.io/zone": "zone-a"}
+		w2 := readyWorker("worker-2", now)
+		p := makePod("spread-0", "worker-1", map[string]string{"app": "spread"})
+		p.Spec.TopologySpreadConstraints = []corev1.TopologySpreadConstraint{{
+			MaxSkew: 1, TopologyKey: "topology.kubernetes.io/zone",
+			WhenUnsatisfiable: corev1.DoNotSchedule,
+			LabelSelector:     &metav1.LabelSelector{MatchLabels: map[string]string{"app": "spread"}},
+		}}
+		reader := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(w1, w2, readyLease("worker-1", now), readyLease("worker-2", now)).Build()
+		c := Checker{Reader: reader, API: readyAPIServer{}, Now: func() time.Time { return now }}
+		res, err := c.CheckDestinationEligibility(context.Background(), w1, &p, []corev1.Pod{p})
+		if err != nil || res.Allowed || res.Reason != "TopologySpreadConstraintRequiresManualReview" {
+			t.Fatalf("got (%+v, %v), want hard-spread fail-closed result", res, err)
+		}
+	})
+
+	t.Run("soft topology spread remains eligible", func(t *testing.T) {
+		w1 := readyWorker("worker-1", now)
+		w2 := readyWorker("worker-2", now)
+		p := makePod("spread-0", "worker-1", map[string]string{"app": "spread"})
+		p.Spec.TopologySpreadConstraints = []corev1.TopologySpreadConstraint{{
+			MaxSkew: 1, TopologyKey: "topology.kubernetes.io/zone",
+			WhenUnsatisfiable: corev1.ScheduleAnyway,
+			LabelSelector:     &metav1.LabelSelector{MatchLabels: map[string]string{"app": "spread"}},
+		}}
+		reader := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(w1, w2, readyLease("worker-1", now), readyLease("worker-2", now)).Build()
+		c := Checker{Reader: reader, API: readyAPIServer{}, Now: func() time.Time { return now }}
+		res, err := c.CheckDestinationEligibility(context.Background(), w1, &p, []corev1.Pod{p})
+		if err != nil || !res.Allowed {
+			t.Fatalf("got (%+v, %v), want soft spread to remain eligible", res, err)
+		}
+	})
 }

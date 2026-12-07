@@ -152,6 +152,7 @@ const blockerExplanations: Record<string, string> = {
   HostNetworkWorkloadOnTarget: 'A non-DaemonSet pod uses hostNetwork; automated drain is blocked to prevent host-port disruption.',
   RequiredNodeAffinityBlocksDrain: 'A pod has required node affinity with no matching ready, schedulable peer worker.',
   NoEligibleDestinationNode: 'No ready, schedulable peer worker satisfies the pod nodeSelector, taints/tolerations, and required pod anti-affinity.',
+  TopologySpreadConstraintRequiresManualReview: 'The pod has a hard topology-spread rule. Kordex cannot prove replacement placement will satisfy it, so maintenance is blocked before eviction.',
   UnsupportedOrUnmanagedWorkload: 'A pod is not owned by a Deployment/ReplicaSet (for example a StatefulSet, Job, or standalone pod).',
   ClusterDeploymentDegraded: 'One or more Deployments in the cluster are degraded; cluster health must recover before draining.',
   ClusterWorkloadDegraded: 'One or more active pods in the cluster are not Ready or are unexpectedly terminating.',

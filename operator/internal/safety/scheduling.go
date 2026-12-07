@@ -15,6 +15,16 @@ func (c *Checker) CheckDestinationEligibility(ctx context.Context, target *corev
 	if pod.Spec.HostNetwork {
 		return Block("HostNetworkWorkloadOnTarget"), nil
 	}
+	// The destination check is intentionally conservative: Kordex does not yet
+	// reproduce Kubernetes' topology-spread scheduler plugin. A hard
+	// DoNotSchedule constraint can make a replacement infeasible even when
+	// node selectors, affinity, taints, and anti-affinity all match. Block
+	// before cordon/eviction rather than infer schedulability or rewrite policy.
+	for _, constraint := range pod.Spec.TopologySpreadConstraints {
+		if constraint.WhenUnsatisfiable != corev1.ScheduleAnyway {
+			return Block("TopologySpreadConstraintRequiresManualReview"), nil
+		}
+	}
 	var nodeList corev1.NodeList
 	if err := c.Reader.List(ctx, &nodeList); err != nil {
 		return Result{}, err
