@@ -30,9 +30,11 @@ spec:
           port: {{ .Values.api.port }}
     - to:
         - namespaceSelector:
-{{ toYaml .Values.networkPolicy.dnsNamespaceSelector | indent 12 }}
+            matchLabels:
+{{ toYaml .Values.networkPolicy.dnsNamespaceSelector | indent 14 }}
           podSelector:
-{{ toYaml .Values.networkPolicy.dnsPodSelector | indent 12 }}
+            matchLabels:
+{{ toYaml .Values.networkPolicy.dnsPodSelector | indent 14 }}
       ports:
         - protocol: UDP
           port: 53
