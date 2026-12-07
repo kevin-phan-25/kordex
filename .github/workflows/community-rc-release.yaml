@@ -42,8 +42,8 @@ jobs:
           path: release-source
           fetch-depth: 0
           persist-credentials: false
-      - name: Install pinned local packaging test dependency
-        run: python3 -m pip install --disable-pip-version-check PyYAML==6.0.2
+      - name: Install pinned local packaging and SBOM validation dependencies
+        run: python3 -m pip install --disable-pip-version-check PyYAML==6.0.2 jsonschema==4.23.0
       - name: Verify release tag, source commit, and AMD64 base-image locks
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
