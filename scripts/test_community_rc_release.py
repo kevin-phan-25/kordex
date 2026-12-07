@@ -168,6 +168,7 @@ class CommunityReleaseContractTests(unittest.TestCase):
                     info.size = len(content)
                     archive.addfile(info, io.BytesIO(content))
             self.assertEqual(release.oci_archive_digest(archive_path), digest)
+            self.assertEqual(release.oci_archive_config_digest(archive_path), config_digest)
             bad_index = json.loads(index)
             bad_index["manifests"][0]["platform"]["architecture"] = "arm64"
             bad_index_bytes = json.dumps(bad_index).encode()
@@ -195,6 +196,52 @@ class CommunityReleaseContractTests(unittest.TestCase):
             path.write_text(json.dumps({"Results": []}))
             with self.assertRaisesRegex(release.ReleaseError, "no image results"):
                 release.validate_scan(path)
+
+    def test_trivy_candidate_scan_must_match_oci_image_config(self) -> None:
+        config = json.dumps({"architecture": "amd64", "os": "linux"},
+                            separators=(",", ":")).encode()
+        config_digest = "sha256:" + hashlib.sha256(config).hexdigest()
+        manifest = json.dumps({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json",
+                       "digest": config_digest, "size": len(config)},
+            "layers": [],
+        }, separators=(",", ":")).encode()
+        manifest_digest = "sha256:" + hashlib.sha256(manifest).hexdigest()
+        index = json.dumps({
+            "schemaVersion": 2,
+            "manifests": [{
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": manifest_digest,
+                "size": len(manifest),
+                "platform": {"architecture": "amd64", "os": "linux"},
+            }],
+        }).encode()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            archive_path = root / "candidate.oci.tar"
+            with tarfile.open(archive_path, "w") as archive:
+                for name, content in (
+                    ("index.json", index),
+                    ("blobs/sha256/" + manifest_digest.removeprefix("sha256:"), manifest),
+                    ("blobs/sha256/" + config_digest.removeprefix("sha256:"), config),
+                ):
+                    info = tarfile.TarInfo(name)
+                    info.size = len(content)
+                    archive.addfile(info, io.BytesIO(content))
+            report_path = root / "trivy.json"
+            report = {"Metadata": {"ImageID": config_digest}, "Results": [{"Vulnerabilities": []}]}
+            report_path.write_text(json.dumps(report))
+            release.validate_scan(report_path, archive_path)
+            report["Metadata"]["ImageID"] = "sha256:" + "0" * 64
+            report_path.write_text(json.dumps(report))
+            with self.assertRaisesRegex(release.ReleaseError, "does not match"):
+                release.validate_scan(report_path, archive_path)
+            report["Metadata"] = {}
+            report_path.write_text(json.dumps(report))
+            with self.assertRaisesRegex(release.ReleaseError, "does not match"):
+                release.validate_scan(report_path, archive_path)
 
     def test_generated_helm_and_kustomize_installers_pin_exact_digests(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -327,16 +374,19 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("community-release-publication", workflow_text)
 
         build_at = workflow_text.index("name: Build AMD64 candidate into local OCI archive; do not upload")
+        layout_at = workflow_text.index("name: Extract OCI layout for local scanning")
         scan_at = workflow_text.index("name: Scan exact candidate for HIGH and CRITICAL vulnerabilities")
         sbom_at = workflow_text.index("name: Generate CycloneDX SBOM from the exact candidate archive")
         signature_at = workflow_text.index("name: Sign candidate digest statement before registry publication")
         attest_at = workflow_text.index("name: Cryptographically verify local attestations against the OCI digest")
         publish_job_at = workflow_text.index("  publish-validated-images:")
         publish_copy_at = workflow_text.index("skopeo copy --preserve-digests")
-        for left, right in ((build_at, scan_at), (scan_at, sbom_at), (sbom_at, signature_at),
+        for left, right in ((build_at, layout_at), (layout_at, scan_at), (scan_at, sbom_at), (sbom_at, signature_at),
                             (signature_at, attest_at), (attest_at, publish_job_at),
                             (publish_job_at, publish_copy_at)):
             self.assertLess(left, right)
+        self.assertIn("--archive \"$RUNNER_TEMP/$ARCHIVE_NAME\"", workflow_text)
+        self.assertIn("tar -xf \"$RUNNER_TEMP/$ARCHIVE_NAME\" -C \"$layout\"", workflow_text)
 
         self.assertEqual(jobs["verify-five-candidates"]["needs"],
                          ["preflight", "validate-community-images"])
