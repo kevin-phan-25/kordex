@@ -1,10 +1,11 @@
 # Community early-adopter testing
 
-Kordex Community is an early release candidate. Test in a disposable or
-non-production environment; this release is not formal production
-qualification. Follow the release installation guide and do not grant
-maintenance authority until you have reviewed its permissions and safety
-behavior.
+Kordex Community RC2 artifacts are still being prepared and are not available
+for public download. This guide is preparation for the tester program, not an
+installation acceptance or authorization to install an unpublished build.
+When artifacts are published, test them only in a disposable or non-production
+environment; this release candidate is not formal production qualification.
+Review permissions and safety behavior before granting maintenance authority.
 
 ## Suggested test path
 
