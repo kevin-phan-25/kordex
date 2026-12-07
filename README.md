@@ -1,10 +1,12 @@
 # Kordex
 
+**Upgrade infrastructure. Not your risk.**
+
+**KORDEX** means **Kubernetes Orchestrated Reliable Delegation with Enforced eXecution**.
 Kordex is a vendor-neutral infrastructure lifecycle and fleet orchestration
-platform for SREs, Kubernetes administrators, and platform teams. It helps
-operators inspect infrastructure and plan safer maintenance across Kubernetes
-clusters, clouds, data centers, and on-premises environments, with centralized
-coordination and independent local safety checks.
+platform for SREs, Kubernetes administrators, and platform teams. It coordinates
+infrastructure maintenance with signed authorization, independent local safety
+enforcement, and auditable execution across Kubernetes environments.
 
 ## Community release candidate
 

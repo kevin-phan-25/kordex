@@ -419,6 +419,10 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
     if hub_guide.is_symlink() or not hub_guide.is_file():
         raise ReleaseError("self-hosted hub installation guide is missing")
     shutil.copyfile(hub_guide, docs_dir / "kustomize-hub.md")
+    release_notes = docs_root / "docs" / "community-release-notes.md"
+    if release_notes.is_symlink() or not release_notes.is_file():
+        raise ReleaseError("Community release notes are missing")
+    shutil.copyfile(release_notes, output_dir / "RELEASE_NOTES.md")
     _write_installation(output_dir / "INSTALLATION.md", tag, images)
     shutil.rmtree(helm_source)
 
