@@ -7,7 +7,7 @@ on:
         description: Existing release-candidate tag that resolves to the pinned Community source commit
         type: string
         required: true
-        default: v0.7.0-rc.1
+        default: v0.7.0-rc.2
       publish_images:
         description: Publish the five Community images after validation
         type: boolean
@@ -47,10 +47,10 @@ jobs:
       - name: Verify release tag, source commit, and AMD64 base-image locks
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
-          EXPECTED_SHA: cc131ab1b7a368457a3f328ba9675e29842e9722
+          EXPECTED_SHA: 819fd573a8438f6cd90322961f16781f2b12e2e7
         run: |
           set -euo pipefail
-          [[ "$RELEASE_TAG" == 'v0.7.0-rc.1' ]]
+          [[ "$RELEASE_TAG" == 'v0.7.0-rc.2' ]]
           [[ "$GITHUB_REF" == "refs/tags/$RELEASE_TAG" ]]
           actual="$(git -C release-source rev-parse "${RELEASE_TAG}^{commit}")"
           checked_out="$(git -C release-source rev-parse HEAD)"
@@ -75,8 +75,8 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       inputs.publish_images == true &&
       inputs.confirm_public_visibility == true &&
-      inputs.release_tag == 'v0.7.0-rc.1' &&
-      github.ref == 'refs/tags/v0.7.0-rc.1'
+      inputs.release_tag == 'v0.7.0-rc.2' &&
+      github.ref == 'refs/tags/v0.7.0-rc.2'
     needs: [preflight]
     runs-on: ubuntu-latest
     environment:
@@ -97,8 +97,8 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       inputs.publish_images == true &&
       inputs.confirm_public_visibility == true &&
-      inputs.release_tag == 'v0.7.0-rc.1' &&
-      github.ref == 'refs/tags/v0.7.0-rc.1'
+      inputs.release_tag == 'v0.7.0-rc.2' &&
+      github.ref == 'refs/tags/v0.7.0-rc.2'
     needs: [preflight, publication-approval]
     runs-on: ubuntu-latest
     concurrency:
@@ -115,7 +115,7 @@ jobs:
         component: [control-plane, dashboard, agent, agent-relay, operator]
     env:
       RELEASE_TAG: ${{ inputs.release_tag }}
-      SOURCE_SHA: cc131ab1b7a368457a3f328ba9675e29842e9722
+      SOURCE_SHA: 819fd573a8438f6cd90322961f16781f2b12e2e7
       IMAGE: ghcr.io/${{ github.repository_owner }}/kordex-${{ matrix.component }}
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -310,8 +310,8 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       inputs.publish_images == true &&
       inputs.confirm_public_visibility == true &&
-      inputs.release_tag == 'v0.7.0-rc.1' &&
-      github.ref == 'refs/tags/v0.7.0-rc.1'
+      inputs.release_tag == 'v0.7.0-rc.2' &&
+      github.ref == 'refs/tags/v0.7.0-rc.2'
     needs: [preflight, publish-community-images]
     runs-on: ubuntu-latest
     permissions:
@@ -350,7 +350,7 @@ jobs:
       - name: Assemble digest-pinned Helm and Kustomize installers
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
-          SOURCE_SHA: cc131ab1b7a368457a3f328ba9675e29842e9722
+          SOURCE_SHA: 819fd573a8438f6cd90322961f16781f2b12e2e7
         run: |
           set -euo pipefail
           python3 workflow-source/scripts/community_rc_release.py package \

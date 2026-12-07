@@ -48,7 +48,7 @@ Compare the SBOM's `metadata.component` properties and the security manifest's
 `image.manifestDigest` to the image digest being evaluated. An SBOM checksum
 proves file integrity; it does not prove who built or signed the image.
 
-## Community RC1 local artifact status
+## Previous Community RC1 local artifact status
 
 The accepted `cc131ab1b7a368457a3f328ba9675e29842e9722` RC1 package contains
 five `linux/amd64` OCI image archives. Their archive descriptors match the
@@ -75,10 +75,13 @@ and does not require a long-lived release signing secret.
 Reference command documentation: [GitHub CLI attestation verification](https://cli.github.com/manual/gh_attestation_verify)
 and [Sigstore Cosign verification](https://docs.sigstore.dev/cosign/verifying/verify/).
 
-## Dedicated Community RC1 workflow
+## Dedicated Community RC2 workflow
 
 `.github/workflows/community-rc-release.yaml` is the Community-only path for
-`v0.7.0-rc.1` at source `cc131ab1b7a368457a3f328ba9675e29842e9722`. It builds
+`v0.7.0-rc.2` at current Community product source
+`819fd573a8438f6cd90322961f16781f2b12e2e7`. The earlier local RC1 remains
+intact, but it predates the current main revision's configurable node pressure
+alerts. It builds
 only the five Community images for `linux/amd64`; the M3 workflow remains
 unchanged. The workflow validates the exact Git tag and source commit, scans
 and attests the image digests, verifies the Cosign identity and both
@@ -88,9 +91,10 @@ to the resulting GHCR digests. It does not create a GitHub Release.
 Publication inputs default to false. The publishing job additionally requires
 the `community-release-publication` GitHub Environment to have an authorized
 required reviewer, plus explicit confirmation that GHCR visibility must be
-public. The environment is configured for this RC with `kevin-phan-25` as the
-required reviewer, self-review allowed for this solo-owner approval, admin
-bypass disabled, and a deployment-tag rule limited to `v0.7.0-rc.1`. GHCR
+public. The environment was configured for the earlier RC with
+`kevin-phan-25` as the required reviewer, self-review allowed for this
+solo-owner approval, and admin bypass disabled. Its deployment-tag rule must
+be updated to allow `v0.7.0-rc.2` before dispatch. GHCR
 visibility is checked before candidate push when a package exists and checked
 again before release-tag promotion. A failed or unverifiable check stops
 promotion.
@@ -106,18 +110,20 @@ all five packages are public, rerun the publishing dispatch; the workflow
 rechecks each package before promoting any release tag. If that irreversible
 publication choice is not approved, do not rerun with publication enabled.
 
-The workflow must first be merged to the default branch (`main`). For a
-manual run, choose the release tag as the workflow ref. GitHub requires the
+The workflow and RC2 contract must first be merged to the default branch
+(`main`); current `develop` contains the release tooling but `main` does not.
+For a manual run, choose the release tag as the workflow ref. GitHub requires the
 workflow file on the default branch; `github.workflow_sha` identifies that
 workflow revision, while `GITHUB_SHA` and the separate `release-source`
 checkout are checked against the fixed product SHA above. Thus release
 tooling can be newer than the product source without retagging or modifying the
-accepted product commit. Run preflight with both publication inputs false;
-publish only after the protected environment approval and explicit
-public-visibility confirmation. This workflow publishes new image digests; it
-does not reuse the locally accepted RC1 digests. The resulting installer
-manifest, charts, Kustomize archive, SBOMs, and SHA256SUMS are retained as a
-workflow artifact. The local package remains unchanged.
+accepted product commit. The RC2 tag and workflow dispatch have not been
+created or run. Run preflight with both publication inputs false; publish only
+after the protected environment approval and explicit public-visibility
+confirmation. This workflow publishes new image digests; it does not reuse the
+locally accepted RC1 digests. The resulting installer manifest, charts,
+Kustomize archive, SBOMs, and SHA256SUMS are retained as a workflow artifact.
+The local RC1 package remains unchanged.
 
 This is partial supply-chain evidence for production-upgrade requirement
 UPG-19; it is not M3 qualification or a production-readiness claim.

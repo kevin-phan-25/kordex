@@ -59,9 +59,9 @@ class CommunityReleaseContractTests(unittest.TestCase):
         self.assertEqual(len(set(release.COMPONENTS)), 5)
 
     def test_exact_semver_rc_tag_and_source_commit(self) -> None:
-        release.validate_release("v0.7.0-rc.1", "cc131ab1b7a368457a3f328ba9675e29842e9722")
+        release.validate_release("v0.7.0-rc.2", "819fd573a8438f6cd90322961f16781f2b12e2e7")
         for tag, sha in (("v0.7.0", release.SOURCE_COMMIT),
-                         ("v0.7.0-rc.2", release.SOURCE_COMMIT),
+                         ("v0.7.0-rc.1", "cc131ab1b7a368457a3f328ba9675e29842e9722"),
                          (release.RELEASE_TAG, "0" * 40)):
             with self.subTest(tag=tag, sha=sha), self.assertRaises(release.ReleaseError):
                 release.validate_release(tag, sha)
@@ -98,7 +98,7 @@ class CommunityReleaseContractTests(unittest.TestCase):
     def test_cosign_verification_rejects_wrong_identity_and_digest(self) -> None:
         image = release.IMAGE_PREFIX + "agent"
         digest = "sha256:" + "a" * 64
-        expected = "https://github.com/kevin-phan-25/kordex/.github/workflows/community-rc-release.yaml@refs/tags/v0.7.0-rc.1"
+        expected = "https://github.com/kevin-phan-25/kordex/.github/workflows/community-rc-release.yaml@refs/tags/v0.7.0-rc.2"
         valid = [{"critical": {"identity": {"docker-reference": image},
                                "image": {"docker-manifest-digest": digest}},
                   "optional": {"Subject": expected,

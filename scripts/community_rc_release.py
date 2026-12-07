@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate and assemble the fixed Community v0.7.0-rc.1 release artifacts."""
+"""Validate and assemble the fixed Community v0.7.0-rc.2 release artifacts."""
 
 from __future__ import annotations
 
@@ -13,8 +13,8 @@ import subprocess
 import sys
 import tarfile
 
-RELEASE_TAG = "v0.7.0-rc.1"
-SOURCE_COMMIT = "cc131ab1b7a368457a3f328ba9675e29842e9722"
+RELEASE_TAG = "v0.7.0-rc.2"
+SOURCE_COMMIT = "819fd573a8438f6cd90322961f16781f2b12e2e7"
 SOURCE_REF = f"refs/tags/{RELEASE_TAG}"
 COMPONENTS = ("control-plane", "dashboard", "agent", "agent-relay", "operator")
 ARCHITECTURE = "linux/amd64"
@@ -28,9 +28,9 @@ class ReleaseError(ValueError):
 
 def validate_release(tag: str, source_commit: str) -> None:
     if tag != RELEASE_TAG or not re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.(0|[1-9][0-9]*)", tag):
-        raise ReleaseError("only the approved SemVer release-candidate tag v0.7.0-rc.1 is accepted")
+        raise ReleaseError("only the approved SemVer release-candidate tag v0.7.0-rc.2 is accepted")
     if source_commit != SOURCE_COMMIT:
-        raise ReleaseError("release source commit does not match the approved Community RC1 revision")
+        raise ReleaseError("release source commit does not match the pinned Community RC2 revision")
 
 
 def _read_json(path: Path) -> dict:
@@ -207,7 +207,7 @@ def build_release_package(source_root: Path, evidence_dir: Path, output_dir: Pat
             "helmChart": f"charts/{chart_name}-{tag.removeprefix('v')}.tgz",
         })
 
-    _build_kustomize(source_root, output_dir, evidence)
+    _build_kustomize(source_root, output_dir, evidence, tag)
     _write_installation(output_dir / "INSTALLATION.md", tag, images)
     shutil.rmtree(helm_source)
 
@@ -223,7 +223,7 @@ def build_release_package(source_root: Path, evidence_dir: Path, output_dir: Pat
         "components": images,
         "installers": {
             "helmCharts": [entry["helmChart"] for entry in images],
-            "kustomize": "installers/kustomize-community-v0.7.0-rc.1.tar.gz",
+            "kustomize": f"installers/kustomize-community-{tag}.tar.gz",
             "instructions": "INSTALLATION.md",
         },
         "files": files,
@@ -250,7 +250,7 @@ def _read_yaml(path: Path) -> dict:
     return result
 
 
-def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, dict]) -> None:
+def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, dict], tag: str) -> None:
     source = source_root / "deployments" / "kustomize"
     destination = output_dir / "kustomize"
     destination.mkdir()
@@ -285,7 +285,7 @@ def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, di
     )
     installer_dir = output_dir / "installers"
     installer_dir.mkdir()
-    archive = installer_dir / "kustomize-community-v0.7.0-rc.1.tar.gz"
+    archive = installer_dir / f"kustomize-community-{tag}.tar.gz"
     with tarfile.open(archive, "w:gz", format=tarfile.PAX_FORMAT) as archive_file:
         archive_file.add(destination, arcname="kustomize", recursive=True)
 
@@ -311,7 +311,7 @@ def _write_installation(path: Path, tag: str, images: list[dict]) -> None:
     lines += ["```", "", "## Kustomize", "", "Extract the managed-cluster bundle, add the hub's public "
               "verification `keys.json`, and review the site-specific patches and short-lived enrollment secret.", "",
               "```sh",
-              "tar -xzf installers/kustomize-community-v0.7.0-rc.1.tar.gz",
+              f"tar -xzf installers/kustomize-community-{tag}.tar.gz",
               "cp /secure/path/keys.json kustomize/overlays/self-managed/keys.json",
               "cd kustomize",
               "kubectl kustomize overlays/self-managed > rendered.yaml",
