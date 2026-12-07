@@ -303,6 +303,20 @@ class CommunityReleaseContractTests(unittest.TestCase):
                 self.assertEqual(image_map[f"kordex/{name}"]["newName"], evidence_by_component[name]["image"])
                 self.assertEqual(image_map[f"kordex/{name}"]["digest"], evidence_by_component[name]["digest"])
                 self.assertNotIn("newTag", image_map[f"kordex/{name}"])
+            with tarfile.open(archive_path, "r:gz") as archive:
+                observe = yaml.safe_load(archive.extractfile(
+                    "kustomize/overlays/observe/kustomization.yaml").read())
+                observe_settings = yaml.safe_load(archive.extractfile(
+                    "kustomize/overlays/observe/agent-settings.patch.yaml").read())
+                ca_component = archive.extractfile(
+                    "kustomize/components/private-management-ca/kustomization.yaml").read()
+            self.assertEqual(len(observe["images"]), 1)
+            self.assertEqual(observe["images"][0]["name"], "kordex/agent")
+            self.assertEqual(observe["images"][0]["newName"], evidence_by_component["agent"]["image"])
+            self.assertEqual(observe["images"][0]["digest"], evidence_by_component["agent"]["digest"])
+            self.assertEqual(observe["components"], ["../../components/agent"])
+            self.assertEqual(observe_settings["data"]["maintenanceEnabled"], "false")
+            self.assertIn(b"management-ca", ca_component)
             hub_archive_path = output / manifest["installers"]["hubKustomize"]
             with tarfile.open(hub_archive_path, "r:gz") as archive:
                 production = yaml.safe_load(archive.extractfile(

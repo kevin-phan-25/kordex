@@ -470,7 +470,10 @@ def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, di
     source = source_root / "deployments" / "kustomize"
     destination = output_dir / "kustomize"
     destination.mkdir()
-    for relative in ("base", "components/agent", "components/operator", "overlays/self-managed"):
+    for relative in (
+        "base", "components/agent", "components/operator", "components/private-management-ca",
+        "overlays/observe", "overlays/self-managed",
+    ):
         shutil.copytree(source / relative, destination / relative, symlinks=False)
     overlay_path = destination / "overlays/self-managed/kustomization.yaml"
     overlay = _read_yaml(overlay_path)
@@ -487,6 +490,14 @@ def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, di
     if seen != {"agent", "operator"}:
         raise ReleaseError("Kustomize release overlay must pin the agent and operator images")
     _dump_yaml(overlay_path, overlay)
+    observe_path = destination / "overlays/observe/kustomization.yaml"
+    observe = _read_yaml(observe_path)
+    observe_images = observe.get("images", [])
+    if len(observe_images) != 1 or observe_images[0].get("name") != "kordex/agent":
+        raise ReleaseError("Kustomize observation overlay must pin exactly the agent image")
+    observe_images[0].update({"newName": evidence["agent"]["image"], "digest": evidence["agent"]["digest"]})
+    observe_images[0].pop("newTag", None)
+    _dump_yaml(observe_path, observe)
     installer = destination / "README.md"
     installer.write_text(
         "# Community managed-cluster Kustomize installer\n\n"
@@ -494,6 +505,9 @@ def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, di
         "`overlays/self-managed/keys.json` and review the site-specific patches. "
         "The overlay pins the agent and operator to the release-manifest digests. "
         "It intentionally contains no private signing material or enrollment credentials.\n\n"
+        "For guided read-only enrollment, `overlays/observe` contains the agent-only overlay. "
+        "It pins the release agent image and leaves maintenance disabled. The optional "
+        "private-management-CA component is included for private HTTPS endpoints.\n\n"
         "Render with `kubectl kustomize overlays/self-managed` from this directory. "
         "Apply only after reviewing the rendered resources and provisioning the "
         "short-lived enrollment secret using the documented onboarding workflow.\n",

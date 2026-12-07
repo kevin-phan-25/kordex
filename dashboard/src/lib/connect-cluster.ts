@@ -31,13 +31,20 @@ export function buildInstallCommand(input:InstallCommandInput):string {
   const digest=input.digest.trim()
   const caName=(input.caSecretName||'').trim()
   const pullName=(input.imagePullSecretName||'').trim()
-  const source='$'+'{KORDEX_SOURCE}'
+  const chartAsset='$'+'{KORDEX_AGENT_CHART}'
+  const kustomizeAsset='$'+'{KORDEX_KUSTOMIZE_BUNDLE}'
   const lines=[
+    method==='helm'
+      ? '# Set this to the verified, versioned Helm chart downloaded from the Community release.'
+      : '# Set this to the verified, versioned Kustomize installer downloaded from the Community release.',
+    method==='helm'
+      ? 'export KORDEX_AGENT_CHART="/path/to/downloaded/kordex-agent-<version>.tgz"'
+      : 'export KORDEX_KUSTOMIZE_BUNDLE="/path/to/downloaded/kustomize-community-<version>.tar.gz"',
     '# Store the one-time token in a protected file; it is not placed in manifest or Helm values.',
-    'export KORDEX_SOURCE=/path/to/kordex-source-checkout',
     '(',
     'set -euo pipefail',
     'umask 077',
+    method==='helm'?'test -f "'+chartAsset+'"':'test -f "'+kustomizeAsset+'"',
     'TOKEN_FILE="$(mktemp)"',
     "trap 'rm -f \"$TOKEN_FILE\"' EXIT",
     "read -r -s -p 'Enrollment token: ' KORDEX_TOKEN; printf '\\n'",
@@ -50,9 +57,8 @@ export function buildInstallCommand(input:InstallCommandInput):string {
   ]
   if(method==='helm'){
     const flags=[
-      'helm upgrade --install kordex-agent "'+source+'/deployments/helm/kordex-agent"',
+      'helm upgrade --install kordex-agent "'+chartAsset+'"',
       '--namespace kordex-system',
-      '-f "'+source+'/deployments/helm/kordex-agent/values-production.yaml"',
       '--set controlPlaneURL='+endpoint,
       '--set clusterID='+target.id,
       '--set enrollmentSecretName=kordex-enrollment',
@@ -68,10 +74,15 @@ export function buildInstallCommand(input:InstallCommandInput):string {
   }
 
   lines.push(
-    'export KORDEX_WORKDIR="$PWD/kordex-agent-'+target.id+'"',
-    'mkdir -p "$KORDEX_WORKDIR"',
-    'cp -a "$KORDEX_SOURCE/deployments/kustomize/." "$KORDEX_WORKDIR/"',
-    'cd "$KORDEX_WORKDIR/overlays/observe"',
+    'KORDEX_WORKDIR="$(mktemp -d)"',
+    "trap 'rm -rf \"$KORDEX_WORKDIR\"' EXIT",
+    'tar -xzf "'+kustomizeAsset+'" -C "$KORDEX_WORKDIR"',
+    'KORDEX_AGENT_SOURCE="$KORDEX_WORKDIR/kustomize"',
+    'KORDEX_AGENT_WORKDIR="$KORDEX_WORKDIR/agent"',
+    'mkdir -p "$KORDEX_AGENT_WORKDIR/components" "$KORDEX_AGENT_WORKDIR/overlays/observe"',
+    'cp -a "$KORDEX_AGENT_SOURCE/components/agent" "$KORDEX_AGENT_WORKDIR/components/"',
+    'cp "$KORDEX_AGENT_SOURCE/overlays/observe/namespace.yaml" "$KORDEX_AGENT_WORKDIR/overlays/observe/namespace.yaml"',
+    'cd "$KORDEX_AGENT_WORKDIR/overlays/observe"',
     "cat > agent-settings.patch.yaml <<'KORDEX_SETTINGS'",
     'apiVersion: v1',
     'kind: ConfigMap',
@@ -90,19 +101,29 @@ export function buildInstallCommand(input:InstallCommandInput):string {
     'apiVersion: apps/v1','kind: Deployment','metadata:','  name: kordex-agent','  namespace: kordex-system',
     'spec:','  template:','    spec:','      imagePullSecrets:','        - name: '+pullName,'KORDEX_PULL_SECRET',
   )
+  if(caName){
+    lines.push('cp -a "$KORDEX_AGENT_SOURCE/components/private-management-ca" "$KORDEX_AGENT_WORKDIR/components/"')
+    lines.push(
+      "cat > ca-secret.patch.yaml <<'KORDEX_CA_SECRET'",
+      'apiVersion: apps/v1','kind: Deployment','metadata:','  name: kordex-agent','  namespace: kordex-system',
+      'spec:','  template:','    spec:','      volumes:','        - name: management-ca','          secret:',
+      '            secretName: '+caName,'KORDEX_CA_SECRET',
+    )
+  }
+  const components=['  - ../../components/agent']
+  if(caName)components.push('  - ../../components/private-management-ca')
+  const patches=['  - path: agent-settings.patch.yaml']
+  if(pullName)patches.push('  - path: agent-pull-secret.patch.yaml')
+  if(caName)patches.push('  - path: ca-secret.patch.yaml')
   lines.push(
     "cat > kustomization.yaml <<'KORDEX_KUSTOMIZATION'",
     'apiVersion: kustomize.config.k8s.io/v1beta1',
     'kind: Kustomization',
     'namespace: kordex-system',
-    'resources:','  - namespace.yaml','components:','  - ../../components/agent',
-  )
-  if(caName)lines.push('  - ../../components/private-management-ca')
-  lines.push(
+    'resources:','  - namespace.yaml','components:',...components,
     'images:','  - name: kordex/agent','    newName: '+repository,'    digest: '+digest,
-    'patches:','  - path: agent-settings.patch.yaml',
+    'patches:',...patches,
+    'KORDEX_KUSTOMIZATION','kubectl apply -k .',')',
   )
-  if(pullName)lines.push('  - path: agent-pull-secret.patch.yaml')
-  lines.push('KORDEX_KUSTOMIZATION','kubectl apply -k .',')')
   return lines.join('\n')
 }
