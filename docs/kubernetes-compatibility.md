@@ -130,3 +130,18 @@ The registry is descriptive only. It has no execution API and refuses
 `Supported` or `Qualified` claims. An evidence-backed activation process must
 be designed and reviewed before a row can change status. Until then, use
 `Unverified` or `Unsupported` and retain local operator fail-closed checks.
+
+## Worker drain placement constraints
+
+Kordex does not reproduce the Kubernetes scheduler. Pods with a hard
+`topologySpreadConstraints[].whenUnsatisfiable: DoNotSchedule` constraint are
+blocked before cordon and eviction with
+`TopologySpreadConstraintRequiresManualReview`. This applies even when a
+destination appears feasible; the operator cannot prove the scheduler's full
+placement calculation. `ScheduleAnyway` constraints do not trigger this block.
+Kordex never edits topology spread, affinity, anti-affinity, node selectors,
+taints, tolerations, resource requests, or storage policy to force a replacement
+to schedule. Other live safety checks and post-eviction recovery verification
+still apply. This conservative boundary is source-level and awaits exact
+replacement-candidate runtime acceptance; the previously accepted candidate
+did not detect the hard topology constraint before eviction.
