@@ -73,7 +73,6 @@ jobs:
       contents: read
       id-token: write
       attestations: write
-      artifact-metadata: write
     strategy:
       fail-fast: false
       matrix:
@@ -83,7 +82,7 @@ jobs:
       RELEASE_TAG: ${{ inputs.release_tag }}
       SOURCE_SHA: 819fd573a8438f6cd90322961f16781f2b12e2e7
       IMAGE: ghcr.io/${{ github.repository_owner }}/kordex-${{ matrix.component }}
-      OCI_ARCHIVE: ${{ runner.temp }}/kordex-${{ matrix.component }}.oci.tar
+      ARCHIVE_NAME: kordex-${{ matrix.component }}.oci.tar
     steps:
       - name: Check out workflow tooling
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
@@ -114,7 +113,7 @@ jobs:
         id: candidate
         run: |
           set -euo pipefail
-          digest="$(python3 workflow-source/scripts/community_rc_release.py archive-digest "$OCI_ARCHIVE")"
+          digest="$(python3 workflow-source/scripts/community_rc_release.py archive-digest "$RUNNER_TEMP/$ARCHIVE_NAME")"
           [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - name: Scan exact candidate for HIGH and CRITICAL vulnerabilities
@@ -145,7 +144,7 @@ jobs:
         run: |
           python3 workflow-source/scripts/community_rc_release.py write-source-statement \
             --component "$COMPONENT" --release-tag "$RELEASE_TAG" --source-commit "$SOURCE_SHA" \
-            --image "$IMAGE" --digest "$CANDIDATE_DIGEST" --archive "$OCI_ARCHIVE" \
+            --image "$IMAGE" --digest "$CANDIDATE_DIGEST" --archive "$RUNNER_TEMP/$ARCHIVE_NAME" \
             --source-root release-source \
             --output "$RUNNER_TEMP/source-statement.json" --digest-file "$RUNNER_TEMP/digest.txt"
       - name: Attest exact OCI digest with GitHub SLSA provenance
@@ -218,7 +217,7 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/candidate/$COMPONENT"
           mkdir -p "$out"
-          cp "$OCI_ARCHIVE" "$out/image.oci.tar"
+          cp "$RUNNER_TEMP/$ARCHIVE_NAME" "$out/image.oci.tar"
           cp "$RUNNER_TEMP/$COMPONENT.cdx.json" "$out/$COMPONENT.cdx.json"
           cp "$RUNNER_TEMP/trivy.json" "$out/trivy.json"
           cp "$RUNNER_TEMP/digest.txt" "$out/digest.txt"
@@ -298,7 +297,6 @@ jobs:
       packages: write
       id-token: write
       attestations: write
-      artifact-metadata: write
     strategy:
       fail-fast: false
       matrix:
