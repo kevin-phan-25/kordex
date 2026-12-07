@@ -33,6 +33,14 @@ def main() -> None:
     require("networkPolicy.allowedCIDRs must restrict private relay ingress" in deploy, "empty ingress policy is accepted")
     require("networkPolicy.allowedCIDRs cannot include a universal source" in deploy, "universal ingress CIDR is accepted")
     require("policyTypes: [Ingress, Egress]" in policy, "relay ingress/egress isolation policy missing")
+    require(
+        "namespaceSelector:\n            matchLabels:\n{{ toYaml .Values.networkPolicy.dnsNamespaceSelector | indent 14 }}" in policy,
+        "DNS namespace labels must render inside NetworkPolicy namespaceSelector.matchLabels",
+    )
+    require(
+        "podSelector:\n            matchLabels:\n{{ toYaml .Values.networkPolicy.dnsPodSelector | indent 14 }}" in policy,
+        "DNS pod labels must render inside NetworkPolicy podSelector.matchLabels",
+    )
     require("app.kubernetes.io/component: api" in values and "port: 8080" in values, "default API peer is not the API Service")
     require("automountServiceAccountToken: false" in deploy, "Pod unnecessarily receives a ServiceAccount token")
     require("runAsUser: 65532" in deploy and "readOnlyRootFilesystem: true" in deploy, "Pod hardening is incomplete")
