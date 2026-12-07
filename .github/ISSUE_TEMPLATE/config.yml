@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability reporting
+    url: https://github.com/kevin-phan-25/kordex/security/advisories/new
+    about: Private vulnerability reporting must be enabled by the repository owner before confidential reports can be submitted.

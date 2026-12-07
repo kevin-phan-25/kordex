@@ -1,0 +1,38 @@
+name: Bug report
+description: Report a reproducible Community defect.
+title: "[Bug]: "
+labels: [bug, triage]
+body:
+  - type: markdown
+    attributes:
+      value: Do not include secrets, kubeconfigs, private keys, personal data, or customer data. Report security issues privately using SECURITY.md.
+  - type: input
+    id: version
+    attributes:
+      label: Kordex version or source revision
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Kubernetes distribution/version, Linux distribution, architecture, and installation method.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: sanitized-evidence
+    attributes:
+      label: Sanitized logs or screenshots
+      description: Remove hostnames, tokens, customer identifiers, and other sensitive details.

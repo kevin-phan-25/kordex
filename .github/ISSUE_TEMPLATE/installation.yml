@@ -1,0 +1,24 @@
+name: Installation help
+description: Report an installation or first-cluster connection problem.
+title: "[Install]: "
+labels: [installation, triage]
+body:
+  - type: input
+    id: release
+    attributes:
+      label: Kordex release and installation method
+    validations:
+      required: true
+  - type: textarea
+    id: platform
+    attributes:
+      label: Kubernetes and Linux environment
+    validations:
+      required: true
+  - type: textarea
+    id: failure
+    attributes:
+      label: Step that failed and sanitized error
+      description: Never attach credentials, kubeconfigs, private keys, or unrestricted support archives.
+    validations:
+      required: true

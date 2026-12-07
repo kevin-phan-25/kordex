@@ -1,0 +1,34 @@
+name: Maintenance safety concern
+description: Report a maintenance planning, eligibility, or recovery concern.
+title: "[Safety]: "
+labels: [maintenance-safety, triage]
+body:
+  - type: markdown
+    attributes:
+      value: If an operation may be unsafe, stop dispatching new work and follow your site recovery procedure. Do not post security vulnerabilities publicly.
+  - type: input
+    id: revision
+    attributes:
+      label: Kordex release or source revision
+    validations:
+      required: true
+  - type: textarea
+    id: target
+    attributes:
+      label: Sanitized workload and target characteristics
+      description: Do not include customer names, secret values, or sensitive infrastructure identifiers.
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: Expected safety behavior and actual result
+    validations:
+      required: true
+  - type: textarea
+    id: recovery
+    attributes:
+      label: Recovery state
+      description: Include whether the operation is still active and whether affected workloads/nodes recovered.
+    validations:
+      required: true

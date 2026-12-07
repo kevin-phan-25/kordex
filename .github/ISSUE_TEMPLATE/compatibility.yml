@@ -1,0 +1,30 @@
+name: Compatibility report
+description: Report a Kordex result on a Kubernetes or Linux environment.
+title: "[Compatibility]: "
+labels: [compatibility, triage]
+body:
+  - type: input
+    id: revision
+    attributes:
+      label: Kordex release or source revision
+    validations:
+      required: true
+  - type: input
+    id: kubernetes
+    attributes:
+      label: Kubernetes distribution and version
+    validations:
+      required: true
+  - type: input
+    id: linux
+    attributes:
+      label: Linux distribution, version, and architecture
+    validations:
+      required: true
+  - type: textarea
+    id: scenario
+    attributes:
+      label: Scenario and observed result
+      description: State whether this was inventory, maintenance planning, or an executed lifecycle operation.
+    validations:
+      required: true

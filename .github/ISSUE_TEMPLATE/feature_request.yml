@@ -1,0 +1,24 @@
+name: Feature request
+description: Describe an infrastructure operations problem and a proposed improvement.
+title: "[Feature]: "
+labels: [enhancement, triage]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem to solve
+    validations:
+      required: true
+  - type: textarea
+    id: workflow
+    attributes:
+      label: Current workflow and desired outcome
+    validations:
+      required: true
+  - type: textarea
+    id: safety
+    attributes:
+      label: Safety and recovery considerations
+      description: Include affected workloads, approval needs, failure cases, and recovery expectations.
+    validations:
+      required: true
