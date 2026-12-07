@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -127,6 +128,74 @@ class CommunityReleaseContractTests(unittest.TestCase):
         with self.assertRaisesRegex(release.ReleaseError, "did not prove"):
             release.verify_tag_absent(False, "some unrelated endpoint was not found in the response")
 
+    def test_candidate_retry_accepts_same_digest_and_rejects_overwrite(self) -> None:
+        digest = "sha256:" + "a" * 64
+        release.verify_tag_digest(None, digest)
+        release.verify_tag_digest(digest, digest)
+        with self.assertRaisesRegex(release.ReleaseError, "different digest"):
+            release.verify_tag_digest("sha256:" + "b" * 64, digest)
+
+    def test_oci_archive_digest_hashes_exact_amd64_manifest(self) -> None:
+        config = json.dumps({"architecture": "amd64", "os": "linux"},
+                            separators=(",", ":")).encode()
+        config_digest = "sha256:" + hashlib.sha256(config).hexdigest()
+        manifest = json.dumps({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json",
+                       "digest": config_digest, "size": len(config)},
+            "layers": [],
+        }, separators=(",", ":")).encode()
+        digest = "sha256:" + hashlib.sha256(manifest).hexdigest()
+        index = json.dumps({
+            "schemaVersion": 2,
+            "manifests": [{
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": digest,
+                "size": len(manifest),
+                "platform": {"architecture": "amd64", "os": "linux"},
+            }],
+        }).encode()
+        with tempfile.TemporaryDirectory() as temp:
+            archive_path = Path(temp) / "image.oci.tar"
+            with tarfile.open(archive_path, "w") as archive:
+                for name, content in (
+                    ("index.json", index),
+                    ("blobs/sha256/" + digest.removeprefix("sha256:"), manifest),
+                    ("blobs/sha256/" + config_digest.removeprefix("sha256:"), config),
+                ):
+                    info = tarfile.TarInfo(name)
+                    info.size = len(content)
+                    archive.addfile(info, io.BytesIO(content))
+            self.assertEqual(release.oci_archive_digest(archive_path), digest)
+            bad_index = json.loads(index)
+            bad_index["manifests"][0]["platform"]["architecture"] = "arm64"
+            bad_index_bytes = json.dumps(bad_index).encode()
+            with tarfile.open(archive_path, "w") as archive:
+                info = tarfile.TarInfo("index.json")
+                info.size = len(bad_index_bytes)
+                archive.addfile(info, io.BytesIO(bad_index_bytes))
+                info = tarfile.TarInfo("blobs/sha256/" + digest.removeprefix("sha256:" ))
+                info.size = len(manifest)
+                archive.addfile(info, io.BytesIO(manifest))
+                info = tarfile.TarInfo("blobs/sha256/" + config_digest.removeprefix("sha256:"))
+                info.size = len(config)
+                archive.addfile(info, io.BytesIO(config))
+            with self.assertRaisesRegex(release.ReleaseError, "linux/amd64"):
+                release.oci_archive_digest(archive_path)
+
+    def test_trivy_release_policy_requires_results_and_rejects_high_critical(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "trivy.json"
+            path.write_text(json.dumps({"Results": [{"Vulnerabilities": []}]}))
+            release.validate_scan(path)
+            path.write_text(json.dumps({"Results": [{"Vulnerabilities": [{"Severity": "HIGH"}]}]}))
+            with self.assertRaisesRegex(release.ReleaseError, "HIGH/CRITICAL"):
+                release.validate_scan(path)
+            path.write_text(json.dumps({"Results": []}))
+            with self.assertRaisesRegex(release.ReleaseError, "no image results"):
+                release.validate_scan(path)
+
     def test_generated_helm_and_kustomize_installers_pin_exact_digests(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             temp_path = Path(temp)
@@ -226,11 +295,11 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(inputs["confirm_public_visibility"]["default"], "false")
         self.assertEqual(self.workflow["jobs"]["publication-approval"]["environment"]["name"],
                          "community-release-publication")
-        self.assertIn("publication-approval", self.workflow["jobs"]["publish-community-images"]["needs"])
+        self.assertIn("publication-approval", self.workflow["jobs"]["publish-validated-images"]["needs"])
 
     def test_release_commit_component_set_arch_and_no_m3_images(self) -> None:
         workflow_text = WORKFLOW_PATH.read_text()
-        release_job = self.workflow["jobs"]["publish-community-images"]
+        release_job = self.workflow["jobs"]["validate-community-images"]
         self.assertEqual(release_job["strategy"]["matrix"]["component"],
                          ["control-plane", "dashboard", "agent", "agent-relay", "operator"])
         self.assertIn(release.SOURCE_COMMIT, workflow_text)
@@ -238,28 +307,49 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
         for forbidden in ("ansible-ee", "postgres", "trust-state", "replay-registry"):
             self.assertNotIn(forbidden, release_job["strategy"]["matrix"]["component"])
 
-    def test_existing_tag_visibility_signature_and_attestation_gates_exist(self) -> None:
+    def test_all_candidates_are_validated_before_registry_publication(self) -> None:
         workflow_text = WORKFLOW_PATH.read_text()
-        for required in (
-            "imagetools inspect \"$IMAGE:$RELEASE_TAG\"",
-            "community_rc_release.py verify-tag-absent",
-            "GHCR package visibility could not be verified",
-            "cosign verify",
-            "--certificate-identity \"$identity\"",
-            "gh attestation verify",
-            "--predicate-type https://slsa.dev/provenance/v1",
-            "--predicate-type https://cyclonedx.org/bom",
-            "--source-digest \"$SOURCE_SHA\"",
-            "community-release-publication",
-        ):
-            with self.subTest(required=required):
-                self.assertIn(required, workflow_text)
-        build_at = workflow_text.index("name: Build and publish AMD64 candidate image")
-        initial_guard_at = workflow_text.index("name: Refuse existing release tags and check current GHCR visibility")
-        promotion_guard_at = workflow_text.index("name: Promote the verified exact digest without overwriting its release tag")
-        promote_at = workflow_text.index("docker buildx imagetools create --tag")
-        self.assertLess(initial_guard_at, build_at)
-        self.assertLess(promotion_guard_at, promote_at)
+        jobs = self.workflow["jobs"]
+        validator = jobs["validate-community-images"]
+        self.assertNotIn("packages", validator["permissions"])
+        self.assertNotIn("docker/login-action", yaml.safe_dump(validator))
+        self.assertEqual(validator["strategy"]["matrix"]["component"],
+                         ["control-plane", "dashboard", "agent", "agent-relay", "operator"])
+        self.assertIn("push: false", workflow_text)
+        self.assertIn("outputs: type=oci,dest=", workflow_text)
+        self.assertIn("runner.temp", workflow_text)
+        self.assertIn("cosign sign-blob", workflow_text)
+        self.assertIn("cosign verify-blob", workflow_text)
+        self.assertIn("push-to-registry: false", workflow_text)
+        self.assertIn("predicate-type: https://kordex.dev/attestations/community-release-source/v1", workflow_text)
+        self.assertIn("gh attestation verify", workflow_text)
+        self.assertIn("--certificate-identity \"$identity\"", workflow_text)
+        self.assertIn("community-release-publication", workflow_text)
+
+        build_at = workflow_text.index("name: Build AMD64 candidate into local OCI archive; do not upload")
+        scan_at = workflow_text.index("name: Scan exact candidate for HIGH and CRITICAL vulnerabilities")
+        sbom_at = workflow_text.index("name: Generate CycloneDX SBOM from the exact candidate archive")
+        signature_at = workflow_text.index("name: Sign candidate digest statement before registry publication")
+        attest_at = workflow_text.index("name: Cryptographically verify local attestations against the OCI digest")
+        publish_job_at = workflow_text.index("  publish-validated-images:")
+        publish_copy_at = workflow_text.index("skopeo copy --preserve-digests")
+        for left, right in ((build_at, scan_at), (scan_at, sbom_at), (sbom_at, signature_at),
+                            (signature_at, attest_at), (attest_at, publish_job_at),
+                            (publish_job_at, publish_copy_at)):
+            self.assertLess(left, right)
+
+        self.assertEqual(jobs["verify-five-candidates"]["needs"],
+                         ["preflight", "validate-community-images"])
+        self.assertEqual(jobs["publication-approval"]["needs"], ["verify-five-candidates"])
+        self.assertEqual(set(jobs["publish-validated-images"]["needs"]),
+                         {"verify-five-candidates", "publication-approval"})
+        self.assertIn("verify-candidate-set", workflow_text)
+        self.assertIn("verify-tag-absent", workflow_text)
+        self.assertIn("refusing overwrite", workflow_text)
+        self.assertIn("Scan exact final registry digest", workflow_text)
+        self.assertIn("Attest final source-to-registry-digest binding", workflow_text)
+        self.assertIn("needs: [publish-validated-images]", workflow_text)
+        self.assertIn("assemble-community-installer", workflow_text)
 
 
 if __name__ == "__main__":
