@@ -48,7 +48,7 @@ Compare the SBOM's `metadata.component` properties and the security manifest's
 `image.manifestDigest` to the image digest being evaluated. An SBOM checksum
 proves file integrity; it does not prove who built or signed the image.
 
-## Community RC1 local artifact status
+## Previous Community RC1 local artifact status
 
 The accepted `cc131ab1b7a368457a3f328ba9675e29842e9722` RC1 package contains
 five `linux/amd64` OCI image archives. Their archive descriptors match the
@@ -75,49 +75,67 @@ and does not require a long-lived release signing secret.
 Reference command documentation: [GitHub CLI attestation verification](https://cli.github.com/manual/gh_attestation_verify)
 and [Sigstore Cosign verification](https://docs.sigstore.dev/cosign/verifying/verify/).
 
-## Dedicated Community RC1 workflow
+## Dedicated Community RC2 workflow
 
-`.github/workflows/community-rc-release.yaml` is the Community-only path for
-`v0.7.0-rc.1` at source `cc131ab1b7a368457a3f328ba9675e29842e9722`. It builds
-only the five Community images for `linux/amd64`; the M3 workflow remains
-unchanged. The workflow validates the exact Git tag and source commit, scans
-and attests the image digests, verifies the Cosign identity and both
-attestation types, then creates Helm charts and a Kustomize installer pinned
-to the resulting GHCR digests. It does not create a GitHub Release.
+The Community-only workflow at .github/workflows/community-rc-release.yaml builds
+five linux/amd64 images for v0.7.0-rc.2 from frozen product revision
+819fd573a8438f6cd90322961f16781f2b12e2e7: control-plane, dashboard, agent,
+agent-relay, and operator. It checks out the reviewed workflow from main and the
+product source by immutable commit SHA. It does not require a product tag and
+does not create a GitHub Release. The M3 workflow is unchanged.
 
-Publication inputs default to false. The publishing job additionally requires
-the `community-release-publication` GitHub Environment to have an authorized
-required reviewer, plus explicit confirmation that GHCR visibility must be
-public. The environment is configured for this RC with `kevin-phan-25` as the
-required reviewer, self-review allowed for this solo-owner approval, admin
-bypass disabled, and a deployment-tag rule limited to `v0.7.0-rc.1`. GHCR
-visibility is checked before candidate push when a package exists and checked
-again before release-tag promotion. A failed or unverifiable check stops
-promotion.
+The validation matrix builds local OCI archives and does not log in to GHCR or
+grant the build job package-write permission. Trivy scans each exact archive,
+generates its CycloneDX SBOM, and the pinned validator checks the SBOM schema.
+The job derives the OCI manifest digest from the archive, creates GitHub SLSA
+provenance and SBOM attestations without pushing them to a registry, and adds a
+source-material attestation binding the image digest to the frozen product
+commit, component Dockerfile, and archive checksum. Cosign keylessly signs the
+candidate digest statement. Cosign verifies the expected main workflow identity
+and verifies each local GitHub attestation bundle against that exact image
+digest. All five matrix jobs must succeed and the aggregate job rejects missing
+or duplicate components before publication can begin.
 
-GHCR's first publication for a personal account defaults to private. If one of
-the five packages does not yet exist, the first explicitly approved run can
-create its run-specific candidate package privately, then stops at the
-visibility check. The owner must open the repository's **Packages** tab, open
-each created `kordex-{component}` package, choose **Package settings → Change
-visibility → Public**, and confirm. GitHub does not allow a public package to
-be made private again, so this is a separate deliberate owner decision. After
-all five packages are public, rerun the publishing dispatch; the workflow
-rechecks each package before promoting any release tag. If that irreversible
-publication choice is not approved, do not rerun with publication enabled.
+Publication defaults to off. To create trusted CI candidate evidence without
+publishing GHCR images, dispatch this workflow from main with publish_images=false
+and confirm_public_visibility=false. The build output is retained as Actions
+workflow artifacts. The local developer RC2 archives are separate evidence and
+are not substituted for these CI builds.
 
-The workflow must first be merged to the default branch (`main`). For a
-manual run, choose the release tag as the workflow ref. GitHub requires the
-workflow file on the default branch; `github.workflow_sha` identifies that
-workflow revision, while `GITHUB_SHA` and the separate `release-source`
-checkout are checked against the fixed product SHA above. Thus release
-tooling can be newer than the product source without retagging or modifying the
-accepted product commit. Run preflight with both publication inputs false;
-publish only after the protected environment approval and explicit
-public-visibility confirmation. This workflow publishes new image digests; it
-does not reuse the locally accepted RC1 digests. The resulting installer
-manifest, charts, Kustomize archive, SBOMs, and SHA256SUMS are retained as a
-workflow artifact. The local package remains unchanged.
+When publication is later authorized, a separate job waits for all five
+validations and the protected community-release-publication environment. That
+job pushes the already-scanned OCI archives with digest preservation, checks the
+registry digest, scans and generates a new SBOM for the exact registry digest,
+creates attestations for that final digest, and signs and verifies the registry
+image with Cosign. A digest rewrite therefore triggers validation and
+attestation of the rewritten object before it can be accepted. The final
+installer manifest is assembled only after every image publication job succeeds;
+incomplete matrix publication cannot produce a release installer. Run-specific
+candidate tags are immutable by convention and a retry refuses to replace a tag
+that points at different content. No SemVer Git tag is created by this workflow.
 
-This is partial supply-chain evidence for production-upgrade requirement
-UPG-19; it is not M3 qualification or a production-readiness claim.
+GHCR package visibility is checked before and after publication. A pre-existing
+private package is rejected. A missing first-release package can be created
+privately by GHCR, after which the postcondition fails closed until an
+administrator deliberately makes that package public. For such a package, open
+the repository Packages tab, select kordex-{component}, choose Package
+settings, Change visibility, Public, and confirm. GitHub restricts changing a
+public package back to private, so do this only after the owner's publication
+decision. The workflow never silently changes visibility. If only some
+components become publicly visible after a GHCR/API failure, the workflow fails
+and does not assemble the digest-pinned installer; the already-published images
+have passed the full prepublication checks.
+
+The protected environment must retain an owner-required reviewer, permit
+solo-owner approval, and disable administrator bypass. The workflow ref is main;
+no tag-based deployment rule is needed. The Cosign identity is
+https://github.com/kevin-phan-25/kordex/.github/workflows/community-rc-release.yaml@refs/heads/main.
+The exact product source ref recorded in release evidence is
+commit:819fd573a8438f6cd90322961f16781f2b12e2e7; it is not claimed to be a tag
+that has not been created.
+
+The five historical local RC2 AMD64 archives and their clean scan evidence
+remain preserved outside the package. They are not signed or trusted CI builds
+and are not interchangeable with the new CI digests. A CI workflow run, GHCR
+publication, public Git tag, GitHub Release, and website deployment have not
+occurred. The local RC1 package and its evidence remain unchanged.

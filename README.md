@@ -1,6 +1,30 @@
 # Kordex
 
-Enterprise infrastructure lifecycle and fleet orchestration, with centralized coordination and independent local safety.
+Kordex is a vendor-neutral infrastructure lifecycle and fleet orchestration
+platform for SREs, Kubernetes administrators, and platform teams. It helps
+operators inspect infrastructure and plan safer maintenance across Kubernetes
+clusters, clouds, data centers, and on-premises environments, with centralized
+coordination and independent local safety checks.
+
+## Community release candidate
+
+Community is the independently useful, self-hosted edition. It provides cluster
+and workload visibility, metrics, Events, bounded pod logs, and approval-driven
+maintenance for supported worker operations. Protected workloads and unsafe
+targets are blocked by local safety checks. The current release candidate is
+being prepared; downloadable release artifacts will be linked from
+[GitHub Releases](https://github.com/kevin-phan-25/kordex/releases) after they
+have passed release verification. This is not formal production qualification.
+
+Start with the [self-hosted installation guide](docs/kustomize-hub.md) and the
+[early-adopter testing guide](docs/community-early-adopter.md). Report bugs,
+installation failures, and compatibility results using the repository's issue
+templates. Read [CONTRIBUTING.md](CONTRIBUTING.md) before proposing code and
+[SECURITY.md](SECURITY.md) before reporting a security concern. Kordex does not
+require telemetry.
+
+Enterprise remains early access and under development; its capabilities are
+not included in Community and are not generally available.
 
 This repository contains the Kordex Fleet Platform core. Its authenticated
 operations console is maintained in [`dashboard/`](dashboard/README.md). The

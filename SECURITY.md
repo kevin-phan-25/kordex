@@ -7,14 +7,10 @@ Use GitHub's private vulnerability reporting for this repository: open the
 repository's **Security** tab and choose **Report a vulnerability** (or visit
 <https://github.com/kevin-phan-25/kordex/security/advisories/new>).
 
-At the time this policy was prepared, GitHub private vulnerability reporting
-is disabled for this repository, so that private submission route is not yet
-available. The repository owner must enable **Settings → Code security and
-analysis → Private vulnerability reporting** before confidential reports can
-be accepted through GitHub. No monitored security-reporting email address is
-configured. Until private reporting is enabled, do not include sensitive
-details in a public issue; ask the repository owner to enable the private
-reporting route first.
+GitHub private vulnerability reporting is enabled for this repository. The
+private advisory workflow is the supported confidential reporting route; no
+security-reporting email address is configured. Do not include sensitive
+details in a public issue or discussion.
 
 Include the affected Kordex revision and component, the impact, and concise
 reproduction steps. Do not include credentials, private keys, customer data,

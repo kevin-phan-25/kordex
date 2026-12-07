@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate and assemble the fixed Community v0.7.0-rc.1 release artifacts."""
+"""Validate and assemble the fixed Community v0.7.0-rc.2 release artifacts."""
 
 from __future__ import annotations
 
@@ -13,9 +13,9 @@ import subprocess
 import sys
 import tarfile
 
-RELEASE_TAG = "v0.7.0-rc.1"
-SOURCE_COMMIT = "cc131ab1b7a368457a3f328ba9675e29842e9722"
-SOURCE_REF = f"refs/tags/{RELEASE_TAG}"
+RELEASE_TAG = "v0.7.0-rc.2"
+SOURCE_COMMIT = "819fd573a8438f6cd90322961f16781f2b12e2e7"
+SOURCE_REF = f"commit:{SOURCE_COMMIT}"
 COMPONENTS = ("control-plane", "dashboard", "agent", "agent-relay", "operator")
 ARCHITECTURE = "linux/amd64"
 IMAGE_PREFIX = "ghcr.io/kevin-phan-25/kordex-"
@@ -28,13 +28,13 @@ class ReleaseError(ValueError):
 
 def validate_release(tag: str, source_commit: str) -> None:
     if tag != RELEASE_TAG or not re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.(0|[1-9][0-9]*)", tag):
-        raise ReleaseError("only the approved SemVer release-candidate tag v0.7.0-rc.1 is accepted")
+        raise ReleaseError("only the approved SemVer release-candidate tag v0.7.0-rc.2 is accepted")
     if source_commit != SOURCE_COMMIT:
-        raise ReleaseError("release source commit does not match the approved Community RC1 revision")
+        raise ReleaseError("release source commit does not match the pinned Community RC2 revision")
 
 
 def _read_json(path: Path) -> dict:
-    if path.is_symlink() or not path.is_file() or path.stat().st_size > 2 * 1024 * 1024:
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 128 * 1024 * 1024:
         raise ReleaseError(f"release evidence is missing, unsafe, or oversized: {path.name}")
     try:
         result = json.loads(path.read_text(encoding="utf-8"))
@@ -112,6 +112,197 @@ def verify_tag_absent(inspect_succeeded: bool, diagnostic: str) -> None:
         raise ReleaseError("registry inspection did not prove the release tag absent")
 
 
+def verify_tag_digest(observed_digest: str | None, expected_digest: str) -> None:
+    """Allow an idempotent retry only when the immutable registry tag matches."""
+    if not DIGEST_RE.fullmatch(expected_digest):
+        raise ReleaseError("expected registry digest is malformed")
+    if observed_digest is not None and observed_digest != expected_digest:
+        raise ReleaseError("existing candidate tag points to a different digest; refusing overwrite")
+
+
+def oci_archive_digest(path: Path) -> str:
+    """Read and hash the single linux/amd64 image manifest from an OCI archive."""
+    try:
+        with tarfile.open(path, "r:*") as archive:
+            members = {member.name: member for member in archive.getmembers()}
+            index_member = members.get("index.json")
+            if index_member is None or not index_member.isfile():
+                raise ReleaseError("candidate is not an OCI image archive")
+            index = json.loads(archive.extractfile(index_member).read())
+            manifests = index.get("manifests")
+            if not isinstance(manifests, list) or len(manifests) != 1:
+                raise ReleaseError("OCI archive must contain exactly one platform manifest")
+            descriptor = manifests[0]
+            platform = descriptor.get("platform", {})
+            if platform and (platform.get("architecture") != "amd64" or platform.get("os") != "linux"):
+                raise ReleaseError("OCI archive is not exactly linux/amd64")
+            digest = descriptor.get("digest")
+            if not isinstance(digest, str) or not DIGEST_RE.fullmatch(digest):
+                raise ReleaseError("OCI manifest digest is malformed")
+            blob_name = f"blobs/sha256/{digest.removeprefix('sha256:')}"
+            blob_member = members.get(blob_name)
+            if blob_member is None or not blob_member.isfile():
+                raise ReleaseError("OCI archive is missing its referenced image manifest")
+            manifest = archive.extractfile(blob_member).read()
+            image_manifest = json.loads(manifest)
+            config_descriptor = image_manifest.get("config", {})
+            config_digest = config_descriptor.get("digest")
+            if not isinstance(config_digest, str) or not DIGEST_RE.fullmatch(config_digest):
+                raise ReleaseError("OCI image manifest has an invalid config descriptor")
+            config_member = members.get(f"blobs/sha256/{config_digest.removeprefix('sha256:')}")
+            if config_member is None or not config_member.isfile():
+                raise ReleaseError("OCI archive is missing its image config")
+            config_bytes = archive.extractfile(config_member).read()
+            if hashlib.sha256(config_bytes).hexdigest() != config_digest.removeprefix("sha256:"):
+                raise ReleaseError("OCI image config bytes do not match their declared digest")
+            image_config = json.loads(config_bytes)
+            if image_config.get("architecture") != "amd64" or image_config.get("os") != "linux":
+                raise ReleaseError("OCI archive is not exactly linux/amd64")
+    except (OSError, tarfile.TarError, json.JSONDecodeError, AttributeError, TypeError) as exc:
+        raise ReleaseError("could not read OCI candidate archive") from exc
+    actual = "sha256:" + hashlib.sha256(manifest).hexdigest()
+    if actual != digest:
+        raise ReleaseError("OCI image manifest bytes do not match their declared digest")
+    return digest
+
+
+def validate_scan(path: Path) -> None:
+    report = _read_json(path)
+    results = report.get("Results")
+    if not isinstance(results, list) or not results:
+        raise ReleaseError("Trivy scan has no image results")
+    findings = []
+    for result in results:
+        if not isinstance(result, dict):
+            raise ReleaseError("Trivy scan result is malformed")
+        vulnerabilities = result.get("Vulnerabilities") or []
+        if not isinstance(vulnerabilities, list):
+            raise ReleaseError("Trivy vulnerability list is malformed")
+        findings.extend(item for item in vulnerabilities
+                        if isinstance(item, dict) and item.get("Severity") in {"HIGH", "CRITICAL"})
+    if findings:
+        raise ReleaseError(f"Trivy policy rejected {len(findings)} HIGH/CRITICAL vulnerabilities")
+
+
+def write_source_statement(component: str, tag: str, source_commit: str, image: str, digest: str,
+                           archive_path: Path, source_root: Path, output_path: Path,
+                           digest_path: Path) -> None:
+    validate_release(tag, source_commit)
+    if component not in COMPONENTS or image != IMAGE_PREFIX + component:
+        raise ReleaseError("source statement names an unsupported Community image")
+    candidate_digest = oci_archive_digest(archive_path)
+    dockerfile = ("integrations/Containerfile.agent-relay" if component == "agent-relay"
+                  else f"{component}/Dockerfile")
+    dockerfile_text = (source_root / dockerfile).read_text(encoding="utf-8")
+    base_images = sorted(re.findall(r"^ARG\s+KORDEX_[A-Z0-9_]*_BASE=([^\s#]+)\s*$",
+                                    dockerfile_text, flags=re.MULTILINE))
+    if not base_images or any("@sha256:" not in reference for reference in base_images):
+        raise ReleaseError("source statement requires declared digest-pinned base images")
+    statement = {
+        "schemaVersion": 1,
+        "releaseTag": tag,
+        "sourceRepository": "https://github.com/kevin-phan-25/kordex",
+        "sourceCommit": source_commit,
+        "sourceRef": SOURCE_REF,
+        "component": component,
+        "image": image,
+        "imageDigest": digest,
+        "candidateArchiveManifestDigest": candidate_digest,
+        "platform": ARCHITECTURE,
+        "dockerfile": dockerfile,
+        "dockerfileSha256": hashlib.sha256(dockerfile_text.encode("utf-8")).hexdigest(),
+        "baseImages": base_images,
+        "ociArchiveSha256": _hash(archive_path),
+        "baseImagePolicy": "all FROM references use declared sha256-pinned KORDEX base ARGs",
+    }
+    output_path.write_text(json.dumps(statement, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    digest_path.write_text(digest + "\n", encoding="ascii")
+
+
+def verify_digest_statement(path: Path, image: str, digest: str, source_commit: str,
+                            tag: str, component: str) -> None:
+    statement = _read_json(path)
+    validate_release(tag, source_commit)
+    if (component not in COMPONENTS or image != IMAGE_PREFIX + component
+            or statement.get("component") != component or statement.get("image") != image
+            or statement.get("imageDigest") != digest
+            or not DIGEST_RE.fullmatch(str(statement.get("candidateArchiveManifestDigest", "")))
+            or statement.get("sourceCommit") != source_commit
+            or statement.get("releaseTag") != tag or statement.get("platform") != ARCHITECTURE
+            or statement.get("sourceRef") != SOURCE_REF
+            or not re.fullmatch(r"[a-f0-9]{64}", str(statement.get("dockerfileSha256", "")))
+            or not re.fullmatch(r"[a-f0-9]{64}", str(statement.get("ociArchiveSha256", "")))):
+        raise ReleaseError("signed source statement does not bind the pinned source and candidate digest")
+    bases = statement.get("baseImages")
+    if (not isinstance(bases, list) or not bases
+            or any(not isinstance(item, str) or not re.fullmatch(
+                r"[a-z0-9][a-z0-9._/:+-]*@sha256:[a-f0-9]{64}", item) for item in bases)):
+        raise ReleaseError("signed source statement lacks digest-pinned build materials")
+
+
+def write_candidate_evidence(component: str, tag: str, source_commit: str, image: str, digest: str,
+                             sbom_path: Path, scan_path: Path, output_path: Path) -> None:
+    validate_release(tag, source_commit)
+    validate_scan(scan_path)
+    if component not in COMPONENTS or image != IMAGE_PREFIX + component or not DIGEST_RE.fullmatch(digest):
+        raise ReleaseError("candidate evidence has an unexpected image or digest")
+    if output_path.exists():
+        raise ReleaseError("refusing to overwrite candidate evidence")
+    sbom = _read_json(sbom_path)
+    if sbom.get("bomFormat") != "CycloneDX":
+        raise ReleaseError("candidate SBOM is not CycloneDX")
+    row = {
+        "component": component, "releaseTag": tag, "sourceCommit": source_commit,
+        "sourceRef": SOURCE_REF, "platform": ARCHITECTURE, "image": image,
+        "digest": digest, "imageReference": f"{image}@{digest}",
+        "sbomFile": f"{component}.cdx.json", "sbomSha256": _hash(sbom_path),
+        "scanSha256": _hash(scan_path), "scanPassed": True,
+        "signatureVerified": True, "provenanceVerified": True,
+        "sbomAttestationVerified": True,
+    }
+    output_path.write_text(json.dumps(row, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+
+
+def verify_candidate(path: Path, component: str, tag: str, source_commit: str, image: str) -> dict:
+    row = _read_json(path)
+    validate_release(tag, source_commit)
+    if (component not in COMPONENTS or row.get("component") != component
+            or row.get("releaseTag") != tag or row.get("sourceCommit") != source_commit
+            or row.get("sourceRef") != SOURCE_REF or row.get("platform") != ARCHITECTURE
+            or row.get("image") != image or not DIGEST_RE.fullmatch(str(row.get("digest", "")))
+            or row.get("imageReference") != f"{image}@{row.get('digest')}"
+            or row.get("scanPassed") is not True or row.get("signatureVerified") is not True
+            or row.get("provenanceVerified") is not True
+            or row.get("sbomAttestationVerified") is not True):
+        raise ReleaseError("candidate evidence does not satisfy the exact Community release contract")
+    folder = path.parent
+    sbom_path = folder / f"{component}.cdx.json"
+    scan_path = folder / "trivy.json"
+    if (_hash(sbom_path) != row.get("sbomSha256") or _hash(scan_path) != row.get("scanSha256")
+            or oci_archive_digest(folder / "image.oci.tar") != row.get("digest")):
+        raise ReleaseError("candidate archive, scan, or SBOM differs from its evidence checksums")
+    statement = folder / "source-statement.json"
+    verify_digest_statement(statement, image, row["digest"], source_commit, tag, component)
+    for proof in ("cosign-bundle.json", "provenance.bundle.jsonl",
+                  "sbom-attestation.bundle.jsonl", "source-attestation.bundle.jsonl"):
+        proof_path = folder / proof
+        if proof_path.is_symlink() or not proof_path.is_file() or proof_path.stat().st_size == 0:
+            raise ReleaseError(f"candidate is missing verified cryptographic evidence: {proof}")
+    validate_scan(scan_path)
+    return row
+
+
+def verify_candidate_set(evidence_dir: Path, tag: str, source_commit: str) -> None:
+    validate_release(tag, source_commit)
+    files = list(evidence_dir.rglob("candidate.json"))
+    if len(files) != len(COMPONENTS):
+        raise ReleaseError("publication requires exactly five independently validated Community candidates")
+    rows = [verify_candidate(path, _read_json(path).get("component"), tag, source_commit,
+                             IMAGE_PREFIX + str(_read_json(path).get("component"))) for path in files]
+    if {row["component"] for row in rows} != set(COMPONENTS):
+        raise ReleaseError("candidate set is missing or duplicates a Community component")
+
+
 def write_evidence(component: str, tag: str, source_commit: str, image: str, digest: str,
                    sbom_path: Path, output_path: Path) -> None:
     validate_release(tag, source_commit)
@@ -155,7 +346,7 @@ def _hash(path: Path) -> str:
     return digest.hexdigest()
 
 
-def build_release_package(source_root: Path, evidence_dir: Path, output_dir: Path,
+def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path, output_dir: Path,
                           tag: str, source_commit: str) -> dict:
     evidence = collect_evidence(evidence_dir, tag, source_commit)
     if output_dir.exists():
@@ -207,7 +398,13 @@ def build_release_package(source_root: Path, evidence_dir: Path, output_dir: Pat
             "helmChart": f"charts/{chart_name}-{tag.removeprefix('v')}.tgz",
         })
 
-    _build_kustomize(source_root, output_dir, evidence)
+    _build_kustomize(source_root, output_dir, evidence, tag)
+    docs_dir = output_dir / "docs"
+    docs_dir.mkdir()
+    hub_guide = docs_root / "docs" / "kustomize-hub.md"
+    if hub_guide.is_symlink() or not hub_guide.is_file():
+        raise ReleaseError("self-hosted hub installation guide is missing")
+    shutil.copyfile(hub_guide, docs_dir / "kustomize-hub.md")
     _write_installation(output_dir / "INSTALLATION.md", tag, images)
     shutil.rmtree(helm_source)
 
@@ -223,7 +420,8 @@ def build_release_package(source_root: Path, evidence_dir: Path, output_dir: Pat
         "components": images,
         "installers": {
             "helmCharts": [entry["helmChart"] for entry in images],
-            "kustomize": "installers/kustomize-community-v0.7.0-rc.1.tar.gz",
+            "kustomize": f"installers/kustomize-community-{tag}.tar.gz",
+            "hubKustomize": f"installers/kustomize-hub-{tag}.tar.gz",
             "instructions": "INSTALLATION.md",
         },
         "files": files,
@@ -250,7 +448,7 @@ def _read_yaml(path: Path) -> dict:
     return result
 
 
-def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, dict]) -> None:
+def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, dict], tag: str) -> None:
     source = source_root / "deployments" / "kustomize"
     destination = output_dir / "kustomize"
     destination.mkdir()
@@ -285,17 +483,65 @@ def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, di
     )
     installer_dir = output_dir / "installers"
     installer_dir.mkdir()
-    archive = installer_dir / "kustomize-community-v0.7.0-rc.1.tar.gz"
+    archive = installer_dir / f"kustomize-community-{tag}.tar.gz"
     with tarfile.open(archive, "w:gz", format=tarfile.PAX_FORMAT) as archive_file:
         archive_file.add(destination, arcname="kustomize", recursive=True)
+
+    # Include the self-hosted management plane, not only the spoke installer.
+    hub_source = source_root / "deployments" / "kustomize" / "hub"
+    hub_destination = output_dir / "hub"
+    shutil.copytree(hub_source, hub_destination, symlinks=False)
+    production_path = hub_destination / "overlays" / "self-hosted-production" / "kustomization.yaml"
+    production = _read_yaml(production_path)
+    expected_hub_images = {"control-plane", "dashboard"}
+    seen_hub_images = set()
+    for entry in production.get("images", []):
+        component = entry.get("name", "").rsplit("/", 1)[-1]
+        if component not in expected_hub_images:
+            raise ReleaseError("self-hosted production overlay contains an unsupported image")
+        row = evidence[component]
+        entry["newName"] = row["image"]
+        entry.pop("newTag", None)
+        entry["digest"] = row["digest"]
+        seen_hub_images.add(component)
+    if seen_hub_images != expected_hub_images:
+        raise ReleaseError("self-hosted production overlay must pin control-plane and dashboard")
+
+    migration_path = hub_destination / "overlays" / "self-hosted-migration" / "kustomization.yaml"
+    migration = _read_yaml(migration_path)
+    migration_images = migration.get("images", [])
+    if len(migration_images) != 1 or "control-plane" not in migration_images[0].get("name", ""):
+        raise ReleaseError("self-hosted migration overlay must contain exactly one control-plane image")
+    control_plane = evidence["control-plane"]
+    migration_images[0].update({"newName": control_plane["image"], "digest": control_plane["digest"]})
+    migration_images[0].pop("newTag", None)
+    _dump_yaml(production_path, production)
+    _dump_yaml(migration_path, migration)
+
+    for overlay in ("self-hosted-production", "self-hosted-migration"):
+        rendered = subprocess.run(["kubectl", "kustomize", str(hub_destination / "overlays" / overlay)],
+                                  check=False, capture_output=True, text=True)
+        if rendered.returncode:
+            raise ReleaseError(f"hub Kustomize overlay failed to render: {overlay}: {rendered.stderr.strip()}")
+        components = (("control-plane", "dashboard") if overlay == "self-hosted-production"
+                      else ("control-plane",))
+        for component in components:
+            row = evidence[component]
+            if f"{row['image']}@{row['digest']}" not in rendered.stdout:
+                raise ReleaseError(f"hub {overlay} does not reference the verified {component} digest")
+
+    hub_archive = installer_dir / f"kustomize-hub-{tag}.tar.gz"
+    with tarfile.open(hub_archive, "w:gz", format=tarfile.PAX_FORMAT) as archive_file:
+        archive_file.add(hub_destination, arcname="hub", recursive=True)
 
 
 def _write_installation(path: Path, tag: str, images: list[dict]) -> None:
     lines = [
         f"# Kordex Community {tag}", "", f"Source revision: `{SOURCE_COMMIT}`", "",
         "This archive contains five Linux/amd64 images, digest-pinned Helm charts, "
-        "and a Kustomize managed-cluster installer. PostgreSQL, the OIDC provider, "
-        "HTTPS gateway, and registry credentials are site-provided prerequisites.", "",
+        "a management-hub Kustomize installer, and a managed-cluster agent/operator "
+        "installer. PostgreSQL, the OIDC provider, HTTPS gateway, certificates, and "
+        "secret management are site-provided prerequisites.", "",
         "## Images", "",
     ]
     lines.extend(f"- `{item['component']}`: `{item['reference']}`" for item in images)
@@ -308,10 +554,23 @@ def _write_installation(path: Path, tag: str, images: list[dict]) -> None:
             f"helm upgrade --install {chart_name} {item['helmChart']} "
             f"--namespace kordex-system --create-namespace --values site-values/{item['component']}.yaml"
         )
-    lines += ["```", "", "## Kustomize", "", "Extract the managed-cluster bundle, add the hub's public "
+    lines += ["```", "", "## Self-hosted management hub", "", "The full hub manifests and migration Job are in "
+              "`hub/` and `installers/kustomize-hub-" + tag + ".tar.gz`. Provision PostgreSQL, OIDC, TLS, "
+              "and referenced Kubernetes Secrets first. Follow `docs/kustomize-hub.md`; apply the migration "
+              "overlay and wait for it to complete before applying `self-hosted-production`. These manifests "
+              "pin API, scheduler, migration, and dashboard images to the exact release digests. No database, "
+              "identity-provider, TLS private-key, or signing-key payload is included.", "",
+              "```sh", "kubectl apply -f hub/overlays/self-hosted-migration/namespace.yaml",
+              "kubectl apply -k hub/overlays/self-hosted-migration",
+              "kubectl wait -n kordex-management --for=condition=complete job/kordex-migrate --timeout=10m",
+              "kubectl apply -k hub/overlays/self-hosted-production",
+              "kubectl rollout status -n kordex-management deployment/kordex-api --timeout=5m",
+              "kubectl rollout status -n kordex-management deployment/kordex-scheduler --timeout=5m",
+              "kubectl rollout status -n kordex-management deployment/kordex-dashboard --timeout=5m", "```", "",
+              "## Managed cluster", "", "Extract the managed-cluster bundle, add the hub's public "
               "verification `keys.json`, and review the site-specific patches and short-lived enrollment secret.", "",
               "```sh",
-              "tar -xzf installers/kustomize-community-v0.7.0-rc.1.tar.gz",
+              f"tar -xzf installers/kustomize-community-{tag}.tar.gz",
               "cp /secure/path/keys.json kustomize/overlays/self-managed/keys.json",
               "cd kustomize",
               "kubectl kustomize overlays/self-managed > rendered.yaml",
@@ -333,6 +592,7 @@ def main(argv: list[str] | None = None) -> int:
     package.add_argument("--release-tag", required=True)
     package.add_argument("--source-commit", required=True)
     package.add_argument("--source-root", type=Path, required=True)
+    package.add_argument("--docs-root", type=Path, required=True)
     package.add_argument("--evidence-dir", type=Path, required=True)
     package.add_argument("--output-dir", type=Path, required=True)
     cosign = sub.add_parser("verify-cosign-output", help="check verified Cosign identity and digest")
@@ -349,13 +609,53 @@ def main(argv: list[str] | None = None) -> int:
     evidence.add_argument("--sbom", type=Path, required=True)
     evidence.add_argument("--output", type=Path, required=True)
     tag_guard = sub.add_parser("verify-tag-absent", help="accept only a known missing OCI manifest response")
+    archive = sub.add_parser("archive-digest", help="extract the exact linux/amd64 OCI image manifest digest")
+    archive.add_argument("archive", type=Path)
+    scan = sub.add_parser("validate-scan", help="fail if a Trivy report is missing or contains HIGH/CRITICAL findings")
+    scan.add_argument("report", type=Path)
+    source = sub.add_parser("write-source-statement", help="bind pinned source materials to a candidate digest")
+    source.add_argument("--component", required=True)
+    source.add_argument("--release-tag", required=True)
+    source.add_argument("--source-commit", required=True)
+    source.add_argument("--image", required=True)
+    source.add_argument("--digest", required=True)
+    source.add_argument("--archive", type=Path, required=True)
+    source.add_argument("--source-root", type=Path, required=True)
+    source.add_argument("--output", type=Path, required=True)
+    source.add_argument("--digest-file", type=Path, required=True)
+    verify_statement = sub.add_parser("verify-digest-statement", help="verify source and digest statement fields")
+    verify_statement.add_argument("--statement", type=Path, required=True)
+    verify_statement.add_argument("--image", required=True)
+    verify_statement.add_argument("--digest", required=True)
+    verify_statement.add_argument("--source-commit", required=True)
+    verify_statement.add_argument("--release-tag", required=True)
+    verify_statement.add_argument("--component", required=True)
+    candidate = sub.add_parser("write-candidate-evidence", help="record prepublication validations after verification")
+    candidate.add_argument("--component", required=True)
+    candidate.add_argument("--release-tag", required=True)
+    candidate.add_argument("--source-commit", required=True)
+    candidate.add_argument("--image", required=True)
+    candidate.add_argument("--digest", required=True)
+    candidate.add_argument("--sbom", type=Path, required=True)
+    candidate.add_argument("--scan", type=Path, required=True)
+    candidate.add_argument("--output", type=Path, required=True)
+    verify_candidate_parser = sub.add_parser("verify-candidate", help="verify immutable candidate evidence")
+    verify_candidate_parser.add_argument("--evidence", type=Path, required=True)
+    verify_candidate_parser.add_argument("--component", required=True)
+    verify_candidate_parser.add_argument("--release-tag", required=True)
+    verify_candidate_parser.add_argument("--source-commit", required=True)
+    verify_candidate_parser.add_argument("--image", required=True)
+    candidate_set = sub.add_parser("verify-candidate-set", help="require exactly five validated candidates")
+    candidate_set.add_argument("--evidence-dir", type=Path, required=True)
+    candidate_set.add_argument("--release-tag", required=True)
+    candidate_set.add_argument("--source-commit", required=True)
     args = parser.parse_args(argv)
     try:
         if args.command == "validate":
             validate_release(args.release_tag, args.source_commit)
             print("Community RC source/tag contract: PASS")
         elif args.command == "package":
-            manifest = build_release_package(args.source_root, args.evidence_dir, args.output_dir,
+            manifest = build_release_package(args.source_root, args.docs_root, args.evidence_dir, args.output_dir,
                                              args.release_tag, args.source_commit)
             print(f"packaged {len(manifest['components'])} Community images for {manifest['architecture']}")
         elif args.command == "verify-cosign-output":
@@ -364,6 +664,29 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "verify-tag-absent":
             verify_tag_absent(False, sys.stdin.read())
             print("release image tag is absent: PASS")
+        elif args.command == "archive-digest":
+            print(oci_archive_digest(args.archive))
+        elif args.command == "validate-scan":
+            validate_scan(args.report)
+            print("Trivy HIGH/CRITICAL policy: PASS")
+        elif args.command == "write-source-statement":
+            write_source_statement(args.component, args.release_tag, args.source_commit, args.image,
+                                   args.digest, args.archive, args.source_root, args.output, args.digest_file)
+            print("source and build-material statement written")
+        elif args.command == "verify-digest-statement":
+            verify_digest_statement(args.statement, args.image, args.digest, args.source_commit,
+                                    args.release_tag, args.component)
+            print("source and digest statement: PASS")
+        elif args.command == "write-candidate-evidence":
+            write_candidate_evidence(args.component, args.release_tag, args.source_commit, args.image,
+                                     args.digest, args.sbom, args.scan, args.output)
+            print(f"recorded prepublication evidence for {args.component}")
+        elif args.command == "verify-candidate":
+            verify_candidate(args.evidence, args.component, args.release_tag, args.source_commit, args.image)
+            print(f"candidate evidence verified for {args.component}")
+        elif args.command == "verify-candidate-set":
+            verify_candidate_set(args.evidence_dir, args.release_tag, args.source_commit)
+            print("exactly five Community candidates passed prepublication validation")
         else:
             write_evidence(args.component, args.release_tag, args.source_commit, args.image,
                            args.digest, args.sbom, args.output)
