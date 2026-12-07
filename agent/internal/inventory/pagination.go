@@ -53,7 +53,11 @@ func collectInventoryPages[T any](
 		restart := false
 		for pageNumber := 0; pageNumber < workloadInventoryMaxPages; pageNumber++ {
 			options := metav1.ListOptions{Limit: workloadInventoryPageSize, Continue: continuation}
-			if snapshotResourceVersion != "" {
+			// Kubernetes continuation tokens bind the remaining pages to the
+			// first response's resource version. The API rejects explicitly
+			// repeating resourceVersion or resourceVersionMatch alongside a
+			// continue token, so pin only the initial page.
+			if snapshotResourceVersion != "" && continuation == "" {
 				options.ResourceVersion = snapshotResourceVersion
 				options.ResourceVersionMatch = metav1.ResourceVersionMatchExact
 			}

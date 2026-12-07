@@ -47,15 +47,19 @@ func TestCollectInventoryPagesUsesExactSharedSnapshot(t *testing.T) {
 	var optionsSeen []metav1.ListOptions
 	items, rv, err := collectInventoryPages(context.Background(), func(_ context.Context, options metav1.ListOptions) (inventoryListPage[int], error) {
 		optionsSeen = append(optionsSeen, options)
+		if options.Continue != "" && (options.ResourceVersion != "" || options.ResourceVersionMatch != "") {
+			return inventoryListPage[int]{}, apierrors.NewBadRequest("resourceVersion and resourceVersionMatch are forbidden with continue")
+		}
 		return inventoryListPage[int]{Items: []int{1}, Meta: metav1.ListMeta{ResourceVersion: "100", Continue: map[bool]string{true: "next", false: ""}[options.Continue == ""]}}, nil
 	}, 10, "100")
 	if err != nil || rv != "100" || len(items) != 2 {
 		t.Fatalf("exact snapshot collection failed: items=%v rv=%q err=%v", items, rv, err)
 	}
-	for i, options := range optionsSeen {
-		if options.ResourceVersion != "100" || options.ResourceVersionMatch != metav1.ResourceVersionMatchExact {
-			t.Fatalf("page %d did not request the shared exact snapshot: %+v", i, options)
-		}
+	if options := optionsSeen[0]; options.ResourceVersion != "100" || options.ResourceVersionMatch != metav1.ResourceVersionMatchExact {
+		t.Fatalf("initial page did not request the exact snapshot: %+v", options)
+	}
+	if options := optionsSeen[1]; options.Continue == "" || options.ResourceVersion != "" || options.ResourceVersionMatch != "" {
+		t.Fatalf("continuation page must rely on its snapshot-bound token: %+v", options)
 	}
 }
 
@@ -201,13 +205,16 @@ func workloadInventoryClients(t *testing.T, failPodContinuation bool) (*fake.Cli
 	client.PrependReactor("list", "*", func(action ktesting.Action) (bool, runtime.Object, error) {
 		options := action.(interface{ GetListOptions() metav1.ListOptions }).GetListOptions()
 		if action.GetResource().Resource == "pods" {
-			if options.ResourceVersion != "42" || options.ResourceVersionMatch != metav1.ResourceVersionMatchExact {
-				return true, nil, fmt.Errorf("pods did not request common exact snapshot: %+v", options)
-			}
 			if options.Continue == "" {
+				if options.ResourceVersion != "42" || options.ResourceVersionMatch != metav1.ResourceVersionMatchExact {
+					return true, nil, fmt.Errorf("pods did not request common exact snapshot: %+v", options)
+				}
 				return true, &corev1.PodList{ListMeta: metav1.ListMeta{ResourceVersion: "42", Continue: "pods-page-2"}, Items: []corev1.Pod{
 					{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "pod-1", UID: "pod-uid-1"}, Status: corev1.PodStatus{Phase: corev1.PodRunning}},
 				}}, nil
+			}
+			if options.ResourceVersion != "" || options.ResourceVersionMatch != "" {
+				return true, nil, fmt.Errorf("pod continuation repeated snapshot options: %+v", options)
 			}
 			if failPodContinuation {
 				return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "", errors.New("fixture continuation denied"))
@@ -223,20 +230,25 @@ func workloadInventoryClients(t *testing.T, failPodContinuation bool) (*fake.Cli
 		return handled, object, err
 	})
 	dyn := &pagedDynamicClient{list: func(resource schema.GroupVersionResource, options metav1.ListOptions) (*unstructured.UnstructuredList, error) {
-		if options.ResourceVersion != "42" || options.ResourceVersionMatch != metav1.ResourceVersionMatchExact {
-			return nil, fmt.Errorf("resource %s did not request common exact snapshot: %+v", resource.Resource, options)
-		}
 		list := &unstructured.UnstructuredList{}
 		list.SetResourceVersion("42")
 		if resource == rookCephClustersGVR {
 			if options.Continue == "" {
+				if options.ResourceVersion != "42" || options.ResourceVersionMatch != metav1.ResourceVersionMatchExact {
+					return nil, fmt.Errorf("resource %s did not request common exact snapshot: %+v", resource.Resource, options)
+				}
 				list.SetContinue("ceph-page-2")
 				list.Items = []unstructured.Unstructured{{Object: map[string]any{"apiVersion": "ceph.rook.io/v1", "kind": "CephCluster", "metadata": map[string]any{"namespace": "storage", "name": "ceph-1"}}}}
 			} else if options.Continue == "ceph-page-2" {
+				if options.ResourceVersion != "" || options.ResourceVersionMatch != "" {
+					return nil, fmt.Errorf("resource %s continuation repeated snapshot options: %+v", resource.Resource, options)
+				}
 				list.Items = []unstructured.Unstructured{{Object: map[string]any{"apiVersion": "ceph.rook.io/v1", "kind": "CephCluster", "metadata": map[string]any{"namespace": "storage", "name": "ceph-2"}}}}
 			} else {
 				return nil, fmt.Errorf("unexpected Ceph continuation %q", options.Continue)
 			}
+		} else if options.ResourceVersion != "42" || options.ResourceVersionMatch != metav1.ResourceVersionMatchExact {
+			return nil, fmt.Errorf("resource %s did not request common exact snapshot: %+v", resource.Resource, options)
 		}
 		return list, nil
 	}}
