@@ -120,8 +120,8 @@ def verify_tag_digest(observed_digest: str | None, expected_digest: str) -> None
         raise ReleaseError("existing candidate tag points to a different digest; refusing overwrite")
 
 
-def oci_archive_digest(path: Path) -> str:
-    """Read and hash the single linux/amd64 image manifest from an OCI archive."""
+def _oci_archive_identity(path: Path) -> tuple[str, str]:
+    """Read the manifest and config digests for a single linux/amd64 OCI archive."""
     try:
         with tarfile.open(path, "r:*") as archive:
             members = {member.name: member for member in archive.getmembers()}
@@ -163,11 +163,25 @@ def oci_archive_digest(path: Path) -> str:
     actual = "sha256:" + hashlib.sha256(manifest).hexdigest()
     if actual != digest:
         raise ReleaseError("OCI image manifest bytes do not match their declared digest")
-    return digest
+    return digest, config_digest
 
 
-def validate_scan(path: Path) -> None:
+def oci_archive_digest(path: Path) -> str:
+    return _oci_archive_identity(path)[0]
+
+
+def oci_archive_config_digest(path: Path) -> str:
+    return _oci_archive_identity(path)[1]
+
+
+def validate_scan(path: Path, archive_path: Path | None = None) -> None:
     report = _read_json(path)
+    if archive_path is not None:
+        metadata = report.get("Metadata")
+        observed_config = metadata.get("ImageID") if isinstance(metadata, dict) else None
+        expected_config = oci_archive_config_digest(archive_path)
+        if observed_config != expected_config:
+            raise ReleaseError("Trivy scan image config does not match the candidate OCI archive")
     results = report.get("Results")
     if not isinstance(results, list) or not results:
         raise ReleaseError("Trivy scan has no image results")
@@ -611,8 +625,9 @@ def main(argv: list[str] | None = None) -> int:
     tag_guard = sub.add_parser("verify-tag-absent", help="accept only a known missing OCI manifest response")
     archive = sub.add_parser("archive-digest", help="extract the exact linux/amd64 OCI image manifest digest")
     archive.add_argument("archive", type=Path)
-    scan = sub.add_parser("validate-scan", help="fail if a Trivy report is missing or contains HIGH/CRITICAL findings")
+    scan = sub.add_parser("validate-scan", help="validate Trivy findings and optional candidate image identity")
     scan.add_argument("report", type=Path)
+    scan.add_argument("--archive", type=Path, help="require the scanned image config to match this OCI archive")
     source = sub.add_parser("write-source-statement", help="bind pinned source materials to a candidate digest")
     source.add_argument("--component", required=True)
     source.add_argument("--release-tag", required=True)
@@ -667,7 +682,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "archive-digest":
             print(oci_archive_digest(args.archive))
         elif args.command == "validate-scan":
-            validate_scan(args.report)
+            validate_scan(args.report, args.archive)
             print("Trivy HIGH/CRITICAL policy: PASS")
         elif args.command == "write-source-statement":
             write_source_statement(args.component, args.release_tag, args.source_commit, args.image,

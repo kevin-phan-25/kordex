@@ -116,10 +116,17 @@ jobs:
           digest="$(python3 workflow-source/scripts/community_rc_release.py archive-digest "$RUNNER_TEMP/$ARCHIVE_NAME")"
           [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Extract OCI layout for local scanning
+        run: |
+          set -euo pipefail
+          layout="$RUNNER_TEMP/${{ matrix.component }}-oci-layout"
+          mkdir -p "$layout"
+          tar -xf "$RUNNER_TEMP/$ARCHIVE_NAME" -C "$layout"
+          test -s "$layout/index.json"
       - name: Scan exact candidate for HIGH and CRITICAL vulnerabilities
         uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
         with:
-          input: ${{ runner.temp }}/kordex-${{ matrix.component }}.oci.tar
+          input: ${{ runner.temp }}/${{ matrix.component }}-oci-layout
           format: json
           output: ${{ runner.temp }}/trivy.json
           exit-code: '1'
@@ -128,14 +135,14 @@ jobs:
       - name: Generate CycloneDX SBOM from the exact candidate archive
         uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
         with:
-          input: ${{ runner.temp }}/kordex-${{ matrix.component }}.oci.tar
+          input: ${{ runner.temp }}/${{ matrix.component }}-oci-layout
           format: cyclonedx
           output: ${{ runner.temp }}/${{ matrix.component }}.cdx.json
           exit-code: '0'
       - name: Enforce scan policy and validate SBOM schema
         run: |
           set -euo pipefail
-          python3 workflow-source/scripts/community_rc_release.py validate-scan "$RUNNER_TEMP/trivy.json"
+          python3 workflow-source/scripts/community_rc_release.py validate-scan "$RUNNER_TEMP/trivy.json" --archive "$RUNNER_TEMP/$ARCHIVE_NAME"
           python3 workflow-source/scripts/validate_image_sbom.py "$RUNNER_TEMP/${{ matrix.component }}.cdx.json"
       - name: Write source and build-material statement for this digest
         env:
