@@ -1,5 +1,10 @@
 # Community early-adopter testing
 
+**KORDEX** means **Kubernetes Orchestrated Reliable Delegation with Enforced eXecution**.
+Kordex is a vendor-neutral infrastructure lifecycle and fleet orchestration
+platform built around centralized coordination, signed authorization,
+independent local safety, and controlled execution.
+
 Kordex Community RC2 artifacts are still being prepared and are not available
 for public download. This guide is preparation for the tester program, not an
 installation acceptance or authorization to install an unpublished build.

@@ -319,6 +319,9 @@ class CommunityReleaseContractTests(unittest.TestCase):
             sums = (output / "SHA256SUMS").read_text().splitlines()
             self.assertTrue(any(row.endswith("release-manifest.json") for row in sums))
             self.assertTrue((output / "INSTALLATION.md").is_file())
+            self.assertTrue((output / "RELEASE_NOTES.md").is_file())
+            self.assertIn("Kubernetes Orchestrated Reliable Delegation with Enforced eXecution",
+                          (output / "RELEASE_NOTES.md").read_text())
             installation = (output / "INSTALLATION.md").read_text()
             self.assertIn("helm upgrade --install kordex-control-plane", installation)
             self.assertIn("kubectl kustomize overlays/self-managed > rendered.yaml", installation)
