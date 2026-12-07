@@ -350,6 +350,8 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
     def test_release_commit_component_set_arch_and_no_m3_images(self) -> None:
         workflow_text = WORKFLOW_PATH.read_text()
         release_job = self.workflow["jobs"]["validate-community-images"]
+        self.assertEqual(release.SOURCE_COMMIT, "68190613bf7b7192811bc7ff896c90c4484d3651")
+        self.assertNotIn("6595b4a30773d18c3f689497d2b9f393d7dd8ad7", workflow_text)
         self.assertEqual(release_job["strategy"]["matrix"]["component"],
                          ["control-plane", "dashboard", "agent", "agent-relay", "operator"])
         self.assertIn(release.SOURCE_COMMIT, workflow_text)
