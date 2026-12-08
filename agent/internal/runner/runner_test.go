@@ -189,6 +189,60 @@ func TestReplacementRegistrationRunsRecoveryBeforeEnrollment(t *testing.T) {
 	}
 }
 
+func TestReplacementRegistrationRecoveryRunsWithMaintenanceDisabled(t *testing.T) {
+	const registrationID = "b597ba54-6730-4ca4-add3-5ab7374fb1ed"
+	const managedClusterID = "a9fa8677-6480-4581-8cde-949b6577eb5c"
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovery := &recoverableOperations{}
+	var enrollmentCalls atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.URL.Path == "/v1/agent/enroll" {
+			enrollmentCalls.Add(1)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if !protocol.Verify(r, public, body, time.Now()) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/v1/agent/identity":
+			if !recovery.recovered.Load() {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(protocol.Identity{ClusterID: registrationID, RegistrationID: registrationID, ManagedClusterID: managedClusterID, KeyID: protocol.KeyID(public), ExpiresAt: time.Now().Add(48 * time.Hour)})
+		case "/v1/agent/report":
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	remote, err := client.New(server.URL, registrationID, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote.HTTP = server.Client()
+	durable := state.FileStore{Path: filepath.Join(t.TempDir(), "identity.json")}
+	stateValue := state.State{ClusterID: registrationID, ClusterUID: "kube-system-uid", PrivateKey: private}
+	if err = durable.Save(context.Background(), &stateValue); err != nil {
+		t.Fatal(err)
+	}
+	worker := Runner{Client: remote, Store: durable, Collector: collector{}, Recovery: recovery, EnrollmentToken: "must-not-be-used", Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))}
+	if err = worker.Step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := durable.Load(context.Background())
+	if err != nil || saved.ManagedClusterID != managedClusterID || recovery.recoveries.Load() != 1 || recovery.syncs.Load() != 0 || enrollmentCalls.Load() != 0 {
+		t.Fatalf("recovery must be available without enabling maintenance: state=%+v recoveries=%d maintenanceSyncs=%d enrollments=%d err=%v", saved, recovery.recoveries.Load(), recovery.syncs.Load(), enrollmentCalls.Load(), err)
+	}
+}
+
 func TestLostEnrollmentResponseRecoversPersistedKey(t *testing.T) {
 	var public ed25519.PublicKey
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

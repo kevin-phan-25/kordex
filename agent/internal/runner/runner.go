@@ -30,6 +30,7 @@ type CycleObserver interface {
 }
 type Runner struct {
 	Operations      OperationBridge
+	Recovery        RegistrationRecoveryBridge
 	Logs            OperationBridge
 	Observer        CycleObserver
 	Client          *client.Client
@@ -108,7 +109,11 @@ func (r *Runner) Step(ctx context.Context) error {
 	identity, err := r.Client.Identity(ctx, private)
 	recoveryAttempted := false
 	if unauthorized(err) {
-		if recovery, ok := r.Operations.(RegistrationRecoveryBridge); ok {
+		recovery := r.Recovery
+		if recovery == nil {
+			recovery, _ = r.Operations.(RegistrationRecoveryBridge)
+		}
+		if recovery != nil {
 			attempted, recoveryErr := recovery.RecoverRegistration(ctx, private)
 			if recoveryErr != nil {
 				return fmt.Errorf("registration recovery: %w", recoveryErr)
