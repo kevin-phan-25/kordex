@@ -1,4 +1,4 @@
-# Kordex Community v0.7.0-rc.2
+# Kordex Community v0.7.0-rc.3
 
 **Upgrade infrastructure. Not your risk.**
 
@@ -19,6 +19,21 @@ The verified candidate manifest binds each component digest to its source and
 security evidence. Artifacts remain unpublished until security and runtime
 acceptance is complete and the owner approves publication.
 
+## RC3 candidate changes
+
+RC3 adds a source-free Linux/amd64 key-generation utility to the private
+installer bundle and a digest-pinned, one-shot bootstrap Job for creating the
+first organization and its initial OIDC administrator. Bootstrap requires an
+explicit empty-database confirmation, commits organization and membership
+records atomically, records both in the audit chain, and refuses to run after
+an organization exists. It has no HTTP listener and does not enable the
+development bootstrap bearer.
+
+These changes address the RC2 first-login blocker found during private
+installation. They still require exact-RC3 clean-install and onboarding
+acceptance. No release qualification is inferred from implementation or a
+database integration test alone.
+
 ## Qualification limits
 
 This release candidate is not formal M3 production qualification. It does not
@@ -27,9 +42,10 @@ or production readiness for every distribution or provider. Host package,
 reboot, and provider upgrade paths remain opt-in and unqualified. Use a
 disposable or non-production environment for evaluation.
 
-Kubernetes Events are a best-effort observation. The current private candidate
-showed partial Events collection during runtime acceptance, so Events are not
-claimed as release-verified until the replacement candidate is tested end to
-end. Hard `DoNotSchedule` topology-spread workloads are conservatively blocked
-before worker maintenance; see the compatibility guide. This guard is in the
-replacement source and still requires exact-artifact runtime acceptance.
+Kubernetes Events are a best-effort observation. The preceding private
+candidate delivered a generated 251-event batch through pagination with fresh
+observations; the configured collector limit means larger batches can be
+partial. Recheck this behavior against the exact RC3 artifact set before
+release. Hard `DoNotSchedule` topology-spread workloads are conservatively
+blocked before worker maintenance; confirm the guard against the exact RC3
+artifact set as well.

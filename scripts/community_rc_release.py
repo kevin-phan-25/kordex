@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Validate and assemble the fixed Community v0.7.0-rc.2 release artifacts."""
+"""Validate and assemble the fixed Community v0.7.0-rc.3 release artifacts."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -13,8 +14,8 @@ import subprocess
 import sys
 import tarfile
 
-RELEASE_TAG = "v0.7.0-rc.2"
-SOURCE_COMMIT = "5c97b30c6c4130bc6e6f56ccb39a365a2494ee87"
+RELEASE_TAG = "v0.7.0-rc.3"
+SOURCE_COMMIT = "a3c4d9c72a31183541b9247152ab8c76d2097993"
 SOURCE_REF = f"commit:{SOURCE_COMMIT}"
 COMPONENTS = ("control-plane", "dashboard", "agent", "agent-relay", "operator")
 ARCHITECTURE = "linux/amd64"
@@ -28,9 +29,9 @@ class ReleaseError(ValueError):
 
 def validate_release(tag: str, source_commit: str) -> None:
     if tag != RELEASE_TAG or not re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.(0|[1-9][0-9]*)", tag):
-        raise ReleaseError("only the approved SemVer release-candidate tag v0.7.0-rc.2 is accepted")
+        raise ReleaseError("only the approved SemVer release-candidate tag v0.7.0-rc.3 is accepted")
     if source_commit != SOURCE_COMMIT:
-        raise ReleaseError("release source commit does not match the pinned Community RC2 revision")
+        raise ReleaseError("release source commit does not match the pinned Community RC3 revision")
 
 
 def _read_json(path: Path) -> dict:
@@ -459,6 +460,19 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
     if release_notes.is_symlink() or not release_notes.is_file():
         raise ReleaseError("Community release notes are missing")
     shutil.copyfile(release_notes, output_dir / "RELEASE_NOTES.md")
+    tools_dir = output_dir / "tools"
+    tools_dir.mkdir()
+    keygen_source = source_root / "api"
+    if keygen_source.is_symlink() or not (keygen_source / "go.mod").is_file():
+        raise ReleaseError("Community key-generation source is missing from the pinned product source")
+    keygen_target = tools_dir / "kordex-keygen"
+    build_env = os.environ.copy()
+    build_env.update({"CGO_ENABLED": "0", "GOOS": "linux", "GOARCH": "amd64", "GOWORK": "off"})
+    build = subprocess.run(["go", "build", "-trimpath", "-o", str(keygen_target), "./cmd/kordex-keygen"],
+                           cwd=keygen_source, env=build_env, check=False, capture_output=True, text=True)
+    if build.returncode or not keygen_target.is_file():
+        raise ReleaseError(f"could not build the source-pinned Community key generator: {build.stderr.strip()}")
+    keygen_target.chmod(0o755)
     _write_installation(output_dir / "INSTALLATION.md", tag, images)
     shutil.rmtree(helm_source)
 
@@ -477,7 +491,16 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
             "helmCharts": [entry["helmChart"] for entry in images],
             "kustomize": f"installers/kustomize-community-{tag}.tar.gz",
             "hubKustomize": f"installers/kustomize-hub-{tag}.tar.gz",
+            "keyGenerator": "tools/kordex-keygen",
             "instructions": "INSTALLATION.md",
+        },
+        "tools": {
+            "kordex-keygen": {
+                "path": "tools/kordex-keygen",
+                "platform": "linux/amd64",
+                "sourceRevision": source_commit,
+                "sha256": files["tools/kordex-keygen"],
+            }
         },
         "files": files,
     }
@@ -587,7 +610,16 @@ def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, di
     _dump_yaml(production_path, production)
     _dump_yaml(migration_path, migration)
 
-    for overlay in ("self-hosted-production", "self-hosted-migration"):
+    bootstrap_path = hub_destination / "overlays" / "self-hosted-bootstrap" / "kustomization.yaml"
+    bootstrap = _read_yaml(bootstrap_path)
+    bootstrap_images = bootstrap.get("images", [])
+    if len(bootstrap_images) != 1 or "control-plane" not in bootstrap_images[0].get("name", ""):
+        raise ReleaseError("self-hosted bootstrap overlay must contain exactly one control-plane image")
+    bootstrap_images[0].update({"newName": control_plane["image"], "digest": control_plane["digest"]})
+    bootstrap_images[0].pop("newTag", None)
+    _dump_yaml(bootstrap_path, bootstrap)
+
+    for overlay in ("self-hosted-production", "self-hosted-migration", "self-hosted-bootstrap"):
         rendered = subprocess.run(["kubectl", "kustomize", str(hub_destination / "overlays" / overlay)],
                                   check=False, capture_output=True, text=True)
         if rendered.returncode:
@@ -611,6 +643,16 @@ def _write_installation(path: Path, tag: str, images: list[dict]) -> None:
         "a management-hub Kustomize installer, and a managed-cluster agent/operator "
         "installer. PostgreSQL, the OIDC provider, HTTPS gateway, certificates, and "
         "secret management are site-provided prerequisites.", "",
+        "## Generate signing keys", "",
+        "The source-pinned `tools/kordex-keygen` utility is included for Linux/amd64. "
+        "It writes the maintenance key seed in the format expected by the API and its "
+        "matching public operator trust bundle. Generate a distinct key pair for audit "
+        "export signing. Keep both private seed files in your secret manager; distribute "
+        "only the maintenance public `keys.json` to managed-cluster operators.", "",
+        "```sh", "umask 077", "mkdir -p site-secrets",
+        "./tools/kordex-keygen --private-file site-secrets/maintenance.seed --public-file site-secrets/keys.json",
+        "./tools/kordex-keygen --private-file site-secrets/audit.seed --public-file site-secrets/audit-keys.json",
+        "```", "",
         "## Images", "",
     ]
     lines.extend(f"- `{item['component']}`: `{item['reference']}`" for item in images)
@@ -626,12 +668,36 @@ def _write_installation(path: Path, tag: str, images: list[dict]) -> None:
     lines += ["```", "", "## Self-hosted management hub", "", "The full hub manifests and migration Job are in "
               "`hub/` and `installers/kustomize-hub-" + tag + ".tar.gz`. Provision PostgreSQL, OIDC, TLS, "
               "and referenced Kubernetes Secrets first. Follow `docs/kustomize-hub.md`; apply the migration "
-              "overlay and wait for it to complete before applying `self-hosted-production`. These manifests "
+              "overlay and wait for it to complete, then complete the one-time first-organization bootstrap "
+              "before applying `self-hosted-production`. These manifests "
               "pin API, scheduler, migration, and dashboard images to the exact release digests. No database, "
               "identity-provider, TLS private-key, or signing-key payload is included.", "",
               "```sh", "kubectl apply -f hub/overlays/self-hosted-migration/namespace.yaml",
               "kubectl apply -k hub/overlays/self-hosted-migration",
               "kubectl wait -n kordex-management --for=condition=complete job/kordex-migrate --timeout=10m",
+              "set -eu", "umask 077", "bootstrap_input_dir=$(mktemp -d)",
+              "bootstrap_secret_created=0",
+              "cleanup_bootstrap_inputs() {",
+              "  if [ \"$bootstrap_secret_created\" -eq 1 ]; then",
+              "    kubectl delete secret -n kordex-management kordex-first-organization --ignore-not-found >/dev/null 2>&1 || true",
+              "  fi",
+              "  rm -rf \"$bootstrap_input_dir\"",
+              "  unset KORDEX_INITIAL_ORGANIZATION_NAME KORDEX_INITIAL_ADMIN_SUBJECT",
+              "}",
+              "trap cleanup_bootstrap_inputs EXIT", "trap 'exit 129' HUP", "trap 'exit 130' INT", "trap 'exit 143' TERM",
+              "read -r -p 'Initial organization name: ' KORDEX_INITIAL_ORGANIZATION_NAME",
+              "read -r -p 'Exact OIDC subject for the first administrator: ' KORDEX_INITIAL_ADMIN_SUBJECT",
+              "printf '%s' \"$KORDEX_INITIAL_ORGANIZATION_NAME\" > \"$bootstrap_input_dir/organization-name\"",
+              "printf '%s' \"$KORDEX_INITIAL_ADMIN_SUBJECT\" > \"$bootstrap_input_dir/admin-subject\"",
+              'kubectl create secret generic kordex-first-organization -n kordex-management --from-file=organization-name="$bootstrap_input_dir/organization-name" --from-file=admin-subject="$bootstrap_input_dir/admin-subject"',
+              "bootstrap_secret_created=1",
+              "unset KORDEX_INITIAL_ORGANIZATION_NAME KORDEX_INITIAL_ADMIN_SUBJECT",
+              "kubectl apply -k hub/overlays/self-hosted-bootstrap",
+              "kubectl wait -n kordex-management --for=condition=complete job/kordex-first-organization --timeout=5m",
+              "kubectl delete secret -n kordex-management kordex-first-organization",
+              "bootstrap_secret_created=0",
+              "kubectl delete job -n kordex-management kordex-first-organization",
+              "rm -rf \"$bootstrap_input_dir\"", "trap - EXIT HUP INT TERM",
               "kubectl apply -k hub/overlays/self-hosted-production",
               "kubectl rollout status -n kordex-management deployment/kordex-api --timeout=5m",
               "kubectl rollout status -n kordex-management deployment/kordex-scheduler --timeout=5m",

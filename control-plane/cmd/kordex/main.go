@@ -30,7 +30,20 @@ func main() {
 }
 func run(logger *slog.Logger) error {
 	migrate := flag.Bool("migrate", false, "apply migrations and exit")
+	bootstrapOrganization := flag.Bool("bootstrap-first-organization", false, "create the first organization and administrator from the supplied OIDC subject, then exit")
+	bootstrapName := flag.String("bootstrap-organization-name", "", "initial organization name (requires -bootstrap-first-organization)")
+	bootstrapSubject := flag.String("bootstrap-admin-subject", "", "exact OIDC subject for the initial administrator (requires -bootstrap-first-organization)")
+	confirmBootstrap := flag.Bool("confirm-empty-database", false, "confirm one-time first-organization provisioning")
 	flag.Parse()
+	if *bootstrapOrganization {
+		if *migrate || !*confirmBootstrap || *bootstrapName == "" || *bootstrapSubject == "" {
+			return errors.New("first-organization provisioning requires -bootstrap-first-organization, -confirm-empty-database, -bootstrap-organization-name, and -bootstrap-admin-subject; it cannot be combined with -migrate")
+		}
+		return bootstrapFirstOrganization(logger, *bootstrapName, *bootstrapSubject)
+	}
+	if *confirmBootstrap || *bootstrapName != "" || *bootstrapSubject != "" {
+		return errors.New("bootstrap arguments require -bootstrap-first-organization")
+	}
 	cfg, err := config.Load()
 	if err != nil {
 		return err
@@ -92,6 +105,32 @@ func run(logger *slog.Logger) error {
 	server := &http.Server{Addr: cfg.Address, Handler: httpapi.NewWithOptions(db, cfg.AdminToken, cfg.ProductName, logger, options), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
 	metricsServer := &http.Server{Addr: cfg.MetricsAddress, Handler: httpapi.MetricsHandler(server.Handler), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second}
 	return serve(ctx, server, metricsServer, logger, cfg.ProductName)
+}
+
+func bootstrapFirstOrganization(logger *slog.Logger, name, subject string) error {
+	dsn := os.Getenv("DATABASE_URL")
+	if dsn == "" {
+		return errors.New("DATABASE_URL is required for one-time first-organization provisioning")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	db, err := store.Open(ctx, dsn)
+	if err != nil {
+		return errors.New("database connection failed; verify the migration state and database URL")
+	}
+	defer db.Close()
+	if err := db.Ready(ctx); err != nil {
+		return errors.New("database schema is not ready; apply migrations before first-organization provisioning")
+	}
+	org, err := db.BootstrapFirstOrganization(ctx, name, subject)
+	if err != nil {
+		if errors.Is(err, store.ErrBootstrapAlreadyInitialized) {
+			return err
+		}
+		return errors.New("first-organization provisioning failed; no partial organization or membership was committed")
+	}
+	logger.Info("first organization provisioned", "organization_id", org.ID, "initial_administrator_membership", "created")
+	return nil
 }
 
 func cleanupPodLogs(ctx context.Context, db *store.Store, logger *slog.Logger) {

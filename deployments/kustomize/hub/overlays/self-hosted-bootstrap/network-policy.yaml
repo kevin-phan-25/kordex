@@ -1,0 +1,35 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kordex-first-organization-bootstrap-egress
+  namespace: kordex-management
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: kordex
+      app.kubernetes.io/component: bootstrap
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kordex.io/egress-role: postgres
+          podSelector:
+            matchLabels:
+              kordex.io/egress-role: postgres
+      ports:
+        - protocol: TCP
+          port: 5432
