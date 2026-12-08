@@ -156,6 +156,18 @@ def start_operator():
     k('-n', namespace, 'rollout', 'status', 'deployment/smoke-operator', '--timeout=120s')
     wait_for(admission_service_ready)
 
+def print_operator_diagnostics():
+    selector = 'app.kubernetes.io/name=kordex-operator,app.kubernetes.io/instance=smoke'
+    for args in [
+        ['get', 'pods', '-l', selector, '-o', 'wide'],
+        ['describe', 'pods', '-l', selector],
+        ['get', 'events', '--sort-by=.lastTimestamp'],
+        ['logs', '-l', selector, '--all-containers=true', '--tail=100', '--prefix'],
+    ]:
+        result = subprocess.run([kubectl, '-n', namespace, *args], text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
+        print('\n$ kubectl -n '+namespace+' '+' '.join(args)+'\n'+result.stdout[-12000:])
+
 with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
     directory = Path(directory)
     try:
@@ -457,6 +469,7 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
             log.flush()
             log.seek(0)
             print('\n'.join(log.read().splitlines()[-12:]))
+        print_operator_diagnostics()
         raise
     finally:
         projection_stop.set()
