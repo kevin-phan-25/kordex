@@ -9,10 +9,12 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
 from scripts import community_rc_release as release
+from scripts import build_community_local_candidate as local_candidate
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -108,8 +110,11 @@ class CommunityReleaseContractTests(unittest.TestCase):
         self.assertEqual(len(set(release.COMPONENTS)), 5)
 
     def test_exact_semver_rc_tag_and_source_commit(self) -> None:
-        release.validate_release("v0.7.0-rc.8", release.SOURCE_COMMIT)
+        release.validate_release("v0.7.0-rc.8", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.8"])
+        release.validate_release("v0.7.0-rc.9", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.9"])
         for tag, sha in (("v0.7.0", release.SOURCE_COMMIT),
+                         ("v0.7.0-rc.8", release.SOURCE_COMMIT),
+                         ("v0.7.0-rc.9", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.8"]),
                          ("v0.7.0-rc.1", "cc131ab1b7a368457a3f328ba9675e29842e9722"),
                          (release.RELEASE_TAG, "0" * 40)):
             with self.subTest(tag=tag, sha=sha), self.assertRaises(release.ReleaseError):
@@ -191,6 +196,13 @@ class CommunityReleaseContractTests(unittest.TestCase):
                 self.assertTrue(archive_path.is_file())
                 self.assertEqual(hashlib.sha256(archive_path.read_bytes()).hexdigest(),
                                  component["candidateArchiveSha256"])
+                proof_dir = output / component["candidateEvidence"].removesuffix("/candidate.json")
+                self.assertTrue((proof_dir / "cosign-bundle.json").is_file())
+                self.assertTrue((proof_dir / "provenance.bundle.jsonl").is_file())
+                self.assertTrue((proof_dir / f"{component['component']}.cdx.json").is_file())
+            installation = (output / "INSTALLATION.md").read_text()
+            self.assertIn("this candidate has no GitHub OIDC attestation", installation)
+            self.assertNotIn("GitHub provenance against its exact digest", installation)
             for line in (output / "SHA256SUMS").read_text().splitlines():
                 digest, relative = line.split("  ", 1)
                 self.assertEqual(hashlib.sha256((output / relative).read_bytes()).hexdigest(), digest)
@@ -371,7 +383,8 @@ class CommunityReleaseContractTests(unittest.TestCase):
                                 "--set", "clientMappings[0].enabled=true",
                                 "--set", "networkPolicy.allowedCIDRs[0]=10.0.0.0/8"],
                 "operator": ["--set", "clusterID=test-cluster",
-                             "--set", "hubPublicKeysConfigMap=kordex-hub-public-keys"],
+                             "--set", "hubPublicKeysConfigMap=kordex-hub-public-keys",
+                             "--set-string", "registrationRecoveryAdmission.caBundle=render-test-ca"],
             }
             for item in manifest["components"]:
                 chart_path = output / item["helmChart"]
@@ -546,25 +559,28 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(self.workflow["jobs"]["publication-approval"]["environment"]["name"],
                          "community-release-publication")
 
-    def test_private_installer_pins_go_for_source_matched_keygen(self) -> None:
-        steps = self.workflow["jobs"]["assemble-private-community-installer"]["steps"]
-        setup = next(step for step in steps if step.get("uses", "").startswith("actions/setup-go@"))
-        self.assertEqual(
-            setup["uses"],
-            "actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff",
-        )
-        self.assertEqual(setup["with"]["go-version"], "1.26.11")
-        self.assertEqual(setup["with"]["cache"], "false")
-        self.assertIn("publication-approval", self.workflow["jobs"]["publish-validated-images"]["needs"])
+    def test_public_workflow_requires_two_explicit_gates_before_candidate_upload(self) -> None:
+        jobs = self.workflow["jobs"]
+        exposure = jobs["candidate-artifact-exposure-approval"]
+        self.assertEqual(exposure["needs"], ["preflight"])
+        self.assertEqual(exposure["environment"]["name"], "community-release-publication")
+        validator = jobs["validate-community-images"]
+        self.assertEqual(validator["needs"], ["preflight", "candidate-artifact-exposure-approval"])
+        self.assertNotIn("assemble-private-community-installer", jobs)
+        self.assertIn("publication-approval", jobs["publish-validated-images"]["needs"])
+        self.assertIn("Stage candidate archive for explicitly approved public release",
+                      WORKFLOW_PATH.read_text())
 
     def test_release_commit_component_set_arch_and_no_m3_images(self) -> None:
         workflow_text = WORKFLOW_PATH.read_text()
         release_job = self.workflow["jobs"]["validate-community-images"]
-        self.assertEqual(release.SOURCE_COMMIT, "1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4")
+        self.assertEqual(release.SOURCE_COMMIT, "b9e5da2f3baaba972ad0acf10bca7fedd775d97f")
         self.assertNotIn("6595b4a30773d18c3f689497d2b9f393d7dd8ad7", workflow_text)
+        self.assertIn("inputs.release_tag == 'v0.7.0-rc.8'", workflow_text)
+        self.assertNotIn("v0.7.0-rc.9", workflow_text)
         self.assertEqual(release_job["strategy"]["matrix"]["component"],
                          ["control-plane", "dashboard", "agent", "agent-relay", "operator"])
-        self.assertIn(release.SOURCE_COMMIT, workflow_text)
+        self.assertIn("1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4", workflow_text)
         self.assertIn("platforms: linux/amd64", workflow_text)
         for forbidden in ("ansible-ee", "postgres", "trust-state", "replay-registry"):
             self.assertNotIn(forbidden, release_job["strategy"]["matrix"]["component"])
@@ -572,6 +588,7 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
     def test_all_candidates_are_validated_before_registry_publication(self) -> None:
         workflow_text = WORKFLOW_PATH.read_text()
         jobs = self.workflow["jobs"]
+        exposure = jobs["candidate-artifact-exposure-approval"]
         validator = jobs["validate-community-images"]
         self.assertNotIn("packages", validator["permissions"])
         self.assertNotIn("docker/login-action", yaml.safe_dump(validator))
@@ -605,6 +622,8 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
 
         self.assertEqual(jobs["verify-five-candidates"]["needs"],
                          ["preflight", "validate-community-images"])
+        self.assertIn("inputs.publish_images == true", jobs["verify-five-candidates"]["if"])
+        self.assertIn("inputs.confirm_public_visibility == true", jobs["verify-five-candidates"]["if"])
         self.assertEqual(jobs["publication-approval"]["needs"], ["verify-five-candidates"])
         self.assertEqual(set(jobs["publish-validated-images"]["needs"]),
                          {"verify-five-candidates", "publication-approval"})
@@ -615,28 +634,83 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("Attest final source-to-registry-digest binding", workflow_text)
         self.assertIn("needs: [publish-validated-images]", workflow_text)
         self.assertIn("assemble-community-installer", workflow_text)
+        for upload_job_name, upload_job in jobs.items():
+            for step in upload_job.get("steps", []):
+                if step.get("uses", "").startswith("actions/upload-artifact@"):
+                    job_if = upload_job.get("if", "")
+                    gated_by_environment = (
+                        "candidate-artifact-exposure-approval" in upload_job.get("needs", [])
+                        and "inputs.publish_images == true" in exposure["if"]
+                        and "inputs.confirm_public_visibility == true" in exposure["if"]
+                    )
+                    gated_by_explicit_condition = (
+                        "inputs.publish_images == true" in job_if
+                        and "inputs.confirm_public_visibility == true" in job_if
+                    )
+                    self.assertTrue(gated_by_environment or gated_by_explicit_condition,
+                                    f"{upload_job_name} uploads without explicit public publication approval")
 
-    def test_private_candidate_installer_is_built_before_public_promotion(self) -> None:
+    def test_public_release_installer_is_built_only_after_public_image_promotion(self) -> None:
         jobs = self.workflow["jobs"]
-        private_installer = jobs["assemble-private-community-installer"]
-        self.assertEqual(private_installer["needs"], ["verify-five-candidates"])
-        self.assertEqual(private_installer["permissions"], {"contents": "read", "actions": "read"})
-        self.assertNotIn("if", private_installer)
-        private_yaml = yaml.safe_dump(private_installer)
-        self.assertNotIn("packages:", private_yaml)
-        self.assertNotIn("id-token:", private_yaml)
-        self.assertNotIn("publish_images", private_yaml)
-        self.assertNotIn("confirm_public_visibility", private_yaml)
-        self.assertIn("package-candidate", private_yaml)
-        self.assertIn("kordex-community-private-installer-", private_yaml)
-        upload_step = next(step for step in private_installer["steps"]
-                           if step.get("uses", "").startswith("actions/upload-artifact@"))
-        self.assertEqual(upload_step["with"]["retention-days"], "90")
-
         public_installer = jobs["assemble-community-installer"]
         self.assertEqual(public_installer["needs"], ["publish-validated-images"])
+        self.assertIn("inputs.publish_images == true", public_installer["if"])
+        self.assertIn("inputs.confirm_public_visibility == true", public_installer["if"])
         self.assertEqual(jobs["publish-validated-images"]["needs"],
                          ["verify-five-candidates", "publication-approval"])
+
+
+class LocalCommunityCandidateTests(unittest.TestCase):
+    def test_build_path_prepends_the_verified_private_tool_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}):
+            tools = Path(temp) / "tools"
+            local_candidate.configure_tool_path(tools)
+            self.assertEqual(os.environ["PATH"].split(os.pathsep)[0], str(tools.resolve()))
+            self.assertEqual(os.environ["PATH"].split(os.pathsep)[1:], ["/usr/bin", "/bin"])
+
+    def test_local_build_provenance_names_local_buildah_and_exact_materials(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            archive = Path(temp) / "image.oci.tar"
+            archive.write_bytes(b"private fixture archive")
+            digest = "sha256:" + "a" * 64
+            statement = local_candidate.make_provenance(
+                "agent", release.SOURCE_COMMIT, archive, digest,
+                ["docker.io/library/golang@sha256:" + "b" * 64],
+                {"builderIdentity": "local://qualification-host/kordex-community-qualification",
+                 "environmentSha256": "c" * 64, "toolLockSha256": "d" * 64,
+                 "toolVersions": {"buildah": "1.45.2"}},
+                "2026-12-08T00:00:00Z", "2026-12-08T00:01:00Z",
+            )
+            self.assertEqual(statement["predicateType"], "https://slsa.dev/provenance/v1")
+            self.assertEqual(statement["predicate"]["buildDefinition"]["buildType"],
+                             "https://kordex.dev/buildtypes/local-buildah/v1")
+            resolved = statement["predicate"]["buildDefinition"]["resolvedDependencies"]
+            self.assertEqual(resolved[0]["digest"]["gitCommit"], release.SOURCE_COMMIT)
+            self.assertEqual(resolved[1]["digest"]["sha256"], "b" * 64)
+            internal = statement["predicate"]["buildDefinition"]["internalParameters"]
+            self.assertEqual(internal["builderEnvironmentSha256"], "c" * 64)
+            self.assertEqual(internal["toolLockSha256"], "d" * 64)
+            self.assertEqual(internal["toolVersions"], {"buildah": "1.45.2"})
+            run_details = statement["predicate"]["runDetails"]
+            self.assertEqual(run_details["builder"]["id"],
+                             "local://qualification-host/kordex-community-qualification")
+
+    def test_private_candidate_path_refuses_repository_and_external_output(self) -> None:
+        private_root = Path.home() / ".local/state/kordex/private-candidates"
+        for path in (ROOT, Path("/tmp/kordex-candidate"), private_root / "../candidate-escape"):
+            with self.subTest(path=path), self.assertRaisesRegex(local_candidate.CandidateError, "owner-only"):
+                local_candidate.check_private_output(path)
+
+    def test_public_actions_workflow_does_not_run_uploads_without_environment_approval(self) -> None:
+        workflow = yaml.load(WORKFLOW_PATH.read_text(), Loader=yaml.BaseLoader)
+        jobs = workflow["jobs"]
+        self.assertEqual(jobs["validate-community-images"]["needs"],
+                         ["preflight", "candidate-artifact-exposure-approval"])
+        approval = jobs["candidate-artifact-exposure-approval"]
+        self.assertIn("inputs.publish_images == true", approval["if"])
+        self.assertIn("inputs.confirm_public_visibility == true", approval["if"])
+        self.assertNotIn("assemble-private-community-installer", jobs)
+        self.assertNotIn("v0.7.0-rc.9", WORKFLOW_PATH.read_text())
 
 
 if __name__ == "__main__":

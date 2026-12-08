@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate and assemble the fixed Community v0.7.0-rc.8 release artifacts."""
+"""Validate and assemble pinned Community release and local-candidate artifacts."""
 
 from __future__ import annotations
 
@@ -14,9 +14,13 @@ import subprocess
 import sys
 import tarfile
 
-RELEASE_TAG = "v0.7.0-rc.8"
-SOURCE_COMMIT = "1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4"
+RELEASE_TAG = "v0.7.0-rc.9"
+SOURCE_COMMIT = "b9e5da2f3baaba972ad0acf10bca7fedd775d97f"
 SOURCE_REF = f"commit:{SOURCE_COMMIT}"
+RELEASE_SOURCE_COMMITS = {
+    "v0.7.0-rc.8": "1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4",
+    "v0.7.0-rc.9": "b9e5da2f3baaba972ad0acf10bca7fedd775d97f",
+}
 COMPONENTS = ("control-plane", "dashboard", "agent", "agent-relay", "operator")
 ARCHITECTURE = "linux/amd64"
 IMAGE_PREFIX = "ghcr.io/kevin-phan-25/kordex-"
@@ -28,10 +32,17 @@ class ReleaseError(ValueError):
 
 
 def validate_release(tag: str, source_commit: str) -> None:
-    if tag != RELEASE_TAG or not re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.(0|[1-9][0-9]*)", tag):
-        raise ReleaseError("only the approved SemVer release-candidate tag v0.7.0-rc.8 is accepted")
-    if source_commit != SOURCE_COMMIT:
-        raise ReleaseError("release source commit does not match the pinned Community RC7 revision")
+    if (tag not in RELEASE_SOURCE_COMMITS
+            or not re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.(0|[1-9][0-9]*)", tag)):
+        raise ReleaseError("release tag is not an explicitly pinned Community release candidate")
+    if source_commit != RELEASE_SOURCE_COMMITS[tag]:
+        raise ReleaseError("release source commit does not match the pinned Community candidate")
+
+
+def source_ref(source_commit: str) -> str:
+    if source_commit not in RELEASE_SOURCE_COMMITS.values():
+        raise ReleaseError("source revision is not an explicitly pinned Community candidate")
+    return f"commit:{source_commit}"
 
 
 def _read_json(path: Path) -> dict:
@@ -60,7 +71,7 @@ def collect_evidence(evidence_dir: Path, tag: str, source_commit: str) -> dict[s
         expected_image = IMAGE_PREFIX + name
         digest = row.get("digest")
         if (row.get("releaseTag") != tag or row.get("sourceCommit") != source_commit
-                or row.get("sourceRef") != SOURCE_REF or row.get("platform") != ARCHITECTURE
+                or row.get("sourceRef") != source_ref(source_commit) or row.get("platform") != ARCHITECTURE
                 or row.get("image") != expected_image or not isinstance(digest, str)
                 or not DIGEST_RE.fullmatch(digest)
                 or row.get("imageReference") != f"{expected_image}@{digest}"):
@@ -100,6 +111,7 @@ def collect_candidate_evidence(evidence_dir: Path, tag: str, source_commit: str)
             **row,
             "_sbomPath": path.parent / f"{component}.cdx.json",
             "_archivePath": path.parent / "image.oci.tar",
+            "_evidenceDir": path.parent,
         }
     if set(result) != set(COMPONENTS):
         raise ReleaseError("private installer candidate set is incomplete")
@@ -243,7 +255,7 @@ def write_source_statement(component: str, tag: str, source_commit: str, image: 
         "releaseTag": tag,
         "sourceRepository": "https://github.com/kevin-phan-25/kordex",
         "sourceCommit": source_commit,
-        "sourceRef": SOURCE_REF,
+        "sourceRef": source_ref(source_commit),
         "component": component,
         "image": image,
         "imageDigest": digest,
@@ -269,7 +281,7 @@ def verify_digest_statement(path: Path, image: str, digest: str, source_commit: 
             or not DIGEST_RE.fullmatch(str(statement.get("candidateArchiveManifestDigest", "")))
             or statement.get("sourceCommit") != source_commit
             or statement.get("releaseTag") != tag or statement.get("platform") != ARCHITECTURE
-            or statement.get("sourceRef") != SOURCE_REF
+            or statement.get("sourceRef") != source_ref(source_commit)
             or not re.fullmatch(r"[a-f0-9]{64}", str(statement.get("dockerfileSha256", "")))
             or not re.fullmatch(r"[a-f0-9]{64}", str(statement.get("ociArchiveSha256", "")))):
         raise ReleaseError("signed source statement does not bind the pinned source and candidate digest")
@@ -293,7 +305,7 @@ def write_candidate_evidence(component: str, tag: str, source_commit: str, image
         raise ReleaseError("candidate SBOM is not CycloneDX")
     row = {
         "component": component, "releaseTag": tag, "sourceCommit": source_commit,
-        "sourceRef": SOURCE_REF, "platform": ARCHITECTURE, "image": image,
+        "sourceRef": source_ref(source_commit), "platform": ARCHITECTURE, "image": image,
         "digest": digest, "imageReference": f"{image}@{digest}",
         "sbomFile": f"{component}.cdx.json", "sbomSha256": _hash(sbom_path),
         "scanSha256": _hash(scan_path), "scanPassed": True,
@@ -308,7 +320,7 @@ def verify_candidate(path: Path, component: str, tag: str, source_commit: str, i
     validate_release(tag, source_commit)
     if (component not in COMPONENTS or row.get("component") != component
             or row.get("releaseTag") != tag or row.get("sourceCommit") != source_commit
-            or row.get("sourceRef") != SOURCE_REF or row.get("platform") != ARCHITECTURE
+            or row.get("sourceRef") != source_ref(source_commit) or row.get("platform") != ARCHITECTURE
             or row.get("image") != image or not DIGEST_RE.fullmatch(str(row.get("digest", "")))
             or row.get("imageReference") != f"{image}@{row.get('digest')}"
             or row.get("scanPassed") is not True or row.get("signatureVerified") is not True
@@ -356,7 +368,7 @@ def write_evidence(component: str, tag: str, source_commit: str, image: str, dig
         "component": component,
         "releaseTag": tag,
         "sourceCommit": source_commit,
-        "sourceRef": SOURCE_REF,
+        "sourceRef": source_ref(source_commit),
         "platform": ARCHITECTURE,
         "image": image,
         "digest": digest,
@@ -447,6 +459,19 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
             shutil.copyfile(row["_archivePath"], archive_target)
             image_record["candidateArchive"] = f"candidate-images/{archive_name}"
             image_record["candidateArchiveSha256"] = _hash(archive_target)
+            proof_dir = candidate_images_dir / "evidence" / name
+            proof_dir.mkdir(parents=True)
+            for proof_name in ("candidate.json", f"{name}.cdx.json", "trivy.json", "source-statement.json",
+                               "digest.txt", "cosign-bundle.json", "provenance.bundle.jsonl",
+                               "sbom-attestation.bundle.jsonl", "source-attestation.bundle.jsonl",
+                               "provenance.intoto.json"):
+                proof_source = row["_evidenceDir"] / proof_name
+                if proof_source.is_file() and not proof_source.is_symlink():
+                    shutil.copyfile(proof_source, proof_dir / proof_name)
+            image_record["candidateEvidence"] = f"candidate-images/evidence/{name}/candidate.json"
+            for field in ("builderIdentity", "builderMethod", "signingKeyPublicSha256"):
+                if field in row:
+                    image_record[field] = row[field]
         images.append(image_record)
 
     _build_kustomize(source_root, output_dir, evidence, tag)
@@ -488,7 +513,7 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
         diagnostics = "\n".join(part.strip() for part in (build.stderr, build.stdout) if part.strip())
         raise ReleaseError(f"could not build the source-pinned Community key generator: {diagnostics[-4000:]}")
     keygen_target.chmod(0o755)
-    _write_installation(output_dir / "INSTALLATION.md", tag, images)
+    _write_installation(output_dir / "INSTALLATION.md", tag, source_commit, images, candidate=candidate)
     shutil.rmtree(helm_source)
 
     files = {}
@@ -679,9 +704,9 @@ def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, di
         archive_file.add(hub_destination, arcname="hub", recursive=True)
 
 
-def _write_installation(path: Path, tag: str, images: list[dict]) -> None:
+def _write_installation(path: Path, tag: str, source_commit: str, images: list[dict], *, candidate: bool) -> None:
     lines = [
-        f"# Kordex Community {tag}", "", f"Source revision: `{SOURCE_COMMIT}`", "",
+        f"# Kordex Community {tag}", "", f"Source revision: `{source_commit}`", "",
         "This archive contains five Linux/amd64 images, digest-pinned Helm charts, "
         "a management-hub Kustomize installer, and a managed-cluster agent/operator "
         "installer. PostgreSQL, the OIDC provider, HTTPS gateway, certificates, and "
@@ -758,9 +783,13 @@ def _write_installation(path: Path, tag: str, images: list[dict]) -> None:
               "kubectl apply -f components/agent/identity.yaml",
               "python3 tools/seed_agent_identity_secret.py --context \"$(kubectl config current-context)\" --namespace kordex-system --name kordex-agent-identity",
               "kubectl apply -f rendered.yaml",
-              "```", "", "Verify the release files with `sha256sum -c SHA256SUMS`. Verify each image's "
-              "Cosign signature and GitHub provenance against its exact digest in `release-manifest.json`; follow "
-              "the published verification commands in the Kordex Community release supply-chain documentation.", ""]
+              "```", "", "Verify the release files with `sha256sum -c SHA256SUMS`. Verify each image's " +
+              ("Cosign signature and GitHub provenance against its exact digest in `release-manifest.json`; follow "
+               "the published verification commands in the Kordex Community release supply-chain documentation."
+               if not candidate else
+               "local Cosign signatures and signed in-toto provenance against the exact digests in "
+               "`release-manifest.json`. The manifest identifies the local builder and its public verification "
+               "key; this candidate has no GitHub OIDC attestation."), ""]
     path.write_text("\n".join(lines), encoding="utf-8")
 
 
