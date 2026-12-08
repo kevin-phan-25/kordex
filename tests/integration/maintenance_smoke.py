@@ -302,18 +302,26 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         service_account_config(agent_config, 'smoke-agent')
 
         def agent_can(action, resource, resource_name=None):
-            args = [kubectl, '--kubeconfig', str(agent_config), 'auth', 'can-i', action, resource]
+            resource_kind, separator, api_group = resource.partition('.')
+            attributes = {'namespace': namespace, 'verb': action, 'resource': resource_kind}
+            if separator:
+                attributes['group'] = api_group
             if resource_name:
-                args += ['--resource-name='+resource_name]
-            args += ['-n', namespace]
+                attributes['name'] = resource_name
+            review = {'apiVersion': 'authorization.k8s.io/v1',
+                      'kind': 'SelfSubjectAccessReview',
+                      'spec': {'resourceAttributes': attributes}}
+            args = [kubectl, '--kubeconfig', str(agent_config), 'create',
+                    '--raw=/apis/authorization.k8s.io/v1/selfsubjectaccessreviews', '-f', '-']
             result = subprocess.run(args, text=True, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, check=False)
-            if result.returncode not in (0, 1):
+                stderr=subprocess.STDOUT, input=json.dumps(review), check=False)
+            if result.returncode != 0:
                 raise RuntimeError('agent authorization query failed: '+result.stdout[-1000:])
-            answer = result.stdout.strip().lower()
-            if answer not in ('yes', 'no'):
-                raise RuntimeError('agent authorization query returned unexpected output: '+result.stdout[-1000:])
-            return answer == 'yes'
+            try:
+                response = json.loads(result.stdout)
+            except json.JSONDecodeError as error:
+                raise RuntimeError('agent authorization query returned invalid JSON: '+result.stdout[-1000:]) from error
+            return response.get('status', {}).get('allowed') is True
 
         for action in ('get', 'list', 'create'):
             if not agent_can(action, 'registrationrecoveries.operations.kordex.local'):
