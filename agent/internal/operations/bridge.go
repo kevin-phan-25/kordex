@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -39,6 +40,10 @@ type Bridge struct {
 }
 
 func (b *Bridge) Sync(ctx context.Context, key ed25519.PrivateKey) error {
+	lease, err := b.connectionLease(ctx)
+	if err != nil {
+		return err
+	}
 	inbox := b.Dynamic.Resource(Resource).Namespace(b.Namespace)
 	input := protocol.OperationSync{Reports: []protocol.OperationReport{}}
 	reported := map[string]int64{}
@@ -91,6 +96,13 @@ func (b *Bridge) Sync(ctx context.Context, key ed25519.PrivateKey) error {
 	}
 	if response.ServerTime.IsZero() || response.ServerTime.Before(started.Add(-5*time.Second)) || response.ServerTime.After(time.Now().Add(5*time.Second)) || len(response.Commands) > 1 || len(response.Controls) > 1 {
 		return fmt.Errorf("invalid maintenance synchronization response")
+	}
+	// Recheck after the network round trip. The connection identity may have
+	// changed while the hub was responding; reject the response before creating
+	// or acknowledging any local operation state.
+	lease, err = b.connectionLease(ctx)
+	if err != nil {
+		return err
 	}
 	for _, command := range response.Commands {
 		var p protocol.MaintenancePermit
@@ -155,13 +167,6 @@ func (b *Bridge) Sync(ctx context.Context, key ed25519.PrivateKey) error {
 			return kubeRequestError("PATCH", "/apis/operations.kordex.local/v1alpha1/namespaces/"+b.Namespace+"/nodemaintenances/"+object.GetName(), err)
 		}
 	}
-	lease, err := b.Kubernetes.CoordinationV1().Leases(b.Namespace).Get(ctx, protocol.ConnectionLease, metav1.GetOptions{})
-	if err != nil {
-		return kubeRequestError("GET", "/apis/coordination.k8s.io/v1/namespaces/"+b.Namespace+"/leases/"+protocol.ConnectionLease, err)
-	}
-	if lease.Spec.HolderIdentity != nil && *lease.Spec.HolderIdentity != "" && *lease.Spec.HolderIdentity != b.Remote.ClusterID {
-		return fmt.Errorf("connection lease belongs to another cluster")
-	}
 	holder := b.Remote.ClusterID
 	renewed := metav1.NewMicroTime(response.ServerTime)
 	duration := int32(protocol.ConnectionTTL.Seconds())
@@ -173,6 +178,17 @@ func (b *Bridge) Sync(ctx context.Context, key ed25519.PrivateKey) error {
 		return kubeRequestError("PUT", "/apis/coordination.k8s.io/v1/namespaces/"+b.Namespace+"/leases/"+protocol.ConnectionLease, err)
 	}
 	return nil
+}
+
+func (b *Bridge) connectionLease(ctx context.Context) (*coordinationv1.Lease, error) {
+	lease, err := b.Kubernetes.CoordinationV1().Leases(b.Namespace).Get(ctx, protocol.ConnectionLease, metav1.GetOptions{})
+	if err != nil {
+		return nil, kubeRequestError("GET", "/apis/coordination.k8s.io/v1/namespaces/"+b.Namespace+"/leases/"+protocol.ConnectionLease, err)
+	}
+	if lease.Spec.HolderIdentity != nil && *lease.Spec.HolderIdentity != "" && *lease.Spec.HolderIdentity != b.Remote.ClusterID {
+		return nil, fmt.Errorf("connection lease belongs to another cluster")
+	}
+	return lease, nil
 }
 
 func (b *Bridge) readPodLog(parent context.Context, request protocol.PodLogRequest) protocol.PodLogResult {
