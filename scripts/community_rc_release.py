@@ -465,13 +465,16 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
     keygen_source = source_root / "api"
     if keygen_source.is_symlink() or not (keygen_source / "go.mod").is_file():
         raise ReleaseError("Community key-generation source is missing from the pinned product source")
-    keygen_target = tools_dir / "kordex-keygen"
+    # The compiler runs with the API module as cwd, so its output path must
+    # not be relative to the packaging process's cwd.
+    keygen_target = (tools_dir / "kordex-keygen").resolve()
     build_env = os.environ.copy()
     build_env.update({"CGO_ENABLED": "0", "GOOS": "linux", "GOARCH": "amd64", "GOWORK": "off"})
     build = subprocess.run(["go", "build", "-trimpath", "-o", str(keygen_target), "./cmd/kordex-keygen"],
                            cwd=keygen_source, env=build_env, check=False, capture_output=True, text=True)
     if build.returncode or not keygen_target.is_file():
-        raise ReleaseError(f"could not build the source-pinned Community key generator: {build.stderr.strip()}")
+        diagnostics = "\n".join(part.strip() for part in (build.stderr, build.stdout) if part.strip())
+        raise ReleaseError(f"could not build the source-pinned Community key generator: {diagnostics[-4000:]}")
     keygen_target.chmod(0o755)
     _write_installation(output_dir / "INSTALLATION.md", tag, images)
     shutil.rmtree(helm_source)

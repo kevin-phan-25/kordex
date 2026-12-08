@@ -148,10 +148,16 @@ class CommunityReleaseContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             temp_path = Path(temp)
             evidence = candidate_evidence_fixture(temp_path)
+            previous_cwd = Path.cwd()
+            try:
+                os.chdir(temp_path)
+                relative_output = Path("private-candidate")
+                manifest = release.build_release_package(SOURCE_ROOT, ROOT, evidence, relative_output,
+                                                         release.RELEASE_TAG, release.SOURCE_COMMIT,
+                                                         candidate=True)
+            finally:
+                os.chdir(previous_cwd)
             output = temp_path / "private-candidate"
-            manifest = release.build_release_package(SOURCE_ROOT, ROOT, evidence, output,
-                                                     release.RELEASE_TAG, release.SOURCE_COMMIT,
-                                                     candidate=True)
             self.assertEqual(manifest["artifactStage"], "private-candidate")
             self.assertEqual(len(manifest["components"]), 5)
             keygen = output / manifest["installers"]["keyGenerator"]
