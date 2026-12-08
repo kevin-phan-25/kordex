@@ -661,6 +661,24 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
 
 
 class LocalCommunityCandidateTests(unittest.TestCase):
+    def test_buildah_archive_is_extracted_to_trivy_oci_layout_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            archive_path = root / "image.oci.tar"
+            with tarfile.open(archive_path, "w") as archive:
+                for name, data in (("oci-layout", b'{"imageLayoutVersion":"1.0.0"}'),
+                                   ("index.json", b'{"schemaVersion":2,"manifests":[]}'),
+                                   ("blobs/sha256/abcd", b"layer")):
+                    item = tarfile.TarInfo(name)
+                    item.size = len(data)
+                    archive.addfile(item, io.BytesIO(data))
+            layout = local_candidate.extract_oci_layout(archive_path, root / "layout")
+            self.assertTrue((layout / "oci-layout").is_file())
+            self.assertTrue((layout / "index.json").is_file())
+            self.assertTrue((layout / "blobs/sha256/abcd").is_file())
+            with self.assertRaisesRegex(local_candidate.CandidateError, "already exists"):
+                local_candidate.extract_oci_layout(archive_path, layout)
+
     def test_build_path_prepends_the_verified_private_tool_directory(self) -> None:
         with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}):
             tools = Path(temp) / "tools"

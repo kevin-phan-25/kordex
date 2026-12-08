@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+from importlib.metadata import version as package_version
 import json
 import os
 from pathlib import Path
@@ -59,6 +60,22 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def extract_oci_layout(archive_path: Path, destination: Path) -> Path:
+    if destination.exists() or destination.is_symlink():
+        raise CandidateError("OCI layout extraction path already exists")
+    destination.mkdir(mode=0o700, parents=True)
+    try:
+        with tarfile.open(archive_path) as archive:
+            archive.extractall(destination, filter="data")
+    except (OSError, tarfile.TarError) as exc:
+        raise CandidateError(f"cannot extract local OCI archive: {exc}") from exc
+    if not ((destination / "index.json").is_file()
+            and (destination / "oci-layout").is_file()
+            and (destination / "blobs/sha256").is_dir()):
+        raise CandidateError("Buildah output is not a complete OCI image layout")
+    return destination
+
+
 def check_private_output(path: Path) -> Path:
     resolved = Path(os.path.abspath(path.expanduser()))
     private_root = Path(os.path.abspath(PRIVATE_ROOT))
@@ -98,16 +115,16 @@ def version_checks(bin_dir: Path) -> dict[str, str]:
         if not match or match.group(1) != expected:
             raise CandidateError(f"{command} version does not match the pinned local candidate tool lock")
         observed[name] = match.group(1)
-    import jsonschema
     import yaml
+    jsonschema_version = package_version("jsonschema")
     if (sys.version_info[:2] != (3, 12) or yaml.__version__ != "6.0.2"
-            or jsonschema.__version__ != "4.23.0"):
+            or jsonschema_version != "4.23.0"):
         raise CandidateError(
             "Python 3.12, PyYAML 6.0.2, and jsonschema 4.23.0 are required by the release tooling"
         )
     observed["python"] = platform.python_version()
     observed["pyyaml"] = yaml.__version__
-    observed["jsonschema"] = jsonschema.__version__
+    observed["jsonschema"] = jsonschema_version
     return observed
 
 
@@ -257,11 +274,12 @@ def build_candidate(args: argparse.Namespace) -> Path:
              "--label", f"org.opencontainers.image.version={args.release_tag}", str(source_tree)], capture=False)
         run([str(buildah), "push", "--format", "oci", image, f"oci-archive:{archive_path}"], capture=False)
         digest = release.oci_archive_digest(archive_path)
+        oci_layout = extract_oci_layout(archive_path, folder / "oci-layout")
         scan = folder / "trivy.json"
         sbom = folder / f"{component}.cdx.json"
-        run([str(trivy), "image", "--input", str(archive_path), "--format", "json", "--output", str(scan),
+        run([str(trivy), "image", "--input", str(oci_layout), "--format", "json", "--output", str(scan),
              "--exit-code", "1", "--severity", "HIGH,CRITICAL", "--pkg-types", "os,library"])
-        run([str(trivy), "image", "--input", str(archive_path), "--format", "cyclonedx", "--output", str(sbom),
+        run([str(trivy), "image", "--input", str(oci_layout), "--format", "cyclonedx", "--output", str(sbom),
              "--exit-code", "0"])
         release.validate_scan(scan, archive_path)
         run([sys.executable, str(source_tree / "scripts/validate_image_sbom.py"), str(sbom)])

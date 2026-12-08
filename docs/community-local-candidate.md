@@ -61,11 +61,14 @@ export PATH="$HOME/.local/state/kordex/private-candidates/tools/bin:$PATH"
   --password-file "$HOME/.local/state/kordex/private-candidates/signing/community-local-candidate.password"
 ```
 
-The build creates five OCI archives locally, derives each digest from its OCI
-manifest, scans the exact archive, validates its CycloneDX SBOM against the
-pinned schema, signs and verifies the image archive and source statement, and
-signs and verifies local in-toto provenance and the SBOM attestation. It then
-assembles the digest-pinned installer, signs `release-manifest.json`, and checks
+The build creates five OCI archives locally and derives each digest from its OCI
+manifest. For scanning, it securely extracts each archive into a private OCI
+layout directory because the pinned Trivy version accepts a layout directory,
+not an archive file. It validates each scan report against the original
+archive's image digest, validates the CycloneDX SBOM against the pinned schema,
+signs and verifies the image archive and source statement, and signs and
+verifies local in-toto provenance and the SBOM attestation. It then assembles
+the digest-pinned installer, signs `release-manifest.json`, and checks
 `SHA256SUMS`. Provenance names Buildah as the builder, records the host/tooling
 environment, exact product commit, pinned base-image materials, and local OCI
 archive method. It explicitly records that the candidate has no GitHub OIDC
