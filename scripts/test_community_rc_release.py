@@ -108,7 +108,7 @@ class CommunityReleaseContractTests(unittest.TestCase):
         self.assertEqual(len(set(release.COMPONENTS)), 5)
 
     def test_exact_semver_rc_tag_and_source_commit(self) -> None:
-        release.validate_release("v0.7.0-rc.2", release.SOURCE_COMMIT)
+        release.validate_release("v0.7.0-rc.3", release.SOURCE_COMMIT)
         for tag, sha in (("v0.7.0", release.SOURCE_COMMIT),
                          ("v0.7.0-rc.1", "cc131ab1b7a368457a3f328ba9675e29842e9722"),
                          (release.RELEASE_TAG, "0" * 40)):
@@ -154,6 +154,20 @@ class CommunityReleaseContractTests(unittest.TestCase):
                                                      candidate=True)
             self.assertEqual(manifest["artifactStage"], "private-candidate")
             self.assertEqual(len(manifest["components"]), 5)
+            keygen = output / manifest["installers"]["keyGenerator"]
+            self.assertTrue(keygen.is_file())
+            self.assertEqual(manifest["tools"]["kordex-keygen"]["sourceRevision"], release.SOURCE_COMMIT)
+            self.assertEqual(manifest["tools"]["kordex-keygen"]["sha256"],
+                             hashlib.sha256(keygen.read_bytes()).hexdigest())
+            with tempfile.TemporaryDirectory() as keydir:
+                private = Path(keydir) / "maintenance.seed"
+                public = Path(keydir) / "keys.json"
+                subprocess.run([str(keygen), "--private-file", str(private), "--public-file", str(public)],
+                               check=True, capture_output=True, text=True)
+                self.assertEqual(private.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(public.stat().st_mode & 0o777, 0o644)
+                trust = json.loads(public.read_text())
+                self.assertEqual(len(trust), 1)
             for component in manifest["components"]:
                 self.assertTrue(component["signatureVerified"])
                 self.assertTrue(component["provenanceVerified"])
@@ -170,7 +184,7 @@ class CommunityReleaseContractTests(unittest.TestCase):
     def test_cosign_verification_rejects_wrong_identity_and_digest(self) -> None:
         image = release.IMAGE_PREFIX + "agent"
         digest = "sha256:" + "a" * 64
-        expected = "https://github.com/kevin-phan-25/kordex/.github/workflows/community-rc-release.yaml@refs/tags/v0.7.0-rc.2"
+        expected = "https://github.com/kevin-phan-25/kordex/.github/workflows/community-rc-release.yaml@refs/tags/v0.7.0-rc.3"
         valid = [{"critical": {"identity": {"docker-reference": image},
                                "image": {"docker-manifest-digest": digest}},
                   "optional": {"Subject": expected,
@@ -411,7 +425,34 @@ class CommunityReleaseContractTests(unittest.TestCase):
             self.assertIn("helm upgrade --install kordex-control-plane", installation)
             self.assertIn("kubectl kustomize overlays/self-managed > rendered.yaml", installation)
             self.assertIn("job/kordex-migrate", installation)
+            self.assertIn("tools/kordex-keygen", installation)
+            self.assertIn("self-hosted-bootstrap", installation)
+            self.assertIn("--from-file=admin-subject=", installation)
+            self.assertNotIn("--from-literal=admin-subject=", installation)
+            release_notes = (output / "RELEASE_NOTES.md").read_text()
+            self.assertIn("v0.7.0-rc.3", release_notes)
+            self.assertIn("They still require exact-RC3 clean-install", release_notes)
             self.assertTrue((output / "docs/kustomize-hub.md").is_file())
+            bootstrap_manifest = output / "hub/overlays/self-hosted-bootstrap/kustomization.yaml"
+            self.assertTrue(bootstrap_manifest.is_file())
+            bootstrap_render = subprocess.run(
+                ["kubectl", "kustomize", str(bootstrap_manifest.parent)],
+                check=True, capture_output=True, text=True,
+            ).stdout
+            self.assertIn(
+                evidence_by_component["control-plane"]["imageReference"],
+                bootstrap_render,
+            )
+            bootstrap_objects = list(yaml.safe_load_all(bootstrap_render))
+            bootstrap_job = next(item for item in bootstrap_objects if item["kind"] == "Job")
+            bootstrap_pod = bootstrap_job["spec"]["template"]["spec"]
+            self.assertFalse(bootstrap_pod["automountServiceAccountToken"])
+            self.assertEqual(bootstrap_pod["restartPolicy"], "Never")
+            self.assertIn("-bootstrap-first-organization", bootstrap_pod["containers"][0]["args"])
+            self.assertFalse(any(item["kind"] == "Service" for item in bootstrap_objects))
+            bootstrap_policy = next(item for item in bootstrap_objects if item["kind"] == "NetworkPolicy")
+            self.assertEqual(bootstrap_policy["spec"]["policyTypes"], ["Egress"])
+            self.assertEqual(len(bootstrap_policy["spec"]["egress"]), 2)
             self.assertFalse((output / ".helm-source").exists())
             for line in sums:
                 digest, relative = line.split("  ", 1)
@@ -430,12 +471,22 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(inputs["confirm_public_visibility"]["default"], "false")
         self.assertEqual(self.workflow["jobs"]["publication-approval"]["environment"]["name"],
                          "community-release-publication")
+
+    def test_private_installer_pins_go_for_source_matched_keygen(self) -> None:
+        steps = self.workflow["jobs"]["assemble-private-community-installer"]["steps"]
+        setup = next(step for step in steps if step.get("uses", "").startswith("actions/setup-go@"))
+        self.assertEqual(
+            setup["uses"],
+            "actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff",
+        )
+        self.assertEqual(setup["with"]["go-version"], "1.26.11")
+        self.assertEqual(setup["with"]["cache"], "false")
         self.assertIn("publication-approval", self.workflow["jobs"]["publish-validated-images"]["needs"])
 
     def test_release_commit_component_set_arch_and_no_m3_images(self) -> None:
         workflow_text = WORKFLOW_PATH.read_text()
         release_job = self.workflow["jobs"]["validate-community-images"]
-        self.assertEqual(release.SOURCE_COMMIT, "5c97b30c6c4130bc6e6f56ccb39a365a2494ee87")
+        self.assertEqual(release.SOURCE_COMMIT, "a3c4d9c72a31183541b9247152ab8c76d2097993")
         self.assertNotIn("6595b4a30773d18c3f689497d2b9f393d7dd8ad7", workflow_text)
         self.assertEqual(release_job["strategy"]["matrix"]["component"],
                          ["control-plane", "dashboard", "agent", "agent-relay", "operator"])
