@@ -12,11 +12,17 @@ GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO kordex_runtime;
 REVOKE UPDATE, DELETE, TRUNCATE ON audit_events FROM kordex_runtime;
 GRANT SELECT, INSERT ON audit_events TO kordex_runtime;
 
+-- Audit chain heads may be initialized and advanced by the app, but cannot be
+-- removed or truncated independently of their append-only event history.
+REVOKE DELETE, TRUNCATE, REFERENCES, TRIGGER ON audit_chain_heads FROM kordex_runtime;
+GRANT SELECT, INSERT, UPDATE ON audit_chain_heads TO kordex_runtime;
+
 -- Authenticated access denials use a separate platform-wide hash chain. Runtime
 -- may append and export records but cannot rewrite or remove event rows.
 REVOKE UPDATE, DELETE, TRUNCATE ON security_audit_events FROM kordex_runtime;
 GRANT SELECT, INSERT ON security_audit_events TO kordex_runtime;
 REVOKE INSERT, DELETE, TRUNCATE ON security_audit_chain_head FROM kordex_runtime;
+REVOKE REFERENCES, TRIGGER ON security_audit_chain_head FROM kordex_runtime;
 GRANT SELECT, UPDATE ON security_audit_chain_head TO kordex_runtime;
 
 -- API bearer-token revocations are append-only until their verified expiry.
@@ -26,7 +32,7 @@ GRANT SELECT, INSERT ON oidc_token_revocations TO kordex_runtime;
 GRANT EXECUTE ON FUNCTION purge_expired_oidc_token_revocations() TO kordex_runtime;
 
 -- Readiness checks inspect migration versions; runtime cannot alter migration history.
-REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON schema_migrations FROM kordex_runtime;
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON schema_migrations FROM kordex_runtime;
 GRANT SELECT ON schema_migrations TO kordex_runtime;
 
 -- Ensure future tables and sequences created by the migration owner receive the

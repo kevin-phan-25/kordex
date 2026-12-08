@@ -58,32 +58,28 @@ directory. Do not commit secret values.
    separately distributed public trust keys configured in each cluster.
    After the migration Job completes and before starting the API, grant the
    runtime role access to migrated objects without making it an owner or
-   granting schema-creation rights. The migration role owns the schema objects;
-   set default privileges for objects it creates so later upgrades remain
-   usable. For example, if the database and role names are `kordex`,
-   `kordex_runtime`, and `kordex_migrator`, run this as a PostgreSQL
-   administrator connected to the `kordex` database, substituting the names
-   used by the site's database URLs:
+   granting schema-creation rights. The migration role owns the schema objects.
+   Use the verified grant script included at
+   `tools/postgres-runtime-grants.sql` in the release bundle. It expects the
+   database roles `kordex_runtime` and `kordex_migrator`; configure those exact
+   role names in the runtime and migration database URLs. Run it as a PostgreSQL
+   administrator connected to the target database after the migration Job
+   completes:
 
-   ```sql
-   GRANT CONNECT ON DATABASE kordex TO kordex_runtime;
-   GRANT USAGE ON SCHEMA public TO kordex_runtime;
-   GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO kordex_runtime;
-   GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO kordex_runtime;
-   ALTER DEFAULT PRIVILEGES FOR ROLE kordex_migrator IN SCHEMA public
-     GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO kordex_runtime;
-   ALTER DEFAULT PRIVILEGES FOR ROLE kordex_migrator IN SCHEMA public
-     GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO kordex_runtime;
-   REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER
-     ON TABLE public.schema_migrations FROM kordex_runtime;
-   GRANT SELECT ON TABLE public.schema_migrations TO kordex_runtime;
+   ```sh
+   psql --set ON_ERROR_STOP=1 "$POSTGRES_ADMIN_URL" \
+     --file tools/postgres-runtime-grants.sql
    ```
 
-   Apply the current-object grants after migrations have created the tables.
-   The default privileges apply to future objects created by `kordex_migrator`;
-   they do not let the runtime role create or alter schema objects. Keep the
+   The script grants the API/scheduler required table access while explicitly
+   protecting append-only audit events, audit chain heads, security audit data,
+   token revocations, and migration history. It grants no schema creation or
+   object ownership to the runtime role. Rerun it after each schema migration
+   and before starting or restarting the API and scheduler, so new tables receive
+   the intended grants and protected tables retain their restrictions. Keep the
    migration URL restricted to the migration Job and the runtime URL restricted
-   to the API and scheduler.
+   to the API and scheduler. Do not replace this procedure with broad ad hoc
+   grants such as `GRANT ... ON ALL TABLES`.
 4. Create `kordex-dashboard-identity` in `kordex-management` with key
    `session-secret`, containing at least 32 cryptographically random bytes.
    Keep it stable across dashboard restarts and replicas.
