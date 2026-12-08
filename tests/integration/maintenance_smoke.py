@@ -433,12 +433,12 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         # worker from the PDB target, then prove the operation blocks before
         # cordoning. This keeps the PDB scenario's target eligible to reach the
         # independent PDB gate below.
-        management_label = 'operations.kordex.local/maintenance=management-guard'
+        management_label = 'operations.kordex.local/management-probe=true'
         k('label', 'node', management_target['name'], management_label, '--overwrite')
         apply({'apiVersion': 'operations.kordex.local/v1alpha1', 'kind': 'MaintenancePolicy',
             'metadata': {'name': 'management-guard', 'namespace': namespace},
             'spec': {'allowedActions': ['ValidateOnly', 'DrainAndVerify'],
-                     'nodeSelector': {'matchLabels': {'operations.kordex.local/maintenance': 'management-guard'}},
+                     'nodeSelector': {'matchLabels': {'operations.kordex.local/management-probe': 'true'}},
                      'recoverySeconds': 10, 'gracePeriodSeconds': 30}})
         guard_policy = json.loads(k('-n', namespace, 'get', 'maintenancepolicy', 'management-guard', '-o', 'json'))
         guard_catalog = wait_for(lambda: (catalog if (catalog := call('GET', policies_path)).get('fresh') is True
@@ -456,6 +456,11 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         apply(management_pod)
         wait_for(lambda: (pod if (pod := json.loads(k('-n', namespace, 'get', 'pod',
             'management-protection-probe', '-o', 'json'))).get('status', {}).get('phase') == 'Running' else None))
+        guarded_node_labels = json.loads(
+            k('get', 'node', management_target['name'], '-o', 'json')
+        ).get('metadata', {}).get('labels', {})
+        assert guarded_node_labels.get('operations.kordex.local/maintenance') == 'stateless', \
+            'management-protection probe lost the node opt-in required to reach management safety'
         operations_path = prefix+'/clusters/'+cluster_id+'/operations'
         guard_request = {'operationId': str(uuid.uuid4()), 'nodeName': management_target['name'],
                          'nodeUid': management_target['uid'], 'action': 'DrainAndVerify',
