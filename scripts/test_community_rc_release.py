@@ -51,6 +51,54 @@ def evidence_fixture(directory: Path) -> Path:
     return root
 
 
+def candidate_evidence_fixture(directory: Path) -> Path:
+    root = directory / "candidate-evidence"
+    root.mkdir()
+    for index, component in enumerate(release.COMPONENTS, 1):
+        folder = root / component
+        folder.mkdir()
+        sbom_path = folder / f"{component}.cdx.json"
+        sbom_path.write_text(json.dumps({"bomFormat": "CycloneDX", "components": [{"name": component}]}))
+        config = json.dumps({"architecture": "amd64", "os": "linux"}, separators=(",", ":")).encode()
+        config_digest = "sha256:" + hashlib.sha256(config).hexdigest()
+        manifest = json.dumps({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json",
+                       "digest": config_digest, "size": len(config)},
+            "layers": [],
+        }, separators=(",", ":")).encode()
+        manifest_digest = "sha256:" + hashlib.sha256(manifest).hexdigest()
+        index = json.dumps({
+            "schemaVersion": 2,
+            "manifests": [{"mediaType": "application/vnd.oci.image.manifest.v1+json",
+                           "digest": manifest_digest, "size": len(manifest),
+                           "platform": {"architecture": "amd64", "os": "linux"}}],
+        }).encode()
+        archive_path = folder / "image.oci.tar"
+        with tarfile.open(archive_path, "w") as archive:
+            for name, content in (("index.json", index),
+                                  ("blobs/sha256/" + manifest_digest.removeprefix("sha256:"), manifest),
+                                  ("blobs/sha256/" + config_digest.removeprefix("sha256:"), config)):
+                info = tarfile.TarInfo(name)
+                info.size = len(content)
+                archive.addfile(info, io.BytesIO(content))
+        image = release.IMAGE_PREFIX + component
+        digest = release.oci_archive_digest(archive_path)
+        scan_path = folder / "trivy.json"
+        scan_path.write_text(json.dumps({"Metadata": {"ImageID": config_digest}, "Results": [{"Vulnerabilities": []}]}))
+        statement_path = folder / "source-statement.json"
+        digest_path = folder / "digest.txt"
+        release.write_source_statement(component, release.RELEASE_TAG, release.SOURCE_COMMIT, image, digest,
+                                       archive_path, SOURCE_ROOT, statement_path, digest_path)
+        release.write_candidate_evidence(component, release.RELEASE_TAG, release.SOURCE_COMMIT, image, digest,
+                                         sbom_path, scan_path, folder / "candidate.json")
+        for proof in ("cosign-bundle.json", "provenance.bundle.jsonl",
+                      "sbom-attestation.bundle.jsonl", "source-attestation.bundle.jsonl"):
+            (folder / proof).write_text("test fixture; cryptographic verification is covered by the workflow")
+    return root
+
+
 class CommunityReleaseContractTests(unittest.TestCase):
     def test_exact_five_community_images_only(self) -> None:
         self.assertEqual(
@@ -95,6 +143,29 @@ class CommunityReleaseContractTests(unittest.TestCase):
             path.write_text(json.dumps(row))
             with self.assertRaisesRegex(release.ReleaseError, "provenanceVerified"):
                 release.collect_evidence(directory, release.RELEASE_TAG, release.SOURCE_COMMIT)
+
+    def test_private_candidate_package_needs_no_registry_visibility_claim(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            evidence = candidate_evidence_fixture(temp_path)
+            output = temp_path / "private-candidate"
+            manifest = release.build_release_package(SOURCE_ROOT, ROOT, evidence, output,
+                                                     release.RELEASE_TAG, release.SOURCE_COMMIT,
+                                                     candidate=True)
+            self.assertEqual(manifest["artifactStage"], "private-candidate")
+            self.assertEqual(len(manifest["components"]), 5)
+            for component in manifest["components"]:
+                self.assertTrue(component["signatureVerified"])
+                self.assertTrue(component["provenanceVerified"])
+                self.assertTrue(component["sbomAttestationVerified"])
+                self.assertNotIn("visibilityVerified", component)
+                archive_path = output / component["candidateArchive"]
+                self.assertTrue(archive_path.is_file())
+                self.assertEqual(hashlib.sha256(archive_path.read_bytes()).hexdigest(),
+                                 component["candidateArchiveSha256"])
+            for line in (output / "SHA256SUMS").read_text().splitlines():
+                digest, relative = line.split("  ", 1)
+                self.assertEqual(hashlib.sha256((output / relative).read_bytes()).hexdigest(), digest)
 
     def test_cosign_verification_rejects_wrong_identity_and_digest(self) -> None:
         image = release.IMAGE_PREFIX + "agent"
@@ -419,6 +490,28 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("Attest final source-to-registry-digest binding", workflow_text)
         self.assertIn("needs: [publish-validated-images]", workflow_text)
         self.assertIn("assemble-community-installer", workflow_text)
+
+    def test_private_candidate_installer_is_built_before_public_promotion(self) -> None:
+        jobs = self.workflow["jobs"]
+        private_installer = jobs["assemble-private-community-installer"]
+        self.assertEqual(private_installer["needs"], ["verify-five-candidates"])
+        self.assertEqual(private_installer["permissions"], {"contents": "read", "actions": "read"})
+        self.assertNotIn("if", private_installer)
+        private_yaml = yaml.safe_dump(private_installer)
+        self.assertNotIn("packages:", private_yaml)
+        self.assertNotIn("id-token:", private_yaml)
+        self.assertNotIn("publish_images", private_yaml)
+        self.assertNotIn("confirm_public_visibility", private_yaml)
+        self.assertIn("package-candidate", private_yaml)
+        self.assertIn("kordex-community-private-installer-", private_yaml)
+        upload_step = next(step for step in private_installer["steps"]
+                           if step.get("uses", "").startswith("actions/upload-artifact@"))
+        self.assertEqual(upload_step["with"]["retention-days"], "90")
+
+        public_installer = jobs["assemble-community-installer"]
+        self.assertEqual(public_installer["needs"], ["publish-validated-images"])
+        self.assertEqual(jobs["publish-validated-images"]["needs"],
+                         ["verify-five-candidates", "publication-approval"])
 
 
 if __name__ == "__main__":
