@@ -14,7 +14,7 @@ import sys
 import tarfile
 
 RELEASE_TAG = "v0.7.0-rc.2"
-SOURCE_COMMIT = "f2dfee8798ddf41987c77862eb7f3c562855cf23"
+SOURCE_COMMIT = "5c97b30c6c4130bc6e6f56ccb39a365a2494ee87"
 SOURCE_REF = f"commit:{SOURCE_COMMIT}"
 COMPONENTS = ("control-plane", "dashboard", "agent", "agent-relay", "operator")
 ARCHITECTURE = "linux/amd64"
