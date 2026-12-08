@@ -9,6 +9,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
@@ -660,6 +661,13 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
 
 
 class LocalCommunityCandidateTests(unittest.TestCase):
+    def test_build_path_prepends_the_verified_private_tool_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}):
+            tools = Path(temp) / "tools"
+            local_candidate.configure_tool_path(tools)
+            self.assertEqual(os.environ["PATH"].split(os.pathsep)[0], str(tools.resolve()))
+            self.assertEqual(os.environ["PATH"].split(os.pathsep)[1:], ["/usr/bin", "/bin"])
+
     def test_local_build_provenance_names_local_buildah_and_exact_materials(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             archive = Path(temp) / "image.oci.tar"

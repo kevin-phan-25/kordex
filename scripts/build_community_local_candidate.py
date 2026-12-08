@@ -111,6 +111,13 @@ def version_checks(bin_dir: Path) -> dict[str, str]:
     return observed
 
 
+def configure_tool_path(bin_dir: Path) -> None:
+    pinned_tool_path = str(bin_dir.resolve())
+    current_path = [part for part in os.environ.get("PATH", "").split(os.pathsep)
+                    if part and os.path.abspath(part) != pinned_tool_path]
+    os.environ["PATH"] = os.pathsep.join([pinned_tool_path, *current_path])
+
+
 def git_commit(root: Path, ref: str) -> str:
     return run(["git", "-C", str(root), "rev-parse", f"{ref}^{{commit}}"])
 
@@ -195,6 +202,7 @@ def build_candidate(args: argparse.Namespace) -> Path:
     if git_commit(args.source_root, args.source_commit) != args.source_commit:
         raise CandidateError("requested source revision is unavailable")
     tool_versions = version_checks(args.bin_dir)
+    configure_tool_path(args.bin_dir)
     if args.signing_key.is_symlink() or args.signing_public_key.is_symlink() or args.password_file.is_symlink():
         raise CandidateError("signing materials must be regular files, not symlinks")
     for path in (args.signing_key, args.signing_public_key, args.password_file):
