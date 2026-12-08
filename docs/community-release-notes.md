@@ -1,4 +1,4 @@
-# Kordex Community v0.7.0-rc.5
+# Kordex Community v0.7.0-rc.6
 
 **Upgrade infrastructure. Not your risk.**
 
@@ -18,6 +18,13 @@ paths described in the installation and capability documentation.
 The candidate manifest binds each component digest to its source and security
 evidence. Artifacts remain private until technical acceptance and the required
 owner approvals are complete.
+
+## RC6 candidate changes
+
+RC6 adds a bounded dashboard logout fallback to the login page if the browser
+does not complete the top-level logout redirect. Protected page content is removed
+as logout starts. The exact RC6 artifact still requires private candidate
+verification before this behavior is accepted for release.
 
 ## RC5 candidate changes
 
