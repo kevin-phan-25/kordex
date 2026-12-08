@@ -147,6 +147,8 @@ jobs:
       - run: make vet build
       - name: Unit, API and PostgreSQL integration tests
         run: go test -race -count=1 -coverprofile=coverage.out ./api/... ./control-plane/... ./agent/... ./operator/... ./integrations/...
+      - name: Verify process smoke diagnostic redaction
+        run: python3 -m unittest discover -s tests/integration -p 'test_smoke_diagnostics.py' -v
       - name: HTTP process restart smoke
         env:
           KORDEX_BINARY: ${{ github.workspace }}/bin/kordex
