@@ -11,7 +11,8 @@ import urllib.request
 binary = os.environ['KORDEX_BINARY']
 env = dict(os.environ, DATABASE_URL=os.environ['KORDEX_TEST_DATABASE_URL'],
            KORDEX_ADMIN_TOKEN=secrets.token_hex(32), KORDEX_LOCAL_DEVELOPMENT='true',
-           KORDEX_LISTEN_ADDRESS='127.0.0.1:58080')
+           KORDEX_LISTEN_ADDRESS='127.0.0.1:58080',
+           KORDEX_METRICS_LISTEN_ADDRESS='127.0.0.1:0')
 base = 'http://127.0.0.1:58080'
 
 def call(method, path, body=None, auth=True):
