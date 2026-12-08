@@ -123,7 +123,15 @@ export function buildInstallCommand(input:InstallCommandInput):string {
     'resources:','  - namespace.yaml','components:',...components,
     'images:','  - name: kordex/agent','    newName: '+repository,'    digest: '+digest,
     'patches:',...patches,
-    'KORDEX_KUSTOMIZATION','kubectl apply -k .',')',
+    'KORDEX_KUSTOMIZATION',
+    // The identity Secret intentionally contains no payload in the release
+    // manifest. Seed its public empty-state CAS marker before starting the
+    // agent so its first reconciliation does not fail closed indefinitely.
+    'kubectl apply -f namespace.yaml',
+    'kubectl apply -f "$KORDEX_AGENT_SOURCE/components/agent/identity.yaml"',
+    'KORDEX_CONTEXT="$(kubectl config current-context)"',
+    'python3 "$KORDEX_AGENT_SOURCE/tools/seed_agent_identity_secret.py" --context "$KORDEX_CONTEXT" --namespace kordex-system --name kordex-agent-identity',
+    'kubectl apply -k .',')',
   )
   return lines.join('\n')
 }
