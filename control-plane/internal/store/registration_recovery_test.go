@@ -216,6 +216,10 @@ has_table_privilege('kordex_runtime','agent_identities','SELECT,INSERT,UPDATE')`
 	if generation != 1 || state != "Applied" {
 		t.Fatalf("recovery completion left generation=%d state=%q", generation, state)
 	}
+	var recoveryAuditEvents int
+	if err = db.Pool.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE organization_id=$1 AND resource_id=$2 AND action LIKE 'registration_recovery.%'`, org.ID, cluster.ID).Scan(&recoveryAuditEvents); err != nil || recoveryAuditEvents != 4 {
+		t.Fatalf("recovery decisions were not recorded exactly once in audit history: events=%d err=%v", recoveryAuditEvents, err)
+	}
 	var clusterCount int
 	var stableUID string
 	if err = db.Pool.QueryRow(ctx, `SELECT count(*),min(cluster_uid) FROM clusters WHERE id=$1`, permanentClusterID).Scan(&clusterCount, &stableUID); err != nil || clusterCount != 1 || stableUID != "cluster-uid" {
