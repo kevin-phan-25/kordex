@@ -1,0 +1,18 @@
+{
+  "architecture": "linux/amd64",
+  "buildah": "1.45.2",
+  "cosign": "v3.1.4",
+  "cosignBootstrap": "v3.0.6",
+  "cosignBootstrapSha256": "c956e5dfcac53d52bcf058360d579472f0c1d2d9b69f55209e256fe7783f4c74",
+  "go": "go1.26.11",
+  "goArchiveSha256": "9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec",
+  "helm": "v3.19.0",
+  "helmArchiveSha256": "a7f81ce08007091b86d8bd696eb4d86b8d0f2e1b9f6c714be62f82f96a594496",
+  "kubectl": "v1.36.4",
+  "kubectlSha256": "8b8f088da2dab964f853b38464033b1be15ede2839eca751482357c45abdd05a",
+  "python": "3.12",
+  "pyyaml": "6.0.2",
+  "jsonschema": "4.23.0",
+  "trivy": "0.69.3",
+  "trivyArchiveSha256": "1816b632dfe529869c740c0913e36bd1629cb7688bd5634f4a858c1d57c88b75"
+}
