@@ -14,6 +14,8 @@ func validRecoveryAuthorization(now time.Time) RegistrationRecoveryAuthorization
 		RecoveryID:                "33333333-3333-4333-8333-333333333333",
 		OldClusterID:              "11111111-1111-4111-8111-111111111111",
 		NewClusterID:              "22222222-2222-4222-8222-222222222222",
+		ManagedClusterID:          "44444444-4444-4444-8444-444444444444",
+		NewIdentityKeyID:          strings.Repeat("a", 64),
 		ClusterUID:                "kube-system-uid",
 		ExpectedLeaseVersion:      "21826",
 		ExpectedFencingGeneration: 4,
@@ -25,6 +27,19 @@ func validRecoveryAuthorization(now time.Time) RegistrationRecoveryAuthorization
 		IssuedAt:                  now,
 		ExpiresAt:                 now.Add(time.Minute),
 	}
+}
+
+func signReplacementEvidence(t *testing.T, evidence RegistrationRecoveryEvidence) (RegistrationRecoveryEvidence, ed25519.PublicKey, ed25519.PrivateKey) {
+	t.Helper()
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence, err = SignRegistrationRecoveryNewIdentity(evidence, private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return evidence, public, private
 }
 
 func TestRegistrationRecoveryAuthorizationBindsLeaseIdentityAndGeneration(t *testing.T) {
@@ -96,11 +111,13 @@ func TestRegistrationRecoveryEvidenceRejectsUnresolvedOperationsAndStaleObservat
 	}
 	evidence := RegistrationRecoveryEvidence{
 		OldClusterID: "11111111-1111-4111-8111-111111111111", NewClusterID: "22222222-2222-4222-8222-222222222222",
-		ClusterUID: "kube-system-uid", LeaseResourceVersion: "21826", FencingGeneration: 4,
+		ManagedClusterID: "44444444-4444-4444-8444-444444444444",
+		ClusterUID:       "kube-system-uid", LeaseResourceVersion: "21826", FencingGeneration: 4,
 		NodeMaintenanceCount: 2, ActiveOperationCount: 1, PendingAcknowledgement: 0,
 		ActiveReservationCount: 0,
 		Operations:             operations, OperationDigest: digest, ObservedAt: now,
 	}
+	evidence, _, _ = signReplacementEvidence(t, evidence)
 	if err := evidence.ValidateAt(now); err != nil {
 		t.Fatal(err)
 	}
@@ -115,6 +132,43 @@ func TestRegistrationRecoveryEvidenceRejectsUnresolvedOperationsAndStaleObservat
 	}
 }
 
+func TestReplacementIdentityProofBindsPermanentAndPriorRegistration(t *testing.T) {
+	now := time.Now().UTC()
+	digest, err := RegistrationRecoveryOperationDigest([]RegistrationRecoveryOperation{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence := RegistrationRecoveryEvidence{
+		OldClusterID:     "a9fa8677-6480-4581-8cde-949b6577eb5c",
+		NewClusterID:     "b597ba54-6730-4ca4-add3-5ab7374fb1ed",
+		ManagedClusterID: "a9fa8677-6480-4581-8cde-949b6577eb5c",
+		ClusterUID:       "kube-system-uid", LeaseResourceVersion: "42", OperationDigest: digest,
+		Operations: []RegistrationRecoveryOperation{}, ObservedAt: now,
+	}
+	_, oldKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence, _, newKey := signReplacementEvidence(t, evidence)
+	evidence, err = SignRegistrationRecoveryEvidence(evidence, oldKey)
+	if err != nil || !VerifyRegistrationRecoveryOldIdentity(evidence, oldKey.Public().(ed25519.PublicKey)) || !VerifyRegistrationRecoveryNewIdentity(evidence) {
+		t.Fatalf("both registration proofs should verify: err=%v", err)
+	}
+	changed := evidence
+	changed.OldClusterID = "11111111-1111-4111-8111-111111111111"
+	if VerifyRegistrationRecoveryNewIdentity(changed) {
+		t.Fatal("replacement proof remained valid after changing the prior registration")
+	}
+	changed = evidence
+	changed.ManagedClusterID = "22222222-2222-4222-8222-222222222222"
+	if VerifyRegistrationRecoveryNewIdentity(changed) {
+		t.Fatal("replacement proof remained valid after changing the permanent cluster")
+	}
+	if len(newKey) != ed25519.PrivateKeySize {
+		t.Fatal("replacement proof did not use a replacement private key")
+	}
+}
+
 func TestRegistrationRecoveryDecisionRequiresExactIndependentEvidence(t *testing.T) {
 	now := time.Now().UTC()
 	operations := []RegistrationRecoveryOperation{}
@@ -124,10 +178,13 @@ func TestRegistrationRecoveryDecisionRequiresExactIndependentEvidence(t *testing
 	}
 	evidence := RegistrationRecoveryEvidence{
 		OldClusterID: "11111111-1111-4111-8111-111111111111", NewClusterID: "22222222-2222-4222-8222-222222222222",
-		ClusterUID: "kube-system-uid", LeaseResourceVersion: "21826", FencingGeneration: 4,
+		ManagedClusterID: "44444444-4444-4444-8444-444444444444",
+		ClusterUID:       "kube-system-uid", LeaseResourceVersion: "21826", FencingGeneration: 4,
 		NodeMaintenanceCount: 0, Operations: operations, OperationDigest: digest, ObservedAt: now,
 	}
+	evidence, replacementPublic, replacementPrivate := signReplacementEvidence(t, evidence)
 	authorization := validRecoveryAuthorization(now)
+	authorization.NewIdentityKeyID = KeyID(replacementPublic)
 	if err := ValidateRegistrationRecoveryDecision(evidence, authorization, now); err != nil {
 		t.Fatalf("authorized recovery was rejected: %v", err)
 	}
@@ -177,6 +234,9 @@ func TestRegistrationRecoveryDecisionRequiresExactIndependentEvidence(t *testing
 	}
 	if !VerifyRegistrationRecoveryOldIdentity(oldIdentityEvidence, public) {
 		t.Fatal("old identity proof did not verify")
+	}
+	if !VerifyRegistrationRecoveryNewIdentity(oldIdentityEvidence) || oldIdentityEvidence.NewIdentityKeyID != KeyID(replacementPublic) || len(replacementPrivate) != ed25519.PrivateKeySize {
+		t.Fatal("replacement identity proof did not remain bound through old-identity signing")
 	}
 	oldIdentityAuthorization := authorization
 	oldIdentityAuthorization.Mode = RecoveryModeOldIdentity

@@ -5,6 +5,7 @@ metadata:
   namespace: kordex-system
 data:
   clusterID: REPLACE_WITH_REGISTERED_CLUSTER_UUID
+  registrationID: REPLACE_WITH_REGISTERED_CLUSTER_UUID
   upgradeEnabled: "false"
   gkeUpgradeEnabled: "false"
   upgradeSSHUser: ""

@@ -50,6 +50,8 @@ spec:
                   fieldPath: metadata.namespace
             - name: KORDEX_CLUSTER_ID
               value: {{ required "clusterID required" .Values.clusterID | quote }}
+            - name: KORDEX_REGISTRATION_ID
+              value: {{ default .Values.clusterID .Values.registrationID | quote }}
             - name: KORDEX_HUB_PUBLIC_KEYS_FILE
               value: /var/run/kordex-trust/keys.json
             - name: KORDEX_METRICS_ADDR

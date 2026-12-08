@@ -54,6 +54,11 @@ spec:
                 configMapKeyRef:
                   name: kordex-operator-settings
                   key: clusterID
+            - name: KORDEX_REGISTRATION_ID
+              valueFrom:
+                configMapKeyRef:
+                  name: kordex-operator-settings
+                  key: registrationID
             - name: KORDEX_HUB_PUBLIC_KEYS_FILE
               value: /var/run/kordex-trust/keys.json
             - name: KORDEX_ENABLE_HOST_UPGRADES

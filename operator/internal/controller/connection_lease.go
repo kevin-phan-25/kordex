@@ -18,11 +18,11 @@ import (
 // write path. It initializes an empty Lease or fills the missing initial UID
 // annotation for its existing holder; it never adopts a foreign holder.
 type ConnectionLeaseInitializer struct {
-	Kube      kubernetes.Interface
-	Namespace string
-	ClusterID string
-	Logger    *slog.Logger
-	Now       func() time.Time
+	Kube           kubernetes.Interface
+	Namespace      string
+	RegistrationID string
+	Logger         *slog.Logger
+	Now            func() time.Time
 }
 
 func (r *ConnectionLeaseInitializer) NeedLeaderElection() bool { return true }
@@ -43,7 +43,7 @@ func (r *ConnectionLeaseInitializer) Start(ctx context.Context) error {
 }
 
 func (r *ConnectionLeaseInitializer) initialize(ctx context.Context) error {
-	if r.Kube == nil || r.Namespace == "" || !protocol.ValidUUID(r.ClusterID) {
+	if r.Kube == nil || r.Namespace == "" || !protocol.ValidUUID(r.RegistrationID) {
 		return fmt.Errorf("connection Lease initializer is not configured")
 	}
 	leases := r.Kube.CoordinationV1().Leases(r.Namespace)
@@ -51,7 +51,7 @@ func (r *ConnectionLeaseInitializer) initialize(ctx context.Context) error {
 	if err != nil {
 		return err // Installation owns creation; missing is never recreated implicitly.
 	}
-	if lease.Spec.HolderIdentity != nil && *lease.Spec.HolderIdentity != "" && *lease.Spec.HolderIdentity != r.ClusterID {
+	if lease.Spec.HolderIdentity != nil && *lease.Spec.HolderIdentity != "" && *lease.Spec.HolderIdentity != r.RegistrationID {
 		return nil // A foreign registration is handled only by signed recovery.
 	}
 	namespace, err := r.Kube.CoreV1().Namespaces().Get(ctx, "kube-system", metav1.GetOptions{})
@@ -77,10 +77,10 @@ func (r *ConnectionLeaseInitializer) initialize(ctx context.Context) error {
 	if existingUID := lease.Annotations[protocol.RegistrationClusterUIDAnnotation]; existingUID != "" && existingUID != string(namespace.UID) {
 		return fmt.Errorf("connection Lease belongs to a different Kubernetes cluster UID")
 	}
-	if lease.Spec.HolderIdentity != nil && *lease.Spec.HolderIdentity == r.ClusterID && lease.Annotations[protocol.RegistrationClusterUIDAnnotation] == string(namespace.UID) && lease.Spec.RenewTime != nil && lease.Spec.LeaseDurationSeconds != nil && *lease.Spec.LeaseDurationSeconds == int32(protocol.ConnectionTTL.Seconds()) {
+	if lease.Spec.HolderIdentity != nil && *lease.Spec.HolderIdentity == r.RegistrationID && lease.Annotations[protocol.RegistrationClusterUIDAnnotation] == string(namespace.UID) && lease.Spec.RenewTime != nil && lease.Spec.LeaseDurationSeconds != nil && *lease.Spec.LeaseDurationSeconds == int32(protocol.ConnectionTTL.Seconds()) {
 		return nil
 	}
-	holder := r.ClusterID
+	holder := r.RegistrationID
 	lease.Spec.HolderIdentity = &holder
 	duration := int32(protocol.ConnectionTTL.Seconds())
 	lease.Spec.LeaseDurationSeconds = &duration

@@ -6,6 +6,9 @@ image:
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 clusterID: ""
+# Active agent registration. Defaults to permanent clusterID before the first
+# replacement; update this only as part of authorized registration recovery.
+registrationID: ""
 # Existing ConfigMap with key keys.json, mapping SHA-256 key IDs to public keys.
 hubPublicKeysConfigMap: ""
 metrics:

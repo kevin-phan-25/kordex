@@ -2,13 +2,38 @@
 
 KORDEX never transfers a connection Lease because its renewal time elapsed.
 When an agent observes a Lease held by a different registration, it stops
-operation synchronization and submits a signed snapshot through its current
-agent identity. The Lease remains unchanged while an operator and an
-independent approver review the recovery.
+operation synchronization and submits a signed snapshot through the restricted
+registration-recovery endpoints. A pending replacement registration cannot use
+inventory, ordinary agent APIs, or maintenance execution. The Lease remains
+unchanged while an operator and an independent approver review the recovery.
+
+KORDEX keeps these identities distinct:
+
+- **Managed-cluster identity:** the permanent `clusters.id`. It owns the
+  organization, site, fleet, policies, campaigns, operations, reservations and
+  audit history. Recovery never replaces this value.
+- **Kubernetes cluster UID:** the immutable API-server identity read from the
+  `kube-system` namespace. The hub compares it with the registered UID and the
+  local operator reads it independently.
+- **Agent registration identity:** the active Lease holder and authenticated
+  registration ID. It can change only through authorized recovery.
+- **Agent key identity:** the Ed25519 key ID attached to the active
+  registration. The replacement public key is persisted as pending evidence
+  and is not an active API identity until completion.
+- **Fencing generation:** a monotonic value stored with the permanent managed
+  cluster and mirrored in the Lease. A completed replacement increments it.
+
+For the existing Helm charts, `kordex-agent.clusterID` remains the permanent
+managed-cluster ID and defaults the active registration. During an authorized
+replacement, set `registrationID` to the new identity while keeping
+`managedClusterID` unchanged. The operator uses `clusterID` for the permanent
+identity and `registrationID` for the authorized target. Kustomize uses
+`managedClusterID` on the agent settings and `registrationID` on the operator
+settings; their initial values match `clusterID`.
 
 ## Organization decision
 
-The operator starts a recovery using the current cluster registration ID and
+The operator starts a recovery using the permanent managed-cluster ID and
 the mode supported by the evidence:
 
 ```http
@@ -28,7 +53,8 @@ Before approving, a viewer or higher role can inspect the exact saved evidence:
 GET /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}
 ```
 
-The response includes both registration IDs, the Kubernetes cluster UID,
+The response includes the permanent managed-cluster ID, both registration IDs,
+the replacement public-key identity, the Kubernetes cluster UID,
 connection Lease resourceVersion, fencing generation, operation digest, every
 durable maintenance operation's phase and acknowledgement, reservation count,
 and evidence observation time. Hub-side operation, reservation and campaign
@@ -53,6 +79,12 @@ fencing generation, maintenance operation phases and acknowledgements, safety
 finalizers, and maintenance-slot Lease. Independent-evidence recovery also
 requires the foreign Lease to have expired. This expiration check is an
 additional condition; it does not establish that an operation is safe.
+
+The migration adds an active `registration_id` beside each existing permanent
+cluster row and preserves the historical row and `cluster_uid` uniqueness.
+Existing registrations backfill to their current cluster IDs. The proposed
+registration and public key remain pending in recovery evidence; they are not
+inserted into the active identity table during review.
 
 Only the operator performs a resourceVersion-guarded Lease update. It records
 the new holder, cluster UID, recovery ID, and monotonically increasing fencing

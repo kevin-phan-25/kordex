@@ -34,57 +34,92 @@ type RegistrationRecoveryReview struct {
 	Evidence protocol.RegistrationRecoveryEvidence `json:"evidence"`
 }
 
-// RecordRegistrationRecoveryEvidence accepts a snapshot only from the active,
-// authenticated new registration. It never changes the connection Lease.
-func (s *Store) RecordRegistrationRecoveryEvidence(ctx context.Context, cluster, key, nonce string, evidence protocol.RegistrationRecoveryEvidence) error {
+// RecordRegistrationRecoveryEvidence persists a replacement registration as a
+// pending candidate, anchored to the permanent cluster through its prior
+// registration. Candidates can only use the recovery endpoints until the
+// signed local transfer is completed.
+func (s *Store) RecordRegistrationRecoveryEvidence(ctx context.Context, evidence protocol.RegistrationRecoveryEvidence) error {
 	now := time.Now().UTC()
-	if evidence.NewClusterID != cluster || evidence.ValidateAt(now) != nil {
+	if evidence.ValidateAt(now) != nil || !protocol.VerifyRegistrationRecoveryNewIdentity(evidence) {
 		return ErrUnauthorized
+	}
+	newPublic, err := protocol.DecodeKey(evidence.NewIdentityPublicKey)
+	if err != nil {
+		return ErrUnauthorized
+	}
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, evidence.NewClusterID); err != nil {
+		return err
+	}
+	var cluster, org string
+	var clusterUID sql.NullString
+	var oldPublic []byte
+	err = tx.QueryRow(ctx, `SELECT c.id,c.organization_id,c.cluster_uid,ai.public_key
+FROM agent_identities ai JOIN clusters c ON c.id=ai.cluster_id
+WHERE ai.registration_id=$1 FOR UPDATE OF ai,c`, evidence.OldClusterID).Scan(&cluster, &org, &clusterUID, &oldPublic)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrUnauthorized
+	}
+	if err != nil {
+		return err
+	}
+	if !clusterUID.Valid || clusterUID.String != evidence.ClusterUID || evidence.ManagedClusterID != "" && evidence.ManagedClusterID != cluster {
+		return ErrUnauthorized
+	}
+	evidence.ManagedClusterID = cluster
+	var generation int64
+	if err = tx.QueryRow(ctx, `SELECT fencing_generation FROM clusters WHERE id=$1`, cluster).Scan(&generation); err != nil {
+		return err
+	}
+	if generation != evidence.FencingGeneration {
+		return ErrConflict
+	}
+	if evidence.OldIdentityKeyID != "" {
+		if evidence.OldIdentityKeyID != protocol.KeyID(ed25519.PublicKey(oldPublic)) || !protocol.VerifyRegistrationRecoveryOldIdentity(evidence, ed25519.PublicKey(oldPublic)) {
+			return ErrUnauthorized
+		}
+	} else if evidence.OldIdentitySignature != "" {
+		return ErrUnauthorized
+	}
+	var activeCluster string
+	err = tx.QueryRow(ctx, `SELECT cluster_id FROM agent_identities WHERE registration_id=$1`, evidence.NewClusterID).Scan(&activeCluster)
+	if err == nil {
+		return ErrConflict
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	var reused bool
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM registration_recovery_evidence WHERE new_registration_id=$1 AND (cluster_id<>$2 OR consumed_at IS NOT NULL))`, evidence.NewClusterID, cluster).Scan(&reused); err != nil {
+		return err
+	}
+	if reused {
+		return ErrConflict
 	}
 	encoded, err := json.Marshal(evidence)
 	if err != nil {
 		return err
 	}
-	tx, org, err := s.beginAgent(ctx, cluster, key, nonce)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-	var clusterUID sql.NullString
-	if err = tx.QueryRow(ctx, `SELECT cluster_uid FROM clusters WHERE id=$1`, cluster).Scan(&clusterUID); err != nil {
-		return err
-	}
-	if !clusterUID.Valid || clusterUID.String != evidence.ClusterUID {
-		return ErrUnauthorized
-	}
-	if evidence.OldIdentityKeyID != "" {
-		var public []byte
-		var oldClusterUID sql.NullString
-		err = tx.QueryRow(ctx, `SELECT ai.public_key,c.cluster_uid FROM agent_identities ai JOIN clusters c ON c.id=ai.cluster_id
-WHERE ai.cluster_id=$1 AND ai.key_id=$2 AND ai.revoked_at IS NULL AND ai.expires_at>now()`, evidence.OldClusterID, evidence.OldIdentityKeyID).Scan(&public, &oldClusterUID)
-		if errors.Is(err, pgx.ErrNoRows) || err == nil && (!oldClusterUID.Valid || oldClusterUID.String != evidence.ClusterUID || !protocol.VerifyRegistrationRecoveryOldIdentity(evidence, ed25519.PublicKey(public))) {
-			return ErrUnauthorized
-		}
-		if err != nil {
-			return err
-		}
-	} else if evidence.OldIdentitySignature != "" {
-		return ErrUnauthorized
-	}
 	inserted, err := tx.Exec(ctx, `INSERT INTO registration_recovery_evidence
 (id,organization_id,cluster_id,old_registration_id,new_registration_id,cluster_uid,lease_resource_version,fencing_generation,
- node_maintenance_count,active_operation_count,pending_acknowledgement_count,active_reservation_count,old_identity_key_id,old_identity_signature,operation_digest,evidence,observed_at)
-	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,nullif($13,''),nullif($14,''),$15,$16::jsonb,$17)
+ node_maintenance_count,active_operation_count,pending_acknowledgement_count,active_reservation_count,old_identity_key_id,old_identity_signature,operation_digest,evidence,observed_at,
+ new_identity_key_id,new_identity_public_key,new_identity_signature,managed_cluster_id)
+	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,nullif($13,''),nullif($14,''),$15,$16::jsonb,$17,$18,$19,$20,$21)
 	ON CONFLICT (cluster_id,new_registration_id,lease_resource_version,fencing_generation,operation_digest)
 	WHERE consumed_at IS NULL DO NOTHING`, NewID(), org, cluster,
 		evidence.OldClusterID, evidence.NewClusterID, evidence.ClusterUID, evidence.LeaseResourceVersion, evidence.FencingGeneration,
 		evidence.NodeMaintenanceCount, evidence.ActiveOperationCount, evidence.PendingAcknowledgement, evidence.ActiveReservationCount,
-		evidence.OldIdentityKeyID, evidence.OldIdentitySignature, evidence.OperationDigest, encoded, evidence.ObservedAt)
+		evidence.OldIdentityKeyID, evidence.OldIdentitySignature, evidence.OperationDigest, encoded, evidence.ObservedAt,
+		evidence.NewIdentityKeyID, []byte(newPublic), evidence.NewIdentitySignature, cluster)
 	if err != nil {
 		return classify(err)
 	}
 	if inserted.RowsAffected() > 0 {
-		if err = audit(ctx, tx, org, "agent:"+key, "registration_recovery.evidence_recorded", cluster, nonce); err != nil {
+		if err = audit(ctx, tx, org, "agent:"+evidence.NewIdentityKeyID, "registration_recovery.evidence_recorded", cluster, evidence.NewClusterID, recoveryMetadata("", evidence.OperationDigest, "pending-registration")); err != nil {
 			return err
 		}
 	}
@@ -261,7 +296,7 @@ WHERE r.id=$1 AND r.cluster_id=$2 FOR UPDATE OF r,c`, recoveryID, cluster).Scan(
 	if err = tx.QueryRow(ctx, `SELECT evidence FROM registration_recovery_evidence WHERE id=$1 AND cluster_id=$2 AND consumed_at IS NULL FOR UPDATE`, evidenceID, cluster).Scan(&evidenceJSON); err != nil {
 		return signed, result, err
 	}
-	if err = json.Unmarshal(evidenceJSON, &evidence); err != nil || evidence.ValidateAt(time.Now().UTC()) != nil {
+	if err = json.Unmarshal(evidenceJSON, &evidence); err != nil || evidence.ValidateAt(time.Now().UTC()) != nil || !protocol.VerifyRegistrationRecoveryNewIdentity(evidence) || evidence.ManagedClusterID != cluster {
 		return signed, result, ErrConflict
 	}
 	var generation int64
@@ -277,6 +312,7 @@ WHERE r.id=$1 AND r.cluster_id=$2 FOR UPDATE OF r,c`, recoveryID, cluster).Scan(
 	now := time.Now().UTC()
 	authorization := protocol.RegistrationRecoveryAuthorization{
 		RecoveryID: recoveryID, OldClusterID: evidence.OldClusterID, NewClusterID: evidence.NewClusterID,
+		ManagedClusterID: evidence.ManagedClusterID, NewIdentityKeyID: evidence.NewIdentityKeyID,
 		ClusterUID: evidence.ClusterUID, ExpectedLeaseVersion: evidence.LeaseResourceVersion,
 		ExpectedFencingGeneration: evidence.FencingGeneration, NewFencingGeneration: evidence.FencingGeneration + 1,
 		OperationDigest: evidence.OperationDigest, Initiator: initiator, Approver: actor, Mode: mode,
@@ -326,12 +362,12 @@ func recoveryMetadata(recoveryID, evidenceID, mode string) json.RawMessage {
 	return data
 }
 
-func (s *Store) RegistrationRecoveryAuthorization(ctx context.Context, cluster string) (RegistrationRecoveryBundle, error) {
+func (s *Store) RegistrationRecoveryAuthorization(ctx context.Context, registrationID, keyID string) (RegistrationRecoveryBundle, error) {
 	var result RegistrationRecoveryBundle
 	var authorizationJSON, evidenceJSON []byte
 	err := s.Pool.QueryRow(ctx, `SELECT r.authorization_json,e.evidence FROM registration_recoveries r
 JOIN registration_recovery_evidence e ON e.id=r.evidence_id
-WHERE r.cluster_id=$1 AND r.state='Authorized' ORDER BY r.approved_at DESC LIMIT 1`, cluster).Scan(&authorizationJSON, &evidenceJSON)
+WHERE e.new_registration_id=$1 AND e.new_identity_key_id=$2 AND r.state='Authorized' ORDER BY r.approved_at DESC LIMIT 1`, registrationID, keyID).Scan(&authorizationJSON, &evidenceJSON)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return result, ErrNotFound
 	}
@@ -347,50 +383,77 @@ WHERE r.cluster_id=$1 AND r.state='Authorized' ORDER BY r.approved_at DESC LIMIT
 	return result, nil
 }
 
-func (s *Store) CompleteRegistrationRecovery(ctx context.Context, cluster, key, nonce string, completion protocol.RegistrationRecoveryCompletion) error {
-	if !completion.Validate() || completion.NewClusterID != cluster {
+func (s *Store) CompleteRegistrationRecovery(ctx context.Context, completion protocol.RegistrationRecoveryCompletion) error {
+	if !completion.Validate() {
 		return ErrUnauthorized
 	}
-	tx, org, err := s.beginAgent(ctx, cluster, key, nonce)
+	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
-	var authorizationJSON []byte
-	var state string
-	err = tx.QueryRow(ctx, `SELECT authorization_json,state FROM registration_recoveries WHERE id=$1 AND cluster_id=$2 FOR UPDATE`, completion.RecoveryID, cluster).Scan(&authorizationJSON, &state)
+	var org, oldRegistrationID, state, clusterUID string
+	var generation int64
+	var evidenceJSON, authorizationJSON, replacementPublic []byte
+	err = tx.QueryRow(ctx, `SELECT r.organization_id,e.old_registration_id::text,r.state,c.cluster_uid,
+ c.fencing_generation,e.evidence,r.authorization_json,e.new_identity_public_key
+FROM registration_recoveries r
+JOIN registration_recovery_evidence e ON e.id=r.evidence_id AND e.cluster_id=r.cluster_id
+JOIN clusters c ON c.id=r.cluster_id
+WHERE r.id=$1 AND e.new_registration_id=$2 AND e.managed_cluster_id=$3
+FOR UPDATE OF r,c,e`, completion.RecoveryID, completion.NewClusterID, completion.ManagedClusterID).Scan(
+		&org, &oldRegistrationID, &state, &clusterUID, &generation, &evidenceJSON, &authorizationJSON, &replacementPublic)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
 	if err != nil {
 		return err
 	}
-	var signed protocol.SignedRegistrationRecoveryAuthorization
-	if err = json.Unmarshal(authorizationJSON, &signed); err != nil {
-		return err
-	}
-	var authorization protocol.RegistrationRecoveryAuthorization
-	if err = json.Unmarshal([]byte(signed.Authorization), &authorization); err != nil || authorization.RecoveryID != completion.RecoveryID || authorization.NewClusterID != cluster ||
-		authorization.ClusterUID != completion.ClusterUID || authorization.NewFencingGeneration != completion.FencingGeneration || authorization.ExpectedLeaseVersion == completion.LeaseResourceVersion {
+	var evidence protocol.RegistrationRecoveryEvidence
+	if err = json.Unmarshal(evidenceJSON, &evidence); err != nil || evidence.ManagedClusterID != completion.ManagedClusterID || evidence.NewIdentityKeyID != completion.NewIdentityKeyID || evidence.ClusterUID != completion.ClusterUID || !protocol.VerifyRegistrationRecoveryNewIdentity(evidence) {
 		return ErrUnauthorized
 	}
-	var generation int64
-	if err = tx.QueryRow(ctx, `SELECT fencing_generation FROM clusters WHERE id=$1`, cluster).Scan(&generation); err != nil {
-		return err
-	}
-	if state == "Applied" && generation == completion.FencingGeneration {
-		return tx.Commit(ctx)
-	}
-	if state != "Authorized" || generation != authorization.ExpectedFencingGeneration {
+	var signed protocol.SignedRegistrationRecoveryAuthorization
+	if err = json.Unmarshal(authorizationJSON, &signed); err != nil {
 		return ErrConflict
 	}
-	if _, err = tx.Exec(ctx, `UPDATE clusters SET fencing_generation=$2 WHERE id=$1 AND fencing_generation=$3`, cluster, completion.FencingGeneration, authorization.ExpectedFencingGeneration); err != nil {
+	var authorization protocol.RegistrationRecoveryAuthorization
+	if err = json.Unmarshal([]byte(signed.Authorization), &authorization); err != nil || authorization.RecoveryID != completion.RecoveryID || authorization.OldClusterID != evidence.OldClusterID || authorization.NewClusterID != completion.NewClusterID ||
+		authorization.ManagedClusterID != completion.ManagedClusterID || authorization.NewIdentityKeyID != completion.NewIdentityKeyID || authorization.ClusterUID != completion.ClusterUID ||
+		authorization.NewFencingGeneration != completion.FencingGeneration || authorization.ExpectedLeaseVersion == completion.LeaseResourceVersion {
+		return ErrUnauthorized
+	}
+	if state == "Applied" && generation == completion.FencingGeneration {
+		var activeRegistration, activeKey string
+		if err = tx.QueryRow(ctx, `SELECT registration_id::text,key_id FROM agent_identities WHERE cluster_id=$1`, completion.ManagedClusterID).Scan(&activeRegistration, &activeKey); err != nil {
+			return err
+		}
+		if activeRegistration != completion.NewClusterID || activeKey != completion.NewIdentityKeyID {
+			return ErrConflict
+		}
+		return tx.Commit(ctx)
+	}
+	if state != "Authorized" || generation != authorization.ExpectedFencingGeneration || oldRegistrationID != authorization.OldClusterID {
+		return ErrConflict
+	}
+	var activeKey string
+	err = tx.QueryRow(ctx, `SELECT key_id FROM agent_identities WHERE cluster_id=$1 AND registration_id=$2 AND revoked_at IS NULL FOR UPDATE`, completion.ManagedClusterID, authorization.OldClusterID).Scan(&activeKey)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrConflict
+	}
+	if err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `UPDATE agent_identities SET registration_id=$2,key_id=$3,public_key=$4,expires_at=now()+interval '24 hours',revoked_at=NULL WHERE cluster_id=$1 AND registration_id=$5`, completion.ManagedClusterID, completion.NewClusterID, completion.NewIdentityKeyID, replacementPublic, authorization.OldClusterID); err != nil {
+		return classify(err)
+	}
+	if _, err = tx.Exec(ctx, `UPDATE clusters SET fencing_generation=$2 WHERE id=$1 AND fencing_generation=$3`, completion.ManagedClusterID, completion.FencingGeneration, authorization.ExpectedFencingGeneration); err != nil {
 		return err
 	}
 	if _, err = tx.Exec(ctx, `UPDATE registration_recoveries SET state='Applied',completed_at=now() WHERE id=$1 AND state='Authorized'`, completion.RecoveryID); err != nil {
 		return err
 	}
-	if err = audit(ctx, tx, org, "agent:"+key, "registration_recovery.applied", cluster, nonce, recoveryMetadata(completion.RecoveryID, "", authorization.Mode)); err != nil {
+	if err = audit(ctx, tx, org, "agent:"+completion.NewIdentityKeyID, "registration_recovery.applied", completion.ManagedClusterID, completion.RecoveryID, recoveryMetadata(completion.RecoveryID, "", authorization.Mode)); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

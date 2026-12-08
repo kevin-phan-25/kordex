@@ -59,8 +59,12 @@ const (
 // identity and durable operation state. It is advisory to the hub; the local
 // operator independently rechecks every safety boundary before transfer.
 type RegistrationRecoveryEvidence struct {
+	// OldClusterID and NewClusterID are registration identities. ManagedClusterID
+	// is the permanent KORDEX cluster record ID; the API derives it from the
+	// existing registration and binds it into the signed authorization.
 	OldClusterID           string                          `json:"oldClusterId"`
 	NewClusterID           string                          `json:"newClusterId"`
+	ManagedClusterID       string                          `json:"managedClusterId,omitempty"`
 	ClusterUID             string                          `json:"clusterUid"`
 	LeaseResourceVersion   string                          `json:"leaseResourceVersion"`
 	FencingGeneration      int64                           `json:"fencingGeneration"`
@@ -70,6 +74,9 @@ type RegistrationRecoveryEvidence struct {
 	ActiveReservationCount int                             `json:"activeReservationCount"`
 	OldIdentityKeyID       string                          `json:"oldIdentityKeyId,omitempty"`
 	OldIdentitySignature   string                          `json:"oldIdentitySignature,omitempty"`
+	NewIdentityKeyID       string                          `json:"newIdentityKeyId"`
+	NewIdentityPublicKey   string                          `json:"newIdentityPublicKey"`
+	NewIdentitySignature   string                          `json:"newIdentitySignature"`
 	Operations             []RegistrationRecoveryOperation `json:"operations"`
 	OperationDigest        string                          `json:"operationDigest"`
 	ObservedAt             time.Time                       `json:"observedAt"`
@@ -77,6 +84,7 @@ type RegistrationRecoveryEvidence struct {
 
 func (e RegistrationRecoveryEvidence) ValidateAt(now time.Time) error {
 	if !ValidUUID(e.OldClusterID) || !ValidUUID(e.NewClusterID) || e.OldClusterID == e.NewClusterID ||
+		(e.ManagedClusterID != "" && !ValidUUID(e.ManagedClusterID)) ||
 		strings.TrimSpace(e.ClusterUID) == "" || len(e.ClusterUID) > 128 ||
 		e.LeaseResourceVersion == "" || len(e.LeaseResourceVersion) > 64 ||
 		e.FencingGeneration < 0 || e.NodeMaintenanceCount < 0 || e.NodeMaintenanceCount > MaxRegistrationRecoveryOperations ||
@@ -84,9 +92,14 @@ func (e RegistrationRecoveryEvidence) ValidateAt(now time.Time) error {
 		e.PendingAcknowledgement < 0 || e.PendingAcknowledgement > e.NodeMaintenanceCount ||
 		e.ActiveReservationCount < 0 || e.ActiveReservationCount > MaxRegistrationRecoveryOperations ||
 		(e.OldIdentityKeyID == "") != (e.OldIdentitySignature == "") || len(e.OldIdentityKeyID) > 128 || len(e.OldIdentitySignature) > 128 ||
+		len(e.NewIdentityKeyID) != 64 || len(e.NewIdentitySignature) == 0 || len(e.NewIdentitySignature) > 128 ||
 		len(e.Operations) != e.NodeMaintenanceCount ||
 		!validDigest(e.OperationDigest) || e.ObservedAt.IsZero() || e.ObservedAt.After(now.Add(ClockSkew)) || now.Sub(e.ObservedAt) > 5*time.Minute {
 		return fmt.Errorf("invalid registration recovery evidence")
+	}
+	newPublicKey, err := DecodeKey(e.NewIdentityPublicKey)
+	if err != nil || KeyID(newPublicKey) != e.NewIdentityKeyID {
+		return fmt.Errorf("invalid replacement registration key")
 	}
 	digest, err := RegistrationRecoveryOperationDigest(e.Operations)
 	if err != nil || digest != e.OperationDigest {
@@ -117,12 +130,55 @@ func SignRegistrationRecoveryEvidence(e RegistrationRecoveryEvidence, key ed2551
 	}
 	e.OldIdentityKeyID = KeyID(key.Public().(ed25519.PublicKey))
 	e.OldIdentitySignature = ""
-	payload, err := json.Marshal(e)
+	payload, err := registrationRecoveryEvidenceSigningBytes(e)
 	if err != nil {
 		return e, err
 	}
-	e.OldIdentitySignature = Proof(key, append([]byte(RegistrationRecoveryDomain), payload...))
+	e.OldIdentitySignature = Proof(key, append([]byte(RegistrationRecoveryDomain+"old-registration\n"), payload...))
 	return e, nil
+}
+
+// SignRegistrationRecoveryNewIdentity binds the proposed replacement key to
+// the complete local snapshot. Its HTTP signature alone is not persisted, so
+// the evidence carries this independently verifiable proof for reviewers and
+// the local operator.
+func SignRegistrationRecoveryNewIdentity(e RegistrationRecoveryEvidence, key ed25519.PrivateKey) (RegistrationRecoveryEvidence, error) {
+	if len(key) != ed25519.PrivateKeySize {
+		return e, fmt.Errorf("invalid replacement registration signing key")
+	}
+	e.NewIdentityKeyID = KeyID(key.Public().(ed25519.PublicKey))
+	e.NewIdentityPublicKey = EncodeKey(key.Public().(ed25519.PublicKey))
+	e.NewIdentitySignature = ""
+	payload, err := registrationRecoveryNewIdentitySigningBytes(e)
+	if err != nil {
+		return e, err
+	}
+	e.NewIdentitySignature = Proof(key, append([]byte(RegistrationRecoveryDomain+"new-registration\n"), payload...))
+	return e, nil
+}
+
+func registrationRecoveryEvidenceSigningBytes(e RegistrationRecoveryEvidence) ([]byte, error) {
+	e.OldIdentitySignature = ""
+	e.NewIdentitySignature = ""
+	return json.Marshal(e)
+}
+
+func registrationRecoveryNewIdentitySigningBytes(e RegistrationRecoveryEvidence) ([]byte, error) {
+	// The replacement proof is independent of whether the former identity can
+	// participate. Old-identity fields are separately authenticated when present.
+	e.OldIdentityKeyID = ""
+	e.OldIdentitySignature = ""
+	e.NewIdentitySignature = ""
+	return json.Marshal(e)
+}
+
+func VerifyRegistrationRecoveryNewIdentity(e RegistrationRecoveryEvidence) bool {
+	public, err := DecodeKey(e.NewIdentityPublicKey)
+	if err != nil || len(public) != ed25519.PublicKeySize || KeyID(public) != e.NewIdentityKeyID {
+		return false
+	}
+	payload, err := registrationRecoveryNewIdentitySigningBytes(e)
+	return err == nil && VerifyProof(public, append([]byte(RegistrationRecoveryDomain+"new-registration\n"), payload...), e.NewIdentitySignature)
 }
 
 // VerifyRegistrationRecoveryOldIdentity proves participation by the former
@@ -132,9 +188,8 @@ func VerifyRegistrationRecoveryOldIdentity(e RegistrationRecoveryEvidence, key e
 		return false
 	}
 	signature := e.OldIdentitySignature
-	e.OldIdentitySignature = ""
-	payload, err := json.Marshal(e)
-	return err == nil && VerifyProof(key, append([]byte(RegistrationRecoveryDomain), payload...), signature)
+	payload, err := registrationRecoveryEvidenceSigningBytes(e)
+	return err == nil && VerifyProof(key, append([]byte(RegistrationRecoveryDomain+"old-registration\n"), payload...), signature)
 }
 
 // RegistrationRecoveryAuthorization is signed by the management authority
@@ -145,6 +200,8 @@ type RegistrationRecoveryAuthorization struct {
 	RecoveryID                string    `json:"recoveryId"`
 	OldClusterID              string    `json:"oldClusterId"`
 	NewClusterID              string    `json:"newClusterId"`
+	ManagedClusterID          string    `json:"managedClusterId"`
+	NewIdentityKeyID          string    `json:"newIdentityKeyId"`
 	ClusterUID                string    `json:"clusterUid"`
 	ExpectedLeaseVersion      string    `json:"expectedLeaseResourceVersion"`
 	ExpectedFencingGeneration int64     `json:"expectedFencingGeneration"`
@@ -166,13 +223,15 @@ type SignedRegistrationRecoveryAuthorization struct {
 type RegistrationRecoveryCompletion struct {
 	RecoveryID           string `json:"recoveryId"`
 	NewClusterID         string `json:"newClusterId"`
+	ManagedClusterID     string `json:"managedClusterId"`
+	NewIdentityKeyID     string `json:"newIdentityKeyId"`
 	ClusterUID           string `json:"clusterUid"`
 	LeaseResourceVersion string `json:"leaseResourceVersion"`
 	FencingGeneration    int64  `json:"fencingGeneration"`
 }
 
 func (c RegistrationRecoveryCompletion) Validate() bool {
-	return ValidUUID(c.RecoveryID) && ValidUUID(c.NewClusterID) && c.ClusterUID != "" && len(c.ClusterUID) <= 128 &&
+	return ValidUUID(c.RecoveryID) && ValidUUID(c.NewClusterID) && ValidUUID(c.ManagedClusterID) && len(c.NewIdentityKeyID) == 64 && c.ClusterUID != "" && len(c.ClusterUID) <= 128 &&
 		c.LeaseResourceVersion != "" && len(c.LeaseResourceVersion) <= 64 && c.FencingGeneration > 0
 }
 
@@ -203,7 +262,7 @@ func VerifyRegistrationRecovery(s SignedRegistrationRecoveryAuthorization, keys 
 	if len(key) != ed25519.PublicKeySize || !VerifyProof(key, append([]byte(RegistrationRecoveryDomain), []byte(s.Authorization)...), s.Signature) {
 		return a, fmt.Errorf("invalid recovery signature")
 	}
-	if a.Version != Version || !ValidUUID(a.RecoveryID) || !ValidUUID(a.OldClusterID) || !ValidUUID(a.NewClusterID) || a.OldClusterID == a.NewClusterID ||
+	if a.Version != Version || !ValidUUID(a.RecoveryID) || !ValidUUID(a.OldClusterID) || !ValidUUID(a.NewClusterID) || a.OldClusterID == a.NewClusterID || !ValidUUID(a.ManagedClusterID) || len(a.NewIdentityKeyID) != 64 ||
 		strings.TrimSpace(a.ClusterUID) == "" || len(a.ClusterUID) > 128 || a.ExpectedLeaseVersion == "" || len(a.ExpectedLeaseVersion) > 64 ||
 		a.ExpectedFencingGeneration < 0 || a.NewFencingGeneration <= a.ExpectedFencingGeneration || !validDigest(a.OperationDigest) ||
 		strings.TrimSpace(a.Initiator) == "" || len(a.Initiator) > 255 || strings.TrimSpace(a.Approver) == "" || len(a.Approver) > 255 || a.Initiator == a.Approver ||
@@ -221,7 +280,7 @@ func ValidateRegistrationRecoveryDecision(e RegistrationRecoveryEvidence, a Regi
 	if err := e.ValidateAt(now); err != nil {
 		return err
 	}
-	if a.OldClusterID != e.OldClusterID || a.NewClusterID != e.NewClusterID || a.ClusterUID != e.ClusterUID ||
+	if a.OldClusterID != e.OldClusterID || a.NewClusterID != e.NewClusterID || !ValidUUID(e.ManagedClusterID) || a.ManagedClusterID != e.ManagedClusterID || a.NewIdentityKeyID != e.NewIdentityKeyID || a.ClusterUID != e.ClusterUID ||
 		a.ExpectedLeaseVersion != e.LeaseResourceVersion || a.ExpectedFencingGeneration != e.FencingGeneration ||
 		a.OperationDigest != e.OperationDigest || a.NewFencingGeneration <= e.FencingGeneration ||
 		a.Initiator == a.Approver || a.Initiator == "" || a.Approver == "" || !a.ExpiresAt.After(now) {
@@ -237,6 +296,9 @@ func ValidateRegistrationRecoveryDecision(e RegistrationRecoveryEvidence, a Regi
 		}
 	} else {
 		return fmt.Errorf("unsupported registration recovery mode")
+	}
+	if !VerifyRegistrationRecoveryNewIdentity(e) {
+		return fmt.Errorf("replacement registration identity did not authenticate")
 	}
 	if e.ActiveOperationCount != 0 || e.PendingAcknowledgement != 0 || e.ActiveReservationCount != 0 {
 		return fmt.Errorf("local operation or reservation state is unresolved")

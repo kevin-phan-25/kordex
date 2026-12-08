@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/json"
 	"net"
 	"os"
@@ -39,6 +40,7 @@ const (
 	registrationOperatorSA    = "kordex-operator"
 	registrationClusterID     = "11111111-1111-4111-8111-111111111111"
 	registrationOldID         = "22222222-2222-4222-8222-222222222222"
+	registrationReplacementID = "44444444-4444-4444-8444-444444444444"
 	registrationRecoveryID    = "33333333-3333-4333-8333-333333333333"
 )
 
@@ -270,7 +272,7 @@ func TestRegistrationLeaseBoundaryAllowsOnlySignedFencedRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	expiryAlone := old.DeepCopy()
-	expiryAlone.Spec.HolderIdentity = ptr.To(registrationClusterID)
+	expiryAlone.Spec.HolderIdentity = ptr.To(registrationReplacementID)
 	expiryAlone.Annotations[protocol.RegistrationClusterUIDAnnotation] = h.clusterUID
 	expiryAlone.Annotations[protocol.RegistrationFencingGenerationAnnotation] = "1"
 	expiryAlone.Annotations[protocol.RegistrationRecoveryIDAnnotation] = registrationRecoveryID
@@ -279,10 +281,18 @@ func TestRegistrationLeaseBoundaryAllowsOnlySignedFencedRecovery(t *testing.T) {
 		t.Fatalf("elapsed Lease expiry alone authorized transfer: %v", err)
 	}
 	evidence := protocol.RegistrationRecoveryEvidence{
-		OldClusterID: registrationOldID, NewClusterID: registrationClusterID, ClusterUID: h.clusterUID,
+		OldClusterID: registrationOldID, NewClusterID: registrationReplacementID, ManagedClusterID: registrationClusterID, ClusterUID: h.clusterUID,
 		LeaseResourceVersion: old.ResourceVersion, FencingGeneration: 0, ObservedAt: time.Now().UTC(),
 	}
+	_, replacementPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
 	evidence.OperationDigest, err = protocol.RegistrationRecoveryOperationDigest(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence, err = protocol.SignRegistrationRecoveryNewIdentity(evidence, replacementPrivate)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +301,8 @@ func TestRegistrationLeaseBoundaryAllowsOnlySignedFencedRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	authorization := protocol.RegistrationRecoveryAuthorization{
-		RecoveryID: registrationRecoveryID, OldClusterID: registrationOldID, NewClusterID: registrationClusterID,
+		RecoveryID: registrationRecoveryID, OldClusterID: registrationOldID, NewClusterID: registrationReplacementID,
+		ManagedClusterID: registrationClusterID, NewIdentityKeyID: evidence.NewIdentityKeyID,
 		ClusterUID: h.clusterUID, ExpectedLeaseVersion: old.ResourceVersion, ExpectedFencingGeneration: 0,
 		NewFencingGeneration: 1, OperationDigest: evidence.OperationDigest, Initiator: "oidc:first-reviewer",
 		Approver: "oidc:second-reviewer", Mode: protocol.RecoveryModeIndependent,
@@ -308,7 +319,7 @@ func TestRegistrationLeaseBoundaryAllowsOnlySignedFencedRecovery(t *testing.T) {
 
 	makeTransfer := func(base *coordinationv1.Lease) *coordinationv1.Lease {
 		next := base.DeepCopy()
-		next.Spec.HolderIdentity = ptr.To(registrationClusterID)
+		next.Spec.HolderIdentity = ptr.To(registrationReplacementID)
 		next.Spec.RenewTime = &metav1.MicroTime{Time: time.Now().UTC()}
 		next.Spec.LeaseDurationSeconds = ptr.To(int32(protocol.ConnectionTTL.Seconds()))
 		next.Annotations[protocol.RegistrationClusterUIDAnnotation] = h.clusterUID
@@ -365,7 +376,7 @@ func TestRegistrationLeaseBoundaryAllowsOnlySignedFencedRecovery(t *testing.T) {
 		t.Fatalf("concurrent signed recovery had unsafe outcomes: success=%d failed=%d", succeeded, failed)
 	}
 	transferred, err := leases.Get(h.ctx, protocol.ConnectionLease, metav1.GetOptions{})
-	if err != nil || *transferred.Spec.HolderIdentity != registrationClusterID || transferred.Annotations[protocol.RegistrationRecoveryIDAnnotation] != registrationRecoveryID || transferred.Annotations[protocol.RegistrationFencingGenerationAnnotation] != "1" {
+	if err != nil || *transferred.Spec.HolderIdentity != registrationReplacementID || transferred.Annotations[protocol.RegistrationRecoveryIDAnnotation] != registrationRecoveryID || transferred.Annotations[protocol.RegistrationFencingGenerationAnnotation] != "1" {
 		t.Fatalf("authorized recovery did not complete exactly once: lease=%+v err=%v", transferred, err)
 	}
 }
@@ -417,13 +428,23 @@ func startRegistrationAdmissionTest(t *testing.T, seedOldRegistration bool) *reg
 	if err = wh.PrepWithoutInstalling(); err != nil {
 		t.Fatal(err)
 	}
+	servingCertificate, err := tls.LoadX509KeyPair(filepath.Join(wh.LocalServingCertDir, "tls.crt"), filepath.Join(wh.LocalServingCertDir, "tls.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		if err := wh.Cleanup(); err != nil {
 			t.Error(err)
 		}
 	})
-	server := webhook.NewServer(webhook.Options{Host: wh.LocalServingHost, Port: wh.LocalServingPort, CertDir: wh.LocalServingCertDir, CertName: "tls.crt", KeyName: "tls.key"})
-	boundary := &RegistrationLeaseBoundary{Reader: adminClient, Keys: nil, ClusterID: registrationClusterID, Namespace: registrationTestNamespace, AgentServiceAccount: registrationAgentSA, OperatorServiceAccount: registrationOperatorSA}
+	server := webhook.NewServer(webhook.Options{Host: wh.LocalServingHost, Port: wh.LocalServingPort, TLSOpts: []func(*tls.Config){func(config *tls.Config) {
+		config.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &servingCertificate, nil }
+	}}})
+	registrationID := registrationClusterID
+	if seedOldRegistration {
+		registrationID = registrationReplacementID
+	}
+	boundary := &RegistrationLeaseBoundary{Reader: adminClient, Keys: nil, ManagedClusterID: registrationClusterID, RegistrationID: registrationID, Namespace: registrationTestNamespace, AgentServiceAccount: registrationAgentSA, OperatorServiceAccount: registrationOperatorSA}
 	if seedOldRegistration {
 		public, private, keyErr := ed25519.GenerateKey(rand.Reader)
 		if keyErr != nil {

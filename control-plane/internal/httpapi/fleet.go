@@ -28,7 +28,7 @@ type FleetRepository interface {
 	AgentIdentity(context.Context, string) (store.AgentKey, error)
 	CheckAgent(context.Context, string, string, string) (protocol.Identity, error)
 	AcceptReport(context.Context, string, string, string, protocol.Report) error
-	RotateAgent(context.Context, string, string, string, protocol.Rotation, string) (protocol.Identity, error)
+	RotateAgent(context.Context, string, string, string, string, protocol.Rotation, string) (protocol.Identity, error)
 	RevokeAgent(context.Context, string, string, string, string) error
 	ListNodes(context.Context, string, string, int, int) ([]protocol.Node, error)
 	MaintenancePolicyCatalog(context.Context, string, string) (store.PolicyCatalogSnapshot, error)
@@ -67,9 +67,9 @@ type MembershipListRepository interface {
 }
 
 type RegistrationRecoveryAgentRepository interface {
-	RecordRegistrationRecoveryEvidence(context.Context, string, string, string, protocol.RegistrationRecoveryEvidence) error
-	RegistrationRecoveryAuthorization(context.Context, string) (store.RegistrationRecoveryBundle, error)
-	CompleteRegistrationRecovery(context.Context, string, string, string, protocol.RegistrationRecoveryCompletion) error
+	RecordRegistrationRecoveryEvidence(context.Context, protocol.RegistrationRecoveryEvidence) error
+	RegistrationRecoveryAuthorization(context.Context, string, string) (store.RegistrationRecoveryBundle, error)
+	CompleteRegistrationRecovery(context.Context, protocol.RegistrationRecoveryCompletion) error
 }
 
 type RegistrationRecoveryRepository interface {
@@ -704,6 +704,18 @@ func (s *Server) agent(w http.ResponseWriter, r *http.Request) {
 		problem(w, 413, "report_too_large")
 		return
 	}
+	registrationID := cluster
+	if r.Pattern == "GET /v1/agent/registration-recovery/authorization" || r.Pattern == "POST /v1/agent/registration-recovery/evidence" || r.Pattern == "POST /v1/agent/registration-recovery/complete" {
+		public, decodeErr := protocol.DecodeKey(r.Header.Get(protocol.AgentPublicKeyHeader))
+		keyID := protocol.KeyID(public)
+		if decodeErr != nil || keyID != r.Header.Get("X-Kordex-Key") || !protocol.Verify(r, public, body, time.Now()) {
+			problem(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		if s.registrationRecoveryAgent(w, r, registrationID, keyID, body) {
+			return
+		}
+	}
 	key, err := repo.AgentIdentity(r.Context(), cluster)
 	if err != nil {
 		s.failure(w, r, err)
@@ -714,11 +726,7 @@ func (s *Server) agent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nonce := r.Header.Get("X-Kordex-Nonce")
-	if r.Pattern == "GET /v1/agent/registration-recovery/authorization" || r.Pattern == "POST /v1/agent/registration-recovery/evidence" {
-		if s.registrationRecoveryAgent(w, r, repo, cluster, key.KeyID, nonce, body) {
-			return
-		}
-	}
+	cluster = key.ClusterID
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		if len(body) > 0 {
 			problem(w, 400, "unexpected_body")
@@ -729,6 +737,9 @@ func (s *Server) agent(w http.ResponseWriter, r *http.Request) {
 			s.failure(w, r, err)
 			return
 		}
+		v.ClusterID = registrationID
+		v.RegistrationID = registrationID
+		v.ManagedClusterID = key.ClusterID
 		write(w, 200, v)
 		return
 	}
@@ -739,11 +750,14 @@ func (s *Server) agent(w http.ResponseWriter, r *http.Request) {
 		if !decode(w, r, &input) {
 			return
 		}
-		v, err := repo.RotateAgent(r.Context(), cluster, key.KeyID, nonce, input, requestID(r))
+		v, err := repo.RotateAgent(r.Context(), cluster, registrationID, key.KeyID, nonce, input, requestID(r))
 		if err != nil {
 			s.failure(w, r, err)
 			return
 		}
+		v.ClusterID = registrationID
+		v.RegistrationID = registrationID
+		v.ManagedClusterID = key.ClusterID
 		write(w, 200, v)
 		return
 	}

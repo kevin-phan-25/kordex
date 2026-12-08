@@ -11289,6 +11289,14 @@
             "type": "string",
             "format": "uuid"
           },
+          "registrationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "managedClusterId": {
+            "type": "string",
+            "format": "uuid"
+          },
           "keyId": {
             "type": "string",
             "minLength": 1,

@@ -23,9 +23,10 @@ import (
 )
 
 const (
-	recoveryOldID = "11111111-1111-4111-8111-111111111111"
-	recoveryNewID = "22222222-2222-4222-8222-222222222222"
-	recoveryID    = "33333333-3333-4333-8333-333333333333"
+	recoveryOldID     = "11111111-1111-4111-8111-111111111111"
+	recoveryNewID     = "22222222-2222-4222-8222-222222222222"
+	recoveryManagedID = "44444444-4444-4444-8444-444444444444"
+	recoveryID        = "33333333-3333-4333-8333-333333333333"
 )
 
 func recoveryFixture(t *testing.T, now time.Time, mutate func(*coordinationv1.Lease, *operations.NodeMaintenance)) (*RegistrationRecoveryReconciler, *operations.RegistrationRecovery, *coordinationv1.Lease, *operations.NodeMaintenance, ed25519.PrivateKey) {
@@ -70,12 +71,20 @@ func recoveryFixture(t *testing.T, now time.Time, mutate func(*coordinationv1.Le
 	if err != nil {
 		t.Fatal(err)
 	}
-	evidence := protocol.RegistrationRecoveryEvidence{OldClusterID: recoveryOldID, NewClusterID: recoveryNewID, ClusterUID: "cluster-uid", LeaseResourceVersion: lease.ResourceVersion, FencingGeneration: 0, NodeMaintenanceCount: len(snapshots), ActiveOperationCount: activeOperations, PendingAcknowledgement: pendingAcknowledgements, Operations: snapshots, OperationDigest: digest, ObservedAt: now}
+	_, newPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence := protocol.RegistrationRecoveryEvidence{OldClusterID: recoveryOldID, NewClusterID: recoveryNewID, ManagedClusterID: recoveryManagedID, ClusterUID: "cluster-uid", LeaseResourceVersion: lease.ResourceVersion, FencingGeneration: 0, NodeMaintenanceCount: len(snapshots), ActiveOperationCount: activeOperations, PendingAcknowledgement: pendingAcknowledgements, Operations: snapshots, OperationDigest: digest, ObservedAt: now}
+	evidence, err = protocol.SignRegistrationRecoveryNewIdentity(evidence, newPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
 	encodedEvidence, err := json.Marshal(evidence)
 	if err != nil {
 		t.Fatal(err)
 	}
-	authorization := protocol.RegistrationRecoveryAuthorization{RecoveryID: recoveryID, OldClusterID: recoveryOldID, NewClusterID: recoveryNewID, ClusterUID: "cluster-uid", ExpectedLeaseVersion: lease.ResourceVersion, ExpectedFencingGeneration: 0, NewFencingGeneration: 1, OperationDigest: digest, Initiator: "oidc:first", Approver: "oidc:second", Mode: protocol.RecoveryModeIndependent, IssuedAt: now, ExpiresAt: now.Add(time.Minute)}
+	authorization := protocol.RegistrationRecoveryAuthorization{RecoveryID: recoveryID, OldClusterID: recoveryOldID, NewClusterID: recoveryNewID, ManagedClusterID: recoveryManagedID, NewIdentityKeyID: evidence.NewIdentityKeyID, ClusterUID: "cluster-uid", ExpectedLeaseVersion: lease.ResourceVersion, ExpectedFencingGeneration: 0, NewFencingGeneration: 1, OperationDigest: digest, Initiator: "oidc:first", Approver: "oidc:second", Mode: protocol.RecoveryModeIndependent, IssuedAt: now, ExpiresAt: now.Add(time.Minute)}
 	signed, err := protocol.SignRegistrationRecovery(authorization, private)
 	if err != nil {
 		t.Fatal(err)
@@ -96,7 +105,7 @@ func recoveryFixture(t *testing.T, now time.Time, mutate func(*coordinationv1.Le
 		objects = append(objects, maintenance)
 	}
 	client := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(cr).WithObjects(objects...).Build()
-	r := &RegistrationRecoveryReconciler{Client: client, Reader: client, Keys: map[string]ed25519.PublicKey{protocol.KeyID(public): public}, ClusterID: recoveryNewID, Namespace: "kordex-system", Now: func() time.Time { return now }}
+	r := &RegistrationRecoveryReconciler{Client: client, Reader: client, Keys: map[string]ed25519.PublicKey{protocol.KeyID(public): public}, ManagedClusterID: recoveryManagedID, RegistrationID: recoveryNewID, Namespace: "kordex-system", Now: func() time.Time { return now }}
 	return r, cr, lease, maintenance, private
 }
 

@@ -22,12 +22,13 @@ import (
 )
 
 type RegistrationRecoveryReconciler struct {
-	Client    client.Client
-	Reader    client.Reader
-	Keys      map[string]ed25519.PublicKey
-	ClusterID string
-	Namespace string
-	Now       func() time.Time
+	Client           client.Client
+	Reader           client.Reader
+	Keys             map[string]ed25519.PublicKey
+	ManagedClusterID string
+	RegistrationID   string
+	Namespace        string
+	Now              func() time.Time
 }
 
 func (r *RegistrationRecoveryReconciler) SetupWithManager(mgr ctrl.Manager) error {
@@ -57,7 +58,7 @@ func (r *RegistrationRecoveryReconciler) Reconcile(ctx context.Context, request 
 			expiredAuthorization = err == nil
 		}
 	}
-	if err != nil || authorization.RecoveryID != stringIDFromName(recovery.Name) || authorization.NewClusterID != r.ClusterID || recovery.Namespace != r.Namespace {
+	if err != nil || authorization.RecoveryID != stringIDFromName(recovery.Name) || authorization.NewClusterID != r.RegistrationID || authorization.ManagedClusterID != r.ManagedClusterID || recovery.Namespace != r.Namespace {
 		return r.reject(ctx, &recovery, "InvalidAuthorization")
 	}
 	var namespace corev1.Namespace

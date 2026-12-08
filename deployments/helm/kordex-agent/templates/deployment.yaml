@@ -95,7 +95,9 @@ spec:
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: {{ .Values.telemetry.otlpEndpoint | quote }}
             - name: KORDEX_CLUSTER_ID
-              value: {{ required "clusterID required" .Values.clusterID | quote }}
+              value: {{ required "clusterID or registrationID required" (default .Values.clusterID .Values.registrationID) | quote }}
+            - name: KORDEX_MANAGED_CLUSTER_ID
+              value: {{ required "clusterID or managedClusterID required" (default .Values.clusterID .Values.managedClusterID) | quote }}
             - name: KORDEX_NAMESPACE
               valueFrom:
                 fieldRef:

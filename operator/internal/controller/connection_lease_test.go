@@ -20,7 +20,7 @@ func TestConnectionLeaseInitializerInitializesOnlyUnownedCurrentCluster(t *testi
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}},
 		&coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: protocol.ConnectionLease, Namespace: "kordex-system"}},
 	)
-	initializer := ConnectionLeaseInitializer{Kube: kube, Namespace: "kordex-system", ClusterID: clusterID, Now: func() time.Time { return now }}
+	initializer := ConnectionLeaseInitializer{Kube: kube, Namespace: "kordex-system", RegistrationID: clusterID, Now: func() time.Time { return now }}
 	if err := initializer.initialize(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +44,7 @@ func TestConnectionLeaseInitializerNeverAdoptsExpiredForeignHolder(t *testing.T)
 		protocol.RegistrationClusterUIDAnnotation: "cluster-uid", protocol.RegistrationFencingGenerationAnnotation: "0",
 	}}, Spec: coordinationv1.LeaseSpec{HolderIdentity: &foreign, RenewTime: &oldRenewal, LeaseDurationSeconds: pointerInt32(int32(protocol.ConnectionTTL.Seconds()))}}
 	kube := fake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}}, lease)
-	initializer := ConnectionLeaseInitializer{Kube: kube, Namespace: "kordex-system", ClusterID: clusterID}
+	initializer := ConnectionLeaseInitializer{Kube: kube, Namespace: "kordex-system", RegistrationID: clusterID}
 	if err := initializer.initialize(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +69,7 @@ func TestConnectionLeaseInitializerRejectsClusterUIDAndRecoveredGenerationMismat
 		t.Run(tc.name, func(t *testing.T) {
 			lease := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: protocol.ConnectionLease, Namespace: "kordex-system", Annotations: tc.annotations}}
 			kube := fake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}}, lease)
-			initializer := ConnectionLeaseInitializer{Kube: kube, Namespace: "kordex-system", ClusterID: clusterID}
+			initializer := ConnectionLeaseInitializer{Kube: kube, Namespace: "kordex-system", RegistrationID: clusterID}
 			if err := initializer.initialize(context.Background()); err == nil {
 				t.Fatal("inconsistent identity metadata was accepted")
 			}

@@ -72,7 +72,7 @@ func (s *Server) registrationRecoveryAdmin(w http.ResponseWriter, r *http.Reques
 	}{Recovery: result, Authorization: signed})
 }
 
-func (s *Server) registrationRecoveryAgent(w http.ResponseWriter, r *http.Request, repo FleetRepository, cluster, keyID, nonce string, body []byte) bool {
+func (s *Server) registrationRecoveryAgent(w http.ResponseWriter, r *http.Request, registrationID, keyID string, body []byte) bool {
 	recoveryRepo, ok := s.repo.(RegistrationRecoveryAgentRepository)
 	if !ok {
 		problem(w, http.StatusServiceUnavailable, "registration_recovery_unavailable")
@@ -84,11 +84,7 @@ func (s *Server) registrationRecoveryAgent(w http.ResponseWriter, r *http.Reques
 			problem(w, http.StatusBadRequest, "unexpected_body")
 			return true
 		}
-		if _, err := repo.CheckAgent(r.Context(), cluster, keyID, nonce); err != nil {
-			s.failure(w, r, err)
-			return true
-		}
-		result, err := recoveryRepo.RegistrationRecoveryAuthorization(r.Context(), cluster)
+		result, err := recoveryRepo.RegistrationRecoveryAuthorization(r.Context(), registrationID, keyID)
 		if err != nil {
 			s.failure(w, r, err)
 			return true
@@ -103,7 +99,11 @@ func (s *Server) registrationRecoveryAgent(w http.ResponseWriter, r *http.Reques
 			problem(w, http.StatusBadRequest, "invalid_registration_recovery_evidence")
 			return true
 		}
-		if err := recoveryRepo.RecordRegistrationRecoveryEvidence(r.Context(), cluster, keyID, nonce, evidence); err != nil {
+		if evidence.NewClusterID != registrationID || evidence.NewIdentityKeyID != keyID || !protocol.VerifyRegistrationRecoveryNewIdentity(evidence) {
+			problem(w, http.StatusUnauthorized, "invalid_replacement_registration_proof")
+			return true
+		}
+		if err := recoveryRepo.RecordRegistrationRecoveryEvidence(r.Context(), evidence); err != nil {
 			s.failure(w, r, err)
 			return true
 		}
@@ -117,7 +117,11 @@ func (s *Server) registrationRecoveryAgent(w http.ResponseWriter, r *http.Reques
 			problem(w, http.StatusBadRequest, "invalid_registration_recovery_completion")
 			return true
 		}
-		if err := recoveryRepo.CompleteRegistrationRecovery(r.Context(), cluster, keyID, nonce, completion); err != nil {
+		if completion.NewClusterID != registrationID || completion.NewIdentityKeyID != keyID {
+			problem(w, http.StatusUnauthorized, "invalid_replacement_registration_proof")
+			return true
+		}
+		if err := recoveryRepo.CompleteRegistrationRecovery(r.Context(), completion); err != nil {
 			s.failure(w, r, err)
 			return true
 		}
