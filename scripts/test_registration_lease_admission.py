@@ -10,6 +10,7 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
+MAINTENANCE_SMOKE = ROOT / "tests/integration/maintenance_smoke.py"
 
 
 def documents(text: str) -> list[dict]:
@@ -137,6 +138,15 @@ class RegistrationLeaseAdmissionPackaging(unittest.TestCase):
         agent_role = next(obj for obj in objects if obj.get("kind") == "Role" and obj.get("metadata", {}).get("name") == "kordex-agent")
         lease_rule = next(rule for rule in agent_role["rules"] if rule.get("apiGroups") == ["coordination.k8s.io"] and "kordex-hub-connection" in rule.get("resourceNames", []))
         self.assertEqual(set(lease_rule["verbs"]), {"get", "update"})
+
+
+class MaintenanceSmokeLeaseFixture(unittest.TestCase):
+    def test_connection_lease_fixture_is_rendered_from_agent_chart_only(self) -> None:
+        source = MAINTENANCE_SMOKE.read_text(encoding="utf-8")
+        self.assertNotIn("templates/connection-lease.yaml", source)
+        self.assertIn("'templates/identity.yaml', 'templates/rbac.yaml'", source)
+        operator_templates = "'templates/ledger.yaml', 'templates/capabilities-lease.yaml',\n                         'templates/rbac.yaml'"
+        self.assertIn(operator_templates, source)
 
 
 if __name__ == "__main__":
