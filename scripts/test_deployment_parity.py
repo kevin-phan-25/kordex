@@ -475,6 +475,59 @@ class DeploymentParityTests(unittest.TestCase):
             with self.subTest(deployment=name, component="operator"):
                 self.assertEqual(selected_env(objects, "operator", set(expected_operator)), expected_operator)
 
+    def test_agent_recovery_rbac_is_available_without_maintenance(self) -> None:
+        def role_rules(objects: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            role = next((item for item in objects if item.get("kind") == "Role"
+                         and any("registrationrecoveries" in rule.get("resources", [])
+                                 for rule in item.get("rules", []))), None)
+            self.assertIsNotNone(role, "missing agent recovery Role")
+            return role.get("rules", [])
+
+        def verbs_for(rules: list[dict[str, Any]], api_group: str, resource: str) -> set[str]:
+            return {
+                verb
+                for rule in rules
+                if api_group in rule.get("apiGroups", []) and resource in rule.get("resources", [])
+                for verb in rule.get("verbs", [])
+            }
+
+        for deployment, objects in (("helm", self.helm_objects["agent"]),
+                                    ("kustomize", self.kustom_spoke)):
+            with self.subTest(deployment=deployment):
+                rules = role_rules(objects)
+                recovery_verbs = verbs_for(rules, "operations.kordex.local", "registrationrecoveries")
+                self.assertEqual(recovery_verbs, {"get", "list", "create"})
+                self.assertIn("get", verbs_for(rules, "operations.kordex.local", "nodemaintenances"))
+                self.assertIn("list", verbs_for(rules, "operations.kordex.local", "nodemaintenances"))
+                lease_verbs = verbs_for(rules, "coordination.k8s.io", "leases")
+                self.assertIn("get", lease_verbs)
+                self.assertIn("update", lease_verbs)
+
+        helm_rules = role_rules(self.helm_objects["agent"])
+        self.assertFalse(
+            verbs_for(helm_rules, "operations.kordex.local", "registrationrecoveries")
+            & {"update", "patch", "delete"},
+            "agent recovery RBAC must not authorize editing or deleting recovery records",
+        )
+
+        maintenance_agent = documents(run([
+            self.helm, "template", "kordex-agent", "deployments/helm/kordex-agent",
+            "--namespace", "kordex-system",
+            "--set", "controlPlaneURL=https://hub.example",
+            "--set", f"clusterID={CLUSTER_ID}",
+            "--set", "enrollmentSecretName=kordex-enrollment",
+            "--set", "maintenance.enabled=true",
+        ]))
+        enabled_rules = role_rules(maintenance_agent)
+        self.assertEqual(
+            verbs_for(enabled_rules, "operations.kordex.local", "registrationrecoveries"),
+            {"get", "list", "create"},
+        )
+        self.assertTrue(
+            {"get", "list", "create", "patch"}
+            <= verbs_for(enabled_rules, "operations.kordex.local", "nodemaintenances")
+        )
+
     def test_otlp_tracing_is_wired_to_api_and_scheduler_but_default_off(self) -> None:
         def endpoint(workload: dict[str, Any], objects: list[dict[str, Any]]) -> str:
             envs = workload["spec"]["template"]["spec"]["containers"][0].get("env", [])

@@ -296,10 +296,43 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         # connection Lease. The operator later initializes it under admission.
         for template in ['templates/identity.yaml', 'templates/rbac.yaml']:
             chart('kordex-agent', template, cluster_id, ['controlPlaneURL=https://hub.example',
-                  'enrollmentSecretName=enrollment', 'maintenance.enabled=true'])
+                  'enrollmentSecretName=enrollment', 'maintenance.enabled=false'])
 
         agent_config = directory/'agent.kubeconfig'
         service_account_config(agent_config, 'smoke-agent')
+
+        def agent_can(action, resource, resource_name=None):
+            args = [kubectl, '--kubeconfig', str(agent_config), 'auth', 'can-i', action, resource]
+            if resource_name:
+                args += ['--resource-name='+resource_name]
+            args += ['-n', namespace]
+            result = subprocess.run(args, text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, check=False)
+            if result.returncode != 0:
+                raise RuntimeError('agent authorization query failed: '+result.stdout[-1000:])
+            return result.stdout.strip().lower() == 'yes'
+
+        for action in ('get', 'list', 'create'):
+            if not agent_can(action, 'registrationrecoveries.operations.kordex.local'):
+                raise RuntimeError('maintenance-disabled agent lacks '+action+' on local recovery records')
+        for action in ('update', 'patch', 'delete'):
+            if agent_can(action, 'registrationrecoveries.operations.kordex.local'):
+                raise RuntimeError('agent unexpectedly has '+action+' on registration recovery records')
+        for action in ('get', 'list'):
+            if not agent_can(action, 'nodemaintenances.operations.kordex.local'):
+                raise RuntimeError('maintenance-disabled agent lacks '+action+' on durable operation records')
+        if agent_can('create', 'nodemaintenances.operations.kordex.local'):
+            raise RuntimeError('maintenance-disabled agent unexpectedly has NodeMaintenance creation permission')
+
+        # Recovery and same-holder connection Lease renewal must remain available
+        # while disruptive operation permissions are disabled.
+        if (not agent_can('get', 'leases.coordination.k8s.io', 'kordex-hub-connection')
+                or not agent_can('update', 'leases.coordination.k8s.io', 'kordex-hub-connection')):
+            raise RuntimeError('maintenance-disabled agent cannot access its renewal Lease permissions')
+
+        chart('kordex-agent', 'templates/rbac.yaml', cluster_id,
+              ['controlPlaneURL=https://hub.example', 'enrollmentSecretName=enrollment',
+               'maintenance.enabled=true'])
         agent_env = dict(os.environ, KUBECONFIG=str(agent_config), KORDEX_NAMESPACE=namespace,
             KORDEX_CONTROL_PLANE_URL=base, KORDEX_CLUSTER_ID=cluster_id,
             KORDEX_HEALTH_ADDR=local_listener_address(),
