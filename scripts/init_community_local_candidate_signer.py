@@ -12,8 +12,11 @@ import sys
 
 
 def main() -> int:
-    signing = Path.home() / ".local/state/kordex/private-candidates/signing"
+    private_root = Path.home() / ".local/state/kordex/private-candidates"
+    signing = private_root / "signing"
     cosign = Path.home() / ".local/state/kordex/private-candidates/tools/bin/cosign"
+    private_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_root.chmod(0o700)
     signing.mkdir(mode=0o700, parents=True, exist_ok=True)
     signing.chmod(0o700)
     prefix = signing / "community-local-candidate"

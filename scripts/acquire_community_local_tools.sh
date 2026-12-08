@@ -2,13 +2,14 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-STATE_DIR="${HOME}/.local/state/kordex/private-candidates/tools"
+PRIVATE_ROOT="${HOME}/.local/state/kordex/private-candidates"
+STATE_DIR="${PRIVATE_ROOT}/tools"
 BIN_DIR="${STATE_DIR}/bin"
 DOWNLOAD_DIR="${STATE_DIR}/downloads"
 LOCK="${ROOT}/scripts/community-local-build-tools.json"
-mkdir -p -m 0700 "$BIN_DIR" "$DOWNLOAD_DIR"
-chmod 0700 "$STATE_DIR" "$BIN_DIR" "$DOWNLOAD_DIR"
-[[ ! -L "$STATE_DIR" && ! -L "$BIN_DIR" && ! -L "$DOWNLOAD_DIR" ]]
+mkdir -p -m 0700 "$PRIVATE_ROOT" "$BIN_DIR" "$DOWNLOAD_DIR"
+chmod 0700 "$PRIVATE_ROOT" "$STATE_DIR" "$BIN_DIR" "$DOWNLOAD_DIR"
+[[ ! -L "$PRIVATE_ROOT" && ! -L "$STATE_DIR" && ! -L "$BIN_DIR" && ! -L "$DOWNLOAD_DIR" ]]
 
 lock_value() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$LOCK" "$1"; }
 fetch() { curl --fail --location --silent --show-error --retry 3 "$1" --output "$2"; }
