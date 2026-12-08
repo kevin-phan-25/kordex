@@ -108,7 +108,7 @@ class CommunityReleaseContractTests(unittest.TestCase):
         self.assertEqual(len(set(release.COMPONENTS)), 5)
 
     def test_exact_semver_rc_tag_and_source_commit(self) -> None:
-        release.validate_release("v0.7.0-rc.6", release.SOURCE_COMMIT)
+        release.validate_release("v0.7.0-rc.7", release.SOURCE_COMMIT)
         for tag, sha in (("v0.7.0", release.SOURCE_COMMIT),
                          ("v0.7.0-rc.1", "cc131ab1b7a368457a3f328ba9675e29842e9722"),
                          (release.RELEASE_TAG, "0" * 40)):
@@ -198,7 +198,7 @@ class CommunityReleaseContractTests(unittest.TestCase):
     def test_cosign_verification_rejects_wrong_identity_and_digest(self) -> None:
         image = release.IMAGE_PREFIX + "agent"
         digest = "sha256:" + "a" * 64
-        expected = "https://github.com/kevin-phan-25/kordex/.github/workflows/community-rc-release.yaml@refs/tags/v0.7.0-rc.6"
+        expected = "https://github.com/kevin-phan-25/kordex/.github/workflows/community-rc-release.yaml@refs/tags/v0.7.0-rc.7"
         valid = [{"critical": {"identity": {"docker-reference": image},
                                "image": {"docker-manifest-digest": digest}},
                   "optional": {"Subject": expected,
@@ -463,7 +463,12 @@ class CommunityReleaseContractTests(unittest.TestCase):
             self.assertIn("--from-file=admin-subject=", installation)
             self.assertNotIn("--from-literal=admin-subject=", installation)
             release_notes = (output / "RELEASE_NOTES.md").read_text()
-            self.assertIn("v0.7.0-rc.6", release_notes)
+            self.assertIn("v0.7.0-rc.7", release_notes)
+            self.assertIn("RC7 candidate changes", release_notes)
+            self.assertIn("guided cluster onboarding flow as", release_notes)
+            self.assertIn("only `get` access to", release_notes)
+            self.assertIn("matches a fresh Metrics API observation", release_notes)
+            self.assertIn("unpaired private seed", release_notes)
             self.assertIn("RC6 candidate changes", release_notes)
             self.assertIn("bounded dashboard logout fallback", release_notes)
             self.assertIn("RC5 still requires", release_notes)
@@ -528,7 +533,7 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
     def test_release_commit_component_set_arch_and_no_m3_images(self) -> None:
         workflow_text = WORKFLOW_PATH.read_text()
         release_job = self.workflow["jobs"]["validate-community-images"]
-        self.assertEqual(release.SOURCE_COMMIT, "ad3d7432d86d1c3547d225b2f7638bdaa528eec3")
+        self.assertEqual(release.SOURCE_COMMIT, "f82bc0e2e6cdb2723939e390b98b1e9ca163deea")
         self.assertNotIn("6595b4a30773d18c3f689497d2b9f393d7dd8ad7", workflow_text)
         self.assertEqual(release_job["strategy"]["matrix"]["component"],
                          ["control-plane", "dashboard", "agent", "agent-relay", "operator"])

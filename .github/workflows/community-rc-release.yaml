@@ -7,7 +7,7 @@ on:
         description: Frozen Community release-candidate version
         type: string
         required: true
-        default: v0.7.0-rc.6
+        default: v0.7.0-rc.7
       publish_images:
         description: Publish the fully validated five-image set to GHCR
         type: boolean
@@ -42,7 +42,7 @@ jobs:
       - name: Check out frozen Community source
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
-          ref: ad3d7432d86d1c3547d225b2f7638bdaa528eec3
+          ref: f82bc0e2e6cdb2723939e390b98b1e9ca163deea
           path: release-source
           persist-credentials: false
       - name: Install pinned release validation dependencies
@@ -50,10 +50,10 @@ jobs:
       - name: Verify release contract and digest-pinned build materials
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
-          SOURCE_SHA: ad3d7432d86d1c3547d225b2f7638bdaa528eec3
+          SOURCE_SHA: f82bc0e2e6cdb2723939e390b98b1e9ca163deea
         run: |
           set -euo pipefail
-          [[ "$RELEASE_TAG" == v0.7.0-rc.6 && "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$RELEASE_TAG" == v0.7.0-rc.7 && "$GITHUB_REF" == refs/heads/main ]]
           [[ "$(git -C release-source rev-parse HEAD)" == "$SOURCE_SHA" ]]
           python3 workflow-source/scripts/community_rc_release.py validate --release-tag "$RELEASE_TAG" --source-commit "$SOURCE_SHA"
           python3 release-source/scripts/verify_container_base_lock.py
@@ -80,7 +80,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       RELEASE_TAG: ${{ inputs.release_tag }}
-      SOURCE_SHA: ad3d7432d86d1c3547d225b2f7638bdaa528eec3
+      SOURCE_SHA: f82bc0e2e6cdb2723939e390b98b1e9ca163deea
       IMAGE: ghcr.io/${{ github.repository_owner }}/kordex-${{ matrix.component }}
       ARCHIVE_NAME: kordex-${{ matrix.component }}.oci.tar
     steps:
@@ -92,7 +92,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
-          ref: ad3d7432d86d1c3547d225b2f7638bdaa528eec3
+          ref: f82bc0e2e6cdb2723939e390b98b1e9ca163deea
           path: release-source
           persist-credentials: false
       - name: Build AMD64 candidate into local OCI archive; do not upload
@@ -107,7 +107,7 @@ jobs:
           provenance: false
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=ad3d7432d86d1c3547d225b2f7638bdaa528eec3
+            org.opencontainers.image.revision=f82bc0e2e6cdb2723939e390b98b1e9ca163deea
             org.opencontainers.image.version=${{ inputs.release_tag }}
       - name: Derive digest from the OCI manifest in the local archive
         id: candidate
@@ -265,7 +265,7 @@ jobs:
       - name: Require exactly five completely validated candidates
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
-          SOURCE_SHA: ad3d7432d86d1c3547d225b2f7638bdaa528eec3
+          SOURCE_SHA: f82bc0e2e6cdb2723939e390b98b1e9ca163deea
         run: |
           python3 scripts/community_rc_release.py verify-candidate-set \
             --evidence-dir candidate-evidence --release-tag "$RELEASE_TAG" --source-commit "$SOURCE_SHA"
@@ -284,7 +284,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
-          ref: ad3d7432d86d1c3547d225b2f7638bdaa528eec3
+          ref: f82bc0e2e6cdb2723939e390b98b1e9ca163deea
           path: release-source
           persist-credentials: false
       - uses: azure/setup-helm@b9e51907a09c216f16ebe8536097933489208112 # v4.3.0
@@ -309,7 +309,7 @@ jobs:
       - name: Assemble checksum-protected private candidate installers
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
-          SOURCE_SHA: ad3d7432d86d1c3547d225b2f7638bdaa528eec3
+          SOURCE_SHA: f82bc0e2e6cdb2723939e390b98b1e9ca163deea
         run: |
           set -euo pipefail
           python3 workflow-source/scripts/community_rc_release.py package-candidate \
@@ -330,7 +330,7 @@ jobs:
       github.ref == 'refs/heads/main' &&
       inputs.publish_images == true &&
       inputs.confirm_public_visibility == true &&
-      inputs.release_tag == 'v0.7.0-rc.6'
+      inputs.release_tag == 'v0.7.0-rc.7'
     needs: [verify-five-candidates]
     runs-on: ubuntu-latest
     environment:
@@ -349,7 +349,7 @@ jobs:
       github.ref == 'refs/heads/main' &&
       inputs.publish_images == true &&
       inputs.confirm_public_visibility == true &&
-      inputs.release_tag == 'v0.7.0-rc.6'
+      inputs.release_tag == 'v0.7.0-rc.7'
     needs: [verify-five-candidates, publication-approval]
     runs-on: ubuntu-latest
     permissions:
@@ -364,10 +364,10 @@ jobs:
         component: [control-plane, dashboard, agent, agent-relay, operator]
     env:
       RELEASE_TAG: ${{ inputs.release_tag }}
-      SOURCE_SHA: ad3d7432d86d1c3547d225b2f7638bdaa528eec3
+      SOURCE_SHA: f82bc0e2e6cdb2723939e390b98b1e9ca163deea
       IMAGE: ghcr.io/${{ github.repository_owner }}/kordex-${{ matrix.component }}
       COMPONENT: ${{ matrix.component }}
-      CANDIDATE_TAG: rc6-${{ github.run_id }}-${{ github.run_attempt }}
+      CANDIDATE_TAG: rc7-${{ github.run_id }}-${{ github.run_attempt }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
@@ -377,7 +377,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
-          ref: ad3d7432d86d1c3547d225b2f7638bdaa528eec3
+          ref: f82bc0e2e6cdb2723939e390b98b1e9ca163deea
           path: release-source
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -557,7 +557,7 @@ jobs:
       github.ref == 'refs/heads/main' &&
       inputs.publish_images == true &&
       inputs.confirm_public_visibility == true &&
-      inputs.release_tag == 'v0.7.0-rc.6'
+      inputs.release_tag == 'v0.7.0-rc.7'
     needs: [publish-validated-images]
     runs-on: ubuntu-latest
     permissions:
@@ -571,7 +571,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
-          ref: ad3d7432d86d1c3547d225b2f7638bdaa528eec3
+          ref: f82bc0e2e6cdb2723939e390b98b1e9ca163deea
           path: release-source
           persist-credentials: false
       - uses: azure/setup-helm@b9e51907a09c216f16ebe8536097933489208112 # v4.3.0
@@ -592,7 +592,7 @@ jobs:
       - name: Assemble digest-pinned installers after all registry images verify
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
-          SOURCE_SHA: ad3d7432d86d1c3547d225b2f7638bdaa528eec3
+          SOURCE_SHA: f82bc0e2e6cdb2723939e390b98b1e9ca163deea
         run: |
           set -euo pipefail
           python3 workflow-source/scripts/community_rc_release.py package \
