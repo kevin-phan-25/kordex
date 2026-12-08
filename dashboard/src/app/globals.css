@@ -181,6 +181,7 @@ button { cursor: pointer; }
 .profile form { flex: none; }
 
 .main { min-height: 100vh; margin-left: 236px; transition: margin-left .18s ease; }
+.logout-overlay { position: fixed; z-index: 1000; inset: 0; display: grid; place-items: center; padding: 24px; background: var(--app-bg); color: var(--text); font-size: 15px; font-weight: 600; }
 .topbar {
   position: sticky;
   z-index: 15;

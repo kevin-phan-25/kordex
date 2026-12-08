@@ -2,7 +2,7 @@
 
 import Link from 'next/link'
 import {usePathname, useSearchParams} from 'next/navigation'
-import {useState} from 'react'
+import {useLayoutEffect,useRef,useState} from 'react'
 import {
   Activity,
   Bell,
@@ -30,6 +30,7 @@ import {
 import {OrganizationSwitcher} from './organization-switcher'
 import {GlobalSearch} from './global-search'
 import {nextThemePreference, readThemePreference} from '../lib/theme'
+import {submitLogoutAsDocumentNavigation} from '../lib/logout-navigation'
 
 type Identity={name:string;email:string;role:string;subject:string}
 type NavigationItem={label:string;href:string;Icon:typeof Grid2X2}
@@ -73,6 +74,9 @@ export function Shell({children,brand,edition='Community',identity,organization,
   const [mobileOpen,setMobileOpen]=useState(false)
   const [collapsed,setCollapsed]=useState(false)
   const [expandedGroups,setExpandedGroups]=useState<Record<string,boolean>>({})
+  const [signingOut,setSigningOut]=useState(false)
+  const logoutStatus=useRef<HTMLDivElement>(null)
+  useLayoutEffect(()=>{if(signingOut)logoutStatus.current?.focus()},[signingOut])
   function cycleTheme(){
     const current=readThemePreference(document.documentElement.dataset.theme)
     const next=nextThemePreference(current)
@@ -115,9 +119,17 @@ export function Shell({children,brand,edition='Community',identity,organization,
   const nameInitials=initials(identity.name)
   const visibleNavigation=navigation.filter(item=>!item.administratorOnly||identity.role==='administrator')
 
-  return <div className={`shell ${collapsed?'sidebar-collapsed':''}`}>
+  function submitLogout(form:HTMLFormElement){
+    setSigningOut(true)
+    // Force a top-level POST. Client-side form interception can leave the
+    // already-rendered authenticated shell visible after the session cookies
+    // have been cleared by the 303 response.
+    submitLogoutAsDocumentNavigation(form)
+  }
+
+  return <div className={`shell ${collapsed?'sidebar-collapsed':''}`} aria-busy={signingOut}>
     <div className={`mobile-scrim ${mobileOpen?'show':''}`} onClick={()=>setMobileOpen(false)}/>
-    <aside className={`sidebar ${mobileOpen?'open':''}`} aria-label="Main navigation">
+    <aside className={`sidebar ${mobileOpen?'open':''}`} aria-label="Main navigation" aria-hidden={signingOut||undefined}>
       <Link className="brand" href="/overview" aria-label={`${brand} overview`}>
         <span className="brand-mark"><Command size={16}/></span>
         <span className="brand-name">{brand}</span>
@@ -166,13 +178,13 @@ export function Shell({children,brand,edition='Community',identity,organization,
             <div className="profile-name" title={identity.name}>{identity.name}</div>
             <div className="profile-role">{identity.role} · {identity.email||identity.subject}</div>
           </div>
-          <form action="/api/auth/logout" method="post">
-            <button className="icon-button" aria-label="Sign out" title="Sign out"><LogOut size={15}/></button>
+          <form action="/api/auth/logout" method="post" onSubmit={event=>{event.preventDefault();submitLogout(event.currentTarget)}}>
+            <button className="icon-button" aria-label="Sign out" title="Sign out" disabled={signingOut}><LogOut size={15}/></button>
           </form>
         </div>
       </div>
     </aside>
-    <main className={`main ${collapsed?'collapsed':''}`}>
+    <main className={`main ${collapsed?'collapsed':''}`} aria-hidden={signingOut||undefined}>
       <header className="topbar">
         <div className="breadcrumbs">
           <button className="icon-button mobile-menu" aria-label={mobileOpen?'Close navigation':'Open navigation'} onClick={()=>setMobileOpen(!mobileOpen)}>
@@ -194,7 +206,8 @@ export function Shell({children,brand,edition='Community',identity,organization,
           <span className="avatar header-avatar" aria-hidden="true">{nameInitials}</span>
         </div>
       </header>
-      <div className="main-inner">{children}<div className="footer-note">{brand} · Inventory freshness is shown with each observation</div></div>
+      <div className="main-inner">{signingOut?null:children}<div className="footer-note">{brand} · Inventory freshness is shown with each observation</div></div>
     </main>
+    {signingOut&&<div ref={logoutStatus} className="logout-overlay" role="status" aria-live="polite" tabIndex={-1}>Signing out and clearing this session…</div>}
   </div>
 }
