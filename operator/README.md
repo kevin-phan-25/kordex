@@ -11,6 +11,19 @@ Unknown safety evidence blocks work. Rook/Ceph evidence is read-only and OSD-hos
 
 Read [the workflow and safety model](../docs/maintenance-operator.md) before deployment. The normal entry point is the management API, not a handwritten unsigned CR. Install the [operator chart](../deployments/helm/kordex-operator) and opt the agent into maintenance delivery in the same namespace.
 
+Registration Lease admission is mandatory for maintenance and recovery. The
+operator webhook authenticates the Kubernetes ServiceAccount principal from
+AdmissionReview `UserInfo`, permits agent same-holder renewal fields only, and
+checks the signed recovery record before an operator transfer. The operator
+also verifies the exact fail-closed webhook configuration, CA/certificate,
+Service and ready endpoint before it advertises or performs maintenance. The
+Helm chart requires Kubernetes 1.30 or newer because the webhook uses
+API-server `matchConditions` to target only the connection Lease. Missing or
+invalid protection leaves maintenance disabled; webhook outages cause API
+writes to fail closed. Keep `ca.crt`, `tls.crt`, and `tls.key` in the referenced
+Secret. See the chart README for installation order and safe uninstall/rollback
+limits.
+
 For the explicit, PDB-preserving GKE system add-on exception and its disposable-cluster qualification steps, see [GKE maintenance validation](../docs/gke-maintenance-validation.md).
 
 Build and tests from repository root:

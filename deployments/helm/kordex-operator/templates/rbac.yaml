@@ -12,6 +12,10 @@ kind: ClusterRole
 metadata:
   name: {{ include "kordex-operator.clusterRole" . }}
 rules:
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [validatingwebhookconfigurations]
+    resourceNames: [kordex-registration-recovery]
+    verbs: [get]
   - apiGroups: [""]
     resources: [nodes]
     verbs: [get, list, patch]
@@ -92,6 +96,10 @@ kind: Role
 metadata:
   name: {{ include "kordex-operator.name" . }}
 rules:
+  - apiGroups: [""]
+    resources: [endpoints]
+    resourceNames: [{{ include "kordex-operator.name" . }}-admission]
+    verbs: [get]
   - apiGroups: [""]
     resources: [events]
     verbs: [create, patch]

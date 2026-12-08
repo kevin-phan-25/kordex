@@ -17,6 +17,12 @@ import (
 // authorizeBoundary repeats identity/ownership/freshness checks after potentially slow preflight reads.
 // Cross-resource health cannot be one atomic Kubernetes transaction; eviction still enforces its PDB.
 func (r *Reconciler) authorizeBoundary(ctx context.Context, m *operations.NodeMaintenance, p protocol.MaintenancePermit, phase string) (*corev1.Node, error) {
+	if r.LeaseProtection == nil {
+		return nil, fmt.Errorf("registration Lease admission protection is not configured")
+	}
+	if err := r.LeaseProtection.Check(ctx); err != nil {
+		return nil, fmt.Errorf("registration Lease admission protection is unavailable: %w", err)
+	}
 	var current operations.NodeMaintenance
 	if err := r.Reader.Get(ctx, types.NamespacedName{Namespace: m.Namespace, Name: m.Name}, &current); err != nil {
 		return nil, err

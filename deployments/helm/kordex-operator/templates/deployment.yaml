@@ -66,6 +66,12 @@ spec:
               value: {{ .Values.providerUpgrade.gkeEnabled | quote }}
             - name: KORDEX_OPERATOR_SERVICE_ACCOUNT
               value: {{ include "kordex-operator.name" . | quote }}
+            - name: KORDEX_AGENT_SERVICE_ACCOUNT
+              value: {{ required "registrationRecoveryAdmission.agentServiceAccount required" .Values.registrationRecoveryAdmission.agentServiceAccount | quote }}
+            - name: KORDEX_ADMISSION_SERVICE_NAME
+              value: {{ printf "%s-admission" (include "kordex-operator.name" .) | quote }}
+            - name: KORDEX_ADMISSION_CERT_DIR
+              value: /var/run/kordex-admission/tls
             - name: KORDEX_ENABLE_K3S_ADMISSION
               value: {{ .Values.k3sAdmission.enabled | quote }}
             - name: KORDEX_ENABLE_K3S_EXECUTOR
@@ -75,8 +81,6 @@ spec:
               value: {{ .Values.k3sAdmission.sucNamespace | quote }}
             - name: KORDEX_SUC_JOB_CONTROLLER_PRINCIPAL
               value: {{ .Values.k3sAdmission.jobControllerPrincipal | quote }}
-            - name: KORDEX_ADMISSION_CERT_DIR
-              value: /var/run/kordex-admission/tls
             {{- end }}
             {{- if .Values.rookMetrics.caConfigMap }}
             - name: KORDEX_ROOK_METRICS_CA_FILE
@@ -111,10 +115,8 @@ spec:
             - name: metrics
               containerPort: 8082
             {{- end }}
-            {{- if .Values.k3sAdmission.enabled }}
             - name: admission
               containerPort: 9443
-            {{- end }}
           readinessProbe:
             httpGet:
               path: /readyz
@@ -137,11 +139,9 @@ spec:
               mountPath: /var/run/kordex-rook-metrics
               readOnly: true
             {{- end }}
-            {{- if .Values.k3sAdmission.enabled }}
             - name: k3s-admission-tls
               mountPath: /var/run/kordex-admission/tls
               readOnly: true
-            {{- end }}
       volumes:
         - name: hub-trust
           configMap:
@@ -167,14 +167,15 @@ spec:
               - key: ca.crt
                 path: ca.crt
         {{- end }}
-        {{- if .Values.k3sAdmission.enabled }}
         - name: k3s-admission-tls
           secret:
-            secretName: {{ required "k3sAdmission.tlsSecretName required when K3s admission is enabled" .Values.k3sAdmission.tlsSecretName }}
+            secretName: {{ required "registrationRecoveryAdmission.tlsSecretName required" .Values.registrationRecoveryAdmission.tlsSecretName }}
             defaultMode: 0440
+            optional: false
             items:
+              - key: ca.crt
+                path: ca.crt
               - key: tls.crt
                 path: tls.crt
               - key: tls.key
                 path: tls.key
-        {{- end }}

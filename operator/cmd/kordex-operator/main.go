@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -73,6 +74,14 @@ func run(logger *slog.Logger) error {
 	if !protocol.ValidUUID(cluster) || namespace == "" {
 		return fmt.Errorf("valid KORDEX_CLUSTER_ID and KORDEX_NAMESPACE required")
 	}
+	agentServiceAccount := envOrDefault("KORDEX_AGENT_SERVICE_ACCOUNT", "kordex-agent")
+	operatorServiceAccount := envOrDefault("KORDEX_OPERATOR_SERVICE_ACCOUNT", "kordex-operator")
+	admissionServiceName := envOrDefault("KORDEX_ADMISSION_SERVICE_NAME", "kordex-operator-admission")
+	for _, name := range []string{agentServiceAccount, operatorServiceAccount, admissionServiceName} {
+		if len(validation.IsDNS1123Label(name)) != 0 {
+			return fmt.Errorf("registration admission ServiceAccount and Service names must be valid DNS labels")
+		}
+	}
 	data, err := os.ReadFile(os.Getenv("KORDEX_HUB_PUBLIC_KEYS_FILE"))
 	if err != nil {
 		return fmt.Errorf("read hub trust bundle: %w", err)
@@ -112,16 +121,13 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	var webhookServer webhook.Server
-	if webhookEnabled {
-		certDir := envOrDefault("KORDEX_ADMISSION_CERT_DIR", "/var/run/kordex-admission/tls")
-		for _, name := range []string{"tls.crt", "tls.key"} {
-			if _, err := os.Stat(certDir + "/" + name); err != nil {
-				return fmt.Errorf("K3s admission TLS file %s is unavailable: %w", name, err)
-			}
+	certDir := envOrDefault("KORDEX_ADMISSION_CERT_DIR", "/var/run/kordex-admission/tls")
+	for _, name := range []string{"tls.crt", "tls.key"} {
+		if _, err := os.Stat(certDir + "/" + name); err != nil {
+			return fmt.Errorf("required registration admission TLS file %s is unavailable: %w", name, err)
 		}
-		webhookServer = webhook.NewServer(webhook.Options{Port: 9443, CertDir: certDir, CertName: "tls.crt", KeyName: "tls.key"})
 	}
+	webhookServer := webhook.NewServer(webhook.Options{Port: 9443, CertDir: certDir, CertName: "tls.crt", KeyName: "tls.key"})
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		LeaderElection:          true,
 		LeaderElectionID:        "kordex-operator",
@@ -141,13 +147,17 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 	if webhookEnabled {
-		serviceAccount := envOrDefault("KORDEX_OPERATOR_SERVICE_ACCOUNT", "kordex-operator")
 		boundary := &k3sadmission.K3sBoundary{Reader: mgr.GetAPIReader(), Kube: kube, Dynamic: dynamicClient, Keys: keys,
 			ClusterID: cluster, OperationNamespace: namespace, SUCNamespace: os.Getenv("KORDEX_SUC_NAMESPACE"),
-			OperatorServiceAccount: serviceAccount,
+			OperatorServiceAccount: operatorServiceAccount,
 			JobControllerPrincipal: envOrDefault("KORDEX_SUC_JOB_CONTROLLER_PRINCIPAL", k3sadmission.K3sJobControllerUser)}
 		mgr.GetWebhookServer().Register("/validate-k3s-execution", &controlleradmission.Webhook{Handler: boundary})
 	}
+	leaseBoundary := &k3sadmission.RegistrationLeaseBoundary{Reader: mgr.GetAPIReader(), Keys: keys, ClusterID: cluster, Namespace: namespace,
+		AgentServiceAccount: agentServiceAccount, OperatorServiceAccount: operatorServiceAccount}
+	mgr.GetWebhookServer().Register(k3sadmission.RegistrationLeaseWebhookPath, &controlleradmission.Webhook{Handler: leaseBoundary})
+	leaseProtection := &k3sadmission.RegistrationLeaseProtection{Kube: kube, Namespace: namespace, ServiceName: admissionServiceName,
+		CAFile: certDir + "/ca.crt", CertFile: certDir + "/tls.crt"}
 	upgrader, err := configuredUpgradeExecutor(kube, namespace)
 	if err != nil {
 		return err
@@ -200,7 +210,7 @@ func run(logger *slog.Logger) error {
 		}
 	}()
 	checker := &safety.Checker{Reader: mgr.GetAPIReader(), Storage: safety.RookCephStorage{Reader: mgr.GetAPIReader(), Dynamic: dynamicClient, Metrics: safety.RookServiceMetrics{Reader: mgr.GetAPIReader(), TLSConfig: rookMetricsTLS}}, Quorum: quorum, API: apiHealth{Client: kube.Discovery().RESTClient()}}
-	reconciler := &controller.Reconciler{Client: mgr.GetClient(), Reader: mgr.GetAPIReader(), Checker: checker, Evictor: execution.KubernetesEvictor{Client: kube}, Upgrader: upgrader, Kured: kured, GKE: gkeUpgrader, K3sDynamic: dynamicClient, K3sExecutorEnabled: k3sExecutorEnabled, K3sAdmissionEnabled: webhookEnabled, Keys: keys, ClusterID: cluster, Logger: logger}
+	reconciler := &controller.Reconciler{Client: mgr.GetClient(), Reader: mgr.GetAPIReader(), Checker: checker, Evictor: execution.KubernetesEvictor{Client: kube}, Upgrader: upgrader, Kured: kured, GKE: gkeUpgrader, K3sDynamic: dynamicClient, K3sExecutorEnabled: k3sExecutorEnabled, K3sAdmissionEnabled: webhookEnabled, Keys: keys, ClusterID: cluster, LeaseProtection: leaseProtection, Logger: logger}
 	if err = reconciler.SetupWithManager(mgr); err != nil {
 		return err
 	}
@@ -213,8 +223,11 @@ func run(logger *slog.Logger) error {
 	if err = (&controller.CampaignReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr); err != nil {
 		return err
 	}
+	if err = mgr.Add(&controller.ConnectionLeaseInitializer{Kube: kube, Namespace: namespace, ClusterID: cluster, Logger: logger}); err != nil {
+		return err
+	}
 	if err = mgr.Add(&controller.CapabilityPublisher{
-		Leases: kube.CoordinationV1().Leases(namespace), NodeMaintenance: nodeMaintenanceReady, HostUpgrades: upgrader != nil,
+		Leases: kube.CoordinationV1().Leases(namespace), LeaseProtection: leaseProtection, NodeMaintenance: nodeMaintenanceReady, HostUpgrades: upgrader != nil,
 		GKENodePoolUpgrade: gkeUpgrader != nil, K3sUpgrade: k3sExecutorEnabled && webhookEnabled, Logger: logger,
 	}); err != nil {
 		return err
@@ -228,6 +241,12 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 	if err = mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
+		return err
+	}
+	if err = mgr.AddReadyzCheck("registration-lease-admission", func(req *http.Request) error { return leaseProtection.CheckConfiguration(req.Context()) }); err != nil {
+		return err
+	}
+	if err = mgr.AddReadyzCheck("registration-lease-webhook", mgr.GetWebhookServer().StartedChecker()); err != nil {
 		return err
 	}
 	if webhookEnabled {

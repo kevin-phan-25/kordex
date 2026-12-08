@@ -40,8 +40,15 @@ type Reconciler struct {
 	K3sAdmissionEnabled bool
 	Keys                map[string]ed25519.PublicKey
 	ClusterID           string
+	LeaseProtection     LeaseAdmissionProtection
 	Logger              *slog.Logger
 	Now                 func() time.Time
+}
+
+// LeaseAdmissionProtection is the API-server-enforced identity boundary for
+// the registration Lease. It is rechecked immediately before disruption.
+type LeaseAdmissionProtection interface {
+	Check(context.Context) error
 }
 
 type UpgradeJobExecutor interface {

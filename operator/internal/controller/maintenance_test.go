@@ -205,6 +205,11 @@ type fixture struct {
 	connected            bool
 	health               *testHealth
 }
+
+type testLeaseProtection struct{ err error }
+
+func (p testLeaseProtection) Check(context.Context) error { return p.err }
+
 type testEvictor struct{ f *fixture }
 
 func (e testEvictor) Evict(ctx context.Context, pod *corev1.Pod, _ int64) error {
@@ -312,8 +317,25 @@ func newFixture(t *testing.T, action string) *fixture {
 	f.client = fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&operations.NodeMaintenance{}, &operations.MaintenancePolicy{}, &corev1.Node{}, &corev1.Pod{}, &appsv1.Deployment{}, &policyv1.PodDisruptionBudget{}).WithObjects(objects...).Build()
 	f.name = client.ObjectKeyFromObject(m)
 	checker := &safety.Checker{Reader: f.client, Storage: safety.StatelessStorage{Reader: f.client}, Quorum: safety.WorkerOnlyQuorum{}, API: f.health, Now: func() time.Time { return f.now }}
-	f.r = &Reconciler{Client: f.client, Reader: f.client, Checker: checker, Evictor: testEvictor{f}, Keys: map[string]ed25519.PublicKey{protocol.KeyID(public): public}, ClusterID: testCluster, Now: func() time.Time { return f.now }}
+	f.r = &Reconciler{Client: f.client, Reader: f.client, Checker: checker, Evictor: testEvictor{f}, Keys: map[string]ed25519.PublicKey{protocol.KeyID(public): public}, ClusterID: testCluster, LeaseProtection: testLeaseProtection{}, Now: func() time.Time { return f.now }}
 	return f
+}
+
+func TestMaintenanceBoundaryFailsClosedWhenLeaseAdmissionIsUnavailable(t *testing.T) {
+	f := newFixture(t, protocol.DrainAndVerify)
+	f.r.LeaseProtection = testLeaseProtection{err: errors.New("admission configuration missing")}
+	m := f.get()
+	command := m.Spec.Command()
+	var permit protocol.MaintenancePermit
+	if err := json.Unmarshal([]byte(command.Authorization), &permit); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.r.authorizeBoundary(f.ctx, &m, permit, "Cordoning"); err == nil {
+		t.Fatal("maintenance boundary allowed disruption without Lease admission")
+	}
+	if f.node().Spec.Unschedulable || f.evictions != 0 {
+		t.Fatalf("missing admission protection caused a disruptive action: cordoned=%t evictions=%d", f.node().Spec.Unschedulable, f.evictions)
+	}
 }
 
 func TestRecoveryRequiredPhaseJournalStopsAtAuditCapacity(t *testing.T) {

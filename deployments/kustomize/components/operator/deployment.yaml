@@ -71,6 +71,10 @@ spec:
                 configMapKeyRef:
                   name: kordex-operator-settings
                   key: k3sAdmissionEnabled
+            - name: KORDEX_AGENT_SERVICE_ACCOUNT
+              value: kordex-agent
+            - name: KORDEX_ADMISSION_SERVICE_NAME
+              value: kordex-operator-admission
             - name: KORDEX_ENABLE_K3S_EXECUTOR
               valueFrom:
                 configMapKeyRef:
@@ -181,9 +185,11 @@ spec:
         - name: k3s-admission-tls
           secret:
             secretName: kordex-operator-admission
-            optional: true
+            optional: false
             defaultMode: 0440
             items:
+              - key: ca.crt
+                path: ca.crt
               - key: tls.crt
                 path: tls.crt
               - key: tls.key

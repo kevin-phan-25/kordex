@@ -74,6 +74,17 @@
         "enabled": {"type": "boolean"}
       },
       "additionalProperties": false
+    },
+    "registrationRecoveryAdmission": {
+      "type": "object",
+      "properties": {
+        "enabled": {"const": true},
+        "agentServiceAccount": {"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"},
+        "tlsSecretName": {"type": "string", "minLength": 1, "maxLength": 253, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"},
+        "caBundle": {"type": "string"}
+      },
+      "required": ["enabled", "agentServiceAccount", "tlsSecretName", "caBundle"],
+      "additionalProperties": false
     }
   },
   "allOf": [{

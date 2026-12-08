@@ -132,8 +132,13 @@ func TestDurableDeliveryAcknowledgementAndDisconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	dynamic := dynamicfake.NewSimpleDynamicClient(scheme)
-	empty := ""
-	kube := kubefake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}}, &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: protocol.ConnectionLease, Namespace: "ops"}, Spec: coordinationv1.LeaseSpec{HolderIdentity: &empty}})
+	initializedHolder := cluster
+	initializedDuration := int32(protocol.ConnectionTTL.Seconds())
+	initializedRenewal := metav1.NewMicroTime(time.Now().UTC())
+	kube := kubefake.NewClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}},
+		&coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: protocol.ConnectionLease, Namespace: "ops", Annotations: map[string]string{protocol.RegistrationClusterUIDAnnotation: "cluster-uid", protocol.RegistrationFencingGenerationAnnotation: "0"}}, Spec: coordinationv1.LeaseSpec{HolderIdentity: &initializedHolder, LeaseDurationSeconds: &initializedDuration, RenewTime: &initializedRenewal}},
+	)
 	bridge := Bridge{Remote: client, Dynamic: dynamic, Kubernetes: kube, Namespace: "ops"}
 	if err = bridge.Sync(ctx, agentPrivate); err != nil {
 		t.Fatal(err)
@@ -254,20 +259,26 @@ func TestConnectionLeaseReconnectRequiresSameClusterIdentity(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name       string
-		holder     string
-		wantErr    bool
-		wantHolder string
+		name          string
+		holder        string
+		wantErr       bool
+		wantHolder    string
+		expectNoRenew bool
 	}{
-		{name: "empty lease reconnects", holder: "", wantHolder: cluster},
+		{name: "empty lease waits for operator initialization", holder: "", wantErr: true, wantHolder: "", expectNoRenew: true},
 		{name: "same cluster reconnects after expiry", holder: cluster, wantHolder: cluster},
-		{name: "expired foreign identity remains fenced", holder: otherCluster, wantErr: true, wantHolder: otherCluster},
+		{name: "expired foreign identity remains fenced", holder: otherCluster, wantErr: true, wantHolder: otherCluster, expectNoRenew: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			expired := metav1.NewMicroTime(now.Add(-time.Hour))
 			duration := int32(protocol.ConnectionTTL.Seconds())
+			annotations := map[string]string{}
+			if tc.holder != "" {
+				annotations[protocol.RegistrationClusterUIDAnnotation] = "cluster-uid"
+				annotations[protocol.RegistrationFencingGenerationAnnotation] = "0"
+			}
 			kube := kubefake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}}, &coordinationv1.Lease{
-				ObjectMeta: metav1.ObjectMeta{Name: protocol.ConnectionLease, Namespace: "ops"},
+				ObjectMeta: metav1.ObjectMeta{Name: protocol.ConnectionLease, Namespace: "ops", Annotations: annotations},
 				Spec:       coordinationv1.LeaseSpec{HolderIdentity: &tc.holder, LeaseDurationSeconds: &duration, RenewTime: &expired},
 			})
 			dynamic := dynamicfake.NewSimpleDynamicClient(scheme)
@@ -286,7 +297,7 @@ func TestConnectionLeaseReconnectRequiresSameClusterIdentity(t *testing.T) {
 			if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != tc.wantHolder {
 				t.Fatalf("lease holder = %v, want %q", lease.Spec.HolderIdentity, tc.wantHolder)
 			}
-			if tc.wantErr && !lease.Spec.RenewTime.Equal(&expired) {
+			if tc.expectNoRenew && !lease.Spec.RenewTime.Equal(&expired) {
 				t.Fatalf("foreign lease was renewed while rejecting it: got %v, want %v", lease.Spec.RenewTime, &expired)
 			}
 			if !tc.wantErr && !lease.Spec.RenewTime.Equal(&metav1.MicroTime{Time: now}) {
@@ -303,8 +314,8 @@ func TestConnectionLeaseReconnectRequiresSameClusterIdentity(t *testing.T) {
 	}
 	syncCallsMu.Lock()
 	defer syncCallsMu.Unlock()
-	if syncCalls != 2 {
-		t.Fatalf("hub sync calls = %d, want 2 (foreign identity must fail preflight)", syncCalls)
+	if syncCalls != 1 {
+		t.Fatalf("hub sync calls = %d, want 1 (empty or foreign Lease must fail before sync)", syncCalls)
 	}
 }
 
@@ -417,7 +428,7 @@ func TestConnectionLeaseChangeDuringSyncBlocksDeliveryBeforeLocalMutation(t *tes
 	duration := int32(protocol.ConnectionTTL.Seconds())
 	renewed := metav1.NewMicroTime(now.Add(-time.Minute))
 	kube := kubefake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}}, &coordinationv1.Lease{
-		ObjectMeta: metav1.ObjectMeta{Name: protocol.ConnectionLease, Namespace: "ops"},
+		ObjectMeta: metav1.ObjectMeta{Name: protocol.ConnectionLease, Namespace: "ops", Annotations: map[string]string{protocol.RegistrationClusterUIDAnnotation: "cluster-uid", protocol.RegistrationFencingGenerationAnnotation: "0"}},
 		Spec:       coordinationv1.LeaseSpec{HolderIdentity: &holder, LeaseDurationSeconds: &duration, RenewTime: &renewed},
 	})
 	_, hubPrivate, err := ed25519.GenerateKey(rand.Reader)

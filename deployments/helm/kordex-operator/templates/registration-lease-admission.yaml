@@ -1,0 +1,83 @@
+{{- if not .Values.registrationRecoveryAdmission.enabled -}}
+{{- fail "registrationRecoveryAdmission.enabled is mandatory; the connection Lease must be API-server protected" -}}
+{{- end -}}
+{{- if not (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) -}}
+{{- fail "registration Lease recovery admission requires Kubernetes 1.30 or newer (ValidatingWebhookConfiguration matchConditions)" -}}
+{{- end -}}
+{{- if not .Values.registrationRecoveryAdmission.caBundle -}}
+{{- fail "registrationRecoveryAdmission.caBundle must contain the serving CA in PEM form" -}}
+{{- end -}}
+{{- if and .Values.k3sAdmission.enabled (ne .Values.k3sAdmission.tlsSecretName .Values.registrationRecoveryAdmission.tlsSecretName) -}}
+{{- fail "k3sAdmission.tlsSecretName must equal registrationRecoveryAdmission.tlsSecretName because both paths share the admission server" -}}
+{{- end -}}
+{{- if and .Values.k3sAdmission.enabled (ne .Values.k3sAdmission.caBundle .Values.registrationRecoveryAdmission.caBundle) -}}
+{{- fail "k3sAdmission.caBundle must equal registrationRecoveryAdmission.caBundle because both paths share the admission serving certificate" -}}
+{{- end -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "kordex-operator.name" . }}-admission
+  labels:
+    app.kubernetes.io/name: kordex-operator
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: kordex-operator
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports:
+    - name: https
+      port: 443
+      targetPort: admission
+      protocol: TCP
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: kordex-registration-recovery
+  annotations:
+    helm.sh/resource-policy: keep
+webhooks:
+  - name: connection-leases.registration-recovery.kordex.local
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Fail
+    matchPolicy: Exact
+    timeoutSeconds: 5
+    clientConfig:
+      service:
+        namespace: {{ .Release.Namespace }}
+        name: {{ include "kordex-operator.name" . }}-admission
+        path: /validate-registration-lease
+        port: 443
+      caBundle: {{ .Values.registrationRecoveryAdmission.caBundle | b64enc | quote }}
+    matchConditions:
+      - name: kordex-namespace
+        expression: {{ printf "request.namespace == %q" .Release.Namespace | quote }}
+      - name: connection-lease-name
+        expression: request.name == "kordex-hub-connection"
+    rules:
+      - apiGroups: ["coordination.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["leases"]
+        scope: Namespaced
+{{- if .Values.k3sAdmission.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "kordex-operator.name" . }}-admission-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: kordex-operator
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+{{ toYaml .Values.k3sAdmission.ingressPeers | indent 8 }}
+      ports:
+        - protocol: TCP
+          port: 9443
+{{- end }}

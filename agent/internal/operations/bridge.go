@@ -35,6 +35,8 @@ var Resource = schema.GroupVersionResource{Group: protocol.OperationGroup, Versi
 var RecoveryResource = schema.GroupVersionResource{Group: protocol.OperationGroup, Version: protocol.OperationVersion, Resource: "registrationrecoveries"}
 
 var ErrRegistrationRecoveryPending = errors.New("registration recovery awaits independent authorization and local reconciliation")
+var ErrConnectionLeaseNotInitialized = errors.New("connection Lease awaits operator initialization")
+var ErrConnectionLeaseIdentityMismatch = errors.New("connection Lease Kubernetes identity or fencing metadata is inconsistent")
 
 type Bridge struct {
 	Remote     *client.Client
@@ -185,25 +187,6 @@ func (b *Bridge) Sync(ctx context.Context, key ed25519.PrivateKey) error {
 	lease.Spec.HolderIdentity = &holder
 	lease.Spec.RenewTime = &renewed
 	lease.Spec.LeaseDurationSeconds = &duration
-	clusterNamespace, err := b.Kubernetes.CoreV1().Namespaces().Get(ctx, "kube-system", metav1.GetOptions{})
-	if err != nil {
-		return kubeRequestError("GET", "/api/v1/namespaces/kube-system", err)
-	}
-	if clusterNamespace.UID == "" {
-		return fmt.Errorf("Kubernetes cluster identity is unavailable")
-	}
-	generation := int64(0)
-	if raw := lease.Annotations[protocol.RegistrationFencingGenerationAnnotation]; raw != "" {
-		generation, err = strconv.ParseInt(raw, 10, 64)
-		if err != nil || generation < 0 {
-			return fmt.Errorf("invalid connection Lease fencing generation")
-		}
-	}
-	if lease.Annotations == nil {
-		lease.Annotations = map[string]string{}
-	}
-	lease.Annotations[protocol.RegistrationFencingGenerationAnnotation] = strconv.FormatInt(generation, 10)
-	lease.Annotations[protocol.RegistrationClusterUIDAnnotation] = string(clusterNamespace.UID)
 	_, err = b.Kubernetes.CoordinationV1().Leases(b.Namespace).Update(ctx, lease, metav1.UpdateOptions{})
 	if err != nil {
 		return kubeRequestError("PUT", "/apis/coordination.k8s.io/v1/namespaces/"+b.Namespace+"/leases/"+protocol.ConnectionLease, err)
@@ -239,6 +222,26 @@ func (b *Bridge) connectionLease(ctx context.Context) (*coordinationv1.Lease, er
 	}
 	if lease.Spec.HolderIdentity != nil && *lease.Spec.HolderIdentity != "" && *lease.Spec.HolderIdentity != b.Remote.ClusterID {
 		return lease, fmt.Errorf("connection lease belongs to another cluster")
+	}
+	if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity == "" {
+		return lease, ErrConnectionLeaseNotInitialized
+	}
+	namespace, err := b.Kubernetes.CoreV1().Namespaces().Get(ctx, "kube-system", metav1.GetOptions{})
+	if err != nil {
+		return lease, kubeRequestError("GET", "/api/v1/namespaces/kube-system", err)
+	}
+	if namespace.UID == "" || lease.Annotations[protocol.RegistrationClusterUIDAnnotation] != string(namespace.UID) {
+		return lease, ErrConnectionLeaseIdentityMismatch
+	}
+	generation := int64(0)
+	if raw := lease.Annotations[protocol.RegistrationFencingGenerationAnnotation]; raw == "" {
+		return lease, ErrConnectionLeaseNotInitialized
+	} else if generation, err = strconv.ParseInt(raw, 10, 64); err != nil || generation < 0 {
+		return lease, ErrConnectionLeaseIdentityMismatch
+	}
+	recoveryID := lease.Annotations[protocol.RegistrationRecoveryIDAnnotation]
+	if (generation == 0 && recoveryID != "") || (generation > 0 && !protocol.ValidUUID(recoveryID)) {
+		return lease, ErrConnectionLeaseIdentityMismatch
 	}
 	return lease, nil
 }

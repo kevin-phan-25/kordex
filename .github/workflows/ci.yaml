@@ -569,8 +569,10 @@ jobs:
           --set-string image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
       - run: >-
           helm lint deployments/helm/kordex-operator
+          --kube-version 1.30.0
           --set clusterID=80bd80f9-f097-4474-86f4-b80986fd5423
           --set hubPublicKeysConfigMap=hub-trust
+          --set-string registrationRecoveryAdmission.caBundle=TEST_CA_PEM
           --set-string image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
       - name: Verify optional kured interlock permissions
@@ -662,6 +664,8 @@ jobs:
         run: bash scripts/test-control-plane-availability.sh
       - name: Compare Helm and Kustomize workload contracts
         run: HELM=helm KUBECTL=kubectl python3 -m unittest scripts.test_deployment_parity -v
+      - name: Verify registration Lease admission packaging and compatibility gate
+        run: python3 -m unittest scripts.test_registration_lease_admission -v
       - name: Verify opt-in restricted egress policies
         run: HELM=helm KUBECTL=kubectl python3 -m unittest scripts.test_egress_networkpolicy -v
       - name: Verify self-hosted HTTPS ingress configuration
@@ -685,8 +689,10 @@ jobs:
             --set clusterID=80bd80f9-f097-4474-86f4-b80986fd5423 \
             --set enrollmentSecretName=enrollment
           expect_bad_digest deployments/helm/kordex-operator \
+            --kube-version 1.30.0 \
             --set clusterID=80bd80f9-f097-4474-86f4-b80986fd5423 \
-            --set hubPublicKeysConfigMap=hub-trust
+            --set hubPublicKeysConfigMap=hub-trust \
+            --set-string registrationRecoveryAdmission.caBundle=TEST_CA_PEM
           expect_bad_digest deployments/helm/kordex-dashboard \
             --set image.repository=ghcr.io/acme/kordex-dashboard \
             --set dashboardURL=https://dashboard.example.com \
