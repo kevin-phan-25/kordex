@@ -187,6 +187,13 @@ def print_operator_diagnostics():
                     time.sleep(0.2)
                     continue
                 print('\nOperator /readyz?verbose response:\n'+body[-12000:])
+                for check in ['registration-lease-admission', 'registration-lease-webhook']:
+                    try:
+                        with urllib.request.urlopen('http://127.0.0.1:18081/readyz/'+check, timeout=2) as response:
+                            detail = response.read().decode(errors='replace')
+                    except urllib.error.HTTPError as error:
+                        detail = error.read().decode(errors='replace')
+                    print('\nOperator /readyz/'+check+' response:\n'+detail[-4000:])
                 break
         finally:
             forward.terminate()
