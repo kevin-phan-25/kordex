@@ -688,7 +688,8 @@ class LocalCommunityCandidateTests(unittest.TestCase):
                              "local://qualification-host/kordex-community-qualification")
 
     def test_private_candidate_path_refuses_repository_and_external_output(self) -> None:
-        for path in (ROOT, Path("/tmp/kordex-candidate")):
+        private_root = Path.home() / ".local/state/kordex/private-candidates"
+        for path in (ROOT, Path("/tmp/kordex-candidate"), private_root / "../candidate-escape"):
             with self.subTest(path=path), self.assertRaisesRegex(local_candidate.CandidateError, "owner-only"):
                 local_candidate.check_private_output(path)
 

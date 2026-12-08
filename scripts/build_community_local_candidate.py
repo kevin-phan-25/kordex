@@ -16,7 +16,6 @@ import socket
 import subprocess
 import sys
 import tarfile
-import tempfile
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -61,20 +60,23 @@ def sha256(path: Path) -> str:
 
 
 def check_private_output(path: Path) -> Path:
-    resolved = path.expanduser().absolute()
-    if not resolved.is_relative_to(PRIVATE_ROOT):
+    resolved = Path(os.path.abspath(path.expanduser()))
+    private_root = Path(os.path.abspath(PRIVATE_ROOT))
+    physical_root = private_root.resolve(strict=False)
+    physical_output = resolved.resolve(strict=False)
+    if not resolved.is_relative_to(private_root) or not physical_output.is_relative_to(physical_root):
         raise CandidateError("candidate output must remain under the owner-only private-candidates directory")
     cursor = resolved
-    while cursor != PRIVATE_ROOT.parent and cursor != cursor.parent:
+    while cursor != private_root.parent and cursor != cursor.parent:
         if cursor.is_symlink():
             raise CandidateError("candidate output path must not traverse symlinks")
         cursor = cursor.parent
-    if resolved.exists():
+    if physical_output.exists():
         raise CandidateError("candidate output already exists; refusing to overwrite evidence")
     PRIVATE_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     PRIVATE_ROOT.chmod(0o700)
-    resolved.mkdir(mode=0o700, parents=True)
-    return resolved
+    physical_output.mkdir(mode=0o700, parents=True)
+    return physical_output
 
 
 def version_checks(bin_dir: Path) -> dict[str, str]:
