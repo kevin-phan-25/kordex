@@ -14,7 +14,7 @@ import sys
 import tarfile
 
 RELEASE_TAG = "v0.7.0-rc.2"
-SOURCE_COMMIT = "6a8b5a201fca5ebb489d73e7f1a48b634bea7c90"
+SOURCE_COMMIT = "5c97b30c6c4130bc6e6f56ccb39a365a2494ee87"
 SOURCE_REF = f"commit:{SOURCE_COMMIT}"
 COMPONENTS = ("control-plane", "dashboard", "agent", "agent-relay", "operator")
 ARCHITECTURE = "linux/amd64"
@@ -77,6 +77,31 @@ def collect_evidence(evidence_dir: Path, tag: str, source_commit: str) -> dict[s
         result[name] = {**row, "_sbomPath": sbom_path}
     if set(result) != set(COMPONENTS):
         raise ReleaseError("release evidence component set is incomplete")
+    return result
+
+
+def collect_candidate_evidence(evidence_dir: Path, tag: str, source_commit: str) -> dict[str, dict]:
+    """Collect locally verified private candidates without claiming registry visibility."""
+    validate_release(tag, source_commit)
+    files = sorted(evidence_dir.rglob("candidate.json"))
+    if len(files) != len(COMPONENTS):
+        raise ReleaseError("private installer requires exactly five verified Community candidates")
+    result: dict[str, dict] = {}
+    for path in files:
+        candidate = _read_json(path)
+        component = candidate.get("component")
+        if component not in COMPONENTS or component in result:
+            raise ReleaseError("private candidate evidence contains an unsupported or duplicate component")
+        if candidate.get("visibilityVerified") is True:
+            raise ReleaseError("private candidate evidence must not claim public registry visibility")
+        row = verify_candidate(path, component, tag, source_commit, IMAGE_PREFIX + component)
+        result[component] = {
+            **row,
+            "_sbomPath": path.parent / f"{component}.cdx.json",
+            "_archivePath": path.parent / "image.oci.tar",
+        }
+    if set(result) != set(COMPONENTS):
+        raise ReleaseError("private installer candidate set is incomplete")
     return result
 
 
@@ -361,8 +386,9 @@ def _hash(path: Path) -> str:
 
 
 def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path, output_dir: Path,
-                          tag: str, source_commit: str) -> dict:
-    evidence = collect_evidence(evidence_dir, tag, source_commit)
+                          tag: str, source_commit: str, *, candidate: bool = False) -> dict:
+    evidence = (collect_candidate_evidence(evidence_dir, tag, source_commit) if candidate
+                else collect_evidence(evidence_dir, tag, source_commit))
     if output_dir.exists():
         raise ReleaseError("output directory already exists; refusing to overwrite release artifacts")
     output_dir.mkdir(parents=True)
@@ -374,6 +400,9 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
     helm_source.mkdir()
 
     images = []
+    candidate_images_dir = output_dir / "candidate-images" if candidate else None
+    if candidate_images_dir is not None:
+        candidate_images_dir.mkdir()
     for name in COMPONENTS:
         row = evidence[name]
         chart_name = f"kordex-{name}"
@@ -398,7 +427,7 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
             raise ReleaseError(f"Helm packaging failed for {chart_name}: {package.stderr.strip()}")
         sbom_target = sboms_dir / f"{name}.cdx.json"
         shutil.copyfile(row["_sbomPath"], sbom_target)
-        images.append({
+        image_record = {
             "component": name,
             "image": row["image"],
             "digest": row["digest"],
@@ -410,7 +439,14 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
             "sbom": f"sboms/{sbom_target.name}",
             "sbomSha256": row["sbomSha256"],
             "helmChart": f"charts/{chart_name}-{tag.removeprefix('v')}.tgz",
-        })
+        }
+        if candidate:
+            archive_name = f"{name}.oci.tar"
+            archive_target = candidate_images_dir / archive_name
+            shutil.copyfile(row["_archivePath"], archive_target)
+            image_record["candidateArchive"] = f"candidate-images/{archive_name}"
+            image_record["candidateArchiveSha256"] = _hash(archive_target)
+        images.append(image_record)
 
     _build_kustomize(source_root, output_dir, evidence, tag)
     docs_dir = output_dir / "docs"
@@ -432,6 +468,7 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
     manifest = {
         "schemaVersion": 1,
         "release": "Kordex Community",
+        "artifactStage": "private-candidate" if candidate else "registry-verified",
         "releaseTag": tag,
         "sourceRevision": source_commit,
         "architecture": ARCHITECTURE,
@@ -470,7 +507,10 @@ def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, di
     source = source_root / "deployments" / "kustomize"
     destination = output_dir / "kustomize"
     destination.mkdir()
-    for relative in ("base", "components/agent", "components/operator", "overlays/self-managed"):
+    for relative in (
+        "base", "components/agent", "components/operator", "components/private-management-ca",
+        "overlays/observe", "overlays/self-managed",
+    ):
         shutil.copytree(source / relative, destination / relative, symlinks=False)
     overlay_path = destination / "overlays/self-managed/kustomization.yaml"
     overlay = _read_yaml(overlay_path)
@@ -487,6 +527,14 @@ def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, di
     if seen != {"agent", "operator"}:
         raise ReleaseError("Kustomize release overlay must pin the agent and operator images")
     _dump_yaml(overlay_path, overlay)
+    observe_path = destination / "overlays/observe/kustomization.yaml"
+    observe = _read_yaml(observe_path)
+    observe_images = observe.get("images", [])
+    if len(observe_images) != 1 or observe_images[0].get("name") != "kordex/agent":
+        raise ReleaseError("Kustomize observation overlay must pin exactly the agent image")
+    observe_images[0].update({"newName": evidence["agent"]["image"], "digest": evidence["agent"]["digest"]})
+    observe_images[0].pop("newTag", None)
+    _dump_yaml(observe_path, observe)
     installer = destination / "README.md"
     installer.write_text(
         "# Community managed-cluster Kustomize installer\n\n"
@@ -494,6 +542,9 @@ def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, di
         "`overlays/self-managed/keys.json` and review the site-specific patches. "
         "The overlay pins the agent and operator to the release-manifest digests. "
         "It intentionally contains no private signing material or enrollment credentials.\n\n"
+        "For guided read-only enrollment, `overlays/observe` contains the agent-only overlay. "
+        "It pins the release agent image and leaves maintenance disabled. The optional "
+        "private-management-CA component is included for private HTTPS endpoints.\n\n"
         "Render with `kubectl kustomize overlays/self-managed` from this directory. "
         "Apply only after reviewing the rendered resources and provisioning the "
         "short-lived enrollment secret using the documented onboarding workflow.\n",
@@ -613,6 +664,13 @@ def main(argv: list[str] | None = None) -> int:
     package.add_argument("--docs-root", type=Path, required=True)
     package.add_argument("--evidence-dir", type=Path, required=True)
     package.add_argument("--output-dir", type=Path, required=True)
+    candidate_package = sub.add_parser("package-candidate", help="assemble a nonpublic installer from verified private candidates")
+    candidate_package.add_argument("--release-tag", required=True)
+    candidate_package.add_argument("--source-commit", required=True)
+    candidate_package.add_argument("--source-root", type=Path, required=True)
+    candidate_package.add_argument("--docs-root", type=Path, required=True)
+    candidate_package.add_argument("--evidence-dir", type=Path, required=True)
+    candidate_package.add_argument("--output-dir", type=Path, required=True)
     cosign = sub.add_parser("verify-cosign-output", help="check verified Cosign identity and digest")
     cosign.add_argument("--verification-json", type=Path, required=True)
     cosign.add_argument("--image", required=True)
@@ -677,6 +735,10 @@ def main(argv: list[str] | None = None) -> int:
             manifest = build_release_package(args.source_root, args.docs_root, args.evidence_dir, args.output_dir,
                                              args.release_tag, args.source_commit)
             print(f"packaged {len(manifest['components'])} Community images for {manifest['architecture']}")
+        elif args.command == "package-candidate":
+            manifest = build_release_package(args.source_root, args.docs_root, args.evidence_dir, args.output_dir,
+                                             args.release_tag, args.source_commit, candidate=True)
+            print(f"packaged private candidate installers for {len(manifest['components'])} Community images")
         elif args.command == "verify-cosign-output":
             verify_cosign_output(args.verification_json, args.image, args.digest, args.expected_identity)
             print("Cosign digest and workflow identity: PASS")

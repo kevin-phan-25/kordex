@@ -93,7 +93,13 @@ The campaign planner binds targets to fresh agent-reported policies and exact
 action digests. See [campaign orchestration](docs/campaigns.md) for workflow
 instructions and the authoritative qualification status linked above.
 
-## Local management plane
+## Local management plane development profile
+
+The following Compose and Go commands are for local source development. They
+build from a checkout and use a development bootstrap token; they are not the
+supported Community release installation path. For an install from versioned
+release artifacts, use the [self-hosted installation guide](docs/kustomize-hub.md)
+and the matching release bundle.
 
 Requirements: Go 1.26+, GNU Make, Python 3, Docker/Compose or equivalent OCI tooling. CI pins Go 1.26.11. Agent tests use Kubernetes fake clients; a real-cluster test is separate.
 
@@ -117,19 +123,33 @@ go run ./control-plane/cmd/kordex
 
 Default binding: 127.0.0.1:8080. PORT is honored when KORDEX_LISTEN_ADDRESS is unset. Non-loopback production binding requires KORDEX_OIDC_ISSUER and KORDEX_OIDC_AUDIENCE, disables the bootstrap token, and requires database sslmode=verify-full. The self-hosted Helm charts and Kustomize hub include opt-in HTTPS Ingress routes; configure a trusted controller, certificates, DNS, and redirect policy. The API itself serves HTTP behind the TLS terminator. Cloud Run deployment, secure Cloud SQL connectivity, Terraform and service IAM are not packaged yet.
 
-## Register a cluster
+## Connect a Kubernetes cluster
 
-Use an isolated bootstrap session to create an organization and initial administrator membership. OIDC users can then access only their memberships; roles are viewer, operator, approver and administrator.
+After installing the hub, sign in to the authenticated dashboard and choose
+**Connect cluster**. Select the authorized organization, site, and fleet, then
+register the cluster and choose Helm or Kustomize. Download the matching
+versioned chart or Kustomize bundle from the Community release, verify its
+checksum and signature, and use the agent repository and immutable digest from
+the verified release manifest. The wizard creates a single-use enrollment
+token and prompts for it in the generated terminal command; do not place the
+token in shell history, Helm values, or Git.
 
-1. POST /v1/organizations with name (bootstrap administration only).
-2. PUT /v1/organizations/{org}/memberships with OIDC subject and role.
-3. POST /v1/organizations/{org}/sites with name and region.
-4. POST /v1/organizations/{org}/fleets with name.
-5. POST /v1/organizations/{org}/clusters with name, siteId, fleetId and provider.
-6. POST /v1/organizations/{org}/clusters/{cluster}/enrollment-tokens.
-7. Deliver the token to an existing Kubernetes Secret and install the [agent chart](deployments/helm/README.md).
+The guided onboarding bundle installs only the read-only agent and leaves
+maintenance disabled. For supported worker maintenance, install the full
+agent/operator bundle from the same release and follow the
+[maintenance operator safety guide](docs/maintenance-operator.md) to provision
+the public trust bundle, CRDs, and a narrowly scoped policy. That full bundle
+also leaves command delivery disabled by default; enable it only after the
+local trust and safety prerequisites are reviewed. The private maintenance
+signing key stays on the management side. Do not enable host or Kubernetes
+upgrades through this worker-drain installation path; those adapters remain
+separately gated and unqualified.
 
-Use `Authorization: Bearer` with the isolated bootstrap token or the configured OIDC token contract (ID token by default, optionally RFC 9068 JWT access tokens). Administrative JSON requests require Content-Type application/json. Enrollment tokens are returned once and expire in ten minutes; do not store them in Helm values or Git. Agent request authentication uses Ed25519 signatures over HTTPS, not an embedded shared secret. See the [protocol](docs/agent-protocol.md) and [OpenAPI](api/openapi/v1.json).
+The API registration and enrollment-token endpoints are available for
+integrations. Enrollment tokens are returned once and expire in ten minutes;
+the agent authenticates requests with Ed25519 signatures over HTTPS rather
+than a reusable shared secret. See the [protocol](docs/agent-protocol.md) and
+[OpenAPI](api/openapi/v1.json).
 
 ## Build and verify
 
