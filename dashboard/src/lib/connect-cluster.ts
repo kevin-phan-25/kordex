@@ -38,8 +38,8 @@ export function buildInstallCommand(input:InstallCommandInput):string {
       ? '# Set this to the verified, versioned Helm chart downloaded from the Community release.'
       : '# Set this to the verified, versioned Kustomize installer downloaded from the Community release.',
     method==='helm'
-      ? 'export KORDEX_AGENT_CHART="/path/to/downloaded/kordex-agent-<version>.tgz"'
-      : 'export KORDEX_KUSTOMIZE_BUNDLE="/path/to/downloaded/kustomize-community-<version>.tar.gz"',
+      ? 'export KORDEX_AGENT_CHART="${KORDEX_AGENT_CHART:-/path/to/downloaded/kordex-agent-<version>.tgz}"'
+      : 'export KORDEX_KUSTOMIZE_BUNDLE="${KORDEX_KUSTOMIZE_BUNDLE:-/path/to/downloaded/kustomize-community-<version>.tar.gz}"',
     '# Store the one-time token in a protected file; it is not placed in manifest or Helm values.',
     '(',
     'set -euo pipefail',
