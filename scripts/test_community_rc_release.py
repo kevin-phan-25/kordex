@@ -424,6 +424,7 @@ class CommunityReleaseContractTests(unittest.TestCase):
             self.assertIn(b"management-ca", ca_component)
             hub_archive_path = output / manifest["installers"]["hubKustomize"]
             with tarfile.open(hub_archive_path, "r:gz") as archive:
+                packaged_grants = archive.extractfile("hub/tools/postgres-runtime-grants.sql").read()
                 production = yaml.safe_load(archive.extractfile(
                     "hub/overlays/self-hosted-production/kustomization.yaml").read())
                 migration = yaml.safe_load(archive.extractfile(
@@ -443,6 +444,10 @@ class CommunityReleaseContractTests(unittest.TestCase):
             self.assertEqual(private_ca["components"], ["../../components/private-ca"])
             self.assertEqual(migration_private_ca["resources"], ["../self-hosted-migration"])
             self.assertEqual(migration_private_ca["components"], ["../../components/private-ca"])
+            self.assertEqual(
+                packaged_grants,
+                (SOURCE_ROOT / "deployments/local/postgres-runtime-grants.sql").read_bytes(),
+            )
             sums = (output / "SHA256SUMS").read_text().splitlines()
             self.assertTrue(any(row.endswith("release-manifest.json") for row in sums))
             self.assertTrue((output / "INSTALLATION.md").is_file())

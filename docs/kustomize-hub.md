@@ -60,7 +60,7 @@ directory. Do not commit secret values.
    runtime role access to migrated objects without making it an owner or
    granting schema-creation rights. The migration role owns the schema objects.
    Use the verified grant script included at
-   `tools/postgres-runtime-grants.sql` in the release bundle. It expects the
+   `hub/tools/postgres-runtime-grants.sql` in the release bundle. It expects the
    database roles `kordex_runtime` and `kordex_migrator`; configure those exact
    role names in the runtime and migration database URLs. Run it as a PostgreSQL
    administrator connected to the target database after the migration Job
@@ -68,7 +68,7 @@ directory. Do not commit secret values.
 
    ```sh
    psql --set ON_ERROR_STOP=1 "$POSTGRES_ADMIN_URL" \
-     --file tools/postgres-runtime-grants.sql
+     --file hub/tools/postgres-runtime-grants.sql
    ```
 
    The script grants the API/scheduler required table access while explicitly

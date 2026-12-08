@@ -548,6 +548,9 @@ def _read_yaml(path: Path) -> dict:
 
 def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, dict], tag: str) -> None:
     source = source_root / "deployments" / "kustomize"
+    grants_source = source_root / "deployments" / "local" / "postgres-runtime-grants.sql"
+    if grants_source.is_symlink() or not grants_source.is_file():
+        raise ReleaseError("verified PostgreSQL runtime grant script is missing")
     destination = output_dir / "kustomize"
     destination.mkdir()
     for relative in (
@@ -613,6 +616,9 @@ def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, di
     hub_source = source_root / "deployments" / "kustomize" / "hub"
     hub_destination = output_dir / "hub"
     shutil.copytree(hub_source, hub_destination, symlinks=False)
+    hub_tools = hub_destination / "tools"
+    hub_tools.mkdir()
+    shutil.copyfile(grants_source, hub_tools / "postgres-runtime-grants.sql")
     production_path = hub_destination / "overlays" / "self-hosted-production" / "kustomization.yaml"
     production = _read_yaml(production_path)
     expected_hub_images = {"control-plane", "dashboard"}
