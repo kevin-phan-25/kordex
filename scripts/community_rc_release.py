@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate and assemble the fixed Community v0.7.0-rc.7 release artifacts."""
+"""Validate and assemble the fixed Community v0.7.0-rc.8 release artifacts."""
 
 from __future__ import annotations
 
@@ -14,8 +14,8 @@ import subprocess
 import sys
 import tarfile
 
-RELEASE_TAG = "v0.7.0-rc.7"
-SOURCE_COMMIT = "f82bc0e2e6cdb2723939e390b98b1e9ca163deea"
+RELEASE_TAG = "v0.7.0-rc.8"
+SOURCE_COMMIT = "1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4"
 SOURCE_REF = f"commit:{SOURCE_COMMIT}"
 COMPONENTS = ("control-plane", "dashboard", "agent", "agent-relay", "operator")
 ARCHITECTURE = "linux/amd64"
@@ -29,7 +29,7 @@ class ReleaseError(ValueError):
 
 def validate_release(tag: str, source_commit: str) -> None:
     if tag != RELEASE_TAG or not re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.(0|[1-9][0-9]*)", tag):
-        raise ReleaseError("only the approved SemVer release-candidate tag v0.7.0-rc.7 is accepted")
+        raise ReleaseError("only the approved SemVer release-candidate tag v0.7.0-rc.8 is accepted")
     if source_commit != SOURCE_COMMIT:
         raise ReleaseError("release source commit does not match the pinned Community RC7 revision")
 
@@ -456,12 +456,18 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
     if hub_guide.is_symlink() or not hub_guide.is_file():
         raise ReleaseError("self-hosted hub installation guide is missing")
     shutil.copyfile(hub_guide, docs_dir / "kustomize-hub.md")
+    grants_source = source_root / "deployments" / "local" / "postgres-runtime-grants.sql"
+    if grants_source.is_symlink() or not grants_source.is_file():
+        raise ReleaseError("verified PostgreSQL runtime grant script is missing")
+    tools_dir = output_dir / "tools"
+    tools_dir.mkdir(exist_ok=True)
+    shutil.copyfile(grants_source, tools_dir / "postgres-runtime-grants.sql")
     release_notes = docs_root / "docs" / "community-release-notes.md"
     if release_notes.is_symlink() or not release_notes.is_file():
         raise ReleaseError("Community release notes are missing")
     shutil.copyfile(release_notes, output_dir / "RELEASE_NOTES.md")
     tools_dir = output_dir / "tools"
-    tools_dir.mkdir()
+    tools_dir.mkdir(exist_ok=True)
     seed_source = source_root / "scripts" / "seed_agent_identity_secret.py"
     if seed_source.is_symlink() or not seed_source.is_file():
         raise ReleaseError("Community agent identity seed helper is missing from the pinned product source")
@@ -542,6 +548,9 @@ def _read_yaml(path: Path) -> dict:
 
 def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, dict], tag: str) -> None:
     source = source_root / "deployments" / "kustomize"
+    grants_source = source_root / "deployments" / "local" / "postgres-runtime-grants.sql"
+    if grants_source.is_symlink() or not grants_source.is_file():
+        raise ReleaseError("verified PostgreSQL runtime grant script is missing")
     destination = output_dir / "kustomize"
     destination.mkdir()
     for relative in (
@@ -607,6 +616,9 @@ def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, di
     hub_source = source_root / "deployments" / "kustomize" / "hub"
     hub_destination = output_dir / "hub"
     shutil.copytree(hub_source, hub_destination, symlinks=False)
+    hub_tools = hub_destination / "tools"
+    hub_tools.mkdir()
+    shutil.copyfile(grants_source, hub_tools / "postgres-runtime-grants.sql")
     production_path = hub_destination / "overlays" / "self-hosted-production" / "kustomization.yaml"
     production = _read_yaml(production_path)
     expected_hub_images = {"control-plane", "dashboard"}
