@@ -124,7 +124,13 @@ def local_listener_address():
 
 def admission_service_ready():
     try:
-        endpoints = json.loads(k('-n', namespace, 'get', 'endpoints', 'smoke-operator-admission', '-o', 'json'))
+        raw = k('-n', namespace, 'get', 'endpoints', 'smoke-operator-admission', '-o', 'json')
+        # A just-published Service endpoint can briefly produce empty kubectl
+        # output while the API cache catches up. Treat that as not-ready so
+        # wait_for retries; never interpret it as evidence of a ready webhook.
+        if not raw.strip():
+            return False
+        endpoints = json.loads(raw)
         return any(subset.get('addresses') and any(port.get('port') == 9443 and port.get('protocol', 'TCP') == 'TCP'
                    for port in subset.get('ports', [])) for subset in endpoints.get('subsets', []))
     except subprocess.CalledProcessError:
