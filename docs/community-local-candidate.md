@@ -51,12 +51,13 @@ on the protected, merged tooling commit:
 
 ```sh
 export PATH="$HOME/.local/state/kordex/private-candidates/tools/bin:$PATH"
+OUTPUT="$HOME/.local/state/kordex/private-candidates/v0.7.0-rc.10-80e146d-$(date -u +%Y%m%dT%H%M%SZ)"
 "$HOME/.local/state/kordex/private-candidates/tools/venv/bin/python" \
   scripts/build_community_local_candidate.py \
   --release-tag v0.7.0-rc.10 \
   --source-commit 80e146d6053ec390e28a5e23480f2fb9a54ecac0 \
   --source-root "$PWD" \
-  --output "$HOME/.local/state/kordex/private-candidates/v0.7.0-rc.10-80e146d-$(date -u +%Y%m%dT%H%M%SZ)" \
+  --output "$OUTPUT" \
   --signing-key "$HOME/.local/state/kordex/private-candidates/signing/community-local-candidate.key" \
   --signing-public-key "$HOME/.local/state/kordex/private-candidates/signing/community-local-candidate.pub" \
   --password-file "$HOME/.local/state/kordex/private-candidates/signing/community-local-candidate.password"
@@ -81,7 +82,7 @@ attempt directory; failed attempts and their partial evidence stay intact.
 Verify the top-level manifest signature and checksums before installation:
 
 ```sh
-cd "$HOME/.local/state/kordex/private-candidates/v0.7.0-rc.10-80e146d/bundle"
+cd "$OUTPUT/bundle"
 sha256sum -c SHA256SUMS
 "$HOME/.local/state/kordex/private-candidates/tools/bin/cosign" verify-blob \
   --key signing/community-local-candidate.pub \
