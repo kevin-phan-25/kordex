@@ -113,10 +113,12 @@ class CommunityReleaseContractTests(unittest.TestCase):
         release.validate_release("v0.7.0-rc.8", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.8"])
         release.validate_release("v0.7.0-rc.9", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.9"])
         release.validate_release("v0.7.0-rc.10", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.10"])
+        release.validate_release("v0.7.0-rc.11", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.11"])
         for tag, sha in (("v0.7.0", release.SOURCE_COMMIT),
                          ("v0.7.0-rc.8", release.SOURCE_COMMIT),
                          ("v0.7.0-rc.9", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.8"]),
                          ("v0.7.0-rc.10", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.9"]),
+                         ("v0.7.0-rc.11", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.10"]),
                          ("v0.7.0-rc.1", "cc131ab1b7a368457a3f328ba9675e29842e9722"),
                          (release.RELEASE_TAG, "0" * 40)):
             with self.subTest(tag=tag, sha=sha), self.assertRaises(release.ReleaseError):
@@ -576,7 +578,7 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
     def test_release_commit_component_set_arch_and_no_m3_images(self) -> None:
         workflow_text = WORKFLOW_PATH.read_text()
         release_job = self.workflow["jobs"]["validate-community-images"]
-        self.assertEqual(release.SOURCE_COMMIT, "80e146d6053ec390e28a5e23480f2fb9a54ecac0")
+        self.assertEqual(release.SOURCE_COMMIT, "5e64675aa2a6b2eb3ec27f55b8d693e06418d45d")
         self.assertNotIn("6595b4a30773d18c3f689497d2b9f393d7dd8ad7", workflow_text)
         self.assertIn("inputs.release_tag == 'v0.7.0-rc.8'", workflow_text)
         self.assertNotIn("v0.7.0-rc.9", workflow_text)
