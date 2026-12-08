@@ -167,6 +167,36 @@ def print_operator_diagnostics():
         result = subprocess.run([kubectl, '-n', namespace, *args], text=True,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
         print('\n$ kubectl -n '+namespace+' '+' '.join(args)+'\n'+result.stdout[-12000:])
+    try:
+        pods = json.loads(k('-n', namespace, 'get', 'pods', '-l', selector, '-o', 'json')).get('items', [])
+        if not pods:
+            return
+        forward = subprocess.Popen([kubectl, '-n', namespace, 'port-forward',
+            'pod/'+pods[0]['metadata']['name'], '18081:8081'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(30):
+                if forward.poll() is not None:
+                    break
+                try:
+                    with urllib.request.urlopen('http://127.0.0.1:18081/readyz?verbose', timeout=1) as response:
+                        body = response.read().decode(errors='replace')
+                except urllib.error.HTTPError as error:
+                    body = error.read().decode(errors='replace')
+                except (urllib.error.URLError, TimeoutError, OSError):
+                    time.sleep(0.2)
+                    continue
+                print('\nOperator /readyz?verbose response:\n'+body[-12000:])
+                break
+        finally:
+            forward.terminate()
+            try:
+                forward.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                forward.kill()
+                forward.wait(timeout=5)
+    except (KeyError, ValueError, RuntimeError, OSError) as error:
+        print('Could not collect verbose operator readiness: '+str(error))
 
 with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
     directory = Path(directory)
