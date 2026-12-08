@@ -432,6 +432,12 @@ class CommunityReleaseContractTests(unittest.TestCase):
             release_notes = (output / "RELEASE_NOTES.md").read_text()
             self.assertIn("v0.7.0-rc.3", release_notes)
             self.assertIn("They still require exact-RC3 clean-install", release_notes)
+            shell_blocks = installation.split("```sh\n")[1:]
+            shell_blocks = [block.split("\n```", 1)[0] for block in shell_blocks]
+            self.assertGreaterEqual(len(shell_blocks), 3)
+            for block in shell_blocks:
+                checked = subprocess.run(["bash", "-n"], input=block, check=False, capture_output=True, text=True)
+                self.assertEqual(checked.returncode, 0, checked.stderr)
             self.assertTrue((output / "docs/kustomize-hub.md").is_file())
             bootstrap_manifest = output / "hub/overlays/self-hosted-bootstrap/kustomization.yaml"
             self.assertTrue(bootstrap_manifest.is_file())
