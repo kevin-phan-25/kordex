@@ -123,18 +123,27 @@ def local_listener_address():
         return f'127.0.0.1:{listener.getsockname()[1]}'
 
 def admission_service_ready():
-    try:
-        raw = k('-n', namespace, 'get', 'endpoints', 'smoke-operator-admission', '-o', 'json')
-        # A just-published Service endpoint can briefly produce empty kubectl
-        # output while the API cache catches up. Treat that as not-ready so
-        # wait_for retries; never interpret it as evidence of a ready webhook.
-        if not raw.strip():
-            return False
-        endpoints = json.loads(raw)
-        return any(subset.get('addresses') and any(port.get('port') == 9443 and port.get('protocol', 'TCP') == 'TCP'
-                   for port in subset.get('ports', [])) for subset in endpoints.get('subsets', []))
-    except subprocess.CalledProcessError:
+    result = subprocess.run([kubectl, '-n', namespace, 'get', 'endpointslices.discovery.k8s.io',
+        '-l', 'kubernetes.io/service-name=smoke-operator-admission', '-o', 'json'],
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if result.returncode != 0:
+        raise RuntimeError('could not query admission EndpointSlices: '+result.stderr[-1000:])
+    # A just-published Service can briefly have no EndpointSlice addresses.
+    # Empty results remain not-ready and are retried by wait_for.
+    if not result.stdout.strip():
         return False
+    try:
+        slices = json.loads(result.stdout).get('items', [])
+    except json.JSONDecodeError as error:
+        raise RuntimeError('kubectl returned invalid admission EndpointSlice JSON') from error
+    for endpoint_slice in slices:
+        if not any(port.get('port') == 9443 and port.get('protocol', 'TCP') == 'TCP'
+                   for port in endpoint_slice.get('ports', [])):
+            continue
+        if any(endpoint.get('addresses') and (endpoint.get('conditions') or {}).get('ready') is not False
+               for endpoint in endpoint_slice.get('endpoints', [])):
+            return True
+    return False
 
 def stop_operator():
     k('-n', namespace, 'scale', 'deployment/smoke-operator', '--replicas=0')
