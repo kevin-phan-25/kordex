@@ -44,10 +44,12 @@ func TestRegistrationRecoveryRequiresIndependentApprovalAndCommitsFencingGenerat
 	if err = db.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='kordex_runtime')`).Scan(&runtimeRoleExists); err != nil {
 		t.Fatal(err)
 	}
-	if runtimeRoleExists {
-		var evidenceRead, evidenceInsert, evidenceConsumed, evidenceRewrite, evidenceDelete bool
-		var recoveryWrite, recoveryReceiptWrite, recoveryDelete, identityBindingWrite, identityDelete bool
-		if err = db.Pool.QueryRow(ctx, `SELECT
+	if !runtimeRoleExists {
+		t.Fatal("restricted runtime role fixture was not provisioned before migrations")
+	}
+	var evidenceRead, evidenceInsert, evidenceConsumed, evidenceRewrite, evidenceDelete bool
+	var recoveryWrite, recoveryReceiptWrite, recoveryDelete, identityBindingWrite, identityDelete bool
+	if err = db.Pool.QueryRow(ctx, `SELECT
 has_table_privilege('kordex_runtime','registration_recovery_evidence','SELECT'),
 has_table_privilege('kordex_runtime','registration_recovery_evidence','INSERT'),
 has_column_privilege('kordex_runtime','registration_recovery_evidence','consumed_at','UPDATE'),
@@ -57,11 +59,10 @@ has_column_privilege('kordex_runtime','registration_recoveries','state','UPDATE'
 has_column_privilege('kordex_runtime','registration_recoveries','cancellation_receipt','UPDATE'),
 has_table_privilege('kordex_runtime','registration_recoveries','DELETE'),
 has_column_privilege('kordex_runtime','agent_identities','registration_id','UPDATE'),
-has_table_privilege('kordex_runtime','agent_identities','DELETE')`).Scan(&evidenceRead, &evidenceInsert, &evidenceConsumed, &evidenceRewrite, &evidenceDelete, &recoveryWrite, &recoveryReceiptWrite, &recoveryDelete, &identityBindingWrite, &identityDelete); err != nil || !evidenceRead || !evidenceInsert || !evidenceConsumed || evidenceRewrite || evidenceDelete || !recoveryWrite || !recoveryReceiptWrite || recoveryDelete || !identityBindingWrite || identityDelete {
-			t.Fatalf("runtime role recovery grants are too broad or incomplete: evidence read=%t insert=%t consume=%t rewrite=%t delete=%t recovery update=%t receipt update=%t delete=%t identity update=%t delete=%t err=%v", evidenceRead, evidenceInsert, evidenceConsumed, evidenceRewrite, evidenceDelete, recoveryWrite, recoveryReceiptWrite, recoveryDelete, identityBindingWrite, identityDelete, err)
-		}
-		verifyRuntimeRecoveryPrivileges(t, ctx, db)
+	has_table_privilege('kordex_runtime','agent_identities','DELETE')`).Scan(&evidenceRead, &evidenceInsert, &evidenceConsumed, &evidenceRewrite, &evidenceDelete, &recoveryWrite, &recoveryReceiptWrite, &recoveryDelete, &identityBindingWrite, &identityDelete); err != nil || !evidenceRead || !evidenceInsert || !evidenceConsumed || evidenceRewrite || evidenceDelete || !recoveryWrite || !recoveryReceiptWrite || recoveryDelete || !identityBindingWrite || identityDelete {
+		t.Fatalf("runtime role recovery grants are too broad or incomplete: evidence read=%t insert=%t consume=%t rewrite=%t delete=%t recovery update=%t receipt update=%t delete=%t identity update=%t delete=%t err=%v", evidenceRead, evidenceInsert, evidenceConsumed, evidenceRewrite, evidenceDelete, recoveryWrite, recoveryReceiptWrite, recoveryDelete, identityBindingWrite, identityDelete, err)
 	}
+	verifyRuntimeRecoveryPrivileges(t, ctx, db)
 	request := store.NewID()
 	org, err := db.CreateOrganization(ctx, "recovery-"+store.NewID(), "test", request)
 	if err != nil {
@@ -580,6 +581,19 @@ func openIsolatedRecoveryDatabase(t *testing.T, ctx context.Context, dsn string)
 	admin, err := pgx.ConnectConfig(ctx, adminConfig)
 	if err != nil {
 		return nil, err
+	}
+	// Migration 024/025 apply the restricted grants only if this role exists.
+	// Provision it in the disposable test PostgreSQL instance before applying
+	// migrations so CI cannot silently skip the runtime-privilege assertions.
+	if _, err = admin.Exec(ctx, `DO $role$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='kordex_runtime') THEN
+    EXECUTE 'CREATE ROLE kordex_runtime NOLOGIN';
+  END IF;
+END
+$role$`); err != nil {
+		_ = admin.Close(ctx)
+		return nil, fmt.Errorf("provision restricted runtime test role: %w", err)
 	}
 	databaseName := "kordex_registration_recovery_" + strings.ReplaceAll(store.NewID(), "-", "")
 	if _, err = admin.Exec(ctx, "CREATE DATABASE "+databaseName); err != nil {
