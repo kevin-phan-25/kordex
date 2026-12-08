@@ -284,7 +284,7 @@ func TestConnectionLeaseReconnectRequiresSameClusterIdentity(t *testing.T) {
 			dynamic := dynamicfake.NewSimpleDynamicClient(scheme)
 			bridge := Bridge{
 				Remote: client, Dynamic: dynamic,
-				Kubernetes: kube, Namespace: "ops",
+				Kubernetes: kube, Namespace: "ops", ManagedClusterID: cluster,
 			}
 			err := bridge.Sync(ctx, agentPrivate)
 			if (err != nil) != tc.wantErr {
@@ -321,6 +321,7 @@ func TestConnectionLeaseReconnectRequiresSameClusterIdentity(t *testing.T) {
 
 func TestExpiredForeignLeaseRequiresSignedRecoveryAndLocalOperatorCAS(t *testing.T) {
 	cluster := "11111111-1111-4111-8111-111111111111"
+	managedCluster := "44444444-4444-4444-8444-444444444444"
 	oldCluster := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 	recoveryID := "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 	now := time.Now().UTC()
@@ -341,7 +342,7 @@ func TestExpiredForeignLeaseRequiresSignedRecoveryAndLocalOperatorCAS(t *testing
 				return
 			}
 			if signedAuthorization.Authorization == "" {
-				a := protocol.RegistrationRecoveryAuthorization{RecoveryID: recoveryID, OldClusterID: evidence.OldClusterID, NewClusterID: evidence.NewClusterID, ClusterUID: evidence.ClusterUID, ExpectedLeaseVersion: evidence.LeaseResourceVersion, ExpectedFencingGeneration: evidence.FencingGeneration, NewFencingGeneration: evidence.FencingGeneration + 1, OperationDigest: evidence.OperationDigest, Initiator: "oidc:operator", Approver: "oidc:approver", Mode: protocol.RecoveryModeIndependent, IssuedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Minute)}
+				a := protocol.RegistrationRecoveryAuthorization{RecoveryID: recoveryID, OrganizationID: "55555555-5555-4555-8555-555555555555", OldClusterID: evidence.OldClusterID, NewClusterID: evidence.NewClusterID, ManagedClusterID: evidence.ManagedClusterID, NewIdentityKeyID: evidence.NewIdentityKeyID, ClusterUID: evidence.ClusterUID, ExpectedLeaseVersion: evidence.LeaseResourceVersion, ExpectedFencingGeneration: evidence.FencingGeneration, NewFencingGeneration: evidence.FencingGeneration + 1, OperationDigest: evidence.OperationDigest, Initiator: "oidc:operator", Approver: "oidc:approver", Mode: protocol.RecoveryModeIndependent, IssuedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Minute)}
 				var signErr error
 				signedAuthorization, signErr = protocol.SignRegistrationRecovery(a, hubPrivate)
 				if signErr != nil {
@@ -386,7 +387,7 @@ func TestExpiredForeignLeaseRequiresSignedRecoveryAndLocalOperatorCAS(t *testing
 		&coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: protocol.SlotLease, Namespace: protocol.SlotNamespace}, Spec: coordinationv1.LeaseSpec{HolderIdentity: &empty}},
 	)
 	dynamic := dynamicfake.NewSimpleDynamicClient(scheme)
-	bridge := Bridge{Remote: remoteClient, Dynamic: dynamic, Kubernetes: kube, Namespace: "ops"}
+	bridge := Bridge{Remote: remoteClient, Dynamic: dynamic, Kubernetes: kube, Namespace: "ops", ManagedClusterID: managedCluster}
 	if err = bridge.Sync(context.Background(), agentPrivate); !errors.Is(err, ErrRegistrationRecoveryPending) {
 		t.Fatalf("foreign Lease sync error = %v, want pending recovery", err)
 	}

@@ -54,9 +54,13 @@ type EnrollmentToken struct {
 	ClusterID string    `json:"clusterId"`
 }
 type AgentKey struct {
-	PublicKey ed25519.PublicKey
-	KeyID     string
-	ExpiresAt time.Time
+	// ClusterID is the permanent KORDEX cluster identity. RegistrationID is
+	// the replaceable agent identity presented on authenticated agent requests.
+	ClusterID      string
+	RegistrationID string
+	PublicKey      ed25519.PublicKey
+	KeyID          string
+	ExpiresAt      time.Time
 }
 
 type PolicyCatalogSnapshot struct {
@@ -337,7 +341,7 @@ func (s *Store) IssueEnrollment(ctx context.Context, org, cluster, actor, reques
 	return v, tx.Commit(ctx)
 }
 func (s *Store) EnrollAgent(ctx context.Context, e protocol.Enrollment, request string) (protocol.Identity, error) {
-	result := protocol.Identity{ClusterID: e.ClusterID}
+	result := protocol.Identity{ClusterID: e.ClusterID, RegistrationID: e.ClusterID, ManagedClusterID: e.ClusterID}
 	public, err := protocol.DecodeKey(e.PublicKey)
 	if err != nil || !protocol.VerifyProof(public, protocol.EnrollmentMessage(e), e.Proof) {
 		return result, ErrUnauthorized
@@ -357,6 +361,9 @@ func (s *Store) EnrollAgent(ctx context.Context, e protocol.Enrollment, request 
 	if err != nil {
 		return result, err
 	}
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('agent-registration:'||$1,0))`, e.ClusterID); err != nil {
+		return result, err
+	}
 	if uid != nil && *uid != e.ClusterUID {
 		return result, ErrUnauthorized
 	}
@@ -368,6 +375,9 @@ func (s *Store) EnrollAgent(ctx context.Context, e protocol.Enrollment, request 
 	if err != nil {
 		return result, err
 	}
+	// Authenticate and consume the single-use token before returning any
+	// registration-state conflict. The surrounding transaction rolls this
+	// update back if an active or recovery-reserved identity blocks enrollment.
 	var active bool
 	if err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM agent_identities WHERE cluster_id=$1 AND revoked_at IS NULL)", e.ClusterID).Scan(&active); err != nil {
 		return result, err
@@ -375,7 +385,26 @@ func (s *Store) EnrollAgent(ctx context.Context, e protocol.Enrollment, request 
 	if active {
 		return result, ErrConflict
 	}
-	err = tx.QueryRow(ctx, `INSERT INTO agent_identities(cluster_id,key_id,public_key,expires_at) VALUES ($1,$2,$3,now()+interval '24 hours') ON CONFLICT(cluster_id) DO UPDATE SET key_id=excluded.key_id,public_key=excluded.public_key,expires_at=excluded.expires_at,revoked_at=NULL RETURNING expires_at`, e.ClusterID, result.KeyID, []byte(public)).Scan(&result.ExpiresAt)
+	var recovered bool
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM registration_recoveries WHERE cluster_id=$1 AND state='Applied')`, e.ClusterID).Scan(&recovered); err != nil {
+		return result, err
+	}
+	if recovered {
+		return result, ErrConflict
+	}
+	var reserved bool
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(
+  SELECT 1 FROM registration_recovery_evidence e
+  WHERE e.new_registration_id=$1 AND (e.consumed_at IS NULL OR EXISTS(
+    SELECT 1 FROM registration_recoveries r WHERE r.evidence_id=e.id AND r.state IN ('Authorized','Applied')
+  ))
+)`, e.ClusterID).Scan(&reserved); err != nil {
+		return result, err
+	}
+	if reserved {
+		return result, ErrConflict
+	}
+	err = tx.QueryRow(ctx, `INSERT INTO agent_identities(cluster_id,registration_id,key_id,public_key,expires_at) VALUES ($1,$1,$2,$3,now()+interval '24 hours') ON CONFLICT(cluster_id) DO UPDATE SET registration_id=excluded.registration_id,key_id=excluded.key_id,public_key=excluded.public_key,expires_at=excluded.expires_at,revoked_at=NULL RETURNING expires_at`, e.ClusterID, result.KeyID, []byte(public)).Scan(&result.ExpiresAt)
 	if err != nil {
 		return result, classify(err)
 	}
@@ -393,7 +422,7 @@ func (s *Store) EnrollAgent(ctx context.Context, e protocol.Enrollment, request 
 func (s *Store) AgentIdentity(ctx context.Context, cluster string) (AgentKey, error) {
 	var v AgentKey
 	var public []byte
-	err := s.Pool.QueryRow(ctx, "SELECT public_key,key_id,expires_at FROM agent_identities WHERE cluster_id=$1 AND revoked_at IS NULL AND expires_at>now()", cluster).Scan(&public, &v.KeyID, &v.ExpiresAt)
+	err := s.Pool.QueryRow(ctx, "SELECT cluster_id,registration_id,public_key,key_id,expires_at FROM agent_identities WHERE registration_id=$1 AND revoked_at IS NULL AND expires_at>now()", cluster).Scan(&v.ClusterID, &v.RegistrationID, &public, &v.KeyID, &v.ExpiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return v, ErrUnauthorized
 	}
@@ -445,7 +474,7 @@ func (s *Store) CheckAgent(ctx context.Context, cluster, key, nonce string) (pro
 	if _, err = tx.Exec(ctx, "UPDATE clusters SET last_heartbeat_at=now() WHERE id=$1", cluster); err != nil {
 		return protocol.Identity{}, err
 	}
-	v := protocol.Identity{ClusterID: cluster, KeyID: key}
+	v := protocol.Identity{ClusterID: cluster, ManagedClusterID: cluster, KeyID: key}
 	if err = tx.QueryRow(ctx, "SELECT expires_at FROM agent_identities WHERE cluster_id=$1", cluster).Scan(&v.ExpiresAt); err != nil {
 		return v, err
 	}
@@ -602,10 +631,10 @@ func (s *Store) AcceptReport(ctx context.Context, cluster, key, nonce string, v 
 	}
 	return tx.Commit(ctx)
 }
-func (s *Store) RotateAgent(ctx context.Context, cluster, key, nonce string, rotation protocol.Rotation, request string) (protocol.Identity, error) {
-	v := protocol.Identity{ClusterID: cluster}
+func (s *Store) RotateAgent(ctx context.Context, cluster, registration, key, nonce string, rotation protocol.Rotation, request string) (protocol.Identity, error) {
+	v := protocol.Identity{ClusterID: registration, RegistrationID: registration, ManagedClusterID: cluster}
 	public, err := protocol.DecodeKey(rotation.PublicKey)
-	if err != nil || !protocol.VerifyProof(public, protocol.RotationMessage(cluster, key, rotation.PublicKey), rotation.Proof) {
+	if err != nil || !protocol.VerifyProof(public, protocol.RotationMessage(registration, key, rotation.PublicKey), rotation.Proof) {
 		return v, ErrUnauthorized
 	}
 	v.KeyID = protocol.KeyID(public)
@@ -617,7 +646,7 @@ func (s *Store) RotateAgent(ctx context.Context, cluster, key, nonce string, rot
 		return v, err
 	}
 	defer tx.Rollback(ctx)
-	err = tx.QueryRow(ctx, "UPDATE agent_identities SET public_key=$2,key_id=$3,expires_at=now()+interval '24 hours' WHERE cluster_id=$1 RETURNING expires_at", cluster, []byte(public), v.KeyID).Scan(&v.ExpiresAt)
+	err = tx.QueryRow(ctx, "UPDATE agent_identities SET public_key=$3,key_id=$4,expires_at=now()+interval '24 hours' WHERE cluster_id=$1 AND registration_id=$2 RETURNING expires_at", cluster, registration, []byte(public), v.KeyID).Scan(&v.ExpiresAt)
 	if err != nil {
 		return v, err
 	}

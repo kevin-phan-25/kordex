@@ -54,8 +54,15 @@ spec:
                 configMapKeyRef:
                   name: kordex-operator-settings
                   key: clusterID
+            - name: KORDEX_REGISTRATION_ID
+              valueFrom:
+                configMapKeyRef:
+                  name: kordex-operator-settings
+                  key: registrationID
             - name: KORDEX_HUB_PUBLIC_KEYS_FILE
               value: /var/run/kordex-trust/keys.json
+            - name: KORDEX_REGISTRATION_RECOVERY_SIGNING_KEY_FILE
+              value: /var/run/kordex-recovery-signer/private.pem
             - name: KORDEX_ENABLE_HOST_UPGRADES
               valueFrom:
                 configMapKeyRef:
@@ -159,10 +166,20 @@ spec:
             - name: k3s-admission-tls
               mountPath: /var/run/kordex-admission/tls
               readOnly: true
+            - name: recovery-signer
+              mountPath: /var/run/kordex-recovery-signer
+              readOnly: true
       volumes:
         - name: hub-trust
           configMap:
             name: kordex-hub-trust
+        - name: recovery-signer
+          secret:
+            secretName: kordex-registration-recovery-signer
+            defaultMode: 0440
+            items:
+              - key: private.pem
+                path: private.pem
         - name: etcd-client-tls
           secret:
             secretName: kordex-etcd-client

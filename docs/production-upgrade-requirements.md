@@ -2155,6 +2155,26 @@ boundary. Helm and Kustomize package the webhook service, TLS mount, RBAC, and
 fail-closed policy. The admission configuration is retained through Helm
 uninstall so removing the operator cannot silently remove the write guard.
 
+Permanent managed-cluster identity and replacement registration correction —
+2026-12-08 (implementation in progress; partial UPG-04/UPG-05/UPG-14/UPG-18):
+the current source separates the permanent `clusters.id` from the active agent
+registration ID, authentication key ID, Kubernetes cluster UID, and fencing
+generation. Migration 024 preserves existing cluster IDs and UID uniqueness,
+backfills the active registration ID, and stores proposed replacement keys only
+as pending recovery evidence. The API authenticates the candidate key only on
+the three recovery routes; ordinary agent identity and maintenance APIs remain
+bound to the active registration. Evidence and authorization bind the permanent
+cluster, prior and replacement registrations, replacement key, cluster UID,
+Lease resourceVersion, operation snapshot, and fencing generation. The agent
+now invokes this restricted recovery path when its normal identity is rejected,
+and reports permanent and registration identities separately after completion.
+Focused protocol and agent tests, race checks, PostgreSQL migration/recovery
+integration, and authenticated Kubernetes API-server admission/recovery tests
+have passed on this working tree. The exact RC10 `a9fa`/`b597` recovery,
+backup/restore continuity, and restart/reinstall qualification have not been
+executed. No successor candidate exists, and this increment does not complete
+any release qualification row.
+
 Disposable Kubernetes 1.37 API-server tests authenticated agent and operator
 ServiceAccount tokens through TokenRequest/TokenReview and exercised actual
 admission for renewal, holder and security-metadata edits, patch, delete and

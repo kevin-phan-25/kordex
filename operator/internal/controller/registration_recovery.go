@@ -22,12 +22,13 @@ import (
 )
 
 type RegistrationRecoveryReconciler struct {
-	Client    client.Client
-	Reader    client.Reader
-	Keys      map[string]ed25519.PublicKey
-	ClusterID string
-	Namespace string
-	Now       func() time.Time
+	Client           client.Client
+	Reader           client.Reader
+	Keys             map[string]ed25519.PublicKey
+	Signer           ed25519.PrivateKey
+	ManagedClusterID string
+	Namespace        string
+	Now              func() time.Time
 }
 
 func (r *RegistrationRecoveryReconciler) SetupWithManager(mgr ctrl.Manager) error {
@@ -39,10 +40,16 @@ func (r *RegistrationRecoveryReconciler) Reconcile(ctx context.Context, request 
 	if err := r.Reader.Get(ctx, request.NamespacedName, &recovery); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	if recovery.Status.Phase == "Applied" || recovery.Status.Phase == "Rejected" {
+	if recovery.Status.Phase == "Applied" || recovery.Status.Phase == "Rejected" && recovery.Status.Reason != "AuthorizationExpiredBeforeTransfer" {
 		return ctrl.Result{}, nil
 	}
 	now := r.now()
+	if recovery.Status.Phase == "CancellationReady" {
+		var receipt protocol.SignedRegistrationRecoveryCancellationReceipt
+		if json.Unmarshal([]byte(recovery.Status.CancellationReceipt), &receipt) == nil && now.Sub(receipt.Receipt.ObservedAt) <= 5*time.Minute {
+			return ctrl.Result{RequeueAfter: time.Minute}, nil
+		}
+	}
 	var evidence protocol.RegistrationRecoveryEvidence
 	if json.Unmarshal([]byte(recovery.Spec.Evidence), &evidence) != nil {
 		return r.reject(ctx, &recovery, "InvalidEvidence")
@@ -57,8 +64,11 @@ func (r *RegistrationRecoveryReconciler) Reconcile(ctx context.Context, request 
 			expiredAuthorization = err == nil
 		}
 	}
-	if err != nil || authorization.RecoveryID != stringIDFromName(recovery.Name) || authorization.NewClusterID != r.ClusterID || recovery.Namespace != r.Namespace {
+	if err != nil || authorization.RecoveryID != stringIDFromName(recovery.Name) || authorization.ManagedClusterID != r.ManagedClusterID || !protocol.ValidUUID(authorization.NewClusterID) || recovery.Namespace != r.Namespace {
 		return r.reject(ctx, &recovery, "InvalidAuthorization")
+	}
+	if len(r.Signer) != ed25519.PrivateKeySize {
+		return r.block(ctx, &recovery, "RecoveryReceiptSignerUnavailable")
 	}
 	var namespace corev1.Namespace
 	if err = r.Reader.Get(ctx, types.NamespacedName{Name: "kube-system"}, &namespace); err != nil || string(namespace.UID) != authorization.ClusterUID {
@@ -72,10 +82,45 @@ func (r *RegistrationRecoveryReconciler) Reconcile(ctx context.Context, request 
 		lease.Annotations[protocol.RegistrationRecoveryIDAnnotation] == authorization.RecoveryID &&
 		lease.Annotations[protocol.RegistrationFencingGenerationAnnotation] == strconv.FormatInt(authorization.NewFencingGeneration, 10) &&
 		lease.Annotations[protocol.RegistrationClusterUIDAnnotation] == authorization.ClusterUID {
-		return r.markApplied(ctx, &recovery, &lease, authorization.NewFencingGeneration, now)
+		transferredAt := now
+		if lease.Spec.RenewTime == nil {
+			return r.block(ctx, &recovery, "TransferredLeaseMissingRenewTime")
+		}
+		transferredAt = lease.Spec.RenewTime.Time.UTC()
+		if transferredAt.Before(authorization.IssuedAt.Add(-protocol.ClockSkew)) || transferredAt.After(authorization.ExpiresAt) {
+			return r.block(ctx, &recovery, "LeaseTransferTimeOutsideAuthorization")
+		}
+		return r.markApplied(ctx, &recovery, &lease, authorization, transferredAt)
 	}
 	if expiredAuthorization {
-		return r.reject(ctx, &recovery, "AuthorizationExpiredBeforeTransfer")
+		if err = protocol.ValidateRegistrationRecoveryDecision(evidence, authorization, authorization.IssuedAt); err != nil {
+			return r.block(ctx, &recovery, "ExpiredAuthorizationEvidenceMismatch")
+		}
+		if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != authorization.OldClusterID || lease.Annotations[protocol.RegistrationClusterUIDAnnotation] != authorization.ClusterUID {
+			return r.block(ctx, &recovery, "ExpiredAuthorizationLeaseOwnershipUncertain")
+		}
+		generation := int64(0)
+		if raw := lease.Annotations[protocol.RegistrationFencingGenerationAnnotation]; raw != "" {
+			generation, err = strconv.ParseInt(raw, 10, 64)
+			if err != nil || generation < 0 {
+				return r.block(ctx, &recovery, "ExpiredAuthorizationFencingUncertain")
+			}
+		}
+		if generation != authorization.ExpectedFencingGeneration {
+			return r.block(ctx, &recovery, "ExpiredAuthorizationFencingUncertain")
+		}
+		if err = r.verifyLocalQuiescence(ctx, &evidence); err != nil {
+			return r.block(ctx, &recovery, "ExpiredAuthorizationOperationsUnresolved")
+		}
+		var slot coordinationv1.Lease
+		err = r.Reader.Get(ctx, types.NamespacedName{Namespace: protocol.SlotNamespace, Name: protocol.SlotLease}, &slot)
+		if err == nil && slot.Spec.HolderIdentity != nil && *slot.Spec.HolderIdentity != "" {
+			return r.block(ctx, &recovery, "ExpiredAuthorizationReservationRetained")
+		}
+		if err != nil && !apierrors.IsNotFound(err) {
+			return r.block(ctx, &recovery, "ExpiredAuthorizationReservationUnavailable")
+		}
+		return r.markCancellationReady(ctx, &recovery, &lease, authorization, now)
 	}
 	if err = protocol.ValidateRegistrationRecoveryDecision(evidence, authorization, now); err != nil {
 		return r.block(ctx, &recovery, "EvidenceMismatch")
@@ -125,15 +170,62 @@ func (r *RegistrationRecoveryReconciler) Reconcile(ctx context.Context, request 
 		}
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, err
 	}
-	return r.markApplied(ctx, &recovery, &lease, authorization.NewFencingGeneration, now)
+	if lease.ResourceVersion == authorization.ExpectedLeaseVersion {
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, fmt.Errorf("Kubernetes did not return the committed Lease resourceVersion")
+	}
+	return r.markApplied(ctx, &recovery, &lease, authorization, now)
 }
 
-func (r *RegistrationRecoveryReconciler) markApplied(ctx context.Context, recovery *operations.RegistrationRecovery, lease *coordinationv1.Lease, generation int64, now time.Time) (ctrl.Result, error) {
+func (r *RegistrationRecoveryReconciler) markCancellationReady(ctx context.Context, recovery *operations.RegistrationRecovery, lease *coordinationv1.Lease, authorization protocol.RegistrationRecoveryAuthorization, now time.Time) (ctrl.Result, error) {
+	if !now.After(authorization.ExpiresAt) || lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != authorization.OldClusterID {
+		return r.block(ctx, recovery, "ExpiredAuthorizationLeaseOwnershipUncertain")
+	}
+	receipt, err := protocol.SignRegistrationRecoveryCancellation(protocol.RegistrationRecoveryCancellationReceipt{
+		RecoveryID: authorization.RecoveryID, OrganizationID: authorization.OrganizationID,
+		ManagedClusterID: authorization.ManagedClusterID, OldRegistrationID: authorization.OldClusterID,
+		NewRegistrationID: authorization.NewClusterID, NewIdentityKeyID: authorization.NewIdentityKeyID,
+		ClusterUID: authorization.ClusterUID, ObservedHolderID: *lease.Spec.HolderIdentity,
+		ExpectedLeaseResourceVersion: authorization.ExpectedLeaseVersion, ObservedLeaseResourceVersion: lease.ResourceVersion,
+		ExpectedFencingGeneration: authorization.ExpectedFencingGeneration, FencingGeneration: authorization.ExpectedFencingGeneration,
+		OperationDigest: authorization.OperationDigest, ObservedAt: now,
+	}, r.Signer)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	encoded, err := json.Marshal(receipt)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	recovery.Status.ObservedGeneration = recovery.Generation
+	recovery.Status.Phase = "CancellationReady"
+	recovery.Status.Reason = "AuthorizationExpiredLeaseUnchanged"
+	recovery.Status.CancellationReceipt = string(encoded)
+	return ctrl.Result{RequeueAfter: time.Minute}, r.Client.Status().Update(ctx, recovery)
+}
+
+func (r *RegistrationRecoveryReconciler) markApplied(ctx context.Context, recovery *operations.RegistrationRecovery, lease *coordinationv1.Lease, authorization protocol.RegistrationRecoveryAuthorization, now time.Time) (ctrl.Result, error) {
+	receipt, err := protocol.SignRegistrationRecoveryTransfer(protocol.RegistrationRecoveryTransferReceipt{
+		RecoveryID: authorization.RecoveryID, OrganizationID: authorization.OrganizationID,
+		ManagedClusterID: authorization.ManagedClusterID, OldRegistrationID: authorization.OldClusterID,
+		NewRegistrationID: authorization.NewClusterID, NewIdentityKeyID: authorization.NewIdentityKeyID,
+		ClusterUID: authorization.ClusterUID, ExpectedLeaseResourceVersion: authorization.ExpectedLeaseVersion,
+		LeaseResourceVersion: lease.ResourceVersion, ExpectedFencingGeneration: authorization.ExpectedFencingGeneration,
+		FencingGeneration: authorization.NewFencingGeneration, OperationDigest: authorization.OperationDigest,
+		TransferredAt: now.UTC(),
+	}, r.Signer)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	encoded, err := json.Marshal(receipt)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	recovery.Status.ObservedGeneration = recovery.Generation
 	recovery.Status.Phase = "Applied"
 	recovery.Status.Reason = "AuthorizedLeaseTransfer"
 	recovery.Status.LeaseResourceVersion = lease.ResourceVersion
-	recovery.Status.FencingGeneration = generation
+	recovery.Status.FencingGeneration = authorization.NewFencingGeneration
+	recovery.Status.TransferReceipt = string(encoded)
 	completed := metav1.NewTime(now)
 	recovery.Status.CompletedAt = &completed
 	return ctrl.Result{}, r.Client.Status().Update(ctx, recovery)

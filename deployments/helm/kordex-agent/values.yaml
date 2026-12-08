@@ -7,6 +7,11 @@ image:
 imagePullSecrets: []
 controlPlaneURL: ""
 clusterID: ""
+# Permanent KORDEX managed-cluster identity. Defaults to clusterID for the
+# original registration; keep it stable when registrationID changes.
+managedClusterID: ""
+# Active agent registration identity. Defaults to clusterID for existing installs.
+registrationID: ""
 # Create this Secret separately; key: token. It is never rendered into Helm values.
 enrollmentSecretName: ""
 # Optional existing Secret containing key ca.crt for a private management CA.

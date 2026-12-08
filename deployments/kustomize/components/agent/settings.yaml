@@ -4,7 +4,10 @@ metadata:
   name: kordex-agent-settings
   namespace: kordex-system
 data:
+  # Active replaceable agent registration identity (same as the permanent ID
+  # until an authorized replacement is completed).
   clusterID: REPLACE_WITH_REGISTERED_CLUSTER_UUID
+  managedClusterID: REPLACE_WITH_REGISTERED_CLUSTER_UUID
   controlPlaneURL: https://REPLACE_WITH_MANAGEMENT_HOST
   maintenanceEnabled: "false"
   gatewayAuthRequired: "false"

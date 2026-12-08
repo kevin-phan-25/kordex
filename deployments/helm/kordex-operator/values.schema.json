@@ -85,6 +85,15 @@
       },
       "required": ["enabled", "agentServiceAccount", "tlsSecretName", "caBundle"],
       "additionalProperties": false
+    },
+    "registrationRecoverySigningKey": {
+      "type": "object",
+      "properties": {
+        "secretName": {"type": "string", "minLength": 1, "maxLength": 253, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"},
+        "keyName": {"type": "string", "minLength": 1, "maxLength": 253}
+      },
+      "required": ["secretName", "keyName"],
+      "additionalProperties": false
     }
   },
   "allOf": [{

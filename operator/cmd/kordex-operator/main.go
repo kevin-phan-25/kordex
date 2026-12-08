@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -70,9 +72,10 @@ func run(logger *slog.Logger) error {
 	}()
 	ctrl.SetLogger(zap.New(zap.UseDevMode(false)))
 	cluster := os.Getenv("KORDEX_CLUSTER_ID")
+	registrationID := envOrDefault("KORDEX_REGISTRATION_ID", cluster)
 	namespace := os.Getenv("KORDEX_NAMESPACE")
-	if !protocol.ValidUUID(cluster) || namespace == "" {
-		return fmt.Errorf("valid KORDEX_CLUSTER_ID and KORDEX_NAMESPACE required")
+	if !protocol.ValidUUID(cluster) || !protocol.ValidUUID(registrationID) || namespace == "" {
+		return fmt.Errorf("valid KORDEX_CLUSTER_ID, KORDEX_REGISTRATION_ID and KORDEX_NAMESPACE required")
 	}
 	agentServiceAccount := envOrDefault("KORDEX_AGENT_SERVICE_ACCOUNT", "kordex-agent")
 	operatorServiceAccount := envOrDefault("KORDEX_OPERATOR_SERVICE_ACCOUNT", "kordex-operator")
@@ -97,6 +100,13 @@ func run(logger *slog.Logger) error {
 			return fmt.Errorf("hub key ID mismatch")
 		}
 		keys[id] = key
+	}
+	var recoverySigner ed25519.PrivateKey
+	if keyPath := os.Getenv("KORDEX_REGISTRATION_RECOVERY_SIGNING_KEY_FILE"); keyPath != "" {
+		recoverySigner, err = loadRegistrationRecoverySigningKey(keyPath)
+		if err != nil {
+			return fmt.Errorf("load local registration recovery signing key: %w", err)
+		}
 	}
 	cfg, err := ctrl.GetConfig()
 	if err != nil {
@@ -153,7 +163,7 @@ func run(logger *slog.Logger) error {
 			JobControllerPrincipal: envOrDefault("KORDEX_SUC_JOB_CONTROLLER_PRINCIPAL", k3sadmission.K3sJobControllerUser)}
 		mgr.GetWebhookServer().Register("/validate-k3s-execution", &controlleradmission.Webhook{Handler: boundary})
 	}
-	leaseBoundary := &k3sadmission.RegistrationLeaseBoundary{Reader: mgr.GetAPIReader(), Keys: keys, ClusterID: cluster, Namespace: namespace,
+	leaseBoundary := &k3sadmission.RegistrationLeaseBoundary{Reader: mgr.GetAPIReader(), Keys: keys, ManagedClusterID: cluster, RegistrationID: registrationID, Namespace: namespace,
 		AgentServiceAccount: agentServiceAccount, OperatorServiceAccount: operatorServiceAccount}
 	mgr.GetWebhookServer().Register(k3sadmission.RegistrationLeaseWebhookPath, &controlleradmission.Webhook{Handler: leaseBoundary})
 	leaseProtection := &k3sadmission.RegistrationLeaseProtection{Kube: kube, Namespace: namespace, ServiceName: admissionServiceName,
@@ -214,7 +224,7 @@ func run(logger *slog.Logger) error {
 	if err = reconciler.SetupWithManager(mgr); err != nil {
 		return err
 	}
-	if err = (&controller.RegistrationRecoveryReconciler{Client: mgr.GetClient(), Reader: mgr.GetAPIReader(), Keys: keys, ClusterID: cluster, Namespace: namespace}).SetupWithManager(mgr); err != nil {
+	if err = (&controller.RegistrationRecoveryReconciler{Client: mgr.GetClient(), Reader: mgr.GetAPIReader(), Keys: keys, Signer: recoverySigner, ManagedClusterID: cluster, Namespace: namespace}).SetupWithManager(mgr); err != nil {
 		return err
 	}
 	if err = (&controller.PolicyReconciler{Client: mgr.GetClient(), K3sEnabled: k3sExecutorEnabled && webhookEnabled}).SetupWithManager(mgr); err != nil {
@@ -223,7 +233,7 @@ func run(logger *slog.Logger) error {
 	if err = (&controller.CampaignReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr); err != nil {
 		return err
 	}
-	if err = mgr.Add(&controller.ConnectionLeaseInitializer{Kube: kube, Namespace: namespace, ClusterID: cluster, Logger: logger}); err != nil {
+	if err = mgr.Add(&controller.ConnectionLeaseInitializer{Kube: kube, Namespace: namespace, RegistrationID: registrationID, Logger: logger}); err != nil {
 		return err
 	}
 	if err = mgr.Add(&controller.CapabilityPublisher{
@@ -255,6 +265,26 @@ func run(logger *slog.Logger) error {
 		}
 	}
 	return mgr.Start(ctrl.SetupSignalHandler())
+}
+
+func loadRegistrationRecoverySigningKey(path string) (ed25519.PrivateKey, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	block, _ := pem.Decode(data)
+	if block == nil {
+		return nil, fmt.Errorf("expected PKCS#8 PEM private key")
+	}
+	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	key, ok := parsed.(ed25519.PrivateKey)
+	if !ok || len(key) != ed25519.PrivateKeySize {
+		return nil, fmt.Errorf("recovery signer must be an Ed25519 private key")
+	}
+	return key, nil
 }
 
 func configuredK3sAdmissionEnabled() (bool, error) {

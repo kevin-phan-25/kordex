@@ -28,6 +28,7 @@ const ClockSkew = 2 * time.Minute
 const KeyLifetime = 24 * time.Hour
 const KeyRotationInterval = 12 * time.Hour
 const OperatorCapabilityLifetime = 45 * time.Second
+const AgentPublicKeyHeader = "X-Kordex-Agent-Public-Key"
 
 // Enrollment binds an immutable kube-system namespace UID to a pre-registered cluster.
 type Enrollment struct {
@@ -253,9 +254,13 @@ func (c MaintenancePolicyCatalog) Validate(now time.Time) error {
 }
 
 type Identity struct {
-	ClusterID string    `json:"clusterId"`
-	KeyID     string    `json:"keyId"`
-	ExpiresAt time.Time `json:"expiresAt"`
+	// ClusterID remains the registration identity for compatibility with
+	// existing agents. The explicit fields remove ambiguity for new clients.
+	ClusterID        string    `json:"clusterId"`
+	RegistrationID   string    `json:"registrationId,omitempty"`
+	ManagedClusterID string    `json:"managedClusterId,omitempty"`
+	KeyID            string    `json:"keyId"`
+	ExpiresAt        time.Time `json:"expiresAt"`
 }
 type Rotation struct {
 	PublicKey string `json:"publicKey"`
@@ -304,6 +309,7 @@ func Sign(r *http.Request, cluster string, private ed25519.PrivateKey, body []by
 	r.Header.Set("X-Kordex-Version", Version)
 	r.Header.Set("X-Kordex-Cluster", cluster)
 	r.Header.Set("X-Kordex-Key", key)
+	r.Header.Set(AgentPublicKeyHeader, EncodeKey(public))
 	r.Header.Set("X-Kordex-Time", timestamp)
 	r.Header.Set("X-Kordex-Nonce", encodedNonce)
 	r.Header.Set("X-Kordex-Signature", Proof(private, canonical(r.Method, r.URL.EscapedPath(), cluster, key, timestamp, encodedNonce, body)))

@@ -196,12 +196,18 @@ type RegistrationRecoverySpec struct {
 }
 
 type RegistrationRecoveryStatus struct {
-	ObservedGeneration   int64        `json:"observedGeneration,omitempty"`
-	Phase                string       `json:"phase,omitempty"`
-	Reason               string       `json:"reason,omitempty"`
-	LeaseResourceVersion string       `json:"leaseResourceVersion,omitempty"`
-	FencingGeneration    int64        `json:"fencingGeneration,omitempty"`
-	CompletedAt          *metav1.Time `json:"completedAt,omitempty"`
+	ObservedGeneration   int64  `json:"observedGeneration,omitempty"`
+	Phase                string `json:"phase,omitempty"`
+	Reason               string `json:"reason,omitempty"`
+	LeaseResourceVersion string `json:"leaseResourceVersion,omitempty"`
+	FencingGeneration    int64  `json:"fencingGeneration,omitempty"`
+	// TransferReceipt is an Ed25519-signed proof from the pre-provisioned local
+	// operator, persisted so the replacement agent can safely retry hub completion.
+	TransferReceipt string `json:"transferReceipt,omitempty"`
+	// CancellationReceipt proves an expired authorization was observed without
+	// transferring the old Lease; an administrator may submit it to close the request.
+	CancellationReceipt string       `json:"cancellationReceipt,omitempty"`
+	CompletedAt         *metav1.Time `json:"completedAt,omitempty"`
 }
 
 // +kubebuilder:object:root=true

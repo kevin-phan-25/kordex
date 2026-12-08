@@ -37,7 +37,7 @@ for path, item in spec['paths'].items():
             phase = next(parameter for parameter in operation['parameters'] if parameter['name'] == 'phase')
             assert phase['required'] is True
             assert set(phase['schema']['enum']) == {'Blocked', 'RecoveryRequired', 'Failed'}
-assert len(identifiers) == 74
+assert len(identifiers) == 76
 operation_schema = spec['components']['schemas']['NodeOperation']
 assert operation_schema['properties']['evidence']['$ref'] == '#/components/schemas/OperationEvidence'
 status_schema = operation_schema['properties']['status']

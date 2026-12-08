@@ -25,6 +25,16 @@ REVOKE INSERT, DELETE, TRUNCATE ON security_audit_chain_head FROM kordex_runtime
 REVOKE REFERENCES, TRIGGER ON security_audit_chain_head FROM kordex_runtime;
 GRANT SELECT, UPDATE ON security_audit_chain_head TO kordex_runtime;
 
+-- Recovery records have narrowly scoped mutable fields. Registration evidence
+-- cannot be rewritten; only its one-way consumed marker may advance. Recovery
+-- identity/approval fields and permanent agent cluster bindings are protected
+-- by column grants and migration-installed transition triggers.
+REVOKE DELETE, TRUNCATE ON registration_recovery_evidence, registration_recoveries, agent_identities FROM kordex_runtime;
+REVOKE UPDATE ON registration_recovery_evidence, registration_recoveries, agent_identities FROM kordex_runtime;
+GRANT UPDATE (consumed_at) ON registration_recovery_evidence TO kordex_runtime;
+GRANT UPDATE (state, approved_by, authorization_json, approved_at, completed_at, cancellation_receipt) ON registration_recoveries TO kordex_runtime;
+GRANT UPDATE (registration_id, key_id, public_key, expires_at, revoked_at) ON agent_identities TO kordex_runtime;
+
 -- API bearer-token revocations are append-only until their verified expiry.
 -- The bounded SECURITY DEFINER function can remove only expired rows.
 REVOKE UPDATE, DELETE, TRUNCATE ON oidc_token_revocations FROM kordex_runtime;

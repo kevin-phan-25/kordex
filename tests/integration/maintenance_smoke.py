@@ -233,6 +233,12 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         os.environ['KUBECONFIG'] = str(admin_config)
         private, public = directory/'signing-key', directory/'keys.json'
         command([os.environ['KORDEX_KEYGEN_BINARY'], '-private-file', str(private), '-public-file', str(public)])
+        # The operator uses a distinct local key to sign the Lease-transfer
+        # receipt after its API-server CAS. Keep the test key isolated from the
+        # hub maintenance authorization key and never print or persist it.
+        recovery_signer_key = directory/'registration-recovery-signing-key.pem'
+        command(['openssl', 'genpkey', '-algorithm', 'ED25519', '-out', str(recovery_signer_key)])
+        recovery_signer_key.chmod(0o600)
         env = dict(os.environ, DATABASE_URL=os.environ['KORDEX_TEST_DATABASE_URL'],
             KORDEX_ADMIN_TOKEN=admin, KORDEX_LOCAL_DEVELOPMENT='true',
             KORDEX_LISTEN_ADDRESS='127.0.0.1:58083', KORDEX_OIDC_ISSUER='',
@@ -335,6 +341,8 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         k('create', 'secret', 'generic', 'kordex-operator-admission', '-n', namespace,
           '--from-file=ca.crt='+str(ca_file), '--from-file=tls.crt='+str(cert_file),
           '--from-file=tls.key='+str(key_file))
+        k('create', 'secret', 'generic', 'kordex-registration-recovery-signer', '-n', namespace,
+          '--from-file=private.pem='+str(recovery_signer_key))
         apply({'apiVersion': 'v1', 'kind': 'Service', 'metadata': {'name': admission_service, 'namespace': namespace},
                'spec': {'type': 'ClusterIP', 'selector': {'app.kubernetes.io/name': 'kordex-operator',
                     'app.kubernetes.io/instance': 'smoke'},

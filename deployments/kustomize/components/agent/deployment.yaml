@@ -108,6 +108,11 @@ spec:
                 configMapKeyRef:
                   name: kordex-agent-settings
                   key: clusterID
+            - name: KORDEX_MANAGED_CLUSTER_ID
+              valueFrom:
+                configMapKeyRef:
+                  name: kordex-agent-settings
+                  key: managedClusterID
             - name: KORDEX_NAMESPACE
               valueFrom:
                 fieldRef:

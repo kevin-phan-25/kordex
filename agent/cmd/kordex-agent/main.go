@@ -33,6 +33,13 @@ import (
 	"kordex.local/agent/internal/state"
 )
 
+func envOrDefault(name, fallback string) string {
+	if value := os.Getenv(name); value != "" {
+		return value
+	}
+	return fallback
+}
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "connectivity-check" {
 		os.Exit(runConnectivityCheck(os.Args[2:]))
@@ -163,7 +170,7 @@ func run(logger *slog.Logger) error {
 		collector.PolicyReader = dynamicClient.Resource(inventory.MaintenancePoliciesGVR).Namespace(namespace)
 		collector.OperatorLease = kube.CoordinationV1().Leases(namespace)
 		worker.Collector = collector
-		worker.Operations = &operations.Bridge{Remote: remote, Dynamic: dynamicClient, Kubernetes: kube, Namespace: namespace}
+		worker.Operations = &operations.Bridge{Remote: remote, Dynamic: dynamicClient, Kubernetes: kube, Namespace: namespace, ManagedClusterID: envOrDefault("KORDEX_MANAGED_CLUSTER_ID", remote.ClusterID)}
 		worker.Interval = 15 * time.Second
 	}
 	syncInterval := worker.Interval

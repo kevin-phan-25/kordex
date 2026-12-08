@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"io"
@@ -115,6 +116,76 @@ func TestLostRotationResponseAndRestart(t *testing.T) {
 	saved, err = durable.Load(context.Background())
 	if err != nil || len(saved.PendingKey) != 0 || saved.Version != 2 || lastVersion != 2 {
 		t.Fatal("rotation/restart state did not recover")
+	}
+}
+
+type recoverableOperations struct {
+	recovered  atomic.Bool
+	recoveries atomic.Int32
+	syncs      atomic.Int32
+}
+
+func (o *recoverableOperations) RecoverRegistration(context.Context, ed25519.PrivateKey) (bool, error) {
+	o.recoveries.Add(1)
+	o.recovered.Store(true)
+	return true, nil
+}
+func (o *recoverableOperations) Sync(context.Context, ed25519.PrivateKey) error {
+	o.syncs.Add(1)
+	return nil
+}
+
+func TestReplacementRegistrationRunsRecoveryBeforeEnrollment(t *testing.T) {
+	const registrationID = "b597ba54-6730-4ca4-add3-5ab7374fb1ed"
+	const managedClusterID = "a9fa8677-6480-4581-8cde-949b6577eb5c"
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	operations := &recoverableOperations{}
+	var enrollmentCalls atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.URL.Path == "/v1/agent/enroll" {
+			enrollmentCalls.Add(1)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if !protocol.Verify(r, public, body, time.Now()) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/v1/agent/identity":
+			if !operations.recovered.Load() {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(protocol.Identity{ClusterID: registrationID, RegistrationID: registrationID, ManagedClusterID: managedClusterID, KeyID: protocol.KeyID(public), ExpiresAt: time.Now().Add(48 * time.Hour)})
+		case "/v1/agent/report":
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	remoteClient, err := client.New(server.URL, registrationID, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteClient.HTTP = server.Client()
+	durable := state.FileStore{Path: filepath.Join(t.TempDir(), "identity.json")}
+	stateValue := state.State{ClusterID: registrationID, ClusterUID: "kube-system-uid", PrivateKey: private}
+	if err = durable.Save(context.Background(), &stateValue); err != nil {
+		t.Fatal(err)
+	}
+	worker := Runner{Client: remoteClient, Store: durable, Collector: collector{}, Operations: operations, EnrollmentToken: "must-not-be-used", Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))}
+	if err = worker.Step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := durable.Load(context.Background())
+	if err != nil || saved.ManagedClusterID != managedClusterID || operations.recoveries.Load() != 1 || operations.syncs.Load() != 1 || enrollmentCalls.Load() != 0 {
+		t.Fatalf("replacement identity was not recovered through the restricted bridge: state=%+v recoveries=%d syncs=%d enrollments=%d err=%v", saved, operations.recoveries.Load(), operations.syncs.Load(), enrollmentCalls.Load(), err)
 	}
 }
 

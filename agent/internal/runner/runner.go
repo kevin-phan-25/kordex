@@ -22,6 +22,9 @@ type Collector interface {
 type OperationBridge interface {
 	Sync(context.Context, ed25519.PrivateKey) error
 }
+type RegistrationRecoveryBridge interface {
+	RecoverRegistration(context.Context, ed25519.PrivateKey) (bool, error)
+}
 type CycleObserver interface {
 	RecordCycle(error)
 }
@@ -103,7 +106,23 @@ func (r *Runner) Step(ctx context.Context) error {
 	}
 	private := ed25519.PrivateKey(s.PrivateKey)
 	identity, err := r.Client.Identity(ctx, private)
+	recoveryAttempted := false
 	if unauthorized(err) {
+		if recovery, ok := r.Operations.(RegistrationRecoveryBridge); ok {
+			attempted, recoveryErr := recovery.RecoverRegistration(ctx, private)
+			if recoveryErr != nil {
+				return fmt.Errorf("registration recovery: %w", recoveryErr)
+			}
+			if attempted {
+				recoveryAttempted = true
+				identity, err = r.Client.Identity(ctx, private)
+			}
+		}
+	}
+	if unauthorized(err) {
+		if recoveryAttempted {
+			return fmt.Errorf("identity remains unauthorized after local registration recovery")
+		}
 		if r.EnrollmentToken == "" {
 			return fmt.Errorf("identity rejected; enrollment or administrator recovery required")
 		}
@@ -119,8 +138,21 @@ func (r *Runner) Step(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if identity.ClusterID != s.ClusterID || identity.KeyID != protocol.KeyID(private.Public().(ed25519.PublicKey)) {
+	registrationID := identity.RegistrationID
+	if registrationID == "" {
+		registrationID = identity.ClusterID
+	}
+	if registrationID != s.ClusterID || identity.KeyID != protocol.KeyID(private.Public().(ed25519.PublicKey)) {
 		return fmt.Errorf("management identity response mismatch")
+	}
+	if identity.ManagedClusterID != "" {
+		if s.ManagedClusterID != "" && s.ManagedClusterID != identity.ManagedClusterID {
+			return fmt.Errorf("management identity belongs to a different permanent cluster")
+		}
+		s.ManagedClusterID = identity.ManagedClusterID
+		if err = r.Store.Save(ctx, &s); err != nil {
+			return err
+		}
 	}
 	if time.Until(identity.ExpiresAt) < protocol.KeyRotationInterval {
 		if len(s.PendingKey) == 0 {
@@ -142,6 +174,12 @@ func (r *Runner) Step(ctx context.Context) error {
 		}
 		if rotated.KeyID != protocol.KeyID(next.Public().(ed25519.PublicKey)) {
 			return fmt.Errorf("rotated identity response mismatch")
+		}
+		if rotated.ManagedClusterID != "" {
+			if s.ManagedClusterID != "" && s.ManagedClusterID != rotated.ManagedClusterID {
+				return fmt.Errorf("rotated identity changed permanent cluster")
+			}
+			s.ManagedClusterID = rotated.ManagedClusterID
 		}
 		s.PrivateKey = s.PendingKey
 		s.PendingKey = nil

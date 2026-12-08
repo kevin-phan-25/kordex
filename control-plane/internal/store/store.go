@@ -34,7 +34,17 @@ type Site struct {
 	Region         string    `json:"region"`
 	CreatedAt      time.Time `json:"createdAt"`
 }
-type Store struct{ Pool *pgxpool.Pool }
+type Store struct {
+	Pool  *pgxpool.Pool
+	Clock func() time.Time
+}
+
+func (s *Store) now() time.Time {
+	if s.Clock != nil {
+		return s.Clock().UTC()
+	}
+	return time.Now().UTC()
+}
 
 func NewID() string {
 	b := make([]byte, 16)

@@ -239,6 +239,18 @@ def render_spoke_kustomize(kubectl: str) -> str:
             shutil.copytree(source, target, ignore=lambda _directory, names: {"keys.json"} & set(names))
         (target_root / "overlays/self-managed/keys.json").write_text(
             '{"test-key":"public-test-key-only"}\n', encoding="utf-8")
+        agent_settings = target_root / "overlays/self-managed/agent-settings.patch.yaml"
+        agent_data = agent_settings.read_text(encoding="utf-8").replace(
+            "clusterID: REPLACE_WITH_REGISTERED_CLUSTER_UUID",
+            "clusterID: b597ba54-6730-4ca4-add3-5ab7374fb1ed\n  managedClusterID: a9fa8677-6480-4581-8cde-949b6577eb5c",
+        )
+        agent_settings.write_text(agent_data, encoding="utf-8")
+        operator_settings = target_root / "overlays/self-managed/operator-settings.patch.yaml"
+        operator_data = operator_settings.read_text(encoding="utf-8").replace(
+            "clusterID: REPLACE_WITH_REGISTERED_CLUSTER_UUID",
+            "clusterID: a9fa8677-6480-4581-8cde-949b6577eb5c\n  registrationID: b597ba54-6730-4ca4-add3-5ab7374fb1ed",
+        )
+        operator_settings.write_text(operator_data, encoding="utf-8")
         return run([kubectl, "kustomize", str(target_root / "overlays/self-managed")])
 
 
@@ -312,6 +324,23 @@ class DeploymentParityTests(unittest.TestCase):
             "--set-string", "registrationRecoveryAdmission.caBundle=TEST_CA_PEM",
             "--set", "telemetry.otlpEndpoint=https://otel.example:4318/v1/traces",
         ])
+        replacement_agent = run([
+            cls.helm, "template", "kordex-agent", "deployments/helm/kordex-agent",
+            "--namespace", "kordex-system",
+            "--set", "controlPlaneURL=https://hub.example",
+            "--set", "clusterID=a9fa8677-6480-4581-8cde-949b6577eb5c",
+            "--set", "registrationID=b597ba54-6730-4ca4-add3-5ab7374fb1ed",
+            "--set", "enrollmentSecretName=kordex-enrollment",
+        ])
+        replacement_operator = run([
+            cls.helm, "template", "kordex-operator", "deployments/helm/kordex-operator",
+            "--kube-version", "1.30.0",
+            "--namespace", "kordex-system",
+            "--set", "clusterID=a9fa8677-6480-4581-8cde-949b6577eb5c",
+            "--set", "registrationID=b597ba54-6730-4ca4-add3-5ab7374fb1ed",
+            "--set", "hubPublicKeysConfigMap=kordex-hub-trust",
+            "--set-string", "registrationRecoveryAdmission.caBundle=TEST_CA_PEM",
+        ])
         cp_objects = documents(cp)
         cls.helm_otel_objects = documents(cp_otel)
         dashboard_objects = documents(dashboard)
@@ -319,6 +348,8 @@ class DeploymentParityTests(unittest.TestCase):
         cls.helm_agent_otel_objects = documents(agent_otel)
         operator_objects = documents(operator)
         cls.helm_operator_otel_objects = documents(operator_otel)
+        cls.helm_replacement_agent_objects = documents(replacement_agent)
+        cls.helm_replacement_operator_objects = documents(replacement_operator)
         cls.helm_objects = {
             "control-plane": cp_objects,
             "dashboard": dashboard_objects,
@@ -411,6 +442,38 @@ class DeploymentParityTests(unittest.TestCase):
         for objects in (self.helm_objects["agent"], self.kustom_spoke):
             values = resolved_env(objects, "agent")
             self.assertEqual(values.get("KORDEX_ENABLE_MAINTENANCE", "false"), "false")
+
+    def test_registration_replacement_keeps_permanent_cluster_identity(self) -> None:
+        def selected_env(objects: list[dict[str, Any]], component: str, names: set[str]) -> dict[str, str]:
+            deployment = deployment_components(objects).get(component)
+            self.assertIsNotNone(deployment)
+            config_maps = {item["metadata"]["name"]: item.get("data", {})
+                           for item in objects if item.get("kind") == "ConfigMap"}
+            result: dict[str, str] = {}
+            for env in deployment["spec"]["template"]["spec"]["containers"][0].get("env", []):
+                if env["name"] not in names:
+                    continue
+                if "value" in env:
+                    result[env["name"]] = env["value"]
+                else:
+                    reference = env["valueFrom"]["configMapKeyRef"]
+                    result[env["name"]] = config_maps[reference["name"]][reference["key"]]
+            return result
+
+        expected_agent = {
+            "KORDEX_CLUSTER_ID": "b597ba54-6730-4ca4-add3-5ab7374fb1ed",
+            "KORDEX_MANAGED_CLUSTER_ID": "a9fa8677-6480-4581-8cde-949b6577eb5c",
+        }
+        expected_operator = {
+            "KORDEX_CLUSTER_ID": "a9fa8677-6480-4581-8cde-949b6577eb5c",
+            "KORDEX_REGISTRATION_ID": "b597ba54-6730-4ca4-add3-5ab7374fb1ed",
+        }
+        for name, objects in (("helm", self.helm_replacement_agent_objects), ("kustomize", self.kustom_spoke)):
+            with self.subTest(deployment=name, component="agent"):
+                self.assertEqual(selected_env(objects, "agent", set(expected_agent)), expected_agent)
+        for name, objects in (("helm", self.helm_replacement_operator_objects), ("kustomize", self.kustom_spoke)):
+            with self.subTest(deployment=name, component="operator"):
+                self.assertEqual(selected_env(objects, "operator", set(expected_operator)), expected_operator)
 
     def test_otlp_tracing_is_wired_to_api_and_scheduler_but_default_off(self) -> None:
         def endpoint(workload: dict[str, Any], objects: list[dict[str, Any]]) -> str:

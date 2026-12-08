@@ -4,14 +4,23 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io/fs"
+	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"kordex.local/api/protocol"
 	"kordex.local/control-plane/internal/store"
+	"kordex.local/control-plane/migrations"
 )
 
 func TestRegistrationRecoveryRequiresIndependentApprovalAndCommitsFencingGeneration(t *testing.T) {
@@ -24,14 +33,36 @@ func TestRegistrationRecoveryRequiresIndependentApprovalAndCommitsFencingGenerat
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	db, err := store.Open(ctx, dsn)
+	db, err := openIsolatedRecoveryDatabase(t, ctx, dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
 	if err = db.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
+	var runtimeRoleExists bool
+	if err = db.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='kordex_runtime')`).Scan(&runtimeRoleExists); err != nil {
+		t.Fatal(err)
+	}
+	if !runtimeRoleExists {
+		t.Fatal("restricted runtime role fixture was not provisioned before migrations")
+	}
+	var evidenceRead, evidenceInsert, evidenceConsumed, evidenceRewrite, evidenceDelete bool
+	var recoveryWrite, recoveryReceiptWrite, recoveryDelete, identityBindingWrite, identityDelete bool
+	if err = db.Pool.QueryRow(ctx, `SELECT
+has_table_privilege('kordex_runtime','registration_recovery_evidence','SELECT'),
+has_table_privilege('kordex_runtime','registration_recovery_evidence','INSERT'),
+has_column_privilege('kordex_runtime','registration_recovery_evidence','consumed_at','UPDATE'),
+has_column_privilege('kordex_runtime','registration_recovery_evidence','evidence','UPDATE'),
+has_table_privilege('kordex_runtime','registration_recovery_evidence','DELETE'),
+has_column_privilege('kordex_runtime','registration_recoveries','state','UPDATE'),
+has_column_privilege('kordex_runtime','registration_recoveries','cancellation_receipt','UPDATE'),
+has_table_privilege('kordex_runtime','registration_recoveries','DELETE'),
+has_column_privilege('kordex_runtime','agent_identities','registration_id','UPDATE'),
+	has_table_privilege('kordex_runtime','agent_identities','DELETE')`).Scan(&evidenceRead, &evidenceInsert, &evidenceConsumed, &evidenceRewrite, &evidenceDelete, &recoveryWrite, &recoveryReceiptWrite, &recoveryDelete, &identityBindingWrite, &identityDelete); err != nil || !evidenceRead || !evidenceInsert || !evidenceConsumed || evidenceRewrite || evidenceDelete || !recoveryWrite || !recoveryReceiptWrite || recoveryDelete || !identityBindingWrite || identityDelete {
+		t.Fatalf("runtime role recovery grants are too broad or incomplete: evidence read=%t insert=%t consume=%t rewrite=%t delete=%t recovery update=%t receipt update=%t delete=%t identity update=%t delete=%t err=%v", evidenceRead, evidenceInsert, evidenceConsumed, evidenceRewrite, evidenceDelete, recoveryWrite, recoveryReceiptWrite, recoveryDelete, identityBindingWrite, identityDelete, err)
+	}
+	verifyRuntimeRecoveryPrivileges(t, ctx, db)
 	request := store.NewID()
 	org, err := db.CreateOrganization(ctx, "recovery-"+store.NewID(), "test", request)
 	if err != nil {
@@ -49,6 +80,31 @@ func TestRegistrationRecoveryRequiresIndependentApprovalAndCommitsFencingGenerat
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err = db.SetMembership(ctx, org.ID, "test", "administrator", "test", request); err != nil {
+		t.Fatal(err)
+	}
+	viewer := "recovery-viewer-" + store.NewID()
+	if err = db.SetMembership(ctx, org.ID, viewer, "viewer", "test", request); err != nil {
+		t.Fatal(err)
+	}
+	recoveryOperatorPublic, recoveryOperatorPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.RegisterRegistrationRecoveryOperatorKey(ctx, org.ID, cluster.ID, viewer, request, recoveryOperatorPublic); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("viewer registered local recovery operator key: %v", err)
+	}
+	if err = db.RegisterRegistrationRecoveryOperatorKey(ctx, org.ID, cluster.ID, "test", request, recoveryOperatorPublic); err != nil {
+		t.Fatal(err)
+	}
+	// Sanitize the RC10 identity mismatch while retaining its observed identity
+	// values: the original permanent/Lease identity remains a9fa and the new
+	// pending registration candidate is b597.
+	const permanentClusterID = "a9fa8677-6480-4581-8cde-949b6577eb5c"
+	if _, err = db.Pool.Exec(ctx, `UPDATE clusters SET id=$2 WHERE id=$1`, cluster.ID, permanentClusterID); err != nil {
+		t.Fatal(err)
+	}
+	cluster.ID = permanentClusterID
 	public, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -62,16 +118,56 @@ func TestRegistrationRecoveryRequiresIndependentApprovalAndCommitsFencingGenerat
 	if _, err = db.EnrollAgent(ctx, enrollment, request); err != nil {
 		t.Fatal(err)
 	}
+	const replacementID = "b597ba54-6730-4ca4-add3-5ab7374fb1ed"
+	_, replacementPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
 	operationDigest, err := protocol.RegistrationRecoveryOperationDigest(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	evidence := protocol.RegistrationRecoveryEvidence{OldClusterID: "11111111-1111-4111-8111-111111111111", NewClusterID: cluster.ID, ClusterUID: "cluster-uid", LeaseResourceVersion: "resource-version-1", FencingGeneration: 0, OperationDigest: operationDigest, ObservedAt: time.Now().UTC()}
-	if err = db.RecordRegistrationRecoveryEvidence(ctx, cluster.ID, protocol.KeyID(public), store.NewID(), evidence); err != nil {
+	evidence := protocol.RegistrationRecoveryEvidence{OldClusterID: cluster.ID, NewClusterID: replacementID, ManagedClusterID: cluster.ID, ClusterUID: "cluster-uid", LeaseResourceVersion: "resource-version-1", FencingGeneration: 0, OperationDigest: operationDigest, ObservedAt: time.Now().UTC()}
+	evidence, err = protocol.SignRegistrationRecoveryNewIdentity(evidence, replacementPrivate)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err = db.RecordRegistrationRecoveryEvidence(ctx, cluster.ID, protocol.KeyID(public), store.NewID(), evidence); err != nil {
+	wrongUID := evidence
+	wrongUID.ClusterUID = "different-kubernetes-cluster-uid"
+	wrongUID, err = protocol.SignRegistrationRecoveryNewIdentity(wrongUID, replacementPrivate)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if err = db.RecordRegistrationRecoveryEvidence(ctx, wrongUID); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("self-reported incorrect Kubernetes UID was accepted: %v", err)
+	}
+	wrongPermanentID := evidence
+	wrongPermanentID.ManagedClusterID = "11111111-1111-4111-8111-111111111111"
+	wrongPermanentID, err = protocol.SignRegistrationRecoveryNewIdentity(wrongPermanentID, replacementPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.RecordRegistrationRecoveryEvidence(ctx, wrongPermanentID); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("replacement could claim a different permanent cluster ID: %v", err)
+	}
+	if _, err = db.AgentIdentity(ctx, replacementID); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("pending replacement received ordinary API identity authority: %v", err)
+	}
+	var evidenceWG sync.WaitGroup
+	evidenceResults := make(chan error, 2)
+	for range 2 {
+		evidenceWG.Add(1)
+		go func() {
+			defer evidenceWG.Done()
+			evidenceResults <- db.RecordRegistrationRecoveryEvidence(ctx, evidence)
+		}()
+	}
+	evidenceWG.Wait()
+	close(evidenceResults)
+	for result := range evidenceResults {
+		if result != nil {
+			t.Fatalf("concurrent duplicate replacement registration failed: %v", result)
+		}
 	}
 	var evidenceCount int
 	if err = db.Pool.QueryRow(ctx, `SELECT count(*) FROM registration_recovery_evidence WHERE cluster_id=$1 AND consumed_at IS NULL`, cluster.ID).Scan(&evidenceCount); err != nil {
@@ -118,17 +214,99 @@ func TestRegistrationRecoveryRequiresIndependentApprovalAndCommitsFencingGenerat
 	if err != nil {
 		t.Fatal(err)
 	}
-	signed, _, err := db.ApproveRegistrationRecovery(ctx, org.ID, cluster.ID, recoveryID, "oidc:independent-approver", store.NewID(), hubPrivate)
+	type approvalResult struct {
+		actor  string
+		signed protocol.SignedRegistrationRecoveryAuthorization
+		err    error
+	}
+	approvals := make(chan approvalResult, 2)
+	for _, approver := range []string{"oidc:independent-approver-a", "oidc:independent-approver-b"} {
+		wg.Add(1)
+		go func(approver string) {
+			defer wg.Done()
+			signed, _, approvalErr := db.ApproveRegistrationRecovery(ctx, org.ID, cluster.ID, recoveryID, approver, store.NewID(), hubPrivate)
+			approvals <- approvalResult{actor: approver, signed: signed, err: approvalErr}
+		}(approver)
+	}
+	wg.Wait()
+	close(approvals)
+	var signed protocol.SignedRegistrationRecoveryAuthorization
+	var winningApprover string
+	approvalWinners := 0
+	for result := range approvals {
+		if result.err == nil {
+			approvalWinners++
+			signed, winningApprover = result.signed, result.actor
+		} else if !errors.Is(result.err, store.ErrConflict) {
+			t.Fatalf("concurrent independent approval error = %v", result.err)
+		}
+	}
+	if approvalWinners != 1 {
+		t.Fatalf("simultaneous independent approvals succeeded %d times; want one", approvalWinners)
+	}
+	verified, err := protocol.VerifyRegistrationRecovery(signed, map[string]ed25519.PublicKey{protocol.KeyID(hubPublic): hubPublic}, time.Now().UTC())
+	if err != nil || verified.Initiator != initiator || verified.Approver != winningApprover || verified.NewFencingGeneration != 1 {
+		t.Fatalf("signed recovery authorization invalid: authorization=%+v err=%v", verified, err)
+	}
+	retriedApproval, retriedRecord, retryErr := db.ApproveRegistrationRecovery(ctx, org.ID, cluster.ID, recoveryID, winningApprover, store.NewID(), hubPrivate)
+	if retryErr != nil || retriedApproval != signed || retriedRecord.State != "Authorized" {
+		t.Fatalf("lost approval response was not idempotent: authorization=%+v record=%+v err=%v", retriedApproval, retriedRecord, retryErr)
+	}
+	completion := protocol.RegistrationRecoveryCompletion{RecoveryID: recoveryID, NewClusterID: replacementID, ManagedClusterID: cluster.ID, NewIdentityKeyID: evidence.NewIdentityKeyID, ClusterUID: "cluster-uid", LeaseResourceVersion: "resource-version-2", FencingGeneration: 1}
+	if err = db.CompleteRegistrationRecovery(ctx, completion); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("completion without local operator transfer receipt was accepted: %v", err)
+	}
+	transfer := protocol.RegistrationRecoveryTransferReceipt{RecoveryID: recoveryID, OrganizationID: org.ID, ManagedClusterID: cluster.ID,
+		OldRegistrationID: evidence.OldClusterID, NewRegistrationID: evidence.NewClusterID, NewIdentityKeyID: evidence.NewIdentityKeyID,
+		ClusterUID: evidence.ClusterUID, ExpectedLeaseResourceVersion: evidence.LeaseResourceVersion, LeaseResourceVersion: completion.LeaseResourceVersion,
+		ExpectedFencingGeneration: evidence.FencingGeneration, FencingGeneration: completion.FencingGeneration, OperationDigest: evidence.OperationDigest,
+		TransferredAt: time.Now().UTC()}
+	forged, err := protocol.SignRegistrationRecoveryTransfer(transfer, replacementPrivate)
 	if err != nil {
 		t.Fatal(err)
 	}
-	verified, err := protocol.VerifyRegistrationRecovery(signed, map[string]ed25519.PublicKey{protocol.KeyID(hubPublic): hubPublic}, time.Now().UTC())
-	if err != nil || verified.Initiator != initiator || verified.Approver != "oidc:independent-approver" || verified.NewFencingGeneration != 1 {
-		t.Fatalf("signed recovery authorization invalid: authorization=%+v err=%v", verified, err)
+	completion.TransferReceipt = forged
+	if err = db.CompleteRegistrationRecovery(ctx, completion); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("replacement agent self-attested Lease transfer: %v", err)
 	}
-	completion := protocol.RegistrationRecoveryCompletion{RecoveryID: recoveryID, NewClusterID: cluster.ID, ClusterUID: "cluster-uid", LeaseResourceVersion: "resource-version-2", FencingGeneration: 1}
-	if err = db.CompleteRegistrationRecovery(ctx, cluster.ID, protocol.KeyID(public), store.NewID(), completion); err != nil {
+	completion.TransferReceipt, err = protocol.SignRegistrationRecoveryTransfer(transfer, recoveryOperatorPrivate)
+	if err != nil {
 		t.Fatal(err)
+	}
+	completeResults := make(chan error, 8)
+	completionStart := make(chan struct{})
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-completionStart
+			completeResults <- db.CompleteRegistrationRecovery(ctx, completion)
+		}()
+	}
+	cancelRace := make(chan error, 1)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-completionStart
+		cancelRace <- db.CancelRegistrationRecovery(ctx, org.ID, cluster.ID, recoveryID, initiator, store.NewID(), nil)
+	}()
+	close(completionStart)
+	wg.Wait()
+	close(completeResults)
+	for completeErr := range completeResults {
+		if completeErr != nil {
+			t.Fatalf("concurrent or repeated completion was not idempotent: %v", completeErr)
+		}
+	}
+	if cancelErr := <-cancelRace; !errors.Is(cancelErr, store.ErrConflict) {
+		t.Fatalf("cancellation raced an authorized transfer and did not fail closed: %v", cancelErr)
+	}
+	if _, err = db.AgentIdentity(ctx, cluster.ID); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("old registration retained API authority: %v", err)
+	}
+	active, err := db.AgentIdentity(ctx, replacementID)
+	if err != nil || active.ClusterID != cluster.ID || active.RegistrationID != replacementID || active.KeyID != evidence.NewIdentityKeyID {
+		t.Fatalf("replacement registration did not retain the permanent cluster identity: identity=%+v err=%v", active, err)
 	}
 	var generation int64
 	var state string
@@ -137,5 +315,421 @@ func TestRegistrationRecoveryRequiresIndependentApprovalAndCommitsFencingGenerat
 	}
 	if generation != 1 || state != "Applied" {
 		t.Fatalf("recovery completion left generation=%d state=%q", generation, state)
+	}
+	verifyRuntimeRecoveryStateGuards(t, ctx, db, org.ID, permanentClusterID, recoveryID, cluster.ID)
+	var recoveryAuditEvents int
+	if err = db.Pool.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE organization_id=$1 AND resource_id=$2 AND action LIKE 'registration_recovery.%'`, org.ID, cluster.ID).Scan(&recoveryAuditEvents); err != nil || recoveryAuditEvents != 4 {
+		t.Fatalf("recovery decisions were not recorded exactly once in audit history: events=%d err=%v", recoveryAuditEvents, err)
+	}
+	var clusterCount int
+	var stableUID string
+	if err = db.Pool.QueryRow(ctx, `SELECT count(*),min(cluster_uid) FROM clusters WHERE id=$1`, permanentClusterID).Scan(&clusterCount, &stableUID); err != nil || clusterCount != 1 || stableUID != "cluster-uid" {
+		t.Fatalf("recovery changed or duplicated the permanent cluster record: count=%d uid=%q err=%v", clusterCount, stableUID, err)
+	}
+	// Exercise a safely abandoned, already-authorized transfer. The injected
+	// store clock advances beyond the signed authorization so this integration
+	// test can verify the database state machine without sleeping for its TTL.
+	_, cancellationPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancellationEvidence := protocol.RegistrationRecoveryEvidence{
+		OldClusterID: replacementID, NewClusterID: store.NewID(), ManagedClusterID: permanentClusterID,
+		ClusterUID: "cluster-uid", LeaseResourceVersion: "resource-version-generation-1",
+		FencingGeneration: 1, OperationDigest: operationDigest, ObservedAt: time.Now().UTC(),
+	}
+	cancellationEvidence, err = protocol.SignRegistrationRecoveryNewIdentity(cancellationEvidence, cancellationPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.RecordRegistrationRecoveryEvidence(ctx, cancellationEvidence); err != nil {
+		t.Fatalf("record candidate for authorized cancellation: %v", err)
+	}
+	cancellationInitiator := "oidc:authorized-cancellation-initiator"
+	cancellationRecovery, err := db.InitiateRegistrationRecovery(ctx, org.ID, permanentClusterID, cancellationInitiator, protocol.RecoveryModeIndependent, store.NewID())
+	if err != nil {
+		t.Fatalf("initiate authorized-cancellation recovery: %v", err)
+	}
+	cancellationAuthorization, _, err := db.ApproveRegistrationRecovery(ctx, org.ID, permanentClusterID, cancellationRecovery.ID, "oidc:authorized-cancellation-approver", store.NewID(), hubPrivate)
+	if err != nil {
+		t.Fatalf("approve authorized-cancellation recovery: %v", err)
+	}
+	var decodedAuthorization protocol.RegistrationRecoveryAuthorization
+	if err = json.Unmarshal([]byte(cancellationAuthorization.Authorization), &decodedAuthorization); err != nil {
+		t.Fatal(err)
+	}
+	observedAt := decodedAuthorization.ExpiresAt.Add(time.Second)
+	db.Clock = func() time.Time { return observedAt }
+	cancellationReceipt, err := protocol.SignRegistrationRecoveryCancellation(protocol.RegistrationRecoveryCancellationReceipt{
+		RecoveryID: cancellationRecovery.ID, OrganizationID: org.ID, ManagedClusterID: permanentClusterID,
+		OldRegistrationID: replacementID, NewRegistrationID: cancellationEvidence.NewClusterID,
+		NewIdentityKeyID: cancellationEvidence.NewIdentityKeyID, ClusterUID: "cluster-uid", ObservedHolderID: replacementID,
+		ExpectedLeaseResourceVersion: cancellationEvidence.LeaseResourceVersion, ObservedLeaseResourceVersion: "resource-version-still-old-holder",
+		ExpectedFencingGeneration: 1, FencingGeneration: 1, OperationDigest: operationDigest, ObservedAt: observedAt,
+	}, recoveryOperatorPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.CancelRegistrationRecovery(ctx, org.ID, permanentClusterID, cancellationRecovery.ID, cancellationInitiator, store.NewID(), &cancellationReceipt); err != nil {
+		t.Fatalf("valid operator-proved expired recovery cancellation failed: %v", err)
+	}
+	if err = db.CancelRegistrationRecovery(ctx, org.ID, permanentClusterID, cancellationRecovery.ID, cancellationInitiator, store.NewID(), &cancellationReceipt); err != nil {
+		t.Fatalf("lost authorized-cancellation response was not idempotent: %v", err)
+	}
+	db.Clock = nil
+	if _, err = db.AgentIdentity(ctx, cancellationEvidence.NewClusterID); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("cancelled replacement identity acquired execution authority: %v", err)
+	}
+	// Two distinct candidate IDs contend on the same permanent cluster. Evidence
+	// may be recorded for both, but the cluster row and one-pending constraint
+	// allow only one request/approval path for this fencing generation.
+	type candidate struct {
+		id       string
+		private  ed25519.PrivateKey
+		evidence protocol.RegistrationRecoveryEvidence
+	}
+	candidates := make([]candidate, 2)
+	for i := range candidates {
+		_, candidatePrivate, keyErr := ed25519.GenerateKey(rand.Reader)
+		if keyErr != nil {
+			t.Fatal(keyErr)
+		}
+		item := candidate{id: store.NewID(), private: candidatePrivate, evidence: protocol.RegistrationRecoveryEvidence{
+			OldClusterID: replacementID, NewClusterID: store.NewID(), ManagedClusterID: permanentClusterID,
+			ClusterUID: "cluster-uid", LeaseResourceVersion: "resource-version-generation-1", FencingGeneration: 1,
+			OperationDigest: operationDigest, ObservedAt: time.Now().UTC(),
+		}}
+		item.id = item.evidence.NewClusterID
+		item.evidence, err = protocol.SignRegistrationRecoveryNewIdentity(item.evidence, candidatePrivate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		candidates[i] = item
+	}
+	results = make(chan error, len(candidates))
+	for _, item := range candidates {
+		wg.Add(1)
+		go func(item candidate) {
+			defer wg.Done()
+			results <- db.RecordRegistrationRecoveryEvidence(ctx, item.evidence)
+		}(item)
+	}
+	wg.Wait()
+	close(results)
+	for result := range results {
+		if result != nil {
+			t.Fatalf("simultaneous competing candidate evidence failed: %v", result)
+		}
+	}
+	initiators = []string{"oidc:recovery-operator-a", "oidc:recovery-operator-b"}
+	results = make(chan error, len(initiators))
+	for _, actor := range initiators {
+		wg.Add(1)
+		go func(actor string) {
+			defer wg.Done()
+			_, initiateErr := db.InitiateRegistrationRecovery(ctx, org.ID, permanentClusterID, actor, protocol.RecoveryModeIndependent, store.NewID())
+			results <- initiateErr
+		}(actor)
+	}
+	wg.Wait()
+	close(results)
+	initiationWinners := 0
+	for result := range results {
+		if result == nil {
+			initiationWinners++
+		} else if !errors.Is(result, store.ErrConflict) {
+			t.Fatalf("competing registration recovery initiation failed unexpectedly: %v", result)
+		}
+	}
+	if initiationWinners != 1 {
+		t.Fatalf("competing candidate recoveries initiated %d times; want one", initiationWinners)
+	}
+	var competingRecoveryID, competingInitiator, competingCandidate string
+	if err = db.Pool.QueryRow(ctx, `SELECT r.id::text,r.initiated_by,e.new_registration_id::text FROM registration_recoveries r JOIN registration_recovery_evidence e ON e.id=r.evidence_id WHERE r.cluster_id=$1 AND r.state='PendingApproval'`, permanentClusterID).Scan(&competingRecoveryID, &competingInitiator, &competingCandidate); err != nil {
+		t.Fatal(err)
+	}
+	type decisionResult struct{ err error }
+	decisions := make(chan decisionResult, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		decisions <- decisionResult{err: db.CancelRegistrationRecovery(ctx, org.ID, permanentClusterID, competingRecoveryID, competingInitiator, store.NewID(), nil)}
+	}()
+	go func() {
+		defer wg.Done()
+		_, _, approveErr := db.ApproveRegistrationRecovery(ctx, org.ID, permanentClusterID, competingRecoveryID, "oidc:recovery-independent-approver", store.NewID(), hubPrivate)
+		decisions <- decisionResult{err: approveErr}
+	}()
+	wg.Wait()
+	close(decisions)
+	decisionWinners := 0
+	for result := range decisions {
+		if result.err == nil {
+			decisionWinners++
+		} else if !errors.Is(result.err, store.ErrConflict) {
+			t.Fatalf("cancellation/approval race failed unexpectedly: %v", result.err)
+		}
+	}
+	if decisionWinners != 1 {
+		t.Fatalf("cancellation and approval both won or both lost: winners=%d", decisionWinners)
+	}
+	if _, err = db.AgentIdentity(ctx, candidates[0].evidence.NewClusterID); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("competing candidate gained execution identity: %v", err)
+	}
+	if _, err = db.AgentIdentity(ctx, candidates[1].evidence.NewClusterID); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("competing candidate gained execution identity: %v", err)
+	}
+	if err = db.RevokeAgent(ctx, org.ID, cluster.ID, "test", request); err != nil {
+		t.Fatal(err)
+	}
+	retiredToken, err := db.IssueEnrollment(ctx, org.ID, cluster.ID, "test", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retiredEnrollment := protocol.Enrollment{ClusterID: cluster.ID, ClusterUID: "cluster-uid", Token: retiredToken.Token, PublicKey: protocol.EncodeKey(public)}
+	retiredEnrollment.Proof = protocol.Proof(private, protocol.EnrollmentMessage(retiredEnrollment))
+	if _, err = db.EnrollAgent(ctx, retiredEnrollment, request); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("ordinary enrollment reactivated the retired pre-recovery registration: %v", err)
+	}
+	var retiredTokenConsumed bool
+	if err = db.Pool.QueryRow(ctx, `SELECT consumed_at IS NOT NULL FROM enrollment_tokens WHERE token_hash=$1`, protocol.TokenHash(retiredToken.Token)).Scan(&retiredTokenConsumed); err != nil || retiredTokenConsumed {
+		t.Fatalf("failed retired-identity enrollment consumed its token: consumed=%t err=%v", retiredTokenConsumed, err)
+	}
+	stale := protocol.RegistrationRecoveryEvidence{OldClusterID: replacementID, NewClusterID: store.NewID(), ManagedClusterID: permanentClusterID, ClusterUID: "cluster-uid", LeaseResourceVersion: "resource-version-3", FencingGeneration: 0, OperationDigest: operationDigest, ObservedAt: time.Now().UTC()}
+	stale, err = protocol.SignRegistrationRecoveryNewIdentity(stale, replacementPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.RecordRegistrationRecoveryEvidence(ctx, stale); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("stale fencing generation was accepted after replacement: %v", err)
+	}
+}
+
+func verifyRuntimeRecoveryPrivileges(t *testing.T, ctx context.Context, db *store.Store) {
+	t.Helper()
+	checks := []struct {
+		name string
+		sql  string
+		want bool
+	}{
+		{name: "evidence consumption marker remains writable", sql: `UPDATE registration_recovery_evidence SET consumed_at=now() WHERE false`, want: true},
+		{name: "operator cancellation receipt remains writable", sql: `UPDATE registration_recoveries SET cancellation_receipt='{}'::jsonb WHERE false`, want: true},
+		{name: "evidence payload rewrite denied", sql: `UPDATE registration_recovery_evidence SET evidence='{}'::jsonb WHERE false`},
+		{name: "evidence deletion denied", sql: `DELETE FROM registration_recovery_evidence WHERE false`},
+		{name: "recovery requester rewrite denied", sql: `UPDATE registration_recoveries SET initiated_by='attacker' WHERE false`},
+		{name: "identity permanent-cluster rewrite denied", sql: `UPDATE agent_identities SET cluster_id=cluster_id WHERE false`},
+		{name: "identity deletion denied", sql: `DELETE FROM agent_identities WHERE false`},
+	}
+	for _, check := range checks {
+		t.Run(check.name, func(t *testing.T) {
+			tx, err := db.Pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback(ctx)
+			if _, err = tx.Exec(ctx, `SET LOCAL ROLE kordex_runtime`); err != nil {
+				t.Fatalf("assume restricted runtime role: %v", err)
+			}
+			_, err = tx.Exec(ctx, check.sql)
+			if check.want && err != nil {
+				t.Fatalf("expected allowed runtime statement: %v", err)
+			}
+			if !check.want && err == nil {
+				t.Fatal("restricted runtime role unexpectedly executed statement")
+			}
+		})
+	}
+}
+
+func verifyRuntimeRecoveryStateGuards(t *testing.T, ctx context.Context, db *store.Store, org, cluster, recovery, retiredRegistration string) {
+	t.Helper()
+	checks := []struct {
+		name string
+		sql  string
+		args []any
+	}{
+		{name: "approved authorization rewrite", sql: `UPDATE registration_recoveries SET authorization_json='{}'::jsonb WHERE id=$1`, args: []any{recovery}},
+		{name: "approver substitution", sql: `UPDATE registration_recoveries SET approved_by='attacker' WHERE id=$1`, args: []any{recovery}},
+		{name: "retired registration reactivation", sql: `UPDATE agent_identities SET registration_id=$2 WHERE cluster_id=$1`, args: []any{cluster, retiredRegistration}},
+		{name: "fencing generation manipulation", sql: `UPDATE clusters SET fencing_generation=fencing_generation+1 WHERE id=$1`, args: []any{cluster}},
+		{name: "audit deletion", sql: `DELETE FROM audit_events WHERE organization_id=$1`, args: []any{org}},
+	}
+	for _, check := range checks {
+		t.Run(check.name, func(t *testing.T) {
+			tx, err := db.Pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback(ctx)
+			if _, err = tx.Exec(ctx, `SET LOCAL ROLE kordex_runtime`); err != nil {
+				t.Fatalf("assume restricted runtime role: %v", err)
+			}
+			if _, err = tx.Exec(ctx, check.sql, check.args...); err == nil {
+				t.Fatal("runtime role mutated guarded recovery or audit state")
+			}
+		})
+	}
+}
+
+func openIsolatedRecoveryDatabase(t *testing.T, ctx context.Context, dsn string) (*store.Store, error) {
+	t.Helper()
+	adminConfig, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		return nil, err
+	}
+	adminConfig.Database = "postgres"
+	admin, err := pgx.ConnectConfig(ctx, adminConfig)
+	if err != nil {
+		return nil, err
+	}
+	// Migration 024/025 apply the restricted grants only if this role exists.
+	// Provision it in the disposable test PostgreSQL instance before applying
+	// migrations so CI cannot silently skip the runtime-privilege assertions.
+	if _, err = admin.Exec(ctx, `DO $role$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='kordex_runtime') THEN
+    EXECUTE 'CREATE ROLE kordex_runtime NOLOGIN';
+  END IF;
+END
+$role$`); err != nil {
+		_ = admin.Close(ctx)
+		return nil, fmt.Errorf("provision restricted runtime test role: %w", err)
+	}
+	databaseName := "kordex_registration_recovery_" + strings.ReplaceAll(store.NewID(), "-", "")
+	if _, err = admin.Exec(ctx, "CREATE DATABASE "+databaseName); err != nil {
+		_ = admin.Close(ctx)
+		return nil, err
+	}
+	testURL, err := url.Parse(dsn)
+	if err != nil {
+		_, _ = admin.Exec(ctx, "DROP DATABASE "+databaseName)
+		_ = admin.Close(ctx)
+		return nil, err
+	}
+	testURL.Path = "/" + databaseName
+	db, err := store.Open(ctx, testURL.String())
+	if err != nil {
+		_, _ = admin.Exec(ctx, "DROP DATABASE "+databaseName)
+		_ = admin.Close(ctx)
+		return nil, err
+	}
+	t.Cleanup(func() {
+		db.Close()
+		if _, dropErr := admin.Exec(context.Background(), "DROP DATABASE "+databaseName); dropErr != nil {
+			t.Errorf("drop isolated recovery test database: %v", dropErr)
+		}
+		if closeErr := admin.Close(context.Background()); closeErr != nil {
+			t.Errorf("close isolated database admin connection: %v", closeErr)
+		}
+	})
+	return db, nil
+}
+
+func TestPermanentIdentityMigrationPreservesRC10ClusterAndRecoveryEvidence(t *testing.T) {
+	dsn := os.Getenv("KORDEX_TEST_DATABASE_URL")
+	if dsn == "" {
+		if os.Getenv("CI") == "true" {
+			t.Fatal("disposable database required in CI")
+		}
+		t.Skip("set KORDEX_TEST_DATABASE_URL to a disposable PostgreSQL database")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	db, err := openIsolatedRecoveryDatabase(t, ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := fs.Glob(migrations.Files, "*.sql")
+	if err != nil || len(files) < 24 {
+		t.Fatalf("migration files unavailable: count=%d err=%v", len(files), err)
+	}
+	if _, err = db.Pool.Exec(ctx, `CREATE TABLE schema_migrations (version integer PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())`); err != nil {
+		t.Fatal(err)
+	}
+	for i, file := range files[:23] {
+		data, readErr := migrations.Files.ReadFile(file)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		hash := sha256.Sum256(data)
+		checksum := fmt.Sprintf("%x", hash)
+		tx, beginErr := db.Pool.Begin(ctx)
+		if beginErr != nil {
+			t.Fatal(beginErr)
+		}
+		if _, err = tx.Exec(ctx, string(data)); err == nil {
+			_, err = tx.Exec(ctx, "INSERT INTO schema_migrations(version,checksum) VALUES ($1,$2)", i+1, checksum)
+		}
+		if err == nil {
+			err = tx.Commit(ctx)
+		} else {
+			_ = tx.Rollback(ctx)
+		}
+		if err != nil {
+			t.Fatalf("apply predecessor migration %d (%s): %v", i+1, file, err)
+		}
+	}
+	request := store.NewID()
+	org, err := db.CreateOrganization(ctx, "identity-migration-"+store.NewID(), "test", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	site, err := db.CreateSite(ctx, org.ID, "site", "region", "test", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fleet, err := db.CreateFleet(ctx, org.ID, "fleet", "test", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cluster, err := db.CreateCluster(ctx, store.Cluster{OrganizationID: org.ID, FleetID: fleet.ID, SiteID: site.ID, Name: "rc10-permanent-identity", Provider: "self-managed"}, "test", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const permanentID = "a9fa8677-6480-4581-8cde-949b6577eb5c"
+	const replacementID = "b597ba54-6730-4ca4-add3-5ab7374fb1ed"
+	if _, err = db.Pool.Exec(ctx, `UPDATE clusters SET id=$2,cluster_uid='rc10-kubernetes-uid' WHERE id=$1`, cluster.ID, permanentID); err != nil {
+		t.Fatal(err)
+	}
+	public, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Pool.Exec(ctx, `INSERT INTO agent_identities(cluster_id,key_id,public_key,expires_at) VALUES ($1,$2,$3,now()+interval '24 hours')`, permanentID, protocol.KeyID(public), []byte(public)); err != nil {
+		t.Fatal(err)
+	}
+	digest := strings.Repeat("0", 64)
+	if _, err = db.Pool.Exec(ctx, `INSERT INTO registration_recovery_evidence
+(id,organization_id,cluster_id,old_registration_id,new_registration_id,cluster_uid,lease_resource_version,fencing_generation,
+ node_maintenance_count,active_operation_count,pending_acknowledgement_count,active_reservation_count,operation_digest,evidence,observed_at)
+VALUES ($1,$2,$3,$3,$4,'rc10-kubernetes-uid','17',0,0,0,0,0,$5,'{}'::jsonb,now())`, store.NewID(), org.ID, permanentID, replacementID, digest); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var stableID, registrationID, managedID, historyCandidate string
+	var publicKeyBytes, proposedPublicKey []byte
+	if err = db.Pool.QueryRow(ctx, `SELECT c.id::text,ai.registration_id::text,e.managed_cluster_id::text,e.new_registration_id::text,ai.public_key,e.new_identity_public_key
+FROM clusters c JOIN agent_identities ai ON ai.cluster_id=c.id JOIN registration_recovery_evidence e ON e.cluster_id=c.id
+WHERE c.id=$1`, permanentID).Scan(&stableID, &registrationID, &managedID, &historyCandidate, &publicKeyBytes, &proposedPublicKey); err != nil {
+		t.Fatal(err)
+	}
+	if stableID != permanentID || registrationID != permanentID || managedID != permanentID || historyCandidate != replacementID || len(publicKeyBytes) != ed25519.PublicKeySize || proposedPublicKey != nil {
+		t.Fatalf("predecessor migration changed or dropped identity/recovery history: permanent=%q active=%q evidenceCluster=%q candidate=%q activeKeyBytes=%d pendingKey=%v", stableID, registrationID, managedID, historyCandidate, len(publicKeyBytes), proposedPublicKey)
+	}
+	if _, err = db.Pool.Exec(ctx, `UPDATE registration_recovery_evidence SET new_identity_public_key=$2 WHERE new_registration_id=$1`, replacementID, make([]byte, ed25519.PublicKeySize)); err == nil {
+		t.Fatal("migration accepted a partially populated replacement key identity")
+	}
+	var retainedUID string
+	if err = db.Pool.QueryRow(ctx, "SELECT cluster_uid FROM clusters WHERE id=$1", permanentID).Scan(&retainedUID); err != nil || retainedUID != "rc10-kubernetes-uid" {
+		t.Fatalf("permanent Kubernetes UID was not preserved: uid=%q err=%v", retainedUID, err)
+	}
+	secondCluster, err := db.CreateCluster(ctx, store.Cluster{OrganizationID: org.ID, FleetID: fleet.ID, SiteID: site.ID, Name: "duplicate-kubernetes-uid", Provider: "self-managed"}, "test", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Pool.Exec(ctx, "UPDATE clusters SET cluster_uid=$2 WHERE id=$1", secondCluster.ID, retainedUID); err == nil {
+		t.Fatal("migration removed uniqueness protection for Kubernetes cluster UIDs")
 	}
 }

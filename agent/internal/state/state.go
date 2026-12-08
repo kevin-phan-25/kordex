@@ -23,12 +23,15 @@ import (
 )
 
 type State struct {
-	ClusterID  string `json:"clusterId"`
-	ClusterUID string `json:"clusterUid"`
-	PrivateKey []byte `json:"privateKey"`
-	PendingKey []byte `json:"pendingKey,omitempty"`
-	Version    int64  `json:"version"`
-	Revision   string `json:"-"`
+	// ClusterID is the active agent registration identity. ManagedClusterID is
+	// the permanent KORDEX cluster identity and survives registration recovery.
+	ClusterID        string `json:"clusterId"`
+	ManagedClusterID string `json:"managedClusterId,omitempty"`
+	ClusterUID       string `json:"clusterUid"`
+	PrivateKey       []byte `json:"privateKey"`
+	PendingKey       []byte `json:"pendingKey,omitempty"`
+	Version          int64  `json:"version"`
+	Revision         string `json:"-"`
 }
 
 func (s State) Validate() error {
@@ -42,13 +45,16 @@ func (s State) Validate() error {
 		return fmt.Errorf("invalid inventory version")
 	}
 	if len(s.PrivateKey) == 0 {
-		if s.ClusterID != "" || s.ClusterUID != "" || len(s.PendingKey) != 0 || s.Version != 0 {
+		if s.ClusterID != "" || s.ManagedClusterID != "" || s.ClusterUID != "" || len(s.PendingKey) != 0 || s.Version != 0 {
 			return fmt.Errorf("incomplete stored agent identity")
 		}
 		return nil
 	}
 	if !protocol.ValidUUID(s.ClusterID) || strings.TrimSpace(s.ClusterUID) == "" || len(s.ClusterUID) > 128 {
 		return fmt.Errorf("stored agent identity is missing a valid cluster ID or UID")
+	}
+	if s.ManagedClusterID != "" && !protocol.ValidUUID(s.ManagedClusterID) {
+		return fmt.Errorf("stored permanent managed-cluster identity is invalid")
 	}
 	if len(s.PendingKey) != 0 && bytes.Equal(s.PrivateKey, s.PendingKey) {
 		return fmt.Errorf("pending rotation key must differ from current identity key")
