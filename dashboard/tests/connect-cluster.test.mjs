@@ -23,7 +23,7 @@ test('Helm onboarding keeps the token out of release values and pins the image',
   assert.match(command,/read -r -s/)
   assert.match(command,/--from-file=token=/)
   assert.doesNotMatch(command,/--set[^\n]*token=/i)
-  assert.match(command,/KORDEX_AGENT_CHART=.*kordex-agent-<version>\.tgz/)
+  assert.match(command,/export KORDEX_AGENT_CHART="\$\{KORDEX_AGENT_CHART:-\/path\/to\/downloaded\/kordex-agent-<version>\.tgz\}"/)
   assert.match(command,/test -f "\$\{KORDEX_AGENT_CHART\}"/)
   assert.match(command,/helm upgrade --install kordex-agent "\$\{KORDEX_AGENT_CHART\}"/)
   assert.doesNotMatch(command,/KORDEX_SOURCE|source-checkout|deployments\/helm/)
@@ -33,11 +33,14 @@ test('Helm onboarding keeps the token out of release values and pins the image',
   assert.match(command,/maintenance\.enabled=false/)
   const syntax=spawnSync('bash',['-n'],{input:command,encoding:'utf8'})
   assert.equal(syntax.status,0,syntax.stderr)
+  const assetLine=command.split('\n').find(line=>line.startsWith('export KORDEX_AGENT_CHART='))
+  const preserved=spawnSync('bash',['-c',`${assetLine}; printf '%s' "$KORDEX_AGENT_CHART"`],{encoding:'utf8',env:{...process.env,KORDEX_AGENT_CHART:'/tmp/customer-agent.tgz'}})
+  assert.equal(preserved.stdout,'/tmp/customer-agent.tgz')
 })
 
 test('Kustomize onboarding uses the agent-only observe overlay and leaves mutation disabled',()=>{
   const command=buildInstallCommand({...sample,method:'kustomize'})
-  assert.match(command,/KORDEX_KUSTOMIZE_BUNDLE=.*kustomize-community-<version>\.tar\.gz/)
+  assert.match(command,/export KORDEX_KUSTOMIZE_BUNDLE="\$\{KORDEX_KUSTOMIZE_BUNDLE:-\/path\/to\/downloaded\/kustomize-community-<version>\.tar\.gz\}"/)
   assert.match(command,/tar -xzf "\$\{KORDEX_KUSTOMIZE_BUNDLE\}"/)
   assert.match(command,/KORDEX_AGENT_SOURCE="\$KORDEX_WORKDIR\/kustomize"/)
   assert.match(command,/overlays\/observe/)
@@ -55,6 +58,9 @@ test('Kustomize onboarding uses the agent-only observe overlay and leaves mutati
   assert.doesNotMatch(command,/KORDEX_SOURCE|source-checkout|deployments\/kustomize/)
   const syntax=spawnSync('bash',['-n'],{input:command,encoding:'utf8'})
   assert.equal(syntax.status,0,syntax.stderr)
+  const assetLine=command.split('\n').find(line=>line.startsWith('export KORDEX_KUSTOMIZE_BUNDLE='))
+  const preserved=spawnSync('bash',['-c',`${assetLine}; printf '%s' "$KORDEX_KUSTOMIZE_BUNDLE"`],{encoding:'utf8',env:{...process.env,KORDEX_KUSTOMIZE_BUNDLE:'/tmp/customer-community.tar.gz'}})
+  assert.equal(preserved.stdout,'/tmp/customer-community.tar.gz')
 })
 
 test('private registry and CA options reference existing Secrets by name only',()=>{
