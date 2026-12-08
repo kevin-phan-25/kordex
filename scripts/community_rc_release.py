@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate and assemble the fixed Community v0.7.0-rc.3 release artifacts."""
+"""Validate and assemble the fixed Community v0.7.0-rc.4 release artifacts."""
 
 from __future__ import annotations
 
@@ -14,8 +14,8 @@ import subprocess
 import sys
 import tarfile
 
-RELEASE_TAG = "v0.7.0-rc.3"
-SOURCE_COMMIT = "4b2b658c1273e856dfea23f26a6bcc7fe11e9ee3"
+RELEASE_TAG = "v0.7.0-rc.4"
+SOURCE_COMMIT = "e91a3652222149b7b051a752a912a022ed1d037a"
 SOURCE_REF = f"commit:{SOURCE_COMMIT}"
 COMPONENTS = ("control-plane", "dashboard", "agent", "agent-relay", "operator")
 ARCHITECTURE = "linux/amd64"
@@ -29,9 +29,9 @@ class ReleaseError(ValueError):
 
 def validate_release(tag: str, source_commit: str) -> None:
     if tag != RELEASE_TAG or not re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.(0|[1-9][0-9]*)", tag):
-        raise ReleaseError("only the approved SemVer release-candidate tag v0.7.0-rc.3 is accepted")
+        raise ReleaseError("only the approved SemVer release-candidate tag v0.7.0-rc.4 is accepted")
     if source_commit != SOURCE_COMMIT:
-        raise ReleaseError("release source commit does not match the pinned Community RC3 revision")
+        raise ReleaseError("release source commit does not match the pinned Community RC4 revision")
 
 
 def _read_json(path: Path) -> dict:
@@ -462,6 +462,12 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
     shutil.copyfile(release_notes, output_dir / "RELEASE_NOTES.md")
     tools_dir = output_dir / "tools"
     tools_dir.mkdir()
+    seed_source = source_root / "scripts" / "seed_agent_identity_secret.py"
+    if seed_source.is_symlink() or not seed_source.is_file():
+        raise ReleaseError("Community agent identity seed helper is missing from the pinned product source")
+    seed_target = tools_dir / "seed_agent_identity_secret.py"
+    shutil.copyfile(seed_source, seed_target)
+    seed_target.chmod(0o755)
     keygen_source = source_root / "api"
     if keygen_source.is_symlink() or not (keygen_source / "go.mod").is_file():
         raise ReleaseError("Community key-generation source is missing from the pinned product source")
@@ -498,6 +504,11 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
             "instructions": "INSTALLATION.md",
         },
         "tools": {
+            "seed_agent_identity_secret": {
+                "path": "tools/seed_agent_identity_secret.py",
+                "sourceRevision": source_commit,
+                "sha256": files["tools/seed_agent_identity_secret.py"],
+            },
             "kordex-keygen": {
                 "path": "tools/kordex-keygen",
                 "platform": "linux/amd64",
@@ -538,6 +549,14 @@ def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, di
         "overlays/observe", "overlays/self-managed",
     ):
         shutil.copytree(source / relative, destination / relative, symlinks=False)
+    seed_source = source_root / "scripts" / "seed_agent_identity_secret.py"
+    if seed_source.is_symlink() or not seed_source.is_file():
+        raise ReleaseError("Community agent identity seed helper is missing from the pinned product source")
+    tools_destination = destination / "tools"
+    tools_destination.mkdir()
+    seed_destination = tools_destination / "seed_agent_identity_secret.py"
+    shutil.copyfile(seed_source, seed_destination)
+    seed_destination.chmod(0o755)
     overlay_path = destination / "overlays/self-managed/kustomization.yaml"
     overlay = _read_yaml(overlay_path)
     replacements = {"kordex/agent": "agent", "kordex/operator": "operator"}
@@ -570,7 +589,9 @@ def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, di
         "It intentionally contains no private signing material or enrollment credentials.\n\n"
         "For guided read-only enrollment, `overlays/observe` contains the agent-only overlay. "
         "It pins the release agent image and leaves maintenance disabled. The optional "
-        "private-management-CA component is included for private HTTPS endpoints.\n\n"
+        "private-management-CA component is included for private HTTPS endpoints. Python 3 is "
+        "required for the packaged `tools/seed_agent_identity_secret.py` helper, which initializes "
+        "only the agent identity Secret's public empty-state marker before the agent starts.\n\n"
         "Render with `kubectl kustomize overlays/self-managed` from this directory. "
         "Apply only after reviewing the rendered resources and provisioning the "
         "short-lived enrollment secret using the documented onboarding workflow.\n",
@@ -652,7 +673,8 @@ def _write_installation(path: Path, tag: str, images: list[dict]) -> None:
         "This archive contains five Linux/amd64 images, digest-pinned Helm charts, "
         "a management-hub Kustomize installer, and a managed-cluster agent/operator "
         "installer. PostgreSQL, the OIDC provider, HTTPS gateway, certificates, and "
-        "secret management are site-provided prerequisites.", "",
+        "secret management are site-provided prerequisites. Python 3 is required for the "
+        "guided read-only Kustomize enrollment helper included with the spoke installer.", "",
         "## Generate signing keys", "",
         "The source-pinned `tools/kordex-keygen` utility is included for Linux/amd64. "
         "It writes the maintenance key seed in the format expected by the API and its "
@@ -720,6 +742,9 @@ def _write_installation(path: Path, tag: str, images: list[dict]) -> None:
               "cd kustomize",
               "kubectl kustomize overlays/self-managed > rendered.yaml",
               "# Review rendered.yaml and provision enrollment credentials before applying.",
+              "kubectl apply -f overlays/self-managed/namespace.yaml",
+              "kubectl apply -f components/agent/identity.yaml",
+              "python3 tools/seed_agent_identity_secret.py --context \"$(kubectl config current-context)\" --namespace kordex-system --name kordex-agent-identity",
               "kubectl apply -f rendered.yaml",
               "```", "", "Verify the release files with `sha256sum -c SHA256SUMS`. Verify each image's "
               "Cosign signature and GitHub provenance against its exact digest in `release-manifest.json`; follow "

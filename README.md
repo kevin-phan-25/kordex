@@ -134,6 +134,11 @@ the verified release manifest. The wizard creates a single-use enrollment
 token and prompts for it in the generated terminal command; do not place the
 token in shell history, Helm values, or Git.
 
+The guided Kustomize command requires Python 3 and runs the packaged
+`seed_agent_identity_secret.py` helper before the agent starts. It initializes
+only the public empty-state marker in the agent identity Secret and will not
+replace an existing identity.
+
 The guided onboarding bundle installs only the read-only agent and leaves
 maintenance disabled. For supported worker maintenance, install the full
 agent/operator bundle from the same release and follow the
