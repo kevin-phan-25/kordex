@@ -264,6 +264,15 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
                                 'ports': [{'name': 'https', 'port': 9443, 'protocol': 'TCP'}]}]})
         publish_admission_endpoint()
 
+        # Exercise the positive API-server admission path directly using an
+        # authenticated Kubernetes impersonation of the agent ServiceAccount.
+        # Keep kubectl's full AdmissionReview failure detail if the webhook
+        # endpoint or handler rejects an otherwise valid same-holder renewal.
+        agent_lease = json.loads(k('-n', namespace, 'get', 'lease', 'kordex-hub-connection', '-o', 'json'))
+        agent_lease['spec']['renewTime'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        command([kubectl, '--kubeconfig', str(agent_config), '-n', namespace, 'replace', '-f', '-'],
+                json.dumps(agent_lease))
+
         start(os.environ['KORDEX_AGENT_BINARY'], agent_env, 'agent', directory)
         inventory_path = prefix+'/clusters/'+cluster_id+'/nodes'
         def ready_workers():
