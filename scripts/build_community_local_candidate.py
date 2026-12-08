@@ -135,6 +135,18 @@ def configure_tool_path(bin_dir: Path) -> None:
     os.environ["PATH"] = os.pathsep.join([pinned_tool_path, *current_path])
 
 
+def add_tool_lock(bundle: Path) -> Path:
+    tools_dir = bundle / "tools"
+    if tools_dir.is_symlink():
+        raise CandidateError("installer tools directory must not be a symlink")
+    tools_dir.mkdir(mode=0o700, exist_ok=True)
+    tool_lock = tools_dir / "community-local-build-tools.json"
+    if tool_lock.exists() or tool_lock.is_symlink():
+        raise CandidateError("installer already contains a local candidate tool lock")
+    shutil.copyfile(REPOSITORY / "scripts/community-local-build-tools.json", tool_lock)
+    return tool_lock
+
+
 def git_commit(root: Path, ref: str) -> str:
     return run(["git", "-C", str(root), "rev-parse", f"{ref}^{{commit}}"])
 
@@ -317,9 +329,7 @@ def build_candidate(args: argparse.Namespace) -> Path:
     signing_dir.mkdir(mode=0o700)
     shutil.copyfile(args.signing_public_key, signing_dir / "community-local-candidate.pub")
     shutil.copyfile(environment_record, bundle / "builder-environment.json")
-    tool_lock = bundle / "tools/community-local-build-tools.json"
-    tool_lock.parent.mkdir(mode=0o700)
-    shutil.copyfile(REPOSITORY / "scripts/community-local-build-tools.json", tool_lock)
+    add_tool_lock(bundle)
     manifest_path = bundle / "release-manifest.json"
     manifest = release._read_json(manifest_path)
     manifest["builder"] = environment
