@@ -434,6 +434,8 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         # cordoning. This keeps the PDB scenario's target eligible to reach the
         # independent PDB gate below.
         management_label = 'operations.kordex.local/management-probe=true'
+        k('label', 'node', management_target['name'],
+          'operations.kordex.local/maintenance=stateless', '--overwrite')
         k('label', 'node', management_target['name'], management_label, '--overwrite')
         apply({'apiVersion': 'operations.kordex.local/v1alpha1', 'kind': 'MaintenancePolicy',
             'metadata': {'name': 'management-guard', 'namespace': namespace},
@@ -477,6 +479,9 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         guarded_node = json.loads(k('get', 'node', management_target['name'], '-o', 'json'))
         assert not guarded_node['spec'].get('unschedulable', False), 'management-workload block cordoned the node'
         k('-n', namespace, 'delete', 'pod', 'management-protection-probe', '--wait=true')
+        k('-n', namespace, 'delete', 'maintenancepolicy', 'management-guard', '--wait=true')
+        k('label', 'node', management_target['name'], 'operations.kordex.local/maintenance-')
+        k('label', 'node', management_target['name'], 'operations.kordex.local/management-probe-')
 
         labels = {'app': namespace}
         apply({'apiVersion': 'apps/v1', 'kind': 'Deployment', 'metadata': {'name': 'web', 'namespace': workloads},
