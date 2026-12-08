@@ -5,10 +5,10 @@ qualification workstation. It stores all archives and installer files under
 `~/.local/state/kordex/private-candidates/`. It does not use GitHub Actions
 artifacts, a registry, GCP, or Enterprise source.
 
-The next qualification candidate is `v0.7.0-rc.10` from product source
-`80e146d6053ec390e28a5e23480f2fb9a54ecac0`, which contains the demonstrated
-operator Lease-ownership packaging correction and CI smoke diagnostics. RC8 and
-RC9 remain unchanged historical candidates. The local release tool records its
+The next qualification candidate is `v0.7.0-rc.11` from approved integrated
+product source `5e64675aa2a6b2eb3ec27f55b8d693e06418d45d`, which includes the
+permanent-cluster identity and registration-recovery correction. RC8, RC9 and
+RC10 remain unchanged historical candidates. The local release tool records its
 own source commit separately from the product source commit.
 
 ## Install the pinned local tools
@@ -51,11 +51,11 @@ on the protected, merged tooling commit:
 
 ```sh
 export PATH="$HOME/.local/state/kordex/private-candidates/tools/bin:$PATH"
-OUTPUT="$HOME/.local/state/kordex/private-candidates/v0.7.0-rc.10-80e146d-$(date -u +%Y%m%dT%H%M%SZ)"
+OUTPUT="$HOME/.local/state/kordex/private-candidates/v0.7.0-rc.11-5e64675-$(date -u +%Y%m%dT%H%M%SZ)"
 "$HOME/.local/state/kordex/private-candidates/tools/venv/bin/python" \
   scripts/build_community_local_candidate.py \
-  --release-tag v0.7.0-rc.10 \
-  --source-commit 80e146d6053ec390e28a5e23480f2fb9a54ecac0 \
+  --release-tag v0.7.0-rc.11 \
+  --source-commit 5e64675aa2a6b2eb3ec27f55b8d693e06418d45d \
   --source-root "$PWD" \
   --output "$OUTPUT" \
   --signing-key "$HOME/.local/state/kordex/private-candidates/signing/community-local-candidate.key" \
