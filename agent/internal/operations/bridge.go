@@ -52,6 +52,13 @@ type Bridge struct {
 func (b *Bridge) RecoverRegistration(ctx context.Context, key ed25519.PrivateKey) (bool, error) {
 	lease, err := b.Kubernetes.CoordinationV1().Leases(b.Namespace).Get(ctx, protocol.ConnectionLease, metav1.GetOptions{})
 	if err != nil {
+		// First enrollment precedes operator initialization of this Lease. There
+		// is no existing local registration to recover, so normal one-time
+		// enrollment may continue. Other API errors remain fail-closed because
+		// they do not prove that the Lease is absent.
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
 		return false, kubeRequestError("GET", "/apis/coordination.k8s.io/v1/namespaces/"+b.Namespace+"/leases/"+protocol.ConnectionLease, err)
 	}
 	if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity == "" {

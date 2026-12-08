@@ -29,6 +29,17 @@ import (
 	"kordex.local/api/protocol"
 )
 
+func TestRegistrationRecoveryAllowsFirstEnrollmentBeforeLeaseInitialization(t *testing.T) {
+	bridge := Bridge{
+		Kubernetes: kubefake.NewSimpleClientset(),
+		Namespace:  "kordex-system",
+	}
+	attempted, err := bridge.RecoverRegistration(context.Background(), nil)
+	if err != nil || attempted {
+		t.Fatalf("missing connection Lease should allow initial enrollment, attempted=%t err=%v", attempted, err)
+	}
+}
+
 func TestReadPodLogBindsExactPodAndBoundsPreviousLogs(t *testing.T) {
 	logRequests := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
