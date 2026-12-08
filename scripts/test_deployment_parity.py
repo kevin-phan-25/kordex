@@ -502,6 +502,20 @@ class DeploymentParityTests(unittest.TestCase):
                 lease_verbs = verbs_for(rules, "coordination.k8s.io", "leases")
                 self.assertIn("get", lease_verbs)
                 self.assertIn("update", lease_verbs)
+                connection_lease = next(
+                    (item for item in objects if item.get("kind") == "Lease"
+                     and item.get("metadata", {}).get("name") == "kordex-hub-connection"),
+                    None,
+                )
+                self.assertIsNotNone(connection_lease, f"{deployment} omitted the connection Lease bootstrap")
+                self.assertEqual(connection_lease.get("spec", {}), {},
+                                 f"{deployment} must start the connection Lease without an owner")
+                if deployment == "helm":
+                    self.assertEqual(
+                        connection_lease.get("metadata", {}).get("annotations", {}).get("helm.sh/resource-policy"),
+                        "keep",
+                        "Helm must retain the connection Lease outside chart ownership",
+                    )
 
         helm_rules = role_rules(self.helm_objects["agent"])
         self.assertFalse(
