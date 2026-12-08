@@ -296,10 +296,54 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         # connection Lease. The operator later initializes it under admission.
         for template in ['templates/identity.yaml', 'templates/rbac.yaml']:
             chart('kordex-agent', template, cluster_id, ['controlPlaneURL=https://hub.example',
-                  'enrollmentSecretName=enrollment', 'maintenance.enabled=true'])
+                  'enrollmentSecretName=enrollment', 'maintenance.enabled=false'])
 
         agent_config = directory/'agent.kubeconfig'
         service_account_config(agent_config, 'smoke-agent')
+
+        def agent_can(action, resource, resource_name=None):
+            resource_kind, separator, api_group = resource.partition('.')
+            attributes = {'namespace': namespace, 'verb': action, 'resource': resource_kind}
+            if separator:
+                attributes['group'] = api_group
+            if resource_name:
+                attributes['name'] = resource_name
+            review = {'apiVersion': 'authorization.k8s.io/v1',
+                      'kind': 'SelfSubjectAccessReview',
+                      'spec': {'resourceAttributes': attributes}}
+            args = [kubectl, '--kubeconfig', str(agent_config), 'create',
+                    '--raw=/apis/authorization.k8s.io/v1/selfsubjectaccessreviews', '-f', '-']
+            result = subprocess.run(args, text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, input=json.dumps(review), check=False)
+            if result.returncode != 0:
+                raise RuntimeError('agent authorization query failed: '+result.stdout[-1000:])
+            try:
+                response = json.loads(result.stdout)
+            except json.JSONDecodeError as error:
+                raise RuntimeError('agent authorization query returned invalid JSON: '+result.stdout[-1000:]) from error
+            return response.get('status', {}).get('allowed') is True
+
+        for action in ('get', 'list', 'create'):
+            if not agent_can(action, 'registrationrecoveries.operations.kordex.local'):
+                raise RuntimeError('maintenance-disabled agent lacks '+action+' on local recovery records')
+        for action in ('update', 'patch', 'delete'):
+            if agent_can(action, 'registrationrecoveries.operations.kordex.local'):
+                raise RuntimeError('agent unexpectedly has '+action+' on registration recovery records')
+        for action in ('get', 'list'):
+            if not agent_can(action, 'nodemaintenances.operations.kordex.local'):
+                raise RuntimeError('maintenance-disabled agent lacks '+action+' on durable operation records')
+        if agent_can('create', 'nodemaintenances.operations.kordex.local'):
+            raise RuntimeError('maintenance-disabled agent unexpectedly has NodeMaintenance creation permission')
+
+        # Recovery and same-holder connection Lease renewal must remain available
+        # while disruptive operation permissions are disabled.
+        if (not agent_can('get', 'leases.coordination.k8s.io', 'kordex-hub-connection')
+                or not agent_can('update', 'leases.coordination.k8s.io', 'kordex-hub-connection')):
+            raise RuntimeError('maintenance-disabled agent cannot access its renewal Lease permissions')
+
+        chart('kordex-agent', 'templates/rbac.yaml', cluster_id,
+              ['controlPlaneURL=https://hub.example', 'enrollmentSecretName=enrollment',
+               'maintenance.enabled=true'])
         agent_env = dict(os.environ, KUBECONFIG=str(agent_config), KORDEX_NAMESPACE=namespace,
             KORDEX_CONTROL_PLANE_URL=base, KORDEX_CLUSTER_ID=cluster_id,
             KORDEX_HEALTH_ADDR=local_listener_address(),

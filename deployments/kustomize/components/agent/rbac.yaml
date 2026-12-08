@@ -103,7 +103,7 @@ rules:
     verbs: [get, list, create, patch]
   - apiGroups: [operations.kordex.local]
     resources: [registrationrecoveries]
-    verbs: [get, create]
+    verbs: [get, list, create]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
