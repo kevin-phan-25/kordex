@@ -34,10 +34,15 @@ func TestRegistrationLeaseProtectionRequiresExactLiveFailClosedConfiguration(t *
 		Addresses: []corev1.EndpointAddress{{IP: "10.0.0.21"}}, Ports: []corev1.EndpointPort{{Name: "https", Port: 9443, Protocol: corev1.ProtocolTCP}},
 	}}}
 	configuration := registrationLeaseProtectionTestConfiguration(namespace, serviceName, ca)
+	// The API server defaults omitted selectors to empty selectors in the
+	// stored webhook configuration. These match all objects and must remain
+	// valid; only selectors that can skip requests are unsafe.
+	configuration.Webhooks[0].NamespaceSelector = &metav1.LabelSelector{}
+	configuration.Webhooks[0].ObjectSelector = &metav1.LabelSelector{}
 	kube := fake.NewClientset(service, endpoints, configuration)
 	protection := RegistrationLeaseProtection{Kube: kube, Namespace: namespace, ServiceName: serviceName, CAFile: caPath, CertFile: certPath}
 	if err = protection.Check(context.Background()); err != nil {
-		t.Fatalf("valid registration admission configuration was rejected: %v", err)
+		t.Fatalf("API-server-defaulted empty selectors made valid registration admission configuration fail: %v", err)
 	}
 	if err = kube.CoreV1().Endpoints(namespace).Delete(context.Background(), serviceName, metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
@@ -66,6 +71,14 @@ func TestRegistrationLeaseProtectionRequiresExactLiveFailClosedConfiguration(t *
 	}
 	if err = protection.Check(context.Background()); err == nil {
 		t.Fatal("maintenance protection accepted a webhook without exact namespace/name conditions")
+	}
+	configuration = registrationLeaseProtectionTestConfiguration(namespace, serviceName, ca)
+	configuration.Webhooks[0].NamespaceSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"admission": "enabled"}}
+	if _, err = kube.AdmissionregistrationV1().ValidatingWebhookConfigurations().Update(context.Background(), configuration, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err = protection.Check(context.Background()); err == nil {
+		t.Fatal("maintenance protection accepted a namespace selector that can skip Lease requests")
 	}
 }
 

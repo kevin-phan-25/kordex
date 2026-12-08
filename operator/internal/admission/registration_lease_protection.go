@@ -172,7 +172,7 @@ func validateRegistrationLeaseWebhook(webhook admissionregistrationv1.Validating
 	if webhook.ClientConfig.Service == nil || webhook.ClientConfig.URL != nil || webhook.ClientConfig.Service.Namespace != namespace || webhook.ClientConfig.Service.Name != serviceName || webhook.ClientConfig.Service.Path == nil || *webhook.ClientConfig.Service.Path != RegistrationLeaseWebhookPath || webhook.ClientConfig.Service.Port == nil || *webhook.ClientConfig.Service.Port != 443 || len(webhook.ClientConfig.CABundle) == 0 {
 		return fmt.Errorf("registration Lease webhook service or CA binding is invalid")
 	}
-	if !slices.Contains(webhook.AdmissionReviewVersions, "v1") || webhook.NamespaceSelector != nil || webhook.ObjectSelector != nil {
+	if !slices.Contains(webhook.AdmissionReviewVersions, "v1") || !unrestrictedAdmissionSelector(webhook.NamespaceSelector) || !unrestrictedAdmissionSelector(webhook.ObjectSelector) {
 		return fmt.Errorf("registration Lease webhook admission scope is invalid")
 	}
 	if len(webhook.MatchConditions) != 2 {
@@ -198,4 +198,13 @@ func validateRegistrationLeaseWebhook(webhook admissionregistrationv1.Validating
 		}
 	}
 	return nil
+}
+
+// Kubernetes defaults omitted webhook selectors to empty LabelSelectors when
+// serving a stored ValidatingWebhookConfiguration. An empty selector matches
+// every namespace/object and therefore preserves the exact scope supplied by
+// matchConditions. Any selector that can exclude requests would create an
+// agent-controlled or metadata-controlled admission bypass and is rejected.
+func unrestrictedAdmissionSelector(selector *metav1.LabelSelector) bool {
+	return selector == nil || (len(selector.MatchLabels) == 0 && len(selector.MatchExpressions) == 0)
 }
