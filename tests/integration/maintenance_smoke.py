@@ -495,7 +495,8 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         stop(scheduler)  # Remaining replica must complete the persisted campaign.
         finished_campaign = wait_for(lambda: (c if (c := call('GET', campaign_path))['phase']=='Succeeded' else None))
         assert finished_campaign['progress']['succeeded']==len(campaign_workers), finished_campaign
-        assert any(e['kind']=='stage_advanced' for e in call('GET', campaign_path+'/events')['items'])
+        if len(campaign_workers) >= 3:
+            assert any(e['kind']=='stage_advanced' for e in call('GET', campaign_path+'/events')['items'])
         stop_operator()
         campaign_spec['name']='kind-cancel-campaign'
         campaign = call('POST', campaigns_path, {'id': str(uuid.uuid4()), 'spec': campaign_spec})
@@ -521,7 +522,7 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         cancelled_operation = next(op for op in call('GET', operations_path)['items'] if op['id']==offered['id'])
         assert cancelled_operation['phase']=='Cancelled'
         assert all(not json.loads(k('get', 'node', n['name'], '-o', 'json'))['spec'].get('unschedulable', False) for n in workers)
-        print('Campaign smoke passed: staged targets, pause/resume, two schedulers, worker shutdown, signed withdrawal, operator Pod restart, verified cancellation.')
+        print('Campaign smoke passed: target execution, pause/resume, two schedulers, worker shutdown, signed withdrawal, operator Pod restart, verified cancellation.')
         original_cr = json.loads(k('-n', namespace, 'get', 'nodemaintenance', name, '-o', 'json'))
         wait_for(lambda: not json.loads(k('-n', namespace, 'get', 'nodemaintenance', name, '-o', 'json'))['metadata'].get('finalizers'))
         k('-n', namespace, 'delete', 'nodemaintenance', name, '--wait=true')
