@@ -351,14 +351,10 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         k('-n', namespace, 'rollout', 'status', 'deployment/smoke-operator', '--timeout=120s')
         wait_for(admission_service_ready)
 
-        # Exercise the positive API-server admission path directly using the
-        # agent ServiceAccount's API-issued bearer token.
-        # Keep kubectl's full AdmissionReview failure detail if the webhook
-        # endpoint or handler rejects an otherwise valid same-holder renewal.
-        agent_lease = json.loads(k('-n', namespace, 'get', 'lease', 'kordex-hub-connection', '-o', 'json'))
-        agent_lease['spec']['renewTime'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        command([kubectl, '--kubeconfig', str(agent_config), '-n', namespace, 'replace', '-f', '-'],
-                json.dumps(agent_lease))
+        # Capture the operator-initialized holder. The real agent process below
+        # uses this ServiceAccount token and its normal client-go Update path
+        # to prove that same-holder renewal passes API-server admission.
+        lease_before_agent = json.loads(k('-n', namespace, 'get', 'lease', 'kordex-hub-connection', '-o', 'json'))
         forged_operator = subprocess.run([kubectl, '--kubeconfig', str(agent_config),
             '--as=system:serviceaccount:'+namespace+':smoke-operator', '-n', namespace,
             'get', 'lease', 'kordex-hub-connection'], text=True,
@@ -373,6 +369,16 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
             ready = [n for n in items if not n['controlPlane'] and n['ready']]
             return (items, ready) if len(ready) >= 2 else None
         nodes, workers = wait_for(ready_workers)
+        before_renewal = datetime.datetime.fromisoformat(
+            lease_before_agent['spec']['renewTime'].replace('Z', '+00:00'))
+        def agent_renewed_connection_lease():
+            current = json.loads(k('-n', namespace, 'get', 'lease', 'kordex-hub-connection', '-o', 'json'))
+            spec = current.get('spec', {})
+            if spec.get('holderIdentity') != cluster_id or not spec.get('renewTime'):
+                return None
+            renewal = datetime.datetime.fromisoformat(spec['renewTime'].replace('Z', '+00:00'))
+            return current if renewal > before_renewal else None
+        wait_for(agent_renewed_connection_lease)
         forged_lease = json.loads(k('--kubeconfig', str(agent_config), '-n', namespace,
             'get', 'lease', 'kordex-hub-connection', '-o', 'json'))
         forged_lease['spec']['holderIdentity'] = '22222222-2222-4222-8222-222222222222'
