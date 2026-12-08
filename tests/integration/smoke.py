@@ -4,9 +4,12 @@ import json
 import os
 import secrets
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
+
+from smoke_diagnostics import sanitized_tail
 
 binary = os.environ['KORDEX_BINARY']
 env = dict(os.environ, DATABASE_URL=os.environ['KORDEX_TEST_DATABASE_URL'],
@@ -28,26 +31,51 @@ def call(method, path, body=None, auth=True):
         return error.code, json.load(error)
 
 def start():
-    process = subprocess.Popen([binary], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    child_log = tempfile.TemporaryFile(mode='w+t', encoding='utf-8')
+    try:
+        process = subprocess.Popen([binary], env=env, stdout=child_log, stderr=subprocess.STDOUT)
+    except Exception:
+        child_log.close()
+        raise
     for _ in range(100):
         if process.poll() is not None:
-            raise RuntimeError('control plane exited before readiness')
+            output = sanitized_tail(child_log, [env['KORDEX_ADMIN_TOKEN'], env['DATABASE_URL']])
+            child_log.close()
+            raise RuntimeError(f'control plane exited before readiness (exit={process.returncode})\n{output}')
         try:
             if call('GET', '/readyz', auth=False)[0] == 200:
-                return process
+                return process, child_log
         except (OSError, urllib.error.URLError):
             pass
         time.sleep(0.1)
     process.terminate()
-    process.wait(timeout=25)
-    raise RuntimeError('control plane did not become ready')
+    try:
+        process.wait(timeout=25)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5)
+    output = sanitized_tail(child_log, [env['KORDEX_ADMIN_TOKEN'], env['DATABASE_URL']])
+    child_log.close()
+    raise RuntimeError(f'control plane did not become ready within 10s (exit={process.returncode})\n{output}')
 
-def stop(process):
-    process.terminate()
-    assert process.wait(timeout=25) == 0, 'graceful shutdown failed'
+def stop(process, child_log):
+    try:
+        process.terminate()
+        try:
+            result = process.wait(timeout=25)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            result = process.wait(timeout=5)
+            output = sanitized_tail(child_log, [env['KORDEX_ADMIN_TOKEN'], env['DATABASE_URL']])
+            raise AssertionError(f'graceful shutdown timed out; process killed (exit={result})\n{output}')
+        if result != 0:
+            output = sanitized_tail(child_log, [env['KORDEX_ADMIN_TOKEN'], env['DATABASE_URL']])
+            raise AssertionError(f'graceful shutdown failed (exit={result})\n{output}')
+    finally:
+        child_log.close()
 
 subprocess.run([binary, '-migrate'], env=env, check=True, stdout=subprocess.DEVNULL)
-process = start()
+process, child_log = start()
 try:
     assert call('GET', '/v1/organizations', auth=False)[0] == 401
     name = 'smoke-' + secrets.token_hex(8)
@@ -58,11 +86,11 @@ try:
     status, site = call('POST', path, {'name': 'dc1', 'region': 'us-east'})
     assert status == 201
 finally:
-    stop(process)
-process = start()
+    stop(process, child_log)
+process, child_log = start()
 try:
     status, page = call('GET', path)
     assert status == 200 and page['items'][0]['id'] == site['id']
 finally:
-    stop(process)
+    stop(process, child_log)
 print('Process smoke passed: auth, creates, conflict, graceful shutdown, restart persistence.')

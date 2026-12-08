@@ -283,9 +283,11 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
             path.chmod(0o600)
         operator_chart_args = ['--set-file', 'registrationRecoveryAdmission.caBundle='+str(ca_file)]
         for template in ['templates/ledger.yaml', 'templates/capabilities-lease.yaml',
-                         'templates/connection-lease.yaml', 'templates/rbac.yaml']:
+                         'templates/rbac.yaml']:
             chart('kordex-operator', template, cluster_id,
                   ['hubPublicKeysConfigMap=hub-trust'], operator_chart_args)
+        # The agent chart alone creates and retains the initially unowned
+        # connection Lease. The operator later initializes it under admission.
         for template in ['templates/identity.yaml', 'templates/rbac.yaml']:
             chart('kordex-agent', template, cluster_id, ['controlPlaneURL=https://hub.example',
                   'enrollmentSecretName=enrollment', 'maintenance.enabled=true'])
@@ -343,7 +345,7 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         chart('kordex-operator', 'templates/deployment.yaml', cluster_id,
               ['hubPublicKeysConfigMap=hub-trust'], chart_args)
         # Install the operator once before the webhook configuration so it can
-        # initialize the chart-provisioned empty Lease. Its readyz stays false
+        # initialize the agent-chart-provisioned empty Lease. Its readyz stays false
         # without admission, and maintenance remains disabled during bootstrap.
         wait_for(initialized_connection_lease)
         chart('kordex-operator', 'templates/registration-lease-admission.yaml', cluster_id,

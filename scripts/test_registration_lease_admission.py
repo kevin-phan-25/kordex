@@ -10,6 +10,7 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
+MAINTENANCE_SMOKE = ROOT / "tests/integration/maintenance_smoke.py"
 
 
 def documents(text: str) -> list[dict]:
@@ -54,9 +55,10 @@ class RegistrationLeaseAdmissionPackaging(unittest.TestCase):
         self.assertEqual(rule[0]["apiGroups"], ["coordination.k8s.io"])
         self.assertEqual(rule[0]["resources"], ["leases"])
         self.assertEqual(set(rule[0]["operations"]), {"CREATE", "UPDATE", "DELETE"})
-        connection_lease = next(obj for obj in objects if obj.get("kind") == "Lease" and obj.get("metadata", {}).get("name") == "kordex-hub-connection")
-        self.assertNotIn("holderIdentity", connection_lease.get("spec", {}), "Helm must install only an unowned initial Lease")
-        self.assertEqual(connection_lease["metadata"]["annotations"]["helm.sh/resource-policy"], "keep")
+        self.assertFalse(
+            any(obj.get("kind") == "Lease" and obj.get("metadata", {}).get("name") == "kordex-hub-connection" for obj in objects),
+            "operator chart must not compete with the agent release for connection Lease ownership",
+        )
 
         deployment = next(obj for obj in objects if obj.get("kind") == "Deployment" and obj.get("metadata", {}).get("name") == "kordex-operator")
         pod_spec = deployment["spec"]["template"]["spec"]
@@ -77,11 +79,17 @@ class RegistrationLeaseAdmissionPackaging(unittest.TestCase):
         endpoint_read = next(rule for rule in namespaced_role["rules"] if rule.get("resources") == ["endpoints"])
         self.assertEqual(endpoint_read["resourceNames"], ["kordex-operator-admission"])
         self.assertEqual(endpoint_read["verbs"], ["get"])
-        agent_role = next(obj for obj in documents(subprocess.run([
+        agent_render = subprocess.run([
             self.helm, "template", "kordex", "deployments/helm/kordex-agent", "--namespace", "kordex-system",
             "--set", "controlPlaneURL=https://hub.example", "--set", "clusterID=80bd80f9-f097-4474-86f4-b80986fd5423",
             "--set", "enrollmentSecretName=enrollment", "--set", "maintenance.enabled=true",
-        ], cwd=ROOT, capture_output=True, text=True).stdout) if obj.get("kind") == "Role" and obj.get("metadata", {}).get("name") == "kordex-agent")
+        ], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(agent_render.returncode, 0, agent_render.stderr)
+        agent_objects = documents(agent_render.stdout)
+        connection_lease = next(obj for obj in agent_objects if obj.get("kind") == "Lease" and obj.get("metadata", {}).get("name") == "kordex-hub-connection")
+        self.assertNotIn("holderIdentity", connection_lease.get("spec", {}), "Helm must install only an unowned initial Lease")
+        self.assertEqual(connection_lease["metadata"]["annotations"]["helm.sh/resource-policy"], "keep")
+        agent_role = next(obj for obj in agent_objects if obj.get("kind") == "Role" and obj.get("metadata", {}).get("name") == "kordex-agent")
         lease_rule = next(rule for rule in agent_role["rules"] if rule.get("apiGroups") == ["coordination.k8s.io"] and "kordex-hub-connection" in rule.get("resourceNames", []))
         self.assertEqual(set(lease_rule["verbs"]), {"get", "update"})
 
@@ -130,6 +138,15 @@ class RegistrationLeaseAdmissionPackaging(unittest.TestCase):
         agent_role = next(obj for obj in objects if obj.get("kind") == "Role" and obj.get("metadata", {}).get("name") == "kordex-agent")
         lease_rule = next(rule for rule in agent_role["rules"] if rule.get("apiGroups") == ["coordination.k8s.io"] and "kordex-hub-connection" in rule.get("resourceNames", []))
         self.assertEqual(set(lease_rule["verbs"]), {"get", "update"})
+
+
+class MaintenanceSmokeLeaseFixture(unittest.TestCase):
+    def test_connection_lease_fixture_is_rendered_from_agent_chart_only(self) -> None:
+        source = MAINTENANCE_SMOKE.read_text(encoding="utf-8")
+        self.assertNotIn("templates/connection-lease.yaml", source)
+        self.assertIn("'templates/identity.yaml', 'templates/rbac.yaml'", source)
+        operator_templates = "'templates/ledger.yaml', 'templates/capabilities-lease.yaml',\n                         'templates/rbac.yaml'"
+        self.assertIn(operator_templates, source)
 
 
 if __name__ == "__main__":

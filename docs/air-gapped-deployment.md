@@ -489,7 +489,10 @@ before installation. Install the operator
 and agent into each managed cluster; install control-plane, dashboard, and
 database according to your central-site design. Helm does not provision
 PostgreSQL, ingress, OIDC, or TLS. Use internal DNS and a private CA accepted by
-the agents. The helper writes the three optional SSH reference values when
+the agents. The agent chart owns the `kordex-hub-connection` Lease when
+maintenance is enabled; the operator chart does not create or adopt that Lease.
+This keeps chart upgrades from transferring Lease ownership metadata between
+the two releases. The helper writes the three optional SSH reference values when
 `KORDEX_UPGRADE_SSH_USER`, `KORDEX_UPGRADE_SSH_SECRET`, and
 `KORDEX_UPGRADE_KNOWN_HOSTS` are all set;
 create the Secret and known-hosts ConfigMap separately with approved material.
@@ -504,6 +507,20 @@ helm upgrade --install kordex-operator ./charts/kordex-operator-CHART_VERSION.tg
   -f ./helm-values/kordex-operator.yaml \
   -f ./kordex-helm-images/kordex-operator-images.yaml
 ```
+
+When upgrading from a previous operator chart that rendered this Lease, first
+retain it against cleanup by the old Helm release:
+
+```sh
+kubectl -n kordex-system annotate lease kordex-hub-connection \
+  helm.sh/resource-policy=keep --overwrite
+```
+
+This changes only Helm lifecycle metadata; it does not change the holder,
+fencing generation, cluster identity, or Lease timing. Verify those fields are
+unchanged before upgrading. Perform this step before installing the
+registration-recovery admission webhook, which intentionally rejects unrelated
+Lease metadata changes.
 
 Use the generated `kordex-agent-images.yaml`, `kordex-control-plane-images.yaml`,
 and `kordex-dashboard-images.yaml` with their respective charts. The helper
