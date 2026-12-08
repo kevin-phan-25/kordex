@@ -457,10 +457,18 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         assert again['phase']=='Succeeded' and again['command']==issued['command'], 'retry reissued an operation'
         # Phase 4: real outbound agent target operations (one cluster),
         # durable staged progress, paused admission, two schedulers and signed cancellation.
-        for worker in workers:
+        management_pods = json.loads(k('-n', namespace, 'get', 'pods', '-o', 'json'))['items']
+        management_nodes = {pod.get('spec', {}).get('nodeName') for pod in management_pods
+            if pod.get('spec', {}).get('nodeName')
+            and pod.get('status', {}).get('phase') not in ('Succeeded', 'Failed')
+            and not pod.get('metadata', {}).get('deletionTimestamp')}
+        campaign_workers = [worker for worker in workers if worker['name'] not in management_nodes]
+        if not campaign_workers:
+            raise RuntimeError('campaign fixture has no worker outside management workload placement')
+        for worker in campaign_workers:
             k('label', 'node', worker['name'], 'operations.kordex.local/maintenance=stateless', '--overwrite')
         wait_for(lambda: len([n for n in call('GET', inventory_path)['items']
-                  if n.get('labels', {}).get('operations.kordex.local/maintenance')=='stateless']) == len(workers))
+                  if n.get('labels', {}).get('operations.kordex.local/maintenance')=='stateless']) == len(campaign_workers))
         now = datetime.datetime.now(datetime.timezone.utc)
         campaign_spec = {'name': 'kind-validate-campaign', 'action': 'ValidateOnly',
             'approvalMode': 'None', 'selection': {'clusterIds': [cluster_id],
@@ -486,7 +494,7 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         wait_for(lambda: any(t['attempts']>0 for t in call('GET', campaign_path+'/targets')['items']))
         stop(scheduler)  # Remaining replica must complete the persisted campaign.
         finished_campaign = wait_for(lambda: (c if (c := call('GET', campaign_path))['phase']=='Succeeded' else None))
-        assert finished_campaign['progress']['succeeded']==len(workers), finished_campaign
+        assert finished_campaign['progress']['succeeded']==len(campaign_workers), finished_campaign
         assert any(e['kind']=='stage_advanced' for e in call('GET', campaign_path+'/events')['items'])
         stop_operator()
         campaign_spec['name']='kind-cancel-campaign'
