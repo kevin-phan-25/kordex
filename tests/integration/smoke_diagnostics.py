@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import socket
 from typing import TextIO
 
 
@@ -11,6 +12,14 @@ _REDACTORS = (
     (re.compile(r"(?i)(\bpassword\s*[=:]\s*)[^\s,;&]+"), r"\1<redacted>"),
     (re.compile(r"(?i)(postgres(?:ql)?://[^:/@\s]+:)[^@/\s]+@"), r"\1<redacted>@"),
 )
+
+
+def allocate_loopback_address(socket_factory=socket.socket) -> str:
+    """Ask the OS for an unused loopback port for an isolated process smoke test."""
+    with socket_factory(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        host, port = listener.getsockname()
+    return f"{host}:{port}"
 
 
 def sanitized_tail(log: TextIO, secrets: list[str], max_characters: int = 16_000) -> str:

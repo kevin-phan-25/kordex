@@ -217,7 +217,16 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         self.assertIn("apk-packages-amd64.lock", containerfile)
         self.assertIn("apk-packages-arm64.lock", containerfile)
         self.assertIn("apk add --no-network", containerfile)
+        self.assertIn('sqlite-libs-3.54.1-r0', containerfile)
         self.assertIn("USER 1000:1000", containerfile)
+
+    def test_ansible_runtime_locks_pin_fixed_sqlite_for_both_architectures(self) -> None:
+        for architecture in ("amd64", "arm64"):
+            lock = (ROOT / f"integrations/ansible-ee/apk-packages-{architecture}.lock").read_text(
+                encoding="utf-8")
+            sqlite_lines = [line for line in lock.splitlines() if line.startswith("sqlite-libs ")]
+            self.assertEqual(len(sqlite_lines), 1, architecture)
+            self.assertRegex(sqlite_lines[0], r"^sqlite-libs 3\.54\.1-r0 [a-f0-9]{64}$")
 
     def test_supporting_trust_state_release_evidence_is_separate_from_six_image_package(self) -> None:
         component_source = (ROOT / "scripts/assemble_m3_release_evidence.py").read_text()

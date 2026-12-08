@@ -3,10 +3,31 @@ from __future__ import annotations
 import tempfile
 import unittest
 
-from smoke_diagnostics import sanitized_tail
+from smoke_diagnostics import allocate_loopback_address, sanitized_tail
 
 
 class SmokeDiagnosticsTests(unittest.TestCase):
+    def test_smoke_listener_requests_an_os_assigned_loopback_port(self) -> None:
+        class SocketStub:
+            def __init__(self, *_args):
+                self.bind_address = None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def bind(self, address):
+                self.bind_address = address
+
+            def getsockname(self):
+                return ('127.0.0.1', 54321)
+
+        stub = SocketStub()
+        self.assertEqual(allocate_loopback_address(lambda *_args: stub), '127.0.0.1:54321')
+        self.assertEqual(stub.bind_address, ('127.0.0.1', 0))
+
     def test_redacts_configured_secrets_and_common_credential_forms(self) -> None:
         token = "smoke-admin-token-value"
         database_url = "postgres://smoke_user:db-password-value@localhost/kordex"
