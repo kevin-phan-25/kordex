@@ -308,9 +308,12 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
             args += ['-n', namespace]
             result = subprocess.run(args, text=True, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, check=False)
-            if result.returncode != 0:
+            if result.returncode not in (0, 1):
                 raise RuntimeError('agent authorization query failed: '+result.stdout[-1000:])
-            return result.stdout.strip().lower() == 'yes'
+            answer = result.stdout.strip().lower()
+            if answer not in ('yes', 'no'):
+                raise RuntimeError('agent authorization query returned unexpected output: '+result.stdout[-1000:])
+            return answer == 'yes'
 
         for action in ('get', 'list', 'create'):
             if not agent_can(action, 'registrationrecoveries.operations.kordex.local'):
