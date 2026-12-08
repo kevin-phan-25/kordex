@@ -85,6 +85,21 @@ class RegistrationLeaseAdmissionPackaging(unittest.TestCase):
         lease_rule = next(rule for rule in agent_role["rules"] if rule.get("apiGroups") == ["coordination.k8s.io"] and "kordex-hub-connection" in rule.get("resourceNames", []))
         self.assertEqual(set(lease_rule["verbs"]), {"get", "update"})
 
+        smoke_render = subprocess.run([
+            self.helm, "template", "smoke", "deployments/helm/kordex-operator",
+            "--kube-version", "1.30.0", "--namespace", "smoke-system",
+            "--set", "clusterID=80bd80f9-f097-4474-86f4-b80986fd5423",
+            "--set", "hubPublicKeysConfigMap=kordex-hub-trust",
+            "--set-string", "registrationRecoveryAdmission.caBundle=TEST_CA_PEM",
+            "--show-only", "templates/registration-lease-admission.yaml",
+        ], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(smoke_render.returncode, 0, smoke_render.stderr)
+        smoke_objects = documents(smoke_render.stdout)
+        smoke_service = next(obj for obj in smoke_objects if obj.get("kind") == "Service")
+        smoke_webhook = next(obj for obj in smoke_objects if obj.get("kind") == "ValidatingWebhookConfiguration")
+        self.assertEqual(smoke_service["metadata"]["name"], "smoke-operator-admission")
+        self.assertEqual(smoke_webhook["webhooks"][0]["clientConfig"]["service"]["name"], smoke_service["metadata"]["name"])
+
         unsupported = subprocess.run(args[:args.index("--kube-version")] + ["--kube-version", "1.29.0"] + args[args.index("--kube-version") + 2:], cwd=ROOT, capture_output=True, text=True)
         self.assertNotEqual(unsupported.returncode, 0, "chart rendered below the supported API-server capability version")
         disabled = subprocess.run(args + ["--set", "registrationRecoveryAdmission.enabled=false"], cwd=ROOT, capture_output=True, text=True)

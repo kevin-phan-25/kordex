@@ -177,10 +177,10 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         admission_dir = directory/'admission-tls'
         admission_dir.mkdir(mode=0o700)
         ca_file, cert_file, key_file = admission_dir/'ca.crt', admission_dir/'tls.crt', admission_dir/'tls.key'
-        # Match the exact Service name referenced by the packaged VWC. The API
-        # server's service reference is fail-closed, so a differently named
-        # manually managed Endpoints object correctly yields admission errors.
-        admission_service = 'kordex-operator-admission'
+        # This render uses Helm release name "smoke", so the packaged VWC and
+        # Service both use smoke-operator-admission. Keep manual Endpoints on
+        # that exact Service; the API server fails closed for any mismatch.
+        admission_service = 'smoke-operator-admission'
         admission_dns = admission_service+'.'+namespace+'.svc'
         command(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
                  '-keyout', str(key_file), '-out', str(cert_file), '-subj', '/CN='+admission_dns,
