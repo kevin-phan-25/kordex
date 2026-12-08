@@ -8,9 +8,11 @@ trap 'rm -rf "$TMP"' EXIT
 
 render() {
   "$HELM" template kured-test "$ROOT/deployments/helm/kordex-operator" \
+    --kube-version 1.30.0 \
     --namespace kordex-system \
     --set clusterID=80bd80f9-f097-4474-86f4-b80986fd5423 \
-    --set hubPublicKeysConfigMap=hub-trust "$@"
+    --set hubPublicKeysConfigMap=hub-trust \
+    --set-string registrationRecoveryAdmission.caBundle=TEST_CA_PEM "$@"
 }
 
 render > "$TMP/default.yaml"

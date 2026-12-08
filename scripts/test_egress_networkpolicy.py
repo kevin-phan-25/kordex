@@ -75,7 +75,7 @@ class EgressNetworkPolicyTests(unittest.TestCase):
     def spoke_helm_template(self, chart: Path, values: dict | None = None, operator: bool = False) -> subprocess.CompletedProcess[str]:
         args = [self.helm, "template", "test", str(chart), "--namespace", "kordex-system"]
         if operator:
-            args += ["--set", "clusterID=80bd80f9-f097-4474-86f4-b80986fd5423", "--set", "hubPublicKeysConfigMap=hub-trust"]
+            args += ["--kube-version", "1.30.0", "--set", "clusterID=80bd80f9-f097-4474-86f4-b80986fd5423", "--set", "hubPublicKeysConfigMap=hub-trust", "--set-string", "registrationRecoveryAdmission.caBundle=TEST_CA_PEM"]
         else:
             args += [
                 "--set", "controlPlaneURL=https://hub.example",

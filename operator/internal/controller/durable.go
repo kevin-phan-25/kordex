@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
@@ -273,6 +274,24 @@ func (r *Reconciler) connected(ctx context.Context, namespace string) bool {
 		return false
 	}
 	return lease.Spec.HolderIdentity != nil && *lease.Spec.HolderIdentity == r.ClusterID && lease.Spec.RenewTime != nil && r.now().Sub(lease.Spec.RenewTime.Time) < protocol.ConnectionTTL && !lease.Spec.RenewTime.After(r.now().Add(5*time.Second))
+}
+func (r *Reconciler) connectedForPermit(ctx context.Context, namespace string, permit protocol.MaintenancePermit) bool {
+	var lease coordinationv1.Lease
+	if r.Reader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: protocol.ConnectionLease}, &lease) != nil ||
+		lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != r.ClusterID || lease.Spec.RenewTime == nil ||
+		r.now().Sub(lease.Spec.RenewTime.Time) >= protocol.ConnectionTTL || lease.Spec.RenewTime.After(r.now().Add(5*time.Second)) {
+		return false
+	}
+	generation := int64(0)
+	if raw := lease.Annotations[protocol.RegistrationFencingGenerationAnnotation]; raw != "" {
+		parsed, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || parsed < 0 {
+			return false
+		}
+		generation = parsed
+	}
+	leaseUID := lease.Annotations[protocol.RegistrationClusterUIDAnnotation]
+	return generation == permit.FencingGeneration && (leaseUID == "" || leaseUID == permit.ClusterUID) && (generation == 0 || leaseUID == permit.ClusterUID)
 }
 func removeFinalizer(m *operations.NodeMaintenance) {
 	finalizers := m.Finalizers[:0]

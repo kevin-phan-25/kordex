@@ -132,8 +132,14 @@ func nodeMaintenancePermissions(namespace string) []hostExecutionPermission {
 	for _, verb := range []string{"get", "list", "watch", "update", "patch"} {
 		add(namespace, verb, "operations.kordex.local", "nodemaintenances", "", "")
 	}
+	for _, verb := range []string{"get", "list", "watch"} {
+		add(namespace, verb, "operations.kordex.local", "registrationrecoveries", "", "")
+	}
 	for _, verb := range []string{"get", "update", "patch"} {
 		add(namespace, verb, "operations.kordex.local", "nodemaintenances", "status", "")
+	}
+	for _, verb := range []string{"get", "update", "patch"} {
+		add(namespace, verb, "operations.kordex.local", "registrationrecoveries", "status", "")
 	}
 	for _, resource := range []string{"maintenancepolicies", "maintenancecampaigns"} {
 		for _, verb := range []string{"get", "list", "watch"} {
@@ -141,6 +147,7 @@ func nodeMaintenancePermissions(namespace string) []hostExecutionPermission {
 		}
 	}
 	add(namespace, "get", "coordination.k8s.io", "leases", "", protocol.ConnectionLease)
+	add(namespace, "update", "coordination.k8s.io", "leases", "", protocol.ConnectionLease)
 	for _, verb := range []string{"get", "update"} {
 		add(protocol.SlotNamespace, verb, "coordination.k8s.io", "leases", "", "kordex-maintenance-cluster-slot")
 	}

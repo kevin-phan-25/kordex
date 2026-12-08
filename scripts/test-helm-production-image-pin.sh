@@ -51,8 +51,10 @@ test_chart agent kordex/agent 0.4.0 \
   --set clusterID=80bd80f9-f097-4474-86f4-b80986fd5423 \
   --set enrollmentSecretName=enrollment
 test_chart operator kordex/operator 0.4.0 \
+  --kube-version 1.30.0 \
   --set clusterID=80bd80f9-f097-4474-86f4-b80986fd5423 \
-  --set hubPublicKeysConfigMap=hub-trust
+  --set hubPublicKeysConfigMap=hub-trust \
+  --set-string registrationRecoveryAdmission.caBundle=TEST_CA_PEM
 test_chart control-plane kordex/control-plane 0.8.0 \
   --set credentialsSecretName=kordex-credentials \
   --set oidc.issuer=https://identity.example \

@@ -12,6 +12,10 @@ kind: ClusterRole
 metadata:
   name: {{ include "kordex-operator.clusterRole" . }}
 rules:
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [validatingwebhookconfigurations]
+    resourceNames: [kordex-registration-recovery]
+    verbs: [get]
   - apiGroups: [""]
     resources: [nodes]
     verbs: [get, list, patch]
@@ -93,6 +97,10 @@ metadata:
   name: {{ include "kordex-operator.name" . }}
 rules:
   - apiGroups: [""]
+    resources: [endpoints]
+    resourceNames: [{{ include "kordex-operator.name" . }}-admission]
+    verbs: [get]
+  - apiGroups: [""]
     resources: [events]
     verbs: [create, patch]
   - apiGroups: [""]
@@ -120,10 +128,13 @@ rules:
     resources: [nodemaintenances]
     verbs: [get, list, watch, update, patch]
   - apiGroups: [operations.kordex.local]
+    resources: [registrationrecoveries]
+    verbs: [get, list, watch]
+  - apiGroups: [operations.kordex.local]
     resources: [maintenancepolicies, maintenancecampaigns]
     verbs: [get, list, watch]
   - apiGroups: [operations.kordex.local]
-    resources: [nodemaintenances/status, maintenancepolicies/status, maintenancecampaigns/status]
+    resources: [nodemaintenances/status, maintenancepolicies/status, maintenancecampaigns/status, registrationrecoveries/status]
     verbs: [get, update, patch]
   - apiGroups: [coordination.k8s.io]
     resources: [leases]
@@ -132,7 +143,7 @@ rules:
   - apiGroups: [coordination.k8s.io]
     resources: [leases]
     resourceNames: [kordex-hub-connection]
-    verbs: [get]
+    verbs: [get, update]
   - apiGroups: [coordination.k8s.io]
     resources: [leases]
     resourceNames: [kordex-operator-capabilities]

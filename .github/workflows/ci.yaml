@@ -569,8 +569,10 @@ jobs:
           --set-string image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
       - run: >-
           helm lint deployments/helm/kordex-operator
+          --kube-version 1.30.0
           --set clusterID=80bd80f9-f097-4474-86f4-b80986fd5423
           --set hubPublicKeysConfigMap=hub-trust
+          --set-string registrationRecoveryAdmission.caBundle=TEST_CA_PEM
           --set-string image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
       - name: Verify optional kured interlock permissions
@@ -662,6 +664,8 @@ jobs:
         run: bash scripts/test-control-plane-availability.sh
       - name: Compare Helm and Kustomize workload contracts
         run: HELM=helm KUBECTL=kubectl python3 -m unittest scripts.test_deployment_parity -v
+      - name: Verify registration Lease admission packaging and compatibility gate
+        run: python3 -m unittest scripts.test_registration_lease_admission -v
       - name: Verify opt-in restricted egress policies
         run: HELM=helm KUBECTL=kubectl python3 -m unittest scripts.test_egress_networkpolicy -v
       - name: Verify self-hosted HTTPS ingress configuration
@@ -685,8 +689,10 @@ jobs:
             --set clusterID=80bd80f9-f097-4474-86f4-b80986fd5423 \
             --set enrollmentSecretName=enrollment
           expect_bad_digest deployments/helm/kordex-operator \
+            --kube-version 1.30.0 \
             --set clusterID=80bd80f9-f097-4474-86f4-b80986fd5423 \
-            --set hubPublicKeysConfigMap=hub-trust
+            --set hubPublicKeysConfigMap=hub-trust \
+            --set-string registrationRecoveryAdmission.caBundle=TEST_CA_PEM
           expect_bad_digest deployments/helm/kordex-dashboard \
             --set image.repository=ghcr.io/acme/kordex-dashboard \
             --set dashboardURL=https://dashboard.example.com \
@@ -790,6 +796,8 @@ jobs:
           echo 'aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  /tmp/kordex-kind' | sha256sum -c -
           chmod +x /tmp/kordex-kind
           /tmp/kordex-kind create cluster --name kordex-registration --config tests/kind/maintenance.yaml --wait 90s --image kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+          docker build -f operator/Dockerfile -t kordex/operator:ci .
+          /tmp/kordex-kind load docker-image kordex/operator:ci --name kordex-registration
       - name: Real agent registration and restart
         env:
           KORDEX_BINARY: ${{ github.workspace }}/bin/kordex
@@ -805,7 +813,6 @@ jobs:
         env:
           KORDEX_BINARY: ${{ github.workspace }}/bin/kordex
           KORDEX_AGENT_BINARY: ${{ github.workspace }}/bin/kordex-agent
-          KORDEX_OPERATOR_BINARY: ${{ github.workspace }}/bin/kordex-operator
           KORDEX_KEYGEN_BINARY: ${{ github.workspace }}/bin/kordex-keygen
           KORDEX_SCHEDULER_BINARY: ${{ github.workspace }}/bin/kordex-scheduler
           KORDEX_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:5432/kordex_maintenance?sslmode=disable

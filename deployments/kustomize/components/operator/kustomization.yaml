@@ -4,3 +4,4 @@ resources:
   - settings.yaml
   - rbac.yaml
   - deployment.yaml
+  - registration-lease-admission.yaml

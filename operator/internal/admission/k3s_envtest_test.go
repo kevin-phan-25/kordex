@@ -101,6 +101,7 @@ func TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed(t *testing.T) {
 	t.Cleanup(cancel)
 	serverErr := make(chan error, 1)
 	go func() { serverErr <- server.Start(ctx) }()
+	waitForAdmissionListener(t, wh.LocalServingHost, wh.LocalServingPort, serverErr)
 
 	if err := wh.Install(cfg); err != nil {
 		t.Fatal(err)
@@ -455,6 +456,7 @@ func TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed(t *testing.T) {
 	t.Cleanup(stopRestarted)
 	restartedErr := make(chan error, 1)
 	go func() { restartedErr <- restartedServer.Start(restartedCtx) }()
+	waitForAdmissionListener(t, wh.LocalServingHost, wh.LocalServingPort, restartedErr)
 	if err := waitForAdmissionDecision(restartedCtx, dynamicClient, rotatedPlan); err != nil {
 		stopRestarted()
 		t.Fatalf("API server did not resume admission after a rotated-certificate webhook restart: %v", err)

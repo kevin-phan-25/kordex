@@ -55,7 +55,27 @@ This agent chart never grants node patch or eviction. To enable signed command d
 
 On-demand pod logs are separately opt-in: set `logs.enabled=true` on the agent chart. This grants only `get` on pods and pods/log; the default remains disabled and no shell or exec permission is added. Kordex requires an operator/admin user request, verifies the pod UID and container at the spoke, bounds output and expires the transient response. It does not collect or retain logs as inventory.
 
-Operator installation and safety prerequisites are documented in [maintenance operator](../../docs/maintenance-operator.md). Pass clusterID and hubPublicKeysConfigMap to deployments/helm/kordex-operator. Review/apply generated CRD upgrades explicitly; do not clear retained ledger records or runtime Lease fields during upgrades.
+The operator chart requires Kubernetes 1.30 or newer and a fail-closed admission endpoint for the exact `kordex-hub-connection` Lease. Before installation, provision `registrationRecoveryAdmission.tlsSecretName` (default `kordex-operator-admission`) with `ca.crt`, `tls.crt`, and `tls.key`. The serving certificate must cover `<release>-operator-admission.<namespace>.svc`; its CA must match the PEM passed through `registrationRecoveryAdmission.caBundle`. The configured `agentServiceAccount` must exactly match the independently installed agent chart's ServiceAccount (default `kordex-agent`). For example:
+
+```sh
+helm upgrade --install kordex deployments/helm/kordex-operator \
+  --namespace kordex-system \
+  --set clusterID=YOUR_REGISTERED_CLUSTER_UUID \
+  --set hubPublicKeysConfigMap=kordex-hub-trust \
+  --set registrationRecoveryAdmission.agentServiceAccount=kordex-agent \
+  --set-file registrationRecoveryAdmission.caBundle=admission-ca.crt
+```
+
+The chart creates `kordex-hub-connection` with no holder or recovery identity;
+the operator initializes it after verifying the Kubernetes cluster UID. Helm
+retains both this Lease and the fail-closed webhook configuration during
+uninstall so a release removal cannot discard registration/fencing history or
+reopen Lease writes. The fixed `helm.sh/resource-policy: keep` annotation is
+accepted only on an unowned initial Lease and carries no writer authority.
+
+The API server rejects Lease holder/security-field changes from the agent ServiceAccount and only accepts recovery transfers from the authenticated operator ServiceAccount after the signed recovery record and live local safety state pass verification. `failurePolicy: Fail` keeps API writes blocked during admission outages. The operator checks the installed webhook configuration, CA, serving certificate, Service and ready endpoints before advertising or performing maintenance. If this protection is missing or unavailable, maintenance remains disabled. Do not turn it off for upgrades or recovery. Before upgrading an existing installation, stop new maintenance dispatch and wait until active operations have reached verified terminal state and released their reservations; expect connection renewal to pause while the fail-closed webhook and new operator become ready. Helm keeps the cluster-scoped webhook configuration on uninstall so an operator removal cannot silently open the Lease while agents remain installed. For a complete uninstall, stop the agent and verify operations are quiescent first, uninstall the operator, then explicitly delete `kordex-registration-recovery` and uninstall the agent. Rollback to an operator image that predates this endpoint is not a supported maintenance state: keep the agent stopped and operations quiescent until the protected operator is restored. The retained webhook continues to fail closed while that image cannot serve the endpoint.
+
+Operator installation and other safety prerequisites are documented in [maintenance operator](../../docs/maintenance-operator.md). Review/apply generated CRD upgrades explicitly; do not clear retained ledger records or runtime Lease fields during upgrades.
 
 ## Self-hosted hub and campaign worker
 

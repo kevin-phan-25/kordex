@@ -170,8 +170,49 @@ type MaintenanceCampaignList struct {
 	Items           []MaintenanceCampaign `json:"items"`
 }
 
+// RegistrationRecovery is a signed, short-lived two-person authorization.
+// Only the local operator may transfer a foreign connection Lease, after it
+// independently verifies local operation and reservation state.
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:resource:shortName=rr
+type RegistrationRecovery struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+	Spec              RegistrationRecoverySpec   `json:"spec"`
+	Status            RegistrationRecoveryStatus `json:"status,omitempty"`
+}
+
+// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="recovery authorization is immutable"
+type RegistrationRecoverySpec struct {
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=8192
+	Authorization string `json:"authorization"`
+	// +kubebuilder:validation:MinLength=86
+	// +kubebuilder:validation:MaxLength=86
+	Signature string `json:"signature"`
+	// +kubebuilder:validation:MaxLength=262144
+	Evidence string `json:"evidence"`
+}
+
+type RegistrationRecoveryStatus struct {
+	ObservedGeneration   int64        `json:"observedGeneration,omitempty"`
+	Phase                string       `json:"phase,omitempty"`
+	Reason               string       `json:"reason,omitempty"`
+	LeaseResourceVersion string       `json:"leaseResourceVersion,omitempty"`
+	FencingGeneration    int64        `json:"fencingGeneration,omitempty"`
+	CompletedAt          *metav1.Time `json:"completedAt,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+type RegistrationRecoveryList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitempty"`
+	Items           []RegistrationRecovery `json:"items"`
+}
+
 func addKnownTypes(s *runtime.Scheme) error {
-	s.AddKnownTypes(GroupVersion, &NodeMaintenance{}, &NodeMaintenanceList{}, &MaintenancePolicy{}, &MaintenancePolicyList{}, &MaintenanceCampaign{}, &MaintenanceCampaignList{})
+	s.AddKnownTypes(GroupVersion, &NodeMaintenance{}, &NodeMaintenanceList{}, &MaintenancePolicy{}, &MaintenancePolicyList{}, &MaintenanceCampaign{}, &MaintenanceCampaignList{}, &RegistrationRecovery{}, &RegistrationRecoveryList{})
 	metav1.AddToGroupVersion(s, GroupVersion)
 	return nil
 }

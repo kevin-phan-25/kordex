@@ -242,6 +242,70 @@ and this Kustomize base. CI checks that all generated copies are current.
 
 ## Optional fail-closed K3s SUC admission
 
+The operator component always installs the independent registration-Lease
+admission boundary. It requires Kubernetes 1.30 or newer, a Secret named
+`kordex-operator-admission` in `kordex-system` with `ca.crt`, `tls.crt`, and
+`tls.key`, and a serving certificate valid for
+`kordex-operator-admission.kordex-system.svc`. Supply the base64-encoded CA
+bytes in the generated `kordex-registration-recovery` ValidatingWebhookConfiguration
+before applying the overlay. The CA must be the trust root for the mounted
+serving certificate. The configured agent ServiceAccount is `kordex-agent`;
+custom installations must change both the operator setting and the actual
+ServiceAccount name together.
+
+```sh
+kubectl -n kordex-system create secret generic kordex-operator-admission \
+  --from-file=ca.crt=admission-ca.crt \
+  --from-file=tls.crt=admission.crt \
+  --from-file=tls.key=admission.key
+```
+
+Patch the webhook's `clientConfig.caBundle` with base64-encoded PEM before
+applying. Admission matches only the `kordex-hub-connection` Lease in
+`kordex-system`, denies agent holder/security-field edits and Lease deletion,
+and fails closed during operator restarts. The operator verifies the webhook
+configuration, CA, certificate, Service and ready endpoint before enabling
+maintenance. Older Kubernetes versions or missing admission setup leave
+recovery and disruptive maintenance disabled. Keep agent `update` RBAC
+unchanged; Kubernetes RBAC cannot constrain the Lease fields an agent updates.
+The Kustomize base installs `kordex-hub-connection` empty, with no holder
+or recovery identity; the operator fills identity only after verifying the
+cluster UID. `kubectl apply`'s last-applied metadata is accepted only when it
+describes that same empty Lease and is never used to identify an authorized
+writer. Apply the TLS Secret and CA-patched webhook configuration together with
+the component; an empty CA or missing service endpoint keeps maintenance
+disabled.
+
+For example, in the deployment copy add this patch and reference it from the
+overlay's `patches` list. Replace the value with the standard-base64 encoding
+of the CA PEM bytes:
+
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: kordex-registration-recovery
+webhooks:
+  - name: connection-leases.registration-recovery.kordex.local
+    clientConfig:
+      caBundle: BASE64_ENCODED_CA_PEM
+```
+
+Helm retains the cluster-scoped webhook configuration when the operator chart
+is uninstalled. With Kustomize, stop the agent and verify all operations are
+quiescent before removing `kordex-registration-recovery` and the remaining
+resources. Do not use an unordered full-tree delete while agents are active;
+deleting the webhook first would remove the API-server boundary.
+Before upgrading an existing installation, stop new maintenance dispatch and
+wait for active operations to reach verified terminal state with reservations
+released. Apply the protected operator, CA Secret and patched webhook without
+deleting the existing admission object; renewal can pause while endpoints roll.
+An operator image predating this endpoint is not a supported maintenance
+rollback target. Keep the agent stopped and operations quiescent until the
+protected operator is restored.
+
+## Optional fail-closed K3s SUC admission
+
 The optional `components/operator-k3s-admission` component installs the
 API-server validating webhook for SUC Plans, Jobs, and Pods. It is separate
 from the default operator component. Adding it enables admission enforcement
@@ -250,12 +314,14 @@ mutation.
 
 Before applying it, install the pinned SUC controller and its CRD in the
 dedicated `system-upgrade` namespace. Issue a serving certificate for
-`kordex-operator-admission.kordex-system.svc` and create the referenced Secret
-outside Git:
+`kordex-operator-admission.kordex-system.svc` and include its CA in the Secret
+used by the mandatory registration webhook:
 
 ```sh
-kubectl -n kordex-system create secret tls kordex-operator-admission \
-  --cert=admission.crt --key=admission.key
+kubectl -n kordex-system create secret generic kordex-operator-admission \
+  --from-file=ca.crt=admission-ca.crt \
+  --from-file=tls.crt=admission.crt \
+  --from-file=tls.key=admission.key
 ```
 
 Add the component to a self-managed overlay and supply the base64-encoded CA

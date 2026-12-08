@@ -198,7 +198,8 @@ func (s *Store) createOperationTx(ctx context.Context, tx pgx.Tx, org, cluster s
 	var uid *string
 	var fresh bool
 	var now time.Time
-	err = tx.QueryRow(ctx, `SELECT organization_id,fleet_id,site_id,cluster_uid,coalesce(last_heartbeat_at>now()-interval '90 seconds' AND observed_at>now()-interval '90 seconds',false),now() FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&actual, &fleet, &site, &uid, &fresh, &now)
+	var fencingGeneration int64
+	err = tx.QueryRow(ctx, `SELECT organization_id,fleet_id,site_id,cluster_uid,coalesce(last_heartbeat_at>now()-interval '90 seconds' AND observed_at>now()-interval '90 seconds',false),now(),fencing_generation FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&actual, &fleet, &site, &uid, &fresh, &now, &fencingGeneration)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return empty, ErrNotFound
 	}
@@ -285,7 +286,7 @@ func (s *Store) createOperationTx(ctx context.Context, tx pgx.Tx, org, cluster s
 			return empty, err
 		}
 	}
-	permit := protocol.MaintenancePermit{OrganizationID: org, ClusterID: cluster, ClusterUID: *uid, MaintenanceRequest: input, IssuedAt: now, NotBefore: now, ExpiresAt: now.Add(15 * time.Minute)}
+	permit := protocol.MaintenancePermit{OrganizationID: org, ClusterID: cluster, ClusterUID: *uid, FencingGeneration: fencingGeneration, MaintenanceRequest: input, IssuedAt: now, NotBefore: now, ExpiresAt: now.Add(15 * time.Minute)}
 	if options.WindowEnd != nil && permit.ExpiresAt.After(*options.WindowEnd) {
 		permit.ExpiresAt = *options.WindowEnd
 	}

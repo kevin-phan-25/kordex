@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -65,10 +66,25 @@ type MembershipListRepository interface {
 	ListMemberships(context.Context, string, int, int) ([]store.MembershipRecord, error)
 }
 
+type RegistrationRecoveryAgentRepository interface {
+	RecordRegistrationRecoveryEvidence(context.Context, string, string, string, protocol.RegistrationRecoveryEvidence) error
+	RegistrationRecoveryAuthorization(context.Context, string) (store.RegistrationRecoveryBundle, error)
+	CompleteRegistrationRecovery(context.Context, string, string, string, protocol.RegistrationRecoveryCompletion) error
+}
+
+type RegistrationRecoveryRepository interface {
+	InitiateRegistrationRecovery(context.Context, string, string, string, string, string) (store.RegistrationRecovery, error)
+	GetRegistrationRecovery(context.Context, string, string, string) (store.RegistrationRecoveryReview, error)
+	ApproveRegistrationRecovery(context.Context, string, string, string, string, string, ed25519.PrivateKey) (protocol.SignedRegistrationRecoveryAuthorization, store.RegistrationRecovery, error)
+}
+
 func (s *Server) registerFleetRoutes(mux *http.ServeMux) {
 	for _, route := range []string{"GET /v1/organizations/{organizationID}/fleets", "POST /v1/organizations/{organizationID}/fleets", "GET /v1/organizations/{organizationID}/clusters", "POST /v1/organizations/{organizationID}/clusters", "GET /v1/organizations/{organizationID}/workloads/pods", "GET /v1/organizations/{organizationID}/workloads/events", "GET /v1/organizations/{organizationID}/workloads/incidents", "POST /v1/organizations/{organizationID}/workloads/log-requests", "GET /v1/organizations/{organizationID}/workloads/log-requests/{requestID}", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/revoke", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/nodes", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-policies", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads/pods", "GET /v1/organizations/{organizationID}/memberships", "PUT /v1/organizations/{organizationID}/memberships"} {
 		mux.Handle(route, s.auth(http.HandlerFunc(s.fleetAdmin)))
 	}
+	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries", s.auth(http.HandlerFunc(s.registrationRecoveryAdmin)))
+	mux.Handle("GET /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}", s.auth(http.HandlerFunc(s.registrationRecoveryAdmin)))
+	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}/approve", s.auth(http.HandlerFunc(s.registrationRecoveryAdmin)))
 	for _, method := range []string{"GET", "POST"} {
 		mux.Handle(method+" /v1/organizations/{organizationID}/clusters/{clusterID}/operations", s.auth(http.HandlerFunc(s.operationAdmin)))
 	}
@@ -86,7 +102,7 @@ func (s *Server) registerFleetRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/agent/operations/sync", s.agent)
 	mux.HandleFunc("POST /v1/agent/workload-logs/sync", s.agent)
 	mux.HandleFunc("POST /v1/agent/enroll", s.enroll)
-	for _, route := range []string{"GET /v1/agent/identity", "POST /v1/agent/report", "POST /v1/agent/rotate"} {
+	for _, route := range []string{"GET /v1/agent/identity", "GET /v1/agent/registration-recovery/authorization", "POST /v1/agent/registration-recovery/evidence", "POST /v1/agent/registration-recovery/complete", "POST /v1/agent/report", "POST /v1/agent/rotate"} {
 		mux.HandleFunc(route, s.agent)
 	}
 }
@@ -698,6 +714,11 @@ func (s *Server) agent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nonce := r.Header.Get("X-Kordex-Nonce")
+	if r.Pattern == "GET /v1/agent/registration-recovery/authorization" || r.Pattern == "POST /v1/agent/registration-recovery/evidence" {
+		if s.registrationRecoveryAgent(w, r, repo, cluster, key.KeyID, nonce, body) {
+			return
+		}
+	}
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		if len(body) > 0 {
 			problem(w, 400, "unexpected_body")

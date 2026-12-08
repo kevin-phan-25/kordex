@@ -1,0 +1,80 @@
+# Agent registration recovery
+
+KORDEX never transfers a connection Lease because its renewal time elapsed.
+When an agent observes a Lease held by a different registration, it stops
+operation synchronization and submits a signed snapshot through its current
+agent identity. The Lease remains unchanged while an operator and an
+independent approver review the recovery.
+
+## Organization decision
+
+The operator starts a recovery using the current cluster registration ID and
+the mode supported by the evidence:
+
+```http
+POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries
+Content-Type: application/json
+
+{"mode":"independent-evidence"}
+```
+
+Use `old-identity` only when the management plane has verified a signature from
+the former registration. If the old registration cannot participate, use
+`independent-evidence`; the old identity is not inferred from the Lease expiry.
+
+Before approving, a viewer or higher role can inspect the exact saved evidence:
+
+```http
+GET /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}
+```
+
+The response includes both registration IDs, the Kubernetes cluster UID,
+connection Lease resourceVersion, fencing generation, operation digest, every
+durable maintenance operation's phase and acknowledgement, reservation count,
+and evidence observation time. Hub-side operation, reservation and campaign
+state is independently checked again at approval.
+
+A different approver must approve:
+
+```http
+POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}/approve
+```
+
+Initiation requires the organization operator role. Approval requires the
+approver role and a different OIDC subject. The server writes both decisions
+to the organization audit chain and issues a short-lived signed authorization.
+
+## Local enforcement
+
+The agent places that authorization in a `RegistrationRecovery` resource. The
+local operator verifies the management signature and independently checks the
+live `kube-system` UID, old Lease holder, exact Lease resourceVersion and
+fencing generation, maintenance operation phases and acknowledgements, safety
+finalizers, and maintenance-slot Lease. Independent-evidence recovery also
+requires the foreign Lease to have expired. This expiration check is an
+additional condition; it does not establish that an operation is safe.
+
+Only the operator performs a resourceVersion-guarded Lease update. It records
+the new holder, cluster UID, recovery ID, and monotonically increasing fencing
+generation. The agent then reports the applied generation to the management
+plane, which stores it before issuing later maintenance permits. Every new
+permit carries that generation, and the local operator compares it with the
+Lease before a disruptive boundary.
+
+If evidence is stale, an operation is active or unacknowledged, a safety
+finalizer remains, a reservation is held, identities differ, or the Lease
+changes during takeover, recovery stays blocked or is rejected. Resolve the
+condition through the existing supported maintenance controls and create a
+fresh recovery decision. Do not delete Leases, reservations, operation
+resources, or safety finalizers to force recovery.
+
+The supported recovery flow assigns holder transfer to the operator's
+resourceVersion-guarded reconciler. The agent service account still has the
+Lease `update` verb for ordinary same-registration renewals; Kubernetes RBAC
+cannot limit that permission to selected Lease fields. The Bridge refuses to
+renew or change a foreign holder, but a compromised agent process could call
+the Kubernetes API directly. This implementation does not claim an independent
+admission boundary against that threat. Disruptive maintenance remains blocked
+by the foreign holder in the supported agent flow until signed local recovery
+has completed; hardening Lease writes against a compromised agent remains a
+release qualification blocker.

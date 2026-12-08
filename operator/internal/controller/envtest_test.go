@@ -328,7 +328,7 @@ func TestEnvtestRestartPreservesCancelAndRecoveryFence(t *testing.T) {
 	var evictor envtestUnexpectedEvictor
 	newReconciler := func() *Reconciler {
 		checker := &safety.Checker{Reader: c, Storage: safety.StatelessStorage{Reader: c}, Quorum: safety.WorkerOnlyQuorum{}, API: &testHealth{}, Now: func() time.Time { return now }}
-		return &Reconciler{Client: c, Reader: c, Checker: checker, Evictor: &evictor, Keys: map[string]ed25519.PublicKey{protocol.KeyID(publicKey): publicKey}, ClusterID: testCluster, Now: func() time.Time { return now }}
+		return &Reconciler{Client: c, Reader: c, Checker: checker, Evictor: &evictor, Keys: map[string]ed25519.PublicKey{protocol.KeyID(publicKey): publicKey}, ClusterID: testCluster, LeaseProtection: testLeaseProtection{}, Now: func() time.Time { return now }}
 	}
 	reconcileAfterRestart := func() operations.NodeMaintenance {
 		t.Helper()

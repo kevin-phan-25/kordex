@@ -121,7 +121,7 @@ func (r *Reconciler) reconcileK3s(ctx context.Context, m *operations.NodeMainten
 	if m.Status.Phase == "Pending" || m.Status.Phase == "Blocked" && m.Status.ResumePhase == "Pending" {
 		return retry, r.transition(ctx, m, "Validating", "K3sAuthorizationValidated")
 	}
-	if !r.connected(ctx, m.Namespace) {
+	if !r.connectedForPermit(ctx, m.Namespace, permit) {
 		if m.Status.K3sUpgradeCheckpoint != nil && m.Status.K3sUpgradeCheckpoint.MutationMayHaveStarted {
 			// Local SUC observation and safe host recovery continue without hub
 			// connectivity. No new native action is issued while disconnected.
@@ -479,7 +479,7 @@ func (r *Reconciler) authorizeK3sEvictionBoundary(ctx context.Context, m *operat
 	} else if !ready.Allowed {
 		return nil, fmt.Errorf("K3s eviction target is not healthy: %s", ready.Reason)
 	}
-	if !r.connected(ctx, m.Namespace) || !permit.Fresh(r.now()) {
+	if !r.connectedForPermit(ctx, m.Namespace, permit) || !permit.Fresh(r.now()) {
 		return nil, errors.New("K3s eviction requires a connected hub and fresh authorization")
 	}
 	return &live, nil

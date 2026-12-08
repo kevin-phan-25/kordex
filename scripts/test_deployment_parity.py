@@ -297,15 +297,19 @@ class DeploymentParityTests(unittest.TestCase):
         ])
         operator = run([
             cls.helm, "template", "kordex-operator", "deployments/helm/kordex-operator",
+            "--kube-version", "1.30.0",
             "--namespace", "kordex-system",
             "--set", f"clusterID={CLUSTER_ID}",
             "--set", "hubPublicKeysConfigMap=kordex-hub-trust",
+            "--set-string", "registrationRecoveryAdmission.caBundle=TEST_CA_PEM",
         ])
         operator_otel = run([
             cls.helm, "template", "kordex-operator", "deployments/helm/kordex-operator",
+            "--kube-version", "1.30.0",
             "--namespace", "kordex-system",
             "--set", f"clusterID={CLUSTER_ID}",
             "--set", "hubPublicKeysConfigMap=kordex-hub-trust",
+            "--set-string", "registrationRecoveryAdmission.caBundle=TEST_CA_PEM",
             "--set", "telemetry.otlpEndpoint=https://otel.example:4318/v1/traces",
         ])
         cp_objects = documents(cp)
@@ -464,9 +468,11 @@ class DeploymentParityTests(unittest.TestCase):
 
         rejected = subprocess.run([
             self.helm, "template", "kordex-operator", "deployments/helm/kordex-operator",
+            "--kube-version", "1.30.0",
             "--namespace", "kordex-system",
             "--set", f"clusterID={CLUSTER_ID}",
             "--set", "hubPublicKeysConfigMap=kordex-hub-trust",
+            "--set-string", "registrationRecoveryAdmission.caBundle=TEST_CA_PEM",
             "--set", "telemetry.otlpEndpoint=https://user:secret@otel.example:4318/v1/traces",
         ], cwd=ROOT, capture_output=True, text=True)
         self.assertNotEqual(rejected.returncode, 0, "operator OTLP endpoint credentials must be rejected by chart schema")

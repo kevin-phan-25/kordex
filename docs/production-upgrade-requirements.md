@@ -2131,3 +2131,42 @@ ineligible instead of presenting an empty list as current. This work does not
 implement an agent-directed refresh command. Dashboard typecheck, lint, 74
 tests, production build, and `git diff --check` passed on the updated source.
 Authenticated runtime verification awaits PR integration and deployment.
+
+## Registration identity recovery implementation — 2026-12-08 (partial UPG-04/UPG-05/UPG-14/UPG-18)
+
+Community PR #47 was merged through the protected workflow at `16e96b01e958e149bc6458f0c729c4ca31785e2b`. The working-tree recovery increment adds an auditable two-person registration transfer: authenticated new-registration evidence, optional proof from the prior registration key, explicit independent-evidence mode, organization operator initiation, distinct approver authorization, short-lived management signature, exact cluster UID and Lease resourceVersion binding, monotonic fencing generation, hub-side operation/reservation/campaign reconciliation, and local operator rechecks of durable operation acknowledgements, finalizers, reservation state, and Lease expiry when the old identity is unavailable. The local operator performs a resourceVersion-guarded transfer; the agent bridge leaves a foreign Lease untouched. Maintenance permits now carry fencing generation and the operator checks it at disruptive authorization boundaries. Duplicate evidence, identity/generation mismatch, active operations, lost acknowledgements, retained reservations, and interrupted transfer are covered by regression tests.
+
+Focused source checks passed for protocol and agent packages, control-plane HTTP API, operator controller/execution packages, OpenAPI validation (74 operations), Helm agent/operator rendering, Kustomize base and self-managed overlay rendering, and `git diff --check`. Race-enabled protocol/agent operation and operator controller tests also passed. A disposable PostgreSQL 17 integration run passed migration 023, evidence deduplication, concurrent recovery initiation, same-person approval rejection, distinct-person approval, signed authorization, applied-generation persistence, and duplicate cluster registration. These are source and disposable-database results, not candidate or cluster qualification.
+
+Live identity transfer, post-transfer signed ValidateOnly, approved DrainAndVerify, and active-operation interruption on RC8 have not run. Replacement candidate build was intentionally deferred. The existing agent service account retains Lease `update` for ordinary same-registration renewal, and RBAC cannot restrict that permission to selected fields. The supported bridge path refuses a foreign holder, but a compromised agent can call the Kubernetes API directly; an independent admission guard for holder changes is not implemented. This is a release-blocking security limitation for live recovery qualification. No GCP resource was started, no prior evidence was changed, and no Community qualification gate is marked complete by this source increment.
+
+Registration Lease API admission boundary — 2026-12-08 (partial UPG-04/UPG-05/UPG-14/UPG-18):
+the registration-recovery increment now adds a fail-closed Kubernetes
+ValidatingWebhookConfiguration for only the `kordex-hub-connection` Lease in
+the configured operator namespace. Authenticated Kubernetes ServiceAccount
+identity controls the decision: the agent can change only same-holder renewal
+fields, while the operator can initialize an unowned Lease or transfer a foreign
+holder only after signed recovery authorization and live local checks pass.
+Create is restricted to an unowned Lease, delete is denied, and API-server
+`matchConditions` require Kubernetes 1.30 or newer. Missing configuration,
+certificate mismatch, endpoint outage, or webhook failure blocks maintenance;
+the local operator rechecks protection at the disruptive authorization
+boundary. Helm and Kustomize package the webhook service, TLS mount, RBAC, and
+fail-closed policy. The admission configuration is retained through Helm
+uninstall so removing the operator cannot silently remove the write guard.
+
+Disposable Kubernetes 1.37 API-server tests authenticated agent and operator
+ServiceAccount tokens through TokenRequest/TokenReview and exercised actual
+admission for renewal, holder and security-metadata edits, patch, delete and
+recreate, operator impersonation, expiry-only transfer, webhook outage/restart,
+and concurrent signed recovery. Only one competing authorized update succeeded;
+unrelated Leases were unaffected. Operator, controller and agent focused Go
+tests passed; 18 Helm/Kustomize/network-policy packaging tests, Kured Helm
+checks, Helm lint and `git diff --check` passed. These results verify source
+behavior and rendered packaging, not a production cluster, installed operator
+upgrade/rollback, offline customer install, or live RC8 recovery. Kubernetes
+versions below 1.30 do not support this capability and are rejected by the
+operator chart; Kustomize installations must provide the required admission
+API and TLS CA before applying the component. PR #48 remains subject to its
+protected checks and review. RC8 is unchanged, no replacement candidate or GCP
+deployment was created, and Community release readiness remains open.

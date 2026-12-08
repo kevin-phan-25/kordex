@@ -59,10 +59,12 @@ grep -Fq "digest: $support_digest" "$OUT/kordex-trust-state-images.yaml"
 grep -Fq 'name: cluster-registry' "$OUT/kordex-trust-state-images.yaml"
 if command -v helm >/dev/null 2>&1; then
   helm template offline-check "$ROOT/deployments/helm/kordex-operator" \
+    --kube-version 1.30.0 \
     --namespace kordex-system \
     -f "$OUT/kordex-operator-images.yaml" \
     --set clusterID=733ff86d-5dd0-4ad9-8476-0910f9eac046 \
     --set hubPublicKeysConfigMap=kordex-hub-trust \
+    --set-string registrationRecoveryAdmission.caBundle=TEST_CA_PEM \
     --set upgrade.enabled=true \
     > "$TMP/operator-rendered.yaml"
   grep -Fq 'name: cluster-registry' "$TMP/operator-rendered.yaml"

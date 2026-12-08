@@ -54,6 +54,12 @@ k3sAdmission:
   # Restrict webhook Service ingress to the Kubernetes API server's source
   # range/identity. The exact peers are cluster-network specific.
   ingressPeers: []
+registrationRecoveryAdmission:
+  # Required API-server boundary for the shared connection Lease. Do not disable.
+  enabled: true
+  agentServiceAccount: kordex-agent
+  tlsSecretName: kordex-operator-admission
+  caBundle: ""
 k3sExecutor:
   enabled: false
 etcd:

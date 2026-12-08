@@ -1,22 +1,4 @@
 {{- if .Values.k3sAdmission.enabled }}
-apiVersion: v1
-kind: Service
-metadata:
-  name: {{ include "kordex-operator.name" . }}-admission
-  labels:
-    app.kubernetes.io/name: kordex-operator
-    app.kubernetes.io/instance: {{ .Release.Name }}
-spec:
-  type: ClusterIP
-  selector:
-    app.kubernetes.io/name: kordex-operator
-    app.kubernetes.io/instance: {{ .Release.Name }}
-  ports:
-    - name: https
-      port: 443
-      targetPort: admission
-      protocol: TCP
----
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingWebhookConfiguration
 metadata:
@@ -88,21 +70,4 @@ webhooks:
         operations: ["CREATE", "UPDATE"]
         resources: ["pods", "pods/ephemeralcontainers"]
         scope: Namespaced
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: {{ include "kordex-operator.name" . }}-admission-ingress
-spec:
-  podSelector:
-    matchLabels:
-      app.kubernetes.io/name: kordex-operator
-      app.kubernetes.io/instance: {{ .Release.Name }}
-  policyTypes: [Ingress]
-  ingress:
-    - from:
-{{ toYaml .Values.k3sAdmission.ingressPeers | indent 8 }}
-      ports:
-        - protocol: TCP
-          port: 9443
 {{- end }}

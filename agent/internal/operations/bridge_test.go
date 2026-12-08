@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -131,8 +132,13 @@ func TestDurableDeliveryAcknowledgementAndDisconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	dynamic := dynamicfake.NewSimpleDynamicClient(scheme)
-	empty := ""
-	kube := kubefake.NewClientset(&coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: protocol.ConnectionLease, Namespace: "ops"}, Spec: coordinationv1.LeaseSpec{HolderIdentity: &empty}})
+	initializedHolder := cluster
+	initializedDuration := int32(protocol.ConnectionTTL.Seconds())
+	initializedRenewal := metav1.NewMicroTime(time.Now().UTC())
+	kube := kubefake.NewClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}},
+		&coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: protocol.ConnectionLease, Namespace: "ops", Annotations: map[string]string{protocol.RegistrationClusterUIDAnnotation: "cluster-uid", protocol.RegistrationFencingGenerationAnnotation: "0"}}, Spec: coordinationv1.LeaseSpec{HolderIdentity: &initializedHolder, LeaseDurationSeconds: &initializedDuration, RenewTime: &initializedRenewal}},
+	)
 	bridge := Bridge{Remote: client, Dynamic: dynamic, Kubernetes: kube, Namespace: "ops"}
 	if err = bridge.Sync(ctx, agentPrivate); err != nil {
 		t.Fatal(err)
@@ -253,20 +259,26 @@ func TestConnectionLeaseReconnectRequiresSameClusterIdentity(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name       string
-		holder     string
-		wantErr    bool
-		wantHolder string
+		name          string
+		holder        string
+		wantErr       bool
+		wantHolder    string
+		expectNoRenew bool
 	}{
-		{name: "empty lease reconnects", holder: "", wantHolder: cluster},
+		{name: "empty lease waits for operator initialization", holder: "", wantErr: true, wantHolder: "", expectNoRenew: true},
 		{name: "same cluster reconnects after expiry", holder: cluster, wantHolder: cluster},
-		{name: "expired foreign identity remains fenced", holder: otherCluster, wantErr: true, wantHolder: otherCluster},
+		{name: "expired foreign identity remains fenced", holder: otherCluster, wantErr: true, wantHolder: otherCluster, expectNoRenew: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			expired := metav1.NewMicroTime(now.Add(-time.Hour))
 			duration := int32(protocol.ConnectionTTL.Seconds())
-			kube := kubefake.NewClientset(&coordinationv1.Lease{
-				ObjectMeta: metav1.ObjectMeta{Name: protocol.ConnectionLease, Namespace: "ops"},
+			annotations := map[string]string{}
+			if tc.holder != "" {
+				annotations[protocol.RegistrationClusterUIDAnnotation] = "cluster-uid"
+				annotations[protocol.RegistrationFencingGenerationAnnotation] = "0"
+			}
+			kube := kubefake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}}, &coordinationv1.Lease{
+				ObjectMeta: metav1.ObjectMeta{Name: protocol.ConnectionLease, Namespace: "ops", Annotations: annotations},
 				Spec:       coordinationv1.LeaseSpec{HolderIdentity: &tc.holder, LeaseDurationSeconds: &duration, RenewTime: &expired},
 			})
 			dynamic := dynamicfake.NewSimpleDynamicClient(scheme)
@@ -285,7 +297,7 @@ func TestConnectionLeaseReconnectRequiresSameClusterIdentity(t *testing.T) {
 			if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != tc.wantHolder {
 				t.Fatalf("lease holder = %v, want %q", lease.Spec.HolderIdentity, tc.wantHolder)
 			}
-			if tc.wantErr && !lease.Spec.RenewTime.Equal(&expired) {
+			if tc.expectNoRenew && !lease.Spec.RenewTime.Equal(&expired) {
 				t.Fatalf("foreign lease was renewed while rejecting it: got %v, want %v", lease.Spec.RenewTime, &expired)
 			}
 			if !tc.wantErr && !lease.Spec.RenewTime.Equal(&metav1.MicroTime{Time: now}) {
@@ -302,8 +314,108 @@ func TestConnectionLeaseReconnectRequiresSameClusterIdentity(t *testing.T) {
 	}
 	syncCallsMu.Lock()
 	defer syncCallsMu.Unlock()
-	if syncCalls != 2 {
-		t.Fatalf("hub sync calls = %d, want 2 (foreign identity must fail preflight)", syncCalls)
+	if syncCalls != 1 {
+		t.Fatalf("hub sync calls = %d, want 1 (empty or foreign Lease must fail before sync)", syncCalls)
+	}
+}
+
+func TestExpiredForeignLeaseRequiresSignedRecoveryAndLocalOperatorCAS(t *testing.T) {
+	cluster := "11111111-1111-4111-8111-111111111111"
+	oldCluster := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	recoveryID := "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	now := time.Now().UTC()
+	var evidence protocol.RegistrationRecoveryEvidence
+	var signedAuthorization protocol.SignedRegistrationRecoveryAuthorization
+	var evidencePosts, authorizationReads int
+	hubPublic, hubPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/agent/registration-recovery/authorization":
+			authorizationReads++
+			if evidence.NewClusterID == "" {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":"not_found"}`))
+				return
+			}
+			if signedAuthorization.Authorization == "" {
+				a := protocol.RegistrationRecoveryAuthorization{RecoveryID: recoveryID, OldClusterID: evidence.OldClusterID, NewClusterID: evidence.NewClusterID, ClusterUID: evidence.ClusterUID, ExpectedLeaseVersion: evidence.LeaseResourceVersion, ExpectedFencingGeneration: evidence.FencingGeneration, NewFencingGeneration: evidence.FencingGeneration + 1, OperationDigest: evidence.OperationDigest, Initiator: "oidc:operator", Approver: "oidc:approver", Mode: protocol.RecoveryModeIndependent, IssuedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Minute)}
+				var signErr error
+				signedAuthorization, signErr = protocol.SignRegistrationRecovery(a, hubPrivate)
+				if signErr != nil {
+					t.Error(signErr)
+					return
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"authorization": signedAuthorization, "evidence": evidence})
+		case "/v1/agent/registration-recovery/evidence":
+			evidencePosts++
+			if decodeErr := json.NewDecoder(r.Body).Decode(&evidence); decodeErr != nil {
+				t.Error(decodeErr)
+				return
+			}
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"status":"evidence_recorded"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	remoteClient, err := remote.New(server.URL, cluster, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteClient.HTTP = server.Client()
+	_, agentPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheme := runtime.NewScheme()
+	if err = operations.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	renewed := metav1.NewMicroTime(now.Add(-time.Hour))
+	duration := int32(protocol.ConnectionTTL.Seconds())
+	holder := oldCluster
+	empty := ""
+	kube := kubefake.NewClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}},
+		&coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: protocol.ConnectionLease, Namespace: "ops", ResourceVersion: "13"}, Spec: coordinationv1.LeaseSpec{HolderIdentity: &holder, LeaseDurationSeconds: &duration, RenewTime: &renewed}},
+		&coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: protocol.SlotLease, Namespace: protocol.SlotNamespace}, Spec: coordinationv1.LeaseSpec{HolderIdentity: &empty}},
+	)
+	dynamic := dynamicfake.NewSimpleDynamicClient(scheme)
+	bridge := Bridge{Remote: remoteClient, Dynamic: dynamic, Kubernetes: kube, Namespace: "ops"}
+	if err = bridge.Sync(context.Background(), agentPrivate); !errors.Is(err, ErrRegistrationRecoveryPending) {
+		t.Fatalf("foreign Lease sync error = %v, want pending recovery", err)
+	}
+	lease, err := kube.CoordinationV1().Leases("ops").Get(context.Background(), protocol.ConnectionLease, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != oldCluster {
+		t.Fatalf("agent transferred foreign Lease without operator approval: %v", lease.Spec.HolderIdentity)
+	}
+	resource := dynamic.Resource(RecoveryResource).Namespace("ops")
+	recoveries, err := resource.List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recoveries.Items) != 1 {
+		t.Fatalf("local recovery authorizations=%d, want one", len(recoveries.Items))
+	}
+	if authorizationReads < 2 || evidencePosts != 1 || len(hubPublic) != ed25519.PublicKeySize {
+		t.Fatalf("recovery exchange counts: authorization reads=%d evidence posts=%d", authorizationReads, evidencePosts)
+	}
+	// A duplicate sync is idempotent: it reuses the exact authorization, and
+	// still leaves Lease ownership to the local operator's resource-version CAS.
+	if err = bridge.Sync(context.Background(), agentPrivate); !errors.Is(err, ErrRegistrationRecoveryPending) {
+		t.Fatalf("duplicate recovery delivery error = %v, want pending", err)
+	}
+	recoveries, err = resource.List(context.Background(), metav1.ListOptions{})
+	if err != nil || len(recoveries.Items) != 1 || evidencePosts != 1 {
+		t.Fatalf("duplicate delivery was not idempotent: records=%d evidencePosts=%d err=%v", len(recoveries.Items), evidencePosts, err)
 	}
 }
 
@@ -315,8 +427,8 @@ func TestConnectionLeaseChangeDuringSyncBlocksDeliveryBeforeLocalMutation(t *tes
 	holder := cluster
 	duration := int32(protocol.ConnectionTTL.Seconds())
 	renewed := metav1.NewMicroTime(now.Add(-time.Minute))
-	kube := kubefake.NewClientset(&coordinationv1.Lease{
-		ObjectMeta: metav1.ObjectMeta{Name: protocol.ConnectionLease, Namespace: "ops"},
+	kube := kubefake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}}, &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{Name: protocol.ConnectionLease, Namespace: "ops", Annotations: map[string]string{protocol.RegistrationClusterUIDAnnotation: "cluster-uid", protocol.RegistrationFencingGenerationAnnotation: "0"}},
 		Spec:       coordinationv1.LeaseSpec{HolderIdentity: &holder, LeaseDurationSeconds: &duration, RenewTime: &renewed},
 	})
 	_, hubPrivate, err := ed25519.GenerateKey(rand.Reader)
