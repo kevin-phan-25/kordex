@@ -9,14 +9,15 @@ import time
 import urllib.error
 import urllib.request
 
-from smoke_diagnostics import sanitized_tail
+from smoke_diagnostics import allocate_loopback_address, sanitized_tail
 
 binary = os.environ['KORDEX_BINARY']
+listen_address = allocate_loopback_address()
 env = dict(os.environ, DATABASE_URL=os.environ['KORDEX_TEST_DATABASE_URL'],
            KORDEX_ADMIN_TOKEN=secrets.token_hex(32), KORDEX_LOCAL_DEVELOPMENT='true',
-           KORDEX_LISTEN_ADDRESS='127.0.0.1:58080',
+           KORDEX_LISTEN_ADDRESS=listen_address,
            KORDEX_METRICS_LISTEN_ADDRESS='127.0.0.1:0')
-base = 'http://127.0.0.1:58080'
+base = 'http://' + listen_address
 
 def call(method, path, body=None, auth=True):
     headers = {'Content-Type': 'application/json'}
