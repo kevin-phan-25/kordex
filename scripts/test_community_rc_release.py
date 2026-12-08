@@ -115,12 +115,14 @@ class CommunityReleaseContractTests(unittest.TestCase):
         release.validate_release("v0.7.0-rc.10", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.10"])
         release.validate_release("v0.7.0-rc.11", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.11"])
         release.validate_release("v0.7.0-rc.12", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.12"])
+        release.validate_release("v0.7.0-rc.13", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.13"])
         for tag, sha in (("v0.7.0", release.SOURCE_COMMIT),
                          ("v0.7.0-rc.8", release.SOURCE_COMMIT),
                          ("v0.7.0-rc.9", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.8"]),
                          ("v0.7.0-rc.10", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.9"]),
                          ("v0.7.0-rc.11", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.10"]),
                          ("v0.7.0-rc.12", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.11"]),
+                         ("v0.7.0-rc.13", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.12"]),
                          ("v0.7.0-rc.1", "cc131ab1b7a368457a3f328ba9675e29842e9722"),
                          (release.RELEASE_TAG, "0" * 40)):
             with self.subTest(tag=tag, sha=sha), self.assertRaises(release.ReleaseError):
@@ -580,8 +582,8 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
     def test_release_commit_component_set_arch_and_no_m3_images(self) -> None:
         workflow_text = WORKFLOW_PATH.read_text()
         release_job = self.workflow["jobs"]["validate-community-images"]
-        self.assertEqual(release.RELEASE_TAG, "v0.7.0-rc.12")
-        self.assertEqual(release.SOURCE_COMMIT, "93f7c680aef6314af833ae56d3af953cf4ea7d78")
+        self.assertEqual(release.RELEASE_TAG, "v0.7.0-rc.13")
+        self.assertEqual(release.SOURCE_COMMIT, "8be292187529b7c7f9c3e16d807e12cc71a26619")
         self.assertNotIn("6595b4a30773d18c3f689497d2b9f393d7dd8ad7", workflow_text)
         self.assertIn("inputs.release_tag == 'v0.7.0-rc.8'", workflow_text)
         self.assertNotIn("v0.7.0-rc.9", workflow_text)
