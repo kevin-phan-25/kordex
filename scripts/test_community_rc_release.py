@@ -414,6 +414,10 @@ class CommunityReleaseContractTests(unittest.TestCase):
                     "hub/overlays/self-hosted-production/kustomization.yaml").read())
                 migration = yaml.safe_load(archive.extractfile(
                     "hub/overlays/self-hosted-migration/kustomization.yaml").read())
+                private_ca = yaml.safe_load(archive.extractfile(
+                    "hub/overlays/self-hosted-private-ca/kustomization.yaml").read())
+                migration_private_ca = yaml.safe_load(archive.extractfile(
+                    "hub/overlays/self-hosted-migration-private-ca/kustomization.yaml").read())
             hub_images = {item["name"].rsplit("/", 1)[-1]: item for item in production["images"]}
             for name in ("control-plane", "dashboard"):
                 self.assertEqual(hub_images[name]["newName"], evidence_by_component[name]["image"])
@@ -421,6 +425,10 @@ class CommunityReleaseContractTests(unittest.TestCase):
                 self.assertNotIn("newTag", hub_images[name])
             self.assertEqual(migration["images"][0]["newName"], evidence_by_component["control-plane"]["image"])
             self.assertEqual(migration["images"][0]["digest"], evidence_by_component["control-plane"]["digest"])
+            self.assertEqual(private_ca["resources"], ["../self-hosted-production"])
+            self.assertEqual(private_ca["components"], ["../../components/private-ca"])
+            self.assertEqual(migration_private_ca["resources"], ["../self-hosted-migration"])
+            self.assertEqual(migration_private_ca["components"], ["../../components/private-ca"])
             sums = (output / "SHA256SUMS").read_text().splitlines()
             self.assertTrue(any(row.endswith("release-manifest.json") for row in sums))
             self.assertTrue((output / "INSTALLATION.md").is_file())
@@ -498,7 +506,7 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
     def test_release_commit_component_set_arch_and_no_m3_images(self) -> None:
         workflow_text = WORKFLOW_PATH.read_text()
         release_job = self.workflow["jobs"]["validate-community-images"]
-        self.assertEqual(release.SOURCE_COMMIT, "a3c4d9c72a31183541b9247152ab8c76d2097993")
+        self.assertEqual(release.SOURCE_COMMIT, "4b2b658c1273e856dfea23f26a6bcc7fe11e9ee3")
         self.assertNotIn("6595b4a30773d18c3f689497d2b9f393d7dd8ad7", workflow_text)
         self.assertEqual(release_job["strategy"]["matrix"]["component"],
                          ["control-plane", "dashboard", "agent", "agent-relay", "operator"])
