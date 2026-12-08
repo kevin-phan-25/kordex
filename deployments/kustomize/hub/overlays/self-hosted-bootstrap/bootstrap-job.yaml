@@ -1,0 +1,72 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kordex-first-organization
+  namespace: kordex-management
+  labels:
+    app.kubernetes.io/name: kordex
+    app.kubernetes.io/component: bootstrap
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 300
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kordex
+        app.kubernetes.io/component: bootstrap
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      imagePullSecrets:
+        - name: kordex-registry
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: bootstrap
+          image: registry.example.invalid/platform/kordex/control-plane
+          imagePullPolicy: IfNotPresent
+          command: ["/kordex"]
+          args:
+            - "-bootstrap-first-organization"
+            - "-confirm-empty-database"
+            - "-bootstrap-organization-name=$(KORDEX_BOOTSTRAP_ORGANIZATION_NAME)"
+            - "-bootstrap-admin-subject=$(KORDEX_BOOTSTRAP_ADMIN_SUBJECT)"
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: kordex-hub-credentials
+                  key: databaseURL
+            - name: KORDEX_BOOTSTRAP_ORGANIZATION_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: kordex-first-organization
+                  key: organization-name
+            - name: KORDEX_BOOTSTRAP_ADMIN_SUBJECT
+              valueFrom:
+                secretKeyRef:
+                  name: kordex-first-organization
+                  key: admin-subject
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: management-ca
+              mountPath: /var/run/kordex/ca
+              readOnly: true
+      volumes:
+        - name: management-ca
+          secret:
+            secretName: kordex-management-ca
+            optional: true
+            items:
+              - key: ca.crt
+                path: ca.crt

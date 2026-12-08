@@ -91,7 +91,8 @@ directory. Do not commit secret values.
    image pull Secret (`kordex-registry` by default) in `kordex-management`.
    Configure trust for the private registry CA on every Kubernetes node.
    If the registry is unauthenticated, remove the `imagePullSecrets` entries
-   from the three hub Deployments and migration Job in the deployment copy.
+   from the three hub Deployments, migration Job, and one-time bootstrap Job in
+   the deployment copy.
 6. Provision a site-managed Ingress or Gateway with trusted HTTPS certificates
    for the dashboard and the API endpoint reachable by enrolled agents. Route
    browser requests to the dashboard and agent HTTPS requests to the API host.
@@ -116,6 +117,84 @@ The manifests intentionally contain no Kubernetes Secret payloads. Do not
 replace this with committed base64 data. Use the organization's secret
 operator, external secret integration, or a controlled pre-install process.
 
+## Generate signing keys
+
+The verified Community installer bundle includes tools/kordex-keygen for
+Linux/amd64. It creates the Ed25519 seed format expected by the API and the
+matching public operator trust bundle. Generate separate pairs for
+maintenance authorization and audit exports:
+
+    umask 077
+    mkdir -p site-secrets
+    ./tools/kordex-keygen --private-file site-secrets/maintenance.seed --public-file site-secrets/keys.json
+    ./tools/kordex-keygen --private-file site-secrets/audit.seed --public-file site-secrets/audit-keys.json
+
+Store both private seed files in the site's secret manager. The
+kordex-hub-credentials Secret must provide maintenanceSigningKey and
+auditSigningKey from those files, in addition to the runtime databaseURL.
+Distribute only keys.json to the managed-cluster operator. The utility refuses
+to overwrite existing key files; back up private keys before replacing them.
+
+## Bootstrap the first organization administrator
+
+The first administrator must be provisioned before exposing the OIDC-backed
+dashboard. Create the user's account in the configured identity provider and
+obtain its exact OIDC sub value from the provider's administrative interface.
+Do not use an email address unless it is the actual sub.
+
+After the migration Job has completed and runtime database grants are in place,
+create the short-lived bootstrap input Secret using the site's secret manager.
+It contains only the organization name and the exact OIDC subject; it is not an
+API credential. For a manually managed disposable installation, the equivalent
+commands are:
+
+    set -eu
+    umask 077
+    bootstrap_input_dir=$(mktemp -d)
+    bootstrap_secret_created=0
+    cleanup_bootstrap_inputs() {
+      if [ "$bootstrap_secret_created" -eq 1 ]; then
+        kubectl delete secret -n kordex-management kordex-first-organization --ignore-not-found >/dev/null 2>&1 || true
+      fi
+      rm -rf "$bootstrap_input_dir"
+      unset KORDEX_INITIAL_ORGANIZATION_NAME KORDEX_INITIAL_ADMIN_SUBJECT
+    }
+    trap cleanup_bootstrap_inputs EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    read -r -p "Initial organization name: " KORDEX_INITIAL_ORGANIZATION_NAME
+    read -r -p "Exact OIDC subject for the first administrator: " KORDEX_INITIAL_ADMIN_SUBJECT
+    printf '%s' "$KORDEX_INITIAL_ORGANIZATION_NAME" > "$bootstrap_input_dir/organization-name"
+    printf '%s' "$KORDEX_INITIAL_ADMIN_SUBJECT" > "$bootstrap_input_dir/admin-subject"
+    kubectl create secret generic kordex-first-organization -n kordex-management --from-file=organization-name="$bootstrap_input_dir/organization-name" --from-file=admin-subject="$bootstrap_input_dir/admin-subject"
+    bootstrap_secret_created=1
+    unset KORDEX_INITIAL_ORGANIZATION_NAME KORDEX_INITIAL_ADMIN_SUBJECT
+    kubectl apply -k hub/overlays/self-hosted-bootstrap
+    kubectl wait -n kordex-management --for=condition=complete job/kordex-first-organization --timeout=5m
+    kubectl logs -n kordex-management job/kordex-first-organization
+    kubectl delete secret -n kordex-management kordex-first-organization
+    bootstrap_secret_created=0
+    kubectl delete job -n kordex-management kordex-first-organization
+    rm -rf "$bootstrap_input_dir"
+    trap - EXIT HUP INT TERM
+
+The Job runs the digest-pinned control-plane image as a one-shot offline
+provisioner. It has no Service, ingress, or service-account token. It uses the
+runtime database URL, creates the organization and first administrator
+membership atomically, and records both changes in the organization's audit
+chain. The initial subject receives the administrator role. The command fails
+without changes if any organization already exists; normal OIDC administrator
+workflows manage later memberships. Delete the input Secret and completed Job
+after verifying success. Do not expose the development bootstrap bearer on an
+OIDC listener.
+
+The bootstrap overlay's NetworkPolicy permits only cluster DNS and PostgreSQL
+egress. For an in-cluster PostgreSQL service, label its namespace and pods with
+`kordex.io/egress-role=postgres`, matching the policy selector. Review the
+policy for an external database or nonstandard port before applying it; the job
+fails closed when the database endpoint is not allowed.
+
 ## Install and upgrade
 
 Run the following commands from the root of the configured Kustomize tree. For
@@ -129,6 +208,10 @@ schema:
 kubectl apply -f ./hub/overlays/self-hosted-migration/namespace.yaml
 kubectl apply -k ./hub/overlays/self-hosted-migration
 kubectl wait -n kordex-management --for=condition=complete job/kordex-migrate --timeout=10m
+# Create the one-time kordex-first-organization Secret as described above.
+kubectl apply -k ./hub/overlays/self-hosted-bootstrap
+kubectl wait -n kordex-management --for=condition=complete job/kordex-first-organization --timeout=5m
+kubectl delete secret -n kordex-management kordex-first-organization
 kubectl apply -k ./hub/overlays/self-hosted
 kubectl rollout status -n kordex-management deployment/kordex-api --timeout=5m
 kubectl rollout status -n kordex-management deployment/kordex-scheduler --timeout=5m

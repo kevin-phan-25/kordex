@@ -47,9 +47,13 @@ global bootstrap credential even if constructor options request both modes.
 An OIDC issuer combined with `KORDEX_LOCAL_DEVELOPMENT=true` fails startup.
 Production deployments must use OIDC and verified database TLS. Isolated local
 Compose bootstrap without OIDC remains available; its shared global token is
-not a production organization role. Bootstrap organizations/memberships before
-switching the service to OIDC; a token configured alongside OIDC cannot serve
-as an administrative back door.
+not a production organization role. For a first production installation, run
+the digest-pinned, one-shot installer bootstrap Job before exposing the OIDC
+service. It has no HTTP listener or service-account token, requires an empty
+organization table, and atomically creates the organization and the exact
+OIDC subject's first administrator membership with audit events. The normal
+OIDC API never accepts the global bootstrap credential, so this process does
+not create an administrative back door.
 
 Every verified OIDC bearer token can be revoked for this API with
 `POST /v1/session/revoke`. The API stores only the SHA-256 token digest, the
