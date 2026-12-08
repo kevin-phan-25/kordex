@@ -428,60 +428,7 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
                     else None)
         wait_for(policy_admission_ready)
 
-        # Exercise the management-workload safety check as its own case. Put a
-        # disposable pod in the operator's management namespace on a different
-        # worker from the PDB target, then prove the operation blocks before
-        # cordoning. This keeps the PDB scenario's target eligible to reach the
-        # independent PDB gate below.
-        management_label = 'operations.kordex.local/management-probe=true'
-        k('label', 'node', management_target['name'],
-          'operations.kordex.local/maintenance=stateless', '--overwrite')
-        k('label', 'node', management_target['name'], management_label, '--overwrite')
-        apply({'apiVersion': 'operations.kordex.local/v1alpha1', 'kind': 'MaintenancePolicy',
-            'metadata': {'name': 'management-guard', 'namespace': namespace},
-            'spec': {'allowedActions': ['ValidateOnly', 'DrainAndVerify'],
-                     'nodeSelector': {'matchLabels': {'operations.kordex.local/management-probe': 'true'}},
-                     'recoverySeconds': 10, 'gracePeriodSeconds': 30}})
-        guard_policy = json.loads(k('-n', namespace, 'get', 'maintenancepolicy', 'management-guard', '-o', 'json'))
-        guard_catalog = wait_for(lambda: (catalog if (catalog := call('GET', policies_path)).get('fresh') is True
-            and any(item.get('policy', {}).get('name') == 'management-guard'
-                    and item.get('policy', {}).get('uid') == guard_policy['metadata']['uid']
-                    and not item.get('suspended', True) for item in catalog.get('items', [])) else None))
-        assert guard_catalog is not None
-        management_pod = {
-            'apiVersion': 'v1', 'kind': 'Pod',
-            'metadata': {'name': 'management-protection-probe', 'namespace': namespace},
-            'spec': {'nodeName': management_target['name'], 'automountServiceAccountToken': False,
-                     'containers': [{'name': 'probe', 'image': 'registry.k8s.io/pause:3.10.1',
-                                     'resources': {'requests': {'cpu': '1m', 'memory': '4Mi'}}}]},
-        }
-        apply(management_pod)
-        wait_for(lambda: (pod if (pod := json.loads(k('-n', namespace, 'get', 'pod',
-            'management-protection-probe', '-o', 'json'))).get('status', {}).get('phase') == 'Running' else None))
-        guarded_node_labels = json.loads(
-            k('get', 'node', management_target['name'], '-o', 'json')
-        ).get('metadata', {}).get('labels', {})
-        assert guarded_node_labels.get('operations.kordex.local/maintenance') == 'stateless', \
-            'management-protection probe lost the node opt-in required to reach management safety'
         operations_path = prefix+'/clusters/'+cluster_id+'/operations'
-        guard_request = {'operationId': str(uuid.uuid4()), 'nodeName': management_target['name'],
-                         'nodeUid': management_target['uid'], 'action': 'DrainAndVerify',
-                         'policy': {'name': guard_policy['metadata']['name'],
-                                    'uid': guard_policy['metadata']['uid'],
-                                    'generation': guard_policy['metadata']['generation']}}
-        call('POST', operations_path, guard_request)
-        def observed_guard():
-            return next((op for op in call('GET', operations_path)['items']
-                         if op['id'] == guard_request['operationId']), None)
-        management_block = wait_for(lambda: (op if (op := observed_guard())
-            and op['phase'] == 'Blocked' else None))
-        assert management_block['status']['reason'] == 'ManagementWorkloadOnTarget', management_block['status']
-        guarded_node = json.loads(k('get', 'node', management_target['name'], '-o', 'json'))
-        assert not guarded_node['spec'].get('unschedulable', False), 'management-workload block cordoned the node'
-        k('-n', namespace, 'delete', 'pod', 'management-protection-probe', '--wait=true')
-        k('-n', namespace, 'delete', 'maintenancepolicy', 'management-guard', '--wait=true')
-        k('label', 'node', management_target['name'], 'operations.kordex.local/maintenance-')
-        k('label', 'node', management_target['name'], 'operations.kordex.local/management-probe-')
 
         labels = {'app': namespace}
         apply({'apiVersion': 'apps/v1', 'kind': 'Deployment', 'metadata': {'name': 'web', 'namespace': workloads},
@@ -612,6 +559,39 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
                'metadata': {'name': name, 'namespace': namespace}, 'spec': original_cr['spec']})
         rejected = wait_for(lambda: (m if (m := json.loads(k('-n', namespace, 'get', 'nodemaintenance', name, '-o', 'json'))).get('status', {}).get('reason')=='DuplicateOperation' else None))
         assert rejected['status']['phase']=='Failed'
+        # Keep the independent management-workload case last. Its durable
+        # operation stays bound to the safe-workers policy until cluster teardown,
+        # so policy/label cleanup cannot invalidate the blocked operation or
+        # interfere with the PDB and campaign cases above.
+        k('label', 'node', management_target['name'],
+          'operations.kordex.local/maintenance=stateless', '--overwrite')
+        wait_for(lambda: next((node for node in call('GET', inventory_path)['items']
+            if node.get('name') == management_target['name']
+            and node.get('labels', {}).get('operations.kordex.local/maintenance') == 'stateless'), None))
+        management_pod = {
+            'apiVersion': 'v1', 'kind': 'Pod',
+            'metadata': {'name': 'management-protection-probe', 'namespace': namespace},
+            'spec': {'nodeName': management_target['name'], 'automountServiceAccountToken': False,
+                     'containers': [{'name': 'probe', 'image': 'registry.k8s.io/pause:3.10.1',
+                                     'resources': {'requests': {'cpu': '1m', 'memory': '4Mi'}}}]},
+        }
+        apply(management_pod)
+        wait_for(lambda: (pod if (pod := json.loads(k('-n', namespace, 'get', 'pod',
+            'management-protection-probe', '-o', 'json'))).get('status', {}).get('phase') == 'Running' else None))
+        management_request = {'operationId': str(uuid.uuid4()), 'nodeName': management_target['name'],
+                              'nodeUid': management_target['uid'], 'action': 'DrainAndVerify',
+                              'policy': {'name': policy['metadata']['name'], 'uid': policy['metadata']['uid'],
+                                         'generation': policy['metadata']['generation']}}
+        call('POST', operations_path, management_request)
+        def observed_management_block():
+            return next((op for op in call('GET', operations_path)['items']
+                         if op['id'] == management_request['operationId']), None)
+        management_block = wait_for(lambda: (op if (op := observed_management_block())
+            and op['phase'] == 'Blocked' else None))
+        assert management_block['status']['reason'] == 'ManagementWorkloadOnTarget', management_block['status']
+        guarded_node = json.loads(k('get', 'node', management_target['name'], '-o', 'json'))
+        assert not guarded_node['spec'].get('unschedulable', False), 'management-workload block cordoned the node'
+        k('-n', namespace, 'delete', 'pod', 'management-protection-probe', '--wait=true')
         print('Maintenance smoke passed: real chart RBAC, API-server Lease admission, PDB block, signed delivery, eviction, operator Pod restart, workload recovery, uncordon, durable replay rejection.')
     except Exception:
         for log in logs:
