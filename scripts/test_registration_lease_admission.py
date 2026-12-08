@@ -39,6 +39,8 @@ class RegistrationLeaseAdmissionPackaging(unittest.TestCase):
         self.assertEqual(webhook_config["metadata"]["annotations"]["helm.sh/resource-policy"], "keep")
         self.assertEqual(len(webhook_config["webhooks"]), 1)
         webhook = webhook_config["webhooks"][0]
+        admission_service = next(obj for obj in objects if obj.get("kind") == "Service" and obj.get("metadata", {}).get("name") == "kordex-operator-admission")
+        self.assertEqual(webhook["clientConfig"]["service"]["name"], admission_service["metadata"]["name"])
         self.assertEqual(webhook["failurePolicy"], "Fail")
         self.assertEqual(webhook["matchPolicy"], "Exact")
         self.assertNotIn("namespaceSelector", webhook)
