@@ -1,4 +1,4 @@
-# Kordex Community v0.7.0-rc.7
+# Kordex Community v0.7.0-rc.8
 
 **Upgrade infrastructure. Not your risk.**
 
@@ -18,6 +18,17 @@ paths described in the installation and capability documentation.
 The candidate manifest binds each component digest to its source and security
 evidence. Artifacts remain private until technical acceptance and the required
 owner approvals are complete.
+
+## RC8 candidate changes
+
+RC8 packages the corrected PostgreSQL runtime-grant procedure. The release
+bundle includes `tools/postgres-runtime-grants.sql`; it preserves required
+runtime access while denying runtime deletion of audit history and audit chain
+heads, and denies writes to security audit and migration history. The hub guide
+now directs installers to this verified script and requires rerunning it after
+each migration. RC7's broad example grant allowed audit-event deletion and is
+superseded by this candidate. These changes require exact-candidate restore and
+runtime-role qualification.
 
 ## RC7 candidate changes
 

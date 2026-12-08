@@ -108,7 +108,7 @@ class CommunityReleaseContractTests(unittest.TestCase):
         self.assertEqual(len(set(release.COMPONENTS)), 5)
 
     def test_exact_semver_rc_tag_and_source_commit(self) -> None:
-        release.validate_release("v0.7.0-rc.7", release.SOURCE_COMMIT)
+        release.validate_release("v0.7.0-rc.8", release.SOURCE_COMMIT)
         for tag, sha in (("v0.7.0", release.SOURCE_COMMIT),
                          ("v0.7.0-rc.1", "cc131ab1b7a368457a3f328ba9675e29842e9722"),
                          (release.RELEASE_TAG, "0" * 40)):
@@ -198,7 +198,7 @@ class CommunityReleaseContractTests(unittest.TestCase):
     def test_cosign_verification_rejects_wrong_identity_and_digest(self) -> None:
         image = release.IMAGE_PREFIX + "agent"
         digest = "sha256:" + "a" * 64
-        expected = "https://github.com/kevin-phan-25/kordex/.github/workflows/community-rc-release.yaml@refs/tags/v0.7.0-rc.7"
+        expected = "https://github.com/kevin-phan-25/kordex/.github/workflows/community-rc-release.yaml@refs/tags/v0.7.0-rc.8"
         valid = [{"critical": {"identity": {"docker-reference": image},
                                "image": {"docker-manifest-digest": digest}},
                   "optional": {"Subject": expected,
@@ -463,7 +463,7 @@ class CommunityReleaseContractTests(unittest.TestCase):
             self.assertIn("--from-file=admin-subject=", installation)
             self.assertNotIn("--from-literal=admin-subject=", installation)
             release_notes = (output / "RELEASE_NOTES.md").read_text()
-            self.assertIn("v0.7.0-rc.7", release_notes)
+            self.assertIn("v0.7.0-rc.8", release_notes)
             self.assertIn("RC7 candidate changes", release_notes)
             self.assertIn("guided cluster onboarding flow as", release_notes)
             self.assertIn("only `get` access to", release_notes)
@@ -480,6 +480,28 @@ class CommunityReleaseContractTests(unittest.TestCase):
                 checked = subprocess.run(["bash", "-n"], input=block, check=False, capture_output=True, text=True)
                 self.assertEqual(checked.returncode, 0, checked.stderr)
             self.assertTrue((output / "docs/kustomize-hub.md").is_file())
+            grant_script = output / "tools/postgres-runtime-grants.sql"
+            self.assertTrue(grant_script.is_file())
+            self.assertEqual(
+                grant_script.read_bytes(),
+                (SOURCE_ROOT / "deployments/local/postgres-runtime-grants.sql").read_bytes(),
+            )
+            hub_guide = (output / "docs/kustomize-hub.md").read_text()
+            self.assertIn("tools/postgres-runtime-grants.sql", hub_guide)
+            self.assertIn("Do not replace this procedure with broad ad hoc", hub_guide)
+            for protected_table in (
+                "audit_events", "audit_chain_heads", "security_audit_events",
+                "security_audit_chain_head", "oidc_token_revocations", "schema_migrations",
+            ):
+                self.assertRegex(
+                    grant_script.read_text(),
+                    rf"REVOKE[^;]*ON {protected_table} FROM kordex_runtime;",
+                )
+            self.assertNotIn(
+                "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO kordex_runtime;\n"
+                "GRANT USAGE, SELECT ON ALL SEQUENCES",
+                hub_guide,
+            )
             bootstrap_manifest = output / "hub/overlays/self-hosted-bootstrap/kustomization.yaml"
             self.assertTrue(bootstrap_manifest.is_file())
             bootstrap_render = subprocess.run(
@@ -533,7 +555,7 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
     def test_release_commit_component_set_arch_and_no_m3_images(self) -> None:
         workflow_text = WORKFLOW_PATH.read_text()
         release_job = self.workflow["jobs"]["validate-community-images"]
-        self.assertEqual(release.SOURCE_COMMIT, "f82bc0e2e6cdb2723939e390b98b1e9ca163deea")
+        self.assertEqual(release.SOURCE_COMMIT, "1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4")
         self.assertNotIn("6595b4a30773d18c3f689497d2b9f393d7dd8ad7", workflow_text)
         self.assertEqual(release_job["strategy"]["matrix"]["component"],
                          ["control-plane", "dashboard", "agent", "agent-relay", "operator"])
