@@ -37,6 +37,7 @@ RUN set -eux; \
     test "$(apk list --installed krb5-libs | cut -d' ' -f1)" = "krb5-libs-1.22.3-r0"; \
     test "$(apk list --installed libcrypto3 | cut -d' ' -f1)" = "libcrypto3-3.5.10-r0"; \
     test "$(apk list --installed libssl3 | cut -d' ' -f1)" = "libssl3-3.5.10-r0"; \
+    test "$(apk list --installed sqlite-libs | cut -d' ' -f1)" = "sqlite-libs-3.54.1-r0"; \
     test "$(apk list --installed openssh-client-default | cut -d' ' -f1)" = "openssh-client-default-10.3_p1-r2"; \
     python3 -c 'import locale, ssl; assert locale.setlocale(locale.LC_ALL, "C.UTF-8"); assert locale.getpreferredencoding(False).upper() == "UTF-8"; ssl.create_default_context()'; \
     env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 LC_ALL=C.UTF-8 HOME=/tmp ansible-playbook --version | grep -F 'ansible-playbook [core 2.21.7]'; \
