@@ -70,6 +70,14 @@ func TestRegistrationLeaseBoundaryUsesAuthenticatedAPIServerAdmission(t *testing
 	if _, err := h.admin.CoordinationV1().Leases(registrationTestNamespace).Create(h.ctx, ownedAtCreation, metav1.CreateOptions{}); err == nil || !apierrors.IsForbidden(err) {
 		t.Fatalf("API server admitted an owned Lease on initial creation: %v", err)
 	}
+	forgedApplied, err := json.Marshal(&coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: protocol.ConnectionLease, Namespace: registrationTestNamespace}, Spec: coordinationv1.LeaseSpec{HolderIdentity: ptr.To(registrationOldID)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeAppliedSource := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: protocol.ConnectionLease, Namespace: registrationTestNamespace, Annotations: map[string]string{kubectlLastAppliedAnnotation: string(forgedApplied)}}}
+	if _, err = h.admin.CoordinationV1().Leases(registrationTestNamespace).Create(h.ctx, fakeAppliedSource, metav1.CreateOptions{}); err == nil || !apierrors.IsForbidden(err) {
+		t.Fatalf("API server trusted a forged kubectl last-applied ownership manifest: %v", err)
+	}
 	if err := h.createEmptyConnectionLease(); err != nil {
 		t.Fatal(err)
 	}
@@ -92,10 +100,8 @@ func TestRegistrationLeaseBoundaryUsesAuthenticatedAPIServerAdmission(t *testing
 	lease.Spec.HolderIdentity = &holder
 	lease.Spec.LeaseDurationSeconds = ptr.To(int32(protocol.ConnectionTTL.Seconds()))
 	lease.Spec.RenewTime = &metav1.MicroTime{Time: time.Now().UTC()}
-	lease.Annotations = map[string]string{
-		protocol.RegistrationClusterUIDAnnotation:        h.clusterUID,
-		protocol.RegistrationFencingGenerationAnnotation: "0",
-	}
+	lease.Annotations[protocol.RegistrationClusterUIDAnnotation] = h.clusterUID
+	lease.Annotations[protocol.RegistrationFencingGenerationAnnotation] = "0"
 	if _, err = operator.CoordinationV1().Leases(registrationTestNamespace).Update(h.ctx, lease, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("authenticated operator could not initialize the empty Lease: %v", err)
 	}
@@ -531,7 +537,11 @@ func (h *registrationAdmissionTest) serviceAccountConfig(name string) *rest.Conf
 }
 
 func (h *registrationAdmissionTest) createEmptyConnectionLease() error {
-	_, err := h.admin.CoordinationV1().Leases(registrationTestNamespace).Create(h.ctx, &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: protocol.ConnectionLease, Namespace: registrationTestNamespace}}, metav1.CreateOptions{})
+	annotations := map[string]string{
+		helmKeepAnnotation:           "keep",
+		kubectlLastAppliedAnnotation: `{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"kordex-hub-connection","namespace":"kordex-system","annotations":{"helm.sh/resource-policy":"keep"}},"spec":{}}`,
+	}
+	_, err := h.admin.CoordinationV1().Leases(registrationTestNamespace).Create(h.ctx, &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: protocol.ConnectionLease, Namespace: registrationTestNamespace, Annotations: annotations}}, metav1.CreateOptions{})
 	return err
 }
 

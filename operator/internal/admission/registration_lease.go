@@ -22,6 +22,9 @@ import (
 	"kordex.local/api/protocol"
 )
 
+const helmKeepAnnotation = "helm.sh/resource-policy"
+const kubectlLastAppliedAnnotation = "kubectl.kubernetes.io/last-applied-configuration"
+
 // RegistrationLeaseBoundary validates every API-server write to the one
 // KORDEX connection Lease. Service-account UserInfo comes from Kubernetes
 // authentication; object annotations are never used to identify the writer.
@@ -53,9 +56,9 @@ func (h *RegistrationLeaseBoundary) Handle(ctx context.Context, request admissio
 		if err := json.Unmarshal(request.Object.Raw, &next); err != nil {
 			return leaseDenied("invalid connection Lease object")
 		}
-		// The API server assigns UID and creationTimestamp before admission on
-		// create, so those server-owned metadata fields are expected here.
-		if next.Name != protocol.ConnectionLease || next.Namespace != h.Namespace || !emptyHolder(&next) || hasRecoveryIdentity(&next) || len(next.Annotations) != 0 || len(next.Labels) != 0 || len(next.OwnerReferences) != 0 || len(next.Finalizers) != 0 || len(next.ManagedFields) != 0 || next.ResourceVersion != "" || next.Spec.RenewTime != nil || next.Spec.LeaseDurationSeconds != nil || next.Spec.LeaseTransitions != nil || next.Spec.AcquireTime != nil {
+		// The API server assigns UID, creationTimestamp, and managedFields before
+		// admission on create, so those server-owned metadata fields are expected.
+		if next.Name != protocol.ConnectionLease || next.Namespace != h.Namespace || !emptyHolder(&next) || hasRecoveryIdentity(&next) || !validInitialLeaseAnnotations(next.Annotations, h.Namespace) || len(next.Labels) != 0 || len(next.OwnerReferences) != 0 || len(next.Finalizers) != 0 || next.ResourceVersion != "" || next.Spec.RenewTime != nil || next.Spec.LeaseDurationSeconds != nil || next.Spec.LeaseTransitions != nil || next.Spec.AcquireTime != nil {
 			return leaseDenied("only an unowned connection Lease may be created")
 		}
 		return admission.Allowed("unowned initial Lease")
@@ -92,6 +95,31 @@ func (h *RegistrationLeaseBoundary) Handle(ctx context.Context, request admissio
 	default:
 		return leaseDenied("unsupported connection Lease admission operation")
 	}
+}
+
+func validInitialLeaseAnnotations(annotations map[string]string, namespace string) bool {
+	if len(annotations) == 0 {
+		return true
+	}
+	// These are packaging/lifecycle metadata only; neither annotation carries
+	// writer identity or transfer authority. Validate kubectl's stored source as
+	// an empty Lease too, since Kustomize installs commonly use kubectl apply.
+	for key, value := range annotations {
+		switch key {
+		case helmKeepAnnotation:
+			if value != "keep" {
+				return false
+			}
+		case kubectlLastAppliedAnnotation:
+			var applied coordinationv1.Lease
+			if json.Unmarshal([]byte(value), &applied) != nil || applied.Name != protocol.ConnectionLease || applied.Namespace != namespace || !emptyHolder(&applied) || hasRecoveryIdentity(&applied) || len(applied.Annotations) > 1 || len(applied.Annotations) == 1 && applied.Annotations[helmKeepAnnotation] != "keep" || len(applied.Labels) != 0 || len(applied.OwnerReferences) != 0 || len(applied.Finalizers) != 0 || applied.Spec.RenewTime != nil || applied.Spec.LeaseDurationSeconds != nil || applied.Spec.LeaseTransitions != nil || applied.Spec.AcquireTime != nil {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (h *RegistrationLeaseBoundary) agentRenewal(previous, next *coordinationv1.Lease) bool {

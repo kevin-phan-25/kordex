@@ -52,6 +52,9 @@ class RegistrationLeaseAdmissionPackaging(unittest.TestCase):
         self.assertEqual(rule[0]["apiGroups"], ["coordination.k8s.io"])
         self.assertEqual(rule[0]["resources"], ["leases"])
         self.assertEqual(set(rule[0]["operations"]), {"CREATE", "UPDATE", "DELETE"})
+        connection_lease = next(obj for obj in objects if obj.get("kind") == "Lease" and obj.get("metadata", {}).get("name") == "kordex-hub-connection")
+        self.assertNotIn("holderIdentity", connection_lease.get("spec", {}), "Helm must install only an unowned initial Lease")
+        self.assertEqual(connection_lease["metadata"]["annotations"]["helm.sh/resource-policy"], "keep")
 
         deployment = next(obj for obj in objects if obj.get("kind") == "Deployment" and obj.get("metadata", {}).get("name") == "kordex-operator")
         pod_spec = deployment["spec"]["template"]["spec"]
@@ -99,6 +102,8 @@ class RegistrationLeaseAdmissionPackaging(unittest.TestCase):
         self.assertEqual({item["name"] for item in webhook["matchConditions"]}, {"kordex-namespace", "connection-lease-name"})
         self.assertEqual(webhook["clientConfig"]["caBundle"], "", "unpatched empty trust must leave API admission closed")
         self.assertEqual(webhook["rules"][0]["resources"], ["leases"])
+        connection_lease = next(obj for obj in objects if obj.get("kind") == "Lease" and obj.get("metadata", {}).get("name") == "kordex-hub-connection")
+        self.assertEqual(connection_lease.get("spec", {}), {}, "Kustomize must install an unowned initial Lease")
         deployment = next(obj for obj in objects if obj.get("kind") == "Deployment" and obj.get("metadata", {}).get("name") == "kordex-operator")
         pod_spec = deployment["spec"]["template"]["spec"]
         admission_volume = next(volume for volume in pod_spec["volumes"] if volume["name"] == "k3s-admission-tls")

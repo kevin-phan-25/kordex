@@ -268,6 +268,13 @@ configuration, CA, certificate, Service and ready endpoint before enabling
 maintenance. Older Kubernetes versions or missing admission setup leave
 recovery and disruptive maintenance disabled. Keep agent `update` RBAC
 unchanged; Kubernetes RBAC cannot constrain the Lease fields an agent updates.
+The Kustomize base installs `kordex-hub-connection` empty, with no holder
+or recovery identity; the operator fills identity only after verifying the
+cluster UID. `kubectl apply`'s last-applied metadata is accepted only when it
+describes that same empty Lease and is never used to identify an authorized
+writer. Apply the TLS Secret and CA-patched webhook configuration together with
+the component; an empty CA or missing service endpoint keeps maintenance
+disabled.
 
 For example, in the deployment copy add this patch and reference it from the
 overlay's `patches` list. Replace the value with the standard-base64 encoding

@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import ssl
 import socket
 import subprocess
 import tempfile
@@ -96,12 +97,13 @@ def stop(process):
         if process.wait(timeout=80) != 0:
             raise RuntimeError('service failed graceful shutdown')
 
-def chart(chart_name, template, cluster, extra):
+def chart(chart_name, template, cluster, extra, extra_args=()):
     args = [helm, 'template', 'smoke', str(root/'deployments/helm'/chart_name),
-            '--namespace', namespace, '--show-only', template,
+            '--namespace', namespace, '--kube-version', '1.30.0', '--show-only', template,
             '--set', 'clusterID='+cluster]
     for item in extra:
         args += ['--set', item]
+    args += list(extra_args)
     manifest = command(args)
     command([kubectl, 'apply', '-f', '-'], manifest)
 
@@ -116,6 +118,15 @@ def local_listener_address():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(('127.0.0.1', 0))
         return f'127.0.0.1:{listener.getsockname()[1]}'
+
+def admission_listener_ready(ca_file, service_dns):
+    try:
+        with socket.create_connection(('127.0.0.1', 9443), timeout=1) as connection:
+            context = ssl.create_default_context(cafile=str(ca_file))
+            with context.wrap_socket(connection, server_hostname=service_dns):
+                return True
+    except (OSError, ssl.SSLError):
+        return False
 
 with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
     directory = Path(directory)
@@ -158,11 +169,34 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         identity_file.write_bytes(b'')
         identity_file.chmod(0o600)
         identity_secret = 'smoke-agent-identity'
-        for template in ['templates/ledger.yaml', 'templates/capabilities-lease.yaml', 'templates/rbac.yaml']:
-            chart('kordex-operator', template, cluster_id, ['hubPublicKeysConfigMap=hub-trust'])
+
+        # The real operator webhook runs as a host process in this smoke test.
+        # Its Kubernetes Service points at the Docker bridge gateway, while the
+        # API server still calls the production Service DNS name and verifies
+        # the same serving certificate and admission handler used in-cluster.
+        admission_dir = directory/'admission-tls'
+        admission_dir.mkdir(mode=0o700)
+        ca_file, cert_file, key_file = admission_dir/'ca.crt', admission_dir/'tls.crt', admission_dir/'tls.key'
+        admission_service = 'smoke-operator-admission'
+        admission_dns = admission_service+'.'+namespace+'.svc'
+        command(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+                 '-keyout', str(key_file), '-out', str(cert_file), '-subj', '/CN='+admission_dns,
+                 '-addext', 'basicConstraints=critical,CA:TRUE',
+                 '-addext', 'keyUsage=critical,digitalSignature,keyCertSign,cRLSign',
+                 '-addext', 'extendedKeyUsage=serverAuth',
+                 '-addext', 'subjectAltName=DNS:'+admission_dns])
+        ca_file.write_bytes(cert_file.read_bytes())
+        for path in [ca_file, cert_file, key_file]:
+            path.chmod(0o600)
+        operator_chart_args = ['--set-file', 'registrationRecoveryAdmission.caBundle='+str(ca_file)]
+        for template in ['templates/ledger.yaml', 'templates/capabilities-lease.yaml',
+                         'templates/connection-lease.yaml', 'templates/rbac.yaml']:
+            chart('kordex-operator', template, cluster_id,
+                  ['hubPublicKeysConfigMap=hub-trust'], operator_chart_args)
         for template in ['templates/identity.yaml', 'templates/rbac.yaml']:
             chart('kordex-agent', template, cluster_id, ['controlPlaneURL=https://hub.example',
                   'enrollmentSecretName=enrollment', 'maintenance.enabled=true'])
+
         agent_config, operator_config = directory/'agent.kubeconfig', directory/'operator.kubeconfig'
         impersonation_config(agent_config, 'smoke-agent')
         impersonation_config(operator_config, 'smoke-operator')
@@ -199,18 +233,49 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
 
         projection_thread = threading.Thread(target=refresh_identity_projection, daemon=True)
         projection_thread.start()
-        start(os.environ['KORDEX_AGENT_BINARY'], agent_env, 'agent', directory)
         operator_env = dict(os.environ, KUBECONFIG=str(operator_config),
             KORDEX_NAMESPACE=namespace, KORDEX_CLUSTER_ID=cluster_id,
             KORDEX_HEALTH_PROBE_ADDR=local_listener_address(),
-            KORDEX_HUB_PUBLIC_KEYS_FILE=str(public))
+            KORDEX_HUB_PUBLIC_KEYS_FILE=str(public),
+            KORDEX_ADMISSION_CERT_DIR=str(admission_dir),
+            KORDEX_ADMISSION_SERVICE_NAME=admission_service,
+            KORDEX_AGENT_SERVICE_ACCOUNT='smoke-agent',
+            KORDEX_OPERATOR_SERVICE_ACCOUNT='smoke-operator')
         operator = start(os.environ['KORDEX_OPERATOR_BINARY'], operator_env, 'operator', directory)
+
+        def initialized_connection_lease():
+            lease = json.loads(k('get', 'lease', 'kordex-hub-connection', '-o', 'json'))
+            annotations = lease.get('metadata', {}).get('annotations', {})
+            return lease if lease.get('spec', {}).get('holderIdentity') == cluster_id and annotations.get('operations.kordex.local/cluster-uid') else None
+        wait_for(initialized_connection_lease)
+        wait_for(lambda: admission_listener_ready(ca_file, admission_dns))
+        chart('kordex-operator', 'templates/registration-lease-admission.yaml', cluster_id,
+              ['hubPublicKeysConfigMap=hub-trust'], operator_chart_args)
+        k('patch', 'service', admission_service, '--type=merge', '-p', '{"spec":{"selector":null}}')
+        network = json.loads(command(['docker', 'network', 'inspect', 'kind']))[0]
+        gateway = network['IPAM']['Config'][0]['Gateway']
+        def publish_admission_endpoint():
+            apply({'apiVersion': 'v1', 'kind': 'Endpoints',
+                   'metadata': {'name': admission_service, 'namespace': namespace},
+                   'subsets': [{'addresses': [{'ip': gateway}],
+                                'ports': [{'name': 'https', 'port': 9443, 'protocol': 'TCP'}]}]})
+        publish_admission_endpoint()
+
+        start(os.environ['KORDEX_AGENT_BINARY'], agent_env, 'agent', directory)
         inventory_path = prefix+'/clusters/'+cluster_id+'/nodes'
         def ready_workers():
             items = call('GET', inventory_path)['items']
             ready = [n for n in items if not n['controlPlane'] and n['ready']]
             return (items, ready) if len(ready) >= 2 else None
         nodes, workers = wait_for(ready_workers)
+        forged_lease = json.loads(k('--kubeconfig', str(agent_config), '-n', namespace,
+            'get', 'lease', 'kordex-hub-connection', '-o', 'json'))
+        forged_lease['spec']['holderIdentity'] = '22222222-2222-4222-8222-222222222222'
+        forged = subprocess.run([kubectl, '--kubeconfig', str(agent_config), '-n', namespace,
+            'replace', '-f', '-'], input=json.dumps(forged_lease), text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
+        if forged.returncode == 0 or 'admission webhook' not in forged.stdout:
+            raise RuntimeError('real API server did not reject agent holder mutation at admission')
         target = workers[0]
         k('label', 'node', target['name'], 'operations.kordex.local/maintenance=stateless', '--overwrite')
         apply({'apiVersion': 'operations.kordex.local/v1alpha1', 'kind': 'MaintenancePolicy',
@@ -265,8 +330,11 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         assert not node['spec'].get('unschedulable', False), 'PDB-blocked operation cordoned the node'
         k('-n', workloads, 'patch', 'pdb', 'web', '--type=merge', '-p', '{"spec":{"minAvailable":1}}')
         wait_for(lambda: json.loads(k('get', 'node', target['name'], '-o', 'json'))['spec'].get('unschedulable', False))
+        k('delete', 'endpoints', admission_service, '--ignore-not-found=true')
         stop(operator)
         operator = start(os.environ['KORDEX_OPERATOR_BINARY'], operator_env, 'operator-restarted', directory)
+        wait_for(lambda: admission_listener_ready(ca_file, admission_dns))
+        publish_admission_endpoint()
         completed = wait_for(lambda: (op if (op := observed()) and op['phase']=='Succeeded' else None))
         k('-n', workloads, 'rollout', 'status', 'deployment/web', '--timeout=60s')
         node = json.loads(k('get', 'node', target['name'], '-o', 'json'))
@@ -312,6 +380,7 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         finished_campaign = wait_for(lambda: (c if (c := call('GET', campaign_path))['phase']=='Succeeded' else None))
         assert finished_campaign['progress']['succeeded']==len(workers), finished_campaign
         assert any(e['kind']=='stage_advanced' for e in call('GET', campaign_path+'/events')['items'])
+        k('delete', 'endpoints', admission_service, '--ignore-not-found=true')
         stop(operator)
         campaign_spec['name']='kind-cancel-campaign'
         campaign = call('POST', campaigns_path, {'id': str(uuid.uuid4()), 'spec': campaign_spec})
@@ -333,6 +402,8 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         assert cancelled['phase']=='Cancelling', 'offered work was released without local acknowledgment'
         wait_for(lambda: json.loads(k('-n', namespace, 'get', 'nodemaintenance', 'op-'+offered['id'], '-o', 'json'))['metadata'].get('annotations', {}).get('operations.kordex.local/cancellation'))
         operator = start(os.environ['KORDEX_OPERATOR_BINARY'], operator_env, 'operator-cancel-recovery', directory)
+        wait_for(lambda: admission_listener_ready(ca_file, admission_dns))
+        publish_admission_endpoint()
         wait_for(lambda: call('GET', cancel_path)['phase']=='Cancelled')
         cancelled_operation = next(op for op in call('GET', operations_path)['items'] if op['id']==offered['id'])
         assert cancelled_operation['phase']=='Cancelled'
