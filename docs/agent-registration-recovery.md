@@ -69,12 +69,15 @@ fresh recovery decision. Do not delete Leases, reservations, operation
 resources, or safety finalizers to force recovery.
 
 The supported recovery flow assigns holder transfer to the operator's
-resourceVersion-guarded reconciler. The agent service account still has the
-Lease `update` verb for ordinary same-registration renewals; Kubernetes RBAC
-cannot limit that permission to selected Lease fields. The Bridge refuses to
-renew or change a foreign holder, but a compromised agent process could call
-the Kubernetes API directly. This implementation does not claim an independent
-admission boundary against that threat. Disruptive maintenance remains blocked
-by the foreign holder in the supported agent flow until signed local recovery
-has completed; hardening Lease writes against a compromised agent remains a
-release qualification blocker.
+resourceVersion-guarded reconciler. API-server admission authenticates the
+agent and operator ServiceAccount identities: the agent may renew only its
+existing holder and allowed renewal fields, while the operator may transfer
+only with the valid signed recovery record and live local safety checks. The
+admission webhook is scoped to this Lease and namespace and fails closed. Keep
+the operator chart installed with `registrationRecoveryAdmission.enabled=true`
+and its serving CA configured; the chart rejects unsupported Kubernetes
+versions. The agent chart owns the Lease resource so installing or upgrading
+the operator does not change Lease ownership metadata. When upgrading from an
+older operator chart that rendered the Lease, follow the documented Helm
+retention step before admission is enabled so cleanup of the old chart cannot
+delete the durable Lease.

@@ -583,6 +583,8 @@ jobs:
 
       - name: Verify optional kured interlock permissions
         run: bash scripts/test-kured-helm.sh
+      - name: Verify Helm connection Lease ownership
+        run: bash scripts/test-helm-connection-lease-ownership.sh
       - name: Verify agent inventory RBAC renders
         run: bash scripts/test-agent-inventory-rbac.sh
       - name: Require immutable images in production Helm profiles

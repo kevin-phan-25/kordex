@@ -2170,3 +2170,23 @@ operator chart; Kustomize installations must provide the required admission
 API and TLS CA before applying the component. PR #48 remains subject to its
 protected checks and review. RC8 is unchanged, no replacement candidate or GCP
 deployment was created, and Community release readiness remains open.
+
+Status correction — PR #48 subsequently merged through the protected workflow;
+its independent admission-enforcement tests remain source-level evidence and do
+not supersede the live Helm-upgrade failure recorded below.
+
+Helm connection Lease ownership correction — 2026-12-08 (partial
+UPG-04/UPG-05/UPG-14/UPG-18): the RC9 GCP operator-chart upgrade was rejected
+by Helm before changing the release because the operator chart rendered
+`kordex-hub-connection` while the live Lease was owned by the separate
+`kordex-agent` release. The Lease holder, resourceVersion, and recovery
+annotations remained unchanged. The operator chart no longer renders this
+agent-owned Lease; the agent chart marks its Lease to be retained across Helm
+cleanup. A focused render regression checks that ownership split, and both
+Helm charts lint successfully. The documented old-release upgrade procedure
+adds Helm retention metadata before the registration admission webhook is
+installed; this does not change Lease identity or spec. Only local rendered
+chart evidence exists for the correction. Protected CI, successor-candidate
+artifact verification, a live Helm upgrade/rollback, Lease preservation, and
+RC9 recovery qualification remain pending. RC9 remains unchanged and no
+Community acceptance case is complete because of this source change alone.
