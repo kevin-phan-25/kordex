@@ -367,6 +367,17 @@ func (s *Store) EnrollAgent(ctx context.Context, e protocol.Enrollment, request 
 	if uid != nil && *uid != e.ClusterUID {
 		return result, ErrUnauthorized
 	}
+	var tokenCluster string
+	err = tx.QueryRow(ctx, "UPDATE enrollment_tokens SET consumed_at=now() WHERE token_hash=$1 AND cluster_id=$2 AND consumed_at IS NULL AND expires_at>now() RETURNING cluster_id", protocol.TokenHash(e.Token), e.ClusterID).Scan(&tokenCluster)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return result, ErrUnauthorized
+	}
+	if err != nil {
+		return result, err
+	}
+	// Authenticate and consume the single-use token before returning any
+	// registration-state conflict. The surrounding transaction rolls this
+	// update back if an active or recovery-reserved identity blocks enrollment.
 	var active bool
 	if err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM agent_identities WHERE cluster_id=$1 AND revoked_at IS NULL)", e.ClusterID).Scan(&active); err != nil {
 		return result, err
@@ -392,14 +403,6 @@ func (s *Store) EnrollAgent(ctx context.Context, e protocol.Enrollment, request 
 	}
 	if reserved {
 		return result, ErrConflict
-	}
-	var tokenCluster string
-	err = tx.QueryRow(ctx, "UPDATE enrollment_tokens SET consumed_at=now() WHERE token_hash=$1 AND cluster_id=$2 AND consumed_at IS NULL AND expires_at>now() RETURNING cluster_id", protocol.TokenHash(e.Token), e.ClusterID).Scan(&tokenCluster)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return result, ErrUnauthorized
-	}
-	if err != nil {
-		return result, err
 	}
 	err = tx.QueryRow(ctx, `INSERT INTO agent_identities(cluster_id,registration_id,key_id,public_key,expires_at) VALUES ($1,$1,$2,$3,now()+interval '24 hours') ON CONFLICT(cluster_id) DO UPDATE SET registration_id=excluded.registration_id,key_id=excluded.key_id,public_key=excluded.public_key,expires_at=excluded.expires_at,revoked_at=NULL RETURNING expires_at`, e.ClusterID, result.KeyID, []byte(public)).Scan(&result.ExpiresAt)
 	if err != nil {
