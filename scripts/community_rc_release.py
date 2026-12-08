@@ -14,8 +14,8 @@ import subprocess
 import sys
 import tarfile
 
-RELEASE_TAG = "v0.7.0-rc.12"
-SOURCE_COMMIT = "93f7c680aef6314af833ae56d3af953cf4ea7d78"
+RELEASE_TAG = "v0.7.0-rc.13"
+SOURCE_COMMIT = "8be292187529b7c7f9c3e16d807e12cc71a26619"
 SOURCE_REF = f"commit:{SOURCE_COMMIT}"
 RELEASE_SOURCE_COMMITS = {
     "v0.7.0-rc.8": "1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4",
@@ -23,6 +23,7 @@ RELEASE_SOURCE_COMMITS = {
     "v0.7.0-rc.10": "80e146d6053ec390e28a5e23480f2fb9a54ecac0",
     "v0.7.0-rc.11": "5e64675aa2a6b2eb3ec27f55b8d693e06418d45d",
     "v0.7.0-rc.12": "93f7c680aef6314af833ae56d3af953cf4ea7d78",
+    "v0.7.0-rc.13": "8be292187529b7c7f9c3e16d807e12cc71a26619",
 }
 COMPONENTS = ("control-plane", "dashboard", "agent", "agent-relay", "operator")
 ARCHITECTURE = "linux/amd64"

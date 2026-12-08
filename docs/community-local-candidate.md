@@ -5,11 +5,10 @@ qualification workstation. It stores all archives and installer files under
 `~/.local/state/kordex/private-candidates/`. It does not use GitHub Actions
 artifacts, a registry, GCP, or Enterprise source.
 
-The corrective qualification candidate is `v0.7.0-rc.12` from integrated
-product source `93f7c680aef6314af833ae56d3af953cf4ea7d78`. It includes the
-permanent-cluster identity and registration-recovery correction, plus the
-first-enrollment fix that allows normal token enrollment before the connection
-Lease is initialized. RC8, RC9, RC10 and RC11 remain unchanged historical
+The corrective qualification candidate is `v0.7.0-rc.13` from integrated
+product source `8be292187529b7c7f9c3e16d807e12cc71a26619`. It includes the
+registration-recovery RBAC and initial connection-Lease packaging correction
+verified by protected Kind CI. RC8 through RC12 remain unchanged historical
 candidates. The local release tool records its own source commit separately
 from the product source commit.
 
@@ -53,11 +52,11 @@ on the protected, merged tooling commit:
 
 ```sh
 export PATH="$HOME/.local/state/kordex/private-candidates/tools/bin:$PATH"
-OUTPUT="$HOME/.local/state/kordex/private-candidates/v0.7.0-rc.12-93f7c68-$(date -u +%Y%m%dT%H%M%SZ)"
+OUTPUT="$HOME/.local/state/kordex/private-candidates/v0.7.0-rc.13-8be2921-$(date -u +%Y%m%dT%H%M%SZ)"
 "$HOME/.local/state/kordex/private-candidates/tools/venv/bin/python" \
   scripts/build_community_local_candidate.py \
-  --release-tag v0.7.0-rc.12 \
-  --source-commit 93f7c680aef6314af833ae56d3af953cf4ea7d78 \
+  --release-tag v0.7.0-rc.13 \
+  --source-commit 8be292187529b7c7f9c3e16d807e12cc71a26619 \
   --source-root "$PWD" \
   --output "$OUTPUT" \
   --signing-key "$HOME/.local/state/kordex/private-candidates/signing/community-local-candidate.key" \
