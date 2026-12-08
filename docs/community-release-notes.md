@@ -1,4 +1,4 @@
-# Kordex Community v0.7.0-rc.4
+# Kordex Community v0.7.0-rc.5
 
 **Upgrade infrastructure. Not your risk.**
 
@@ -19,20 +19,16 @@ The candidate manifest binds each component digest to its source and security
 evidence. Artifacts remain private until technical acceptance and the required
 owner approvals are complete.
 
-## RC4 candidate changes
+## RC5 candidate changes
 
-RC4 corrects source-free agent enrollment. The packaged Kustomize bundle now
-contains `seed_agent_identity_secret.py`; both the guided cluster-connect
-wizard and manual installation instructions create the agent's identity Secret
-and seed its public empty-state compare-and-swap marker before starting the
-agent. The helper uses an explicit Kubernetes context and refuses to overwrite
-existing identity state. Observation-only enrollment continues to disable
-maintenance authority.
-
-RC3 clean-install testing found that the wizard did not run this helper, leaving
-the agent unready. RC3 remains an immutable private candidate and is not
-represented as passing onboarding. RC4 still requires exact-artifact runtime
-verification of enrollment and the affected compatibility paths.
+RC5 corrects an installer-command defect found during RC4 onboarding. The
+cluster-connect wizard no longer overwrites a customer-supplied path to the
+verified Kustomize bundle with its placeholder path. The existing source-free
+agent identity seed helper and read-only enrollment remain included; the agent
+starts with maintenance disabled. RC4 remains an immutable private candidate
+and its generated command did not pass onboarding. RC5 still requires
+exact-artifact runtime verification of enrollment and affected compatibility
+paths.
 
 ## Qualification limits
 
