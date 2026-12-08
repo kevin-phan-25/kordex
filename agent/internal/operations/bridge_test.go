@@ -219,6 +219,186 @@ func TestDurableDeliveryAcknowledgementAndDisconnect(t *testing.T) {
 	}
 }
 
+func TestConnectionLeaseReconnectRequiresSameClusterIdentity(t *testing.T) {
+	cluster := "11111111-1111-4111-8111-111111111111"
+	otherCluster := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	ctx := context.Background()
+	now := time.Now().UTC()
+	var syncCallsMu sync.Mutex
+	syncCalls := 0
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		syncCallsMu.Lock()
+		syncCalls++
+		syncCallsMu.Unlock()
+		_ = json.NewEncoder(w).Encode(protocol.OperationSyncResult{
+			ServerTime:   now,
+			Commands:     []protocol.MaintenanceCommand{},
+			Controls:     []protocol.OperationControl{},
+			Acknowledged: map[string]int64{},
+		})
+	}))
+	defer server.Close()
+	client, err := remote.New(server.URL, cluster, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.HTTP = server.Client()
+	_, agentPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheme := runtime.NewScheme()
+	if err = operations.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name       string
+		holder     string
+		wantErr    bool
+		wantHolder string
+	}{
+		{name: "empty lease reconnects", holder: "", wantHolder: cluster},
+		{name: "same cluster reconnects after expiry", holder: cluster, wantHolder: cluster},
+		{name: "expired foreign identity remains fenced", holder: otherCluster, wantErr: true, wantHolder: otherCluster},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expired := metav1.NewMicroTime(now.Add(-time.Hour))
+			duration := int32(protocol.ConnectionTTL.Seconds())
+			kube := kubefake.NewClientset(&coordinationv1.Lease{
+				ObjectMeta: metav1.ObjectMeta{Name: protocol.ConnectionLease, Namespace: "ops"},
+				Spec:       coordinationv1.LeaseSpec{HolderIdentity: &tc.holder, LeaseDurationSeconds: &duration, RenewTime: &expired},
+			})
+			dynamic := dynamicfake.NewSimpleDynamicClient(scheme)
+			bridge := Bridge{
+				Remote: client, Dynamic: dynamic,
+				Kubernetes: kube, Namespace: "ops",
+			}
+			err := bridge.Sync(ctx, agentPrivate)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Sync() error = %v, wantErr %v", err, tc.wantErr)
+			}
+			lease, getErr := kube.CoordinationV1().Leases("ops").Get(ctx, protocol.ConnectionLease, metav1.GetOptions{})
+			if getErr != nil {
+				t.Fatal(getErr)
+			}
+			if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != tc.wantHolder {
+				t.Fatalf("lease holder = %v, want %q", lease.Spec.HolderIdentity, tc.wantHolder)
+			}
+			if tc.wantErr && !lease.Spec.RenewTime.Equal(&expired) {
+				t.Fatalf("foreign lease was renewed while rejecting it: got %v, want %v", lease.Spec.RenewTime, &expired)
+			}
+			if !tc.wantErr && !lease.Spec.RenewTime.Equal(&metav1.MicroTime{Time: now}) {
+				t.Fatalf("legitimate reconnect did not renew at hub time: got %v, want %v", lease.Spec.RenewTime, now)
+			}
+			items, listErr := dynamic.Resource(Resource).Namespace("ops").List(ctx, metav1.ListOptions{})
+			if listErr != nil {
+				t.Fatal(listErr)
+			}
+			if len(items.Items) != 0 {
+				t.Fatalf("unexpected local operation state created: %d objects", len(items.Items))
+			}
+		})
+	}
+	syncCallsMu.Lock()
+	defer syncCallsMu.Unlock()
+	if syncCalls != 2 {
+		t.Fatalf("hub sync calls = %d, want 2 (foreign identity must fail preflight)", syncCalls)
+	}
+}
+
+func TestConnectionLeaseChangeDuringSyncBlocksDeliveryBeforeLocalMutation(t *testing.T) {
+	cluster := "11111111-1111-4111-8111-111111111111"
+	otherCluster := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	id := "22222222-2222-4222-8222-222222222222"
+	now := time.Now().UTC()
+	holder := cluster
+	duration := int32(protocol.ConnectionTTL.Seconds())
+	renewed := metav1.NewMicroTime(now.Add(-time.Minute))
+	kube := kubefake.NewClientset(&coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{Name: protocol.ConnectionLease, Namespace: "ops"},
+		Spec:       coordinationv1.LeaseSpec{HolderIdentity: &holder, LeaseDurationSeconds: &duration, RenewTime: &renewed},
+	})
+	_, hubPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	permit := protocol.MaintenancePermit{
+		OrganizationID: "33333333-3333-4333-8333-333333333333",
+		ClusterID:      cluster,
+		ClusterUID:     "cluster-uid",
+		MaintenanceRequest: protocol.MaintenanceRequest{
+			OperationID: id, NodeName: "worker1", NodeUID: "node-uid", Action: protocol.ValidateOnly,
+			Policy: protocol.PolicyReference{Name: "safe", UID: "policy-uid", Generation: 1},
+		},
+		IssuedAt: now, NotBefore: now, ExpiresAt: now.Add(time.Minute),
+	}
+	command, err := protocol.SignMaintenance(permit, hubPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var callsMu sync.Mutex
+	calls := 0
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callsMu.Lock()
+		calls++
+		callsMu.Unlock()
+		lease, getErr := kube.CoordinationV1().Leases("ops").Get(r.Context(), protocol.ConnectionLease, metav1.GetOptions{})
+		if getErr != nil {
+			t.Errorf("get connection Lease in test server: %v", getErr)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		lease.Spec.HolderIdentity = &otherCluster
+		if _, updateErr := kube.CoordinationV1().Leases("ops").Update(r.Context(), lease, metav1.UpdateOptions{}); updateErr != nil {
+			t.Errorf("change connection Lease in test server: %v", updateErr)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(protocol.OperationSyncResult{
+			ServerTime:   now,
+			Commands:     []protocol.MaintenanceCommand{command},
+			Controls:     []protocol.OperationControl{},
+			Acknowledged: map[string]int64{},
+		})
+	}))
+	defer server.Close()
+	client, err := remote.New(server.URL, cluster, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.HTTP = server.Client()
+	_, agentPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheme := runtime.NewScheme()
+	if err = operations.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	dynamic := dynamicfake.NewSimpleDynamicClient(scheme)
+	bridge := Bridge{Remote: client, Dynamic: dynamic, Kubernetes: kube, Namespace: "ops"}
+	if err = bridge.Sync(context.Background(), agentPrivate); err == nil || !strings.Contains(err.Error(), "connection lease belongs to another cluster") {
+		t.Fatalf("Sync() error = %v, want foreign-identity fence", err)
+	}
+	callsMu.Lock()
+	defer callsMu.Unlock()
+	if calls != 1 {
+		t.Fatalf("hub sync calls = %d, want 1", calls)
+	}
+	items, err := dynamic.Resource(Resource).Namespace("ops").List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items.Items) != 0 {
+		t.Fatalf("stale response created local operation state: %d objects", len(items.Items))
+	}
+	lease, err := kube.CoordinationV1().Leases("ops").Get(context.Background(), protocol.ConnectionLease, metav1.GetOptions{})
+	if err != nil || lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != otherCluster {
+		t.Fatalf("foreign holder changed after rejection: lease=%#v err=%v", lease, err)
+	}
+}
+
 func TestKubeRequestErrorIncludesEndpointAndStatusWithoutRequestData(t *testing.T) {
 	err := kubeRequestError("PATCH", "/apis/operations.kordex.local/v1alpha1/namespaces/kordex-system/nodemaintenances/op-test", apierrors.NewBadRequest("sensitive request body"))
 	message := err.Error()
