@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate and assemble the fixed Community v0.7.0-rc.5 release artifacts."""
+"""Validate and assemble the fixed Community v0.7.0-rc.6 release artifacts."""
 
 from __future__ import annotations
 
@@ -14,8 +14,8 @@ import subprocess
 import sys
 import tarfile
 
-RELEASE_TAG = "v0.7.0-rc.5"
-SOURCE_COMMIT = "bbaf211646ed0c7588c8e48563e3c48c91ff0066"
+RELEASE_TAG = "v0.7.0-rc.6"
+SOURCE_COMMIT = "ad3d7432d86d1c3547d225b2f7638bdaa528eec3"
 SOURCE_REF = f"commit:{SOURCE_COMMIT}"
 COMPONENTS = ("control-plane", "dashboard", "agent", "agent-relay", "operator")
 ARCHITECTURE = "linux/amd64"
@@ -29,9 +29,9 @@ class ReleaseError(ValueError):
 
 def validate_release(tag: str, source_commit: str) -> None:
     if tag != RELEASE_TAG or not re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.(0|[1-9][0-9]*)", tag):
-        raise ReleaseError("only the approved SemVer release-candidate tag v0.7.0-rc.5 is accepted")
+        raise ReleaseError("only the approved SemVer release-candidate tag v0.7.0-rc.6 is accepted")
     if source_commit != SOURCE_COMMIT:
-        raise ReleaseError("release source commit does not match the pinned Community RC5 revision")
+        raise ReleaseError("release source commit does not match the pinned Community RC6 revision")
 
 
 def _read_json(path: Path) -> dict:
