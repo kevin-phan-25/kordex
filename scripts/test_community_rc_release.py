@@ -661,6 +661,21 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
 
 
 class LocalCommunityCandidateTests(unittest.TestCase):
+    def test_tool_lock_is_added_to_existing_installer_tools_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            bundle = Path(temp) / "bundle"
+            tools = bundle / "tools"
+            tools.mkdir(parents=True)
+            existing_helper = tools / "seed_agent_identity_secret.py"
+            existing_helper.write_text("packaged helper", encoding="utf-8")
+
+            lock = local_candidate.add_tool_lock(bundle)
+
+            self.assertEqual(lock.read_bytes(), (ROOT / "scripts/community-local-build-tools.json").read_bytes())
+            self.assertEqual(existing_helper.read_text(encoding="utf-8"), "packaged helper")
+            with self.assertRaisesRegex(local_candidate.CandidateError, "already contains"):
+                local_candidate.add_tool_lock(bundle)
+
     def test_buildah_archive_is_extracted_to_trivy_oci_layout_directory(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
