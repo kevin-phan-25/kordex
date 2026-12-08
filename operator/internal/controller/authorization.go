@@ -95,7 +95,7 @@ func (r *Reconciler) authorizeBoundary(ctx context.Context, m *operations.NodeMa
 	if !result.Allowed {
 		return nil, r.block(ctx, m, phase, result.Reason)
 	}
-	if !r.connected(ctx, m.Namespace) {
+	if !r.connectedForPermit(ctx, m.Namespace, p) {
 		return nil, r.block(ctx, m, phase, "ManagementDisconnected")
 	}
 	if err := r.checkKuredLock(ctx, m); err != nil {

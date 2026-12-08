@@ -30,6 +30,9 @@ const OperationVersion = "v1alpha1"
 const OperationResource = "nodemaintenances"
 const OperationFinalizer = OperationGroup + "/safe-recovery"
 const AckAnnotation = OperationGroup + "/ack-sequence"
+const RegistrationFencingGenerationAnnotation = OperationGroup + "/fencing-generation"
+const RegistrationClusterUIDAnnotation = OperationGroup + "/cluster-uid"
+const RegistrationRecoveryIDAnnotation = OperationGroup + "/registration-recovery-id"
 
 type PolicyReference struct {
 	Name       string `json:"name"`
@@ -99,10 +102,11 @@ func validName(s string, max int) bool {
 func ValidDNS1123Subdomain(s string) bool { return validName(s, 253) }
 
 type MaintenancePermit struct {
-	Version        string `json:"version"`
-	OrganizationID string `json:"organizationId"`
-	ClusterID      string `json:"clusterId"`
-	ClusterUID     string `json:"clusterUid"`
+	Version           string `json:"version"`
+	OrganizationID    string `json:"organizationId"`
+	ClusterID         string `json:"clusterId"`
+	ClusterUID        string `json:"clusterUid"`
+	FencingGeneration int64  `json:"fencingGeneration"`
 	MaintenanceRequest
 	CampaignID             string    `json:"campaignId,omitempty"`
 	CampaignStage          int       `json:"campaignStage,omitempty"`
@@ -145,7 +149,7 @@ func DecodeMaintenance(c MaintenanceCommand, keys map[string]ed25519.PublicKey) 
 	if len(key) != ed25519.PublicKeySize || !VerifyProof(key, append([]byte("kordex.maintenance.v1\n"), []byte(c.Authorization)...), c.Signature) {
 		return p, fmt.Errorf("invalid hub signature")
 	}
-	if p.Version != Version || !ValidUUID(p.OrganizationID) || !ValidUUID(p.ClusterID) || p.ClusterUID == "" || len(p.ClusterUID) > 128 || p.MaintenanceRequest.Validate() != nil || p.NotBefore.Before(p.IssuedAt) || !p.ExpiresAt.After(p.NotBefore) || p.ExpiresAt.Sub(p.IssuedAt) > 15*time.Minute {
+	if p.Version != Version || !ValidUUID(p.OrganizationID) || !ValidUUID(p.ClusterID) || p.ClusterUID == "" || len(p.ClusterUID) > 128 || p.FencingGeneration < 0 || p.MaintenanceRequest.Validate() != nil || p.NotBefore.Before(p.IssuedAt) || !p.ExpiresAt.After(p.NotBefore) || p.ExpiresAt.Sub(p.IssuedAt) > 15*time.Minute {
 		return p, fmt.Errorf("invalid permit constraints")
 	}
 	if p.CampaignID != "" {

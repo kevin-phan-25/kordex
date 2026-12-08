@@ -204,6 +204,9 @@ func run(logger *slog.Logger) error {
 	if err = reconciler.SetupWithManager(mgr); err != nil {
 		return err
 	}
+	if err = (&controller.RegistrationRecoveryReconciler{Client: mgr.GetClient(), Reader: mgr.GetAPIReader(), Keys: keys, ClusterID: cluster, Namespace: namespace}).SetupWithManager(mgr); err != nil {
+		return err
+	}
 	if err = (&controller.PolicyReconciler{Client: mgr.GetClient(), K3sEnabled: k3sExecutorEnabled && webhookEnabled}).SetupWithManager(mgr); err != nil {
 		return err
 	}

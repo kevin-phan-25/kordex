@@ -368,6 +368,12 @@ func boundedAgentRoute(method, path string) string {
 		return "/v1/agent/operations/sync"
 	case method == http.MethodPost && path == "/v1/agent/workload-logs/sync":
 		return "/v1/agent/workload-logs/sync"
+	case method == http.MethodPost && path == "/v1/agent/registration-recovery/evidence":
+		return "/v1/agent/registration-recovery/evidence"
+	case method == http.MethodGet && path == "/v1/agent/registration-recovery/authorization":
+		return "/v1/agent/registration-recovery/authorization"
+	case method == http.MethodPost && path == "/v1/agent/registration-recovery/complete":
+		return "/v1/agent/registration-recovery/complete"
 	default:
 		return "unmatched"
 	}

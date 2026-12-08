@@ -129,9 +129,12 @@ func TestVerifyNodeMaintenanceRBACRequiresDrainAndRecoveryPermissions(t *testing
 		{Verb: "list", Group: "ceph.rook.io", Resource: "cephclusters"},
 		{Verb: "list", Group: "longhorn.io", Resource: "volumes"},
 		{Namespace: "kordex-system", Verb: "update", Group: "operations.kordex.local", Resource: "nodemaintenances", Subresource: "status"},
+		{Namespace: "kordex-system", Verb: "list", Group: "operations.kordex.local", Resource: "registrationrecoveries"},
+		{Namespace: "kordex-system", Verb: "update", Group: "operations.kordex.local", Resource: "registrationrecoveries", Subresource: "status"},
 		{Namespace: "kordex-system", Verb: "watch", Group: "operations.kordex.local", Resource: "maintenancepolicies"},
 		{Namespace: "kordex-system", Verb: "list", Group: "operations.kordex.local", Resource: "maintenancecampaigns"},
 		{Namespace: "kordex-system", Verb: "get", Group: "coordination.k8s.io", Resource: "leases", Name: "kordex-hub-connection"},
+		{Namespace: "kordex-system", Verb: "update", Group: "coordination.k8s.io", Resource: "leases", Name: "kordex-hub-connection"},
 		{Namespace: "kordex-operations-ledger", Verb: "update", Group: "coordination.k8s.io", Resource: "leases", Name: "kordex-maintenance-cluster-slot"},
 		{Namespace: "kordex-operations-ledger", Verb: "create", Resource: "configmaps"},
 	}

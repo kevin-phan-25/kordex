@@ -107,7 +107,7 @@ func (r *Reconciler) reconcileProviderUpgrade(ctx context.Context, m *operations
 		}
 		return r.block(ctx, m, phase, reason)
 	}
-	if !r.connected(ctx, m.Namespace) && cp.Phase != "Submitting" && cp.Phase != "Updating" {
+	if !r.connectedForPermit(ctx, m.Namespace, permit) && cp.Phase != "Submitting" && cp.Phase != "Updating" {
 		return r.block(ctx, m, phase, "ManagementDisconnected")
 	}
 	if phase == "Validating" {
@@ -414,7 +414,7 @@ func (r *Reconciler) authorizeGKEUpdateBoundary(ctx context.Context, m *operatio
 	if currentOperation.Annotations[protocol.CancellationAnnotation] != "" {
 		return gke.NodePool{}, errors.New("provider cancellation arrived before GKE update boundary")
 	}
-	if !permit.Fresh(r.now()) || !r.connected(ctx, m.Namespace) {
+	if !permit.Fresh(r.now()) || !r.connectedForPermit(ctx, m.Namespace, permit) {
 		return gke.NodePool{}, errors.New("authorization or hub connection expired before GKE update boundary")
 	}
 	var policy operations.MaintenancePolicy

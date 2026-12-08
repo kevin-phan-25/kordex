@@ -10171,6 +10171,720 @@
           }
         }
       }
+    },
+    "/v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries": {
+      "parameters": [
+        {
+          "name": "organizationID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        {
+          "name": "clusterID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      ],
+      "post": {
+        "operationId": "initiateRegistrationRecovery",
+        "summary": "Record a two-person agent registration recovery request",
+        "security": [
+          {
+            "bootstrapBearer": []
+          },
+          {
+            "oidcBearer": []
+          }
+        ],
+        "x-kordex-role": "operator",
+        "responses": {
+          "202": {
+            "description": "Recovery workflow response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegistrationRecovery"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Membership or role denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Recovery not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Recovery state conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Recovery service unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RegistrationRecoveryRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}": {
+      "parameters": [
+        {
+          "name": "organizationID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        {
+          "name": "clusterID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        {
+          "name": "recoveryID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getRegistrationRecovery",
+        "summary": "Review saved registration recovery evidence",
+        "security": [
+          {
+            "bootstrapBearer": []
+          },
+          {
+            "oidcBearer": []
+          }
+        ],
+        "x-kordex-role": "viewer",
+        "responses": {
+          "200": {
+            "description": "Recovery workflow response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegistrationRecoveryReview"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Membership or role denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Recovery not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Recovery state conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Recovery service unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}/approve": {
+      "parameters": [
+        {
+          "name": "organizationID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        {
+          "name": "clusterID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        {
+          "name": "recoveryID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      ],
+      "post": {
+        "operationId": "approveRegistrationRecovery",
+        "summary": "Independently approve and sign a registration recovery",
+        "security": [
+          {
+            "bootstrapBearer": []
+          },
+          {
+            "oidcBearer": []
+          }
+        ],
+        "x-kordex-role": "approver",
+        "responses": {
+          "200": {
+            "description": "Recovery workflow response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegistrationRecoveryApproval"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Membership or role denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Recovery not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Recovery state conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Recovery service unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/agent/registration-recovery/authorization": {
+      "get": {
+        "operationId": "getAgentRegistrationRecoveryAuthorization",
+        "summary": "Fetch a signed recovery authorization and its evidence",
+        "security": [
+          {
+            "agentSignature": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-Kordex-Version",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Kordex-Cluster",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Kordex-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Kordex-Time",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Kordex-Nonce",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Recovery workflow response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegistrationRecoveryBundle"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized or expired identity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No authorized recovery is available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Recovery state conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Recovery service unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/agent/registration-recovery/evidence": {
+      "post": {
+        "operationId": "submitAgentRegistrationRecoveryEvidence",
+        "summary": "Submit current signed identity and operation-state evidence",
+        "security": [
+          {
+            "agentSignature": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-Kordex-Version",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Kordex-Cluster",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Kordex-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Kordex-Time",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Kordex-Nonce",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Recovery workflow response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized or expired identity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No authorized recovery is available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Recovery state conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Recovery service unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RegistrationRecoveryEvidence"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/agent/registration-recovery/complete": {
+      "post": {
+        "operationId": "completeAgentRegistrationRecovery",
+        "summary": "Record the locally applied fencing generation",
+        "security": [
+          {
+            "agentSignature": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-Kordex-Version",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Kordex-Cluster",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Kordex-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Kordex-Time",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Kordex-Nonce",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Recovery workflow response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized or expired identity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No authorized recovery is available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Recovery state conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Recovery service unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RegistrationRecoveryCompletion"
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -15794,6 +16508,280 @@
           "requestId",
           "state",
           "completedAt"
+        ]
+      },
+      "RegistrationRecoveryRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "old-identity",
+              "independent-evidence"
+            ]
+          }
+        },
+        "required": [
+          "mode"
+        ]
+      },
+      "RegistrationRecoveryOperation": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 253
+          },
+          "uid": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "phase": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "sequence": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "acknowledged": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "hasSafetyFinalizer": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "uid",
+          "phase",
+          "sequence",
+          "acknowledged",
+          "hasSafetyFinalizer"
+        ]
+      },
+      "RegistrationRecoveryEvidence": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "oldClusterId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "newClusterId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "clusterUid": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "leaseResourceVersion": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "fencingGeneration": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "nodeMaintenanceCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "activeOperationCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "pendingAcknowledgementCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "activeReservationCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "oldIdentityKeyId": {
+            "type": "string"
+          },
+          "oldIdentitySignature": {
+            "type": "string"
+          },
+          "operations": {
+            "type": "array",
+            "maxItems": 10000,
+            "items": {
+              "$ref": "#/components/schemas/RegistrationRecoveryOperation"
+            }
+          },
+          "operationDigest": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "observedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "oldClusterId",
+          "newClusterId",
+          "clusterUid",
+          "leaseResourceVersion",
+          "fencingGeneration",
+          "nodeMaintenanceCount",
+          "activeOperationCount",
+          "pendingAcknowledgementCount",
+          "activeReservationCount",
+          "operations",
+          "operationDigest",
+          "observedAt"
+        ]
+      },
+      "SignedRegistrationRecoveryAuthorization": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "authorization": {
+            "type": "string"
+          },
+          "signature": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "authorization",
+          "signature"
+        ]
+      },
+      "RegistrationRecoveryCompletion": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "recoveryId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "newClusterId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "clusterUid": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "leaseResourceVersion": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "fencingGeneration": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "recoveryId",
+          "newClusterId",
+          "clusterUid",
+          "leaseResourceVersion",
+          "fencingGeneration"
+        ]
+      },
+      "RegistrationRecovery": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "clusterId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "PendingApproval",
+              "Authorized",
+              "Rejected",
+              "Applied",
+              "Expired"
+            ]
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "old-identity",
+              "independent-evidence"
+            ]
+          },
+          "initiatedBy": {
+            "type": "string"
+          },
+          "approvedBy": {
+            "type": "string"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "clusterId",
+          "state",
+          "mode",
+          "initiatedBy",
+          "createdAt"
+        ]
+      },
+      "RegistrationRecoveryReview": {
+        "type": "object",
+        "properties": {
+          "recovery": {
+            "$ref": "#/components/schemas/RegistrationRecovery"
+          },
+          "evidence": {
+            "$ref": "#/components/schemas/RegistrationRecoveryEvidence"
+          }
+        },
+        "required": [
+          "recovery",
+          "evidence"
+        ]
+      },
+      "RegistrationRecoveryApproval": {
+        "type": "object",
+        "properties": {
+          "recovery": {
+            "$ref": "#/components/schemas/RegistrationRecovery"
+          },
+          "authorization": {
+            "$ref": "#/components/schemas/SignedRegistrationRecoveryAuthorization"
+          }
+        },
+        "required": [
+          "recovery",
+          "authorization"
+        ]
+      },
+      "RegistrationRecoveryBundle": {
+        "type": "object",
+        "properties": {
+          "authorization": {
+            "$ref": "#/components/schemas/SignedRegistrationRecoveryAuthorization"
+          },
+          "evidence": {
+            "$ref": "#/components/schemas/RegistrationRecoveryEvidence"
+          }
+        },
+        "required": [
+          "authorization",
+          "evidence"
         ]
       }
     }

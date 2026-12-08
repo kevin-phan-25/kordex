@@ -204,6 +204,9 @@ func TestCloudflareAccessCredentialsOnlyReachExactAgentRoutes(t *testing.T) {
 		{http.MethodPost, "/v1/agent/rotate"},
 		{http.MethodPost, "/v1/agent/operations/sync"},
 		{http.MethodPost, "/v1/agent/workload-logs/sync"},
+		{http.MethodPost, "/v1/agent/registration-recovery/evidence"},
+		{http.MethodGet, "/v1/agent/registration-recovery/authorization"},
+		{http.MethodPost, "/v1/agent/registration-recovery/complete"},
 	}
 	for _, route := range routes {
 		var input any

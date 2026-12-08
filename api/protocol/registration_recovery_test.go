@@ -1,0 +1,190 @@
+package protocol
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"strings"
+	"testing"
+	"time"
+)
+
+func validRecoveryAuthorization(now time.Time) RegistrationRecoveryAuthorization {
+	digest, _ := RegistrationRecoveryOperationDigest([]RegistrationRecoveryOperation{})
+	return RegistrationRecoveryAuthorization{
+		RecoveryID:                "33333333-3333-4333-8333-333333333333",
+		OldClusterID:              "11111111-1111-4111-8111-111111111111",
+		NewClusterID:              "22222222-2222-4222-8222-222222222222",
+		ClusterUID:                "kube-system-uid",
+		ExpectedLeaseVersion:      "21826",
+		ExpectedFencingGeneration: 4,
+		NewFencingGeneration:      5,
+		OperationDigest:           digest,
+		Initiator:                 "oidc:operator",
+		Approver:                  "oidc:approver",
+		Mode:                      RecoveryModeIndependent,
+		IssuedAt:                  now,
+		ExpiresAt:                 now.Add(time.Minute),
+	}
+}
+
+func TestRegistrationRecoveryAuthorizationBindsLeaseIdentityAndGeneration(t *testing.T) {
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	signed, err := SignRegistrationRecovery(validRecoveryAuthorization(now), private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verified, err := VerifyRegistrationRecovery(signed, map[string]ed25519.PublicKey{KeyID(public): public}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if verified.OldClusterID != "11111111-1111-4111-8111-111111111111" || verified.NewClusterID != "22222222-2222-4222-8222-222222222222" || verified.ExpectedLeaseVersion != "21826" || verified.NewFencingGeneration != 5 {
+		t.Fatalf("verified recovery authorization lost its bindings: %#v", verified)
+	}
+}
+
+func TestRegistrationRecoveryAuthorizationRejectsWrongIdentityAndStaleGeneration(t *testing.T) {
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	for name, change := range map[string]func(*RegistrationRecoveryAuthorization){
+		"same identity":                     func(a *RegistrationRecoveryAuthorization) { a.NewClusterID = a.OldClusterID },
+		"non-increasing fencing generation": func(a *RegistrationRecoveryAuthorization) { a.NewFencingGeneration = a.ExpectedFencingGeneration },
+		"missing Lease version":             func(a *RegistrationRecoveryAuthorization) { a.ExpectedLeaseVersion = "" },
+		"invalid operation digest":          func(a *RegistrationRecoveryAuthorization) { a.OperationDigest = "not-a-digest" },
+		"expired authorization":             func(a *RegistrationRecoveryAuthorization) { a.ExpiresAt = now.Add(-time.Second) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := validRecoveryAuthorization(now)
+			change(&a)
+			signed, signErr := SignRegistrationRecovery(a, private)
+			if signErr != nil {
+				t.Fatal(signErr)
+			}
+			if _, verifyErr := VerifyRegistrationRecovery(signed, map[string]ed25519.PublicKey{KeyID(public): public}, now); verifyErr == nil {
+				t.Fatal("invalid recovery authorization was accepted")
+			}
+		})
+	}
+	valid, err := SignRegistrationRecovery(validRecoveryAuthorization(now), private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = VerifyRegistrationRecovery(valid, map[string]ed25519.PublicKey{}, now); err == nil {
+		t.Fatal("untrusted signing identity was accepted")
+	}
+	valid.Signature = strings.Repeat("A", 86)
+	if _, err = VerifyRegistrationRecovery(valid, map[string]ed25519.PublicKey{KeyID(public): public}, now); err == nil {
+		t.Fatal("modified signature was accepted")
+	}
+}
+
+func TestRegistrationRecoveryEvidenceRejectsUnresolvedOperationsAndStaleObservation(t *testing.T) {
+	now := time.Now().UTC()
+	operations := []RegistrationRecoveryOperation{
+		{Name: "op-1", UID: "uid-1", Phase: "Succeeded", Sequence: 2, Acknowledged: 2},
+		{Name: "op-2", UID: "uid-2", Phase: "Draining", Sequence: 1, Acknowledged: 1},
+	}
+	digest, err := RegistrationRecoveryOperationDigest(operations)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence := RegistrationRecoveryEvidence{
+		OldClusterID: "11111111-1111-4111-8111-111111111111", NewClusterID: "22222222-2222-4222-8222-222222222222",
+		ClusterUID: "kube-system-uid", LeaseResourceVersion: "21826", FencingGeneration: 4,
+		NodeMaintenanceCount: 2, ActiveOperationCount: 1, PendingAcknowledgement: 0,
+		ActiveReservationCount: 0,
+		Operations:             operations, OperationDigest: digest, ObservedAt: now,
+	}
+	if err := evidence.ValidateAt(now); err != nil {
+		t.Fatal(err)
+	}
+	evidence.ActiveOperationCount = 0
+	if err := evidence.ValidateAt(now); err == nil {
+		t.Fatal("operation counts that disagree with the authenticated snapshot were accepted")
+	}
+	evidence.ActiveOperationCount = 1
+	evidence.ObservedAt = now.Add(-6 * time.Minute)
+	if err := evidence.ValidateAt(now); err == nil {
+		t.Fatal("stale evidence was accepted")
+	}
+}
+
+func TestRegistrationRecoveryDecisionRequiresExactIndependentEvidence(t *testing.T) {
+	now := time.Now().UTC()
+	operations := []RegistrationRecoveryOperation{}
+	digest, err := RegistrationRecoveryOperationDigest(operations)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence := RegistrationRecoveryEvidence{
+		OldClusterID: "11111111-1111-4111-8111-111111111111", NewClusterID: "22222222-2222-4222-8222-222222222222",
+		ClusterUID: "kube-system-uid", LeaseResourceVersion: "21826", FencingGeneration: 4,
+		NodeMaintenanceCount: 0, Operations: operations, OperationDigest: digest, ObservedAt: now,
+	}
+	authorization := validRecoveryAuthorization(now)
+	if err := ValidateRegistrationRecoveryDecision(evidence, authorization, now); err != nil {
+		t.Fatalf("authorized recovery was rejected: %v", err)
+	}
+	cases := map[string]func(*RegistrationRecoveryEvidence, *RegistrationRecoveryAuthorization){
+		"wrong new identity": func(e *RegistrationRecoveryEvidence, _ *RegistrationRecoveryAuthorization) {
+			e.NewClusterID = "44444444-4444-4444-8444-444444444444"
+		},
+		"lost acknowledgement": func(e *RegistrationRecoveryEvidence, _ *RegistrationRecoveryAuthorization) {
+			e.PendingAcknowledgement = 1
+		},
+		"interrupted operation": func(e *RegistrationRecoveryEvidence, _ *RegistrationRecoveryAuthorization) {
+			e.ActiveOperationCount = 1
+		},
+		"retained reservation": func(e *RegistrationRecoveryEvidence, _ *RegistrationRecoveryAuthorization) {
+			e.ActiveReservationCount = 1
+		},
+		"interrupted takeover resource version": func(e *RegistrationRecoveryEvidence, _ *RegistrationRecoveryAuthorization) {
+			e.LeaseResourceVersion = "21827"
+		},
+		"stale generation": func(_ *RegistrationRecoveryEvidence, a *RegistrationRecoveryAuthorization) {
+			a.ExpectedFencingGeneration = 3
+		},
+		"same identity approval": func(_ *RegistrationRecoveryEvidence, a *RegistrationRecoveryAuthorization) { a.Approver = a.Initiator },
+		"unauthenticated old identity": func(e *RegistrationRecoveryEvidence, a *RegistrationRecoveryAuthorization) {
+			a.Mode = RecoveryModeOldIdentity
+		},
+		"elapsed expiry is not authority": func(_ *RegistrationRecoveryEvidence, a *RegistrationRecoveryAuthorization) {
+			a.ExpiresAt = now.Add(-time.Second)
+		},
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			e, a := evidence, authorization
+			mutate(&e, &a)
+			if err := ValidateRegistrationRecoveryDecision(e, a, now); err == nil {
+				t.Fatal("unsafe recovery decision was accepted")
+			}
+		})
+	}
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldIdentityEvidence, err := SignRegistrationRecoveryEvidence(evidence, private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !VerifyRegistrationRecoveryOldIdentity(oldIdentityEvidence, public) {
+		t.Fatal("old identity proof did not verify")
+	}
+	oldIdentityAuthorization := authorization
+	oldIdentityAuthorization.Mode = RecoveryModeOldIdentity
+	if err := ValidateRegistrationRecoveryDecision(oldIdentityEvidence, oldIdentityAuthorization, now); err != nil {
+		t.Fatalf("old and new identity authenticated handoff was rejected: %v", err)
+	}
+	oldIdentityEvidence.OperationDigest = strings.Repeat("c", 64)
+	if VerifyRegistrationRecoveryOldIdentity(oldIdentityEvidence, public) {
+		t.Fatal("modified old identity proof was accepted")
+	}
+}

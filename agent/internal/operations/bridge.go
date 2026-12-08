@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +32,9 @@ import (
 )
 
 var Resource = schema.GroupVersionResource{Group: protocol.OperationGroup, Version: protocol.OperationVersion, Resource: protocol.OperationResource}
+var RecoveryResource = schema.GroupVersionResource{Group: protocol.OperationGroup, Version: protocol.OperationVersion, Resource: "registrationrecoveries"}
+
+var ErrRegistrationRecoveryPending = errors.New("registration recovery awaits independent authorization and local reconciliation")
 
 type Bridge struct {
 	Remote     *client.Client
@@ -42,7 +46,15 @@ type Bridge struct {
 func (b *Bridge) Sync(ctx context.Context, key ed25519.PrivateKey) error {
 	lease, err := b.connectionLease(ctx)
 	if err != nil {
+		if lease != nil && lease.Spec.HolderIdentity != nil && *lease.Spec.HolderIdentity != "" && *lease.Spec.HolderIdentity != b.Remote.ClusterID {
+			return b.recoverForeignRegistration(ctx, key, lease)
+		}
 		return err
+	}
+	if lease.Annotations[protocol.RegistrationRecoveryIDAnnotation] != "" {
+		if err = b.completeRegistrationRecovery(ctx, key, lease); err != nil {
+			return err
+		}
 	}
 	inbox := b.Dynamic.Resource(Resource).Namespace(b.Namespace)
 	input := protocol.OperationSync{Reports: []protocol.OperationReport{}}
@@ -173,9 +185,49 @@ func (b *Bridge) Sync(ctx context.Context, key ed25519.PrivateKey) error {
 	lease.Spec.HolderIdentity = &holder
 	lease.Spec.RenewTime = &renewed
 	lease.Spec.LeaseDurationSeconds = &duration
+	clusterNamespace, err := b.Kubernetes.CoreV1().Namespaces().Get(ctx, "kube-system", metav1.GetOptions{})
+	if err != nil {
+		return kubeRequestError("GET", "/api/v1/namespaces/kube-system", err)
+	}
+	if clusterNamespace.UID == "" {
+		return fmt.Errorf("Kubernetes cluster identity is unavailable")
+	}
+	generation := int64(0)
+	if raw := lease.Annotations[protocol.RegistrationFencingGenerationAnnotation]; raw != "" {
+		generation, err = strconv.ParseInt(raw, 10, 64)
+		if err != nil || generation < 0 {
+			return fmt.Errorf("invalid connection Lease fencing generation")
+		}
+	}
+	if lease.Annotations == nil {
+		lease.Annotations = map[string]string{}
+	}
+	lease.Annotations[protocol.RegistrationFencingGenerationAnnotation] = strconv.FormatInt(generation, 10)
+	lease.Annotations[protocol.RegistrationClusterUIDAnnotation] = string(clusterNamespace.UID)
 	_, err = b.Kubernetes.CoordinationV1().Leases(b.Namespace).Update(ctx, lease, metav1.UpdateOptions{})
 	if err != nil {
 		return kubeRequestError("PUT", "/apis/coordination.k8s.io/v1/namespaces/"+b.Namespace+"/leases/"+protocol.ConnectionLease, err)
+	}
+	return nil
+}
+
+func (b *Bridge) completeRegistrationRecovery(ctx context.Context, key ed25519.PrivateKey, lease *coordinationv1.Lease) error {
+	recoveryID := lease.Annotations[protocol.RegistrationRecoveryIDAnnotation]
+	generation, err := strconv.ParseInt(lease.Annotations[protocol.RegistrationFencingGenerationAnnotation], 10, 64)
+	if err != nil || generation <= 0 || !protocol.ValidUUID(recoveryID) || lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != b.Remote.ClusterID {
+		return fmt.Errorf("invalid recovered connection Lease")
+	}
+	clusterNamespace, err := b.Kubernetes.CoreV1().Namespaces().Get(ctx, "kube-system", metav1.GetOptions{})
+	if err != nil {
+		return kubeRequestError("GET", "/api/v1/namespaces/kube-system", err)
+	}
+	clusterUID := string(clusterNamespace.UID)
+	if clusterUID == "" || lease.Annotations[protocol.RegistrationClusterUIDAnnotation] != clusterUID {
+		return fmt.Errorf("recovered connection Lease cluster identity mismatch")
+	}
+	completion := protocol.RegistrationRecoveryCompletion{RecoveryID: recoveryID, NewClusterID: b.Remote.ClusterID, ClusterUID: clusterUID, LeaseResourceVersion: lease.ResourceVersion, FencingGeneration: generation}
+	if err = b.Remote.Call(ctx, "POST", "/v1/agent/registration-recovery/complete", completion, nil, key); err != nil {
+		return fmt.Errorf("record local registration recovery: %w", err)
 	}
 	return nil
 }
@@ -186,9 +238,140 @@ func (b *Bridge) connectionLease(ctx context.Context) (*coordinationv1.Lease, er
 		return nil, kubeRequestError("GET", "/apis/coordination.k8s.io/v1/namespaces/"+b.Namespace+"/leases/"+protocol.ConnectionLease, err)
 	}
 	if lease.Spec.HolderIdentity != nil && *lease.Spec.HolderIdentity != "" && *lease.Spec.HolderIdentity != b.Remote.ClusterID {
-		return nil, fmt.Errorf("connection lease belongs to another cluster")
+		return lease, fmt.Errorf("connection lease belongs to another cluster")
 	}
 	return lease, nil
+}
+
+func (b *Bridge) recoverForeignRegistration(ctx context.Context, key ed25519.PrivateKey, lease *coordinationv1.Lease) error {
+	if lease == nil || lease.Spec.HolderIdentity == nil || !protocol.ValidUUID(*lease.Spec.HolderIdentity) || len(key) != ed25519.PrivateKeySize {
+		return ErrRegistrationRecoveryPending
+	}
+	clusterNamespace, err := b.Kubernetes.CoreV1().Namespaces().Get(ctx, "kube-system", metav1.GetOptions{})
+	if err != nil {
+		return kubeRequestError("GET", "/api/v1/namespaces/kube-system", err)
+	}
+	generation := int64(0)
+	if raw := lease.Annotations[protocol.RegistrationFencingGenerationAnnotation]; raw != "" {
+		generation, err = strconv.ParseInt(raw, 10, 64)
+		if err != nil || generation < 0 {
+			return fmt.Errorf("invalid connection Lease fencing generation")
+		}
+	}
+	now := time.Now().UTC()
+	evidence := protocol.RegistrationRecoveryEvidence{
+		OldClusterID: *lease.Spec.HolderIdentity, NewClusterID: b.Remote.ClusterID,
+		ClusterUID: string(clusterNamespace.UID), LeaseResourceVersion: lease.ResourceVersion,
+		FencingGeneration: generation, ObservedAt: now,
+	}
+	if evidence.ClusterUID == "" {
+		return fmt.Errorf("Kubernetes cluster identity is unavailable")
+	}
+	items, err := b.Dynamic.Resource(Resource).Namespace(b.Namespace).List(ctx, metav1.ListOptions{Limit: 10000})
+	if err != nil {
+		return kubeRequestError("LIST", "/apis/operations.kordex.local/v1alpha1/namespaces/"+b.Namespace+"/nodemaintenances", err)
+	}
+	if len(items.Items) > protocol.MaxRegistrationRecoveryOperations {
+		return fmt.Errorf("too many durable maintenance records to recover safely")
+	}
+	if items.GetContinue() != "" {
+		return fmt.Errorf("maintenance history exceeds registration recovery snapshot bounds")
+	}
+	snapshots := make([]protocol.RegistrationRecoveryOperation, 0, len(items.Items))
+	for i := range items.Items {
+		var maintenance operations.NodeMaintenance
+		if err = runtime.DefaultUnstructuredConverter.FromUnstructured(items.Items[i].Object, &maintenance); err != nil {
+			return err
+		}
+		acknowledged := int64(0)
+		if raw := maintenance.Annotations[protocol.AckAnnotation]; raw != "" {
+			acknowledged, err = strconv.ParseInt(raw, 10, 64)
+			if err != nil || acknowledged < 0 {
+				return fmt.Errorf("invalid durable operation acknowledgement")
+			}
+		}
+		evidence.NodeMaintenanceCount++
+		if !protocol.TerminalPhase(maintenance.Status.Phase) {
+			evidence.ActiveOperationCount++
+		}
+		if acknowledged < maintenance.Status.Sequence {
+			evidence.PendingAcknowledgement++
+		}
+		hasFinalizer := false
+		for _, finalizer := range maintenance.Finalizers {
+			if finalizer == protocol.OperationFinalizer {
+				hasFinalizer = true
+				break
+			}
+		}
+		snapshots = append(snapshots, protocol.RegistrationRecoveryOperation{Name: maintenance.Name, UID: string(maintenance.UID), Phase: maintenance.Status.Phase, Sequence: maintenance.Status.Sequence, Acknowledged: acknowledged, HasSafetyFinalizer: hasFinalizer})
+	}
+	slot, slotErr := b.Kubernetes.CoordinationV1().Leases(protocol.SlotNamespace).Get(ctx, protocol.SlotLease, metav1.GetOptions{})
+	if slotErr == nil && slot.Spec.HolderIdentity != nil && *slot.Spec.HolderIdentity != "" {
+		evidence.ActiveReservationCount = 1
+	} else if slotErr != nil && !apierrors.IsNotFound(slotErr) {
+		return kubeRequestError("GET", "/apis/coordination.k8s.io/v1/namespaces/"+protocol.SlotNamespace+"/leases/"+protocol.SlotLease, slotErr)
+	}
+	evidence.Operations = snapshots
+	evidence.OperationDigest, err = protocol.RegistrationRecoveryOperationDigest(snapshots)
+	if err != nil {
+		return err
+	}
+	if err = evidence.ValidateAt(now); err != nil {
+		return err
+	}
+	var bundle struct {
+		Authorization protocol.SignedRegistrationRecoveryAuthorization `json:"authorization"`
+		Evidence      protocol.RegistrationRecoveryEvidence            `json:"evidence"`
+	}
+	err = b.Remote.Call(ctx, "GET", "/v1/agent/registration-recovery/authorization", nil, &bundle, key)
+	if apiErr, ok := err.(*client.APIError); ok && apiErr.Status == 404 {
+		if err = b.Remote.Call(ctx, "POST", "/v1/agent/registration-recovery/evidence", evidence, nil, key); err != nil {
+			return fmt.Errorf("submit registration recovery evidence: %w", err)
+		}
+		err = b.Remote.Call(ctx, "GET", "/v1/agent/registration-recovery/authorization", nil, &bundle, key)
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrRegistrationRecoveryPending, err)
+	}
+	var authorization protocol.RegistrationRecoveryAuthorization
+	currentEvidence := evidence
+	currentEvidence.ObservedAt = bundle.Evidence.ObservedAt
+	if json.Unmarshal([]byte(bundle.Authorization.Authorization), &authorization) != nil || !reflect.DeepEqual(bundle.Evidence, currentEvidence) || protocol.ValidateRegistrationRecoveryDecision(bundle.Evidence, authorization, now) != nil {
+		return fmt.Errorf("registration recovery authorization does not match current local evidence")
+	}
+	resource := b.Dynamic.Resource(RecoveryResource).Namespace(b.Namespace)
+	cr := operations.RegistrationRecovery{
+		TypeMeta:   metav1.TypeMeta{APIVersion: operations.GroupVersion.String(), Kind: "RegistrationRecovery"},
+		ObjectMeta: metav1.ObjectMeta{Name: "recovery-" + authorization.RecoveryID, Namespace: b.Namespace},
+		Spec:       operations.RegistrationRecoverySpec{Authorization: bundle.Authorization.Authorization, Signature: bundle.Authorization.Signature, Evidence: mustRecoveryEvidence(bundle.Evidence)},
+	}
+	data, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&cr)
+	if err != nil {
+		return err
+	}
+	_, err = resource.Create(ctx, &unstructured.Unstructured{Object: data}, metav1.CreateOptions{})
+	if apierrors.IsAlreadyExists(err) {
+		current, getErr := resource.Get(ctx, cr.Name, metav1.GetOptions{})
+		if getErr != nil {
+			return kubeRequestError("GET", "/apis/operations.kordex.local/v1alpha1/namespaces/"+b.Namespace+"/registrationrecoveries/"+cr.Name, getErr)
+		}
+		authorizationValue, _, _ := unstructured.NestedString(current.Object, "spec", "authorization")
+		signatureValue, _, _ := unstructured.NestedString(current.Object, "spec", "signature")
+		if authorizationValue != cr.Spec.Authorization || signatureValue != cr.Spec.Signature {
+			return fmt.Errorf("registration recovery ID payload conflict")
+		}
+		err = nil
+	}
+	if err != nil {
+		return kubeRequestError("POST", "/apis/operations.kordex.local/v1alpha1/namespaces/"+b.Namespace+"/registrationrecoveries", err)
+	}
+	return ErrRegistrationRecoveryPending
+}
+
+func mustRecoveryEvidence(evidence protocol.RegistrationRecoveryEvidence) string {
+	data, _ := json.Marshal(evidence)
+	return string(data)
 }
 
 func (b *Bridge) readPodLog(parent context.Context, request protocol.PodLogRequest) protocol.PodLogResult {
