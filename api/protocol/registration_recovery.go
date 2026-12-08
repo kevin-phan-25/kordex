@@ -14,6 +14,7 @@ import (
 )
 
 const RegistrationRecoveryDomain = "kordex.registration-recovery.v1\n"
+const RegistrationRecoveryTransferDomain = "kordex.registration-recovery-transfer.v1\n"
 const MaxRegistrationRecoveryOperations = 10000
 const MaxRegistrationRecoveryEvidenceBytes = 256 << 10
 
@@ -166,6 +167,9 @@ func registrationRecoveryEvidenceSigningBytes(e RegistrationRecoveryEvidence) ([
 func registrationRecoveryNewIdentitySigningBytes(e RegistrationRecoveryEvidence) ([]byte, error) {
 	// The replacement proof is independent of whether the former identity can
 	// participate. Old-identity fields are separately authenticated when present.
+	// ManagedClusterID remains part of the signed bytes when supplied. The hub
+	// preserves omission and binds the derived permanent identity in its signed
+	// authorization rather than mutating signed evidence after receipt.
 	e.OldIdentityKeyID = ""
 	e.OldIdentitySignature = ""
 	e.NewIdentitySignature = ""
@@ -198,6 +202,7 @@ func VerifyRegistrationRecoveryOldIdentity(e RegistrationRecoveryEvidence, key e
 type RegistrationRecoveryAuthorization struct {
 	Version                   string    `json:"version"`
 	RecoveryID                string    `json:"recoveryId"`
+	OrganizationID            string    `json:"organizationId"`
 	OldClusterID              string    `json:"oldClusterId"`
 	NewClusterID              string    `json:"newClusterId"`
 	ManagedClusterID          string    `json:"managedClusterId"`
@@ -221,18 +226,149 @@ type SignedRegistrationRecoveryAuthorization struct {
 }
 
 type RegistrationRecoveryCompletion struct {
-	RecoveryID           string `json:"recoveryId"`
-	NewClusterID         string `json:"newClusterId"`
-	ManagedClusterID     string `json:"managedClusterId"`
-	NewIdentityKeyID     string `json:"newIdentityKeyId"`
-	ClusterUID           string `json:"clusterUid"`
-	LeaseResourceVersion string `json:"leaseResourceVersion"`
-	FencingGeneration    int64  `json:"fencingGeneration"`
+	RecoveryID           string                                    `json:"recoveryId"`
+	NewClusterID         string                                    `json:"newClusterId"`
+	ManagedClusterID     string                                    `json:"managedClusterId"`
+	NewIdentityKeyID     string                                    `json:"newIdentityKeyId"`
+	ClusterUID           string                                    `json:"clusterUid"`
+	LeaseResourceVersion string                                    `json:"leaseResourceVersion"`
+	FencingGeneration    int64                                     `json:"fencingGeneration"`
+	TransferReceipt      SignedRegistrationRecoveryTransferReceipt `json:"transferReceipt"`
 }
 
 func (c RegistrationRecoveryCompletion) Validate() bool {
 	return ValidUUID(c.RecoveryID) && ValidUUID(c.NewClusterID) && ValidUUID(c.ManagedClusterID) && len(c.NewIdentityKeyID) == 64 && c.ClusterUID != "" && len(c.ClusterUID) <= 128 &&
-		c.LeaseResourceVersion != "" && len(c.LeaseResourceVersion) <= 64 && c.FencingGeneration > 0
+		c.LeaseResourceVersion != "" && len(c.LeaseResourceVersion) <= 64 && c.FencingGeneration > 0 &&
+		validRegistrationRecoveryTransfer(c.TransferReceipt.Receipt) && len(c.TransferReceipt.Signature) == 86
+}
+
+// RegistrationRecoveryTransferReceipt is signed by the pre-provisioned local
+// operator key only after the Kubernetes API has committed the Lease CAS.
+// The replacement agent transports this receipt but cannot create it.
+type RegistrationRecoveryTransferReceipt struct {
+	Version                      string    `json:"version"`
+	RecoveryID                   string    `json:"recoveryId"`
+	OrganizationID               string    `json:"organizationId"`
+	ManagedClusterID             string    `json:"managedClusterId"`
+	OldRegistrationID            string    `json:"oldRegistrationId"`
+	NewRegistrationID            string    `json:"newRegistrationId"`
+	NewIdentityKeyID             string    `json:"newIdentityKeyId"`
+	ClusterUID                   string    `json:"clusterUid"`
+	ExpectedLeaseResourceVersion string    `json:"expectedLeaseResourceVersion"`
+	LeaseResourceVersion         string    `json:"leaseResourceVersion"`
+	ExpectedFencingGeneration    int64     `json:"expectedFencingGeneration"`
+	FencingGeneration            int64     `json:"fencingGeneration"`
+	OperationDigest              string    `json:"operationDigest"`
+	TransferredAt                time.Time `json:"transferredAt"`
+	KeyID                        string    `json:"keyId"`
+}
+
+type SignedRegistrationRecoveryTransferReceipt struct {
+	Receipt   RegistrationRecoveryTransferReceipt `json:"receipt"`
+	Signature string                              `json:"signature"`
+}
+
+// RegistrationRecoveryCancellationReceipt proves that, after authorization
+// expiry, the local operator observed the old holder and fencing generation
+// still in place. It never authorizes or mutates the Lease.
+type RegistrationRecoveryCancellationReceipt struct {
+	Version                      string    `json:"version"`
+	RecoveryID                   string    `json:"recoveryId"`
+	OrganizationID               string    `json:"organizationId"`
+	ManagedClusterID             string    `json:"managedClusterId"`
+	OldRegistrationID            string    `json:"oldRegistrationId"`
+	NewRegistrationID            string    `json:"newRegistrationId"`
+	NewIdentityKeyID             string    `json:"newIdentityKeyId"`
+	ClusterUID                   string    `json:"clusterUid"`
+	ObservedHolderID             string    `json:"observedHolderId"`
+	ExpectedLeaseResourceVersion string    `json:"expectedLeaseResourceVersion"`
+	ObservedLeaseResourceVersion string    `json:"observedLeaseResourceVersion"`
+	ExpectedFencingGeneration    int64     `json:"expectedFencingGeneration"`
+	FencingGeneration            int64     `json:"fencingGeneration"`
+	OperationDigest              string    `json:"operationDigest"`
+	ObservedAt                   time.Time `json:"observedAt"`
+	KeyID                        string    `json:"keyId"`
+}
+
+type SignedRegistrationRecoveryCancellationReceipt struct {
+	Receipt   RegistrationRecoveryCancellationReceipt `json:"receipt"`
+	Signature string                                  `json:"signature"`
+}
+
+func SignRegistrationRecoveryTransfer(r RegistrationRecoveryTransferReceipt, key ed25519.PrivateKey) (SignedRegistrationRecoveryTransferReceipt, error) {
+	if len(key) != ed25519.PrivateKeySize {
+		return SignedRegistrationRecoveryTransferReceipt{}, fmt.Errorf("invalid operator recovery signing key")
+	}
+	r.Version = Version
+	r.KeyID = KeyID(key.Public().(ed25519.PublicKey))
+	if !validRegistrationRecoveryTransfer(r) {
+		return SignedRegistrationRecoveryTransferReceipt{}, fmt.Errorf("invalid registration recovery transfer receipt")
+	}
+	data, err := json.Marshal(r)
+	if err != nil {
+		return SignedRegistrationRecoveryTransferReceipt{}, err
+	}
+	return SignedRegistrationRecoveryTransferReceipt{Receipt: r, Signature: Proof(key, append([]byte(RegistrationRecoveryTransferDomain), data...))}, nil
+}
+
+func VerifyRegistrationRecoveryTransfer(s SignedRegistrationRecoveryTransferReceipt, public ed25519.PublicKey) error {
+	r := s.Receipt
+	if len(public) != ed25519.PublicKeySize || r.KeyID != KeyID(public) || !validRegistrationRecoveryTransfer(r) {
+		return fmt.Errorf("invalid registration recovery transfer receipt")
+	}
+	data, err := json.Marshal(r)
+	if err != nil || !VerifyProof(public, append([]byte(RegistrationRecoveryTransferDomain), data...), s.Signature) {
+		return fmt.Errorf("invalid registration recovery transfer signature")
+	}
+	return nil
+}
+
+func SignRegistrationRecoveryCancellation(r RegistrationRecoveryCancellationReceipt, key ed25519.PrivateKey) (SignedRegistrationRecoveryCancellationReceipt, error) {
+	if len(key) != ed25519.PrivateKeySize {
+		return SignedRegistrationRecoveryCancellationReceipt{}, fmt.Errorf("invalid operator recovery signing key")
+	}
+	r.Version = Version
+	r.KeyID = KeyID(key.Public().(ed25519.PublicKey))
+	if !validRegistrationRecoveryCancellation(r) {
+		return SignedRegistrationRecoveryCancellationReceipt{}, fmt.Errorf("invalid registration recovery cancellation receipt")
+	}
+	data, err := json.Marshal(r)
+	if err != nil {
+		return SignedRegistrationRecoveryCancellationReceipt{}, err
+	}
+	return SignedRegistrationRecoveryCancellationReceipt{Receipt: r, Signature: Proof(key, append([]byte(RegistrationRecoveryTransferDomain+"cancel\n"), data...))}, nil
+}
+
+func VerifyRegistrationRecoveryCancellation(s SignedRegistrationRecoveryCancellationReceipt, public ed25519.PublicKey) error {
+	r := s.Receipt
+	if len(public) != ed25519.PublicKeySize || r.KeyID != KeyID(public) || !validRegistrationRecoveryCancellation(r) {
+		return fmt.Errorf("invalid registration recovery cancellation receipt")
+	}
+	data, err := json.Marshal(r)
+	if err != nil || !VerifyProof(public, append([]byte(RegistrationRecoveryTransferDomain+"cancel\n"), data...), s.Signature) {
+		return fmt.Errorf("invalid registration recovery cancellation signature")
+	}
+	return nil
+}
+
+func validRegistrationRecoveryCancellation(r RegistrationRecoveryCancellationReceipt) bool {
+	return r.Version == Version && ValidUUID(r.RecoveryID) && ValidUUID(r.OrganizationID) && ValidUUID(r.ManagedClusterID) &&
+		ValidUUID(r.OldRegistrationID) && ValidUUID(r.NewRegistrationID) && r.OldRegistrationID != r.NewRegistrationID &&
+		len(r.NewIdentityKeyID) == 64 && r.ClusterUID != "" && len(r.ClusterUID) <= 128 && r.ObservedHolderID == r.OldRegistrationID &&
+		r.ExpectedLeaseResourceVersion != "" && len(r.ExpectedLeaseResourceVersion) <= 64 &&
+		r.ObservedLeaseResourceVersion != "" && len(r.ObservedLeaseResourceVersion) <= 64 &&
+		r.ExpectedFencingGeneration >= 0 && r.FencingGeneration == r.ExpectedFencingGeneration && validDigest(r.OperationDigest) &&
+		!r.ObservedAt.IsZero() && len(r.KeyID) == 64
+}
+
+func validRegistrationRecoveryTransfer(r RegistrationRecoveryTransferReceipt) bool {
+	return r.Version == Version && ValidUUID(r.RecoveryID) && ValidUUID(r.OrganizationID) && ValidUUID(r.ManagedClusterID) &&
+		ValidUUID(r.OldRegistrationID) && ValidUUID(r.NewRegistrationID) && r.OldRegistrationID != r.NewRegistrationID &&
+		len(r.NewIdentityKeyID) == 64 && r.ClusterUID != "" && len(r.ClusterUID) <= 128 &&
+		r.ExpectedLeaseResourceVersion != "" && len(r.ExpectedLeaseResourceVersion) <= 64 &&
+		r.LeaseResourceVersion != "" && len(r.LeaseResourceVersion) <= 64 && r.ExpectedLeaseResourceVersion != r.LeaseResourceVersion &&
+		r.ExpectedFencingGeneration >= 0 && r.FencingGeneration == r.ExpectedFencingGeneration+1 && validDigest(r.OperationDigest) &&
+		!r.TransferredAt.IsZero() && len(r.KeyID) == 64
 }
 
 func SignRegistrationRecovery(a RegistrationRecoveryAuthorization, key ed25519.PrivateKey) (SignedRegistrationRecoveryAuthorization, error) {
@@ -262,7 +398,7 @@ func VerifyRegistrationRecovery(s SignedRegistrationRecoveryAuthorization, keys 
 	if len(key) != ed25519.PublicKeySize || !VerifyProof(key, append([]byte(RegistrationRecoveryDomain), []byte(s.Authorization)...), s.Signature) {
 		return a, fmt.Errorf("invalid recovery signature")
 	}
-	if a.Version != Version || !ValidUUID(a.RecoveryID) || !ValidUUID(a.OldClusterID) || !ValidUUID(a.NewClusterID) || a.OldClusterID == a.NewClusterID || !ValidUUID(a.ManagedClusterID) || len(a.NewIdentityKeyID) != 64 ||
+	if a.Version != Version || !ValidUUID(a.RecoveryID) || !ValidUUID(a.OrganizationID) || !ValidUUID(a.OldClusterID) || !ValidUUID(a.NewClusterID) || a.OldClusterID == a.NewClusterID || !ValidUUID(a.ManagedClusterID) || len(a.NewIdentityKeyID) != 64 ||
 		strings.TrimSpace(a.ClusterUID) == "" || len(a.ClusterUID) > 128 || a.ExpectedLeaseVersion == "" || len(a.ExpectedLeaseVersion) > 64 ||
 		a.ExpectedFencingGeneration < 0 || a.NewFencingGeneration <= a.ExpectedFencingGeneration || !validDigest(a.OperationDigest) ||
 		strings.TrimSpace(a.Initiator) == "" || len(a.Initiator) > 255 || strings.TrimSpace(a.Approver) == "" || len(a.Approver) > 255 || a.Initiator == a.Approver ||
@@ -280,7 +416,7 @@ func ValidateRegistrationRecoveryDecision(e RegistrationRecoveryEvidence, a Regi
 	if err := e.ValidateAt(now); err != nil {
 		return err
 	}
-	if a.OldClusterID != e.OldClusterID || a.NewClusterID != e.NewClusterID || !ValidUUID(e.ManagedClusterID) || a.ManagedClusterID != e.ManagedClusterID || a.NewIdentityKeyID != e.NewIdentityKeyID || a.ClusterUID != e.ClusterUID ||
+	if a.OldClusterID != e.OldClusterID || a.NewClusterID != e.NewClusterID || !ValidUUID(a.ManagedClusterID) || e.ManagedClusterID != "" && a.ManagedClusterID != e.ManagedClusterID || a.NewIdentityKeyID != e.NewIdentityKeyID || a.ClusterUID != e.ClusterUID ||
 		a.ExpectedLeaseVersion != e.LeaseResourceVersion || a.ExpectedFencingGeneration != e.FencingGeneration ||
 		a.OperationDigest != e.OperationDigest || a.NewFencingGeneration <= e.FencingGeneration ||
 		a.Initiator == a.Approver || a.Initiator == "" || a.Approver == "" || !a.ExpiresAt.After(now) {

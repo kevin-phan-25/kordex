@@ -262,6 +262,9 @@ func TestRegistrationLeaseBoundaryAllowsOnlySignedFencedRecovery(t *testing.T) {
 	}
 	h := startRegistrationAdmissionTest(t, true)
 	defer h.stopServer()
+	// The deployed operator still knows the old registration; the signed local
+	// authorization must select the replacement identity for transfer.
+	h.boundary.RegistrationID = registrationOldID
 	operator, err := kubernetes.NewForConfig(h.serviceAccountConfig(registrationOperatorSA))
 	if err != nil {
 		t.Fatal(err)
@@ -301,7 +304,7 @@ func TestRegistrationLeaseBoundaryAllowsOnlySignedFencedRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	authorization := protocol.RegistrationRecoveryAuthorization{
-		RecoveryID: registrationRecoveryID, OldClusterID: registrationOldID, NewClusterID: registrationReplacementID,
+		RecoveryID: registrationRecoveryID, OrganizationID: "55555555-5555-4555-8555-555555555555", OldClusterID: registrationOldID, NewClusterID: registrationReplacementID,
 		ManagedClusterID: registrationClusterID, NewIdentityKeyID: evidence.NewIdentityKeyID,
 		ClusterUID: h.clusterUID, ExpectedLeaseVersion: old.ResourceVersion, ExpectedFencingGeneration: 0,
 		NewFencingGeneration: 1, OperationDigest: evidence.OperationDigest, Initiator: "oidc:first-reviewer",
@@ -378,6 +381,17 @@ func TestRegistrationLeaseBoundaryAllowsOnlySignedFencedRecovery(t *testing.T) {
 	transferred, err := leases.Get(h.ctx, protocol.ConnectionLease, metav1.GetOptions{})
 	if err != nil || *transferred.Spec.HolderIdentity != registrationReplacementID || transferred.Annotations[protocol.RegistrationRecoveryIDAnnotation] != registrationRecoveryID || transferred.Annotations[protocol.RegistrationFencingGenerationAnnotation] != "1" {
 		t.Fatalf("authorized recovery did not complete exactly once: lease=%+v err=%v", transferred, err)
+	}
+	// An operator configured with the previous registration must still accept
+	// the signed dynamic recovery target and preserve same-holder renewal after
+	// the transfer. The identity change is authorized by the recovery object.
+	agent, err := kubernetes.NewForConfig(h.serviceAccountConfig(registrationAgentSA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	transferred.Spec.RenewTime = &metav1.MicroTime{Time: time.Now().UTC()}
+	if _, err = agent.CoordinationV1().Leases(registrationTestNamespace).Update(h.ctx, transferred, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("replacement holder renewal failed with stale operator registration configuration: %v", err)
 	}
 }
 

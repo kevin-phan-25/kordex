@@ -361,8 +361,37 @@ func (s *Store) EnrollAgent(ctx context.Context, e protocol.Enrollment, request 
 	if err != nil {
 		return result, err
 	}
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('agent-registration:'||$1,0))`, e.ClusterID); err != nil {
+		return result, err
+	}
 	if uid != nil && *uid != e.ClusterUID {
 		return result, ErrUnauthorized
+	}
+	var active bool
+	if err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM agent_identities WHERE cluster_id=$1 AND revoked_at IS NULL)", e.ClusterID).Scan(&active); err != nil {
+		return result, err
+	}
+	if active {
+		return result, ErrConflict
+	}
+	var recovered bool
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM registration_recoveries WHERE cluster_id=$1 AND state='Applied')`, e.ClusterID).Scan(&recovered); err != nil {
+		return result, err
+	}
+	if recovered {
+		return result, ErrConflict
+	}
+	var reserved bool
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(
+  SELECT 1 FROM registration_recovery_evidence e
+  WHERE e.new_registration_id=$1 AND (e.consumed_at IS NULL OR EXISTS(
+    SELECT 1 FROM registration_recoveries r WHERE r.evidence_id=e.id AND r.state IN ('Authorized','Applied')
+  ))
+)`, e.ClusterID).Scan(&reserved); err != nil {
+		return result, err
+	}
+	if reserved {
+		return result, ErrConflict
 	}
 	var tokenCluster string
 	err = tx.QueryRow(ctx, "UPDATE enrollment_tokens SET consumed_at=now() WHERE token_hash=$1 AND cluster_id=$2 AND consumed_at IS NULL AND expires_at>now() RETURNING cluster_id", protocol.TokenHash(e.Token), e.ClusterID).Scan(&tokenCluster)
@@ -371,13 +400,6 @@ func (s *Store) EnrollAgent(ctx context.Context, e protocol.Enrollment, request 
 	}
 	if err != nil {
 		return result, err
-	}
-	var active bool
-	if err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM agent_identities WHERE cluster_id=$1 AND revoked_at IS NULL)", e.ClusterID).Scan(&active); err != nil {
-		return result, err
-	}
-	if active {
-		return result, ErrConflict
 	}
 	err = tx.QueryRow(ctx, `INSERT INTO agent_identities(cluster_id,registration_id,key_id,public_key,expires_at) VALUES ($1,$1,$2,$3,now()+interval '24 hours') ON CONFLICT(cluster_id) DO UPDATE SET registration_id=excluded.registration_id,key_id=excluded.key_id,public_key=excluded.public_key,expires_at=excluded.expires_at,revoked_at=NULL RETURNING expires_at`, e.ClusterID, result.KeyID, []byte(public)).Scan(&result.ExpiresAt)
 	if err != nil {

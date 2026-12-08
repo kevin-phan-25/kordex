@@ -124,10 +124,11 @@ func validInitialLeaseAnnotations(annotations map[string]string, namespace strin
 }
 
 func (h *RegistrationLeaseBoundary) agentRenewal(previous, next *coordinationv1.Lease) bool {
-	if emptyHolder(previous) || previous.Spec.HolderIdentity == nil || next.Spec.HolderIdentity == nil || *previous.Spec.HolderIdentity != h.RegistrationID || *next.Spec.HolderIdentity != h.RegistrationID {
+	if emptyHolder(previous) || previous.Spec.HolderIdentity == nil || next.Spec.HolderIdentity == nil || *previous.Spec.HolderIdentity != *next.Spec.HolderIdentity {
 		return false
 	}
-	if !validLeaseIdentity(previous, h.RegistrationID) || !validLeaseIdentity(next, h.RegistrationID) || next.Spec.RenewTime == nil || !validRenewalTime(next.Spec.RenewTime.Time, h.now()) || next.Spec.LeaseDurationSeconds == nil || *next.Spec.LeaseDurationSeconds != int32(protocol.ConnectionTTL.Seconds()) {
+	activeRegistration := *previous.Spec.HolderIdentity
+	if !validLeaseIdentity(previous, activeRegistration) || !validLeaseIdentity(next, activeRegistration) || next.Spec.RenewTime == nil || !validRenewalTime(next.Spec.RenewTime.Time, h.now()) || next.Spec.LeaseDurationSeconds == nil || *next.Spec.LeaseDurationSeconds != int32(protocol.ConnectionTTL.Seconds()) {
 		return false
 	}
 	return sameLeaseExcept(previous, next, func(left, right *coordinationv1.Lease) {
@@ -164,7 +165,7 @@ func (h *RegistrationLeaseBoundary) initialOwnership(ctx context.Context, previo
 }
 
 func (h *RegistrationLeaseBoundary) authorizedTransfer(ctx context.Context, previous, next *coordinationv1.Lease) error {
-	if previous.Spec.HolderIdentity == nil || !protocol.ValidUUID(*previous.Spec.HolderIdentity) || next.Spec.HolderIdentity == nil || *next.Spec.HolderIdentity != h.RegistrationID {
+	if previous.Spec.HolderIdentity == nil || !protocol.ValidUUID(*previous.Spec.HolderIdentity) || next.Spec.HolderIdentity == nil || !protocol.ValidUUID(*next.Spec.HolderIdentity) {
 		return fmt.Errorf("recovery transfer has invalid holder identities")
 	}
 	if next.Spec.RenewTime == nil || !validRenewalTime(next.Spec.RenewTime.Time, h.now()) || next.Spec.LeaseDurationSeconds == nil || *next.Spec.LeaseDurationSeconds != int32(protocol.ConnectionTTL.Seconds()) {
@@ -195,7 +196,7 @@ func (h *RegistrationLeaseBoundary) authorizedTransfer(ctx context.Context, prev
 		return fmt.Errorf("recovery evidence does not authorize transfer: %w", err)
 	}
 	uid, err := h.clusterUID(ctx)
-	if err != nil || uid == "" || authorization.RecoveryID != recoveryID || authorization.OldClusterID != *previous.Spec.HolderIdentity || authorization.NewClusterID != h.RegistrationID || authorization.ManagedClusterID != h.ManagedClusterID || evidence.ManagedClusterID != h.ManagedClusterID || authorization.ClusterUID != uid || authorization.ExpectedLeaseVersion != previous.ResourceVersion || authorization.OperationDigest != evidence.OperationDigest {
+	if err != nil || uid == "" || authorization.RecoveryID != recoveryID || authorization.OldClusterID != *previous.Spec.HolderIdentity || authorization.NewClusterID != *next.Spec.HolderIdentity || authorization.NewClusterID == authorization.OldClusterID || authorization.ManagedClusterID != h.ManagedClusterID || evidence.ManagedClusterID != h.ManagedClusterID || authorization.ClusterUID != uid || authorization.ExpectedLeaseVersion != previous.ResourceVersion || authorization.OperationDigest != evidence.OperationDigest {
 		return fmt.Errorf("recovery authorization does not bind this Lease")
 	}
 	oldGeneration, err := parseLeaseGeneration(previous)

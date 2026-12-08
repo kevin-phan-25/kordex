@@ -10885,6 +10885,277 @@
           }
         }
       }
+    },
+    "/v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-key": {
+      "put": {
+        "operationId": "registerRegistrationRecoveryOperatorKey",
+        "summary": "Pin the local operator recovery receipt key",
+        "security": [
+          {
+            "bootstrapBearer": []
+          },
+          {
+            "oidcBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "organizationID",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "clusterID",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "publicKeyPem": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 4096
+                  }
+                },
+                "required": [
+                  "publicKeyPem"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Cluster or recovery not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Recovery state conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Recovery service unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Recovery operator key registered",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "keyId": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "keyId"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}/cancel": {
+      "post": {
+        "operationId": "cancelRegistrationRecovery",
+        "summary": "Cancel pending or safely untransferred expired recovery",
+        "security": [
+          {
+            "bootstrapBearer": []
+          },
+          {
+            "oidcBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "organizationID",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "clusterID",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "recoveryID",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Cluster or recovery not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Recovery state conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Recovery service unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Pending recovery cancelled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "cancelled"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "status"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RegistrationRecoveryCancellationRequest"
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -16689,14 +16960,28 @@
           "fencingGeneration": {
             "type": "integer",
             "minimum": 1
+          },
+          "managedClusterId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "newIdentityKeyId": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "transferReceipt": {
+            "$ref": "#/components/schemas/SignedRegistrationRecoveryTransferReceipt"
           }
         },
         "required": [
           "recoveryId",
           "newClusterId",
+          "managedClusterId",
+          "newIdentityKeyId",
           "clusterUid",
           "leaseResourceVersion",
-          "fencingGeneration"
+          "fencingGeneration",
+          "transferReceipt"
         ]
       },
       "RegistrationRecovery": {
@@ -16717,7 +17002,8 @@
               "Authorized",
               "Rejected",
               "Applied",
-              "Expired"
+              "Expired",
+              "Cancelled"
             ]
           },
           "mode": {
@@ -16790,6 +17076,220 @@
         "required": [
           "authorization",
           "evidence"
+        ]
+      },
+      "SignedRegistrationRecoveryTransferReceipt": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "receipt": {
+            "$ref": "#/components/schemas/RegistrationRecoveryTransferReceipt"
+          },
+          "signature": {
+            "type": "string",
+            "minLength": 86,
+            "maxLength": 86
+          }
+        },
+        "required": [
+          "receipt",
+          "signature"
+        ]
+      },
+      "RegistrationRecoveryTransferReceipt": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "version": {
+            "type": "string"
+          },
+          "recoveryId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "organizationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "managedClusterId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "oldRegistrationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "newRegistrationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "newIdentityKeyId": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "clusterUid": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "expectedLeaseResourceVersion": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "leaseResourceVersion": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "expectedFencingGeneration": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "fencingGeneration": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "operationDigest": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "transferredAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "keyId": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          }
+        },
+        "required": [
+          "version",
+          "recoveryId",
+          "organizationId",
+          "managedClusterId",
+          "oldRegistrationId",
+          "newRegistrationId",
+          "newIdentityKeyId",
+          "clusterUid",
+          "expectedLeaseResourceVersion",
+          "leaseResourceVersion",
+          "expectedFencingGeneration",
+          "fencingGeneration",
+          "operationDigest",
+          "transferredAt",
+          "keyId"
+        ]
+      },
+      "RegistrationRecoveryCancellationRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "receipt": {
+            "$ref": "#/components/schemas/SignedRegistrationRecoveryCancellationReceipt"
+          }
+        }
+      },
+      "SignedRegistrationRecoveryCancellationReceipt": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "receipt": {
+            "$ref": "#/components/schemas/RegistrationRecoveryCancellationReceipt"
+          },
+          "signature": {
+            "type": "string",
+            "minLength": 86,
+            "maxLength": 86
+          }
+        },
+        "required": [
+          "receipt",
+          "signature"
+        ]
+      },
+      "RegistrationRecoveryCancellationReceipt": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "version": {
+            "type": "string"
+          },
+          "recoveryId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "organizationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "managedClusterId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "oldRegistrationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "newRegistrationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "newIdentityKeyId": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "clusterUid": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "observedHolderId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "expectedLeaseResourceVersion": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "observedLeaseResourceVersion": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "expectedFencingGeneration": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "fencingGeneration": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "operationDigest": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "observedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "keyId": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          }
+        },
+        "required": [
+          "version",
+          "recoveryId",
+          "organizationId",
+          "managedClusterId",
+          "oldRegistrationId",
+          "newRegistrationId",
+          "newIdentityKeyId",
+          "clusterUid",
+          "observedHolderId",
+          "expectedLeaseResourceVersion",
+          "observedLeaseResourceVersion",
+          "expectedFencingGeneration",
+          "fencingGeneration",
+          "operationDigest",
+          "observedAt",
+          "keyId"
         ]
       }
     }

@@ -129,14 +129,94 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 	if _, err = db.CreateNodeOperation(ctx, org.ID, cluster.ID, disallowed, hubPrivate, "test", requestID); !errors.Is(err, store.ErrUpgradeAdmission) {
 		t.Fatalf("central admission allowed an action missing from the policy catalog: %v", err)
 	}
+	_, recoveryPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recoveryDigest, err := protocol.RegistrationRecoveryOperationDigest([]protocol.RegistrationRecoveryOperation{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recoveryEvidence := protocol.RegistrationRecoveryEvidence{
+		OldClusterID: cluster.ID, NewClusterID: store.NewID(), ManagedClusterID: cluster.ID, ClusterUID: e.ClusterUID,
+		LeaseResourceVersion: "recovery-test-rv", FencingGeneration: 0, OperationDigest: recoveryDigest, ObservedAt: time.Now().UTC(),
+	}
+	recoveryEvidence, err = protocol.SignRegistrationRecoveryNewIdentity(recoveryEvidence, recoveryPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.RecordRegistrationRecoveryEvidence(ctx, recoveryEvidence); err != nil {
+		t.Fatalf("record recovery snapshot before maintenance race: %v", err)
+	}
+	initiator := "oidc:maintenance-recovery-race"
+	pending, err := db.InitiateRegistrationRecovery(ctx, org.ID, cluster.ID, initiator, protocol.RecoveryModeIndependent, store.NewID())
+	if err != nil {
+		t.Fatalf("start recovery before maintenance admission: %v", err)
+	}
 	input := protocol.MaintenanceRequest{OperationID: store.NewID(), NodeName: "worker1", NodeUID: "worker-uid", Policy: protocol.PolicyReference{Name: "safe-workers", UID: "policy-uid", Generation: 1}, Action: protocol.ValidateOnly}
+	if _, err = db.CreateNodeOperation(ctx, org.ID, cluster.ID, input, hubPrivate, "test", requestID); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("maintenance admission proceeded while recovery held the cluster boundary: %v", err)
+	}
+	if err = db.CancelRegistrationRecovery(ctx, org.ID, cluster.ID, pending.ID, initiator, store.NewID(), nil); err != nil {
+		t.Fatalf("pending recovery did not close before maintenance: %v", err)
+	}
+	if err = db.CancelRegistrationRecovery(ctx, org.ID, cluster.ID, pending.ID, initiator, store.NewID(), nil); err != nil {
+		t.Fatalf("lost pending-cancellation response was not idempotent: %v", err)
+	}
+	_, competingPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	competingEvidence := recoveryEvidence
+	competingEvidence.NewClusterID = store.NewID()
+	competingEvidence.NewIdentityPublicKey = ""
+	competingEvidence.NewIdentityKeyID = ""
+	competingEvidence.NewIdentitySignature = ""
+	competingEvidence, err = protocol.SignRegistrationRecoveryNewIdentity(competingEvidence, competingPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.RecordRegistrationRecoveryEvidence(ctx, competingEvidence); err != nil {
+		t.Fatalf("record independent snapshot for concurrent admission test: %v", err)
+	}
 	beforeSnapshot, err := db.SchedulerSnapshot(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	op, err := db.CreateNodeOperation(ctx, org.ID, cluster.ID, input, hubPrivate, "test", requestID)
-	if err != nil {
-		t.Fatal(err)
+	type raceResult struct {
+		recovery store.RegistrationRecovery
+		op       store.NodeOperation
+		err      error
+	}
+	startRace := make(chan struct{})
+	initiation := make(chan raceResult, 1)
+	maintenance := make(chan raceResult, 1)
+	go func() {
+		<-startRace
+		recovery, recoveryErr := db.InitiateRegistrationRecovery(ctx, org.ID, cluster.ID, "oidc:concurrent-recovery", protocol.RecoveryModeIndependent, store.NewID())
+		initiation <- raceResult{recovery: recovery, err: recoveryErr}
+	}()
+	go func() {
+		<-startRace
+		operation, operationErr := db.CreateNodeOperation(ctx, org.ID, cluster.ID, input, hubPrivate, "test", requestID)
+		maintenance <- raceResult{op: operation, err: operationErr}
+	}()
+	close(startRace)
+	recoveryResult, operationResult := <-initiation, <-maintenance
+	var op store.NodeOperation
+	switch {
+	case operationResult.err == nil && errors.Is(recoveryResult.err, store.ErrConflict):
+		op = operationResult.op
+	case errors.Is(operationResult.err, store.ErrConflict) && recoveryResult.err == nil:
+		if err = db.CancelRegistrationRecovery(ctx, org.ID, cluster.ID, recoveryResult.recovery.ID, "oidc:concurrent-recovery", store.NewID(), nil); err != nil {
+			t.Fatalf("close recovery winner after maintenance lost the cluster lock: %v", err)
+		}
+		op, err = db.CreateNodeOperation(ctx, org.ID, cluster.ID, input, hubPrivate, "test", requestID)
+		if err != nil {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatalf("maintenance/recovery race had unsafe or unexplained outcomes: recovery=%v maintenance=%v", recoveryResult.err, operationResult.err)
 	}
 	snapshot, err := db.SchedulerSnapshot(ctx)
 	if err != nil || snapshot.ActiveReservations != beforeSnapshot.ActiveReservations+1 {

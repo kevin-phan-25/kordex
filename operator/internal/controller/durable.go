@@ -273,12 +273,12 @@ func (r *Reconciler) connected(ctx context.Context, namespace string) bool {
 	if r.Reader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: protocol.ConnectionLease}, &lease) != nil {
 		return false
 	}
-	return lease.Spec.HolderIdentity != nil && *lease.Spec.HolderIdentity == r.ClusterID && lease.Spec.RenewTime != nil && r.now().Sub(lease.Spec.RenewTime.Time) < protocol.ConnectionTTL && !lease.Spec.RenewTime.After(r.now().Add(5*time.Second))
+	return lease.Spec.HolderIdentity != nil && protocol.ValidUUID(*lease.Spec.HolderIdentity) && lease.Spec.RenewTime != nil && r.now().Sub(lease.Spec.RenewTime.Time) < protocol.ConnectionTTL && !lease.Spec.RenewTime.After(r.now().Add(5*time.Second))
 }
 func (r *Reconciler) connectedForPermit(ctx context.Context, namespace string, permit protocol.MaintenancePermit) bool {
 	var lease coordinationv1.Lease
 	if r.Reader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: protocol.ConnectionLease}, &lease) != nil ||
-		lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != r.ClusterID || lease.Spec.RenewTime == nil ||
+		lease.Spec.HolderIdentity == nil || !protocol.ValidUUID(*lease.Spec.HolderIdentity) || lease.Spec.RenewTime == nil ||
 		r.now().Sub(lease.Spec.RenewTime.Time) >= protocol.ConnectionTTL || lease.Spec.RenewTime.After(r.now().Add(5*time.Second)) {
 		return false
 	}

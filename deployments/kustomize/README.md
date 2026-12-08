@@ -276,6 +276,20 @@ writer. Apply the TLS Secret and CA-patched webhook configuration together with
 the component; an empty CA or missing service endpoint keeps maintenance
 disabled.
 
+Registration recovery also requires a dedicated local Ed25519 PKCS#8 signing
+key. Create the `kordex-registration-recovery-signer` Secret in
+`kordex-system` with `private.pem` before applying the operator component.
+Register the corresponding public PEM once through the authenticated
+`PUT /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-key`
+endpoint as an organization administrator, after independently comparing its
+fingerprint. The hub pin is immutable and operator signer rotation is not
+currently supported. Missing key material leaves registration recovery blocked.
+If an authorization expires before transfer, the operator issues a signed
+cancellation receipt only after rechecking the old Lease holder, cluster UID,
+fencing generation, operation snapshot and reservation. The initiator can
+submit that proof to the authenticated recovery `/cancel` endpoint; without it,
+the authorized request stays available for safe reconciliation.
+
 For example, in the deployment copy add this patch and reference it from the
 overlay's `patches` list. Replace the value with the standard-base64 encoding
 of the CA PEM bytes:

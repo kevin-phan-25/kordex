@@ -64,6 +64,11 @@ spec:
               rule: self == oldSelf
           status:
             properties:
+              cancellationReceipt:
+                description: |-
+                  CancellationReceipt proves an expired authorization was observed without
+                  transferring the old Lease; an administrator may submit it to close the request.
+                type: string
               completedAt:
                 format: date-time
                 type: string
@@ -78,6 +83,11 @@ spec:
               phase:
                 type: string
               reason:
+                type: string
+              transferReceipt:
+                description: |-
+                  TransferReceipt is an Ed25519-signed proof from the pre-provisioned local
+                  operator, persisted so the replacement agent can safely retry hub completion.
                 type: string
             type: object
         required:

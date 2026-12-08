@@ -51,6 +51,7 @@ func TestPendingRegistrationCanUseOnlyAuthenticatedRecoveryRoutes(t *testing.T) 
 	const managedID = "a9fa8677-6480-4581-8cde-949b6577eb5c"
 	const oldRegistration = "a9fa8677-6480-4581-8cde-949b6577eb5c"
 	const newRegistration = "b597ba54-6730-4ca4-add3-5ab7374fb1ed"
+	const orgID = "55555555-5555-4555-8555-555555555555"
 	digest, err := protocol.RegistrationRecoveryOperationDigest(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -101,6 +102,20 @@ func TestPendingRegistrationCanUseOnlyAuthenticatedRecoveryRoutes(t *testing.T) 
 		NewIdentityKeyID: protocol.KeyID(public), ClusterUID: evidence.ClusterUID,
 		LeaseResourceVersion: "18", FencingGeneration: 1,
 	}
+	_, operatorPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	completion.TransferReceipt, err = protocol.SignRegistrationRecoveryTransfer(protocol.RegistrationRecoveryTransferReceipt{
+		RecoveryID: completion.RecoveryID, OrganizationID: orgID, ManagedClusterID: managedID,
+		OldRegistrationID: oldRegistration, NewRegistrationID: newRegistration, NewIdentityKeyID: completion.NewIdentityKeyID,
+		ClusterUID: completion.ClusterUID, ExpectedLeaseResourceVersion: evidence.LeaseResourceVersion,
+		LeaseResourceVersion: completion.LeaseResourceVersion, ExpectedFencingGeneration: 0, FencingGeneration: 1,
+		OperationDigest: evidence.OperationDigest, TransferredAt: time.Now().UTC(),
+	}, operatorPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if response := request("POST", "/v1/agent/registration-recovery/complete", completion); response.Code != 200 {
 		t.Fatalf("pending identity could not report authenticated transfer completion: status=%d body=%s", response.Code, response.Body.String())
 	}
@@ -119,6 +134,10 @@ func TestRegistrationRecoveryRoutesRequireOperatorAndIndependentApprover(t *test
 	approve.Pattern = "POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}/approve"
 	review := httptest.NewRequest("GET", "/", nil)
 	review.Pattern = "GET /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}"
+	operatorKey := httptest.NewRequest("PUT", "/", nil)
+	operatorKey.Pattern = "PUT /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-key"
+	cancel := httptest.NewRequest("POST", "/", nil)
+	cancel.Pattern = "POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}/cancel"
 	if !authorizedRoute(initiate, "operator") || authorizedRoute(initiate, "viewer") || authorizedRoute(initiate, "approver") {
 		t.Fatal("recovery initiation must be operator-authorized")
 	}
@@ -127,5 +146,11 @@ func TestRegistrationRecoveryRoutesRequireOperatorAndIndependentApprover(t *test
 	}
 	if !authorizedRoute(review, "viewer") {
 		t.Fatal("recovery evidence must be available for review before approval")
+	}
+	if !authorizedRoute(operatorKey, "administrator") || authorizedRoute(operatorKey, "operator") {
+		t.Fatal("local recovery signer key must be pinned only by an organization administrator")
+	}
+	if !authorizedRoute(cancel, "operator") || authorizedRoute(cancel, "approver") {
+		t.Fatal("only the recovery initiator's operator role can withdraw pending recovery")
 	}
 }

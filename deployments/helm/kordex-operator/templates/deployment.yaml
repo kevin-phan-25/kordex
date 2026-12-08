@@ -54,6 +54,8 @@ spec:
               value: {{ default .Values.clusterID .Values.registrationID | quote }}
             - name: KORDEX_HUB_PUBLIC_KEYS_FILE
               value: /var/run/kordex-trust/keys.json
+            - name: KORDEX_REGISTRATION_RECOVERY_SIGNING_KEY_FILE
+              value: /var/run/kordex-recovery-signer/private.pem
             - name: KORDEX_METRICS_ADDR
               value: {{ if .Values.metrics.enabled }}"0.0.0.0:8082"{{ else }}"127.0.0.1:8082"{{ end }}
             - name: KORDEX_ENABLE_HOST_UPGRADES
@@ -131,6 +133,9 @@ spec:
             - name: hub-trust
               mountPath: /var/run/kordex-trust
               readOnly: true
+            - name: recovery-signer
+              mountPath: /var/run/kordex-recovery-signer
+              readOnly: true
             {{- if .Values.etcd.endpoints }}
             - name: etcd-client-tls
               mountPath: /var/run/kordex-etcd
@@ -148,6 +153,13 @@ spec:
         - name: hub-trust
           configMap:
             name: {{ required "hubPublicKeysConfigMap required" .Values.hubPublicKeysConfigMap }}
+        - name: recovery-signer
+          secret:
+            secretName: {{ required "registrationRecoverySigningKey.secretName required" .Values.registrationRecoverySigningKey.secretName }}
+            defaultMode: 0440
+            items:
+              - key: {{ .Values.registrationRecoverySigningKey.keyName }}
+                path: private.pem
         {{- if .Values.etcd.endpoints }}
         - name: etcd-client-tls
           secret:

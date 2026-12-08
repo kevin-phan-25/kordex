@@ -2,7 +2,10 @@ package httpapi
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"io"
 	"net/http"
 	"time"
@@ -23,6 +26,31 @@ func (s *Server) registrationRecoveryAdmin(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	org := r.PathValue("organizationID")
+	if r.Pattern == "PUT /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-key" {
+		var input struct {
+			PublicKeyPEM string `json:"publicKeyPem"`
+		}
+		if !decode(w, r, &input) {
+			return
+		}
+		block, rest := pem.Decode([]byte(input.PublicKeyPEM))
+		if block == nil || len(bytes.TrimSpace(rest)) != 0 {
+			problem(w, http.StatusBadRequest, "invalid_recovery_operator_public_key")
+			return
+		}
+		parsed, err := x509.ParsePKIXPublicKey(block.Bytes)
+		public, ok := parsed.(ed25519.PublicKey)
+		if err != nil || !ok || len(public) != ed25519.PublicKeySize {
+			problem(w, http.StatusBadRequest, "invalid_recovery_operator_public_key")
+			return
+		}
+		if err = repo.RegisterRegistrationRecoveryOperatorKey(r.Context(), org, cluster, actor(r), requestID(r), public); err != nil {
+			s.failure(w, r, err)
+			return
+		}
+		write(w, http.StatusOK, map[string]string{"keyId": protocol.KeyID(public)})
+		return
+	}
 	if r.Method == http.MethodGet {
 		recoveryID := r.PathValue("recoveryID")
 		if !validID(recoveryID) {
@@ -59,6 +87,20 @@ func (s *Server) registrationRecoveryAdmin(w http.ResponseWriter, r *http.Reques
 	recoveryID := r.PathValue("recoveryID")
 	if !validID(recoveryID) {
 		problem(w, http.StatusBadRequest, "invalid_recovery_id")
+		return
+	}
+	if r.Pattern == "POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}/cancel" {
+		var input struct {
+			Receipt *protocol.SignedRegistrationRecoveryCancellationReceipt `json:"receipt,omitempty"`
+		}
+		if r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0 && !decode(w, r, &input) {
+			return
+		}
+		if err := repo.CancelRegistrationRecovery(r.Context(), org, cluster, recoveryID, actor(r), requestID(r), input.Receipt); err != nil {
+			s.failure(w, r, err)
+			return
+		}
+		write(w, http.StatusOK, map[string]string{"status": "cancelled"})
 		return
 	}
 	signed, result, err := repo.ApproveRegistrationRecovery(r.Context(), org, cluster, recoveryID, actor(r), requestID(r), s.maintenanceKey)

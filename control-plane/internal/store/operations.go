@@ -209,6 +209,13 @@ func (s *Store) createOperationTx(ctx context.Context, tx pgx.Tx, org, cluster s
 	if actual != org {
 		return empty, ErrNotFound
 	}
+	var recoveryInFlight bool
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM registration_recoveries WHERE cluster_id=$1 AND state IN ('PendingApproval','Authorized'))`, cluster).Scan(&recoveryInFlight); err != nil {
+		return empty, err
+	}
+	if recoveryInFlight {
+		return empty, ErrConflict
+	}
 	var lifecycleState string
 	err = tx.QueryRow(ctx, "SELECT state FROM lab_lifecycle WHERE cluster_id=$1", cluster).Scan(&lifecycleState)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {

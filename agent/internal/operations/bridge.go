@@ -241,11 +241,20 @@ func (b *Bridge) completeRegistrationRecovery(ctx context.Context, key ed25519.P
 	if err = runtime.DefaultUnstructuredConverter.FromUnstructured(recoveryObject.Object, &recovery); err != nil {
 		return err
 	}
+	if recovery.Status.Phase != "Applied" || recovery.Status.TransferReceipt == "" {
+		return fmt.Errorf("local operator has not recorded an authenticated Lease transfer")
+	}
+	var transferReceipt protocol.SignedRegistrationRecoveryTransferReceipt
+	if err = json.Unmarshal([]byte(recovery.Status.TransferReceipt), &transferReceipt); err != nil {
+		return fmt.Errorf("invalid local operator transfer receipt: %w", err)
+	}
 	var evidence protocol.RegistrationRecoveryEvidence
-	if err = json.Unmarshal([]byte(recovery.Spec.Evidence), &evidence); err != nil || evidence.NewClusterID != b.Remote.ClusterID || evidence.ClusterUID != clusterUID || !protocol.ValidUUID(evidence.ManagedClusterID) || evidence.NewIdentityKeyID != protocol.KeyID(key.Public().(ed25519.PublicKey)) {
+	if err = json.Unmarshal([]byte(recovery.Spec.Evidence), &evidence); err != nil || evidence.NewClusterID != b.Remote.ClusterID || evidence.ClusterUID != clusterUID ||
+		(evidence.ManagedClusterID != "" && evidence.ManagedClusterID != b.ManagedClusterID) || !protocol.ValidUUID(b.ManagedClusterID) || evidence.NewIdentityKeyID != protocol.KeyID(key.Public().(ed25519.PublicKey)) ||
+		transferReceipt.Receipt.RecoveryID != recoveryID || transferReceipt.Receipt.ManagedClusterID != b.ManagedClusterID || transferReceipt.Receipt.NewRegistrationID != b.Remote.ClusterID || transferReceipt.Receipt.LeaseResourceVersion != lease.ResourceVersion || transferReceipt.Receipt.FencingGeneration != generation {
 		return fmt.Errorf("recovered registration identity does not match the authorized local evidence")
 	}
-	completion := protocol.RegistrationRecoveryCompletion{RecoveryID: recoveryID, NewClusterID: b.Remote.ClusterID, ManagedClusterID: evidence.ManagedClusterID, NewIdentityKeyID: evidence.NewIdentityKeyID, ClusterUID: clusterUID, LeaseResourceVersion: lease.ResourceVersion, FencingGeneration: generation}
+	completion := protocol.RegistrationRecoveryCompletion{RecoveryID: recoveryID, NewClusterID: b.Remote.ClusterID, ManagedClusterID: b.ManagedClusterID, NewIdentityKeyID: evidence.NewIdentityKeyID, ClusterUID: clusterUID, LeaseResourceVersion: lease.ResourceVersion, FencingGeneration: generation, TransferReceipt: transferReceipt}
 	if err = b.Remote.Call(ctx, "POST", "/v1/agent/registration-recovery/complete", completion, nil, key); err != nil {
 		return fmt.Errorf("record local registration recovery: %w", err)
 	}
@@ -284,10 +293,11 @@ func (b *Bridge) managedClusterIdentity(ctx context.Context, lease *coordination
 		return "", err
 	}
 	var evidence protocol.RegistrationRecoveryEvidence
-	if err = json.Unmarshal([]byte(recovery.Spec.Evidence), &evidence); err != nil || evidence.NewClusterID != b.Remote.ClusterID || evidence.ClusterUID != lease.Annotations[protocol.RegistrationClusterUIDAnnotation] || evidence.FencingGeneration+1 != generation || evidence.ManagedClusterID == "" || !protocol.ValidUUID(evidence.ManagedClusterID) {
+	if err = json.Unmarshal([]byte(recovery.Spec.Evidence), &evidence); err != nil || evidence.NewClusterID != b.Remote.ClusterID || evidence.ClusterUID != lease.Annotations[protocol.RegistrationClusterUIDAnnotation] || evidence.FencingGeneration+1 != generation ||
+		(evidence.ManagedClusterID != "" && evidence.ManagedClusterID != b.ManagedClusterID) || !protocol.ValidUUID(b.ManagedClusterID) {
 		return "", ErrConnectionLeaseIdentityMismatch
 	}
-	return evidence.ManagedClusterID, nil
+	return b.ManagedClusterID, nil
 }
 
 func (b *Bridge) connectionLease(ctx context.Context) (*coordinationv1.Lease, error) {

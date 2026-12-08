@@ -63,6 +63,11 @@ registrationRecoveryAdmission:
   agentServiceAccount: kordex-agent
   tlsSecretName: kordex-operator-admission
   caBundle: ""
+registrationRecoverySigningKey:
+  # Provision a dedicated Ed25519 PKCS#8 private-key Secret; the corresponding
+  # public key is registered once by an organization administrator.
+  secretName: kordex-registration-recovery-signer
+  keyName: private.pem
 k3sExecutor:
   enabled: false
 etcd:

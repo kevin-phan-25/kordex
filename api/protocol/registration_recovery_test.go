@@ -12,6 +12,7 @@ func validRecoveryAuthorization(now time.Time) RegistrationRecoveryAuthorization
 	digest, _ := RegistrationRecoveryOperationDigest([]RegistrationRecoveryOperation{})
 	return RegistrationRecoveryAuthorization{
 		RecoveryID:                "33333333-3333-4333-8333-333333333333",
+		OrganizationID:            "55555555-5555-4555-8555-555555555555",
 		OldClusterID:              "11111111-1111-4111-8111-111111111111",
 		NewClusterID:              "22222222-2222-4222-8222-222222222222",
 		ManagedClusterID:          "44444444-4444-4444-8444-444444444444",
@@ -26,6 +27,61 @@ func validRecoveryAuthorization(now time.Time) RegistrationRecoveryAuthorization
 		Mode:                      RecoveryModeIndependent,
 		IssuedAt:                  now,
 		ExpiresAt:                 now.Add(time.Minute),
+	}
+}
+
+func TestRegistrationRecoveryReplacementSignatureSupportsOmittedPermanentIdentity(t *testing.T) {
+	digest, _ := RegistrationRecoveryOperationDigest([]RegistrationRecoveryOperation{})
+	evidence, _, private := signReplacementEvidence(t, RegistrationRecoveryEvidence{
+		OldClusterID: "11111111-1111-4111-8111-111111111111", NewClusterID: "22222222-2222-4222-8222-222222222222",
+		ClusterUID: "cluster-uid", LeaseResourceVersion: "7", OperationDigest: digest, Operations: []RegistrationRecoveryOperation{},
+		ObservedAt: time.Now().UTC(),
+	})
+	if !VerifyRegistrationRecoveryNewIdentity(evidence) {
+		t.Fatal("signed evidence without optional managedClusterId did not verify")
+	}
+	authorization := validRecoveryAuthorization(time.Now().UTC())
+	authorization.OldClusterID = evidence.OldClusterID
+	authorization.NewClusterID = evidence.NewClusterID
+	authorization.NewIdentityKeyID = evidence.NewIdentityKeyID
+	authorization.ClusterUID = evidence.ClusterUID
+	authorization.ExpectedLeaseVersion = evidence.LeaseResourceVersion
+	authorization.ExpectedFencingGeneration = evidence.FencingGeneration
+	authorization.OperationDigest = evidence.OperationDigest
+	if err := ValidateRegistrationRecoveryDecision(evidence, authorization, time.Now().UTC()); err != nil {
+		t.Fatalf("hub authorization could not bind the derived permanent identity when omitted: %v", err)
+	}
+	evidence.ManagedClusterID = "44444444-4444-4444-8444-444444444444"
+	if VerifyRegistrationRecoveryNewIdentity(evidence) {
+		t.Fatal("replacement proof accepted server enrichment of a field omitted from signed evidence")
+	}
+	_ = private
+}
+
+func TestRegistrationRecoveryTransferReceiptRequiresOperatorKeyAndBindsLeaseCAS(t *testing.T) {
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, _ := RegistrationRecoveryOperationDigest(nil)
+	receipt := RegistrationRecoveryTransferReceipt{
+		RecoveryID: "33333333-3333-4333-8333-333333333333", OrganizationID: "55555555-5555-4555-8555-555555555555",
+		ManagedClusterID: "44444444-4444-4444-8444-444444444444", OldRegistrationID: "11111111-1111-4111-8111-111111111111",
+		NewRegistrationID: "22222222-2222-4222-8222-222222222222", NewIdentityKeyID: strings.Repeat("a", 64),
+		ClusterUID: "cluster-uid", ExpectedLeaseResourceVersion: "7", LeaseResourceVersion: "8",
+		ExpectedFencingGeneration: 4, FencingGeneration: 5, OperationDigest: digest, TransferredAt: time.Now().UTC(),
+	}
+	signed, err := SignRegistrationRecoveryTransfer(receipt, private)
+	if err != nil || VerifyRegistrationRecoveryTransfer(signed, public) != nil {
+		t.Fatalf("valid local operator receipt did not verify: err=%v", err)
+	}
+	otherPublic, _, _ := ed25519.GenerateKey(rand.Reader)
+	if VerifyRegistrationRecoveryTransfer(signed, otherPublic) == nil {
+		t.Fatal("receipt verified under a different operator key")
+	}
+	signed.Receipt.LeaseResourceVersion = "fabricated"
+	if VerifyRegistrationRecoveryTransfer(signed, public) == nil {
+		t.Fatal("receipt allowed Lease resourceVersion substitution")
 	}
 }
 
@@ -246,5 +302,32 @@ func TestRegistrationRecoveryDecisionRequiresExactIndependentEvidence(t *testing
 	oldIdentityEvidence.OperationDigest = strings.Repeat("c", 64)
 	if VerifyRegistrationRecoveryOldIdentity(oldIdentityEvidence, public) {
 		t.Fatal("modified old identity proof was accepted")
+	}
+}
+
+func TestRegistrationRecoveryCancellationReceiptBindsUnchangedLeaseAuthority(t *testing.T) {
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := RegistrationRecoveryOperationDigest([]RegistrationRecoveryOperation{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt := RegistrationRecoveryCancellationReceipt{
+		RecoveryID: "33333333-3333-4333-8333-333333333333", OrganizationID: "55555555-5555-4555-8555-555555555555",
+		ManagedClusterID: "44444444-4444-4444-8444-444444444444", OldRegistrationID: "11111111-1111-4111-8111-111111111111",
+		NewRegistrationID: "22222222-2222-4222-8222-222222222222", NewIdentityKeyID: strings.Repeat("a", 64),
+		ClusterUID: "kube-system-uid", ObservedHolderID: "11111111-1111-4111-8111-111111111111",
+		ExpectedLeaseResourceVersion: "42", ObservedLeaseResourceVersion: "47", ExpectedFencingGeneration: 8,
+		FencingGeneration: 8, OperationDigest: digest, ObservedAt: time.Now().UTC(),
+	}
+	signed, err := SignRegistrationRecoveryCancellation(receipt, private)
+	if err != nil || VerifyRegistrationRecoveryCancellation(signed, public) != nil {
+		t.Fatalf("signed local cancellation receipt did not verify: %v", err)
+	}
+	signed.Receipt.ObservedHolderID = signed.Receipt.NewRegistrationID
+	if VerifyRegistrationRecoveryCancellation(signed, public) == nil {
+		t.Fatal("cancellation receipt accepted a changed Lease holder")
 	}
 }

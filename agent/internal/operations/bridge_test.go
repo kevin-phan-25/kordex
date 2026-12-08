@@ -342,7 +342,7 @@ func TestExpiredForeignLeaseRequiresSignedRecoveryAndLocalOperatorCAS(t *testing
 				return
 			}
 			if signedAuthorization.Authorization == "" {
-				a := protocol.RegistrationRecoveryAuthorization{RecoveryID: recoveryID, OldClusterID: evidence.OldClusterID, NewClusterID: evidence.NewClusterID, ManagedClusterID: evidence.ManagedClusterID, NewIdentityKeyID: evidence.NewIdentityKeyID, ClusterUID: evidence.ClusterUID, ExpectedLeaseVersion: evidence.LeaseResourceVersion, ExpectedFencingGeneration: evidence.FencingGeneration, NewFencingGeneration: evidence.FencingGeneration + 1, OperationDigest: evidence.OperationDigest, Initiator: "oidc:operator", Approver: "oidc:approver", Mode: protocol.RecoveryModeIndependent, IssuedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Minute)}
+				a := protocol.RegistrationRecoveryAuthorization{RecoveryID: recoveryID, OrganizationID: "55555555-5555-4555-8555-555555555555", OldClusterID: evidence.OldClusterID, NewClusterID: evidence.NewClusterID, ManagedClusterID: evidence.ManagedClusterID, NewIdentityKeyID: evidence.NewIdentityKeyID, ClusterUID: evidence.ClusterUID, ExpectedLeaseVersion: evidence.LeaseResourceVersion, ExpectedFencingGeneration: evidence.FencingGeneration, NewFencingGeneration: evidence.FencingGeneration + 1, OperationDigest: evidence.OperationDigest, Initiator: "oidc:operator", Approver: "oidc:approver", Mode: protocol.RecoveryModeIndependent, IssuedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Minute)}
 				var signErr error
 				signedAuthorization, signErr = protocol.SignRegistrationRecovery(a, hubPrivate)
 				if signErr != nil {

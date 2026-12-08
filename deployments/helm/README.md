@@ -57,6 +57,10 @@ On-demand pod logs are separately opt-in: set `logs.enabled=true` on the agent c
 
 The operator chart requires Kubernetes 1.30 or newer and a fail-closed admission endpoint for the exact `kordex-hub-connection` Lease. Before installation, provision `registrationRecoveryAdmission.tlsSecretName` (default `kordex-operator-admission`) with `ca.crt`, `tls.crt`, and `tls.key`. The serving certificate must cover `<release>-operator-admission.<namespace>.svc`; its CA must match the PEM passed through `registrationRecoveryAdmission.caBundle`. The configured `agentServiceAccount` must exactly match the independently installed agent chart's ServiceAccount (default `kordex-agent`). For example:
 
+Registration recovery also requires a dedicated local Ed25519 PKCS#8 signing key. Provision its private PEM as the `registrationRecoverySigningKey.secretName` Secret (key `private.pem` by default) before installing the operator. Register only its public PEM through the authenticated `PUT /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-key` endpoint as an organization administrator, after independently comparing the key fingerprint. The hub pins the key immutably. Operator signer rotation is not currently supported; recovery stays blocked if the local key or hub pin is missing.
+
+If an approved authorization expires before Lease transfer, the operator does not transfer or expire the database request automatically. It can publish a signed cancellation receipt only after it verifies the old Lease holder, cluster UID, fencing generation, operation snapshot and reservation state are still safe. The recovery initiator may submit that receipt to the authenticated recovery `/cancel` endpoint. Without this local proof, the request remains blocked for reconciliation.
+
 ```sh
 helm upgrade --install kordex deployments/helm/kordex-operator \
   --namespace kordex-system \
