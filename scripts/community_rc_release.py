@@ -15,7 +15,7 @@ import sys
 import tarfile
 
 RELEASE_TAG = "v0.7.0-rc.3"
-SOURCE_COMMIT = "a3c4d9c72a31183541b9247152ab8c76d2097993"
+SOURCE_COMMIT = "4b2b658c1273e856dfea23f26a6bcc7fe11e9ee3"
 SOURCE_REF = f"commit:{SOURCE_COMMIT}"
 COMPONENTS = ("control-plane", "dashboard", "agent", "agent-relay", "operator")
 ARCHITECTURE = "linux/amd64"
@@ -622,12 +622,19 @@ def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, di
     bootstrap_images[0].pop("newTag", None)
     _dump_yaml(bootstrap_path, bootstrap)
 
-    for overlay in ("self-hosted-production", "self-hosted-migration", "self-hosted-bootstrap"):
+    for overlay in (
+        "self-hosted-production",
+        "self-hosted-migration",
+        "self-hosted-bootstrap",
+        "self-hosted-private-ca",
+        "self-hosted-migration-private-ca",
+    ):
         rendered = subprocess.run(["kubectl", "kustomize", str(hub_destination / "overlays" / overlay)],
                                   check=False, capture_output=True, text=True)
         if rendered.returncode:
             raise ReleaseError(f"hub Kustomize overlay failed to render: {overlay}: {rendered.stderr.strip()}")
-        components = (("control-plane", "dashboard") if overlay == "self-hosted-production"
+        components = (("control-plane", "dashboard")
+                      if overlay in ("self-hosted-production", "self-hosted-private-ca")
                       else ("control-plane",))
         for component in components:
             row = evidence[component]
