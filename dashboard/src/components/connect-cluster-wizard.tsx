@@ -25,6 +25,7 @@ export function ConnectClusterWizard({sites,fleets,organizationID,role}:Props) {
   const [imageDigest,setImageDigest]=useState('')
   const [caSecretName,setCaSecretName]=useState('')
   const [imagePullSecretName,setImagePullSecretName]=useState('')
+  const [logsEnabled,setLogsEnabled]=useState(false)
   const [cluster,setCluster]=useState<Cluster|null>(null)
   const [enrollment,setEnrollment]=useState<Enrollment|null>(null)
   const [error,setError]=useState('')
@@ -36,7 +37,7 @@ export function ConnectClusterWizard({sites,fleets,organizationID,role}:Props) {
 
   const digestValid=validAgentImageDigest(imageDigest)
   const repositoryValid=validAgentImageRepository(imageRepository)
-  const command=cluster?buildInstallCommand({target:cluster,method,hubURL,repository:imageRepository,digest:imageDigest,caSecretName,imagePullSecretName}):''
+  const command=cluster?buildInstallCommand({target:cluster,method,hubURL,repository:imageRepository,digest:imageDigest,caSecretName,imagePullSecretName,logsEnabled}):''
 
   useEffect(()=>{
     if(!cluster||connected)return
@@ -131,6 +132,7 @@ export function ConnectClusterWizard({sites,fleets,organizationID,role}:Props) {
             <div className="form-field"><label className="form-label" htmlFor="connect-pull-secret">Private registry pull Secret name <span className="secondary-cell">(optional)</span></label><input id="connect-pull-secret" className="text-input" value={imagePullSecretName} onChange={event=>setImagePullSecretName(event.target.value.trim())} placeholder="registry-credentials" autoComplete="off"/><div className="form-note">Create this Secret in kordex-system first. Only its name appears in the install command.</div></div>
             <div className="form-field"><label className="form-label" htmlFor="connect-ca-secret">Private CA Secret name <span className="secondary-cell">(optional)</span></label><input id="connect-ca-secret" className="text-input" value={caSecretName} onChange={event=>setCaSecretName(event.target.value.trim())} placeholder="kordex-management-ca" autoComplete="off"/><div className="form-note">Create a Secret in kordex-system with key ca.crt. Only its name is included.</div></div>
           </div>
+          <label style={{display:'flex',gap:10,alignItems:'flex-start',margin:'12px 0',cursor:'pointer'}}><input type="checkbox" checked={logsEnabled} onChange={event=>setLogsEnabled(event.target.checked)}/><span><strong>Allow operator-initiated pod logs</strong><span className="form-note" style={{display:'block'}}>Adds only Kubernetes get access to pods and pods/log. Logs remain on-demand and bounded; no shell, exec, or automatic log collection is enabled.</span></span></label>
           <div className="form-note"><LockKeyhole size={13}/> Secret contents never enter Kordex installation values; the token is read interactively from the terminal.</div>
         </details>
         {!installReady&&<div className="banner warning" role="status">Enter the reachable HTTPS hub origin and the agent repository and SHA-256 digest from the verified Community release manifest to continue.</div>}

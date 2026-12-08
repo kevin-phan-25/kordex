@@ -1,4 +1,4 @@
-# Kordex Community v0.7.0-rc.6
+# Kordex Community v0.7.0-rc.7
 
 **Upgrade infrastructure. Not your risk.**
 
@@ -18,6 +18,17 @@ paths described in the installation and capability documentation.
 The candidate manifest binds each component digest to its source and security
 evidence. Artifacts remain private until technical acceptance and the required
 owner approvals are complete.
+
+## RC7 candidate changes
+
+RC7 connects bounded pod-log retrieval to the guided cluster onboarding flow as
+an explicit opt-in. The generated install command grants only `get` access to
+`pods` and `pods/log`; maintenance remains disabled and logs are not collected
+automatically. Workload details show CPU and memory usage only when the sample
+matches a fresh Metrics API observation, and label older samples as stale.
+Signing-key provisioning now avoids leaving an unpaired private seed when the
+public trust bundle cannot be created. These source changes still require exact
+candidate and runtime qualification.
 
 ## RC6 candidate changes
 

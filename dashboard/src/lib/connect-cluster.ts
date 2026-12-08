@@ -1,6 +1,6 @@
 export type ConnectMethod='helm'|'kustomize'
 export type ConnectTarget={id:string}
-export type InstallCommandInput={target:ConnectTarget;method:ConnectMethod;hubURL:string;repository:string;digest:string;caSecretName?:string;imagePullSecretName?:string}
+export type InstallCommandInput={target:ConnectTarget;method:ConnectMethod;hubURL:string;repository:string;digest:string;caSecretName?:string;imagePullSecretName?:string;logsEnabled?:boolean}
 
 export function validHTTPSOrigin(value:string):boolean {
   try {
@@ -66,6 +66,7 @@ export function buildInstallCommand(input:InstallCommandInput):string {
     ]
     if(caName)flags.push('--set caSecretName='+shellQuote(caName))
     if(pullName)flags.push('--set imagePullSecrets[0].name='+shellQuote(pullName))
+    if(input.logsEnabled)flags.push('--set logs.enabled=true')
     flags.push('--set image.repository='+shellQuote(repository))
     flags.push('--set-string image.digest='+shellQuote(digest))
     lines.push(flags.join(' '))
@@ -115,6 +116,14 @@ export function buildInstallCommand(input:InstallCommandInput):string {
   const patches=['  - path: agent-settings.patch.yaml']
   if(pullName)patches.push('  - path: agent-pull-secret.patch.yaml')
   if(caName)patches.push('  - path: ca-secret.patch.yaml')
+  if(input.logsEnabled)patches.push(
+    '  - target:',
+    '      group: rbac.authorization.k8s.io',
+    '      version: v1',
+    '      kind: ClusterRole',
+    '      name: kordex-agent',
+    '    patch: |-','      - op: add','        path: /rules/-','        value:','          apiGroups: [""]','          resources: [pods, pods/log]','          verbs: [get]',
+  )
   lines.push(
     "cat > kustomization.yaml <<'KORDEX_KUSTOMIZATION'",
     'apiVersion: kustomize.config.k8s.io/v1beta1',

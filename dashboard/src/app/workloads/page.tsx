@@ -143,7 +143,7 @@ export default async function WorkloadsPage({searchParams}:{searchParams:Promise
         </>}
       </section>
       {selected&&inventory&&<details className="card workload-section"><summary className="card-title">Maintenance context for {selected.name}</summary><div className="banner info"><AlertTriangle size={16}/><span>This last-known cluster snapshot supports planning only. The operator makes a fresh local safety decision before execution.</span></div><div className="grid-equal workload-evidence-grid"><div><h3 className="card-title">Workload controllers</h3>{inventory.workloads.map(item=><div className="event-meta" key={`${item.kind}/${item.namespace}/${item.name}`}>{item.kind}/{item.namespace}/{item.name} · {item.readyReplicas}/{item.replicas} ready{item.blockers.length?` · ${item.blockers.join('; ')}`:''}</div>)}</div><div><h3 className="card-title">Disruption and storage evidence</h3><div>{inventory.podDisruptionBudgets.length} disruption budgets · {inventory.summary.localPersistentVolumes} local PVs · {inventory.summary.nodesWithBlockers} nodes with blockers</div><p className="form-note">Current state: {inventory.state}; pod observations complete: {inventory.podObservationsComplete?'yes':'no'}.</p></div></div></details>}
-      <div className="footer-note">Workload events and issue history are available above. Optional bounded logs and resource metrics are not yet available. No logs, Secrets, or environment values are collected in workload inventory.</div>
+      <div className="footer-note">Open a pod to view its latest available CPU and memory sample or request bounded logs when your role and cluster policy allow it. Logs are never collected automatically or added to workload inventory.</div>
     </>}
   </Shell>
 }

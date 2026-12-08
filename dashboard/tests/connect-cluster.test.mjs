@@ -36,6 +36,13 @@ test('Helm onboarding keeps the token out of release values and pins the image',
   const assetLine=command.split('\n').find(line=>line.startsWith('export KORDEX_AGENT_CHART='))
   const preserved=spawnSync('bash',['-c',`${assetLine}; printf '%s' "$KORDEX_AGENT_CHART"`],{encoding:'utf8',env:{...process.env,KORDEX_AGENT_CHART:'/tmp/customer-agent.tgz'}})
   assert.equal(preserved.stdout,'/tmp/customer-agent.tgz')
+  assert.doesNotMatch(command,/logs\.enabled=true/)
+})
+
+test('Helm pod-log permission is explicit opt-in and does not enable maintenance',()=>{
+  const command=buildInstallCommand({...sample,logsEnabled:true})
+  assert.match(command,/--set logs\.enabled=true/)
+  assert.match(command,/--set maintenance\.enabled=false/)
 })
 
 test('Kustomize onboarding uses the agent-only observe overlay and leaves mutation disabled',()=>{
@@ -61,6 +68,17 @@ test('Kustomize onboarding uses the agent-only observe overlay and leaves mutati
   const assetLine=command.split('\n').find(line=>line.startsWith('export KORDEX_KUSTOMIZE_BUNDLE='))
   const preserved=spawnSync('bash',['-c',`${assetLine}; printf '%s' "$KORDEX_KUSTOMIZE_BUNDLE"`],{encoding:'utf8',env:{...process.env,KORDEX_KUSTOMIZE_BUNDLE:'/tmp/customer-community.tar.gz'}})
   assert.equal(preserved.stdout,'/tmp/customer-community.tar.gz')
+  assert.doesNotMatch(command,/pods\/log/)
+})
+
+test('Kustomize pod-log permission is an explicit bounded read-only opt-in',()=>{
+  const command=buildInstallCommand({...sample,method:'kustomize',logsEnabled:true})
+  assert.match(command,/resources: \[pods, pods\/log\]/)
+  assert.match(command,/verbs: \[get\]/)
+  assert.match(command,/maintenanceEnabled: "false"/)
+  assert.doesNotMatch(command,/pods\/(?:exec|attach)|kordex-operator/)
+  const syntax=spawnSync('bash',['-n'],{input:command,encoding:'utf8'})
+  assert.equal(syntax.status,0,syntax.stderr)
 })
 
 test('private registry and CA options reference existing Secrets by name only',()=>{

@@ -15,3 +15,8 @@ export function isCurrentMetricsSample(nodeSampleAt?:string,metricsObservedAt?:s
   const nodeTime=Date.parse(nodeSampleAt),metricsTime=Date.parse(metricsObservedAt)
   return Number.isFinite(nodeTime)&&Number.isFinite(metricsTime)&&Math.abs(nodeTime-metricsTime)<=90_000
 }
+
+export function workloadMetricState(value?:string,sampleAt?:string,metricsObservedAt?:string):'current'|'stale'|'unavailable'{
+  if(!value)return 'unavailable'
+  return isCurrentMetricsSample(sampleAt,metricsObservedAt)?'current':'stale'
+}
