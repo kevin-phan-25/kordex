@@ -27,9 +27,11 @@ import uuid
 import signal
 import ssl
 from smoke_diagnostics import (
+    create_private_evidence_directory,
     inventory_label_absent,
     inventory_label_matches_nodes,
     lease_holder_matches_registration,
+    shutdown_evidence_root,
     validate_loopback_address,
 )
 
@@ -231,10 +233,9 @@ def _redact(text):
 def _shutdown_evidence(process, signal_sent, exited_before_signal, timed_out, return_code,
                        state_before, descendants_before):
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
-    base_dir = Path(os.environ.get('KORDEX_SMOKE_EVIDENCE_DIR',
-        '/home/cyanide/.local/state/kordex/community-rc2/gcp-qualification-20261208/evidence/runtime'))
+    base_dir = shutdown_evidence_root(os.environ.get('KORDEX_SMOKE_EVIDENCE_DIR'))
     out_dir = base_dir/f'local-agent-shutdown-{stamp}-{process.pid}'
-    out_dir.mkdir(parents=True, exist_ok=False)
+    create_private_evidence_directory(out_dir)
     snapshot = _proc_snapshot(process.pid)
     report = {
         'process': {'name': getattr(process, 'kordex_name', 'unknown'), 'pid': process.pid,
@@ -283,7 +284,9 @@ def _shutdown_evidence(process, signal_sent, exited_before_signal, timed_out, re
             report['recentAgentOutput'] = _redact(''.join(source.readlines()[-120:]))
     except (OSError, AttributeError):
         pass
-    (out_dir/'shutdown-report.json').write_text(json.dumps(report, indent=2, sort_keys=True)+'\n')
+    report_path = out_dir/'shutdown-report.json'
+    report_path.write_text(json.dumps(report, indent=2, sort_keys=True)+'\n')
+    report_path.chmod(0o600)
     print(f'Agent shutdown diagnostics: {out_dir}')
 
 def stop(process):
@@ -445,6 +448,7 @@ def print_operator_diagnostics():
 
 with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
     directory = Path(directory)
+    primary_error = None
     try:
         # Set a default namespace in a private kubeconfig copy, without overriding explicit ledger namespaces.
         config = json.loads(k('config', 'view', '--raw', '-o', 'json'))
@@ -1237,7 +1241,8 @@ func main() { _, key, err := ed25519.GenerateKey(rand.Reader); if err != nil { p
         assert not guarded_node['spec'].get('unschedulable', False), 'management-workload block cordoned the node'
         k('-n', namespace, 'delete', 'pod', 'management-protection-probe', '--wait=true')
         print('Maintenance smoke passed: real chart RBAC, API-server Lease admission, PDB block, signed delivery, eviction, operator Pod restart, workload recovery, uncordon, durable replay rejection.')
-    except Exception:
+    except Exception as error:
+        primary_error = error
         for log in logs:
             log.flush()
             log.seek(0)
@@ -1248,10 +1253,20 @@ func main() { _, key, err := ed25519.GenerateKey(rand.Reader); if err != nil { p
         projection_stop.set()
         if projection_thread is not None:
             projection_thread.join(timeout=2)
+        cleanup_errors = []
         for process in list(reversed(processes)):
             if process.poll() is None:
-                stop(process)
+                try:
+                    stop(process)
+                except Exception as error:
+                    cleanup_errors.append(error)
             else:
                 processes.remove(process)
+        if cleanup_errors:
+            summary = '; '.join(str(error) for error in cleanup_errors)
+            if primary_error is not None:
+                print(f'Process cleanup also failed after the smoke failure: {summary}')
+            else:
+                raise cleanup_errors[0]
         for log in logs:
             log.close()

@@ -2,18 +2,38 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from pathlib import Path
 
 from smoke_diagnostics import (
     allocate_loopback_address,
+    create_private_evidence_directory,
     inventory_label_absent,
     inventory_label_matches_nodes,
     lease_holder_matches_registration,
     sanitized_tail,
+    shutdown_evidence_root,
     validate_loopback_address,
 )
 
 
 class SmokeDiagnosticsTests(unittest.TestCase):
+    def test_shutdown_evidence_directory_is_private(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_root:
+            path = create_private_evidence_directory(Path(temporary_root) / 'evidence')
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+
+    def test_shutdown_evidence_uses_configured_directory(self) -> None:
+        self.assertEqual(
+            shutdown_evidence_root('/runner/temp/kordex-evidence', '/tmp'),
+            Path('/runner/temp/kordex-evidence'),
+        )
+
+    def test_shutdown_evidence_fallback_is_temporary_and_portable(self) -> None:
+        self.assertEqual(
+            shutdown_evidence_root(None, '/runner/temp'),
+            Path('/runner/temp/kordex-smoke-evidence'),
+        )
+
     def test_api_address_uses_loopback_and_accepts_an_available_port(self) -> None:
         self.assertEqual(validate_loopback_address('127.0.0.1:49152'), '127.0.0.1:49152')
 

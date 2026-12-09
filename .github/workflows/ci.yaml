@@ -837,6 +837,7 @@ jobs:
           KORDEX_KEYGEN_BINARY: ${{ github.workspace }}/bin/kordex-keygen
           KORDEX_SCHEDULER_BINARY: ${{ github.workspace }}/bin/kordex-scheduler
           KORDEX_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:5432/kordex_maintenance?sslmode=disable
+          KORDEX_SMOKE_EVIDENCE_DIR: ${{ runner.temp }}/kordex-maintenance-smoke-evidence
           KUBECTL: kubectl
           HELM: helm
         run: |

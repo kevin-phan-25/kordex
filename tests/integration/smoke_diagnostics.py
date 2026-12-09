@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 import socket
+import tempfile
+from pathlib import Path
 from typing import TextIO
 
 
@@ -12,6 +14,20 @@ _REDACTORS = (
     (re.compile(r"(?i)(\bpassword\s*[=:]\s*)[^\s,;&]+"), r"\1<redacted>"),
     (re.compile(r"(?i)(postgres(?:ql)?://[^:/@\s]+:)[^@/\s]+@"), r"\1<redacted>@"),
 )
+
+
+def shutdown_evidence_root(configured: str | None = None, temporary_root: str | None = None) -> Path:
+    """Choose a writable, configurable location for process-shutdown evidence."""
+    if configured:
+        return Path(configured).expanduser()
+    return Path(temporary_root or tempfile.gettempdir()) / "kordex-smoke-evidence"
+
+
+def create_private_evidence_directory(path: Path) -> Path:
+    """Create an evidence directory inaccessible to other local users."""
+    path.mkdir(mode=0o700, parents=True, exist_ok=False)
+    path.chmod(0o700)
+    return path
 
 
 def allocate_loopback_address(socket_factory=socket.socket) -> str:
