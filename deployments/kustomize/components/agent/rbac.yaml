@@ -91,16 +91,9 @@ rules:
     resources: [leases]
     resourceNames: [kordex-agent, kordex-hub-connection]
     verbs: [get, update]
-  - apiGroups: [coordination.k8s.io]
-    resources: [leases]
-    resourceNames: [kordex-operator-capabilities]
-    verbs: [get]
-  - apiGroups: [operations.kordex.local]
-    resources: [maintenancepolicies]
-    verbs: [get, list]
   - apiGroups: [operations.kordex.local]
     resources: [nodemaintenances]
-    verbs: [get, list, create, patch]
+    verbs: [get, list]
   - apiGroups: [operations.kordex.local]
     resources: [registrationrecoveries]
     verbs: [get, list, create]
@@ -114,31 +107,6 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: kordex-agent
-subjects:
-  - kind: ServiceAccount
-    name: kordex-agent
-    namespace: kordex-system
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: kordex-agent-recovery-ledger
-  namespace: kordex-operations-ledger
-rules:
-  - apiGroups: [coordination.k8s.io]
-    resources: [leases]
-    resourceNames: [kordex-maintenance-cluster-slot]
-    verbs: [get]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: kordex-agent-recovery-ledger
-  namespace: kordex-operations-ledger
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: kordex-agent-recovery-ledger
 subjects:
   - kind: ServiceAccount
     name: kordex-agent

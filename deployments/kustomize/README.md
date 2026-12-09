@@ -217,10 +217,30 @@ includes image-pull-secret patches expecting a namespace-local Secret named
 `kordex-registry`; the offline helper can select another name with
 `KORDEX_REGISTRY_PULL_SECRET`. Remove those two patch entries if the internal
 registry is accessible without authentication. Maintenance command delivery is disabled
-in this provider-neutral overlay by default. Set `maintenanceEnabled: "true"`
-in `agent-settings.patch.yaml` only after reviewing the operator, local trust
-keys, and scoped agent RBAC; upgrade execution remains independently disabled
-by the operator settings.
+in this provider-neutral overlay by default. The supported self-managed overlay
+includes `components/agent-recovery-ledger` independently of maintenance mode;
+it grants only `get` on the exact reservation Lease needed to produce safe
+registration-recovery evidence. The inventory-only `observe`, `observe-logs`,
+and `gke-inventory` profiles do not provision the operations ledger and omit
+this permission. If such an inventory-only profile encounters a foreign
+registration while the ledger exists, recovery remains fail-closed. To opt into
+maintenance, set `maintenanceEnabled: "true"` in `agent-settings.patch.yaml`
+and add `../../components/agent-maintenance` to the overlay's `components` list
+in your private deployment copy. Do this only after reviewing the operator,
+local trust keys, and scoped agent RBAC. The opt-in component grants maintenance
+policy read, NodeMaintenance create/patch, and capability Lease read permissions.
+The recovery-ledger read permission remains separate. Upgrade execution remains
+independently disabled by the operator settings.
+
+To disable maintenance on an existing self-managed installation, first stop
+new dispatch and wait for active operations to reach verified terminal state
+and release reservations. Set `maintenanceEnabled: "false"`, remove only the
+`agent-maintenance` component from the private overlay, and run `kubectl apply
+-k` against that same overlay. The apply updates the agent Role to remove the
+maintenance writes while the separately rendered recovery-ledger Role remains.
+Do not use broad prune operations or manually delete shared resources. Verify
+that the agent cannot create/patch NodeMaintenance and can still get only the
+named reservation Lease before restarting maintenance workflows.
 
 For a management endpoint using a private CA, use
 `overlays/self-managed-private-ca` and create `kordex-management-ca` in
@@ -400,9 +420,14 @@ K3s execution limitations are tracked in
 [`production-upgrade-requirements.md`](../../docs/production-upgrade-requirements.md).
 # Read-only agent onboarding
 
-`overlays/observe` installs only the Kordex inventory agent and its read-only
-RBAC. It does not install the maintenance operator or grant workload mutation
-permissions. Set the registered `clusterID`, the reachable HTTPS management
+`overlays/observe` installs only the Kordex inventory agent with read-only
+inventory and maintenance-resource access. It does not install the maintenance
+operator or grant NodeMaintenance mutation permissions. The agent retains
+narrow `RegistrationRecovery` get/list/create access to submit recovery requests,
+but this inventory-only profile does not provision the operations ledger or
+operator. Registration recovery that requires the reservation-ledger Lease is
+supported through self-managed/gke-fleet profiles; an existing unreadable ledger
+causes recovery to fail closed. Set the registered `clusterID`, the reachable HTTPS management
 origin, and an immutable agent image digest in the overlay before applying.
 Create the `kordex-enrollment` Secret separately from a protected, short-lived
 enrollment token; never commit that Secret or token to the overlay.

@@ -5,9 +5,9 @@ Kordex is a vendor-neutral infrastructure lifecycle and fleet orchestration
 platform built around centralized coordination, signed authorization,
 independent local safety, and controlled execution.
 
-Kordex Community RC2 artifacts are still being prepared and are not available
-for public download. This guide is preparation for the tester program, not an
-installation acceptance or authorization to install an unpublished build.
+Kordex Community artifacts are not currently authorized for public download.
+This guide is preparation for the tester program, not an installation
+acceptance or authorization to install an unpublished build.
 When artifacts are published, test them only in a disposable or non-production
 environment; this release candidate is not formal production qualification.
 Review permissions and safety behavior before granting maintenance authority.

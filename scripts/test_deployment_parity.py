@@ -228,30 +228,59 @@ def assert_shared_contract_requirements(
         case.assertEqual(contract["affinity"], (100, "kubernetes.io/hostname"))
 
 
-def render_spoke_kustomize(kubectl: str) -> str:
+def render_spoke_kustomize(kubectl: str, *, overlay: str = "self-managed", maintenance: bool = False,
+                           private_ca: bool = False, namespace: str | None = None) -> str:
     with tempfile.TemporaryDirectory() as temp:
         target_root = Path(temp) / "kustomize"
         source_root = ROOT / "deployments/kustomize"
-        for relative in ("base", "components/agent", "components/operator", "overlays/self-managed"):
+        relatives = ["base", "components/agent", "components/agent-maintenance",
+                     "components/agent-recovery-ledger",
+                     "components/operator", "components/private-management-ca",
+                     "overlays/observe", "overlays/observe-logs", "overlays/gke-inventory",
+                     "overlays/self-managed", "overlays/self-managed-private-ca",
+                     "overlays/self-managed-production", "overlays/self-managed-restricted-egress",
+                     "overlays/gke-fleet"]
+        for relative in relatives:
             source = source_root / relative
             target = target_root / relative
+            if not source.exists():
+                continue
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copytree(source, target, ignore=lambda _directory, names: {"keys.json"} & set(names))
-        (target_root / "overlays/self-managed/keys.json").write_text(
-            '{"test-key":"public-test-key-only"}\n', encoding="utf-8")
-        agent_settings = target_root / "overlays/self-managed/agent-settings.patch.yaml"
+        for keys_overlay in ("self-managed", "gke-fleet"):
+            (target_root / f"overlays/{keys_overlay}/keys.json").write_text(
+                '{"test-key":"public-test-key-only"}\n', encoding="utf-8")
+        config_overlay = overlay if overlay in {"self-managed", "gke-fleet"} else "self-managed"
+        agent_settings = target_root / f"overlays/{config_overlay}/agent-settings.patch.yaml"
+        cluster_id = "b597ba54-6730-4ca4-add3-5ab7374fb1ed"
+        managed_id = "a9fa8677-6480-4581-8cde-949b6577eb5c"
         agent_data = agent_settings.read_text(encoding="utf-8").replace(
             "clusterID: REPLACE_WITH_REGISTERED_CLUSTER_UUID",
-            "clusterID: b597ba54-6730-4ca4-add3-5ab7374fb1ed\n  managedClusterID: a9fa8677-6480-4581-8cde-949b6577eb5c",
+            f"clusterID: {cluster_id}" + (f"\n  managedClusterID: {managed_id}" if overlay == "self-managed" else ""),
         )
+        if maintenance:
+            agent_data = agent_data.replace('maintenanceEnabled: "false"', 'maintenanceEnabled: "true"')
         agent_settings.write_text(agent_data, encoding="utf-8")
-        operator_settings = target_root / "overlays/self-managed/operator-settings.patch.yaml"
-        operator_data = operator_settings.read_text(encoding="utf-8").replace(
-            "clusterID: REPLACE_WITH_REGISTERED_CLUSTER_UUID",
-            "clusterID: a9fa8677-6480-4581-8cde-949b6577eb5c\n  registrationID: b597ba54-6730-4ca4-add3-5ab7374fb1ed",
-        )
-        operator_settings.write_text(operator_data, encoding="utf-8")
-        return run([kubectl, "kustomize", str(target_root / "overlays/self-managed")])
+        if config_overlay in {"self-managed", "gke-fleet"}:
+            operator_settings = target_root / "overlays/self-managed/operator-settings.patch.yaml"
+            if config_overlay == "gke-fleet":
+                operator_settings = target_root / "overlays/gke-fleet/operator-settings.patch.yaml"
+            operator_data = operator_settings.read_text(encoding="utf-8").replace(
+                "clusterID: REPLACE_WITH_REGISTERED_CLUSTER_UUID",
+                f"clusterID: {managed_id}\n  registrationID: {cluster_id}" if config_overlay == "self-managed"
+                else f"clusterID: {cluster_id}",
+            )
+            operator_settings.write_text(operator_data, encoding="utf-8")
+        manifest = target_root / f"overlays/{overlay}/kustomization.yaml"
+        if maintenance or namespace:
+            rendered = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+            if maintenance and "../../components/agent-maintenance" not in rendered.get("components", []):
+                rendered.setdefault("components", []).append("../../components/agent-maintenance")
+            if namespace:
+                rendered["namespace"] = namespace
+            manifest.write_text(yaml.safe_dump(rendered, sort_keys=False), encoding="utf-8")
+        target = target_root / ("overlays/self-managed-private-ca" if private_ca else f"overlays/{overlay}")
+        return run([kubectl, "kustomize", str(target)])
 
 
 class DeploymentParityTests(unittest.TestCase):
@@ -365,7 +394,22 @@ class DeploymentParityTests(unittest.TestCase):
         }
         cls.kustom_hub = documents(run([
             cls.kubectl, "kustomize", "deployments/kustomize/hub/overlays/self-hosted"]))
+        cls.kustom_observe = documents(run([
+            cls.kubectl, "kustomize", "deployments/kustomize/overlays/observe"]))
+        cls.kustom_observe_logs = documents(run([
+            cls.kubectl, "kustomize", "deployments/kustomize/overlays/observe-logs"]))
+        cls.kustom_gke_inventory = documents(run([
+            cls.kubectl, "kustomize", "deployments/kustomize/overlays/gke-inventory"]))
         cls.kustom_spoke = documents(render_spoke_kustomize(cls.kubectl))
+        cls.kustom_maintenance_spoke = documents(
+            render_spoke_kustomize(cls.kubectl, maintenance=True))
+        cls.kustom_gke_fleet = documents(render_spoke_kustomize(cls.kubectl, overlay="gke-fleet"))
+        cls.kustom_gke_production = documents(render_spoke_kustomize(
+            cls.kubectl, overlay="self-managed-production"))
+        cls.kustom_gke_restricted_egress = documents(render_spoke_kustomize(
+            cls.kubectl, overlay="self-managed-restricted-egress"))
+        cls.kustom_private_ca_spoke = documents(
+            render_spoke_kustomize(cls.kubectl, private_ca=True))
         cls.kustom_workloads = {
             **deployment_components(cls.kustom_hub),
             **deployment_components(cls.kustom_spoke),
@@ -414,6 +458,173 @@ class DeploymentParityTests(unittest.TestCase):
                 metadata = yaml.safe_load(chart_path.read_text(encoding="utf-8"))
                 image = canonical_workload(self.helm_workloads[component], component)["imageTag"]
                 self.assertEqual(metadata["appVersion"], image)
+
+    def test_namespace_and_customer_ca_configuration_are_semantically_available(self) -> None:
+        hub_ca = documents(run([
+            self.helm, "template", "kordex-prod", "deployments/helm/kordex-control-plane",
+            "--namespace", "kordex-management",
+            "--set", "credentialsSecretName=kordex-hub-credentials",
+            "--set", "oidc.issuer=https://identity.example",
+            "--set", "oidc.audience=kordex",
+            "--set", "caSecretName=customer-management-ca",
+        ]))
+        dashboard_ca = documents(run([
+            self.helm, "template", "kordex-dashboard", "deployments/helm/kordex-dashboard",
+            "--namespace", "kordex-management",
+            "--set", "image.repository=kordex/dashboard",
+            "--set", "dashboardURL=https://dashboard.example",
+            "--set", "apiURL=https://api.example",
+            "--set", "oidc.issuer=https://identity.example",
+            "--set", "oidc.clientID=kordex",
+            "--set", "oidc.secretName=kordex-dashboard-identity",
+            "--set", "caSecretName=customer-management-ca",
+        ]))
+        for workload in [item for item in hub_ca if item.get("kind") == "Deployment"]:
+            container = workload["spec"]["template"]["spec"]["containers"][0]
+            self.assertIn({"name": "SSL_CERT_FILE", "value": "/var/run/kordex-ca/ca.crt"},
+                          container["env"])
+            self.assertTrue(any(volume.get("secret", {}).get("secretName")
+                                == "customer-management-ca"
+                                for volume in workload["spec"]["template"]["spec"]["volumes"]))
+        migration = next(item for item in hub_ca if item.get("kind") == "Job")
+        migration_container = migration["spec"]["template"]["spec"]["containers"][0]
+        self.assertIn({"name": "SSL_CERT_FILE", "value": "/var/run/kordex-ca/ca.crt"},
+                      migration_container["env"])
+        self.assertTrue(any(volume.get("secret", {}).get("secretName")
+                            == "customer-management-ca"
+                            for volume in migration["spec"]["template"]["spec"]["volumes"]))
+        dashboard_deployment = next(item for item in dashboard_ca if item.get("kind") == "Deployment")
+        dashboard_container = dashboard_deployment["spec"]["template"]["spec"]["containers"][0]
+        self.assertIn({"name": "NODE_EXTRA_CA_CERTS", "value": "/var/run/kordex-ca/ca.crt"},
+                      dashboard_container["env"])
+        self.assertTrue(any(volume.get("secret", {}).get("secretName")
+                            == "customer-management-ca"
+                            for volume in dashboard_deployment["spec"]["template"]["spec"]["volumes"]))
+
+        for workload in list(deployment_components(self.helm_objects["control-plane"]).values()) \
+                + [self.helm_workloads["dashboard"]]:
+            container = workload["spec"]["template"]["spec"]["containers"][0]
+            self.assertFalse(any(env.get("name") in {"SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"}
+                                 for env in container.get("env", [])))
+
+        helm_ca = documents(run([
+            self.helm, "template", "kordex-agent", "deployments/helm/kordex-agent",
+            "--namespace", "customer-kordex",
+            "--set", "controlPlaneURL=https://hub.example",
+            "--set", f"clusterID={CLUSTER_ID}",
+            "--set", "enrollmentSecretName=kordex-enrollment",
+            "--set", "caSecretName=customer-management-ca",
+        ]))
+        helm_ca_agent = next(item for item in helm_ca
+                             if item.get("kind") == "Deployment")
+        helm_env = helm_ca_agent["spec"]["template"]["spec"]["containers"][0]["env"]
+        self.assertIn({"name": "KORDEX_CA_FILE", "value": "/var/run/kordex/ca/ca.crt"}, helm_env)
+        helm_volumes = helm_ca_agent["spec"]["template"]["spec"]["volumes"]
+        self.assertTrue(any(volume.get("secret", {}).get("secretName") == "customer-management-ca"
+                            for volume in helm_volumes))
+        kustom_agent = next(item for item in self.kustom_private_ca_spoke
+                            if item.get("kind") == "Deployment")
+        kustom_env = kustom_agent["spec"]["template"]["spec"]["containers"][0]["env"]
+        self.assertIn({"name": "KORDEX_CA_FILE", "value": "/var/run/kordex/ca/ca.crt"}, kustom_env)
+        self.assertTrue(any(volume.get("secret", {}).get("secretName") == "kordex-management-ca"
+                            for volume in kustom_agent["spec"]["template"]["spec"]["volumes"]))
+        helm_recovery_objects = documents(run([
+            self.helm, "template", "kordex-agent", "deployments/helm/kordex-agent",
+            "--namespace", "kordex-system",
+            "--set", "controlPlaneURL=https://hub.example",
+            "--set", f"clusterID={CLUSTER_ID}",
+            "--set", "enrollmentSecretName=kordex-enrollment",
+        ]))
+        helm_agent_role = next(item for item in helm_recovery_objects
+                               if item.get("kind") == "Role"
+                               and any("registrationrecoveries" in rule.get("resources", [])
+                                       for rule in item.get("rules", [])))
+        helm_agent_binding = next(item for item in helm_recovery_objects
+                                  if item.get("kind") == "RoleBinding"
+                                  and item.get("roleRef", {}).get("name") == helm_agent_role["metadata"]["name"])
+        self.assertEqual(helm_agent_binding["subjects"][0]["namespace"], "kordex-system")
+        kustom_agent_role = next(item for item in self.kustom_spoke
+                                 if item.get("kind") == "Role"
+                                 and any("registrationrecoveries" in rule.get("resources", [])
+                                         for rule in item.get("rules", [])))
+        self.assertEqual(kustom_agent_role["metadata"]["namespace"], "kordex-system")
+        custom_helm = documents(run([
+            self.helm, "template", "kordex-agent", "deployments/helm/kordex-agent",
+            "--namespace", "customer-kordex",
+            "--set", "controlPlaneURL=https://hub.example",
+            "--set", f"clusterID={CLUSTER_ID}",
+            "--set", "enrollmentSecretName=kordex-enrollment",
+        ]))
+        custom_deployment = next(item for item in custom_helm
+                                 if item.get("kind") == "Deployment")
+        custom_role = next(item for item in custom_helm
+                           if item.get("kind") == "Role"
+                           and any("registrationrecoveries" in rule.get("resources", [])
+                                   for rule in item.get("rules", [])))
+        custom_binding = next(item for item in custom_helm
+                              if item.get("kind") == "RoleBinding"
+                              and item.get("roleRef", {}).get("name") == custom_role["metadata"]["name"])
+        self.assertEqual(custom_binding["subjects"][0]["namespace"], "customer-kordex")
+        self.assertEqual(kustom_agent["metadata"]["namespace"], "kordex-system")
+        ledger_namespace = next(item for item in self.kustom_spoke
+                                if item.get("kind") == "Namespace"
+                                and item.get("metadata", {}).get("name") == "kordex-operations-ledger")
+        self.assertEqual(ledger_namespace["metadata"]["name"], "kordex-operations-ledger")
+
+    def test_private_registry_relocation_preserves_the_digest_pin(self) -> None:
+        digest = "sha256:" + "a" * 64
+        per_chart = {
+            "control-plane": ["credentialsSecretName=kordex-hub-credentials",
+                              "oidc.issuer=https://identity.example", "oidc.audience=kordex"],
+            "dashboard": ["dashboardURL=https://dashboard.example", "apiURL=https://api.example",
+                          "oidc.issuer=https://identity.example", "oidc.clientID=kordex",
+                          "oidc.secretName=kordex-dashboard-identity"],
+            "agent": ["controlPlaneURL=https://hub.example", f"clusterID={CLUSTER_ID}",
+                      "enrollmentSecretName=kordex-enrollment"],
+            "agent-relay": ["api.upstream=http://api.kordex-system.svc:8080",
+                            "api.namespace=kordex-system", "tls.serverName=relay.example",
+                            "tls.serverSecretName=relay-server", "tls.clientCASecretName=relay-client-ca",
+                            "clientMappings[0].identity=spiffe://kordex.test/relay",
+                            f"clientMappings[0].clusterId={CLUSTER_ID}",
+                            "clientMappings[0].enabled=true", "networkPolicy.allowedCIDRs[0]=10.1.0.0/16"],
+            "operator": [f"clusterID={CLUSTER_ID}", "hubPublicKeysConfigMap=kordex-hub-trust",
+                         "registrationRecoveryAdmission.caBundle=TEST_CA_PEM"],
+        }
+        for component, settings in per_chart.items():
+            with self.subTest(component=component):
+                chart = f"deployments/helm/kordex-{component}"
+                name = f"kordex-{component}"
+                args = [self.helm, "template", name, chart, "--namespace", "kordex-system"]
+                for setting in settings:
+                    args += ["--set", setting]
+                args += ["--set", f"image.repository=registry.customer.invalid/mirror/kordex-{component}",
+                         "--set", f"image.digest={digest}", "--set", "image.requireDigest=true"]
+                if component == "operator":
+                    args += ["--kube-version", "1.30.0"]
+                rendered = run(args)
+                workloads = [item for item in documents(rendered)
+                             if item.get("kind") in {"Deployment", "StatefulSet", "DaemonSet", "Job"}]
+                images = [container["image"] for workload in workloads
+                          for container in workload.get("spec", {}).get("template", {}).get(
+                              "spec", {}).get("containers", [])]
+                self.assertTrue(images, f"{component} rendered no image-bearing workload")
+                self.assertTrue(all(image == f"registry.customer.invalid/mirror/kordex-{component}@{digest}"
+                                    for image in images), images)
+                no_digest = [item for item in args if item != f"image.digest={digest}"]
+                no_digest += ["--set", "image.digest="]
+                rejected = subprocess.run(no_digest, cwd=ROOT, capture_output=True, text=True)
+                self.assertNotEqual(rejected.returncode, 0,
+                                    f"{component} private registry relocation accepted an empty digest")
+
+    def test_helm_and_kustomize_bootstrap_contract_is_documented(self) -> None:
+        helm_readme = (ROOT / "deployments/helm/README.md").read_text(encoding="utf-8")
+        self.assertIn("initial organization bootstrap remain deployment responsibilities", helm_readme)
+        bootstrap = documents(run([
+            self.kubectl, "kustomize", "deployments/kustomize/hub/overlays/self-hosted-bootstrap",
+        ]))
+        self.assertTrue(any(item.get("kind") == "Job"
+                            and item.get("metadata", {}).get("name") == "kordex-first-organization"
+                            for item in bootstrap))
 
     def test_host_and_provider_upgrade_gates_remain_off(self) -> None:
         def resolved_env(objects: list[dict[str, Any]], component: str) -> dict[str, str]:
@@ -477,47 +688,170 @@ class DeploymentParityTests(unittest.TestCase):
 
     def test_agent_recovery_rbac_is_available_without_maintenance(self) -> None:
         def role_rules(objects: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            role = next((item for item in objects if item.get("kind") == "Role"
-                         and any("registrationrecoveries" in rule.get("resources", [])
-                                 for rule in item.get("rules", []))), None)
-            self.assertIsNotNone(role, "missing agent recovery Role")
-            return role.get("rules", [])
+            agent = next(item for item in objects if item.get("kind") == "Deployment"
+                         and any(container.get("name") == "agent"
+                                 for container in item.get("spec", {}).get("template", {})
+                                 .get("spec", {}).get("containers", [])))
+            sa_name = agent.get("spec", {}).get("template", {}).get("spec", {}).get("serviceAccountName", "default")
+            sa_namespace = agent.get("metadata", {}).get("namespace", "kordex-system")
+            roles = {(item.get("kind"), item.get("metadata", {}).get("namespace")
+                      or (sa_namespace if item.get("kind") == "Role" else ""),
+                      item.get("metadata", {}).get("name")): item
+                     for item in objects if item.get("kind") in {"Role", "ClusterRole"}}
+            effective = []
+            for binding in objects:
+                if binding.get("kind") not in {"RoleBinding", "ClusterRoleBinding"}:
+                    continue
+                binding_namespace = binding.get("metadata", {}).get("namespace", sa_namespace)
+                if not any(subject.get("kind") == "ServiceAccount"
+                           and subject.get("name") == sa_name
+                           and subject.get("namespace", binding_namespace) == sa_namespace
+                           for subject in binding.get("subjects", [])):
+                    continue
+                ref = binding.get("roleRef", {})
+                role_namespace = binding_namespace if ref.get("kind") == "Role" else ""
+                role = roles.get((ref.get("kind"), role_namespace, ref.get("name")))
+                if role is None:
+                    continue
+                for rule in role.get("rules", []):
+                    effective.append({**rule, "__namespace": role_namespace})
+            return effective
 
-        def verbs_for(rules: list[dict[str, Any]], api_group: str, resource: str) -> set[str]:
+        def verbs_for(rules: list[dict[str, Any]], api_group: str, resource: str,
+                      resource_name: str | None = None, namespace: str | None = None) -> set[str]:
             return {
                 verb
                 for rule in rules
                 if api_group in rule.get("apiGroups", []) and resource in rule.get("resources", [])
+                and (namespace is None or rule.get("__namespace") in {namespace, ""})
+                and (resource_name is None or not rule.get("resourceNames")
+                     or resource_name in rule.get("resourceNames", []))
                 for verb in rule.get("verbs", [])
             }
 
-        for deployment, objects in (("helm", self.helm_objects["agent"]),
-                                    ("kustomize", self.kustom_spoke)):
+        read_only_profiles = (
+            ("helm-disabled", self.helm_objects["agent"], {"kordex-agent-agent", "kordex-hub-connection"}),
+            ("kustomize-observe", self.kustom_observe, {"kordex-agent", "kordex-hub-connection"}),
+            ("kustomize-observe-logs", self.kustom_observe_logs,
+             {"kordex-agent", "kordex-hub-connection"}),
+            ("kustomize-self-managed", self.kustom_spoke,
+             {"kordex-agent", "kordex-hub-connection"}),
+            ("kustomize-self-managed-private-ca", self.kustom_private_ca_spoke,
+             {"kordex-agent", "kordex-hub-connection"}),
+            ("kustomize-production", self.kustom_gke_production,
+             {"kordex-agent", "kordex-hub-connection"}),
+            ("kustomize-restricted-egress", self.kustom_gke_restricted_egress,
+             {"kordex-agent", "kordex-hub-connection"}),
+        )
+        for deployment, objects, expected_lease_names in read_only_profiles:
             with self.subTest(deployment=deployment):
                 rules = role_rules(objects)
                 recovery_verbs = verbs_for(rules, "operations.kordex.local", "registrationrecoveries")
                 self.assertEqual(recovery_verbs, {"get", "list", "create"})
-                self.assertIn("get", verbs_for(rules, "operations.kordex.local", "nodemaintenances"))
-                self.assertIn("list", verbs_for(rules, "operations.kordex.local", "nodemaintenances"))
-                lease_verbs = verbs_for(rules, "coordination.k8s.io", "leases")
-                self.assertIn("get", lease_verbs)
-                self.assertIn("update", lease_verbs)
-                connection_lease = next(
-                    (item for item in objects if item.get("kind") == "Lease"
-                     and item.get("metadata", {}).get("name") == "kordex-hub-connection"),
-                    None,
+                self.assertEqual(verbs_for(rules, "operations.kordex.local", "nodemaintenances"),
+                                 {"get", "list"})
+                lease_verbs = verbs_for(rules, "coordination.k8s.io", "leases",
+                                        namespace="kordex-system")
+                self.assertEqual(lease_verbs, {"get", "update"})
+                lease_rules = [rule for rule in rules
+                               if rule.get("__namespace") in {"kordex-system", ""}
+                               and "coordination.k8s.io" in rule.get("apiGroups", [])
+                               and "leases" in rule.get("resources", [])]
+                self.assertTrue(lease_rules)
+                self.assertTrue(all(rule.get("resourceNames") for rule in lease_rules),
+                                "agent Lease permissions must remain name-scoped")
+                self.assertEqual(
+                    {name for rule in rules
+                     if rule.get("__namespace") == "kordex-system"
+                     if "coordination.k8s.io" in rule.get("apiGroups", [])
+                     and "leases" in rule.get("resources", [])
+                     for name in rule.get("resourceNames", [])},
+                    expected_lease_names,
                 )
-                self.assertIsNotNone(connection_lease, f"{deployment} omitted the connection Lease bootstrap")
-                self.assertEqual(connection_lease.get("spec", {}), {},
-                                 f"{deployment} must start the connection Lease without an owner")
-                if deployment == "helm":
+                self.assertEqual(
+                    verbs_for(rules, "operations.kordex.local", "maintenancepolicies"),
+                    set(),
+                    "read-only enrollment must not include maintenance-only policy access",
+                )
+                self.assertEqual(
+                    verbs_for(rules, "coordination.k8s.io", "leases", "kordex-operator-capabilities"),
+                    set(), "maintenance-disabled profile must not read the operator capability Lease",
+                )
+                ledger_rules = [rule for rule in rules
+                                if rule.get("__namespace") == "kordex-operations-ledger"
+                                and "coordination.k8s.io" in rule.get("apiGroups", [])
+                                and "leases" in rule.get("resources", [])]
+                ledger_access_required = deployment not in {
+                    "kustomize-observe", "kustomize-observe-logs",
+                }
+                if ledger_access_required:
+                    self.assertEqual(len(ledger_rules), 1,
+                                     f"{deployment} must bind only the recovery-ledger Lease rule")
+                    self.assertEqual(ledger_rules[0].get("resourceNames"),
+                                     ["kordex-maintenance-cluster-slot"])
+                    self.assertEqual(set(ledger_rules[0].get("verbs", [])), {"get"})
                     self.assertEqual(
-                        connection_lease.get("metadata", {}).get("annotations", {}).get("helm.sh/resource-policy"),
-                        "keep",
-                        "Helm must retain the connection Lease outside chart ownership",
+                        verbs_for(rules, "coordination.k8s.io", "leases",
+                                  "kordex-maintenance-cluster-slot",
+                                  namespace="kordex-operations-ledger"), {"get"},
+                        "registration recovery requires the exact read-only reservation Lease",
                     )
+                    for action in ("list", "watch", "create", "update", "patch", "delete"):
+                        self.assertEqual(
+                            verbs_for(rules, "coordination.k8s.io", "leases",
+                                      "kordex-maintenance-cluster-slot",
+                                      namespace="kordex-operations-ledger") & {action}, set(),
+                            f"{deployment} must not {action} the recovery ledger Lease",
+                        )
+                else:
+                    self.assertEqual(ledger_rules, [],
+                                     f"{deployment} must not bind recovery-ledger access")
+                    self.assertEqual(verbs_for(rules, "coordination.k8s.io", "leases",
+                                               "kordex-maintenance-cluster-slot",
+                                               namespace="kordex-operations-ledger"), set())
+                self.assertEqual(
+                    verbs_for(rules, "coordination.k8s.io", "leases",
+                              "some-unrelated-ledger-lease",
+                              namespace="kordex-operations-ledger"), set(),
+                    "the recovery ledger Role must not authorize unrelated Lease names",
+                )
+                bootstrap_name = "kordex-hub-connection" if deployment in {
+                    "helm-disabled", "kustomize-self-managed", "kustomize-production",
+                    "kustomize-restricted-egress",
+                } else "kordex-agent"
+                bootstrap_lease = next(
+                    (item for item in objects if item.get("kind") == "Lease"
+                     and item.get("metadata", {}).get("name") == bootstrap_name), None)
+                self.assertIsNotNone(bootstrap_lease, f"{deployment} omitted Lease bootstrap {bootstrap_name}")
+                self.assertEqual(bootstrap_lease.get("spec", {}), {},
+                                 f"{deployment} must start bootstrap Lease without an owner")
+                if deployment == "helm-disabled":
+                    self.assertEqual(
+                        bootstrap_lease.get("metadata", {}).get("annotations", {}).get("helm.sh/resource-policy"),
+                        "keep", "Helm must retain the connection Lease outside chart ownership")
+
+        inventory_rules = role_rules(self.kustom_gke_inventory)
+        self.assertEqual(verbs_for(inventory_rules, "operations.kordex.local", "nodemaintenances"), set())
+        self.assertEqual(verbs_for(inventory_rules, "operations.kordex.local", "registrationrecoveries"), set())
+        self.assertEqual(verbs_for(inventory_rules, "operations.kordex.local", "maintenancepolicies"), set())
+        inventory_ledger_rules = [rule for rule in inventory_rules
+                                  if rule.get("__namespace") == "kordex-operations-ledger"
+                                  and "coordination.k8s.io" in rule.get("apiGroups", [])
+                                  and "leases" in rule.get("resources", [])]
+        self.assertEqual(inventory_ledger_rules, [],
+                         "inventory-only GKE profile must not bind operations-ledger access")
+        self.assertEqual(verbs_for(inventory_rules, "coordination.k8s.io", "leases", namespace="kordex-system"),
+                         {"get", "update"})
+        inventory_lease_names = {name for rule in inventory_rules
+                                 if rule.get("__namespace") in {"kordex-system", ""}
+                                 and "coordination.k8s.io" in rule.get("apiGroups", [])
+                                 and "leases" in rule.get("resources", [])
+                                 for name in rule.get("resourceNames", [])}
+        self.assertEqual(inventory_lease_names, {"kordex-agent"})
 
         helm_rules = role_rules(self.helm_objects["agent"])
+        self.assertEqual(verbs_for(helm_rules, "operations.kordex.local", "registrationrecoveries"),
+                         {"get", "list", "create"})
         self.assertFalse(
             verbs_for(helm_rules, "operations.kordex.local", "registrationrecoveries")
             & {"update", "patch", "delete"},
@@ -533,14 +867,42 @@ class DeploymentParityTests(unittest.TestCase):
             "--set", "maintenance.enabled=true",
         ]))
         enabled_rules = role_rules(maintenance_agent)
+        self.assertEqual(verbs_for(enabled_rules, "coordination.k8s.io", "leases",
+                                   "kordex-operator-capabilities", namespace="kordex-system"), {"get"})
         self.assertEqual(
             verbs_for(enabled_rules, "operations.kordex.local", "registrationrecoveries"),
             {"get", "list", "create"},
         )
-        self.assertTrue(
-            {"get", "list", "create", "patch"}
-            <= verbs_for(enabled_rules, "operations.kordex.local", "nodemaintenances")
-        )
+        self.assertEqual(verbs_for(enabled_rules, "operations.kordex.local", "nodemaintenances"),
+                         {"get", "list", "create", "patch"})
+        self.assertEqual(verbs_for(enabled_rules, "coordination.k8s.io", "leases",
+                                   "kordex-maintenance-cluster-slot",
+                                   namespace="kordex-operations-ledger"), {"get"})
+
+        kustom_maintenance_rules = role_rules(self.kustom_maintenance_spoke)
+        self.assertEqual(verbs_for(kustom_maintenance_rules, "coordination.k8s.io", "leases",
+                                   "kordex-operator-capabilities", namespace="kordex-system"), {"get"})
+        self.assertEqual(verbs_for(kustom_maintenance_rules, "operations.kordex.local", "maintenancepolicies"),
+                         {"get", "list"})
+        self.assertEqual(verbs_for(kustom_maintenance_rules, "operations.kordex.local", "nodemaintenances"),
+                         {"get", "list", "create", "patch"})
+        gke_fleet_rules = role_rules(self.kustom_gke_fleet)
+        self.assertEqual(verbs_for(gke_fleet_rules, "operations.kordex.local", "maintenancepolicies"),
+                         {"get", "list"})
+        self.assertEqual(verbs_for(gke_fleet_rules, "operations.kordex.local", "nodemaintenances"),
+                         {"get", "list", "create", "patch"})
+        self.assertEqual(verbs_for(gke_fleet_rules, "coordination.k8s.io", "leases",
+                                   "kordex-operator-capabilities", namespace="kordex-system"), {"get"})
+        self.assertEqual(verbs_for(kustom_maintenance_rules, "coordination.k8s.io", "leases",
+                                   "kordex-maintenance-cluster-slot",
+                                   namespace="kordex-operations-ledger"), {"get"})
+        self.assertEqual(verbs_for(gke_fleet_rules, "coordination.k8s.io", "leases",
+                                   "kordex-maintenance-cluster-slot",
+                                   namespace="kordex-operations-ledger"), {"get"})
+        self.assertTrue(any(item.get("kind") == "Role"
+                            and item.get("metadata", {}).get("name") == "kordex-agent-recovery-ledger"
+                            for item in self.kustom_maintenance_spoke),
+                        "explicit Kustomize maintenance enablement must include ledger access")
 
     def test_otlp_tracing_is_wired_to_api_and_scheduler_but_default_off(self) -> None:
         def endpoint(workload: dict[str, Any], objects: list[dict[str, Any]]) -> str:

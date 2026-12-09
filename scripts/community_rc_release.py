@@ -403,6 +403,84 @@ def _hash(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _validate_release_notes(path: Path, tag: str) -> None:
+    if path.is_symlink() or not path.is_file():
+        raise ReleaseError(f"candidate release notes are missing: {path.name}")
+    text = path.read_text(encoding="utf-8")
+    if not text.startswith(f"# Kordex Community {tag}\n"):
+        raise ReleaseError(f"release notes title must identify exact candidate v{tag.removeprefix('v')}")
+    match = re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+-rc\.([0-9]+)", tag)
+    if not match:
+        raise ReleaseError("release notes tag is not a candidate release")
+    candidate_heading = f"## RC{match.group(1)} Candidate changes"
+    if candidate_heading not in text.splitlines():
+        raise ReleaseError("release notes must contain a candidate-specific changes section")
+
+
+def _validate_assembled_metadata(output_dir: Path, tag: str, source_commit: str,
+                                 images: list[dict]) -> None:
+    import yaml
+
+    installation = (output_dir / "INSTALLATION.md").read_text(encoding="utf-8")
+    manifest = _read_json(output_dir / "release-manifest.json")
+    if not installation.startswith(f"# Kordex Community {tag}\n\nSource revision: `{source_commit}`"):
+        raise ReleaseError("installation guide release identity does not match the candidate")
+    capability_matrix = (output_dir / "docs" / "community-capability-matrix.md").read_text(encoding="utf-8")
+    if (f"Candidate: `{tag}`" not in capability_matrix
+            or f"Source revision: `{source_commit}`" not in capability_matrix):
+        raise ReleaseError("capability matrix identity does not match the candidate")
+    if manifest.get("releaseTag") != tag or manifest.get("sourceRevision") != source_commit:
+        raise ReleaseError("release manifest identity does not match the candidate")
+    records = manifest.get("components")
+    expected = {row["component"]: row for row in images}
+    if not isinstance(records, list) or {row.get("component") for row in records} != set(expected):
+        raise ReleaseError("release manifest component set differs from candidate image set")
+    for row in records:
+        image = expected[row["component"]]
+        if (row.get("image") != image["image"] or row.get("digest") != image["digest"]
+                or row.get("reference") != image["reference"]
+                or image["reference"] != f"{image['image']}@{image['digest']}"
+                or f"{image['component']}`: `{image['reference']}`" not in installation):
+            raise ReleaseError("installer image references and release manifest are inconsistent")
+        chart_path = output_dir / row["helmChart"]
+        expected_version = tag.removeprefix("v") + ".tgz"
+        if not chart_path.is_file() or not chart_path.name.endswith(expected_version):
+            raise ReleaseError("packaged Helm chart version does not match the candidate")
+        with tarfile.open(chart_path, "r:gz") as chart_archive:
+            chart_metadata = next((name for name in chart_archive.getnames()
+                                   if name.endswith("/Chart.yaml")), None)
+            chart_values = next((name for name in chart_archive.getnames()
+                                 if name.endswith("/values.yaml")), None)
+            if not chart_metadata or not chart_values:
+                raise ReleaseError("packaged chart is missing its metadata or values")
+            chart_meta = yaml.safe_load(chart_archive.extractfile(chart_metadata).read())
+            chart_config = yaml.safe_load(chart_archive.extractfile(chart_values).read())
+            chart_helper_name = next((name for name in chart_archive.getnames()
+                                      if name.endswith("/templates/_helpers.tpl")), None)
+            if not chart_helper_name:
+                raise ReleaseError("packaged chart is missing its image enforcement helper")
+            chart_helper = chart_archive.extractfile(chart_helper_name).read().decode("utf-8")
+        expected_component = row["component"]
+        expected_image = expected.get(expected_component)
+        require_digest = chart_config.get("image", {}).get("requireDigest")
+        mandatory_digest_guard = (
+            '{{- if ne .Values.image.requireDigest true -}}{{ fail "image.requireDigest must remain true in a Community release" }}{{- end -}}'
+        )
+        if (chart_meta.get("version") != tag.removeprefix("v")
+                or chart_meta.get("appVersion") != tag.removeprefix("v")
+                or chart_config.get("image", {}).get("repository") != expected_image["image"]
+                or chart_config.get("image", {}).get("digest") != expected_image["digest"]
+                or require_digest is not True
+                or mandatory_digest_guard not in chart_helper):
+            raise ReleaseError(
+                "packaged Helm metadata or immutable image identity is inconsistent: "
+                f"{expected_component} version={chart_meta.get('version')!r}, "
+                f"repository={chart_config.get('image', {}).get('repository')!r}, "
+                f"digest={chart_config.get('image', {}).get('digest')!r}, "
+                f"requireDigest={chart_config.get('image', {}).get('requireDigest')!r}"
+            )
+
+
 def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path, output_dir: Path,
                           tag: str, source_commit: str, *, candidate: bool = False) -> dict:
     evidence = (collect_candidate_evidence(evidence_dir, tag, source_commit) if candidate
@@ -431,13 +509,25 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
         shutil.copytree(source_chart, target_chart, symlinks=False)
         chart = _read_yaml(target_chart / "Chart.yaml")
         chart["version"] = tag.removeprefix("v")
+        chart["appVersion"] = tag.removeprefix("v")
         _dump_yaml(target_chart / "Chart.yaml", chart)
+        helper_path = target_chart / "templates" / "_helpers.tpl"
+        if helper_path.is_symlink() or not helper_path.is_file():
+            raise ReleaseError(f"Community chart is missing its image helper: {chart_name}")
+        helper_text = helper_path.read_text(encoding="utf-8")
+        image_helper = f'{{{{- define "kordex-{name}.image" -}}}}'
+        if helper_text.count(image_helper) != 1:
+            raise ReleaseError(f"Community chart image helper is not uniquely identifiable: {chart_name}")
+        mandatory_digest_guard = (
+            image_helper + '\n'
+            + '{{- if ne .Values.image.requireDigest true -}}{{ fail "image.requireDigest must remain true in a Community release" }}{{- end -}}\n'
+        )
+        helper_path.write_text(helper_text.replace(image_helper, mandatory_digest_guard, 1), encoding="utf-8")
         values_path = target_chart / "values.yaml"
         values = _read_yaml(values_path)
         image_values = values.setdefault("image", {})
         image_values.update({"repository": row["image"], "digest": row["digest"]})
-        if "requireDigest" in image_values:
-            image_values["requireDigest"] = True
+        image_values["requireDigest"] = True
         _dump_yaml(values_path, values)
         package = subprocess.run(["helm", "package", str(target_chart), "--destination", str(charts_dir)],
                                  check=False, capture_output=True, text=True)
@@ -482,6 +572,26 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
     _build_kustomize(source_root, output_dir, evidence, tag)
     docs_dir = output_dir / "docs"
     docs_dir.mkdir()
+    for name in ("community-quickstart.md",
+                 "community-private-registry.md", "community-release-supply-chain.md",
+                 "community-uninstall.md", "air-gapped-deployment.md"):
+        source_doc = docs_root / "docs" / name
+        if source_doc.is_symlink() or not source_doc.is_file():
+            raise ReleaseError(f"customer-facing Community document is missing: {name}")
+        shutil.copyfile(source_doc, docs_dir / name)
+    capability_source = docs_root / "docs" / "community-capability-matrix.md"
+    if capability_source.is_symlink() or not capability_source.is_file():
+        raise ReleaseError("customer-facing Community capability matrix is missing")
+    capability_text = capability_source.read_text(encoding="utf-8")
+    if not capability_text.startswith("# Community capability status\n"):
+        raise ReleaseError("Community capability matrix has an unexpected title")
+    capability_text = capability_text.replace(
+        "# Community capability status\n",
+        f"# Community capability status\n\nCandidate: `{tag}`\n\n"
+        f"Source revision: `{source_commit}`\n\n",
+        1,
+    )
+    (docs_dir / "community-capability-matrix.md").write_text(capability_text, encoding="utf-8")
     hub_guide = docs_root / "docs" / "kustomize-hub.md"
     if hub_guide.is_symlink() or not hub_guide.is_file():
         raise ReleaseError("self-hosted hub installation guide is missing")
@@ -492,9 +602,8 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
     tools_dir = output_dir / "tools"
     tools_dir.mkdir(exist_ok=True)
     shutil.copyfile(grants_source, tools_dir / "postgres-runtime-grants.sql")
-    release_notes = docs_root / "docs" / "community-release-notes.md"
-    if release_notes.is_symlink() or not release_notes.is_file():
-        raise ReleaseError("Community release notes are missing")
+    release_notes = docs_root / "docs" / "releases" / f"{tag}.md"
+    _validate_release_notes(release_notes, tag)
     shutil.copyfile(release_notes, output_dir / "RELEASE_NOTES.md")
     tools_dir = output_dir / "tools"
     tools_dir.mkdir(exist_ok=True)
@@ -538,6 +647,12 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
             "hubKustomize": f"installers/kustomize-hub-{tag}.tar.gz",
             "keyGenerator": "tools/kordex-keygen",
             "instructions": "INSTALLATION.md",
+            "quickstart": "docs/community-quickstart.md",
+            "uninstall": "docs/community-uninstall.md",
+            "capabilityMatrix": "docs/community-capability-matrix.md",
+            "privateRegistryGuide": "docs/community-private-registry.md",
+            "supplyChainGuide": "docs/community-release-supply-chain.md",
+            "airGappedGuide": "docs/air-gapped-deployment.md",
         },
         "tools": {
             "seed_agent_identity_secret": {
@@ -555,6 +670,7 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
         "files": files,
     }
     (output_dir / "release-manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _validate_assembled_metadata(output_dir, tag, source_commit, images)
     checksum_rows = []
     for path in sorted(p for p in output_dir.rglob("*") if p.is_file() and p.name != "SHA256SUMS"):
         checksum_rows.append(f"{_hash(path)}  {path.relative_to(output_dir).as_posix()}")
@@ -584,7 +700,9 @@ def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, di
     destination = output_dir / "kustomize"
     destination.mkdir()
     for relative in (
-        "base", "components/agent", "components/operator", "components/private-management-ca",
+        "base", "components/agent", "components/agent-maintenance",
+        "components/agent-recovery-ledger",
+        "components/operator", "components/private-management-ca",
         "overlays/observe", "overlays/self-managed",
     ):
         shutil.copytree(source / relative, destination / relative, symlinks=False)
@@ -625,7 +743,19 @@ def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, di
         "Before rendering, add the hub-exported public `keys.json` to "
         "`overlays/self-managed/keys.json` and review the site-specific patches. "
         "The overlay pins the agent and operator to the release-manifest digests. "
-        "It intentionally contains no private signing material or enrollment credentials.\n\n"
+        "The default self-managed and observe profiles omit maintenance mutation permissions. "
+        "The agent component retains signed registration-recovery request access required by the "
+        "existing recovery workflow; the fail-closed operator admission and signature validation remain "
+        "the authority for Lease transfer. To explicitly enable maintenance, add "
+        "`../../components/agent-maintenance` to the Kustomize `components` list and set "
+        "`maintenanceEnabled: \"true\"` only after installing the matching operator, admission "
+        "enforcement, and trust configuration. The base agent component is read-only for maintenance "
+        "resources; it retains only identity and connection Lease renewal plus signed recovery request "
+        "creation. "
+        "Do not override the Kustomize namespace globally: the operations-ledger Role and Lease use the "
+        "fixed `kordex-operations-ledger` namespace and cross-namespace bindings must remain aligned. "
+        "It intentionally contains no "
+        "private signing material or enrollment credentials.\n\n"
         "For guided read-only enrollment, `overlays/observe` contains the agent-only overlay. "
         "It pins the release agent image and leaves maintenance disabled. The optional "
         "private-management-CA component is included for private HTTPS endpoints. Python 3 is "
@@ -645,25 +775,49 @@ def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, di
     # Include the self-hosted management plane, not only the spoke installer.
     hub_source = source_root / "deployments" / "kustomize" / "hub"
     hub_destination = output_dir / "hub"
-    shutil.copytree(hub_source, hub_destination, symlinks=False)
+    hub_destination.mkdir()
+    shutil.copytree(hub_source / "base", hub_destination / "base", symlinks=False)
+    shutil.copytree(hub_source / "components" / "private-ca",
+                    hub_destination / "components" / "private-ca", symlinks=False)
+    hub_overlays = hub_destination / "overlays"
+    hub_overlays.mkdir()
+    customer_hub_overlays = (
+        "self-hosted", "self-hosted-production", "self-hosted-migration",
+        "self-hosted-bootstrap", "self-hosted-private-ca",
+        "self-hosted-migration-private-ca", "self-hosted-ingress",
+        "self-hosted-restricted-egress",
+    )
+    for overlay_name in customer_hub_overlays:
+        source_overlay = hub_source / "overlays" / overlay_name
+        if source_overlay.is_symlink() or not source_overlay.is_dir():
+            raise ReleaseError(f"supported self-hosted overlay is missing: {overlay_name}")
+        shutil.copytree(source_overlay, hub_overlays / overlay_name, symlinks=False)
     hub_tools = hub_destination / "tools"
     hub_tools.mkdir()
     shutil.copyfile(grants_source, hub_tools / "postgres-runtime-grants.sql")
-    production_path = hub_destination / "overlays" / "self-hosted-production" / "kustomization.yaml"
-    production = _read_yaml(production_path)
+    self_hosted_path = hub_destination / "overlays" / "self-hosted" / "kustomization.yaml"
+    self_hosted = _read_yaml(self_hosted_path)
     expected_hub_images = {"control-plane", "dashboard"}
     seen_hub_images = set()
-    for entry in production.get("images", []):
+    for entry in self_hosted.get("images", []):
         component = entry.get("name", "").rsplit("/", 1)[-1]
         if component not in expected_hub_images:
-            raise ReleaseError("self-hosted production overlay contains an unsupported image")
+            raise ReleaseError("self-hosted base overlay contains an unsupported image")
         row = evidence[component]
         entry["newName"] = row["image"]
         entry.pop("newTag", None)
         entry["digest"] = row["digest"]
         seen_hub_images.add(component)
     if seen_hub_images != expected_hub_images:
-        raise ReleaseError("self-hosted production overlay must pin control-plane and dashboard")
+        raise ReleaseError("self-hosted base overlay must pin control-plane and dashboard")
+    _dump_yaml(self_hosted_path, self_hosted)
+
+    # The release base now pins the verified images, so remove the source
+    # overlay's placeholder remapping instead of shipping example digests.
+    production_path = hub_destination / "overlays" / "self-hosted-production" / "kustomization.yaml"
+    production = _read_yaml(production_path)
+    production.pop("images", None)
+    _dump_yaml(production_path, production)
 
     migration_path = hub_destination / "overlays" / "self-hosted-migration" / "kustomization.yaml"
     migration = _read_yaml(migration_path)
@@ -673,7 +827,6 @@ def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, di
     control_plane = evidence["control-plane"]
     migration_images[0].update({"newName": control_plane["image"], "digest": control_plane["digest"]})
     migration_images[0].pop("newTag", None)
-    _dump_yaml(production_path, production)
     _dump_yaml(migration_path, migration)
 
     bootstrap_path = hub_destination / "overlays" / "self-hosted-bootstrap" / "kustomization.yaml"
@@ -686,18 +839,23 @@ def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, di
     _dump_yaml(bootstrap_path, bootstrap)
 
     for overlay in (
+        "self-hosted",
         "self-hosted-production",
         "self-hosted-migration",
         "self-hosted-bootstrap",
         "self-hosted-private-ca",
         "self-hosted-migration-private-ca",
+        "self-hosted-ingress",
+        "self-hosted-restricted-egress",
     ):
         rendered = subprocess.run(["kubectl", "kustomize", str(hub_destination / "overlays" / overlay)],
                                   check=False, capture_output=True, text=True)
         if rendered.returncode:
             raise ReleaseError(f"hub Kustomize overlay failed to render: {overlay}: {rendered.stderr.strip()}")
         components = (("control-plane", "dashboard")
-                      if overlay in ("self-hosted-production", "self-hosted-private-ca")
+                      if overlay in ("self-hosted", "self-hosted-production",
+                                     "self-hosted-private-ca", "self-hosted-ingress",
+                                     "self-hosted-restricted-egress")
                       else ("control-plane",))
         for component in components:
             row = evidence[component]
@@ -730,8 +888,17 @@ def _write_installation(path: Path, tag: str, source_commit: str, images: list[d
         "## Images", "",
     ]
     lines.extend(f"- `{item['component']}`: `{item['reference']}`" for item in images)
-    lines += ["", "## Helm", "", "Each chart embeds its exact image repository and digest in `values.yaml`. "
-              "Create reviewed site-specific values and secrets first. Do not override `image.repository` or `image.digest`.", "",
+    lines += ["", "## Helm", "", "Each chart embeds the official image repository and exact digest in `values.yaml`. "
+              "For an approved private registry, change only `image.repository`; retain the exact `image.digest` "
+              "from `release-manifest.json`. Verify the upstream signature and provenance before copying. Copy "
+              "the image and its signature/attestation evidence with the registry's supported OCI-preserving "
+              "procedure. Inspect the destination manifest and require its digest to equal the release manifest. "
+              "If the copy changes the digest or the signature and provenance cannot be verified, stop; that "
+              "transfer method is unsupported. Follow `docs/community-private-registry.md`. For Kustomize, set "
+              "each image entry's `newName` to the private repository and retain `digest`; do not set `newTag`. "
+              "Skopeo copies the image graph only; it does not automatically copy detached Cosign/OCI referrers. "
+              "Use the separately documented signature and provenance transfer procedure. Keep digest "
+              "verification enabled in Helm and admission policy.", "",
               "```sh"]
     for item in images:
         chart_name = f"kordex-{item['component']}"
@@ -784,7 +951,7 @@ def _write_installation(path: Path, tag: str, source_commit: str, images: list[d
               "cd kustomize",
               "kubectl kustomize overlays/self-managed > rendered.yaml",
               "# Review rendered.yaml and provision enrollment credentials before applying.",
-              "kubectl apply -f overlays/self-managed/namespace.yaml",
+              "kubectl apply -f base/namespaces.yaml",
               "kubectl apply -f components/agent/identity.yaml",
               "python3 tools/seed_agent_identity_secret.py --context \"$(kubectl config current-context)\" --namespace kordex-system --name kordex-agent-identity",
               "kubectl apply -f rendered.yaml",

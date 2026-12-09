@@ -24,6 +24,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
+	k8stesting "k8s.io/client-go/testing"
 
 	remote "kordex.local/agent/internal/client"
 	operations "kordex.local/api/operations/v1alpha1"
@@ -38,6 +39,56 @@ func TestRegistrationRecoveryAllowsFirstEnrollmentBeforeLeaseInitialization(t *t
 	attempted, err := bridge.RecoverRegistration(context.Background(), nil)
 	if err != nil || attempted {
 		t.Fatalf("missing connection Lease should allow initial enrollment, attempted=%t err=%v", attempted, err)
+	}
+}
+
+func TestForeignRegistrationRecoveryFailsClosedWhenReservationLedgerIsForbidden(t *testing.T) {
+	const clusterID = "11111111-1111-4111-8111-111111111111"
+	const oldClusterID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	const managedClusterID = "44444444-4444-4444-8444-444444444444"
+	_, agentPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteRequests := 0
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		remoteRequests++
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+	remoteClient, err := remote.New(server.URL, clusterID, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteClient.HTTP = server.Client()
+	holder := oldClusterID
+	kube := kubefake.NewClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}},
+		&coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: protocol.ConnectionLease, Namespace: "ops", ResourceVersion: "13"},
+			Spec: coordinationv1.LeaseSpec{HolderIdentity: &holder}},
+	)
+	kube.PrependReactor("get", "leases", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		get, ok := action.(k8stesting.GetAction)
+		if ok && action.GetNamespace() == protocol.SlotNamespace && get.GetName() == protocol.SlotLease {
+			return true, nil, apierrors.NewForbidden(coordinationv1.Resource("leases"),
+				protocol.SlotLease, errors.New("service account cannot read operations ledger"))
+		}
+		return false, nil, nil
+	})
+	scheme := runtime.NewScheme()
+	if err = operations.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	bridge := Bridge{
+		Remote: remoteClient, Dynamic: dynamicfake.NewSimpleDynamicClient(scheme),
+		Kubernetes: kube, Namespace: "ops", ManagedClusterID: managedClusterID,
+	}
+	_, err = bridge.RecoverRegistration(context.Background(), agentPrivate)
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "forbidden") {
+		t.Fatalf("registration recovery error = %v, want fail-closed forbidden ledger read", err)
+	}
+	if remoteRequests != 0 {
+		t.Fatalf("forbidden reservation-ledger read reached the hub %d times", remoteRequests)
 	}
 }
 

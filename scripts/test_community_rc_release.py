@@ -132,6 +132,18 @@ class CommunityReleaseContractTests(unittest.TestCase):
             with self.subTest(tag=tag, sha=sha), self.assertRaises(release.ReleaseError):
                 release.validate_release(tag, sha)
 
+    def test_release_notes_are_bound_to_the_exact_candidate(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "notes.md"
+            path.write_text("# Kordex Community v0.7.0-rc.8\n\n## RC8 candidate changes\n")
+            with self.assertRaisesRegex(release.ReleaseError, "exact candidate"):
+                release._validate_release_notes(path, "v0.7.0-rc.14")
+            path.write_text("# Kordex Community v0.7.0-rc.14\n\n## RC8 Candidate changes\n")
+            with self.assertRaisesRegex(release.ReleaseError, "candidate-specific"):
+                release._validate_release_notes(path, "v0.7.0-rc.14")
+            path.write_text("# Kordex Community v0.7.0-rc.14\n\n## RC14 Candidate changes\n")
+            release._validate_release_notes(path, "v0.7.0-rc.14")
+
     def test_arm64_evidence_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             directory = evidence_fixture(Path(temp))
@@ -366,6 +378,68 @@ class CommunityReleaseContractTests(unittest.TestCase):
             with self.assertRaisesRegex(release.ReleaseError, "does not match"):
                 release.validate_scan(report_path, archive_path)
 
+    def test_customer_kustomize_archive_renders_extracted_spoke_overlays(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kordex-kustomize-build-") as build_temp:
+            build_root = Path(build_temp)
+            evidence = evidence_fixture(build_root)
+            output = build_root / "release"
+            output.mkdir()
+            evidence_by_component = release.collect_evidence(
+                evidence, release.RELEASE_TAG, release.SOURCE_COMMIT
+            )
+            release._build_kustomize(
+                SOURCE_ROOT, output, evidence_by_component, release.RELEASE_TAG
+            )
+            archive_path = output / "installers" / f"kustomize-community-{release.RELEASE_TAG}.tar.gz"
+            self.assertTrue(archive_path.is_file())
+
+            external_temp_root = Path(tempfile.gettempdir()).resolve()
+            self.assertNotEqual(
+                os.path.commonpath((str(ROOT), str(external_temp_root))),
+                str(ROOT),
+                "archive rendering must happen outside the source repository",
+            )
+            with tempfile.TemporaryDirectory(
+                prefix="kordex-kustomize-extracted-", dir=external_temp_root
+            ) as extract_temp:
+                isolated_root = Path(extract_temp).resolve()
+                with tarfile.open(archive_path, "r:gz") as archive:
+                    archive.extractall(isolated_root, filter="data")
+
+                packaged_root = isolated_root / "kustomize"
+                recovery_component = packaged_root / "components/agent-recovery-ledger"
+                self.assertTrue(
+                    (recovery_component / "kustomization.yaml").is_file(),
+                    "customer archive omitted the registration-recovery ledger component",
+                )
+                self.assertFalse(
+                    recovery_component.is_symlink(),
+                    "packaged recovery component must be a real extracted directory",
+                )
+
+                # The self-managed overlay's generator needs the customer public trust fixture.
+                keys_path = packaged_root / "overlays/self-managed/keys.json"
+                keys_path.write_text('{"test-key":"public-test-key-only"}\n', encoding="utf-8")
+
+                for overlay in ("observe", "self-managed"):
+                    overlay_path = (packaged_root / "overlays" / overlay).resolve()
+                    self.assertTrue(overlay_path.is_relative_to(isolated_root))
+                    self.assertTrue((overlay_path / "kustomization.yaml").is_file())
+                    rendered = subprocess.run(
+                        ["kubectl", "kustomize", str(overlay_path)],
+                        cwd=isolated_root,
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(
+                        rendered.returncode,
+                        0,
+                        f"kubectl kustomize failed for extracted archive overlay {overlay}:\n"
+                        f"stdout:\n{rendered.stdout}\nstderr:\n{rendered.stderr}",
+                    )
+
     def test_generated_helm_and_kustomize_installers_pin_exact_digests(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             temp_path = Path(temp)
@@ -403,12 +477,19 @@ class CommunityReleaseContractTests(unittest.TestCase):
                 chart_name = f"kordex-{item['component']}"
                 self.assertTrue(chart_path.is_file())
                 with tarfile.open(chart_path, "r:gz") as chart:
+                    metadata_name = next(name for name in chart.getnames() if name.endswith("/Chart.yaml"))
                     values_name = next(name for name in chart.getnames() if name.endswith("/values.yaml"))
+                    metadata = yaml.safe_load(chart.extractfile(metadata_name).read())
                     chart_values = yaml.safe_load(chart.extractfile(values_name).read())
+                    helper_name = next(name for name in chart.getnames()
+                                       if name.endswith("/templates/_helpers.tpl"))
+                    helper_text = chart.extractfile(helper_name).read().decode("utf-8")
+                self.assertEqual(metadata["version"], release.RELEASE_TAG.removeprefix("v"))
+                self.assertEqual(metadata["appVersion"], release.RELEASE_TAG.removeprefix("v"))
                 self.assertEqual(chart_values["image"]["repository"], item["image"])
                 self.assertEqual(chart_values["image"]["digest"], item["digest"])
-                if "requireDigest" in chart_values["image"]:
-                    self.assertTrue(chart_values["image"]["requireDigest"])
+                self.assertIs(chart_values["image"]["requireDigest"], True)
+                self.assertIn("image.requireDigest must remain true in a Community release", helper_text)
                 rendered = subprocess.run(
                     ["helm", "template", chart_name, str(chart_path), "--namespace", "kordex-system",
                      *chart_test_values[item["component"]]],
@@ -417,6 +498,13 @@ class CommunityReleaseContractTests(unittest.TestCase):
                 self.assertEqual(rendered.returncode, 0, rendered.stderr)
                 rendered = rendered.stdout
                 self.assertIn(f"{item['image']}@{item['digest']}", rendered)
+                disabled = subprocess.run(
+                    ["helm", "template", chart_name, str(chart_path), "--namespace", "kordex-system",
+                     *chart_test_values[item["component"]], "--set", "image.requireDigest=false"],
+                    check=False, capture_output=True, text=True,
+                )
+                self.assertNotEqual(disabled.returncode, 0,
+                                    f"{chart_name} release artifact allowed digest verification to be disabled")
             archive_path = output / manifest["installers"]["kustomize"]
             with tarfile.open(archive_path, "r:gz") as archive:
                 kustomization = yaml.safe_load(archive.extractfile(
@@ -452,17 +540,31 @@ class CommunityReleaseContractTests(unittest.TestCase):
                 packaged_grants = archive.extractfile("hub/tools/postgres-runtime-grants.sql").read()
                 production = yaml.safe_load(archive.extractfile(
                     "hub/overlays/self-hosted-production/kustomization.yaml").read())
+                self_hosted = yaml.safe_load(archive.extractfile(
+                    "hub/overlays/self-hosted/kustomization.yaml").read())
                 migration = yaml.safe_load(archive.extractfile(
                     "hub/overlays/self-hosted-migration/kustomization.yaml").read())
                 private_ca = yaml.safe_load(archive.extractfile(
                     "hub/overlays/self-hosted-private-ca/kustomization.yaml").read())
                 migration_private_ca = yaml.safe_load(archive.extractfile(
                     "hub/overlays/self-hosted-migration-private-ca/kustomization.yaml").read())
-            hub_images = {item["name"].rsplit("/", 1)[-1]: item for item in production["images"]}
+                self.assertFalse(any(name.startswith("hub/overlays/gke-private-lab/")
+                                     for name in archive.getnames()),
+                                 "internal qualification overlay must not ship in customer hub bundle")
+            self.assertNotIn("images", production,
+                             "production overlay must inherit the generated digest-pinned base")
+            hub_images = {item["name"].rsplit("/", 1)[-1]: item for item in self_hosted["images"]}
             for name in ("control-plane", "dashboard"):
                 self.assertEqual(hub_images[name]["newName"], evidence_by_component[name]["image"])
                 self.assertEqual(hub_images[name]["digest"], evidence_by_component[name]["digest"])
                 self.assertNotIn("newTag", hub_images[name])
+            rendered_production = subprocess.run(
+                ["kubectl", "kustomize", str(output / "hub/overlays/self-hosted-production")],
+                check=False, capture_output=True, text=True,
+            )
+            self.assertEqual(rendered_production.returncode, 0, rendered_production.stderr)
+            for name in ("control-plane", "dashboard"):
+                self.assertIn(evidence_by_component[name]["imageReference"], rendered_production.stdout)
             self.assertEqual(migration["images"][0]["newName"], evidence_by_component["control-plane"]["image"])
             self.assertEqual(migration["images"][0]["digest"], evidence_by_component["control-plane"]["digest"])
             self.assertEqual(private_ca["resources"], ["../self-hosted-production"])
@@ -477,6 +579,14 @@ class CommunityReleaseContractTests(unittest.TestCase):
             self.assertTrue(any(row.endswith("release-manifest.json") for row in sums))
             self.assertTrue((output / "INSTALLATION.md").is_file())
             self.assertTrue((output / "RELEASE_NOTES.md").is_file())
+            self.assertTrue((output / "docs/community-quickstart.md").is_file())
+            self.assertTrue((output / "docs/community-uninstall.md").is_file())
+            self.assertTrue((output / "docs/community-capability-matrix.md").is_file())
+            self.assertEqual(manifest["installers"]["quickstart"], "docs/community-quickstart.md")
+            self.assertEqual(manifest["installers"]["uninstall"], "docs/community-uninstall.md")
+            capability_matrix = (output / "docs/community-capability-matrix.md").read_text()
+            self.assertIn(f"Candidate: `{release.RELEASE_TAG}`", capability_matrix)
+            self.assertIn(f"Source revision: `{release.SOURCE_COMMIT}`", capability_matrix)
             self.assertIn("Kubernetes Orchestrated Reliable Delegation with Enforced eXecution",
                           (output / "RELEASE_NOTES.md").read_text())
             installation = (output / "INSTALLATION.md").read_text()
@@ -485,7 +595,7 @@ class CommunityReleaseContractTests(unittest.TestCase):
             self.assertIn("job/kordex-migrate", installation)
             self.assertIn("tools/kordex-keygen", installation)
             self.assertIn("seed_agent_identity_secret.py", installation)
-            self.assertIn("kubectl apply -f overlays/self-managed/namespace.yaml", installation)
+            self.assertIn("kubectl apply -f base/namespaces.yaml", installation)
             self.assertIn("kubectl apply -f components/agent/identity.yaml", installation)
             self.assertLess(installation.index("seed_agent_identity_secret.py"),
                             installation.index("kubectl apply -f rendered.yaml"))
@@ -493,7 +603,9 @@ class CommunityReleaseContractTests(unittest.TestCase):
             self.assertIn("--from-file=admin-subject=", installation)
             self.assertNotIn("--from-literal=admin-subject=", installation)
             release_notes = (output / "RELEASE_NOTES.md").read_text()
-            self.assertIn("v0.7.0-rc.8", release_notes)
+            self.assertTrue(release_notes.startswith(f"# Kordex Community {release.RELEASE_TAG}\n"))
+            candidate_number = release.RELEASE_TAG.rsplit(".", 1)[1]
+            self.assertIn(f"RC{candidate_number} Candidate changes", release_notes)
             self.assertIn("RC7 candidate changes", release_notes)
             self.assertIn("guided cluster onboarding flow as", release_notes)
             self.assertIn("only `get` access to", release_notes)

@@ -567,7 +567,9 @@ jobs:
       - name: Install YAML parser for deployment contract checks
         run: python3 -m pip install --disable-pip-version-check PyYAML==6.0.2
       - name: Verify local-only Community candidate and public artifact gates
-        run: python3 -m unittest scripts.test_community_rc_release -v
+        run: |
+          python3 -m unittest scripts.test_community_rc_release -v
+          python3 -m unittest scripts.test_operator_binary_hygiene -v
       - name: Verify private management overlay and optimized Keycloak runtime contract
         run: python3 scripts/test_gke_private_management_overlay.py
       - name: Verify private lab credential, TLS, and restore helpers
@@ -810,6 +812,8 @@ jobs:
             agent/go.sum
             api/go.sum
             operator/go.sum
+      - name: Install pinned YAML parser for real API authorization smoke
+        run: python3 -m pip install --disable-pip-version-check PyYAML==6.0.2
       - run: make build
       - name: Create disposable Kubernetes cluster
         run: |

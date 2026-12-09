@@ -2,6 +2,7 @@
 .env.*
 !.env.example
 bin/
+operator/kordex-operator
 coverage.out
 *.test
 node_modules/

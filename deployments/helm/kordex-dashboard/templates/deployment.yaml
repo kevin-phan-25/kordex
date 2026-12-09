@@ -48,6 +48,9 @@ spec:
             - {name: KORDEX_API_URL, value: {{ required "apiURL must be set" .Values.apiURL | quote }}}
             - {name: KORDEX_OIDC_ISSUER, value: {{ required "oidc.issuer must be set" .Values.oidc.issuer | quote }}}
             - {name: KORDEX_OIDC_CLIENT_ID, value: {{ required "oidc.clientID must be set" .Values.oidc.clientID | quote }}}
+            {{- if .Values.caSecretName }}
+            - {name: NODE_EXTRA_CA_CERTS, value: /var/run/kordex-ca/ca.crt}
+            {{- end }}
             - {name: KORDEX_OIDC_API_TOKEN_MODE, value: {{ $apiTokenMode | quote }}}
             - {name: KORDEX_OIDC_API_SCOPES, value: {{ .Values.oidc.apiScopes | quote }}}
             - name: KORDEX_SESSION_SECRET
@@ -74,6 +77,20 @@ spec:
             capabilities: {drop: [ALL]}
           volumeMounts:
             - {name: next-cache, mountPath: /app/.next/cache}
+            {{- if .Values.caSecretName }}
+            - name: management-ca
+              mountPath: /var/run/kordex-ca
+              readOnly: true
+            {{- end }}
       volumes:
         - name: next-cache
           emptyDir: {sizeLimit: 256Mi}
+        {{- if .Values.caSecretName }}
+        - name: management-ca
+          secret:
+            secretName: {{ .Values.caSecretName | quote }}
+            defaultMode: 0444
+            items:
+              - key: ca.crt
+                path: ca.crt
+        {{- end }}

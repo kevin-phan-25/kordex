@@ -37,6 +37,10 @@ spec:
                 secretKeyRef:
                   name: {{ required "credentialsSecretName is required" .Values.credentialsSecretName }}
                   key: migrationDatabaseURL
+            {{- if .Values.caSecretName }}
+            - name: SSL_CERT_FILE
+              value: /var/run/kordex-ca/ca.crt
+            {{- end }}
             - name: KORDEX_OIDC_ISSUER
               value: {{ required "oidc.issuer is required" .Values.oidc.issuer | quote }}
             - name: KORDEX_OIDC_AUDIENCE
@@ -54,3 +58,19 @@ spec:
               drop: [ALL]
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
+          {{- if .Values.caSecretName }}
+          volumeMounts:
+            - name: management-ca
+              mountPath: /var/run/kordex-ca
+              readOnly: true
+          {{- end }}
+      {{- if .Values.caSecretName }}
+      volumes:
+        - name: management-ca
+          secret:
+            secretName: {{ .Values.caSecretName | quote }}
+            defaultMode: 0444
+            items:
+              - key: ca.crt
+                path: ca.crt
+      {{- end }}
