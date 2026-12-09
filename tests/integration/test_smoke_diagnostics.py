@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,8 +11,10 @@ from smoke_diagnostics import (
     inventory_label_absent,
     inventory_label_matches_nodes,
     lease_holder_matches_registration,
+    redact_diagnostic_text,
     sanitized_tail,
     shutdown_evidence_root,
+    shutdown_evidence_summary,
     validate_loopback_address,
 )
 
@@ -21,6 +24,34 @@ class SmokeDiagnosticsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary_root:
             path = create_private_evidence_directory(Path(temporary_root) / 'evidence')
             self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+
+    def test_shutdown_diagnostics_redact_credentials_and_private_keys(self) -> None:
+        sensitive = (
+            "Authorization: Bearer bearer-value\n"
+            "access_token=token-value\npassword=secret-value\n"
+            "token=generic-token\nenrollment_token=enrollment-value\n"
+            '{"token":"json-token","enrollment_token":"json-enrollment",'
+            '"password":"secret with spaces","Authorization":"Bearer json-bearer"}\n'
+            'password="quoted secret with spaces"\n'
+            "-----BEGIN PRIVATE KEY-----\nprivate-key-value\n-----END PRIVATE KEY-----"
+        )
+        safe = redact_diagnostic_text(sensitive)
+
+        for value in (
+            "bearer-value", "token-value", "secret-value", "generic-token",
+            "enrollment-value", "json-token", "json-enrollment", "secret with spaces",
+            "json-bearer", "quoted secret with spaces", "private-key-value",
+        ):
+            self.assertNotIn(value, safe)
+        self.assertIn("[REDACTED]", safe)
+        json_line = next(line for line in safe.splitlines() if line.startswith('{'))
+        self.assertEqual(json.loads(json_line), {
+            "token": "[REDACTED]",
+            "enrollment_token": "[REDACTED]",
+            "password": "[REDACTED]",
+            "Authorization": "[REDACTED]",
+        })
+        self.assertIn('password="[REDACTED]"', safe)
 
     def test_shutdown_evidence_uses_configured_directory(self) -> None:
         self.assertEqual(
@@ -33,6 +64,46 @@ class SmokeDiagnosticsTests(unittest.TestCase):
             shutdown_evidence_root(None, '/runner/temp'),
             Path('/runner/temp/kordex-smoke-evidence'),
         )
+
+    def test_shutdown_failure_summary_is_bounded_and_uses_recovery_context(self) -> None:
+        report = {
+            "process": {
+                "name": "agent-restored",
+                "pid": 42,
+                "signalSent": "SIGTERM",
+                "exitedBeforeSignal": False,
+                "timedOut": False,
+                "exitCode": -15,
+                "stateBeforeStop": {"state": "S", "ppid": 7, "pgrp": 42},
+                "descendantsBeforeStop": [{"pid": 43}],
+                "descendantsRemaining": [],
+                "processGroupMembersBeforeStop": [{"pid": 42}],
+                "processGroupMembersAfterStop": [],
+            },
+            "context": {"phase": "restored-old-registration-stop-after-cancel"},
+            "lease": {
+                "holderIdentity": "registration-1",
+                "resourceVersion": "17",
+                "annotations": {"operations.kordex.local/fencing-generation": "2"},
+            },
+            "recentAgentOutput": "cycle one\ncycle two\ncycle three",
+        }
+        summary = shutdown_evidence_summary(report)
+
+        self.assertEqual(summary["process"]["exitCode"], -15)
+        self.assertEqual(summary["process"]["descendantCountBeforeStop"], 1)
+        self.assertEqual(summary["phase"], "restored-old-registration-stop-after-cancel")
+        self.assertEqual(summary["lease"]["fencingGeneration"], "2")
+        self.assertEqual(summary["recentAgentOutputTail"], "cycle one\ncycle two\ncycle three")
+
+        report["recentAgentOutput"] = "\n".join(f"log-line-{index}" for index in range(20)) + "\n" + "x" * 5000
+        summary = shutdown_evidence_summary(report)
+        self.assertTrue(summary["recentAgentOutputTail"].startswith("[earlier agent output omitted]"))
+        self.assertLessEqual(len(summary["recentAgentOutputTail"]), 4031)
+
+        report["recentAgentOutput"] = "access_token=must-not-appear"
+        summary = shutdown_evidence_summary(report)
+        self.assertNotIn("must-not-appear", summary["recentAgentOutputTail"])
 
     def test_api_address_uses_loopback_and_accepts_an_available_port(self) -> None:
         self.assertEqual(validate_loopback_address('127.0.0.1:49152'), '127.0.0.1:49152')

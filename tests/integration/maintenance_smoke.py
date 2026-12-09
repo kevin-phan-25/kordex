@@ -31,7 +31,9 @@ from smoke_diagnostics import (
     inventory_label_absent,
     inventory_label_matches_nodes,
     lease_holder_matches_registration,
+    redact_diagnostic_text,
     shutdown_evidence_root,
+    shutdown_evidence_summary,
     validate_loopback_address,
 )
 
@@ -221,14 +223,7 @@ def _process_group_members(pgrp):
     return [proc for pid in pids if (proc := _proc_snapshot(pid)) and proc['pgrp'] == pgrp]
 
 def _redact(text):
-    patterns = [r'(?i)(authorization\s*[:=]\s*bearer\s+)\S+',
-                r'(?i)((?:access|refresh|id)[_-]?token|client[_-]?secret|password|private[_-]?key)(\s*[:=]\s*)[^\s,;]+',
-                r'(?i)(-----BEGIN [^-]*PRIVATE KEY-----).*?(-----END [^-]*PRIVATE KEY-----)']
-    for pattern in patterns:
-        text = re.sub(pattern, lambda m: (m.group(1) + '[REDACTED]' if m.lastindex == 1
-            else (m.group(1)+'[REDACTED]' if 'PRIVATE KEY' in m.group(0).upper()
-                  else m.group(1)+m.group(2)+'[REDACTED]')), text, flags=re.DOTALL)
-    return text
+    return redact_diagnostic_text(text)
 
 def _shutdown_evidence(process, signal_sent, exited_before_signal, timed_out, return_code,
                        state_before, descendants_before):
@@ -287,6 +282,9 @@ def _shutdown_evidence(process, signal_sent, exited_before_signal, timed_out, re
     report_path = out_dir/'shutdown-report.json'
     report_path.write_text(json.dumps(report, indent=2, sort_keys=True)+'\n')
     report_path.chmod(0o600)
+    if return_code != 0 or timed_out:
+        print('Agent shutdown failure summary: '+json.dumps(
+            shutdown_evidence_summary(report), sort_keys=True), flush=True)
     print(f'Agent shutdown diagnostics: {out_dir}')
 
 def stop(process):
