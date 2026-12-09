@@ -15,6 +15,7 @@ source_root, target_root = map(Path, sys.argv[1:])
 paths = (
     "base",
     "components/agent",
+    "components/agent-recovery-ledger",
     "components/operator",
     "overlays/self-managed",
     "overlays/self-managed-production",

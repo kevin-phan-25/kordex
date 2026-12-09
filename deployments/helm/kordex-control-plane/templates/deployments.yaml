@@ -67,6 +67,10 @@ spec:
                 secretKeyRef:
                   name: {{ $secret }}
                   key: databaseURL
+            {{- if $.Values.caSecretName }}
+            - name: SSL_CERT_FILE
+              value: /var/run/kordex-ca/ca.crt
+            {{- end }}
             - name: KORDEX_MAINTENANCE_SIGNING_KEY_FILE
               value: /var/run/kordex/maintenanceSigningKey
             {{ if and (eq $component "api") $.Values.auditExport.enabled }}
@@ -103,6 +107,11 @@ spec:
             - name: signing-key
               mountPath: /var/run/kordex
               readOnly: true
+            {{- if $.Values.caSecretName }}
+            - name: management-ca
+              mountPath: /var/run/kordex-ca
+              readOnly: true
+            {{- end }}
           securityContext:
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false
@@ -177,4 +186,13 @@ spec:
               - key: {{ required "auditExport.secretKey is required when auditExport.enabled" $.Values.auditExport.secretKey }}
                 path: auditSigningKey
               {{ end }}
+        {{- if $.Values.caSecretName }}
+        - name: management-ca
+          secret:
+            secretName: {{ $.Values.caSecretName | quote }}
+            defaultMode: 0444
+            items:
+              - key: ca.crt
+                path: ca.crt
+        {{- end }}
 {{- end }}

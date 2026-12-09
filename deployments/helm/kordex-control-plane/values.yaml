@@ -11,6 +11,9 @@ schedulerReplicas: 2
 # Existing Secret with runtime databaseURL, migrationDatabaseURL and maintenanceSigningKey. Both database URLs require sslmode=verify-full.
 # Create securely outside Helm; never place secret values in values.yaml.
 credentialsSecretName: ""
+# Optional Secret containing the customer trust bundle at key ca.crt. The Go
+# runtime uses this file as its root set, so include every required root.
+caSecretName: ""
 # Optional signed browser audit downloads. When enabled, the credentials Secret
 # must contain an Ed25519 seed named by auditExport.secretKey.
 auditExport:

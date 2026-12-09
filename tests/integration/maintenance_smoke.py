@@ -26,6 +26,7 @@ import urllib.request
 import uuid
 import signal
 import ssl
+import yaml
 from smoke_diagnostics import (
     agent_inventory_sync_logged,
     create_private_evidence_directory,
@@ -322,9 +323,9 @@ def stop(process):
         _shutdown_evidence(process, signal_sent, before is not None, timed_out, code,
                            state_before, descendants_before)
 
-def chart(chart_name, template, cluster, extra, extra_args=()):
-    args = [helm, 'template', 'smoke', str(root/'deployments/helm'/chart_name),
-            '--namespace', namespace, '--kube-version', '1.30.0', '--show-only', template,
+def chart(chart_name, template, cluster, extra, extra_args=(), release='smoke', target_namespace=None):
+    args = [helm, 'template', release, str(root/'deployments/helm'/chart_name),
+            '--namespace', target_namespace or namespace, '--kube-version', '1.30.0', '--show-only', template,
             '--set', 'clusterID='+cluster]
     for item in extra:
         args += ['--set', item]
@@ -332,9 +333,10 @@ def chart(chart_name, template, cluster, extra, extra_args=()):
     manifest = command(args)
     command([kubectl, 'apply', '-f', '-'], manifest)
 
-def service_account_config(path, service_account):
+def service_account_config(path, service_account, target_namespace=None):
     config = json.loads(k('config', 'view', '--raw', '-o', 'json'))
-    token = k('-n', namespace, 'create', 'token', service_account, '--duration=30m').strip()
+    token_namespace = target_namespace or namespace
+    token = k('-n', token_namespace, 'create', 'token', service_account, '--duration=30m').strip()
     if not token:
         raise RuntimeError('Kubernetes API did not issue a ServiceAccount token')
     for user in config['users']:
@@ -448,6 +450,7 @@ def print_operator_diagnostics():
 with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
     directory = Path(directory)
     primary_error = None
+    authorization_profile_resources = []
     try:
         # Set a default namespace in a private kubeconfig copy, without overriding explicit ledger namespaces.
         config = json.loads(k('config', 'view', '--raw', '-o', 'json'))
@@ -528,9 +531,11 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         agent_config = directory/'agent.kubeconfig'
         service_account_config(agent_config, 'smoke-agent')
 
-        def agent_can(action, resource, resource_name=None):
+        def agent_can(action, resource, resource_name=None, kubeconfig=None,
+                      resource_namespace=None):
             resource_kind, separator, api_group = resource.partition('.')
-            attributes = {'namespace': namespace, 'verb': action, 'resource': resource_kind}
+            attributes = {'namespace': resource_namespace or namespace,
+                          'verb': action, 'resource': resource_kind}
             if separator:
                 attributes['group'] = api_group
             if resource_name:
@@ -538,7 +543,7 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
             review = {'apiVersion': 'authorization.k8s.io/v1',
                       'kind': 'SelfSubjectAccessReview',
                       'spec': {'resourceAttributes': attributes}}
-            args = [kubectl, '--kubeconfig', str(agent_config), 'create',
+            args = [kubectl, '--kubeconfig', str(kubeconfig or agent_config), 'create',
                     '--raw=/apis/authorization.k8s.io/v1/selfsubjectaccessreviews', '-f', '-']
             result = subprocess.run(args, text=True, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, input=json.dumps(review), check=False)
@@ -550,17 +555,188 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
                 raise RuntimeError('agent authorization query returned invalid JSON: '+result.stdout[-1000:]) from error
             return response.get('status', {}).get('allowed') is True
 
+        def install_authorization_profile(release, maintenance_enabled):
+            enabled = 'true' if maintenance_enabled else 'false'
+            manifest = command([helm, 'template', release,
+                str(root/'deployments/helm/kordex-agent'), '--namespace', namespace,
+                '--kube-version', '1.30.0', '--show-only', 'templates/rbac.yaml',
+                '--set', 'clusterID='+cluster_id,
+                '--set', 'controlPlaneURL=https://hub.example',
+                '--set', 'enrollmentSecretName=enrollment',
+                '--set', 'maintenance.enabled='+enabled])
+            rendered_objects = [item for item in yaml.safe_load_all(manifest)
+                                if isinstance(item, dict)]
+            if not rendered_objects:
+                raise RuntimeError('Helm authorization profile rendered no RBAC resources')
+            command([kubectl, 'apply', '-f', '-'], manifest)
+            for item in rendered_objects:
+                kind = item.get('kind')
+                metadata = item.get('metadata', {})
+                if kind in {'ServiceAccount', 'Role', 'RoleBinding', 'ClusterRole',
+                            'ClusterRoleBinding'} and metadata.get('name'):
+                    authorization_profile_resources.append((kind,
+                        metadata.get('namespace', namespace), metadata['name']))
+            service_account = next((item.get('metadata', {}).get('name')
+                for item in rendered_objects if item.get('kind') == 'ServiceAccount'), None)
+            if not service_account:
+                raise RuntimeError('Helm authorization profile omitted its ServiceAccount')
+            kubeconfig = directory/(release+'.kubeconfig')
+            service_account_config(kubeconfig, service_account, namespace)
+            return kubeconfig
+
+        def verify_authorization_profile(kubeconfig, maintenance_enabled, label):
+            for action in ('get', 'list'):
+                if not agent_can(action, 'nodemaintenances.operations.kordex.local',
+                                 kubeconfig=kubeconfig):
+                    raise RuntimeError(label+' lacks NodeMaintenance '+action)
+            for action in ('create', 'patch', 'update', 'delete'):
+                allowed = agent_can(action, 'nodemaintenances.operations.kordex.local',
+                                    kubeconfig=kubeconfig)
+                expected = maintenance_enabled and action in {'create', 'patch'}
+                if allowed != expected:
+                    raise RuntimeError(label+' NodeMaintenance '+action+
+                                       ' authorization mismatch: allowed='+str(allowed))
+            for action in ('get', 'list'):
+                allowed = agent_can(action, 'maintenancepolicies.operations.kordex.local',
+                                    kubeconfig=kubeconfig)
+                if allowed != maintenance_enabled:
+                    raise RuntimeError(label+' MaintenancePolicy '+action+
+                                       ' authorization mismatch: allowed='+str(allowed))
+            capability_get = agent_can('get', 'leases.coordination.k8s.io',
+                                       'kordex-operator-capabilities', kubeconfig=kubeconfig)
+            if capability_get != maintenance_enabled:
+                raise RuntimeError(label+' operator-capabilities Lease authorization mismatch')
+            if not agent_can('get', 'leases.coordination.k8s.io',
+                             'kordex-maintenance-cluster-slot', kubeconfig=kubeconfig,
+                             resource_namespace='kordex-operations-ledger'):
+                raise RuntimeError(label+' lacks required recovery-ledger Lease get')
+            for action in ('list', 'watch', 'create', 'update', 'patch', 'delete'):
+                if agent_can(action, 'leases.coordination.k8s.io',
+                             'kordex-maintenance-cluster-slot', kubeconfig=kubeconfig,
+                             resource_namespace='kordex-operations-ledger'):
+                    raise RuntimeError(label+' unexpectedly has recovery-ledger Lease '+action)
+            if agent_can('get', 'leases.coordination.k8s.io', 'unrelated-ledger-lease',
+                         kubeconfig=kubeconfig, resource_namespace='kordex-operations-ledger'):
+                raise RuntimeError(label+' can read an unrelated operations-ledger Lease')
+            for action in ('get', 'update'):
+                if not agent_can(action, 'leases.coordination.k8s.io', 'kordex-hub-connection',
+                                 kubeconfig=kubeconfig):
+                    raise RuntimeError(label+' lost required hub connection Lease '+action)
+
+        # Four real API authorization scenarios: isolated clean installs of each
+        # profile, then both transitions on a separate ServiceAccount. Unique
+        # Helm release names prevent earlier RBAC from granting these identities
+        # access; the transition checks prove apply removes only the old write
+        # rules while retaining the recovery-ledger read.
+        clean_disabled = install_authorization_profile('smoke-rbac-clean-disabled', False)
+        verify_authorization_profile(clean_disabled, False, 'clean maintenance-disabled Helm profile')
+        clean_enabled = install_authorization_profile('smoke-rbac-clean-enabled', True)
+        verify_authorization_profile(clean_enabled, True, 'clean maintenance-enabled Helm profile')
+        transitioning = install_authorization_profile('smoke-rbac-transition', False)
+        verify_authorization_profile(transitioning, False, 'transition initial disabled profile')
+        for enabled in (True, False, True):
+            install_authorization_profile('smoke-rbac-transition', enabled)
+            verify_authorization_profile(transitioning, enabled,
+                'transition '+('enabled' if enabled else 'disabled'))
+        print('Live SelfSubjectAccessReview passed: clean maintenance-disabled and enabled Helm profiles; '
+              'enabled→disabled and disabled→enabled transitions; exact recovery-ledger get retained; '
+              'unnecessary maintenance and ledger write permissions denied.', flush=True)
+
+        # Exercise the complete Kustomize observe RBAC set under a dedicated
+        # identity. A separate ServiceAccount prevents additive Helm grants
+        # from masking permissions in the Kustomize profile.
+        observe = subprocess.run([kubectl, 'kustomize', str(
+            root/'deployments/kustomize/overlays/observe')], text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        if observe.returncode != 0:
+            raise RuntimeError('Kustomize observe render failed: '+observe.stderr[-2000:])
+        observe_objects = [item for item in yaml.safe_load_all(observe.stdout)
+                           if isinstance(item, dict)]
+        observe_sa = 'smoke-agent-observe'
+        apply({'apiVersion': 'v1', 'kind': 'ServiceAccount',
+               'metadata': {'name': observe_sa, 'namespace': namespace}})
+        suffix = '-observe-authz-test'
+        role_names = {}
+        for item in observe_objects:
+            kind = item.get('kind')
+            metadata = item.get('metadata', {})
+            name = metadata.get('name')
+            if kind == 'ClusterRole':
+                role_names[('ClusterRole', name)] = name + suffix
+            elif kind == 'Role':
+                original_namespace = metadata.get('namespace', 'kordex-system')
+                role_names[('Role', original_namespace, name)] = name + suffix
+        observe_rbac = []
+        for original in observe_objects:
+            kind = original.get('kind')
+            if kind not in {'ClusterRole', 'ClusterRoleBinding', 'Role', 'RoleBinding'}:
+                continue
+            item = json.loads(json.dumps(original))
+            metadata = item.setdefault('metadata', {})
+            original_namespace = metadata.get('namespace', 'kordex-system')
+            metadata['name'] = metadata['name'] + suffix
+            if kind in {'Role', 'RoleBinding'}:
+                metadata['namespace'] = 'kube-system' if original_namespace == 'kube-system' else namespace
+            if kind in {'RoleBinding', 'ClusterRoleBinding'}:
+                ref = item.get('roleRef', {})
+                if ref.get('kind') == 'ClusterRole':
+                    ref['name'] = role_names[('ClusterRole', ref['name'])]
+                elif ref.get('kind') == 'Role':
+                    ref['name'] = role_names[('Role', original_namespace, ref['name'])]
+                for subject in item.get('subjects', []):
+                    if subject.get('kind') == 'ServiceAccount':
+                        subject['name'] = observe_sa
+                        subject['namespace'] = namespace
+            observe_rbac.append(item)
+        if not observe_rbac:
+            raise RuntimeError('Kustomize observe output contains no RBAC resources')
+        command([kubectl, 'apply', '-f', '-'], data=yaml.safe_dump_all(observe_rbac))
+        observe_config = directory/'observe-agent.kubeconfig'
+        service_account_config(observe_config, observe_sa)
+
+        def observe_can(action, resource, resource_name=None, resource_namespace=None):
+            return agent_can(action, resource, resource_name, kubeconfig=observe_config,
+                             resource_namespace=resource_namespace)
+
+        if not observe_can('list', 'nodes') or observe_can('patch', 'nodes'):
+            raise RuntimeError('Kustomize observe profile node permissions do not match read-only contract')
+        for action in ('get', 'list'):
+            if not observe_can(action, 'nodemaintenances.operations.kordex.local'):
+                raise RuntimeError('Kustomize observe profile cannot inspect maintenance operations')
+        for action in ('create', 'patch', 'update', 'delete'):
+            if observe_can(action, 'nodemaintenances.operations.kordex.local'):
+                raise RuntimeError('Kustomize observe profile unexpectedly has NodeMaintenance '+action+' permission')
+        for action in ('get', 'list', 'create'):
+            if not observe_can(action, 'registrationrecoveries.operations.kordex.local'):
+                raise RuntimeError('Kustomize observe profile lacks required signed recovery request '+action)
+        for action in ('update', 'patch', 'delete'):
+            if observe_can(action, 'registrationrecoveries.operations.kordex.local'):
+                raise RuntimeError('Kustomize observe profile unexpectedly has recovery record '+action+' permission')
+        for action in ('get', 'list'):
+            if observe_can(action, 'maintenancepolicies.operations.kordex.local'):
+                raise RuntimeError('Kustomize observe profile unexpectedly has maintenance policy access')
+        if (not observe_can('get', 'leases.coordination.k8s.io', 'kordex-hub-connection')
+                or not observe_can('update', 'leases.coordination.k8s.io', 'kordex-hub-connection')
+                or observe_can('get', 'leases.coordination.k8s.io', 'kordex-operator-capabilities')
+                or agent_can('get', 'leases.coordination.k8s.io', 'kordex-maintenance-cluster-slot',
+                             kubeconfig=observe_config, resource_namespace='kordex-operations-ledger')):
+            raise RuntimeError('Kustomize observe profile Lease permissions do not match the least-privilege contract')
+        if observe_can('get', 'leases.coordination.k8s.io', 'kordex-maintenance-cluster-slot',
+                       resource_namespace='kordex-operations-ledger'):
+            raise RuntimeError('inventory-only observe profile unexpectedly has recovery-ledger access')
+
         for action in ('get', 'list', 'create'):
             if not agent_can(action, 'registrationrecoveries.operations.kordex.local'):
-                raise RuntimeError('maintenance-disabled agent lacks '+action+' on local recovery records')
+                raise RuntimeError('explicit recovery-enabled agent lacks '+action+' on local recovery records')
         for action in ('update', 'patch', 'delete'):
             if agent_can(action, 'registrationrecoveries.operations.kordex.local'):
                 raise RuntimeError('agent unexpectedly has '+action+' on registration recovery records')
         for action in ('get', 'list'):
             if not agent_can(action, 'nodemaintenances.operations.kordex.local'):
                 raise RuntimeError('maintenance-disabled agent lacks '+action+' on durable operation records')
-        if agent_can('create', 'nodemaintenances.operations.kordex.local'):
-            raise RuntimeError('maintenance-disabled agent unexpectedly has NodeMaintenance creation permission')
+        for action in ('create', 'patch', 'update', 'delete'):
+            if agent_can(action, 'nodemaintenances.operations.kordex.local'):
+                raise RuntimeError('read-only Helm/Kustomize agent unexpectedly has NodeMaintenance '+action+' permission')
 
         # Recovery and same-holder connection Lease renewal must remain available
         # while disruptive operation permissions are disabled.
@@ -571,6 +747,20 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         chart('kordex-agent', 'templates/rbac.yaml', cluster_id,
               ['controlPlaneURL=https://hub.example', 'enrollmentSecretName=enrollment',
                'maintenance.enabled=true'])
+        if not agent_can('create', 'nodemaintenances.operations.kordex.local'):
+            raise RuntimeError('explicitly enabled agent is missing NodeMaintenance create permission')
+        for action, resource in (
+                ('patch', 'nodemaintenances.operations.kordex.local'),
+                ('get', 'maintenancepolicies.operations.kordex.local'),
+                ('list', 'maintenancepolicies.operations.kordex.local'),
+                ('get', 'leases.coordination.k8s.io')):
+            name = 'kordex-operator-capabilities' if resource == 'leases.coordination.k8s.io' else None
+            if not agent_can(action, resource, name):
+                raise RuntimeError('explicitly enabled agent lacks '+action+' on '+resource
+                                   +((' '+name) if name else ''))
+        if not agent_can('get', 'leases.coordination.k8s.io', 'kordex-maintenance-cluster-slot',
+                         resource_namespace='kordex-operations-ledger'):
+            raise RuntimeError('explicitly enabled agent lacks maintenance reservation ledger read access')
         agent_env = dict(os.environ, KUBECONFIG=str(agent_config), KORDEX_NAMESPACE=namespace,
             KORDEX_CONTROL_PLANE_URL=base, KORDEX_CLUSTER_ID=cluster_id,
             KORDEX_HEALTH_ADDR=local_listener_address(),
@@ -1276,5 +1466,14 @@ func main() { _, key, err := ed25519.GenerateKey(rand.Reader); if err != nil { p
                 print(f'Process cleanup also failed after the smoke failure: {summary}')
             else:
                 raise cleanup_errors[0]
+        for kind, resource_namespace, name in reversed(authorization_profile_resources):
+            args = ['delete', kind.lower(), name, '--ignore-not-found=true', '--wait=true']
+            if kind not in {'ClusterRole', 'ClusterRoleBinding'}:
+                args[1:1] = ['-n', resource_namespace]
+            result = subprocess.run([kubectl, *args], text=True, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, check=False)
+            if result.returncode != 0:
+                print('Could not clean temporary RBAC profile resource '+kind+'/'+name+': '
+                      +result.stdout[-1000:])
         for log in logs:
             log.close()

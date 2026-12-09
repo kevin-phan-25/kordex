@@ -1,6 +1,7 @@
 image:
   repository: kordex/agent-relay
   digest: ""
+  requireDigest: true
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 replicas: 2

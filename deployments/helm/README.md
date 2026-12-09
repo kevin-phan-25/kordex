@@ -32,7 +32,7 @@ Kyverno controller and is not installed by the charts.
 
 Build/publish agent/Dockerfile to your registry first. Register a site, fleet and cluster through the management API, then issue a ten-minute enrollment token.
 
-Create a separate enrollment Secret using your normal secret delivery system. For a local lab, put the token in a mode-0600 file and run:
+Create a separate enrollment Secret using your normal secret delivery system. Install the operator chart first so it creates the dedicated operations-ledger namespace, then confirm `kubectl get namespace kordex-operations-ledger` succeeds before installing the agent. This namespace is required for the agent's narrowly scoped, read-only registration-recovery check even when maintenance is disabled. For a local lab, put the token in a mode-0600 file and run:
 
 ```sh
 kubectl create namespace kordex-system
@@ -51,7 +51,17 @@ The URL must use HTTPS. For a private management CA, create a Secret with key ca
 
 The chart keeps the identity Secret on uninstall and leaves existing runtime data outside the rendered manifest on upgrade. The Helm deployer needs permission to read that Secret because the chart uses `lookup`; the agent itself has name-scoped `get` and `patch` API access only for its identity Secret and no Secret list/watch access. This API read avoids starting from kubelet-projected bytes that may lag the current Secret after an agent restart; state changes still use an atomic JSON Patch test/replace. Historical 0.2.0 Helm release storage may include copied identity data and remains sensitive. 0.3.0 does not render existing private identity data. Never replace the identity Secret or change a release name casually. Explicit identity loss/expiry recovery requires administrator revocation and new enrollment. The spent enrollment Secret can be replaced with an empty token after successful enrollment; keep the named Secret present for the pod volume.
 
-This agent chart never grants node patch or eviction. To enable signed command delivery, install the separate kordex-operator chart and public trust ConfigMap in the same namespace, then set maintenance.enabled=true. That opt-in adds only CRD inbox and named connection-Lease permissions. No host mounts or privileged containers are installed. Pod security is nonroot with a read-only root filesystem, dropped capabilities and a default seccomp profile. The agent and operator charts each have a default-off `networkPolicy.egress.enabled` policy. When enabled, `networkPolicy.egress.rules` must enumerate every required destination peer and numeric TCP/UDP port; empty rules, all-address CIDRs, empty selectors, and invalid ports are rejected. Include DNS, the cluster API endpoint, the agent's hub endpoint, and for the operator any configured etcd, Rook metrics, or cloud provider endpoints. The operator's ephemeral Ansible Job retains its separate target-IP-and-port-22 policy. NetworkPolicy depends on the API endpoint/DNS/CNI topology and must be validated against the deployment's complete additive policy set.
+This agent chart never grants node patch or eviction by default. It retains `NodeMaintenance` get/list and signed `RegistrationRecovery` get/list/create permissions needed to observe operation history and submit recovery requests. Recovery objects do not transfer the protected connection Lease: the operator and fail-closed admission webhook validate the signed two-person authorization and local safety evidence. The agent chart always grants `get` on only the named `kordex-maintenance-cluster-slot` Lease in the dedicated operations-ledger namespace; this read-only check remains available when maintenance is disabled and does not authorize recovery or transfer. The ledger namespace is provisioned by the operator chart and must exist before installing the agent chart. Maintenance-only `NodeMaintenance` create/patch, `MaintenancePolicy` read, and operator-capability Lease read are granted only when `maintenance.enabled=true`. Install the operator, its fail-closed admission webhook, and public trust ConfigMap before enabling maintenance. No host mounts or privileged containers are installed. Pod security is nonroot with a read-only root filesystem, dropped capabilities and a default seccomp profile. The agent and operator charts each have a default-off `networkPolicy.egress.enabled` policy. When enabled, `networkPolicy.egress.rules` must enumerate every required destination peer and numeric TCP/UDP port; empty rules, all-address CIDRs, empty selectors, and invalid ports are rejected. Include DNS, the cluster API endpoint, the agent's hub endpoint, and for the operator any configured etcd, Rook metrics, or cloud provider endpoints. The operator's ephemeral Ansible Job retains its separate target-IP-and-port-22 policy. NetworkPolicy depends on the API endpoint/DNS/CNI topology and must be validated against the deployment's complete additive policy set.
+
+To disable maintenance on an existing Helm installation, first stop new
+dispatch and wait for active operations to reach verified terminal state and
+release reservations. Run `helm upgrade --install` for the same release with
+the same values and `maintenance.enabled=false`. Helm updates the agent Role
+to remove NodeMaintenance writes, policy reads, and capability-Lease access;
+the separately rendered recovery-ledger Role remains. Do not manually delete
+that recovery Role or use broad prune operations. Verify the agent is denied
+NodeMaintenance create/patch and allowed only the named recovery-Lease get
+before resuming supported workflows.
 
 On-demand pod logs are separately opt-in: set `logs.enabled=true` on the agent chart. This grants only `get` on pods and pods/log; the default remains disabled and no shell or exec permission is added. Kordex requires an operator/admin user request, verifies the pod UID and container at the spoke, bounds output and expires the transient response. It does not collect or retain logs as inventory.
 
@@ -84,6 +94,29 @@ Operator installation and other safety prerequisites are documented in [maintena
 ## Self-hosted hub and campaign worker
 
 `kordex-control-plane` packages separate API/scheduler Deployments and a migration hook. Supply `credentialsSecretName` with `databaseURL`, `migrationDatabaseURL`, and `maintenanceSigningKey`; the API/scheduler use the runtime URL and the migration hook uses the migration URL. Signed browser audit downloads are disabled by default. Set `auditExport.enabled=true` and add the dedicated Ed25519 seed under `auditExport.secretKey` (default `auditSigningKey`) in the same Secret to enable them; only the API mounts this key. Keep its public trust bundle independent. Use separate least-privilege database roles and verified TLS. The API rate limiter defaults to 20 RPS and burst 600 per authenticated subject per replica. API and scheduler metrics are loopback-only unless `metrics.enabled=true`; that option creates private ClusterIP Services and additive NetworkPolicies. Set `metrics.namespaceSelector` to the trusted scraper namespace labels and validate policy behavior with your cluster CNI. API and scheduler traces export over OTLP/HTTP only when `telemetry.otlpEndpoint` is explicitly set; its default is empty. Keep the collector private and TLS-protected, and allow only its exact peer/port in restricted-egress rules. The chart rejects endpoint credentials, query strings, and fragments. Opt-in TLS Ingress templates are provided for the API and dashboard; the Ingress controller, TLS Secrets/certificates, DNS, redirect behavior, and initial organization bootstrap remain deployment responsibilities. See [campaign deployment](../../docs/campaigns.md), [Kustomize hub](../../docs/kustomize-hub.md), [Phase 6 hardening](../../docs/phase6-hardening.md), and [Phase 8 operational observability](../../docs/phase8-operational-observability.md). The chart does not provision cloud resources.
+
+Helm uses the release namespace for chart-owned namespaced resources; the
+operations ledger remains in its dedicated namespace. Kustomize examples use
+fixed `kordex-system`/`kordex-management` namespaces and the dedicated
+operations-ledger namespace. Do not change Kustomize namespace fields without
+reviewing all cross-namespace RoleBindings and Lease resources. The Kustomize
+hub has a separate one-time first-organization bootstrap Job; Helm leaves that
+bootstrap as an explicit site operation. With Helm, run the digest-pinned
+`hub/overlays/self-hosted-bootstrap` Job from the verified Community bundle
+once, using the documented short-lived input Secret; neither chart silently
+creates an initial administrator. These are documented deployment workflow
+differences, not different authorization or database contracts.
+
+For a customer-managed management-plane CA, create a Secret in the release
+namespace with the complete trusted bundle at key `ca.crt`, then set
+`caSecretName` in both the `kordex-control-plane` and `kordex-dashboard` chart
+values. The control-plane chart mounts it read-only into API, scheduler, and
+migration containers and sets `SSL_CERT_FILE`; because Go uses this file as its
+root set, include every public and private root those processes require. The
+dashboard chart sets `NODE_EXTRA_CA_CERTS`, which adds the bundle to Node's
+default roots. This setting is optional and disabled by default. The equivalent
+Kustomize private-CA component uses the `kordex-management-ca` Secret. Do not
+put CA private keys or other secrets in Helm values.
 
 The API and scheduler in `kordex-control-plane`, and the dashboard in
 `kordex-dashboard`, each default to two replicas, a `minAvailable: 1`

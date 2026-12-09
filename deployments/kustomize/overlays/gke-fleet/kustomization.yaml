@@ -4,6 +4,8 @@ resources:
   - ../../base
 components:
   - ../../components/agent
+  - ../../components/agent-recovery-ledger
+  - ../../components/agent-maintenance
   - ../../components/operator
 configMapGenerator:
   - name: kordex-hub-trust

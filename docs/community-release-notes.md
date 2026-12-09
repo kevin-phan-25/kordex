@@ -1,4 +1,4 @@
-# Kordex Community v0.7.0-rc.8
+# Kordex Community release history
 
 **Upgrade infrastructure. Not your risk.**
 
@@ -7,17 +7,10 @@ Kordex is a vendor-neutral infrastructure lifecycle and fleet orchestration
 platform. Its operating model combines centralized coordination, signed
 maintenance authorization, independent local safety, and controlled execution.
 
-## Candidate scope
-
-This private release candidate packages the Community self-hosted management
-hub, dashboard, agent, relay, and operator for Linux AMD64. Community provides
-cluster and workload visibility, metrics, Kubernetes Events, bounded pod logs,
-maintenance planning, and the supported ValidateOnly and worker drain/recovery
-paths described in the installation and capability documentation.
-
-The candidate manifest binds each component digest to its source and security
-evidence. Artifacts remain private until technical acceptance and the required
-owner approvals are complete.
+This file preserves cumulative notes from earlier release candidates. It is not
+the release note source used by candidate assembly. Each packaged candidate
+must use `docs/releases/<exact-release-tag>.md`; release assembly rejects a
+missing or mismatched title.
 
 ## RC8 candidate changes
 

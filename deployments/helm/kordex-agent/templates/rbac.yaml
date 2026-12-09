@@ -129,7 +129,6 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "kordex-agent.name" . }}
     namespace: {{ .Release.Namespace }}
-{{- if .Values.maintenance.enabled }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -155,4 +154,3 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "kordex-agent.name" . }}
     namespace: {{ .Release.Namespace }}
-{{- end }}

@@ -18,7 +18,8 @@ being prepared; downloadable release artifacts will be linked from
 [GitHub Releases](https://github.com/kevin-phan-25/kordex/releases) after they
 have passed release verification. This is not formal production qualification.
 
-Start with the [self-hosted installation guide](docs/kustomize-hub.md) and the
+Start with the [Community Quickstart](docs/community-quickstart.md), then use
+the [self-hosted installation guide](docs/kustomize-hub.md) and the
 [early-adopter testing guide](docs/community-early-adopter.md). Report bugs,
 installation failures, and compatibility results using the repository's issue
 templates. Read [CONTRIBUTING.md](CONTRIBUTING.md) before proposing code and
