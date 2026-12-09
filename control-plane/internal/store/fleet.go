@@ -475,7 +475,8 @@ func (s *Store) CheckAgent(ctx context.Context, cluster, key, nonce string) (pro
 		return protocol.Identity{}, err
 	}
 	v := protocol.Identity{ClusterID: cluster, ManagedClusterID: cluster, KeyID: key}
-	if err = tx.QueryRow(ctx, "SELECT expires_at FROM agent_identities WHERE cluster_id=$1", cluster).Scan(&v.ExpiresAt); err != nil {
+	if err = tx.QueryRow(ctx, `SELECT a.expires_at,c.snapshot_version
+FROM agent_identities a JOIN clusters c ON c.id=a.cluster_id WHERE a.cluster_id=$1`, cluster).Scan(&v.ExpiresAt, &v.SnapshotVersion); err != nil {
 		return v, err
 	}
 	return v, tx.Commit(ctx)

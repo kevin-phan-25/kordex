@@ -18,6 +18,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes"
@@ -339,6 +340,7 @@ func TestExpiredForeignLeaseRequiresSignedRecoveryAndLocalOperatorCAS(t *testing
 	var evidence protocol.RegistrationRecoveryEvidence
 	var signedAuthorization protocol.SignedRegistrationRecoveryAuthorization
 	var evidencePosts, authorizationReads int
+	var authorizationReady bool
 	hubPublic, hubPrivate, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -347,7 +349,7 @@ func TestExpiredForeignLeaseRequiresSignedRecoveryAndLocalOperatorCAS(t *testing
 		switch r.URL.Path {
 		case "/v1/agent/registration-recovery/authorization":
 			authorizationReads++
-			if evidence.NewClusterID == "" {
+			if evidence.NewClusterID == "" || !authorizationReady {
 				w.WriteHeader(http.StatusNotFound)
 				_, _ = w.Write([]byte(`{"error":"not_found"}`))
 				return
@@ -414,10 +416,25 @@ func TestExpiredForeignLeaseRequiresSignedRecoveryAndLocalOperatorCAS(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(recoveries.Items) != 0 {
+		t.Fatalf("local authorization was created before the independent approval response: %d objects", len(recoveries.Items))
+	}
+	// The proof approved by the hub is from the previous sync. A later sync
+	// observes an identical cluster snapshot with a different timestamp and
+	// signature; it must normalize and verify that proof without changing state.
+	authorizationReady = true
+	time.Sleep(2 * time.Millisecond)
+	if err = bridge.Sync(context.Background(), agentPrivate); !errors.Is(err, ErrRegistrationRecoveryPending) {
+		t.Fatalf("approved recovery sync error = %v, want pending local operator CAS", err)
+	}
+	recoveries, err = resource.List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(recoveries.Items) != 1 {
 		t.Fatalf("local recovery authorizations=%d, want one", len(recoveries.Items))
 	}
-	if authorizationReads < 2 || evidencePosts != 1 || len(hubPublic) != ed25519.PublicKeySize {
+	if authorizationReads < 3 || evidencePosts != 1 || len(hubPublic) != ed25519.PublicKeySize {
 		t.Fatalf("recovery exchange counts: authorization reads=%d evidence posts=%d", authorizationReads, evidencePosts)
 	}
 	// A duplicate sync is idempotent: it reuses the exact authorization, and
@@ -429,6 +446,107 @@ func TestExpiredForeignLeaseRequiresSignedRecoveryAndLocalOperatorCAS(t *testing
 	if err != nil || len(recoveries.Items) != 1 || evidencePosts != 1 {
 		t.Fatalf("duplicate delivery was not idempotent: records=%d evidencePosts=%d err=%v", len(recoveries.Items), evidencePosts, err)
 	}
+}
+
+func TestAppliedRegistrationRecoveryCompletesAfterSameHolderLeaseRenewal(t *testing.T) {
+	const newRegistration = "b597ba54-6730-4ca4-add3-5ab7374fb1ed"
+	const oldRegistration = "a9fa8677-6480-4581-8cde-949b6577eb5c"
+	const managedCluster = "a9fa8677-6480-4581-8cde-949b6577eb5c"
+	const recoveryID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	const clusterUID = "cluster-uid"
+	now := time.Now().UTC()
+	_, agentPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, operatorPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence := protocol.RegistrationRecoveryEvidence{
+		OldClusterID: oldRegistration, NewClusterID: newRegistration, ManagedClusterID: managedCluster,
+		ClusterUID: clusterUID, LeaseResourceVersion: "19", FencingGeneration: 0,
+		NewIdentityKeyID: protocol.KeyID(agentPrivate.Public().(ed25519.PublicKey)), OperationDigest: strings.Repeat("a", 64),
+	}
+	receipt, err := protocol.SignRegistrationRecoveryTransfer(protocol.RegistrationRecoveryTransferReceipt{
+		RecoveryID: recoveryID, OrganizationID: "55555555-5555-4555-8555-555555555555", ManagedClusterID: managedCluster,
+		OldRegistrationID: oldRegistration, NewRegistrationID: newRegistration, NewIdentityKeyID: evidence.NewIdentityKeyID,
+		ClusterUID: clusterUID, ExpectedLeaseResourceVersion: evidence.LeaseResourceVersion,
+		LeaseResourceVersion: "21", ExpectedFencingGeneration: 0, FencingGeneration: 1,
+		OperationDigest: evidence.OperationDigest, TransferredAt: now,
+	}, operatorPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidenceJSON, err := json.Marshal(evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiptJSON, err := json.Marshal(receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovery := operations.RegistrationRecovery{
+		TypeMeta:   metav1.TypeMeta{APIVersion: operations.GroupVersion.String(), Kind: "RegistrationRecovery"},
+		ObjectMeta: metav1.ObjectMeta{Name: "recovery-" + recoveryID, Namespace: "ops"},
+		Spec:       operations.RegistrationRecoverySpec{Authorization: "signed-authorization", Signature: strings.Repeat("x", 86), Evidence: string(evidenceJSON)},
+		Status:     operations.RegistrationRecoveryStatus{Phase: "Applied", TransferReceipt: string(receiptJSON)},
+	}
+	recoveryObject, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&recovery)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var completion protocol.RegistrationRecoveryCompletion
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/agent/registration-recovery/complete" {
+			http.NotFound(w, r)
+			return
+		}
+		if err := json.NewDecoder(r.Body).Decode(&completion); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "completed"})
+	}))
+	defer server.Close()
+	remoteClient, err := remote.New(server.URL, newRegistration, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteClient.HTTP = server.Client()
+	scheme := runtime.NewScheme()
+	if err = operations.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	dynamic := dynamicfake.NewSimpleDynamicClient(scheme, &unstructured.Unstructured{Object: recoveryObject})
+	fence := "1"
+	leaseRecovery := recoveryID
+	holder := newRegistration
+	kube := kubefake.NewClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: clusterUID}},
+		&coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: protocol.ConnectionLease, Namespace: "ops", ResourceVersion: "36", Annotations: map[string]string{
+			protocol.RegistrationClusterUIDAnnotation:        clusterUID,
+			protocol.RegistrationFencingGenerationAnnotation: fence,
+			protocol.RegistrationRecoveryIDAnnotation:        leaseRecovery,
+		}}, Spec: coordinationv1.LeaseSpec{HolderIdentity: &holder}},
+	)
+	bridge := Bridge{Remote: remoteClient, Dynamic: dynamic, Kubernetes: kube, Namespace: "ops", ManagedClusterID: managedCluster}
+	if err = bridge.completeRegistrationRecovery(context.Background(), agentPrivate, mustGetLease(t, kube, "ops")); err != nil {
+		t.Fatal(err)
+	}
+	if completion.LeaseResourceVersion != receipt.Receipt.LeaseResourceVersion || completion.LeaseResourceVersion == "36" {
+		t.Fatalf("idempotent completion did not retain the signed CAS resourceVersion: completion=%q receipt=%q currentLease=36", completion.LeaseResourceVersion, receipt.Receipt.LeaseResourceVersion)
+	}
+}
+
+func mustGetLease(t *testing.T, kube kubernetes.Interface, namespace string) *coordinationv1.Lease {
+	t.Helper()
+	lease, err := kube.CoordinationV1().Leases(namespace).Get(context.Background(), protocol.ConnectionLease, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return lease
 }
 
 func TestConnectionLeaseChangeDuringSyncBlocksDeliveryBeforeLocalMutation(t *testing.T) {

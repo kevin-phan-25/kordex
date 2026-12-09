@@ -11568,6 +11568,11 @@
             "type": "string",
             "format": "uuid"
           },
+          "snapshotVersion": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
           "keyId": {
             "type": "string",
             "minLength": 1,

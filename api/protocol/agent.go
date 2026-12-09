@@ -259,6 +259,7 @@ type Identity struct {
 	ClusterID        string    `json:"clusterId"`
 	RegistrationID   string    `json:"registrationId,omitempty"`
 	ManagedClusterID string    `json:"managedClusterId,omitempty"`
+	SnapshotVersion  int64     `json:"snapshotVersion,omitempty"`
 	KeyID            string    `json:"keyId"`
 	ExpiresAt        time.Time `json:"expiresAt"`
 }
