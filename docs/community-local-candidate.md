@@ -5,12 +5,13 @@ qualification workstation. It stores all archives and installer files under
 `~/.local/state/kordex/private-candidates/`. It does not use GitHub Actions
 artifacts, a registry, GCP, or Enterprise source.
 
-The corrective qualification candidate is `v0.7.0-rc.13` from integrated
-product source `8be292187529b7c7f9c3e16d807e12cc71a26619`. It includes the
-registration-recovery RBAC and initial connection-Lease packaging correction
-verified by protected Kind CI. RC8 through RC12 remain unchanged historical
-candidates. The local release tool records its own source commit separately
-from the product source commit.
+The corrective qualification candidate is `v0.7.0-rc.14` from integrated
+product source `ac901d55dc5fb4a448d702c11b31575b2a3772e9`. It includes the
+registration-recovery correction and the protected Kind image-reference fix.
+RC8 through RC13 remain unchanged historical candidates. The local release
+tool records its own source commit separately from the product source commit;
+the candidate provenance must identify `ac901d55dc5fb4a448d702c11b31575b2a3772e9`
+as product source even when the release-tooling commit is newer.
 
 ## Install the pinned local tools
 
@@ -52,11 +53,11 @@ on the protected, merged tooling commit:
 
 ```sh
 export PATH="$HOME/.local/state/kordex/private-candidates/tools/bin:$PATH"
-OUTPUT="$HOME/.local/state/kordex/private-candidates/v0.7.0-rc.13-8be2921-$(date -u +%Y%m%dT%H%M%SZ)"
+OUTPUT="$HOME/.local/state/kordex/private-candidates/v0.7.0-rc.14-ac901d5-$(date -u +%Y%m%dT%H%M%SZ)"
 "$HOME/.local/state/kordex/private-candidates/tools/venv/bin/python" \
   scripts/build_community_local_candidate.py \
-  --release-tag v0.7.0-rc.13 \
-  --source-commit 8be292187529b7c7f9c3e16d807e12cc71a26619 \
+  --release-tag v0.7.0-rc.14 \
+  --source-commit ac901d55dc5fb4a448d702c11b31575b2a3772e9 \
   --source-root "$PWD" \
   --output "$OUTPUT" \
   --signing-key "$HOME/.local/state/kordex/private-candidates/signing/community-local-candidate.key" \
