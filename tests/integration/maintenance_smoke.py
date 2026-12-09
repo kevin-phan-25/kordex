@@ -694,8 +694,9 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         observe_config = directory/'observe-agent.kubeconfig'
         service_account_config(observe_config, observe_sa)
 
-        def observe_can(action, resource, resource_name=None):
-            return agent_can(action, resource, resource_name, kubeconfig=observe_config)
+        def observe_can(action, resource, resource_name=None, resource_namespace=None):
+            return agent_can(action, resource, resource_name, kubeconfig=observe_config,
+                             resource_namespace=resource_namespace)
 
         if not observe_can('list', 'nodes') or observe_can('patch', 'nodes'):
             raise RuntimeError('Kustomize observe profile node permissions do not match read-only contract')

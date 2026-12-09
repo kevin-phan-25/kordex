@@ -97,6 +97,7 @@ class EgressNetworkPolicyTests(unittest.TestCase):
             paths = dict.fromkeys((
                 "base",
                 "components/agent",
+                "components/agent-recovery-ledger",
                 "components/operator",
                 "overlays/self-managed",
                 f"overlays/{overlay}",
