@@ -67,8 +67,14 @@ class DeploymentReadinessTests(unittest.TestCase):
 
     def test_missing_customer_inputs_are_not_provided_and_report_is_deterministic(self):
         now = dt.datetime(2026, 11, 21, 15, tzinfo=dt.timezone.utc)
-        first = readiness.report(readiness.EXPECTED_PROJECT, None, None, None, now=now)
-        second = readiness.report(readiness.EXPECTED_PROJECT, None, None, None, now=now)
+        # This is a readiness decision test. Pin the prerequisite runtime as
+        # valid so its result does not depend on the developer host's Skopeo.
+        # Real runtime verification remains covered by the tests below and in
+        # test_m3_skopeo_tool.
+        with patch.object(readiness.m3_skopeo_tool, "verify_runtime", return_value=None) as verifier:
+            first = readiness.report(readiness.EXPECTED_PROJECT, None, None, None, now=now)
+            second = readiness.report(readiness.EXPECTED_PROJECT, None, None, None, now=now)
+        self.assertEqual(verifier.call_count, 2)
         self.assertEqual(first, second)
         self.assertEqual(first["overallStatus"], "BLOCKED")
         self.assertEqual(first["profile"], "unselected")
@@ -77,9 +83,11 @@ class DeploymentReadinessTests(unittest.TestCase):
         self.assertEqual(first["checks"]["artifactPreflight"]["status"], "NOT PROVIDED")
 
     def test_report_generation_performs_no_dns_or_network_calls(self):
-        with patch.object(socket, "getaddrinfo", side_effect=AssertionError("network lookup attempted")) as lookup:
+        with patch.object(socket, "getaddrinfo", side_effect=AssertionError("network lookup attempted")) as lookup, \
+                patch.object(readiness.m3_skopeo_tool, "verify_runtime", return_value=None) as verifier:
             result = readiness.report(readiness.EXPECTED_PROJECT, None, None, None)
         lookup.assert_not_called()
+        verifier.assert_called_once()
         self.assertEqual(result["overallStatus"], "BLOCKED")
 
     def test_only_designated_project_passes(self):

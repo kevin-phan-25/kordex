@@ -22,6 +22,39 @@ def allocate_loopback_address(socket_factory=socket.socket) -> str:
     return f"{host}:{port}"
 
 
+def validate_loopback_address(address: str) -> str:
+    """Validate a smoke API bind address without permitting non-loopback exposure."""
+    host, separator, port_text = address.rpartition(":")
+    if not separator or host != "127.0.0.1":
+        raise ValueError("smoke API address must use IPv4 loopback")
+    try:
+        port = int(port_text)
+    except ValueError as error:
+        raise ValueError("smoke API address must include a valid TCP port") from error
+    if not 1 <= port <= 65535:
+        raise ValueError("smoke API port must be between 1 and 65535")
+    return f"{host}:{port}"
+
+
+def inventory_label_matches_nodes(items, expected_names, key, value):
+    """Match the exact nodes carrying a per-run inventory marker."""
+    observed = {
+        node.get("name") for node in items
+        if node.get("labels", {}).get(key) == value
+    }
+    return observed == set(expected_names)
+
+
+def inventory_label_absent(items, key):
+    """Return true only after no reported node retains a test label key."""
+    return not any(key in node.get("labels", {}) for node in items)
+
+
+def lease_holder_matches_registration(lease, registration_id):
+    """Compare the connection Lease to the active agent identity, not the stable cluster ID."""
+    return lease.get("spec", {}).get("holderIdentity") == registration_id
+
+
 def sanitized_tail(log: TextIO, secrets: list[str], max_characters: int = 16_000) -> str:
     """Read only the bounded tail and redact known credentials before display."""
     if max_characters < 1:

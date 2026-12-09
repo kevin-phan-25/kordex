@@ -81,6 +81,10 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 	if err = db.AcceptReport(ctx, cluster.ID, protocol.KeyID(agentPublic), "inventory-nonce", protocol.Report{ClusterUID: e.ClusterUID, Version: 1, ObservedAt: now, KubernetesVersion: "v1.37.0", Nodes: []protocol.Node{{UID: "worker-uid", Name: "worker1", Ready: true}}, PolicyCatalog: catalog}); err != nil {
 		t.Fatal(err)
 	}
+	identity, err := db.CheckAgent(ctx, cluster.ID, protocol.KeyID(agentPublic), "identity-snapshot-version-nonce")
+	if err != nil || identity.SnapshotVersion != 1 {
+		t.Fatalf("authenticated identity did not return the committed inventory version: version=%d err=%v", identity.SnapshotVersion, err)
+	}
 	hubPublic, hubPrivate, _ := ed25519.GenerateKey(rand.Reader)
 	// A signed K3s request with a valid local plan must still be rejected at
 	// hub admission while the operator does not advertise a verified executor.

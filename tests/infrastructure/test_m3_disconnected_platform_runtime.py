@@ -1,14 +1,16 @@
-"""Full-platform disconnected (--network=none) runtime verification test.
+"""Full-platform disconnected runtime verification test.
 
-Exercises locally built Kordex platform components strictly inside a network-denied
-(--network=none) container namespace using cached local container images, local
+Exercises locally built Kordex platform components inside a Podman internal-only
+network. This permits required site-local service communication while denying
+external egress, using cached local container images, local
 kubebuilder-envtest etcd + kube-apiserver binaries, and local dashboard node_modules:
 
-  1. Public IP and public DNS denial inside --network=none
-  2. Local OCI registry (registry:2) inside --network=none: push/verify locally
+  1. Public IP, public DNS, and external registry denial on an internal-only network
+  2. Local OCI registry (registry:2): push/verify locally
      built OCI archives via OCI Distribution v2 and verify manifest SHA-256 digests
   3. PostgreSQL 17 with isolated control-plane, trust-state, and replay-registry DBs
-  4. Disconnected Kubernetes API (etcd + kube-apiserver + Kordex CRDs + 3 nodes)
+  4. Disconnected Kubernetes API (etcd + kube-apiserver + Kordex CRDs + 3 nodes),
+     with fail-closed TLS admission reachable through an internal-only endpoint
   5. Control-plane (kordex): migrations, 401 denial, authenticated org/site/fleet/
      cluster/enrollment-token creation, and signed ValidateOnly maintenance issuance
   6. Operator (kordex-operator): hub Ed25519 trust bundle (kordex-trust-export),
@@ -23,7 +25,7 @@ kubebuilder-envtest etcd + kube-apiserver binaries, and local dashboard node_mod
      test witness: mTLS + Bearer, reserve-run, accept-run, idempotent retry,
      changed-digest conflict rejection, process restart, lookup-run, resolve-operation
  10. Dashboard (Next.js standalone built offline from local node_modules, served
-     in node:22-bookworm-slim inside --network=none): GET /login 200 + CSP/XFO
+     in node:22-bookworm-slim): GET /login 200 + CSP/XFO
      headers and fail-closed unauthenticated /api/session
  11. Ansible EE (cached local image) + local package staging verifier
      (scripts/install-offline-package-artifacts.py) inside --network=none:
@@ -197,7 +199,7 @@ def _build_test_offline_package_fixture(work: Path) -> tuple[Path, Path, Path]:
 
 
 class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
-    def test_full_platform_stack_inside_network_none(self) -> None:
+    def test_full_platform_stack_on_isolated_internal_network(self) -> None:
         for tool in ("podman", "go", "openssl", "node", "npm"):
             if shutil.which(tool) is None:
                 self.skipTest(f"{tool} is required for full-platform disconnected runtime verification")
@@ -227,13 +229,29 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
 
         nonce = secrets.token_hex(4)
         anchor_name = f"kordex-plat-anchor-{nonce}"
+        admission_proxy_name = f"kordex-plat-admission-proxy-{nonce}"
         reg_name = f"kordex-plat-reg-{nonce}"
         dash_name = f"kordex-plat-dash-{nonce}"
+        network_name = f"kordex-plat-net-{nonce}"
         oci_tags: list[str] = []
+        evidence_dir = None
+        evidence_path = os.environ.get("KORDEX_M3_OFFLINE_EVIDENCE_DIR")
+        if evidence_path:
+            evidence_dir = Path(evidence_path)
+            evidence_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
+
+        def save_evidence(name: str, contents: bytes) -> None:
+            if evidence_dir is None:
+                return
+            path = evidence_dir / name
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "wb") as output:
+                output.write(contents)
 
         def cleanup() -> None:
-            for cname in (dash_name, reg_name, anchor_name):
+            for cname in (dash_name, reg_name, admission_proxy_name, anchor_name):
                 subprocess.run(["podman", "rm", "-f", "-t", "0", cname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["podman", "network", "rm", network_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             for tag in oci_tags:
                 subprocess.run(["podman", "rmi", "-f", tag], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -340,6 +358,8 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                     os.chmod(k8s_bins / bname, 0o755)
             shutil.copytree(REPO_ROOT / "deployments/kustomize/base/crds", work / "crds")
             shutil.copy2(REPO_ROOT / "deployments/kustomize/base/leases.yaml", work / "leases.yaml")
+            shutil.copy2(REPO_ROOT / "deployments/kustomize/components/agent/rbac.yaml", work / "agent-rbac.yaml")
+            shutil.copy2(REPO_ROOT / "deployments/kustomize/components/operator/rbac.yaml", work / "operator-rbac.yaml")
             pkg_policy, pkg_valid_tar, pkg_tampered_tar = _build_test_offline_package_fixture(work)
 
             # 5. Generate ephemeral test-only PKI, Ed25519 keys, hub trust bundle, and witness binding.
@@ -366,6 +386,50 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                 ["openssl", "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
                  "-nodes", "-keyout", str(cfg / "client.key"), "-out", str(cfg / "cli.csr"), "-subj", "/CN=airgap-client"],
                 check=True, stderr=subprocess.DEVNULL,
+            )
+            # Separate, short-lived CA for the real API-server -> operator
+            # admission connection. The serving identity is the Kubernetes
+            # Service DNS name and is verified by both operator and API server.
+            admission_ca_key = cfg / "admission-ca.key"
+            admission_ca = cfg / "admission-ca.crt"
+            admission_server_key = cfg / "admission-tls.key"
+            admission_server_csr = cfg / "admission-tls.csr"
+            admission_server_cert = cfg / "admission-tls.crt"
+            admission_service_dns = "kordex-operator-admission.kordex-system.svc"
+            subprocess.run(
+                ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                 "-nodes", "-keyout", str(admission_ca_key), "-out", str(admission_ca), "-days", "1",
+                 "-subj", "/CN=kordex-disconnected-admission-test-ca",
+                 "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign"],
+                check=True, stderr=subprocess.DEVNULL,
+            )
+            admission_ext = cfg / "admission-server.ext"
+            admission_ext.write_text(
+                f"subjectAltName=DNS:{admission_service_dns}\nextendedKeyUsage=serverAuth\n"
+                "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["openssl", "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                 "-nodes", "-keyout", str(admission_server_key), "-out", str(admission_server_csr),
+                 "-subj", f"/CN={admission_service_dns}"],
+                check=True, stderr=subprocess.DEVNULL,
+            )
+            subprocess.run(
+                ["openssl", "x509", "-req", "-in", str(admission_server_csr), "-CA", str(admission_ca),
+                 "-CAkey", str(admission_ca_key), "-CAcreateserial", "-out", str(admission_server_cert),
+                 "-days", "1", "-extfile", str(admission_ext)],
+                check=True, stderr=subprocess.DEVNULL,
+            )
+            subprocess.run(
+                ["openssl", "verify", "-CAfile", str(admission_ca), "-verify_hostname", admission_service_dns,
+                 str(admission_server_cert)], check=True, capture_output=True, text=True,
+            )
+            admission_manifest = REPO_ROOT / "deployments/kustomize/components/operator/registration-lease-admission.yaml"
+            admission_yaml = admission_manifest.read_text(encoding="utf-8")
+            self.assertIn("caBundle: \"\"", admission_yaml)
+            admission_yaml = admission_yaml.replace(
+                'caBundle: ""', f'caBundle: "{base64.b64encode(admission_ca.read_bytes()).decode("ascii")}"', 1,
             )
             subprocess.run(
                 ["openssl", "x509", "-req", "-in", str(cfg / "cli.csr"), "-CA", str(cfg / "ca.crt"),
@@ -431,7 +495,14 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
             (cfg / "trust.db.url").write_text("postgres://kordex:airgappass@127.0.0.1:5432/kordex_trust?sslmode=disable\n", encoding="utf-8")
             (cfg / "replay.db.url").write_text("postgres://kordex:airgappass@127.0.0.1:5432/kordex_replay?sslmode=disable\n", encoding="utf-8")
             (cfg / "recovery.db.url").write_text("postgres://kordex:airgappass@127.0.0.1:5433/kordex_recovery?sslmode=disable\n", encoding="utf-8")
-            (cfg / "tokens.csv").write_text("airgap-k8s-admin-token-0123456789,admin,1,\"system:masters\"\n", encoding="utf-8")
+            (cfg / "tokens.csv").write_text(
+                "airgap-k8s-admin-token-0123456789,admin,1,\"system:masters\"\n"
+                "airgap-agent-token-0123456789,system:serviceaccount:kordex-system:kordex-agent,2,"
+                "\"system:serviceaccounts,system:serviceaccounts:kordex-system,system:authenticated\"\n"
+                "airgap-operator-token-0123456789,system:serviceaccount:kordex-system:kordex-operator,3,"
+                "\"system:serviceaccounts,system:serviceaccounts:kordex-system,system:authenticated\"\n",
+                encoding="utf-8",
+            )
             authorization_policy = {
                 "CN=airgap-client": {
                     "namespaces": ["production"],
@@ -820,15 +891,19 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                     }
 
                     func runVerify(dir, ociDir, mode string) {
-                        // A. Verify public IP & DNS denial strictly inside --network=none.
+                        // A. Verify external IP, DNS, and registry access are denied.
                         if conn, err := net.DialTimeout("tcp", "1.1.1.1:443", 500*time.Millisecond); err == nil {
                             _ = conn.Close()
-                            panic("public IP unexpectedly reachable inside --network=none")
+                            panic("public IP unexpectedly reachable from the internal-only network")
                         }
                         if _, err := net.LookupHost("github.com"); err == nil {
-                            panic("public DNS unexpectedly resolved inside --network=none")
+                            panic("public DNS unexpectedly resolved from the internal-only network")
                         }
-                        fmt.Println("NETWORK_AND_DNS_DENIED=true")
+                        if _, err := net.LookupHost("registry-1.docker.io"); err == nil {
+                            panic("external registry DNS unexpectedly resolved from the internal-only network")
+                        }
+                        fmt.Println("PUBLIC_EGRESS_AND_DNS_DENIED=true")
+                        fmt.Println("EXTERNAL_REGISTRY_DNS_DENIED=true")
 
                         // B. Local OCI registry push + catalog + digest round-trip verification.
                         if mode == "phase1" {
@@ -843,7 +918,7 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                             }
                             fmt.Println("LOCAL_OCI_REGISTRY_VERIFIED=true")
 
-                            // C. Verify Dashboard served strictly inside --network=none.
+                            // C. Verify Dashboard served through local-only connectivity.
                             dashResp, err := plainCli.Get("http://127.0.0.1:3000/login")
                             if err != nil {
                                 panic(err)
@@ -1266,11 +1341,51 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                         os.Exit(1)
                     }
 
+                    // envtest's standalone kube-apiserver does not run kube-proxy.
+                    // This test-only TCP forwarder supplies the Service dataplane
+                    // address on the isolated bridge while preserving end-to-end
+                    // TLS from kube-apiserver to the real operator endpoint.
+                    func runAdmissionProxy(listenAddr, upstreamAddr string) {
+                        ln, err := net.Listen("tcp", listenAddr)
+                        if err != nil { panic(err) }
+                        fmt.Printf("ADMISSION_PROXY_LISTENING=%s UPSTREAM=%s\\n", listenAddr, upstreamAddr)
+                        for {
+                            client, err := ln.Accept()
+                            if err != nil { panic(err) }
+                            go func(client net.Conn) {
+                                backend, err := net.DialTimeout("tcp", upstreamAddr, 3*time.Second)
+                                if err != nil { _ = client.Close(); return }
+                                done := make(chan struct{}, 2)
+                                go func() { _, _ = io.Copy(backend, client); if tcp, ok := backend.(*net.TCPConn); ok { _ = tcp.CloseWrite() }; done <- struct{}{} }()
+                                go func() { _, _ = io.Copy(client, backend); if tcp, ok := client.(*net.TCPConn); ok { _ = tcp.CloseWrite() }; done <- struct{}{} }()
+                                <-done
+                                _ = client.Close()
+                                _ = backend.Close()
+                                <-done
+                            }(client)
+                        }
+                    }
+
+                    func runLeaseHolderJSON(path, holder string) {
+                        var object map[string]any
+                        if err := json.Unmarshal(mustRead(path), &object); err != nil { panic(err) }
+                        spec, ok := object["spec"].(map[string]any)
+                        if !ok { spec = map[string]any{}; object["spec"] = spec }
+                        spec["holderIdentity"] = holder
+                        encoded, err := json.MarshalIndent(object, "", "  ")
+                        if err != nil { panic(err) }
+                        fmt.Println(string(encoded))
+                    }
+
                     func main() {
                         mode := flag.String("mode", "", "mode")
                         dir := flag.String("dir", "", "cfg dir")
                         ociDir := flag.String("oci-dir", "", "oci dir")
                         endpoint := flag.String("url", "", "HTTP readiness URL")
+                        listen := flag.String("listen", "", "TCP proxy listen address")
+                        upstream := flag.String("upstream", "", "TCP proxy upstream address")
+                        inputFile := flag.String("file", "", "input JSON file")
+                        holder := flag.String("holder", "", "Lease holder identity")
                         flag.Parse()
                         switch *mode {
                         case "witness":
@@ -1283,6 +1398,10 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                             runWaitURL(*endpoint)
                         case "wait-kubernetes-api":
                             runWaitKubernetesAPI()
+                        case "admission-proxy":
+                            runAdmissionProxy(*listen, *upstream)
+                        case "lease-holder-json":
+                            runLeaseHolderJSON(*inputFile, *holder)
                         default:
                             os.Exit(2)
                         }
@@ -1295,20 +1414,25 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
             subprocess.run(["go", "build", "-trimpath", "-o", str(driver_bin), str(driver_src / "main.go")], env=build_env, check=True)
             os.chmod(driver_bin, 0o755)
 
-            # 7. Write anchor startup script (PostgreSQL 17 + etcd + kube-apiserver + witness + trust-state + replay-registry + control-plane) inside --network=none!
+            # 7. Write the anchor startup script. It uses an isolated internal
+            # network so the API server can reach the required admission service.
             init_sh = work / "anchor_init.sh"
             init_sh.write_text(
                 textwrap.dedent(
                     """\
                     #!/bin/sh
                     set -eu
-                    mkdir -p /tmp/pgdata /tmp/recovery-pgdata /run/postgresql /tmp/cfg /tmp/etcd /tmp/k8s-certs /tmp/logs
+                    mkdir -p /tmp/pgdata /tmp/recovery-pgdata /run/postgresql /tmp/cfg /tmp/etcd /tmp/k8s-certs /tmp/logs /tmp/admission-tls
                     touch /tmp/logs/pg.log
                     touch /tmp/logs/pg-recovery.log
                     chown postgres:postgres /tmp/logs/pg.log /tmp/logs/pg-recovery.log
                     chmod 0600 /tmp/logs/pg.log /tmp/logs/pg-recovery.log
                     cp /mnt/work/cfg/* /tmp/cfg/
                     chmod 0600 /tmp/cfg/*.key /tmp/cfg/*.seed /tmp/cfg/token /tmp/cfg/*.db.url /tmp/cfg/tokens.csv
+                    cp /tmp/cfg/admission-ca.crt /tmp/admission-tls/ca.crt
+                    cp /tmp/cfg/admission-tls.crt /tmp/admission-tls/tls.crt
+                    cp /tmp/cfg/admission-tls.key /tmp/admission-tls/tls.key
+                    chmod 0600 /tmp/admission-tls/tls.key
                     chown -R postgres:postgres /tmp/pgdata /tmp/recovery-pgdata /run/postgresql
 
                     # Start PostgreSQL 17 locally on 127.0.0.1:5432 with 3 isolated DBs.
@@ -1356,10 +1480,24 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
             )
             os.chmod(init_sh, 0o755)
 
-            # Start Container 1 (Anchor) strictly under --network=none.
+            # Required in-cluster service calls are allowed. The Podman
+            # internal network denies external egress and has no public route.
+            subprocess.run(["podman", "network", "create", "--internal", network_name], check=True,
+                           capture_output=True, text=True)
+            network_inspect = subprocess.run(
+                ["podman", "network", "inspect", network_name], check=True, capture_output=True, text=True,
+            )
+            network_doc = json.loads(network_inspect.stdout)[0]
+            self.assertTrue(network_doc.get("internal"), msg="Podman network must be explicitly internal")
+            subnet_entries = network_doc.get("subnets") or []
+            self.assertTrue(subnet_entries and subnet_entries[0].get("subnet"),
+                            msg="internal Podman network did not report its routable subnet")
+            service_cidr = subnet_entries[0]["subnet"]
+            save_evidence("podman-internal-network.json", (json.dumps(network_doc, sort_keys=True, indent=2) + "\n").encode())
+            print("PODMAN_INTERNAL_NETWORK_VERIFIED=true")
             subprocess.run(
                 [
-                    "podman", "run", "-d", "--name", anchor_name, "--network=none",
+                    "podman", "run", "-d", "--name", anchor_name, f"--network={network_name}",
                     "-e", "GOMAXPROCS=2", "-e", "GOGC=40", "-e", "GOMEMLIMIT=256MiB",
                     "-v", f"{work}:/mnt/work:ro,z",
                     "--entrypoint", "/bin/sh",
@@ -1368,6 +1506,96 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                 ],
                 check=True, stdout=subprocess.DEVNULL,
             )
+            anchor_inspect = subprocess.run(
+                ["podman", "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", anchor_name],
+                check=True, capture_output=True, text=True,
+            )
+            anchor_ip = anchor_inspect.stdout.strip()
+            self.assertRegex(anchor_ip, r"^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$",
+                             msg="isolated network did not assign the anchor a routable internal IP")
+            # Standalone envtest kube-apiserver has no kube-proxy. Give the
+            # production ClusterIP a routable address on this internal-only
+            # bridge and forward TCP unchanged to the actual operator endpoint.
+            # TLS remains end-to-end: API-server verifies the Service DNS SAN
+            # against the CA from the production ValidatingWebhookConfiguration.
+            subprocess.run(
+                [
+                    "podman", "run", "-d", "--name", admission_proxy_name,
+                    f"--network={network_name}", "-v", f"{work}:/mnt/work:ro,z",
+                    "--entrypoint", "/mnt/work/bins/platform-driver",
+                    "docker.io/library/postgres:17", "--mode", "admission-proxy",
+                    "--listen", "0.0.0.0:443", "--upstream", f"{anchor_ip}:9443",
+                ],
+                check=True, capture_output=True, text=True,
+            )
+            proxy_inspect = subprocess.run(
+                ["podman", "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", admission_proxy_name],
+                check=True, capture_output=True, text=True,
+            )
+            proxy_ip = proxy_inspect.stdout.strip()
+            self.assertRegex(proxy_ip, r"^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$",
+                             msg="internal admission Service frontend has no routable bridge IP")
+            proxy_ready = False
+            for _ in range(40):
+                logs = subprocess.run(["podman", "logs", admission_proxy_name], capture_output=True, text=True)
+                if "ADMISSION_PROXY_LISTENING=0.0.0.0:443" in logs.stdout:
+                    proxy_ready = True
+                    break
+                time.sleep(0.25)
+            self.assertTrue(proxy_ready, msg=f"internal admission frontend did not start: {logs.stdout} {logs.stderr}")
+            service_marker = "  type: ClusterIP\n"
+            self.assertIn(service_marker, admission_yaml)
+            admission_yaml = admission_yaml.replace(
+                service_marker, f"{service_marker}  clusterIP: {proxy_ip}\n", 1,
+            )
+            (work / "registration-lease-admission.yaml").write_text(admission_yaml, encoding="utf-8")
+            save_evidence(
+                "admission-endpoint.json",
+                (json.dumps({
+                    "mode": "internal-test-only-tcp-forwarder",
+                    "podmanNetwork": network_name,
+                    "podmanSubnet": service_cidr,
+                    "networkInternal": network_doc["internal"],
+                    "serviceClusterIP": proxy_ip,
+                    "servicePort": 443,
+                    "operatorEndpointIP": anchor_ip,
+                    "operatorEndpointPort": 9443,
+                    "tlsTermination": "operator endpoint; proxy forwards bytes without TLS termination",
+                    "hostNetwork": False,
+                }, sort_keys=True, indent=2) + "\n").encode(),
+            )
+            endpoint_manifest = textwrap.dedent(f"""\
+                apiVersion: v1
+                kind: Endpoints
+                metadata:
+                  name: kordex-operator-admission
+                  namespace: kordex-system
+                subsets:
+                - addresses:
+                  - ip: {anchor_ip}
+                  ports:
+                  - name: admission
+                    port: 9443
+                    protocol: TCP
+                ---
+                apiVersion: discovery.k8s.io/v1
+                kind: EndpointSlice
+                metadata:
+                  name: kordex-operator-admission-1
+                  namespace: kordex-system
+                  labels:
+                    kubernetes.io/service-name: kordex-operator-admission
+                addressType: IPv4
+                endpoints:
+                - addresses: [{anchor_ip}]
+                  conditions:
+                    ready: true
+                ports:
+                - name: admission
+                  port: 9443
+                  protocol: TCP
+                """)
+            (work / "admission-endpoints.yaml").write_text(endpoint_manifest, encoding="utf-8")
 
             postgres_ready = False
             for _ in range(60):
@@ -1513,7 +1741,7 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                 msg=f"could not start test trust services:\n{service_start.stdout}\n{service_start.stderr}",
             )
 
-            # Start Container 2 (Local OCI registry:2) sharing the EXACT same --network=none namespace!
+            # Start the local OCI registry in the anchor's private network namespace.
             subprocess.run(
                 [
                     "podman", "run", "-d", "--name", reg_name,
@@ -1524,7 +1752,7 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                 check=True, stdout=subprocess.DEVNULL,
             )
 
-            # Start Container 3 (Dashboard Next.js standalone server) sharing the EXACT same --network=none namespace!
+            # Start the Dashboard in the anchor's private network namespace.
             subprocess.run(
                 [
                     "podman", "run", "-d", "--name", dash_name,
@@ -1595,13 +1823,19 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
             )
             self.assertEqual(p1.returncode, 0, msg=f"phase1 failed:\n{p1.stdout}\n{p1.stderr}")
             for marker in (
-                "NETWORK_AND_DNS_DENIED=true",
+                "PUBLIC_EGRESS_AND_DNS_DENIED=true",
+                "EXTERNAL_REGISTRY_DNS_DENIED=true",
                 "LOCAL_OCI_REGISTRY_VERIFIED=true",
                 "DASHBOARD_OFFLINE_VERIFIED=true",
                 "TRUST_STATE_CAS_VERIFIED=true",
                 "REPLAY_REGISTRY_OPS_VERIFIED=true",
             ):
                 self.assertIn(marker, p1.stdout)
+                print(marker)
+            save_evidence("external-egress-checks.txt", ("\n".join(
+                line for line in p1.stdout.splitlines()
+                if "EGRESS" in line or "DNS_DENIED" in line
+            ) + "\n").encode())
 
             # Release memory used by Phase 1 services before starting the API server.
             # The full offline assertions still run; only the lifetime of already-verified
@@ -1618,17 +1852,18 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                   --secure-port=6443 \
                   --bind-address=127.0.0.1 \
                   --advertise-address=192.0.2.10 \
-                  --service-cluster-ip-range=10.96.0.0/16 \
+                  --service-cluster-ip-range=__SERVICE_CLUSTER_CIDR__ \
                   --cert-dir=/tmp/k8s-certs \
                   --service-account-issuer=https://kubernetes.default.svc \
                   --service-account-key-file=/tmp/cfg/sa.pub \
                   --service-account-signing-key-file=/tmp/cfg/sa.key \
                   --token-auth-file=/tmp/cfg/tokens.csv \
-                  --authorization-mode=AlwaysAllow \
+                  --authorization-mode=RBAC \
                   --watch-cache=false >/tmp/logs/apiserver.log 2>&1 &
                 echo "KUBERNETES_API_STARTED=true"
                 """
             )
+            k8s_start_sh = k8s_start_sh.replace("__SERVICE_CLUSTER_CIDR__", service_cidr)
             k8s_start = subprocess.run(
                 ["podman", "exec", anchor_name, "sh", "-c", k8s_start_sh], capture_output=True, text=True,
             )
@@ -1689,7 +1924,12 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                 if ! $KCTL get namespace kube-node-lease >/dev/null 2>&1; then
                   $KCTL create namespace kube-node-lease >/dev/null
                 fi
+                # Apply the exact production-scoped service-account RBAC.
+                $KCTL apply -f /mnt/work/operator-rbac.yaml >/dev/null
+                $KCTL apply -f /mnt/work/agent-rbac.yaml >/dev/null
                 $KCTL apply -f /mnt/work/leases.yaml >/dev/null
+                $KCTL apply -f /mnt/work/registration-lease-admission.yaml >/dev/null
+                $KCTL apply -f /mnt/work/admission-endpoints.yaml >/dev/null
                 for n in airgap-cp-1 airgap-worker-1 airgap-worker-2; do
                   role_label=""
                   if [ "$n" = "airgap-cp-1" ]; then
@@ -1710,6 +1950,17 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                     $KCTL label node "$n" operations.kordex.local/maintenance=stateless >/dev/null
                   fi
                 done
+                if $KCTL --token=airgap-agent-token-0123456789 patch node airgap-worker-1 --type=merge \
+                  -p '{"metadata":{"labels":{"kordex.local/unauthorized-test":"true"}}}' \
+                  >/tmp/agent-node-patch.out 2>&1; then
+                  echo "agent unexpectedly patched a Kubernetes Node" >&2
+                  exit 1
+                fi
+                grep -qi "forbidden" /tmp/agent-node-patch.out || { cat /tmp/agent-node-patch.out >&2; exit 1; }
+                echo "AGENT_NODE_PATCH_RBAC_DENIED=true"
+                sed 's/airgap-k8s-admin-token-0123456789/airgap-operator-token-0123456789/' /tmp/kubeconfig >/tmp/operator-kubeconfig
+                sed 's/airgap-k8s-admin-token-0123456789/airgap-agent-token-0123456789/' /tmp/kubeconfig >/tmp/agent-kubeconfig
+                echo "SERVICE_ACCOUNT_KUBECONFIGS_READY=true"
                 READY_AT="$(date -u -d '30 seconds ago' +%Y-%m-%dT%H:%M:%SZ)"
                 cat > /tmp/node-status-patch.json <<EOF
                 {"status":{"conditions":[
@@ -1750,21 +2001,23 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                   recoverySeconds: 10
                   gracePeriodSeconds: 30
                 YAML
+                echo "K8S_RBAC_RESOURCES_READY=true"
 
                 CLUSTER_ID="$(sed -n 's/.*"clusterId":"\\([^"]*\\)".*/\\1/p' /tmp/cp-ids.json)"
 
                 # Start kordex-operator with exported Ed25519 hub trust bundle.
-                KUBECONFIG=/tmp/kubeconfig \
+                KUBECONFIG=/tmp/operator-kubeconfig \
                 KORDEX_CLUSTER_ID="$CLUSTER_ID" \
                 KORDEX_NAMESPACE="kordex-system" \
                 KORDEX_HUB_PUBLIC_KEYS_FILE="/tmp/cfg/hub-public-keys.json" \
                 KORDEX_HEALTH_PROBE_ADDR="127.0.0.1:18082" \
                 KORDEX_METRICS_ADDR="127.0.0.1:18092" \
+                KORDEX_ADMISSION_CERT_DIR="/tmp/admission-tls" \
                   /mnt/work/bins/kordex-operator >/tmp/logs/operator.log 2>&1 &
 
                 mkdir -m 0700 /tmp/agent-state
                 # Start kordex-agent with maintenance bridge enabled.
-                KUBECONFIG=/tmp/kubeconfig \
+                KUBECONFIG=/tmp/agent-kubeconfig \
                 KORDEX_CONTROL_PLANE_URL="http://127.0.0.1:8080" \
                 KORDEX_LOCAL_DEVELOPMENT="true" \
                 KORDEX_CLUSTER_ID="$CLUSTER_ID" \
@@ -1776,7 +2029,60 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                   /mnt/work/bins/kordex-agent >/tmp/logs/agent.log 2>&1 &
 
                 # Wait for operator readyz + forged unsigned NodeMaintenance rejection!
-                /mnt/work/bins/platform-driver --mode wait-url --url http://127.0.0.1:18082/readyz
+                /mnt/work/bins/platform-driver --mode wait-url --url http://127.0.0.1:18082/readyz || {
+                  cat /tmp/logs/operator.log >&2 || true
+                  exit 1
+                }
+                echo "OPERATOR_READY_WITH_SERVICEACCOUNT=true"
+
+                # Real API-server admission over the internal-only route:
+                # an authenticated agent cannot replace the operator-initialized holder.
+                # HTTP readiness means the operator's health endpoint is serving; its
+                # separate Lease reconciliation may still be in flight under a loaded
+                # full-suite runner. Wait on the actual initialized holder predicate,
+                # and preserve state/log context if that prerequisite never appears.
+                HOLDER_BEFORE=""
+                for attempt in $(seq 1 40); do
+                  HOLDER_BEFORE="$($KCTL -n kordex-system get lease kordex-hub-connection -o jsonpath='{.spec.holderIdentity}' 2>/dev/null || true)"
+                  if [ -n "$HOLDER_BEFORE" ]; then
+                    break
+                  fi
+                  sleep 0.25
+                done
+                if [ -z "$HOLDER_BEFORE" ]; then
+                  echo "INITIAL_CONNECTION_LEASE_HOLDER_NOT_READY=true" >&2
+                  $KCTL -n kordex-system get lease kordex-hub-connection -o yaml >&2 || true
+                  echo "=== operator log tail ===" >&2
+                  tail -n 100 /tmp/logs/operator.log >&2 || true
+                  exit 1
+                fi
+                echo "INITIAL_CONNECTION_LEASE_HOLDER_READY=true"
+                $KCTL -n kordex-system get lease kordex-hub-connection -o json >/tmp/agent-lease.json
+                /mnt/work/bins/platform-driver --mode lease-holder-json --file /tmp/agent-lease.json \
+                  --holder 11111111-2222-4333-8444-555555555555 >/tmp/agent-lease-takeover.json
+                if ! grep -q '11111111-2222-4333-8444-555555555555' /tmp/agent-lease-takeover.json; then
+                  echo "test Lease mutation document was not generated" >&2
+                  cat /tmp/agent-lease-takeover.json >&2
+                  exit 1
+                fi
+                echo "LEASE_TAKEOVER_DOCUMENT_READY=true"
+                if $KCTL --token=airgap-agent-token-0123456789 replace -f /tmp/agent-lease-takeover.json \
+                  >/tmp/agent-lease-patch.out 2>&1; then
+                  echo "agent unexpectedly changed the connection Lease holder" >&2
+                  exit 1
+                fi
+                grep -q "agent may renew only its existing connection Lease holder" /tmp/agent-lease-patch.out || {
+                  cat /tmp/agent-lease-patch.out >&2
+                  echo "agent Lease mutation was denied for an unexpected reason" >&2
+                  exit 1
+                }
+                HOLDER_AFTER="$($KCTL -n kordex-system get lease kordex-hub-connection -o jsonpath='{.spec.holderIdentity}')"
+                if [ "$HOLDER_AFTER" != "$HOLDER_BEFORE" ]; then
+                  echo "denied agent update changed Lease holder: before=$HOLDER_BEFORE after=$HOLDER_AFTER" >&2
+                  exit 1
+                fi
+                echo "TLS_ADMISSION_AGENT_HOLDER_CHANGE_DENIED=true"
+                echo "AGENT_AUTHENTICATED_LEASE_UPDATE_DENIED=true"
 
                 # Negative security test: submit forged/unsigned NodeMaintenance directly in K8s; operator MUST fail closed!
                 cat <<'YAML' | $KCTL apply -f - >/dev/null
@@ -1824,6 +2130,16 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
             k8s_setup = subprocess.run(["podman", "exec", anchor_name, "sh", "-c", k8s_setup_sh], capture_output=True, text=True)
             self.assertEqual(k8s_setup.returncode, 0, msg=f"k8s setup/forged rejection failed:\n{k8s_setup.stdout}\n{k8s_setup.stderr}")
             self.assertIn("FORGED_MAINTENANCE_REJECTED=true", k8s_setup.stdout)
+            self.assertIn("AGENT_NODE_PATCH_RBAC_DENIED=true", k8s_setup.stdout)
+            self.assertIn("SERVICE_ACCOUNT_KUBECONFIGS_READY=true", k8s_setup.stdout)
+            self.assertIn("OPERATOR_READY_WITH_SERVICEACCOUNT=true", k8s_setup.stdout)
+            self.assertIn("TLS_ADMISSION_AGENT_HOLDER_CHANGE_DENIED=true", k8s_setup.stdout)
+            print("TLS_ADMISSION_AGENT_HOLDER_CHANGE_DENIED=true")
+            print("FORGED_MAINTENANCE_REJECTED=true")
+            save_evidence("admission-checks.txt", ("\n".join(
+                line for line in k8s_setup.stdout.splitlines()
+                if "ADMISSION_" in line or "MAINTENANCE_REJECTED" in line or "_RBAC_" in line or "SERVICE_ACCOUNT_" in line or "OPERATOR_READY_" in line or "LEASE_TAKEOVER_" in line
+            ) + "\n").encode())
 
             # 11. Verify disconnected cluster registration + end-to-end authenticated maintenance workflow!
             maint = subprocess.run(
@@ -1845,7 +2161,7 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
             self.assertIn("DISCONNECTED_K8S_REGISTRATION_VERIFIED=true", maint.stdout)
             self.assertIn("AUTHENTICATED_MAINTENANCE_WORKFLOW_VERIFIED=true", maint.stdout)
 
-            # 12. Real restart of replay-registry + PostgreSQL inside --network=none and verify persistence!
+            # 12. Restart replay-registry + PostgreSQL on the isolated internal-only network and verify persistence.
             restart_sh = textwrap.dedent(
                 """\
                 set -eu
@@ -1923,7 +2239,8 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
 
             # 14. Honest boundary assertion: never claim full platform qualification or genuine signed release inputs!
             summary = {
-                "networkDenied": True,
+                "networkBoundary": "podman internal network; internal API/webhook communication allowed; external IP, DNS, and registry access denied",
+                "admissionTLS": "service DNS SAN verified against dedicated CA; actual API-server webhook call denied agent Lease takeover",
                 "exercisedComponents": [
                     "registry:2",
                     "postgres:17",
@@ -1946,6 +2263,19 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
             self.assertFalse(summary["genuineSignedReleaseArtifactsProvided"])
             self.assertFalse(summary["platformAirGapQualified"])
             self.assertFalse(summary["m3QualificationComplete"])
+            save_evidence("offline-runtime-summary.json", (json.dumps({
+                **summary,
+                "completed": True,
+                "networkIP": anchor_ip,
+                "admissionCAFileSha256": hashlib.sha256(admission_ca.read_bytes()).hexdigest(),
+                "admissionServingCertificateSha256": hashlib.sha256(admission_server_cert.read_bytes()).hexdigest(),
+                "admissionServingDNS": admission_service_dns,
+                "externalPublicDNSDenied": True,
+                "externalRegistryDNSDenied": True,
+                "externalPublicIPTCPDenied": True,
+                "operatorAdmissionTLSVerified": True,
+                "agentLeaseHolderMutationDeniedByAPIServer": True,
+            }, sort_keys=True, indent=2) + "\n").encode())
 
 
 if __name__ == "__main__":

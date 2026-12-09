@@ -258,10 +258,18 @@ func (b *Bridge) completeRegistrationRecovery(ctx context.Context, key ed25519.P
 	var evidence protocol.RegistrationRecoveryEvidence
 	if err = json.Unmarshal([]byte(recovery.Spec.Evidence), &evidence); err != nil || evidence.NewClusterID != b.Remote.ClusterID || evidence.ClusterUID != clusterUID ||
 		(evidence.ManagedClusterID != "" && evidence.ManagedClusterID != b.ManagedClusterID) || !protocol.ValidUUID(b.ManagedClusterID) || evidence.NewIdentityKeyID != protocol.KeyID(key.Public().(ed25519.PublicKey)) ||
-		transferReceipt.Receipt.RecoveryID != recoveryID || transferReceipt.Receipt.ManagedClusterID != b.ManagedClusterID || transferReceipt.Receipt.NewRegistrationID != b.Remote.ClusterID || transferReceipt.Receipt.LeaseResourceVersion != lease.ResourceVersion || transferReceipt.Receipt.FencingGeneration != generation {
+		transferReceipt.Receipt.RecoveryID != recoveryID || transferReceipt.Receipt.ManagedClusterID != b.ManagedClusterID || transferReceipt.Receipt.OldRegistrationID != evidence.OldClusterID ||
+		transferReceipt.Receipt.NewRegistrationID != b.Remote.ClusterID || transferReceipt.Receipt.NewIdentityKeyID != evidence.NewIdentityKeyID || transferReceipt.Receipt.ClusterUID != clusterUID ||
+		transferReceipt.Receipt.ExpectedLeaseResourceVersion != evidence.LeaseResourceVersion || transferReceipt.Receipt.LeaseResourceVersion == "" ||
+		transferReceipt.Receipt.LeaseResourceVersion == evidence.LeaseResourceVersion || transferReceipt.Receipt.ExpectedFencingGeneration != evidence.FencingGeneration ||
+		transferReceipt.Receipt.FencingGeneration != generation || transferReceipt.Receipt.OperationDigest != evidence.OperationDigest {
 		return fmt.Errorf("recovered registration identity does not match the authorized local evidence")
 	}
-	completion := protocol.RegistrationRecoveryCompletion{RecoveryID: recoveryID, NewClusterID: b.Remote.ClusterID, ManagedClusterID: b.ManagedClusterID, NewIdentityKeyID: evidence.NewIdentityKeyID, ClusterUID: clusterUID, LeaseResourceVersion: lease.ResourceVersion, FencingGeneration: generation, TransferReceipt: transferReceipt}
+	// The receipt binds the resourceVersion returned by the successful operator
+	// CAS. A later legitimate same-holder renewal advances the live Lease
+	// resourceVersion; it must not invalidate an already-applied transfer. The
+	// control plane verifies the signed receipt and current active identity.
+	completion := protocol.RegistrationRecoveryCompletion{RecoveryID: recoveryID, NewClusterID: b.Remote.ClusterID, ManagedClusterID: b.ManagedClusterID, NewIdentityKeyID: evidence.NewIdentityKeyID, ClusterUID: clusterUID, LeaseResourceVersion: transferReceipt.Receipt.LeaseResourceVersion, FencingGeneration: generation, TransferReceipt: transferReceipt}
 	if err = b.Remote.Call(ctx, "POST", "/v1/agent/registration-recovery/complete", completion, nil, key); err != nil {
 		return fmt.Errorf("record local registration recovery: %w", err)
 	}
@@ -457,6 +465,17 @@ func (b *Bridge) recoverForeignRegistration(ctx context.Context, key ed25519.Pri
 	currentEvidence := evidence
 	currentEvidence.ObservedAt = bundle.Evidence.ObservedAt
 	currentEvidence.ManagedClusterID = bundle.Evidence.ManagedClusterID
+	// The agent reconstructs evidence on every sync. Re-sign the normalized
+	// local snapshot so a new observation timestamp does not make an otherwise
+	// identical authorized proof compare unequal; the signature still binds all
+	// snapshot fields and the proof returned by the hub is independently checked.
+	if !protocol.VerifyRegistrationRecoveryNewIdentity(bundle.Evidence) {
+		return fmt.Errorf("management API returned invalid replacement evidence signature")
+	}
+	currentEvidence, err = protocol.SignRegistrationRecoveryNewIdentity(currentEvidence, key)
+	if err != nil {
+		return fmt.Errorf("resign current registration recovery evidence: %w", err)
+	}
 	if json.Unmarshal([]byte(bundle.Authorization.Authorization), &authorization) != nil || !reflect.DeepEqual(bundle.Evidence, currentEvidence) || protocol.ValidateRegistrationRecoveryDecision(bundle.Evidence, authorization, now) != nil {
 		return fmt.Errorf("registration recovery authorization does not match current local evidence")
 	}

@@ -159,6 +159,16 @@ func (r *Runner) Step(ctx context.Context) error {
 			return err
 		}
 	}
+	// A replacement registration inherits the permanent cluster's inventory
+	// history, while its local identity file starts with a fresh sequence. Raise
+	// the durable checkpoint to the server's committed high-water mark before
+	// the next report so the first post-recovery snapshot is accepted.
+	if identity.SnapshotVersion > s.Version {
+		s.Version = identity.SnapshotVersion
+		if err = r.Store.Save(ctx, &s); err != nil {
+			return err
+		}
+	}
 	if time.Until(identity.ExpiresAt) < protocol.KeyRotationInterval {
 		if len(s.PendingKey) == 0 {
 			_, next, err := ed25519.GenerateKey(rand.Reader)

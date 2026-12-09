@@ -12,25 +12,40 @@ import base64
 import json
 import os
 from pathlib import Path
+import re
 import secrets
+import shutil
 import socket
 import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.error
 import urllib.request
 import uuid
+import signal
+import ssl
+from smoke_diagnostics import (
+    inventory_label_absent,
+    inventory_label_matches_nodes,
+    lease_holder_matches_registration,
+    validate_loopback_address,
+)
 
 root = Path(__file__).resolve().parents[2]
 kubectl = os.environ['KUBECTL']
 helm = os.environ['HELM']
-base = 'http://127.0.0.1:58083'
+smoke_api_address = validate_loopback_address(os.environ.get(
+    'KORDEX_SMOKE_API_ADDRESS', '127.0.0.1:58083'))
+base = 'http://'+smoke_api_address
 admin = secrets.token_hex(32)
+api_bearer = admin
 namespace = 'kordex-drill-'+secrets.token_hex(4)
 workloads = namespace+'-apps'
 processes = []
 logs = []
+shutdown_context = {}
 projection_stop = threading.Event()
 projection_thread = None
 
@@ -46,6 +61,26 @@ def command(args, data=None):
         detail = 'configuration command failed' if '--raw' in args else error.output[-4000:]
         raise RuntimeError('test command failed: '+detail) from error
 
+def postgres_query(database_url, query):
+    """Run a read-only smoke assertion with host psql or the task PG container."""
+    psql = shutil.which('psql')
+    if psql:
+        args = [psql, database_url, '-XAt', '-c', query]
+    else:
+        container = os.environ.get('KORDEX_SMOKE_POSTGRES_CONTAINER')
+        runtime = os.environ.get('KORDEX_CONTAINER_RUNTIME', 'podman')
+        parsed = urllib.parse.urlsplit(database_url)
+        database = urllib.parse.unquote(parsed.path.lstrip('/'))
+        if not container or not re.fullmatch(r'[A-Za-z0-9_]+', database):
+            raise RuntimeError('psql is unavailable; configure the isolated smoke PostgreSQL container')
+        args = [runtime, 'exec', '--user', 'postgres', container,
+                'psql', '-XAt', '-d', database, '-c', query]
+    result = subprocess.run(args, text=True, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, check=False)
+    if result.returncode != 0:
+        raise RuntimeError('could not verify registration recovery using the test database connection')
+    return result.stdout.splitlines()
+
 def k(*args, value=None):
     return command([kubectl, *args], None if value is None else json.dumps(value))
 
@@ -53,9 +88,12 @@ def apply(value):
     return k('apply', '-f', '-', value=value)
 
 def call(method, path, value=None):
+    return call_as(api_bearer, method, path, value)
+
+def call_as(token, method, path, value=None):
     request = urllib.request.Request(base+path, method=method,
         data=None if value is None else json.dumps(value).encode(),
-        headers={'Authorization': 'Bearer '+admin, 'Content-Type': 'application/json'})
+        headers={'Authorization': 'Bearer '+token, 'Content-Type': 'application/json'})
     try:
         with urllib.request.urlopen(request, timeout=10) as response:
             return json.load(response)
@@ -82,20 +120,205 @@ def wait_for(check, timeout=180):
         time.sleep(0.3)
     raise RuntimeError('timed out waiting for maintenance checkpoint')
 
-def start(binary, env, name, directory):
-    log = open(Path(directory)/(name+'.log'), 'w+')
+def start(binary, env, name, directory, args=()):
+    log_path = Path(directory)/(name+'.log')
+    log = open(log_path, 'w+')
     logs.append(log)
-    process = subprocess.Popen([binary], env=env, stdout=log, stderr=log)
+    process = subprocess.Popen([binary, *args], env=env, stdout=log, stderr=log)
+    process.kordex_name = name
+    process.kordex_log_path = log_path
+    process.kordex_started_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
     processes.append(process)
     return process
+
+def tls_test_issuer(directory, audience='kordex-api'):
+    """Start a loopback HTTPS issuer for the production OIDC verifier."""
+    tls_dir = directory/'smoke-oidc-tls'
+    tls_dir.mkdir(mode=0o700)
+    ca_key, ca_cert = tls_dir/'ca.key', tls_dir/'ca.crt'
+    server_key, server_csr, server_cert = tls_dir/'server.key', tls_dir/'server.csr', tls_dir/'server.crt'
+    command(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2',
+        '-keyout', str(ca_key), '-out', str(ca_cert), '-subj', '/CN=Kordex smoke OIDC CA',
+        '-addext', 'basicConstraints=critical,CA:TRUE',
+        '-addext', 'keyUsage=critical,digitalSignature,keyCertSign,cRLSign'])
+    command(['openssl', 'req', '-newkey', 'rsa:2048', '-nodes', '-keyout', str(server_key),
+        '-out', str(server_csr), '-subj', '/CN=localhost'])
+    ext = tls_dir/'server.ext'
+    ext.write_text('subjectAltName=DNS:localhost,IP:127.0.0.1\n'
+        'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n'
+        'extendedKeyUsage=serverAuth\n')
+    command(['openssl', 'x509', '-req', '-in', str(server_csr), '-CA', str(ca_cert),
+        '-CAkey', str(ca_key), '-CAcreateserial', '-out', str(server_cert), '-days', '2',
+        '-extfile', str(ext)])
+    for path in [ca_key, server_key, server_csr, server_cert, ca_cert, ext]:
+        path.chmod(0o600)
+    address = local_listener_address()
+    issuer = 'https://localhost:'+address.rsplit(':', 1)[1]+'/issuer'
+    helper = directory/'smoke-oidc-issuer'
+    command(['go', 'build', '-o', str(helper), str(root/'tests/integration/smoke_oidc_issuer.go')])
+    issuer_env = dict(os.environ, SSL_CERT_FILE=str(ca_cert))
+    process = start(str(helper), issuer_env, 'smoke-oidc-issuer', directory,
+        ['-listen', address, '-issuer', issuer, '-cert', str(server_cert), '-key', str(server_key),
+         '-audience', audience])
+    tls = ssl.create_default_context(cafile=str(ca_cert))
+    discovery = issuer+'/.well-known/openid-configuration'
+    def ready():
+        try:
+            with urllib.request.urlopen(discovery, context=tls, timeout=2) as response:
+                value = json.load(response)
+            return value if value.get('issuer') == issuer else None
+        except (OSError, urllib.error.URLError):
+            return None
+    wait_for(ready, timeout=30)
+    return issuer, ca_cert, tls
+
+def issue_oidc_token(issuer, ca_cert, subject):
+    endpoint = issuer+'/test-token?'+urllib.parse.urlencode({'subject': subject})
+    context = ssl.create_default_context(cafile=str(ca_cert))
+    with urllib.request.urlopen(endpoint, context=context, timeout=5) as response:
+        token = json.load(response).get('id_token')
+    if not token:
+        raise RuntimeError('test OIDC issuer returned no signed ID token')
+    return token
+
+def _proc_snapshot(pid):
+    """Return non-sensitive process identity/state without environment data."""
+    try:
+        raw = Path(f'/proc/{pid}/stat').read_text()
+        end = raw.rfind(')')
+        fields = raw[end+2:].split()
+        argv = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
+        command_name = Path(os.fsdecode(argv[0])).name if argv and argv[0] else 'unknown'
+        return {'pid': pid, 'state': fields[0], 'ppid': int(fields[1]),
+                'pgrp': int(fields[2]), 'session': int(fields[3]),
+                'command': command_name, 'argumentCount': max(0, len([a for a in argv if a])-1)}
+    except (OSError, ValueError, IndexError):
+        return None
+
+def _process_tree(root_pid):
+    snapshots = []
+    try:
+        pids = [int(p.name) for p in Path('/proc').iterdir() if p.name.isdigit()]
+    except OSError:
+        return snapshots
+    by_pid = {p['pid']: p for pid in pids if (p := _proc_snapshot(pid))}
+    descendants, frontier = set(), {root_pid}
+    while frontier:
+        children = {pid for pid, proc in by_pid.items() if proc['ppid'] in frontier} - descendants
+        descendants.update(children)
+        frontier = children
+    return [by_pid[pid] for pid in sorted(descendants) if pid in by_pid]
+
+def _process_group_members(pgrp):
+    if pgrp is None:
+        return []
+    try:
+        pids = [int(p.name) for p in Path('/proc').iterdir() if p.name.isdigit()]
+    except OSError:
+        return []
+    return [proc for pid in pids if (proc := _proc_snapshot(pid)) and proc['pgrp'] == pgrp]
+
+def _redact(text):
+    patterns = [r'(?i)(authorization\s*[:=]\s*bearer\s+)\S+',
+                r'(?i)((?:access|refresh|id)[_-]?token|client[_-]?secret|password|private[_-]?key)(\s*[:=]\s*)[^\s,;]+',
+                r'(?i)(-----BEGIN [^-]*PRIVATE KEY-----).*?(-----END [^-]*PRIVATE KEY-----)']
+    for pattern in patterns:
+        text = re.sub(pattern, lambda m: (m.group(1) + '[REDACTED]' if m.lastindex == 1
+            else (m.group(1)+'[REDACTED]' if 'PRIVATE KEY' in m.group(0).upper()
+                  else m.group(1)+m.group(2)+'[REDACTED]')), text, flags=re.DOTALL)
+    return text
+
+def _shutdown_evidence(process, signal_sent, exited_before_signal, timed_out, return_code,
+                       state_before, descendants_before):
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    base_dir = Path(os.environ.get('KORDEX_SMOKE_EVIDENCE_DIR',
+        '/home/cyanide/.local/state/kordex/community-rc2/gcp-qualification-20261208/evidence/runtime'))
+    out_dir = base_dir/f'local-agent-shutdown-{stamp}-{process.pid}'
+    out_dir.mkdir(parents=True, exist_ok=False)
+    snapshot = _proc_snapshot(process.pid)
+    report = {
+        'process': {'name': getattr(process, 'kordex_name', 'unknown'), 'pid': process.pid,
+                    'command': snapshot, 'startedAt': getattr(process, 'kordex_started_at', None),
+                    'stateBeforeStop': state_before, 'descendantsBeforeStop': descendants_before,
+                    'processGroupMembersBeforeStop': _process_group_members(
+                        state_before.get('pgrp') if state_before else None),
+                    'signalSent': signal_sent,
+                    'exitedBeforeSignal': exited_before_signal, 'timeoutSeconds': 80,
+                    'timedOut': timed_out, 'exitCode': return_code,
+                    'descendantsRemaining': _process_tree(process.pid),
+                    'processGroupMembersAfterStop': _process_group_members(
+                        state_before.get('pgrp') if state_before else None)},
+        'context': shutdown_context.copy(), 'lease': None, 'recentAgentOutput': None}
+    try:
+        lease = json.loads(k('-n', namespace, 'get', 'lease', 'kordex-hub-connection', '-o', 'json'))
+        meta = lease.get('metadata', {})
+        report['lease'] = {'uid': meta.get('uid'), 'resourceVersion': meta.get('resourceVersion'),
+            'holderIdentity': lease.get('spec', {}).get('holderIdentity'),
+            'annotations': {key: value for key, value in meta.get('annotations', {}).items()
+                if 'cluster-uid' in key or 'recovery' in key or 'fencing-generation' in key}}
+    except Exception as error:
+        report['leaseError'] = type(error).__name__
+    recovery_path = shutdown_context.get('recoveryPath')
+    recovery_id = shutdown_context.get('recoveryId')
+    if recovery_path and recovery_id:
+        try:
+            report['recoveryState'] = call('GET', recovery_path+'/'+recovery_id)
+        except Exception as error:
+            report['recoveryStateError'] = type(error).__name__
+    try:
+        events = subprocess.run([kubectl, '-n', namespace, 'get', 'events', '--sort-by=.lastTimestamp',
+            '-o', 'json'], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=8, check=False)
+        if events.returncode == 0:
+            items = json.loads(events.stdout).get('items', [])[-40:]
+            report['recentLifecycleEvents'] = [{'reason': item.get('reason'),
+                'message': _redact(item.get('message', ''))[:1000],
+                'object': item.get('involvedObject', {}).get('name'),
+                'type': item.get('type'), 'lastTimestamp': item.get('lastTimestamp')}
+                for item in items]
+    except (OSError, subprocess.SubprocessError, ValueError):
+        report['recentLifecycleEvents'] = 'unavailable'
+    try:
+        with open(process.kordex_log_path, 'r', errors='replace') as source:
+            report['recentAgentOutput'] = _redact(''.join(source.readlines()[-120:]))
+    except (OSError, AttributeError):
+        pass
+    (out_dir/'shutdown-report.json').write_text(json.dumps(report, indent=2, sort_keys=True)+'\n')
+    print(f'Agent shutdown diagnostics: {out_dir}')
 
 def stop(process):
     if process in processes:
         processes.remove(process)
-    if process.poll() is None:
-        process.terminate()
-        if process.wait(timeout=80) != 0:
-            raise RuntimeError('service failed graceful shutdown')
+    before = process.poll()
+    state_before = _proc_snapshot(process.pid) if before is None else None
+    descendants_before = _process_tree(process.pid) if before is None else []
+    signal_sent = None
+    timed_out = False
+    code = before
+    if before is None:
+        signal_sent = 'SIGTERM'
+        process.send_signal(signal.SIGTERM)
+        try:
+            code = process.wait(timeout=80)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _shutdown_evidence(process, signal_sent, False, True, process.poll(),
+                               state_before, descendants_before)
+            # Cleanup only, and explicitly not accepted as graceful shutdown.
+            process.kill()
+            code = process.wait(timeout=5)
+            raise RuntimeError(f"service {getattr(process, 'kordex_name', process.pid)} timed out after SIGTERM; "
+                               f"forced cleanup exit code={code}; graceful shutdown failed")
+    if code != 0:
+        _shutdown_evidence(process, signal_sent, before is not None, timed_out, code,
+                           state_before, descendants_before)
+        state = 'already exited before shutdown signal' if before is not None else 'exited after SIGTERM'
+        raise RuntimeError(f"service {getattr(process, 'kordex_name', process.pid)} {state} with exit code {code}")
+    diagnostic_names = {name for name in os.environ.get(
+        'KORDEX_SMOKE_DIAGNOSTIC_PROCESS_NAMES', '').split(',') if name}
+    if getattr(process, 'kordex_name', '') in diagnostic_names:
+        _shutdown_evidence(process, signal_sent, before is not None, timed_out, code,
+                           state_before, descendants_before)
 
 def chart(chart_name, template, cluster, extra, extra_args=()):
     args = [helm, 'template', 'smoke', str(root/'deployments/helm'/chart_name),
@@ -241,11 +464,12 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         recovery_signer_key.chmod(0o600)
         env = dict(os.environ, DATABASE_URL=os.environ['KORDEX_TEST_DATABASE_URL'],
             KORDEX_ADMIN_TOKEN=admin, KORDEX_LOCAL_DEVELOPMENT='true',
-            KORDEX_LISTEN_ADDRESS='127.0.0.1:58083', KORDEX_OIDC_ISSUER='',
-            KORDEX_OIDC_AUDIENCE='', KORDEX_MAINTENANCE_SIGNING_KEY_FILE=str(private))
+            KORDEX_LISTEN_ADDRESS=smoke_api_address, KORDEX_OIDC_ISSUER='',
+            KORDEX_OIDC_AUDIENCE='', KORDEX_METRICS_LISTEN_ADDRESS=local_listener_address(),
+            KORDEX_MAINTENANCE_SIGNING_KEY_FILE=str(private))
         subprocess.run([os.environ['KORDEX_BINARY'], '-migrate'], env=env,
                        check=True, stdout=subprocess.DEVNULL)
-        start(os.environ['KORDEX_BINARY'], env, 'control', directory)
+        control_process = start(os.environ['KORDEX_BINARY'], env, 'control', directory)
         wait_for(lambda: call('GET', '/readyz'))
         k('apply', '-f', str(root/'operator/config/crd'))
         for kind in ['nodemaintenances', 'maintenancepolicies', 'maintenancecampaigns']:
@@ -392,7 +616,10 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
                     'app.kubernetes.io/instance': 'smoke'},
                     'ports': [{'name': 'https', 'port': 443, 'targetPort': 'admission', 'protocol': 'TCP'}]}})
         chart_args = operator_chart_args + ['--set', 'registrationRecoveryAdmission.agentServiceAccount=smoke-agent',
-            '--set', 'image.repository=kordex/operator', '--set', 'image.tag=ci',
+            # kind load docker-image imports this host-local reference into each
+            # node's containerd image store. Using the explicit localhost name
+            # avoids an accidental Docker Hub pull of the same image name.
+            '--set', 'image.repository=localhost/kordex/operator', '--set', 'image.tag=ci',
             '--set', 'image.pullPolicy=IfNotPresent']
         chart('kordex-operator', 'templates/deployment.yaml', cluster_id,
               ['hubPublicKeysConfigMap=hub-trust'], chart_args)
@@ -405,6 +632,289 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         k('-n', namespace, 'rollout', 'status', 'deployment/smoke-operator', '--timeout=120s')
         wait_for(admission_service_ready)
 
+        # Exercise replacement registration with the actual customer Helm
+        # configuration while maintenance remains disabled. This covers the
+        # RC11/RC12 deployment gap before the positive maintenance cases below.
+        chart('kordex-agent', 'templates/rbac.yaml', cluster_id,
+              ['controlPlaneURL=https://hub.example', 'enrollmentSecretName=enrollment',
+               'maintenance.enabled=false'])
+        rendered_replacement = command([helm, 'template', 'smoke', str(root/'deployments/helm/kordex-agent'),
+            '--namespace', namespace, '--kube-version', '1.30.0', '--show-only', 'templates/deployment.yaml',
+            '--set', 'clusterID='+cluster_id, '--set', 'managedClusterID='+cluster_id,
+            '--set', 'registrationID=b597ba54-6730-4ca4-add3-5ab7374fb1ed',
+            '--set', 'controlPlaneURL=https://hub.example', '--set', 'enrollmentSecretName=enrollment',
+            '--set', 'maintenance.enabled=false'])
+        if ('KORDEX_CLUSTER_ID' not in rendered_replacement
+                or 'b597ba54-6730-4ca4-add3-5ab7374fb1ed' not in rendered_replacement
+                or 'KORDEX_MANAGED_CLUSTER_ID' not in rendered_replacement
+                or 'KORDEX_ENABLE_MAINTENANCE' in rendered_replacement):
+            raise RuntimeError('maintenance-disabled replacement Helm configuration is invalid')
+
+        inventory_path = prefix+'/clusters/'+cluster_id+'/nodes'
+        disabled_agent_env = dict(agent_env, KORDEX_ENABLE_MAINTENANCE='false')
+        start(os.environ['KORDEX_AGENT_BINARY'], disabled_agent_env, 'agent-old-registration', directory)
+        def old_registration_reported():
+            items = call('GET', inventory_path)['items']
+            ready = [node for node in items if not node['controlPlane'] and node['ready']]
+            return (items, ready) if len(ready) >= 2 else None
+        wait_for(old_registration_reported)
+        stop(processes[-1])
+        old_identity_state = identity_file.read_bytes()
+        old_state = json.loads(old_identity_state)
+        if old_state.get('clusterId') != cluster_id or not old_state.get('clusterUid'):
+            raise RuntimeError('original agent registration state was not durably projected')
+        connection_before_recovery = json.loads(k('-n', namespace, 'get', 'lease',
+            'kordex-hub-connection', '-o', 'json'))
+        cluster_uid = json.loads(k('get', 'namespace', 'kube-system', '-o', 'json'))['metadata']['uid']
+        connection_annotations = connection_before_recovery['metadata'].get('annotations', {})
+        if (connection_before_recovery.get('spec', {}).get('holderIdentity') != cluster_id
+                or connection_annotations.get('operations.kordex.local/cluster-uid') != cluster_uid
+                or connection_annotations.get('operations.kordex.local/fencing-generation') != '0'):
+            raise RuntimeError('original protected Lease identity is invalid')
+
+        # Cancellation consumes the pending registration evidence. The
+        # candidate used to verify cancellation is deliberately disposable;
+        # the later independently approved transfer uses a fresh registration.
+        replacement_id = str(uuid.uuid4())
+        state_generator = directory/'recovery-state-fixture.go'
+        state_generator.write_text('''package main
+import ("crypto/ed25519"; "crypto/rand"; "encoding/json"; "os")
+type state struct { ClusterID string `json:"clusterId"`; ManagedClusterID string `json:"managedClusterId"`; ClusterUID string `json:"clusterUid"`; PrivateKey []byte `json:"privateKey"`; Version int64 `json:"version"` }
+func main() { _, key, err := ed25519.GenerateKey(rand.Reader); if err != nil { panic(err) }; value := state{ClusterID:os.Args[1], ManagedClusterID:os.Args[2], ClusterUID:os.Args[3], PrivateKey:key}; data, err := json.Marshal(value); if err != nil { panic(err) }; if err = os.WriteFile(os.Args[4], data, 0600); err != nil { panic(err) } }
+''')
+        replacement_state_path = directory/'replacement-identity.json'
+        command(['go', 'run', str(state_generator), replacement_id, cluster_id, cluster_uid,
+                 str(replacement_state_path)])
+        replacement_state = replacement_state_path.read_bytes()
+        apply({'apiVersion': 'v1', 'kind': 'Secret', 'metadata': {'name': identity_secret, 'namespace': namespace},
+            'type': 'Opaque', 'data': {'state.json': base64.b64encode(replacement_state).decode('ascii')}})
+        wait_for(lambda: identity_file.read_bytes() == replacement_state)
+        replacement_env = dict(disabled_agent_env, KORDEX_CLUSTER_ID=replacement_id,
+            KORDEX_MANAGED_CLUSTER_ID=cluster_id, KORDEX_ENABLE_MAINTENANCE='false')
+        start(os.environ['KORDEX_AGENT_BINARY'], replacement_env, 'agent-replacement-disabled', directory)
+        audit_path = prefix+'/audit?search=registration_recovery.evidence_recorded&limit=100'
+        def replacement_evidence_recorded():
+            entries = call('GET', audit_path).get('items', [])
+            return next((entry for entry in entries if entry.get('resourceId') == cluster_id
+                         and entry.get('action') == 'registration_recovery.evidence_recorded'), None)
+        audit_entry = wait_for(replacement_evidence_recorded, timeout=120)
+        initial_evidence_id = audit_entry.get('metadata', {}).get('evidenceId')
+        if not initial_evidence_id:
+            raise RuntimeError('initial signed replacement evidence has no durable identity')
+        # Let the five-minute signed-evidence freshness window expire, then
+        # restart the maintenance-disabled replacement agent. Its immediate
+        # sync must preserve the old immutable proof as superseded and persist
+        # a fresh signed proof. RC13's snapshot-only unique index discarded it.
+        evidence_expires_at = time.monotonic()+305
+        refresh_notice = time.monotonic()+60
+        while time.monotonic() < evidence_expires_at:
+            if any(process.poll() is not None for process in processes):
+                raise RuntimeError('agent or control-plane exited while signed recovery evidence aged')
+            if time.monotonic() >= refresh_notice:
+                print('Waiting for the disabled-maintenance replacement evidence to pass its five-minute freshness window.', flush=True)
+                refresh_notice = time.monotonic()+60
+            time.sleep(5)
+        stop(processes[-1])
+        start(os.environ['KORDEX_AGENT_BINARY'], replacement_env,
+              'agent-replacement-disabled-restarted', directory)
+        refresh_deadline = time.monotonic()+120
+        refreshed_audit = None
+        while time.monotonic() < refresh_deadline:
+            if any(process.poll() is not None for process in processes):
+                raise RuntimeError('agent or control-plane exited while refreshing recovery evidence')
+            entries = call('GET', audit_path).get('items', [])
+            evidence_entries = [entry for entry in entries
+                if entry.get('resourceId') == cluster_id
+                and entry.get('action') == 'registration_recovery.evidence_recorded']
+            if len(evidence_entries) >= 2:
+                # evidenceId identifies the unchanged snapshot, so it remains
+                # stable across fresh signatures with different ObservedAt.
+                # The distinct audit rows, not distinct evidenceId values,
+                # prove that the immutable proof was refreshed.
+                refreshed_audit = next((entry for entry in evidence_entries
+                    if entry != audit_entry), None)
+                if refreshed_audit:
+                    break
+            time.sleep(2)
+        if not refreshed_audit:
+            raise RuntimeError('replacement agent did not persist fresh signed evidence after the five-minute expiry')
+        recovery_path = prefix+'/clusters/'+cluster_id+'/registration-recoveries'
+        recovery = call('POST', recovery_path, {'mode': 'independent-evidence'})
+        recovery_id = recovery.get('id')
+        if not recovery_id:
+            raise RuntimeError('management API did not create an independent recovery request')
+        review = call('GET', recovery_path+'/'+recovery_id)
+        evidence = review.get('evidence', {})
+        if (review.get('recovery', {}).get('state') != 'PendingApproval'
+                or evidence.get('oldClusterId') != cluster_id
+                or evidence.get('newClusterId') != replacement_id
+                or evidence.get('managedClusterId') != cluster_id
+                or evidence.get('clusterUid') != cluster_uid
+                or evidence.get('leaseResourceVersion') != connection_before_recovery['metadata']['resourceVersion']
+                or evidence.get('fencingGeneration') != 0
+                or evidence.get('activeOperationCount') != 0
+                or evidence.get('pendingAcknowledgementCount') != 0
+                or evidence.get('activeReservationCount') != 0):
+            raise RuntimeError('replacement evidence does not match the existing quiescent cluster identity')
+        if agent_can('create', 'nodemaintenances.operations.kordex.local'):
+            raise RuntimeError('maintenance-disabled replacement acquired maintenance creation permission')
+        current_connection = json.loads(k('-n', namespace, 'get', 'lease', 'kordex-hub-connection', '-o', 'json'))
+        if (current_connection.get('spec', {}).get('holderIdentity') != cluster_id
+                or current_connection['metadata'].get('annotations', {}).get('operations.kordex.local/fencing-generation') != '0'
+                or current_connection['metadata'].get('resourceVersion') != connection_before_recovery['metadata']['resourceVersion']):
+            raise RuntimeError('pending recovery changed the protected connection Lease')
+        call('POST', recovery_path+'/'+recovery_id+'/cancel')
+        shutdown_context.clear()
+        shutdown_context.update({'phase': 'restored-old-registration-stop-after-cancel',
+            'permanentClusterId': cluster_id, 'oldRegistrationId': cluster_id,
+            'replacementRegistrationId': replacement_id, 'recoveryId': recovery_id,
+            'recoveryPath': recovery_path})
+        stop(processes[-1])
+        apply({'apiVersion': 'v1', 'kind': 'Secret', 'metadata': {'name': identity_secret, 'namespace': namespace},
+            'type': 'Opaque', 'data': {'state.json': base64.b64encode(old_identity_state).decode('ascii')}})
+        wait_for(lambda: identity_file.read_bytes() == old_identity_state)
+        old_restart_env = dict(disabled_agent_env, KORDEX_CLUSTER_ID=cluster_id,
+            KORDEX_MANAGED_CLUSTER_ID=cluster_id, KORDEX_ENABLE_MAINTENANCE='false')
+        start(os.environ['KORDEX_AGENT_BINARY'], old_restart_env, 'agent-old-registration-restored', directory)
+        wait_for(old_registration_reported)
+        stop(processes[-1])
+
+        active_registration_id = cluster_id
+        agent_runtime_env = agent_env
+        if os.environ.get('KORDEX_SMOKE_REQUIRE_AUTHORIZED_RECOVERY') == 'true':
+            # Exercise the production OIDC verifier, not bootstrap-token actor
+            # impersonation. The local test issuer signs distinct subjects; the
+            # control-plane still performs discovery, TLS, JWKS and JWT checks.
+            database_url = urllib.parse.urlsplit(env['DATABASE_URL'])
+            database_query = urllib.parse.parse_qs(database_url.query)
+            if database_query.get('sslmode') != ['verify-full'] or not database_query.get('sslrootcert'):
+                raise RuntimeError('authorized recovery smoke requires PostgreSQL sslmode=verify-full with sslrootcert')
+            operator_subject, approver_subject = str(uuid.uuid4()), str(uuid.uuid4())
+            # The legacy loopback bootstrap bearer is an API bootstrap
+            # principal, not an organization membership. Grant it an explicit
+            # disposable organization administrator role through the supported
+            # membership API before calling the administrator-only key pinning
+            # endpoint. Recovery authorization below uses only OIDC subjects.
+            call('PUT', prefix+'/memberships', {'subject': 'bootstrap-admin', 'role': 'administrator'})
+            call('PUT', prefix+'/memberships', {'subject': operator_subject, 'role': 'operator'})
+            call('PUT', prefix+'/memberships', {'subject': approver_subject, 'role': 'approver'})
+            recovery_public_key = command(['openssl', 'pkey', '-in', str(recovery_signer_key), '-pubout'])
+            call('PUT', prefix+'/clusters/'+cluster_id+'/registration-recovery-operator-key',
+                 {'publicKeyPem': recovery_public_key})
+            issuer, issuer_ca, issuer_tls = tls_test_issuer(directory)
+            stop(control_process)
+            oidc_env = dict(env, KORDEX_LOCAL_DEVELOPMENT='false', KORDEX_OIDC_ISSUER=issuer,
+                KORDEX_OIDC_AUDIENCE='kordex-api', KORDEX_OIDC_TOKEN_MODE='id_token',
+                KORDEX_ADMIN_TOKEN='', SSL_CERT_FILE=str(issuer_ca))
+            control_process = start(os.environ['KORDEX_BINARY'], oidc_env, 'control-oidc', directory)
+            wait_for(lambda: call('GET', '/readyz'))
+            operator_token = issue_oidc_token(issuer, issuer_ca, operator_subject)
+            approver_token = issue_oidc_token(issuer, issuer_ca, approver_subject)
+            api_bearer = operator_token
+
+            # A pending candidate's proof is consumed when its request is
+            # cancelled. Never replay that registration ID. Create the target
+            # replacement identity only after cancellation, then collect its
+            # first signed proof against the unchanged Lease and fencing state.
+            replacement_id = 'b597ba54-6730-4ca4-add3-5ab7374fb1ed'
+            replacement_state_path = directory/'replacement-authorized-identity.json'
+            command(['go', 'run', str(state_generator), replacement_id, cluster_id, cluster_uid,
+                     str(replacement_state_path)])
+            replacement_state = replacement_state_path.read_bytes()
+            replacement_env = dict(disabled_agent_env, KORDEX_CLUSTER_ID=replacement_id,
+                KORDEX_MANAGED_CLUSTER_ID=cluster_id, KORDEX_ENABLE_MAINTENANCE='false')
+            apply({'apiVersion': 'v1', 'kind': 'Secret', 'metadata': {'name': identity_secret, 'namespace': namespace},
+                'type': 'Opaque', 'data': {'state.json': base64.b64encode(replacement_state).decode('ascii')}})
+            wait_for(lambda: identity_file.read_bytes() == replacement_state)
+            prior_evidence_rows = len([entry for entry in call_as(operator_token, 'GET', audit_path).get('items', [])
+                if entry.get('resourceId') == cluster_id and entry.get('action') == 'registration_recovery.evidence_recorded'])
+            active_agent = start(os.environ['KORDEX_AGENT_BINARY'], replacement_env,
+                                 'agent-replacement-for-authorized-recovery', directory)
+            def authorized_candidate_evidence_recorded():
+                entries = call_as(operator_token, 'GET', audit_path).get('items', [])
+                rows = [entry for entry in entries if entry.get('resourceId') == cluster_id
+                    and entry.get('action') == 'registration_recovery.evidence_recorded']
+                return rows if len(rows) > prior_evidence_rows else None
+            wait_for(authorized_candidate_evidence_recorded, timeout=120)
+
+            def expired_connection_lease():
+                lease = json.loads(k('-n', namespace, 'get', 'lease', 'kordex-hub-connection', '-o', 'json'))
+                renewed = lease.get('spec', {}).get('renewTime')
+                duration = lease.get('spec', {}).get('leaseDurationSeconds')
+                if not renewed or not duration:
+                    return None
+                renewed_at = datetime.datetime.fromisoformat(renewed.replace('Z', '+00:00'))
+                return lease if datetime.datetime.now(datetime.timezone.utc) > renewed_at + datetime.timedelta(seconds=duration) else None
+            connection_before_transfer = wait_for(expired_connection_lease, timeout=180)
+            current_connection = json.loads(k('-n', namespace, 'get', 'lease',
+                'kordex-hub-connection', '-o', 'json'))
+            if current_connection['metadata']['resourceVersion'] != connection_before_transfer['metadata']['resourceVersion']:
+                raise RuntimeError('connection Lease changed after the expiry observation')
+            transfer_path = prefix+'/clusters/'+cluster_id+'/registration-recoveries'
+            transfer = call_as(operator_token, 'POST', transfer_path, {'mode': 'independent-evidence'})
+            transfer_id = transfer.get('id')
+            if not transfer_id:
+                raise RuntimeError('OIDC operator could not create the authorized recovery request')
+            transfer_detail = transfer_path+'/'+transfer_id
+            waiting = call_as(operator_token, 'GET', transfer_detail)
+            if waiting.get('recovery', {}).get('state') != 'PendingApproval':
+                raise RuntimeError('authorized replacement recovery did not enter PendingApproval')
+            approved = call_as(approver_token, 'POST', transfer_detail+'/approve', {})
+            if (approved.get('recovery', {}).get('state') != 'Authorized'
+                    or approved.get('recovery', {}).get('initiatedBy') == approved.get('recovery', {}).get('approvedBy')):
+                raise RuntimeError('two distinct OIDC subjects did not authorize replacement recovery')
+
+            def transferred_lease_and_receipt():
+                lease = json.loads(k('-n', namespace, 'get', 'lease', 'kordex-hub-connection', '-o', 'json'))
+                meta = lease.get('metadata', {})
+                annotations = meta.get('annotations', {})
+                if (lease.get('spec', {}).get('holderIdentity') != replacement_id
+                        or annotations.get('operations.kordex.local/registration-recovery-id') != transfer_id
+                        or annotations.get('operations.kordex.local/fencing-generation') != '1'
+                        or meta.get('resourceVersion') == current_connection['metadata'].get('resourceVersion')):
+                    return None
+                obj = json.loads(k('-n', namespace, 'get', 'registrationrecovery', 'recovery-'+transfer_id, '-o', 'json'))
+                status = obj.get('status', {})
+                return (lease, status) if status.get('phase') == 'Applied' and status.get('transferReceipt') else None
+            transferred_lease, transfer_status = wait_for(transferred_lease_and_receipt, timeout=180)
+            print('Operator CAS and signed transfer receipt observed; restarting replacement agent before database completion.', flush=True)
+            # Exercise recovery after the local Lease transfer but before the
+            # replacement acknowledges completion to the hub. This is a normal
+            # supported restart using the persisted identity Secret.
+            stop(active_agent)
+            active_agent = start(os.environ['KORDEX_AGENT_BINARY'], replacement_env,
+                                 'agent-replacement-after-transfer-restart', directory)
+            wait_for(lambda: (value if (value := call_as(operator_token, 'GET', transfer_detail))
+                .get('recovery', {}).get('state') == 'Applied' else None), timeout=120)
+            state_after_transfer = wait_for(lambda: (value if (value := json.loads(identity_file.read_text()))
+                .get('clusterId') == replacement_id and value.get('managedClusterId') == cluster_id else None), timeout=60)
+            active_registration_id = replacement_id
+            old_state = state_after_transfer
+            stop(active_agent)
+            # The permanent cluster identity row is atomically rebound to the
+            # replacement registration. The retired ID remains in immutable
+            # recovery evidence, not as a second agent_identities row.
+            query = ("SELECT 'active:'||registration_id::text FROM agent_identities "
+                     "WHERE cluster_id='"+cluster_id+"'::uuid UNION ALL "
+                     "SELECT 'applied:'||e.old_registration_id::text||':'||e.new_registration_id::text "
+                     "FROM registration_recovery_evidence e JOIN registration_recoveries r "
+                     "ON r.evidence_id=e.id WHERE e.managed_cluster_id='"+cluster_id+"'::uuid "
+                     "AND e.new_registration_id='"+replacement_id+"'::uuid AND r.state='Applied'")
+            identity_rows = postgres_query(env['DATABASE_URL'], query)
+            if (identity_rows.count('active:'+replacement_id) != 1
+                    or 'active:'+cluster_id in identity_rows
+                    or 'applied:'+cluster_id+':'+replacement_id not in identity_rows):
+                raise RuntimeError('database does not show replacement as sole active registration with retired identity preserved in recovery evidence')
+            if agent_can('create', 'nodemaintenances.operations.kordex.local'):
+                raise RuntimeError('maintenance-disabled replacement gained execution permission during recovery')
+            agent_runtime_env = dict(agent_env, KORDEX_CLUSTER_ID=replacement_id,
+                KORDEX_MANAGED_CLUSTER_ID=cluster_id, KORDEX_ENABLE_MAINTENANCE='false')
+            print('Authorized Kubernetes recovery passed: two distinct OIDC subjects, operator-signed Lease CAS receipt, fencing generation 1, database completion, replacement active, and old registration absent from active authority.', flush=True)
+        chart('kordex-agent', 'templates/rbac.yaml', cluster_id,
+              ['controlPlaneURL=https://hub.example', 'enrollmentSecretName=enrollment',
+               'maintenance.enabled=true'])
+        print('Registration recovery smoke passed: maintenance-disabled Helm RBAC, signed replacement evidence, preserved permanent identity and Lease, pending approval, and safe return to the old registration after cancellation.')
+
         # Capture the operator-initialized holder. The real agent process below
         # uses this ServiceAccount token and its normal client-go Update path
         # to prove that same-holder renewal passes API-server admission.
@@ -416,7 +926,8 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         if forged_operator.returncode == 0 or 'impersonat' not in forged_operator.stdout.lower():
             raise RuntimeError('agent credentials unexpectedly impersonated the operator ServiceAccount')
 
-        start(os.environ['KORDEX_AGENT_BINARY'], agent_env, 'agent', directory)
+        agent_runtime_env = dict(agent_runtime_env, KORDEX_ENABLE_MAINTENANCE='true')
+        start(os.environ['KORDEX_AGENT_BINARY'], agent_runtime_env, 'agent', directory)
         inventory_path = prefix+'/clusters/'+cluster_id+'/nodes'
         def ready_workers():
             items = call('GET', inventory_path)['items']
@@ -446,7 +957,7 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         def agent_renewed_connection_lease():
             current = json.loads(k('-n', namespace, 'get', 'lease', 'kordex-hub-connection', '-o', 'json'))
             spec = current.get('spec', {})
-            if spec.get('holderIdentity') != cluster_id or not spec.get('renewTime'):
+            if not lease_holder_matches_registration(current, active_registration_id) or not spec.get('renewTime'):
                 return None
             renewal = datetime.datetime.fromisoformat(spec['renewTime'].replace('Z', '+00:00'))
             return current if renewal > before_renewal else None
@@ -483,6 +994,7 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         wait_for(policy_admission_ready)
 
         operations_path = prefix+'/clusters/'+cluster_id+'/operations'
+
 
         labels = {'app': namespace}
         apply({'apiVersion': 'apps/v1', 'kind': 'Deployment', 'metadata': {'name': 'web', 'namespace': workloads},
@@ -548,20 +1060,67 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         campaign_workers = [worker for worker in workers if worker['name'] not in management_nodes]
         if not campaign_workers:
             raise RuntimeError('campaign fixture has no worker outside management workload placement')
+        campaign_node_names = {worker['name'] for worker in campaign_workers}
+        campaign_label_key = 'operations.kordex.local/qualification-scope'
+        campaign_label_value = uuid.uuid4().hex[:12]
         for worker in campaign_workers:
-            k('label', 'node', worker['name'], 'operations.kordex.local/maintenance=stateless', '--overwrite')
-        wait_for(lambda: len([n for n in call('GET', inventory_path)['items']
-                  if n.get('labels', {}).get('operations.kordex.local/maintenance')=='stateless']) == len(campaign_workers))
+            k('label', 'node', worker['name'], campaign_label_key+'=observe-'+campaign_label_value, '--overwrite')
+        def wait_for_inventory_label(value):
+            def observed_inventory():
+                observed_at = datetime.datetime.now(datetime.timezone.utc)
+                items = call('GET', inventory_path)['items']
+                if not inventory_label_matches_nodes(items, campaign_node_names, campaign_label_key, value):
+                    return None
+                kube_nodes = json.loads(k('get', 'nodes', '-o', 'json'))['items']
+                kube_by_name = {node['metadata']['name']: node for node in kube_nodes}
+                lease = json.loads(k('-n', namespace, 'get', 'lease', 'kordex-hub-connection', '-o', 'json'))
+                lease_metadata = lease.get('metadata', {})
+                annotations = lease_metadata.get('annotations', {})
+                trace = {
+                    'clusterId': cluster_id,
+                    'registrationId': active_registration_id,
+                    'agentKeyId': old_state.get('keyId'),
+                    'kubernetesClusterUid': cluster_uid,
+                    'observedAt': observed_at.isoformat(),
+                    'inventoryGeneration': 'persisted in database snapshot; not exposed by node API',
+                    'labelKey': campaign_label_key,
+                    'labelValue': value,
+                    'lease': {
+                        'holderIdentity': lease.get('spec', {}).get('holderIdentity'),
+                        'resourceVersion': lease_metadata.get('resourceVersion'),
+                        'fencingGeneration': annotations.get('operations.kordex.local/fencing-generation'),
+                    },
+                    'nodes': [{
+                        'name': name,
+                        'uid': next(node['uid'] for node in items if node['name'] == name),
+                        'kubernetesResourceVersion': kube_by_name[name]['metadata'].get('resourceVersion'),
+                        'kubernetesLabels': kube_by_name[name]['metadata'].get('labels', {}),
+                        'managementApiLabels': next(node.get('labels', {}) for node in items if node['name'] == name),
+                    } for name in sorted(campaign_node_names)],
+                }
+                print('Node inventory propagation evidence: '+json.dumps(trace, sort_keys=True), flush=True)
+                return items
+            return wait_for(observed_inventory)
+
+        wait_for_inventory_label('observe-'+campaign_label_value)
+        for worker in campaign_workers:
+            k('label', 'node', worker['name'], campaign_label_key+'=campaign-'+campaign_label_value, '--overwrite')
+        wait_for_inventory_label('campaign-'+campaign_label_value)
         now = datetime.datetime.now(datetime.timezone.utc)
         campaign_spec = {'name': 'kind-validate-campaign', 'action': 'ValidateOnly',
             'approvalMode': 'None', 'selection': {'clusterIds': [cluster_id],
-                 'nodeSelector': 'operations.kordex.local/maintenance=stateless'},
+                 'nodeSelector': campaign_label_key+'=campaign-'+campaign_label_value},
             'policies': [{'clusterId': cluster_id, 'policy': request['policy']}],
             'windows': [{'start': (now-datetime.timedelta(minutes=1)).isoformat(),
                          'end': (now+datetime.timedelta(hours=1)).isoformat(), 'timeZone': 'UTC'}]}
         campaigns_path = prefix+'/campaigns'
         campaign = call('POST', campaigns_path, {'id': str(uuid.uuid4()), 'spec': campaign_spec})
         campaign_path = campaigns_path+'/'+campaign['id']
+        validate_lease_before = json.loads(k('-n', namespace, 'get', 'lease',
+            'kordex-hub-connection', '-o', 'json'))
+        validate_node_state_before = {node['metadata']['name']: (node['metadata']['uid'],
+            node.get('spec', {}).get('unschedulable', False))
+            for node in json.loads(k('get', 'nodes', '-o', 'json'))['items']}
         campaign = call('POST', campaign_path+'/start', {'revision': campaign['revision']})
         campaign = call('POST', campaign_path+'/pause', {'revision': campaign['revision']})
         scheduler_env = dict(env, KORDEX_SCHEDULER_HEALTH_ADDR=local_listener_address(),
@@ -578,6 +1137,19 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         stop(scheduler)  # Remaining replica must complete the persisted campaign.
         finished_campaign = wait_for(lambda: (c if (c := call('GET', campaign_path))['phase']=='Succeeded' else None))
         assert finished_campaign['progress']['succeeded']==len(campaign_workers), finished_campaign
+        validate_targets = call('GET', campaign_path+'/targets')['items']
+        if len(validate_targets) != len(campaign_workers) or any(target.get('state') != 'Succeeded' for target in validate_targets):
+            raise RuntimeError('signed ValidateOnly campaign did not validate each selected node successfully')
+        validate_lease_after = json.loads(k('-n', namespace, 'get', 'lease',
+            'kordex-hub-connection', '-o', 'json'))
+        validate_node_state_after = {node['metadata']['name']: (node['metadata']['uid'],
+            node.get('spec', {}).get('unschedulable', False))
+            for node in json.loads(k('get', 'nodes', '-o', 'json'))['items']}
+        if (validate_lease_after.get('spec', {}).get('holderIdentity') != validate_lease_before.get('spec', {}).get('holderIdentity')
+                or validate_lease_after.get('metadata', {}).get('annotations', {}).get('operations.kordex.local/fencing-generation')
+                    != validate_lease_before.get('metadata', {}).get('annotations', {}).get('operations.kordex.local/fencing-generation')
+                or validate_node_state_after != validate_node_state_before):
+            raise RuntimeError('signed ValidateOnly mutated the connection Lease or Kubernetes node schedulability')
         if len(campaign_workers) >= 3:
             assert any(e['kind']=='stage_advanced' for e in call('GET', campaign_path+'/events')['items'])
         stop_operator()
@@ -606,6 +1178,12 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         assert cancelled_operation['phase']=='Cancelled'
         assert all(not json.loads(k('get', 'node', n['name'], '-o', 'json'))['spec'].get('unschedulable', False) for n in workers)
         print('Campaign smoke passed: target execution, pause/resume, two schedulers, worker shutdown, signed withdrawal, operator Pod restart, verified cancellation.')
+        for worker in campaign_workers:
+            k('label', 'node', worker['name'], campaign_label_key+'-', '--overwrite')
+        def wait_for_inventory_marker_removal():
+            items = call('GET', inventory_path)['items']
+            return items if inventory_label_absent(items, campaign_label_key) else None
+        wait_for(wait_for_inventory_marker_removal)
         original_cr = json.loads(k('-n', namespace, 'get', 'nodemaintenance', name, '-o', 'json'))
         wait_for(lambda: not json.loads(k('-n', namespace, 'get', 'nodemaintenance', name, '-o', 'json'))['metadata'].get('finalizers'))
         k('-n', namespace, 'delete', 'nodemaintenance', name, '--wait=true')
@@ -632,6 +1210,18 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         apply(management_pod)
         wait_for(lambda: (pod if (pod := json.loads(k('-n', namespace, 'get', 'pod',
             'management-protection-probe', '-o', 'json'))).get('status', {}).get('phase') == 'Running' else None))
+        protected_workloads_path = prefix+'/clusters/'+cluster_id+'/workloads/pods'
+        def management_probe_in_fresh_inventory():
+            # The workload API defaults to active-issue pods; this healthy
+            # probe has no active issues and must be included explicitly.
+            snapshot = call('GET', protected_workloads_path+'?namespace='+urllib.parse.quote(namespace)
+                            +'&issueState=All')
+            probe = next((pod for pod in snapshot.get('items', [])
+                if pod.get('namespace') == namespace and pod.get('name') == 'management-protection-probe'
+                and pod.get('nodeName') == management_target['name'] and pod.get('phase') == 'Running'
+                and not pod.get('deletionAt')), None)
+            return snapshot if snapshot.get('fresh') is True and snapshot.get('complete') is True and probe else None
+        wait_for(management_probe_in_fresh_inventory)
         management_request = {'operationId': str(uuid.uuid4()), 'nodeName': management_target['name'],
                               'nodeUid': management_target['uid'], 'action': 'DrainAndVerify',
                               'policy': {'name': policy['metadata']['name'], 'uid': policy['metadata']['uid'],
@@ -659,6 +1249,9 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         if projection_thread is not None:
             projection_thread.join(timeout=2)
         for process in list(reversed(processes)):
-            stop(process)
+            if process.poll() is None:
+                stop(process)
+            else:
+                processes.remove(process)
         for log in logs:
             log.close()

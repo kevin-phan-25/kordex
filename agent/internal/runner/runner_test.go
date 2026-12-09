@@ -243,6 +243,59 @@ func TestReplacementRegistrationRecoveryRunsWithMaintenanceDisabled(t *testing.T
 	}
 }
 
+func TestReplacementRegistrationResumesPermanentClusterSnapshotVersion(t *testing.T) {
+	const registrationID = "b597ba54-6730-4ca4-add3-5ab7374fb1ed"
+	const managedClusterID = "a9fa8677-6480-4581-8cde-949b6577eb5c"
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reportedVersion int64
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if !protocol.Verify(r, public, body, time.Now()) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/v1/agent/identity":
+			_ = json.NewEncoder(w).Encode(protocol.Identity{ClusterID: registrationID, RegistrationID: registrationID,
+				ManagedClusterID: managedClusterID, SnapshotVersion: 42, KeyID: protocol.KeyID(public),
+				ExpiresAt: time.Now().Add(24 * time.Hour)})
+		case "/v1/agent/report":
+			var report protocol.Report
+			if err := json.Unmarshal(body, &report); err != nil {
+				t.Error(err)
+			}
+			reportedVersion = report.Version
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	remote, err := client.New(server.URL, registrationID, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote.HTTP = server.Client()
+	durable := state.FileStore{Path: filepath.Join(t.TempDir(), "identity.json")}
+	initial := state.State{ClusterID: registrationID, ManagedClusterID: managedClusterID,
+		ClusterUID: "kube-system-uid", PrivateKey: private, Version: 1}
+	if err = durable.Save(context.Background(), &initial); err != nil {
+		t.Fatal(err)
+	}
+	worker := Runner{Client: remote, Store: durable, Collector: collector{},
+		Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))}
+	if err = worker.Step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := durable.Load(context.Background())
+	if err != nil || reportedVersion != 43 || saved.Version != 43 {
+		t.Fatalf("replacement report did not resume above permanent snapshot version: report=%d saved=%d err=%v", reportedVersion, saved.Version, err)
+	}
+}
+
 func TestLostEnrollmentResponseRecoversPersistedKey(t *testing.T) {
 	var public ed25519.PublicKey
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

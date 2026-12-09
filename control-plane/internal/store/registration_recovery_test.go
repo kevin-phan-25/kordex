@@ -47,20 +47,21 @@ func TestRegistrationRecoveryRequiresIndependentApprovalAndCommitsFencingGenerat
 	if !runtimeRoleExists {
 		t.Fatal("restricted runtime role fixture was not provisioned before migrations")
 	}
-	var evidenceRead, evidenceInsert, evidenceConsumed, evidenceRewrite, evidenceDelete bool
+	var evidenceRead, evidenceInsert, evidenceConsumed, evidenceSupersede, evidenceRewrite, evidenceDelete bool
 	var recoveryWrite, recoveryReceiptWrite, recoveryDelete, identityBindingWrite, identityDelete bool
 	if err = db.Pool.QueryRow(ctx, `SELECT
 has_table_privilege('kordex_runtime','registration_recovery_evidence','SELECT'),
 has_table_privilege('kordex_runtime','registration_recovery_evidence','INSERT'),
 has_column_privilege('kordex_runtime','registration_recovery_evidence','consumed_at','UPDATE'),
+has_column_privilege('kordex_runtime','registration_recovery_evidence','superseded_at','UPDATE'),
 has_column_privilege('kordex_runtime','registration_recovery_evidence','evidence','UPDATE'),
 has_table_privilege('kordex_runtime','registration_recovery_evidence','DELETE'),
 has_column_privilege('kordex_runtime','registration_recoveries','state','UPDATE'),
 has_column_privilege('kordex_runtime','registration_recoveries','cancellation_receipt','UPDATE'),
 has_table_privilege('kordex_runtime','registration_recoveries','DELETE'),
 has_column_privilege('kordex_runtime','agent_identities','registration_id','UPDATE'),
-	has_table_privilege('kordex_runtime','agent_identities','DELETE')`).Scan(&evidenceRead, &evidenceInsert, &evidenceConsumed, &evidenceRewrite, &evidenceDelete, &recoveryWrite, &recoveryReceiptWrite, &recoveryDelete, &identityBindingWrite, &identityDelete); err != nil || !evidenceRead || !evidenceInsert || !evidenceConsumed || evidenceRewrite || evidenceDelete || !recoveryWrite || !recoveryReceiptWrite || recoveryDelete || !identityBindingWrite || identityDelete {
-		t.Fatalf("runtime role recovery grants are too broad or incomplete: evidence read=%t insert=%t consume=%t rewrite=%t delete=%t recovery update=%t receipt update=%t delete=%t identity update=%t delete=%t err=%v", evidenceRead, evidenceInsert, evidenceConsumed, evidenceRewrite, evidenceDelete, recoveryWrite, recoveryReceiptWrite, recoveryDelete, identityBindingWrite, identityDelete, err)
+	has_table_privilege('kordex_runtime','agent_identities','DELETE')`).Scan(&evidenceRead, &evidenceInsert, &evidenceConsumed, &evidenceSupersede, &evidenceRewrite, &evidenceDelete, &recoveryWrite, &recoveryReceiptWrite, &recoveryDelete, &identityBindingWrite, &identityDelete); err != nil || !evidenceRead || !evidenceInsert || !evidenceConsumed || !evidenceSupersede || evidenceRewrite || evidenceDelete || !recoveryWrite || !recoveryReceiptWrite || recoveryDelete || !identityBindingWrite || identityDelete {
+		t.Fatalf("runtime role recovery grants are too broad or incomplete: evidence read=%t insert=%t consume=%t supersede=%t rewrite=%t delete=%t recovery update=%t receipt update=%t delete=%t identity update=%t delete=%t err=%v", evidenceRead, evidenceInsert, evidenceConsumed, evidenceSupersede, evidenceRewrite, evidenceDelete, recoveryWrite, recoveryReceiptWrite, recoveryDelete, identityBindingWrite, identityDelete, err)
 	}
 	verifyRuntimeRecoveryPrivileges(t, ctx, db)
 	request := store.NewID()
@@ -176,6 +177,34 @@ has_column_privilege('kordex_runtime','agent_identities','registration_id','UPDA
 	if evidenceCount != 1 {
 		t.Fatalf("duplicate recovery evidence created %d live records; want one", evidenceCount)
 	}
+	var staleEvidenceID string
+	if err = db.Pool.QueryRow(ctx, `SELECT id::text FROM registration_recovery_evidence WHERE cluster_id=$1 AND consumed_at IS NULL AND superseded_at IS NULL`, cluster.ID).Scan(&staleEvidenceID); err != nil {
+		t.Fatal(err)
+	}
+	// Reproduce the RC13 failure: the first immutable proof ages beyond the
+	// five-minute authorization window, and a retry with the same Lease and
+	// operation snapshot must replace it without rewriting signed evidence.
+	recoveryNow := evidence.ObservedAt.Add(6 * time.Minute)
+	db.Clock = func() time.Time { return recoveryNow }
+	if _, err = db.InitiateRegistrationRecovery(ctx, org.ID, cluster.ID, "oidc:stale-evidence-probe", protocol.RecoveryModeIndependent, store.NewID()); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("expired registration evidence was not rejected before refresh: %v", err)
+	}
+	evidence.ObservedAt = recoveryNow
+	evidence, err = protocol.SignRegistrationRecoveryNewIdentity(evidence, replacementPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.RecordRegistrationRecoveryEvidence(ctx, evidence); err != nil {
+		t.Fatalf("fresh signed evidence for unchanged recovery snapshot was rejected: %v", err)
+	}
+	var evidenceTotal, activeEvidence, supersededEvidence int
+	if err = db.Pool.QueryRow(ctx, `SELECT count(*),count(*) FILTER (WHERE superseded_at IS NULL AND consumed_at IS NULL),count(*) FILTER (WHERE superseded_at IS NOT NULL) FROM registration_recovery_evidence WHERE cluster_id=$1`, cluster.ID).Scan(&evidenceTotal, &activeEvidence, &supersededEvidence); err != nil || evidenceTotal != 2 || activeEvidence != 1 || supersededEvidence != 1 {
+		t.Fatalf("fresh evidence did not supersede the stale immutable proof: total=%d active=%d superseded=%d err=%v", evidenceTotal, activeEvidence, supersededEvidence, err)
+	}
+	var storedSupersededAt time.Time
+	if err = db.Pool.QueryRow(ctx, `SELECT superseded_at FROM registration_recovery_evidence WHERE id=$1`, staleEvidenceID).Scan(&storedSupersededAt); err != nil || storedSupersededAt.IsZero() {
+		t.Fatalf("stale proof lifecycle marker was not persisted: superseded_at=%v err=%v", storedSupersededAt, err)
+	}
 	initiators := []string{"oidc:first", "oidc:second"}
 	var wg sync.WaitGroup
 	results := make(chan error, len(initiators))
@@ -244,7 +273,7 @@ has_column_privilege('kordex_runtime','agent_identities','registration_id','UPDA
 	if approvalWinners != 1 {
 		t.Fatalf("simultaneous independent approvals succeeded %d times; want one", approvalWinners)
 	}
-	verified, err := protocol.VerifyRegistrationRecovery(signed, map[string]ed25519.PublicKey{protocol.KeyID(hubPublic): hubPublic}, time.Now().UTC())
+	verified, err := protocol.VerifyRegistrationRecovery(signed, map[string]ed25519.PublicKey{protocol.KeyID(hubPublic): hubPublic}, recoveryNow)
 	if err != nil || verified.Initiator != initiator || verified.Approver != winningApprover || verified.NewFencingGeneration != 1 {
 		t.Fatalf("signed recovery authorization invalid: authorization=%+v err=%v", verified, err)
 	}
@@ -260,7 +289,7 @@ has_column_privilege('kordex_runtime','agent_identities','registration_id','UPDA
 		OldRegistrationID: evidence.OldClusterID, NewRegistrationID: evidence.NewClusterID, NewIdentityKeyID: evidence.NewIdentityKeyID,
 		ClusterUID: evidence.ClusterUID, ExpectedLeaseResourceVersion: evidence.LeaseResourceVersion, LeaseResourceVersion: completion.LeaseResourceVersion,
 		ExpectedFencingGeneration: evidence.FencingGeneration, FencingGeneration: completion.FencingGeneration, OperationDigest: evidence.OperationDigest,
-		TransferredAt: time.Now().UTC()}
+		TransferredAt: recoveryNow}
 	forged, err := protocol.SignRegistrationRecoveryTransfer(transfer, replacementPrivate)
 	if err != nil {
 		t.Fatal(err)
@@ -316,9 +345,9 @@ has_column_privilege('kordex_runtime','agent_identities','registration_id','UPDA
 	if generation != 1 || state != "Applied" {
 		t.Fatalf("recovery completion left generation=%d state=%q", generation, state)
 	}
-	verifyRuntimeRecoveryStateGuards(t, ctx, db, org.ID, permanentClusterID, recoveryID, cluster.ID)
+	verifyRuntimeRecoveryStateGuards(t, ctx, db, org.ID, permanentClusterID, recoveryID, cluster.ID, staleEvidenceID)
 	var recoveryAuditEvents int
-	if err = db.Pool.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE organization_id=$1 AND resource_id=$2 AND action LIKE 'registration_recovery.%'`, org.ID, cluster.ID).Scan(&recoveryAuditEvents); err != nil || recoveryAuditEvents != 4 {
+	if err = db.Pool.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE organization_id=$1 AND resource_id=$2 AND action LIKE 'registration_recovery.%'`, org.ID, cluster.ID).Scan(&recoveryAuditEvents); err != nil || recoveryAuditEvents != 5 {
 		t.Fatalf("recovery decisions were not recorded exactly once in audit history: events=%d err=%v", recoveryAuditEvents, err)
 	}
 	var clusterCount int
@@ -326,6 +355,7 @@ has_column_privilege('kordex_runtime','agent_identities','registration_id','UPDA
 	if err = db.Pool.QueryRow(ctx, `SELECT count(*),min(cluster_uid) FROM clusters WHERE id=$1`, permanentClusterID).Scan(&clusterCount, &stableUID); err != nil || clusterCount != 1 || stableUID != "cluster-uid" {
 		t.Fatalf("recovery changed or duplicated the permanent cluster record: count=%d uid=%q err=%v", clusterCount, stableUID, err)
 	}
+	db.Clock = nil
 	// Exercise a safely abandoned, already-authorized transfer. The injected
 	// store clock advances beyond the signed authorization so this integration
 	// test can verify the database state machine without sleeping for its TTL.
@@ -379,6 +409,17 @@ has_column_privilege('kordex_runtime','agent_identities','registration_id','UPDA
 	db.Clock = nil
 	if _, err = db.AgentIdentity(ctx, cancellationEvidence.NewClusterID); !errors.Is(err, store.ErrUnauthorized) {
 		t.Fatalf("cancelled replacement identity acquired execution authority: %v", err)
+	}
+	// A cancelled candidate is permanently single-use. A later request must
+	// create a fresh registration identity instead of replaying the retired ID.
+	replayedCancellationEvidence := cancellationEvidence
+	replayedCancellationEvidence.ObservedAt = time.Now().UTC()
+	replayedCancellationEvidence, err = protocol.SignRegistrationRecoveryNewIdentity(replayedCancellationEvidence, cancellationPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.RecordRegistrationRecoveryEvidence(ctx, replayedCancellationEvidence); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("cancelled replacement registration was reusable for new recovery evidence: %v", err)
 	}
 	// Two distinct candidate IDs contend on the same permanent cluster. Evidence
 	// may be recorded for both, but the cluster row and one-pending constraint
@@ -513,6 +554,7 @@ func verifyRuntimeRecoveryPrivileges(t *testing.T, ctx context.Context, db *stor
 		want bool
 	}{
 		{name: "evidence consumption marker remains writable", sql: `UPDATE registration_recovery_evidence SET consumed_at=now() WHERE false`, want: true},
+		{name: "evidence supersession marker remains writable", sql: `UPDATE registration_recovery_evidence SET superseded_at=now() WHERE false`, want: true},
 		{name: "operator cancellation receipt remains writable", sql: `UPDATE registration_recoveries SET cancellation_receipt='{}'::jsonb WHERE false`, want: true},
 		{name: "evidence payload rewrite denied", sql: `UPDATE registration_recovery_evidence SET evidence='{}'::jsonb WHERE false`},
 		{name: "evidence deletion denied", sql: `DELETE FROM registration_recovery_evidence WHERE false`},
@@ -541,7 +583,7 @@ func verifyRuntimeRecoveryPrivileges(t *testing.T, ctx context.Context, db *stor
 	}
 }
 
-func verifyRuntimeRecoveryStateGuards(t *testing.T, ctx context.Context, db *store.Store, org, cluster, recovery, retiredRegistration string) {
+func verifyRuntimeRecoveryStateGuards(t *testing.T, ctx context.Context, db *store.Store, org, cluster, recovery, retiredRegistration, staleEvidence string) {
 	t.Helper()
 	checks := []struct {
 		name string
@@ -552,6 +594,7 @@ func verifyRuntimeRecoveryStateGuards(t *testing.T, ctx context.Context, db *sto
 		{name: "approver substitution", sql: `UPDATE registration_recoveries SET approved_by='attacker' WHERE id=$1`, args: []any{recovery}},
 		{name: "retired registration reactivation", sql: `UPDATE agent_identities SET registration_id=$2 WHERE cluster_id=$1`, args: []any{cluster, retiredRegistration}},
 		{name: "fencing generation manipulation", sql: `UPDATE clusters SET fencing_generation=fencing_generation+1 WHERE id=$1`, args: []any{cluster}},
+		{name: "stale evidence cannot be reactivated", sql: `UPDATE registration_recovery_evidence SET superseded_at=NULL WHERE id=$1`, args: []any{staleEvidence}},
 		{name: "audit deletion", sql: `DELETE FROM audit_events WHERE organization_id=$1`, args: []any{org}},
 	}
 	for _, check := range checks {

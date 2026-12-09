@@ -119,6 +119,21 @@ func (s *Store) RecordRegistrationRecoveryEvidence(ctx context.Context, evidence
 	if reused {
 		return ErrConflict
 	}
+	// A recovery proof is immutable, including its observation time. Once an
+	// unconsumed proof is stale, retain it for audit but mark it superseded so
+	// the replacement can submit a freshly signed snapshot for the same lease
+	// and operation state. Never supersede evidence already bound to an active
+	// two-person decision.
+	if _, err = tx.Exec(ctx, `UPDATE registration_recovery_evidence e
+SET superseded_at=$3
+WHERE e.cluster_id=$1 AND e.new_registration_id=$2 AND e.consumed_at IS NULL
+  AND e.superseded_at IS NULL AND e.observed_at < ($3::timestamptz - interval '5 minutes')
+  AND NOT EXISTS (
+    SELECT 1 FROM registration_recoveries r
+    WHERE r.evidence_id=e.id AND r.state IN ('PendingApproval','Authorized')
+  )`, cluster, evidence.NewClusterID, now); err != nil {
+		return err
+	}
 	encoded, err := json.Marshal(evidence)
 	if err != nil {
 		return err
@@ -129,7 +144,7 @@ func (s *Store) RecordRegistrationRecoveryEvidence(ctx context.Context, evidence
  new_identity_key_id,new_identity_public_key,new_identity_signature,managed_cluster_id)
 	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,nullif($13,''),nullif($14,''),$15,$16,$17::jsonb,$18,$19,$20,$21,$22)
 	ON CONFLICT (cluster_id,new_registration_id,lease_resource_version,fencing_generation,operation_digest)
-	WHERE consumed_at IS NULL DO NOTHING`, NewID(), org, cluster,
+	WHERE consumed_at IS NULL AND superseded_at IS NULL DO NOTHING`, NewID(), org, cluster,
 		evidence.OldClusterID, evidence.NewClusterID, evidence.ClusterUID, evidence.LeaseResourceVersion, evidence.FencingGeneration,
 		evidence.NodeMaintenanceCount, evidence.ActiveOperationCount, evidence.PendingAcknowledgement, evidence.ActiveReservationCount,
 		evidence.OldIdentityKeyID, evidence.OldIdentitySignature, protocol.KeyID(ed25519.PublicKey(oldPublic)), evidence.OperationDigest, encoded, evidence.ObservedAt,
@@ -176,7 +191,7 @@ func (s *Store) InitiateRegistrationRecovery(ctx context.Context, org, cluster, 
 	var oldKeyID, oldSignature sql.NullString
 	var evidence protocol.RegistrationRecoveryEvidence
 	err = tx.QueryRow(ctx, `SELECT id,evidence,old_identity_key_id,old_identity_signature
-FROM registration_recovery_evidence WHERE cluster_id=$1 AND consumed_at IS NULL
+FROM registration_recovery_evidence WHERE cluster_id=$1 AND consumed_at IS NULL AND superseded_at IS NULL
 ORDER BY received_at DESC LIMIT 1 FOR UPDATE`, cluster).Scan(&evidenceID, &evidenceJSON, &oldKeyID, &oldSignature)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return result, ErrConflict
@@ -438,7 +453,7 @@ FROM registration_recoveries WHERE id=$1 AND cluster_id=$2 FOR UPDATE`, recovery
 	var evidenceJSON []byte
 	var observedOldKeyID string
 	var evidence protocol.RegistrationRecoveryEvidence
-	if err = tx.QueryRow(ctx, `SELECT evidence,old_registration_key_id FROM registration_recovery_evidence WHERE id=$1 AND cluster_id=$2 AND consumed_at IS NULL FOR UPDATE`, evidenceID, cluster).Scan(&evidenceJSON, &observedOldKeyID); err != nil {
+	if err = tx.QueryRow(ctx, `SELECT evidence,old_registration_key_id FROM registration_recovery_evidence WHERE id=$1 AND cluster_id=$2 AND consumed_at IS NULL AND superseded_at IS NULL FOR UPDATE`, evidenceID, cluster).Scan(&evidenceJSON, &observedOldKeyID); err != nil {
 		return signed, result, err
 	}
 	if err = json.Unmarshal(evidenceJSON, &evidence); err != nil || evidence.ValidateAt(s.now()) != nil || !protocol.VerifyRegistrationRecoveryNewIdentity(evidence) || evidence.ManagedClusterID != "" && evidence.ManagedClusterID != cluster {
