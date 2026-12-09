@@ -7,6 +7,7 @@ from pathlib import Path
 
 from smoke_diagnostics import (
     allocate_loopback_address,
+    agent_inventory_sync_logged,
     create_private_evidence_directory,
     inventory_label_absent,
     inventory_label_matches_nodes,
@@ -20,6 +21,13 @@ from smoke_diagnostics import (
 
 
 class SmokeDiagnosticsTests(unittest.TestCase):
+    def test_restored_agent_wait_requires_a_sync_from_its_own_log(self) -> None:
+        self.assertFalse(agent_inventory_sync_logged(""))
+        self.assertFalse(agent_inventory_sync_logged(
+            '{"level":"warn","msg":"agent cycle failed"}\n'))
+        self.assertTrue(agent_inventory_sync_logged(
+            '{"level":"info","msg":"inventory synchronized"}\n'))
+
     def test_shutdown_evidence_directory_is_private(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_root:
             path = create_private_evidence_directory(Path(temporary_root) / 'evidence')

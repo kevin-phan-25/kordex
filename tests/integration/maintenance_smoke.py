@@ -27,6 +27,7 @@ import uuid
 import signal
 import ssl
 from smoke_diagnostics import (
+    agent_inventory_sync_logged,
     create_private_evidence_directory,
     inventory_label_absent,
     inventory_label_matches_nodes,
@@ -777,8 +778,17 @@ func main() { _, key, err := ed25519.GenerateKey(rand.Reader); if err != nil { p
         wait_for(lambda: identity_file.read_bytes() == old_identity_state)
         old_restart_env = dict(disabled_agent_env, KORDEX_CLUSTER_ID=cluster_id,
             KORDEX_MANAGED_CLUSTER_ID=cluster_id, KORDEX_ENABLE_MAINTENANCE='false')
-        start(os.environ['KORDEX_AGENT_BINARY'], old_restart_env, 'agent-old-registration-restored', directory)
-        wait_for(old_registration_reported)
+        restored_old_agent = start(os.environ['KORDEX_AGENT_BINARY'], old_restart_env,
+            'agent-old-registration-restored', directory)
+        def restored_old_registration_reported():
+            try:
+                log_text = restored_old_agent.kordex_log_path.read_text(errors='replace')
+            except OSError:
+                return None
+            if not agent_inventory_sync_logged(log_text):
+                return None
+            return old_registration_reported()
+        wait_for(restored_old_registration_reported, timeout=120)
         stop(processes[-1])
 
         active_registration_id = cluster_id

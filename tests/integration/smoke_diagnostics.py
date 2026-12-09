@@ -80,6 +80,18 @@ def redact_diagnostic_text(text: str) -> str:
     return "".join(redacted_lines)
 
 
+def agent_inventory_sync_logged(log_text: str) -> bool:
+    """Require a successful sync event from this process's private log."""
+    for line in log_text.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict) and event.get("msg") == "inventory synchronized":
+            return True
+    return False
+
+
 def shutdown_evidence_root(configured: str | None = None, temporary_root: str | None = None) -> Path:
     """Choose a writable, configurable location for process-shutdown evidence."""
     if configured:
