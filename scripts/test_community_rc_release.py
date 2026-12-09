@@ -117,7 +117,8 @@ class CommunityReleaseContractTests(unittest.TestCase):
         release.validate_release("v0.7.0-rc.12", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.12"])
         release.validate_release("v0.7.0-rc.13", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.13"])
         release.validate_release("v0.7.0-rc.14", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.14"])
-        self.assertEqual(release.RELEASE_TAG, "v0.7.0-rc.14")
+        release.validate_release("v0.7.0-rc.15", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.15"])
+        self.assertEqual(release.RELEASE_TAG, "v0.7.0-rc.15")
         self.assertEqual(release.SOURCE_COMMIT, release.RELEASE_SOURCE_COMMITS[release.RELEASE_TAG])
         for tag, sha in (("v0.7.0", release.SOURCE_COMMIT),
                          ("v0.7.0-rc.8", release.SOURCE_COMMIT),
@@ -702,8 +703,10 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
                          "8be292187529b7c7f9c3e16d807e12cc71a26619")
         self.assertEqual(release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.14"],
                          "ac901d55dc5fb4a448d702c11b31575b2a3772e9")
-        self.assertEqual(release.RELEASE_TAG, "v0.7.0-rc.14")
-        self.assertEqual(release.SOURCE_COMMIT, "ac901d55dc5fb4a448d702c11b31575b2a3772e9")
+        self.assertEqual(release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.15"],
+                         "8975e4e139584fc5db1e760c87934d8cf63c206e")
+        self.assertEqual(release.RELEASE_TAG, "v0.7.0-rc.15")
+        self.assertEqual(release.SOURCE_COMMIT, "8975e4e139584fc5db1e760c87934d8cf63c206e")
         self.assertNotIn("6595b4a30773d18c3f689497d2b9f393d7dd8ad7", workflow_text)
         self.assertIn("inputs.release_tag == 'v0.7.0-rc.8'", workflow_text)
         self.assertNotIn("v0.7.0-rc.9", workflow_text)

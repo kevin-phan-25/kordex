@@ -5,13 +5,13 @@ qualification workstation. It stores all archives and installer files under
 `~/.local/state/kordex/private-candidates/`. It does not use GitHub Actions
 artifacts, a registry, GCP, or Enterprise source.
 
-The corrective qualification candidate is `v0.7.0-rc.14` from integrated
-product source `ac901d55dc5fb4a448d702c11b31575b2a3772e9`. It includes the
-registration-recovery correction and the protected Kind image-reference fix.
-RC8 through RC13 remain unchanged historical candidates. The local release
-tool records its own source commit separately from the product source commit;
-the candidate provenance must identify `ac901d55dc5fb4a448d702c11b31575b2a3772e9`
-as product source even when the release-tooling commit is newer.
+The next candidate is `v0.7.0-rc.15` from integrated product source
+`8975e4e139584fc5db1e760c87934d8cf63c206e`. It contains the reviewed
+customer-ready packaging and read-only authorization changes. RC8 through RC14
+remain unchanged historical candidates. The local release tool records its own
+source commit separately from the product source commit; the candidate
+provenance must identify `8975e4e139584fc5db1e760c87934d8cf63c206e` as product
+source even when the release-tooling commit is newer.
 
 ## Install the pinned local tools
 
@@ -53,11 +53,11 @@ on the protected, merged tooling commit:
 
 ```sh
 export PATH="$HOME/.local/state/kordex/private-candidates/tools/bin:$PATH"
-OUTPUT="$HOME/.local/state/kordex/private-candidates/v0.7.0-rc.14-ac901d5-$(date -u +%Y%m%dT%H%M%SZ)"
+OUTPUT="$HOME/.local/state/kordex/private-candidates/v0.7.0-rc.15-8975e4e-$(date -u +%Y%m%dT%H%M%SZ)"
 "$HOME/.local/state/kordex/private-candidates/tools/venv/bin/python" \
   scripts/build_community_local_candidate.py \
-  --release-tag v0.7.0-rc.14 \
-  --source-commit ac901d55dc5fb4a448d702c11b31575b2a3772e9 \
+  --release-tag v0.7.0-rc.15 \
+  --source-commit 8975e4e139584fc5db1e760c87934d8cf63c206e \
   --source-root "$PWD" \
   --output "$OUTPUT" \
   --signing-key "$HOME/.local/state/kordex/private-candidates/signing/community-local-candidate.key" \
