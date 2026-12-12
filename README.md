@@ -102,7 +102,7 @@ supported Community release installation path. For an install from versioned
 release artifacts, use the [self-hosted installation guide](docs/kustomize-hub.md)
 and the matching release bundle.
 
-Requirements: Go 1.26+, GNU Make, Python 3, Docker/Compose or equivalent OCI tooling. CI pins Go 1.26.11. Agent tests use Kubernetes fake clients; a real-cluster test is separate.
+Requirements: Go 1.26+, GNU Make, Python 3, Docker/Compose or equivalent OCI tooling. CI pins Go 1.26.12. Agent tests use Kubernetes fake clients; a real-cluster test is separate.
 
 ```sh
 cp deployments/local/.env.example deployments/local/.env

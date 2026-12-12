@@ -17,7 +17,7 @@ keys, or generated acceptance evidence.
 
 ## Local development
 
-Use Go 1.26.11, Node.js as pinned by `dashboard/package.json`, GNU Make, Python
+Use Go 1.26.12, Node.js as pinned by `dashboard/package.json`, GNU Make, Python
 3, and Podman or Docker with Compose. Follow the development setup in
 [`README.md`](README.md). Run the focused tests for changed components; at an
 integration boundary, run the applicable checks from CI (`make test`, `make

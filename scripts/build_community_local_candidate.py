@@ -100,7 +100,7 @@ def version_checks(bin_dir: Path) -> dict[str, str]:
     required = {
         "buildah": ("buildah", ["version"], r"Version:\s*(\S+)", "1.45.2"),
         "cosign": ("cosign", ["version"], r"GitVersion:\s*(\S+)", "v3.1.4"),
-        "go": ("go", ["version"], r"(go[0-9.]+)", "go1.26.11"),
+        "go": ("go", ["version"], r"(go[0-9.]+)", "go1.26.12"),
         "helm": ("helm", ["version", "--short"], r"(v[0-9.]+)", "v3.19.0"),
         "kubectl": ("kubectl", ["version", "--client", "--output=yaml"], r"gitVersion:\s*(\S+)", "v1.36.4"),
         "trivy": ("trivy", ["--version"], r"Version:\s*v?(\S+)", "0.69.3"),
