@@ -29,6 +29,10 @@ const routes: Array<[RegExp, string[]]> = [
   [new RegExp(`^clusters/${uuid}/operations$`), ['GET', 'POST']],
   [new RegExp(`^clusters/${uuid}/(enrollment-tokens|revoke)$`), ['POST']],
   [new RegExp(`^clusters/${uuid}/operations/${uuid}/cancel$`), ['POST']],
+  [new RegExp(`^clusters/${uuid}/registration-recovery-operator-key$`), ['PUT']],
+  [new RegExp(`^clusters/${uuid}/registration-recoveries$`), ['POST']],
+  [new RegExp(`^clusters/${uuid}/registration-recoveries/${uuid}$`), ['GET']],
+  [new RegExp(`^clusters/${uuid}/registration-recoveries/${uuid}/(approve|cancel)$`), ['POST']],
 ]
 export function scopedProxyTarget(origin: string, org: string, path: string[], method: string, search: string): URL {
   if (!organizationID.test(org)) throw new ProxyError(401, 'invalid_session')

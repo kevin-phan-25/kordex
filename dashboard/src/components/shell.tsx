@@ -119,12 +119,11 @@ export function Shell({children,brand,edition='Community',identity,organization,
   const nameInitials=initials(identity.name)
   const visibleNavigation=navigation.filter(item=>!item.administratorOnly||identity.role==='administrator')
 
-  function submitLogout(form:HTMLFormElement){
+  function submitLogout(){
     setSigningOut(true)
-    // Force a top-level POST. Client-side form interception can leave the
-    // already-rendered authenticated shell visible after the session cookies
-    // have been cleared by the 303 response.
-    submitLogoutAsDocumentNavigation(form)
+    // Logout uses a same-origin API request, then navigates the top-level page
+    // to the validated provider endpoint without relaxing form-action CSP.
+    void submitLogoutAsDocumentNavigation()
   }
 
   return <div className={`shell ${collapsed?'sidebar-collapsed':''}`} aria-busy={signingOut}>
@@ -178,7 +177,7 @@ export function Shell({children,brand,edition='Community',identity,organization,
             <div className="profile-name" title={identity.name}>{identity.name}</div>
             <div className="profile-role">{identity.role} · {identity.email||identity.subject}</div>
           </div>
-          <form action="/api/auth/logout" method="post" onSubmit={event=>{event.preventDefault();submitLogout(event.currentTarget)}}>
+          <form action="/api/auth/logout" method="post" onSubmit={event=>{event.preventDefault();submitLogout()}}>
             <button className="icon-button" aria-label="Sign out" title="Sign out" disabled={signingOut}><LogOut size={15}/></button>
           </form>
         </div>
