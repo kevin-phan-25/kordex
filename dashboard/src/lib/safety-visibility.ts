@@ -192,6 +192,7 @@ export function effectivePermissionsForRole(role: Role): PermissionCapability[] 
     {area: 'Read fleet inventory, workloads, policies & audit', allowed: true, scope: 'Organization GET routes', notes: 'All authenticated organization members can inspect inventory and audit history.'},
     {area: 'Create & edit Sites, Fleets, Clusters', allowed: isAdmin, scope: 'POST /sites, /fleets, /clusters', notes: 'Restricted to organization administrators.'},
     {area: 'Issue enrollment tokens & revoke agents', allowed: isAdmin, scope: 'POST /clusters/{id}/enrollment-tokens, /revoke', notes: 'Restricted to administrators; tokens expire in 10 minutes and are single-use.'},
+    {area: 'Retire a compromised cluster registration', allowed: isAdmin || isApprover, scope: 'POST /clusters/{id}/registration-retirements and independent approval', notes: 'Two distinct organization identities; preserves the historical registration and disables its agent and recovery authority.'},
     {area: 'Manage Organization / Fleet / Site / Zone concurrency', allowed: isAdmin, scope: 'PUT /concurrency-policy', notes: 'Optimistic revision check; cluster=1 and node=1 invariants cannot be relaxed.'},
     {area: 'Manage Organization RBAC memberships', allowed: isAdmin, scope: 'GET/PUT /memberships', notes: 'Last administrator protection prevents self-lockout.'},
     {area: 'Plan, create, start, pause & cancel campaigns', allowed: isOperator, scope: 'POST/PUT /campaigns, /start, /pause, /cancel', notes: 'Operators and administrators can plan and start campaigns.'},

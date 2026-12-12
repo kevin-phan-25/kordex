@@ -68,7 +68,7 @@ func (s *Store) RequestPodLogs(ctx context.Context, org, subject, requestID stri
 	var connected, fresh, complete bool
 	var observedState string
 	err = tx.QueryRow(ctx, `SELECT p.pod,
- coalesce(c.last_heartbeat_at>now()-interval '90 seconds' AND a.revoked_at IS NULL AND a.expires_at>now(),false),
+ coalesce(c.registration_retired_at IS NULL AND c.last_heartbeat_at>now()-interval '90 seconds' AND a.revoked_at IS NULL AND a.expires_at>now(),false),
  coalesce(c.workload_inventory_observed_at>now()-interval '90 seconds',false),
  coalesce((c.workload_inventory->>'podObservationsComplete')::boolean,false),
  coalesce(c.workload_inventory->>'state','Unknown')

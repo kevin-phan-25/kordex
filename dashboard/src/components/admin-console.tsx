@@ -439,12 +439,12 @@ export function AdminConsole({
                   <div className="secondary-cell">{siteNameById.get(c.siteId) ?? shortID(c.siteId)}</div>
                 </td>
                 <td>{c.kubernetesVersion || 'Not reported'}<div className="secondary-cell">Observed {date(c.observedAt)}</div></td>
-                <td><Status value={c.connected ? 'Connected' : c.clusterUid ? 'Stale' : 'Pending'}/></td>
+                <td><Status value={c.registrationRetiredAt ? 'Retired' : c.connected ? 'Connected' : c.clusterUid ? 'Stale' : 'Pending'}/>{c.registrationRetiredAt && <div className="secondary-cell">Registration retired {date(c.registrationRetiredAt)}</div>}</td>
                 <td>{date(c.lastHeartbeatAt)}</td>
                 <td>
                   <div style={{display: 'flex', gap: 6, flexWrap: 'wrap'}}>
-                    <button type="button" className="button small" disabled={!canEdit || agentBusyId === c.id} onClick={() => issueEnrollmentToken(c)}><KeyRound size={12}/>Issue token</button>
-                    <button type="button" className="button small danger" disabled={!canEdit || agentBusyId === c.id} onClick={() => { setRevokeTarget(c); setRevokeConfirmName('') }}>Revoke agent</button>
+                    <button type="button" className="button small" disabled={!canEdit || !!c.registrationRetiredAt || agentBusyId === c.id} onClick={() => issueEnrollmentToken(c)}><KeyRound size={12}/>Issue token</button>
+                    <button type="button" className="button small danger" disabled={!canEdit || !!c.registrationRetiredAt || agentBusyId === c.id} onClick={() => { setRevokeTarget(c); setRevokeConfirmName('') }}>Revoke agent</button>
                     <Link className="button small" href={`/fleet/clusters/${encodeURIComponent(c.id)}`}>Inspect</Link>
                   </div>
                 </td>

@@ -233,7 +233,11 @@ func assessCampaignTargets(ctx context.Context, tx pgx.Tx, org string, spec camp
 			continue
 		}
 		var count int
-		if err := tx.QueryRow(ctx, "SELECT count(*) FROM "+scope.table+" WHERE organization_id=$1 AND id=ANY($2::uuid[])", org, scope.ids).Scan(&count); err != nil {
+		activePredicate := ""
+		if scope.table == "clusters" {
+			activePredicate = " AND registration_retired_at IS NULL"
+		}
+		if err := tx.QueryRow(ctx, "SELECT count(*) FROM "+scope.table+" WHERE organization_id=$1 AND id=ANY($2::uuid[])"+activePredicate, org, scope.ids).Scan(&count); err != nil {
 			return campaignAssessment{}, err
 		}
 		if count != len(scope.ids) {
@@ -244,7 +248,7 @@ func assessCampaignTargets(ctx context.Context, tx pgx.Tx, org string, spec camp
  coalesce(c.maintenance_policy_catalog_observed_at>now()-interval '90 seconds',false),
  coalesce(c.workload_inventory_observed_at>now()-interval '90 seconds',false),
  coalesce(c.last_heartbeat_at>now()-interval '90 seconds' AND c.observed_at>now()-interval '90 seconds',false)
- FROM clusters c LEFT JOIN nodes n ON n.cluster_id=c.id AND n.present WHERE c.organization_id=$1 AND ($2::uuid[] IS NULL OR c.id=ANY($2)) AND ($3::uuid[] IS NULL OR c.fleet_id=ANY($3)) AND ($4::uuid[] IS NULL OR c.site_id=ANY($4)) ORDER BY c.site_id,c.id,n.uid LIMIT 20001`, org, nilIfEmpty(spec.Selection.ClusterIDs), nilIfEmpty(spec.Selection.FleetIDs), nilIfEmpty(spec.Selection.SiteIDs))
+ FROM clusters c LEFT JOIN nodes n ON n.cluster_id=c.id AND n.present WHERE c.organization_id=$1 AND c.registration_retired_at IS NULL AND ($2::uuid[] IS NULL OR c.id=ANY($2)) AND ($3::uuid[] IS NULL OR c.fleet_id=ANY($3)) AND ($4::uuid[] IS NULL OR c.site_id=ANY($4)) ORDER BY c.site_id,c.id,n.uid LIMIT 20001`, org, nilIfEmpty(spec.Selection.ClusterIDs), nilIfEmpty(spec.Selection.FleetIDs), nilIfEmpty(spec.Selection.SiteIDs))
 	if err != nil {
 		return campaignAssessment{}, err
 	}
@@ -1053,8 +1057,8 @@ func (s *Store) ListCampaignOperations(ctx context.Context, org, id string, limi
 	}
 	qualifiedColumns := "o." + strings.ReplaceAll(operationColumns, ",", ",o.")
 	rows, err := s.Pool.Query(ctx, `SELECT `+qualifiedColumns+`,c.observed_at,c.last_heartbeat_at,
-coalesce(c.observed_at>now()-interval '90 seconds' AND c.observed_at<=now()+interval '5 seconds',false),
-coalesce(c.last_heartbeat_at>now()-interval '90 seconds' AND c.observed_at>now()-interval '90 seconds' AND c.observed_at<=now()+interval '5 seconds',false)
+coalesce(c.registration_retired_at IS NULL AND c.observed_at>now()-interval '90 seconds' AND c.observed_at<=now()+interval '5 seconds',false),
+coalesce(c.registration_retired_at IS NULL AND c.last_heartbeat_at>now()-interval '90 seconds' AND c.observed_at>now()-interval '90 seconds' AND c.observed_at<=now()+interval '5 seconds',false)
 FROM node_operations o JOIN clusters c ON c.id=o.cluster_id
 WHERE o.organization_id=$1 AND o.campaign_id=$2 ORDER BY o.created_at DESC,o.id DESC LIMIT $3 OFFSET $4`, org, id, limit, offset)
 	if err != nil {
@@ -1082,8 +1086,8 @@ func (s *Store) ListOrganizationOperations(ctx context.Context, org, phase strin
 	}
 	qualifiedColumns := "o." + strings.ReplaceAll(operationColumns, ",", ",o.")
 	rows, err := s.Pool.Query(ctx, `SELECT `+qualifiedColumns+`,c.observed_at,c.last_heartbeat_at,
-coalesce(c.observed_at>now()-interval '90 seconds' AND c.observed_at<=now()+interval '5 seconds',false),
-coalesce(c.last_heartbeat_at>now()-interval '90 seconds' AND c.observed_at>now()-interval '90 seconds' AND c.observed_at<=now()+interval '5 seconds',false)
+coalesce(c.registration_retired_at IS NULL AND c.observed_at>now()-interval '90 seconds' AND c.observed_at<=now()+interval '5 seconds',false),
+coalesce(c.registration_retired_at IS NULL AND c.last_heartbeat_at>now()-interval '90 seconds' AND c.observed_at>now()-interval '90 seconds' AND c.observed_at<=now()+interval '5 seconds',false)
 FROM node_operations o JOIN clusters c ON c.id=o.cluster_id
 WHERE o.organization_id=$1 AND o.phase=$2
 ORDER BY o.created_at DESC,o.id DESC LIMIT $3 OFFSET $4`, org, phase, limit, offset)

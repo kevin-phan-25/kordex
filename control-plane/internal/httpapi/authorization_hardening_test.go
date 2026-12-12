@@ -91,6 +91,12 @@ func TestOrganizationEndpointsDenyCrossTenantAccessBeforeRepositoryCalls(t *test
 	for _, suffix := range []string{"enrollment-tokens", "revoke", "operations", "operations/" + id + "/cancel"} {
 		paths = append(paths, struct{ method, path string }{"POST", "/clusters/" + id + "/" + suffix})
 	}
+	paths = append(paths,
+		struct{ method, path string }{"POST", "/clusters/" + id + "/registration-retirements"},
+		struct{ method, path string }{"GET", "/clusters/" + id + "/registration-retirements/" + id},
+		struct{ method, path string }{"POST", "/clusters/" + id + "/registration-retirements/" + id + "/approve"},
+		struct{ method, path string }{"POST", "/clusters/" + id + "/registration-retirements/" + id + "/reject"},
+	)
 	for _, tc := range paths {
 		t.Run(tc.method+tc.path, func(t *testing.T) {
 			repo := &authorizationRepo{Repository: &fakeRepo{}, deny: true}
@@ -242,6 +248,29 @@ func TestPodLogAccessRequiresOperatorOrAdministrator(t *testing.T) {
 			method := strings.Split(route, " ")[0]
 			if got := authorizedRoute(&http.Request{Method: method, Pattern: route}, tc.role); got != tc.allowed {
 				t.Errorf("role %q access=%t, want %t for %s", tc.role, got, tc.allowed, route)
+			}
+		}
+	}
+}
+
+func TestRegistrationRetirementRequiresAdministratorAndIndependentApprover(t *testing.T) {
+	admin := "POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements"
+	view := "GET /v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements/{retirementID}"
+	approve := "POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements/{retirementID}/approve"
+	reject := "POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements/{retirementID}/reject"
+	for _, tc := range []struct {
+		role string
+		want map[string]bool
+	}{
+		{"viewer", map[string]bool{admin: false, view: true, approve: false, reject: false}},
+		{"operator", map[string]bool{admin: false, view: true, approve: false, reject: false}},
+		{"approver", map[string]bool{admin: false, view: true, approve: true, reject: true}},
+		{"administrator", map[string]bool{admin: true, view: true, approve: true, reject: true}},
+	} {
+		for route, want := range tc.want {
+			method := strings.Split(route, " ")[0]
+			if got := authorizedRoute(&http.Request{Method: method, Pattern: route}, tc.role); got != want {
+				t.Errorf("role %q access=%t, want %t for %s", tc.role, got, want, route)
 			}
 		}
 	}

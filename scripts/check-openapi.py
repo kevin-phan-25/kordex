@@ -37,7 +37,19 @@ for path, item in spec['paths'].items():
             phase = next(parameter for parameter in operation['parameters'] if parameter['name'] == 'phase')
             assert phase['required'] is True
             assert set(phase['schema']['enum']) == {'Blocked', 'RecoveryRequired', 'Failed'}
-assert len(identifiers) == 76
+assert len(identifiers) == 80
+retirement = spec['paths']['/v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements']
+assert retirement['post']['x-kordex-role'] == 'administrator'
+assert retirement['post']['requestBody']['content']['application/json']['schema']['$ref'] == '#/components/schemas/RegistrationRetirementRequest'
+retirement_item = '/v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements/{retirementID}'
+assert spec['paths'][retirement_item+'/approve']['post']['x-kordex-role'] == 'approver'
+assert spec['paths'][retirement_item+'/reject']['post']['x-kordex-role'] == 'approver'
+assert spec['paths'][retirement_item+'/approve']['post']['requestBody']['required'] is True
+assert spec['paths'][retirement_item+'/approve']['post']['requestBody']['content']['application/json']['schema']['type'] == 'object'
+assert spec['components']['schemas']['Cluster']['properties']['registrationRetiredAt']['type'] == 'string'
+assert spec['components']['schemas']['Cluster']['properties']['registrationRetiredAt']['format'] == 'date-time'
+assert spec['components']['schemas']['Cluster']['properties']['registrationRetiredAt']['nullable'] is True
+assert spec['components']['schemas']['RegistrationRetirement']['properties']['state']['enum'] == ['PendingApproval', 'Retired', 'Rejected']
 operation_schema = spec['components']['schemas']['NodeOperation']
 assert operation_schema['properties']['evidence']['$ref'] == '#/components/schemas/OperationEvidence'
 status_schema = operation_schema['properties']['status']
