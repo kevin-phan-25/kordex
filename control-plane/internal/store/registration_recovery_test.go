@@ -92,10 +92,10 @@ has_column_privilege('kordex_runtime','agent_identities','registration_id','UPDA
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = db.RegisterRegistrationRecoveryOperatorKey(ctx, org.ID, cluster.ID, viewer, request, recoveryOperatorPublic); !errors.Is(err, store.ErrUnauthorized) {
+	if err = db.RegisterRegistrationRecoveryOperatorKey(ctx, org.ID, cluster.ID, viewer, viewer, request, recoveryOperatorPublic); !errors.Is(err, store.ErrUnauthorized) {
 		t.Fatalf("viewer registered local recovery operator key: %v", err)
 	}
-	if err = db.RegisterRegistrationRecoveryOperatorKey(ctx, org.ID, cluster.ID, "test", request, recoveryOperatorPublic); err != nil {
+	if err = db.RegisterRegistrationRecoveryOperatorKey(ctx, org.ID, cluster.ID, "test", "test", request, recoveryOperatorPublic); err != nil {
 		t.Fatal(err)
 	}
 	// Sanitize the RC10 identity mismatch while retaining its observed identity

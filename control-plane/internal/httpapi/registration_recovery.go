@@ -44,7 +44,8 @@ func (s *Server) registrationRecoveryAdmin(w http.ResponseWriter, r *http.Reques
 			problem(w, http.StatusBadRequest, "invalid_recovery_operator_public_key")
 			return
 		}
-		if err = repo.RegisterRegistrationRecoveryOperatorKey(r.Context(), org, cluster, actor(r), requestID(r), public); err != nil {
+		p := principal(r)
+		if err = repo.RegisterRegistrationRecoveryOperatorKey(r.Context(), org, cluster, p.Subject, actor(r), requestID(r), public); err != nil {
 			s.failure(w, r, err)
 			return
 		}

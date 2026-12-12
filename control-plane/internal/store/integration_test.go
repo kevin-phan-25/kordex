@@ -3,8 +3,12 @@ package store_test
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"log/slog"
@@ -22,6 +26,24 @@ import (
 )
 
 type postgresSubjectVerifier struct{ token string }
+
+type postgresIdentityVerifier map[string]string
+
+func (v postgresIdentityVerifier) Verify(_ context.Context, token string) (string, error) {
+	subject, ok := v[token]
+	if !ok {
+		return "", errors.New("invalid integration token")
+	}
+	return subject, nil
+}
+
+func (v postgresIdentityVerifier) VerifyWithExpiry(ctx context.Context, token string) (string, time.Time, error) {
+	subject, err := v.Verify(ctx, token)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	return subject, time.Now().UTC().Add(time.Hour), nil
+}
 
 func (v postgresSubjectVerifier) Verify(_ context.Context, token string) (string, error) {
 	if token != v.token {
@@ -454,6 +476,130 @@ func TestPostgresTenantScopedAPIEnforcesPersistedMembership(t *testing.T) {
 	leftAudit := request("/v1/organizations/" + left.ID + "/audit")
 	if leftAudit.Code != http.StatusOK || strings.Contains(leftAudit.Body.String(), rightSite.ID) || strings.Contains(leftAudit.Body.String(), cluster.ID) {
 		t.Fatalf("tenant audit API returned another organization's evidence: status=%d body=%s", leftAudit.Code, leftAudit.Body.String())
+	}
+}
+
+func TestPostgresOIDCRegistrationRecoveryKeySeparatesAuthorizationAndAuditIdentity(t *testing.T) {
+	dsn := os.Getenv("KORDEX_TEST_DATABASE_URL")
+	if dsn == "" {
+		if os.Getenv("CI") == "true" {
+			t.Fatal("CI requires KORDEX_TEST_DATABASE_URL")
+		}
+		t.Skip("set KORDEX_TEST_DATABASE_URL to a disposable PostgreSQL database")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	db, err := store.Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err = db.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	adminSubject := "oidc-subject-admin-" + store.NewID()
+	operatorSubject := "oidc-subject-operator-" + store.NewID()
+	viewerSubject := "oidc-subject-viewer-" + store.NewID()
+	nonMemberSubject := "oidc-subject-nonmember-" + store.NewID()
+	org, err := db.CreateOrganization(ctx, "recovery-identity-"+store.NewID(), "OIDC recovery identity", store.NewID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherOrg, err := db.CreateOrganization(ctx, "recovery-identity-other-"+store.NewID(), "Other organization", store.NewID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for subject, role := range map[string]string{adminSubject: "administrator", operatorSubject: "operator", viewerSubject: "viewer"} {
+		if err = db.SetMembership(ctx, org.ID, subject, role, "integration", store.NewID()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	makeCluster := func(organization, name string) store.Cluster {
+		t.Helper()
+		fleet, createErr := db.CreateFleet(ctx, organization, name+"-fleet", "integration", store.NewID())
+		if createErr != nil {
+			t.Fatal(createErr)
+		}
+		site, createErr := db.CreateSite(ctx, organization, name+"-site", "integration", "httpapi-integration", store.NewID())
+		if createErr != nil {
+			t.Fatal(createErr)
+		}
+		cluster, createErr := db.CreateCluster(ctx, store.Cluster{OrganizationID: organization, FleetID: fleet.ID, SiteID: site.ID, Name: name, Provider: "self-managed"}, "integration", store.NewID())
+		if createErr != nil {
+			t.Fatal(createErr)
+		}
+		return cluster
+	}
+	cluster := makeCluster(org.ID, "recovery-cluster")
+	foreignCluster := makeCluster(otherOrg.ID, "foreign-recovery-cluster")
+	verifier := postgresIdentityVerifier{
+		"valid-admin-token": adminSubject, "valid-operator-token": operatorSubject,
+		"valid-viewer-token": viewerSubject, "valid-nonmember-token": nonMemberSubject,
+	}
+	handler := httpapi.NewWithOptions(db, "", "Kordex", slog.New(slog.NewJSONHandler(io.Discard, nil)), httpapi.Options{Verifier: verifier})
+	public, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := x509.MarshalPKIXPublicKey(public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(map[string]string{"publicKeyPem": string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: encoded}))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := func(token, organization, clusterID string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPut, "/v1/organizations/"+organization+"/clusters/"+clusterID+"/registration-recovery-operator-key", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		return response
+	}
+
+	if response := request("valid-admin-token", org.ID, cluster.ID); response.Code != http.StatusOK {
+		t.Fatalf("authorized OIDC administrator could not register recovery key: status=%d body=%s", response.Code, response.Body.String())
+	}
+	for _, tc := range []struct{ name, token string }{{"operator", "valid-operator-token"}, {"viewer", "valid-viewer-token"}, {"non-member", "valid-nonmember-token"}, {"invalid token", "invalid-token"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			if response := request(tc.token, org.ID, cluster.ID); response.Code != http.StatusForbidden && response.Code != http.StatusUnauthorized {
+				t.Fatalf("unauthorized principal status=%d body=%s", response.Code, response.Body.String())
+			}
+		})
+	}
+	if response := request("valid-admin-token", otherOrg.ID, cluster.ID); response.Code != http.StatusForbidden {
+		t.Fatalf("admin crossed organization boundary: status=%d body=%s", response.Code, response.Body.String())
+	}
+	if response := request("valid-admin-token", org.ID, foreignCluster.ID); response.Code != http.StatusNotFound {
+		t.Fatalf("admin crossed cluster organization binding: status=%d body=%s", response.Code, response.Body.String())
+	}
+	otherPublic, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherEncoded, err := x509.MarshalPKIXPublicKey(otherPublic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherBody, err := json.Marshal(map[string]string{"publicKeyPem": string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: otherEncoded}))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalBody := body
+	body = otherBody
+	if response := request("valid-admin-token", org.ID, cluster.ID); response.Code != http.StatusConflict {
+		t.Fatalf("recovery key replacement was accepted: status=%d body=%s", response.Code, response.Body.String())
+	}
+	body = originalBody
+	var actor string
+	if err = db.Pool.QueryRow(ctx, `SELECT actor FROM audit_events WHERE organization_id=$1 AND resource_id=$2 AND action='registration_recovery.operator_key_registered'`, org.ID, cluster.ID).Scan(&actor); err != nil {
+		t.Fatal(err)
+	}
+	if actor != "oidc:"+adminSubject {
+		t.Fatalf("audit identity=%q, want %q", actor, "oidc:"+adminSubject)
 	}
 }
 
