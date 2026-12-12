@@ -1,5 +1,38 @@
 # Kordex Kubernetes deployments with Kustomize
 
+## Protected connection Lease bootstrap
+
+The `kordex-hub-connection` Lease becomes runtime-owned after the operator
+initializes registration identity. Installers must not apply it again because
+an apply or upgrade could try to replace the runtime holder and fencing
+identity. On a clean cluster, first create the supported namespaces, then create the empty
+bootstrap object exactly once. Run these commands from the Kustomize directory:
+
+```sh
+kubectl apply -f base/namespaces.yaml
+kubectl create -f bootstrap/connection-lease.yaml
+```
+
+Skip this command when the Lease already exists. Do not use `apply`, delete, or
+recreate it. The standard overlays omit the Lease, so later Kustomize upgrades
+and maintenance enable/disable transitions leave it intact. The bootstrap
+object carries Argo CD and Flux no-prune annotations. If an older overlay is
+currently tracked by a pruning GitOps controller, protect the existing Lease
+from pruning before switching that application to the new overlay; otherwise
+the controller may try to delete the old tracked object. For those controllers,
+apply the matching annotations once to the existing Lease before changing the
+rendered resources:
+
+```sh
+kubectl -n kordex-system annotate lease kordex-hub-connection \
+  argocd.argoproj.io/sync-options=Prune=false \
+  kustomize.toolkit.fluxcd.io/prune=disabled --overwrite
+```
+
+Do not disable admission or alter the Lease identity. To roll back, use the current supported
+overlay with the previous reviewed image digests; an old overlay that still
+includes the Lease can attempt to overwrite runtime state.
+
 The optional cluster-wide Kyverno release-image policy is maintained separately
 at [`deployments/policies/kyverno`](../policies/kyverno/README.md). Install it
 only after Kyverno is independently deployed and ready; the self-managed and
@@ -11,6 +44,12 @@ and operator. The Helm charts remain supported as an alternative packaging
 path, so workload settings must be kept aligned in both paths. Generated
 maintenance CRDs are copied into this tree by `make generate`, alongside the
 copies used by Helm.
+
+The agent identity Secret is a one-time bootstrap resource and is deliberately
+not part of the recurring agent component. Create and seed it once using the
+steps in [`agent/README.md`](../../agent/README.md) before the first agent
+deployment. Subsequent `kubectl apply -k` upgrades preserve the runtime-owned
+Secret data.
 
 The `hub/` tree is the self-hosted management-plane path. It deploys the API,
 scheduler, dashboard, and a separately applied database migration Job. It does
@@ -209,6 +248,50 @@ This section describes the cluster-side agent/operator. For a self-hosted
 central management plane, use the separate [hub Kustomize guide](hub/README.md)
 and deploy its migration Job before its API, scheduler, and dashboard.
 
+### Private mTLS transport without Cloudflare Access
+
+The default `overlays/self-managed` selects the Cloudflare Access service-token
+header mode. It expects a Secret named `kordex-api-gateway` with `client-id` and
+`client-secret`; missing credentials make the agent fail closed. This is an
+integration option, not a requirement for self-managed deployments.
+
+For a customer-controlled private network, use the packaged
+`helm/kordex-agent-relay` chart with the opt-in `agent-mtls.patch.yaml` in the
+self-managed Kustomize overlay. The relay chart exposes a `ClusterIP` Service
+only. The customer supplies and verifies the private route from managed agents
+to that Service; the chart does not create a public endpoint, tunnel, VPN, or
+ingress. Restrict relay ingress to the actual private source CIDRs and use a
+NetworkPolicy-enforcing CNI.
+
+Configure a private overlay copy as follows:
+
+1. Set `controlPlaneURL` to the HTTPS DNS name that resolves through the
+   approved private route to the relay Service. Set `mtlsServerName` in
+   `agent-settings.patch.yaml` to that same DNS name.
+2. Add `agent-mtls.patch.yaml` to `patches` in `kustomization.yaml`, directly
+   after `agent-settings.patch.yaml`. This enables customer-issued mTLS and
+   disables only the Cloudflare Access header mode for this profile.
+3. Provision `kordex-agent-mtls-client` with `tls.crt` and `tls.key`, and
+   `kordex-agent-mtls-ca` with `ca.crt`, through the site's secret-management
+   process. The client certificate must have `clientAuth` usage. The configured
+   CA and server DNS name are verified by the agent; there is no plaintext,
+   public-CA, or invalid-certificate fallback.
+4. Configure the packaged relay chart with its server certificate Secret,
+   client CA Secret, exact certificate-to-cluster mapping, internal API
+   Service, and narrow `networkPolicy.allowedCIDRs`. The relay requires a
+   customer-provided private route and rejects unmapped client identities.
+5. Apply the configured overlay and wait for the agent to become Ready before
+   enrollment or maintenance. Rotate certificates through the approved PKI
+   process and restart the agent after updating its mounted certificate Secret.
+
+mTLS protects transport only. It does not replace the agent's Ed25519 request
+signatures, one-time enrollment proof, organization and cluster authorization,
+independent approval, or local operator safety checks. Keep all private keys and
+Secret values outside Kustomize files, Helm values, command arguments, and Git.
+The relay and private network route must be qualified in the target environment;
+template rendering alone does not establish connectivity or NetworkPolicy
+enforcement.
+
 Use `overlays/self-managed` for on-premises, private data center, and restricted
 network clusters. It has no cloud identity or provider API dependency. Its
 image names point at a private registry placeholder; edit only the image
@@ -223,14 +306,29 @@ it grants only `get` on the exact reservation Lease needed to produce safe
 registration-recovery evidence. The inventory-only `observe`, `observe-logs`,
 and `gke-inventory` profiles do not provision the operations ledger and omit
 this permission. If such an inventory-only profile encounters a foreign
-registration while the ledger exists, recovery remains fail-closed. To opt into
-maintenance, set `maintenanceEnabled: "true"` in `agent-settings.patch.yaml`
+registration while the ledger exists, recovery remains fail-closed. On a new
+enrollment, set both `clusterID` and `managedClusterID` to the registered
+cluster UUID. After an authorized registration replacement, set `clusterID` to
+the replacement registration UUID and retain the original permanent value in
+`managedClusterID`. To opt into maintenance, set `maintenanceEnabled: "true"` in
+`agent-settings.patch.yaml`
 and add `../../components/agent-maintenance` to the overlay's `components` list
 in your private deployment copy. Do this only after reviewing the operator,
 local trust keys, and scoped agent RBAC. The opt-in component grants maintenance
 policy read, NodeMaintenance create/patch, and capability Lease read permissions.
 The recovery-ledger read permission remains separate. Upgrade execution remains
-independently disabled by the operator settings.
+independently disabled by the operator settings. Apply the updated overlay, then
+restart the agent so it reloads the ConfigMap-backed environment setting:
+
+```sh
+kubectl apply -k overlays/self-managed
+kubectl rollout restart deployment/kordex-agent -n kordex-system
+kubectl rollout status deployment/kordex-agent -n kordex-system --timeout=180s
+```
+
+The restart is required because Kubernetes does not update container environment
+variables when a referenced ConfigMap changes. Confirm the replacement agent is
+Ready before starting a maintenance workflow.
 
 To disable maintenance on an existing self-managed installation, first stop
 new dispatch and wait for active operations to reach verified terminal state
@@ -238,9 +336,16 @@ and release reservations. Set `maintenanceEnabled: "false"`, remove only the
 `agent-maintenance` component from the private overlay, and run `kubectl apply
 -k` against that same overlay. The apply updates the agent Role to remove the
 maintenance writes while the separately rendered recovery-ledger Role remains.
-Do not use broad prune operations or manually delete shared resources. Verify
-that the agent cannot create/patch NodeMaintenance and can still get only the
-named reservation Lease before restarting maintenance workflows.
+Do not use broad prune operations or manually delete shared resources. Restart
+the agent and wait for it to become Ready after applying the disabled profile:
+
+```sh
+kubectl rollout restart deployment/kordex-agent -n kordex-system
+kubectl rollout status deployment/kordex-agent -n kordex-system --timeout=180s
+```
+
+Verify that the agent cannot create/patch NodeMaintenance and can still get only
+the named reservation Lease before resuming maintenance workflows.
 
 For a management endpoint using a private CA, use
 `overlays/self-managed-private-ca` and create `kordex-management-ca` in
@@ -286,14 +391,17 @@ applying. Admission matches only the `kordex-hub-connection` Lease in
 and fails closed during operator restarts. The operator verifies the webhook
 configuration, CA, certificate, Service and ready endpoint before enabling
 maintenance. Older Kubernetes versions or missing admission setup leave
-recovery and disruptive maintenance disabled. Keep agent `update` RBAC
-unchanged; Kubernetes RBAC cannot constrain the Lease fields an agent updates.
-The Kustomize base installs `kordex-hub-connection` empty, with no holder
-or recovery identity; the operator fills identity only after verifying the
-cluster UID. `kubectl apply`'s last-applied metadata is accepted only when it
-describes that same empty Lease and is never used to identify an authorized
-writer. Apply the TLS Secret and CA-patched webhook configuration together with
-the component; an empty CA or missing service endpoint keeps maintenance
+recovery and disruptive maintenance disabled. The protected
+`kordex-hub-connection` Lease is not included in normal Kustomize overlays or
+operator components. On a clean installation, create the empty bootstrap Lease
+once with `kubectl apply -f deployments/kustomize/base/namespaces.yaml` followed
+by `kubectl create -f deployments/kustomize/bootstrap/connection-lease.yaml`
+before starting the operator; skip Lease creation when it already exists. The operator
+initializes identity only after verifying the cluster UID. Never apply, delete,
+or recreate this Lease to manage an installation. Standard overlay upgrades and
+maintenance enable/disable changes omit it, leaving the runtime-owned state
+untouched. Apply the TLS Secret and CA-patched webhook configuration together
+with the component; an empty CA or missing service endpoint keeps maintenance
 disabled.
 
 Registration recovery also requires a dedicated local Ed25519 PKCS#8 signing

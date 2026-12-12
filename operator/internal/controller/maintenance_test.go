@@ -817,6 +817,43 @@ func TestEvictionPDBRaceStopsWithoutDeleteFallback(t *testing.T) {
 	t.Fatal("eviction race not blocked")
 }
 
+func TestBlockedPDBDoesNotConsumeAuditJournalWhileEvictionIsDenied(t *testing.T) {
+	f := newFixture(t, protocol.DrainAndVerify)
+	f.until("Draining")
+	f.evictionError = apierrors.NewTooManyRequests("PDB changed", 1)
+	var blocked operations.NodeMaintenance
+	for i := 0; i < 10; i++ {
+		blocked = f.step()
+		if blocked.Status.Phase == "Blocked" && blocked.Status.Reason == "EvictionPDBBlocked" {
+			break
+		}
+	}
+	if blocked.Status.Phase != "Blocked" || blocked.Status.ResumePhase != "Draining" {
+		t.Fatalf("eviction denial did not persist a resumable PDB block: phase=%s resume=%s reason=%s", blocked.Status.Phase, blocked.Status.ResumePhase, blocked.Status.Reason)
+	}
+	initialEvents := len(blocked.Status.Events)
+	for i := 0; i < 25; i++ {
+		blocked = f.step()
+		if blocked.Status.Phase != "Blocked" || blocked.Status.Reason != "EvictionPDBBlocked" || len(blocked.Status.Events) != initialEvents {
+			t.Fatalf("stable PDB denial churned durable phase history: phase=%s reason=%s events=%d initial=%d", blocked.Status.Phase, blocked.Status.Reason, len(blocked.Status.Events), initialEvents)
+		}
+	}
+	if !f.node().Spec.Unschedulable || f.evictions < 2 {
+		t.Fatal("repeated PDB denial lost the owned cordon or did not exercise the protected eviction boundary")
+	}
+
+	deniedAttempts := f.evictions
+	f.evictionError = nil
+	resumed := f.step()
+	if resumed.Status.Phase != "Draining" || resumed.Status.Reason != "EvictionAccepted" || resumed.Status.ResumePhase != "" || f.evictions != deniedAttempts+1 {
+		t.Fatalf("accepted eviction did not durably resume draining: phase=%s reason=%s resume=%s", resumed.Status.Phase, resumed.Status.Reason, resumed.Status.ResumePhase)
+	}
+	completed := f.until("Succeeded")
+	if completed.Status.Outcome != "Succeeded" || f.node().Spec.Unschedulable || f.evictions != deniedAttempts+1 {
+		t.Fatalf("cleared PDB did not complete safely: outcome=%s unschedulable=%t evictions=%d", completed.Status.Outcome, f.node().Spec.Unschedulable, f.evictions)
+	}
+}
+
 func TestPreexistingCordonNeverAdopted(t *testing.T) {
 	f := newFixture(t, protocol.DrainAndVerify)
 	node := f.node()

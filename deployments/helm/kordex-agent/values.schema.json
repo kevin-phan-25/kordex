@@ -25,6 +25,20 @@
       ],
       "additionalProperties": false
     },
+    "identitySecretBootstrap": {
+      "type": "object",
+      "properties": {
+        "enabled": {"type": "boolean"}
+      },
+      "additionalProperties": false
+    },
+    "connectionLeaseBootstrap": {
+      "type": "object",
+      "properties": {
+        "enabled": {"type": "boolean"}
+      },
+      "additionalProperties": false
+    },
     "telemetry": {
       "type": "object",
       "properties": {

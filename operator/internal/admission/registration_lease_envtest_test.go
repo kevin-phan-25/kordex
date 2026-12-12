@@ -80,6 +80,14 @@ func TestRegistrationLeaseBoundaryUsesAuthenticatedAPIServerAdmission(t *testing
 	if _, err = h.admin.CoordinationV1().Leases(registrationTestNamespace).Create(h.ctx, fakeAppliedSource, metav1.CreateOptions{}); err == nil || !apierrors.IsForbidden(err) {
 		t.Fatalf("API server trusted a forged kubectl last-applied ownership manifest: %v", err)
 	}
+	unapprovedMetadata := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{
+		Name: protocol.ConnectionLease, Namespace: registrationTestNamespace,
+		Labels:      map[string]string{"operations.kordex.local/transfer": "true"},
+		Annotations: map[string]string{"operations.kordex.local/transfer": "true"},
+	}}
+	if _, err = h.admin.CoordinationV1().Leases(registrationTestNamespace).Create(h.ctx, unapprovedMetadata, metav1.CreateOptions{}); err == nil || !apierrors.IsForbidden(err) {
+		t.Fatalf("API server accepted arbitrary Lease bootstrap metadata: %v", err)
+	}
 	if err := h.createEmptyConnectionLease(); err != nil {
 		t.Fatal(err)
 	}
@@ -253,6 +261,122 @@ func TestRegistrationLeaseBoundaryUsesAuthenticatedAPIServerAdmission(t *testing
 	current.Spec.RenewTime = &metav1.MicroTime{Time: time.Now().UTC().Add(4 * time.Second)}
 	if _, err = restartedAgent.CoordinationV1().Leases(registrationTestNamespace).Update(h.ctx, current, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("admission did not resume after operator webhook restart: %v", err)
+	}
+}
+
+func TestInitialConnectionLeaseAcceptsOnlyKnownInstallerMetadata(t *testing.T) {
+	const namespace = registrationTestNamespace
+	tests := []struct {
+		name        string
+		labels      map[string]string
+		annotations map[string]string
+		want        bool
+	}{
+		{
+			name: "distributed Kustomize bootstrap",
+			annotations: map[string]string{
+				helmKeepAnnotation:    "keep",
+				argocdPruneAnnotation: "Prune=false",
+				fluxPruneAnnotation:   "disabled",
+			},
+			want: true,
+		},
+		{
+			name:   "Helm bootstrap ownership metadata",
+			labels: map[string]string{helmManagedByLabel: "Helm"},
+			annotations: map[string]string{
+				helmKeepAnnotation:             "keep",
+				helmReleaseNameAnnotation:      "kordex",
+				helmReleaseNamespaceAnnotation: namespace,
+			},
+			want: true,
+		},
+		{
+			name: "retained Helm pre-install bootstrap hook",
+			annotations: map[string]string{
+				helmHookAnnotation:       "pre-install",
+				helmHookWeightAnnotation: "-10",
+				helmKeepAnnotation:       "keep",
+			},
+			want: true,
+		},
+		{
+			name: "Helm bootstrap hook cannot request deletion",
+			annotations: map[string]string{
+				helmHookAnnotation:           "pre-install",
+				helmHookWeightAnnotation:     "-10",
+				helmKeepAnnotation:           "keep",
+				"helm.sh/hook-delete-policy": "before-hook-creation",
+			},
+			want: false,
+		},
+		{
+			name: "wrong Helm bootstrap hook",
+			annotations: map[string]string{
+				helmHookAnnotation:       "pre-upgrade",
+				helmHookWeightAnnotation: "-10",
+				helmKeepAnnotation:       "keep",
+			},
+			want: false,
+		},
+		{
+			name: "hook weight without hook",
+			annotations: map[string]string{
+				helmHookWeightAnnotation: "-10",
+			},
+			want: false,
+		},
+		{
+			name: "kubectl recorded Kustomize bootstrap source",
+			annotations: func() map[string]string {
+				applied, err := json.Marshal(&coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{
+					Name:      protocol.ConnectionLease,
+					Namespace: namespace,
+					Annotations: map[string]string{
+						helmKeepAnnotation:    "keep",
+						argocdPruneAnnotation: "Prune=false",
+						fluxPruneAnnotation:   "disabled",
+					},
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return map[string]string{kubectlLastAppliedAnnotation: string(applied)}
+			}(),
+			want: true,
+		},
+		{
+			name:        "arbitrary label",
+			labels:      map[string]string{"operations.kordex.local/transfer": "true"},
+			annotations: map[string]string{helmKeepAnnotation: "keep"},
+			want:        false,
+		},
+		{
+			name:        "arbitrary annotation",
+			annotations: map[string]string{"operations.kordex.local/transfer": "true"},
+			want:        false,
+		},
+		{
+			name:        "wrong GitOps pruning value",
+			annotations: map[string]string{argocdPruneAnnotation: "Prune=true"},
+			want:        false,
+		},
+		{
+			name:   "Helm release namespace mismatch",
+			labels: map[string]string{helmManagedByLabel: "Helm"},
+			annotations: map[string]string{
+				helmReleaseNameAnnotation:      "kordex",
+				helmReleaseNamespaceAnnotation: "other-namespace",
+			},
+			want: false,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := validInitialLeaseMetadata(test.labels, test.annotations, namespace, true); got != test.want {
+				t.Fatalf("validInitialLeaseMetadata() = %v, want %v", got, test.want)
+			}
+		})
 	}
 }
 
@@ -573,8 +697,9 @@ func (h *registrationAdmissionTest) serviceAccountConfig(name string) *rest.Conf
 
 func (h *registrationAdmissionTest) createEmptyConnectionLease() error {
 	annotations := map[string]string{
-		helmKeepAnnotation:           "keep",
-		kubectlLastAppliedAnnotation: `{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"kordex-hub-connection","namespace":"kordex-system","annotations":{"helm.sh/resource-policy":"keep"}},"spec":{}}`,
+		helmHookAnnotation:       "pre-install",
+		helmHookWeightAnnotation: "-10",
+		helmKeepAnnotation:       "keep",
 	}
 	_, err := h.admin.CoordinationV1().Leases(registrationTestNamespace).Create(h.ctx, &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: protocol.ConnectionLease, Namespace: registrationTestNamespace, Annotations: annotations}}, metav1.CreateOptions{})
 	return err

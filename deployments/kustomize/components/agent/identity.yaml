@@ -1,7 +1,7 @@
-# The identity Secret has no identity payload in this manifest. Before starting
-# the agent, seed its public empty-state CAS value with
-# scripts/seed_agent_identity_secret.py. Re-applying this metadata preserves
-# the agent-owned identity data.
+# One-time bootstrap only. Apply this manifest on a clean cluster, seed the
+# empty CAS value, then install the agent. Do not include this Secret in a
+# recurring Kustomize apply: applying a data-less Secret can clear the
+# agent-owned identity state.
 apiVersion: v1
 kind: Secret
 metadata:

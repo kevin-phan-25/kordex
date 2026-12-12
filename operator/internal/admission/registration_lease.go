@@ -23,7 +23,14 @@ import (
 )
 
 const helmKeepAnnotation = "helm.sh/resource-policy"
+const helmHookAnnotation = "helm.sh/hook"
+const helmHookWeightAnnotation = "helm.sh/hook-weight"
 const kubectlLastAppliedAnnotation = "kubectl.kubernetes.io/last-applied-configuration"
+const helmManagedByLabel = "app.kubernetes.io/managed-by"
+const helmReleaseNameAnnotation = "meta.helm.sh/release-name"
+const helmReleaseNamespaceAnnotation = "meta.helm.sh/release-namespace"
+const argocdPruneAnnotation = "argocd.argoproj.io/sync-options"
+const fluxPruneAnnotation = "kustomize.toolkit.fluxcd.io/prune"
 
 // RegistrationLeaseBoundary validates every API-server write to the one
 // KORDEX connection Lease. Service-account UserInfo comes from Kubernetes
@@ -59,7 +66,7 @@ func (h *RegistrationLeaseBoundary) Handle(ctx context.Context, request admissio
 		}
 		// The API server assigns UID, creationTimestamp, and managedFields before
 		// admission on create, so those server-owned metadata fields are expected.
-		if next.Name != protocol.ConnectionLease || next.Namespace != h.Namespace || !emptyHolder(&next) || hasRecoveryIdentity(&next) || !validInitialLeaseAnnotations(next.Annotations, h.Namespace) || len(next.Labels) != 0 || len(next.OwnerReferences) != 0 || len(next.Finalizers) != 0 || next.ResourceVersion != "" || next.Spec.RenewTime != nil || next.Spec.LeaseDurationSeconds != nil || next.Spec.LeaseTransitions != nil || next.Spec.AcquireTime != nil {
+		if next.Name != protocol.ConnectionLease || next.Namespace != h.Namespace || !emptyHolder(&next) || hasRecoveryIdentity(&next) || !validInitialLeaseMetadata(next.Labels, next.Annotations, h.Namespace, true) || len(next.OwnerReferences) != 0 || len(next.Finalizers) != 0 || next.ResourceVersion != "" || next.Spec.RenewTime != nil || next.Spec.LeaseDurationSeconds != nil || next.Spec.LeaseTransitions != nil || next.Spec.AcquireTime != nil {
 			return leaseDenied("only an unowned connection Lease may be created")
 		}
 		return admission.Allowed("unowned initial Lease")
@@ -98,22 +105,70 @@ func (h *RegistrationLeaseBoundary) Handle(ctx context.Context, request admissio
 	}
 }
 
-func validInitialLeaseAnnotations(annotations map[string]string, namespace string) bool {
-	if len(annotations) == 0 {
-		return true
+func validInitialLeaseMetadata(labels, annotations map[string]string, namespace string, allowLastApplied bool) bool {
+	// Helm pre-install hooks bootstrap a missing unowned Lease without placing it
+	// in the release's normal manifest. This keeps upgrades, rollbacks and
+	// uninstall from replaying installer state over the runtime-owned Lease.
+	// Accept only this exact retained hook shape; deletion policies and unknown
+	// hook metadata remain denied.
+	if hook, isHook := annotations[helmHookAnnotation]; isHook {
+		return len(labels) == 0 && len(annotations) == 3 && hook == "pre-install" &&
+			annotations[helmHookWeightAnnotation] == "-10" && annotations[helmKeepAnnotation] == "keep"
 	}
-	// These are packaging/lifecycle metadata only; neither annotation carries
-	// writer identity or transfer authority. Validate kubectl's stored source as
-	// an empty Lease too, since Kustomize installs commonly use kubectl apply.
+	if _, hasHookWeight := annotations[helmHookWeightAnnotation]; hasHookWeight {
+		return false
+	}
+	for key, value := range labels {
+		if key != helmManagedByLabel || value != "Helm" {
+			return false
+		}
+	}
+	_, hasHelmReleaseName := annotations[helmReleaseNameAnnotation]
+	_, hasHelmReleaseNamespace := annotations[helmReleaseNamespaceAnnotation]
+	if len(labels) > 0 && (!hasHelmReleaseName || !hasHelmReleaseNamespace) {
+		return false
+	}
+	if hasHelmReleaseName != hasHelmReleaseNamespace {
+		return false
+	}
+	if len(annotations) == 0 {
+		return len(labels) == 0
+	}
+	// These exact Helm and GitOps fields affect only resource ownership and
+	// pruning. They carry no writer identity or transfer authority. Unknown
+	// metadata remains denied, and kubectl's recorded source must itself be an
+	// unowned bootstrap Lease with only these packaging fields.
 	for key, value := range annotations {
 		switch key {
 		case helmKeepAnnotation:
 			if value != "keep" {
 				return false
 			}
+		case helmReleaseNameAnnotation:
+			if !validHelmReleaseName(value) {
+				return false
+			}
+		case helmReleaseNamespaceAnnotation:
+			if value != namespace {
+				return false
+			}
+		case argocdPruneAnnotation:
+			if value != "Prune=false" {
+				return false
+			}
+		case fluxPruneAnnotation:
+			if value != "disabled" {
+				return false
+			}
 		case kubectlLastAppliedAnnotation:
+			if !allowLastApplied {
+				return false
+			}
 			var applied coordinationv1.Lease
-			if json.Unmarshal([]byte(value), &applied) != nil || applied.Name != protocol.ConnectionLease || applied.Namespace != namespace || !emptyHolder(&applied) || hasRecoveryIdentity(&applied) || len(applied.Annotations) > 1 || len(applied.Annotations) == 1 && applied.Annotations[helmKeepAnnotation] != "keep" || len(applied.Labels) != 0 || len(applied.OwnerReferences) != 0 || len(applied.Finalizers) != 0 || applied.Spec.RenewTime != nil || applied.Spec.LeaseDurationSeconds != nil || applied.Spec.LeaseTransitions != nil || applied.Spec.AcquireTime != nil {
+			if json.Unmarshal([]byte(value), &applied) != nil || applied.Name != protocol.ConnectionLease || applied.Namespace != namespace || !emptyHolder(&applied) || hasRecoveryIdentity(&applied) || len(applied.OwnerReferences) != 0 || len(applied.Finalizers) != 0 || applied.Spec.RenewTime != nil || applied.Spec.LeaseDurationSeconds != nil || applied.Spec.LeaseTransitions != nil || applied.Spec.AcquireTime != nil {
+				return false
+			}
+			if !validInitialLeaseMetadata(applied.Labels, applied.Annotations, namespace, false) {
 				return false
 			}
 		default:
@@ -121,6 +176,21 @@ func validInitialLeaseAnnotations(annotations map[string]string, namespace strin
 		}
 	}
 	return true
+}
+
+func validHelmReleaseName(name string) bool {
+	if len(name) == 0 || len(name) > 53 {
+		return false
+	}
+	for index, character := range name {
+		valid := character >= 'a' && character <= 'z' || character >= '0' && character <= '9' || index > 0 && index < len(name)-1 && character == '-'
+		if !valid {
+			return false
+		}
+	}
+	first := name[0] >= 'a' && name[0] <= 'z' || name[0] >= '0' && name[0] <= '9'
+	last := name[len(name)-1] >= 'a' && name[len(name)-1] <= 'z' || name[len(name)-1] >= '0' && name[len(name)-1] <= '9'
+	return first && last
 }
 
 func (h *RegistrationLeaseBoundary) agentRenewal(previous, next *coordinationv1.Lease) bool {
