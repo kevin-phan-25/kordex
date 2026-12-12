@@ -254,7 +254,7 @@ for name in agent operator; do
   digest="${ref##*@}"
   sed -i "/^  - name: kordex\/$name$/,/^  - name:/ { s#newName: registry.example.invalid/platform/kordex/$name#newName: $repository#; s#newTag: .*#digest: $digest#; }" "$KUSTOMIZATION"
 done
-sed -i "s#clusterID: REPLACE_WITH_REGISTERED_CLUSTER_UUID#clusterID: $CLUSTER_ID#" "$CONFIG_OVERLAY/agent-settings.patch.yaml" "$CONFIG_OVERLAY/operator-settings.patch.yaml"
+sed -i "s#clusterID: REPLACE_WITH_REGISTERED_CLUSTER_UUID#clusterID: $CLUSTER_ID#; s#managedClusterID: REPLACE_WITH_REGISTERED_CLUSTER_UUID#managedClusterID: $CLUSTER_ID#" "$CONFIG_OVERLAY/agent-settings.patch.yaml" "$CONFIG_OVERLAY/operator-settings.patch.yaml"
 sed -i "s#controlPlaneURL: https://REPLACE_WITH_MANAGEMENT_HOST#controlPlaneURL: $HUB_URL#" "$CONFIG_OVERLAY/agent-settings.patch.yaml"
 sed -i "s#upgradeExecutionEnvironmentAllowlist: \"\"#upgradeExecutionEnvironmentAllowlist: \"${images[ansible-ee]}\"#" "$CONFIG_OVERLAY/operator-settings.patch.yaml"
 sed -i "s#upgradeImagePullSecrets: \"\"#upgradeImagePullSecrets: \"$UPGRADE_PULL_SECRETS\"#" "$CONFIG_OVERLAY/operator-settings.patch.yaml"
@@ -325,6 +325,7 @@ PY
   for settings in "$overlay_dir"/*-settings.patch.yaml; do
     [[ -f "$settings" ]] || continue
     sed -i "s#clusterID: REPLACE_WITH_REGISTERED_CLUSTER_UUID#clusterID: $CLUSTER_ID#g" "$settings"
+    sed -i "s#managedClusterID: REPLACE_WITH_REGISTERED_CLUSTER_UUID#managedClusterID: $CLUSTER_ID#g" "$settings"
     sed -i "s#controlPlaneURL: https://REPLACE_WITH_MANAGEMENT_HOST#controlPlaneURL: $HUB_URL#g" "$settings"
     sed -i 's#maintenanceEnabled: "true"#maintenanceEnabled: "false"#g' "$settings"
     if [[ "$settings" == *operator-settings.patch.yaml ]] && ! grep -q '^  upgradeExecutionEnvironmentAllowlist:' "$settings"; then

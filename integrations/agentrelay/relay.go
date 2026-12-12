@@ -30,6 +30,7 @@ const (
 	DefaultMaxRequest      = 4 << 20
 	maxResponseBytes       = 64 << 10
 	maxMappingBytes        = 1 << 20
+	agentPublicKeyHeader   = "X-Kordex-Agent-Public-Key"
 )
 
 type Route struct{ Method, Path string }
@@ -600,7 +601,7 @@ func isUntrustedIdentityHeader(lower string) bool {
 	return strings.HasPrefix(lower, "x-forwarded-") || strings.HasPrefix(lower, "x-remote-") || strings.HasPrefix(lower, "x-envoy-") || strings.HasPrefix(lower, "x-original-") || strings.HasPrefix(lower, "x-rewrite-") || strings.HasPrefix(lower, "x-authenticated-") || strings.HasPrefix(lower, "x-auth-request-") || strings.HasPrefix(lower, "x-client-cert") || strings.HasPrefix(lower, "x-ssl-client-") || strings.HasPrefix(lower, "cf-access-") || lower == "cf-connecting-ip" || lower == "true-client-ip" || lower == "forwarded" || lower == "x-real-ip" || lower == "authorization" || lower == "proxy-authorization" || strings.HasPrefix(lower, "proxy-") || lower == "proxy" || lower == "cookie" || lower == "connection" || lower == "transfer-encoding" || lower == "content-encoding"
 }
 
-var protocolHeaders = []string{"X-Kordex-Version", "X-Kordex-Cluster", "X-Kordex-Key", "X-Kordex-Time", "X-Kordex-Nonce", "X-Kordex-Signature"}
+var protocolHeaders = []string{"X-Kordex-Version", "X-Kordex-Cluster", "X-Kordex-Key", "X-Kordex-Time", "X-Kordex-Nonce", "X-Kordex-Signature", agentPublicKeyHeader}
 
 func isProtocolHeader(lower string) bool {
 	for _, name := range protocolHeaders {

@@ -136,6 +136,7 @@ func addSignedHeaders(r *http.Request, cluster string) {
 	r.Header.Set("X-Kordex-Version", "1")
 	r.Header.Set("X-Kordex-Cluster", cluster)
 	r.Header.Set("X-Kordex-Key", "fixture-key")
+	r.Header.Set(agentPublicKeyHeader, "fixture-public-key")
 	r.Header.Set("X-Kordex-Time", "fixture-time")
 	r.Header.Set("X-Kordex-Nonce", "fixture-nonce")
 	r.Header.Set("X-Kordex-Signature", "fixture-signature")
@@ -160,6 +161,9 @@ func TestFiveAllowedRoutesPreserveSignedRequestBytesAndStripHeaders(t *testing.T
 		calls.Add(1)
 		if r.Header.Get("X-Kordex-Signature") != "fixture-signature" && r.URL.Path != "/v1/agent/enroll" {
 			t.Errorf("signed header not preserved")
+		}
+		if r.URL.Path != "/v1/agent/enroll" && r.Header.Get(agentPublicKeyHeader) != "fixture-public-key" {
+			t.Errorf("agent public-key header not preserved")
 		}
 		if r.Header.Get("Authorization") != "" || r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("CF-Access-Client-Secret") != "" {
 			t.Errorf("untrusted header forwarded")

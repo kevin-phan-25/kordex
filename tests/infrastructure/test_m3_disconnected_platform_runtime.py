@@ -358,7 +358,44 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                     os.chmod(k8s_bins / bname, 0o755)
             shutil.copytree(REPO_ROOT / "deployments/kustomize/base/crds", work / "crds")
             shutil.copy2(REPO_ROOT / "deployments/kustomize/base/leases.yaml", work / "leases.yaml")
-            shutil.copy2(REPO_ROOT / "deployments/kustomize/components/agent/rbac.yaml", work / "agent-rbac.yaml")
+            shutil.copy2(
+                REPO_ROOT / "deployments/kustomize/bootstrap/connection-lease.yaml",
+                work / "connection-lease-bootstrap.yaml",
+            )
+            # Render the actual maintenance-enabled agent profile. Applying only
+            # the base agent Role omits the opt-in MaintenancePolicy read and
+            # NodeMaintenance mutation permissions that this scenario enables.
+            # Keeping the test fixture generated from the production component
+            # prevents it from drifting from the supported customer package.
+            agent_profile = work / "agent-maintenance-profile"
+            agent_profile.mkdir(mode=0o755)
+            shutil.copy2(
+                REPO_ROOT / "deployments/kustomize/components/agent/rbac.yaml",
+                agent_profile / "agent-rbac.yaml",
+            )
+            shutil.copytree(
+                REPO_ROOT / "deployments/kustomize/components/agent-maintenance",
+                agent_profile / "agent-maintenance",
+            )
+            (agent_profile / "kustomization.yaml").write_text(
+                "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+                "kind: Kustomization\n"
+                "resources:\n  - agent-rbac.yaml\n"
+                "components:\n  - agent-maintenance\n",
+                encoding="utf-8",
+            )
+            rendered_agent_rbac = subprocess.run(
+                [str(k8s_bins / "kubectl"), "kustomize", str(agent_profile)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                rendered_agent_rbac.returncode,
+                0,
+                msg=f"render maintenance-enabled agent RBAC failed:\n{rendered_agent_rbac.stderr}",
+            )
+            (work / "agent-rbac.yaml").write_text(rendered_agent_rbac.stdout, encoding="utf-8")
             shutil.copy2(REPO_ROOT / "deployments/kustomize/components/operator/rbac.yaml", work / "operator-rbac.yaml")
             pkg_policy, pkg_valid_tar, pkg_tampered_tar = _build_test_offline_package_fixture(work)
 
@@ -1924,9 +1961,15 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
                 if ! $KCTL get namespace kube-node-lease >/dev/null 2>&1; then
                   $KCTL create namespace kube-node-lease >/dev/null
                 fi
+                # A fresh cluster must receive the supported empty Lease bootstrap
+                # before admission and runtime ownership begin. The operator never
+                # recreates a missing protected Lease implicitly.
+                $KCTL create -f /mnt/work/connection-lease-bootstrap.yaml >/dev/null
+                echo "CONNECTION_LEASE_BOOTSTRAP_CREATED=true"
                 # Apply the exact production-scoped service-account RBAC.
                 $KCTL apply -f /mnt/work/operator-rbac.yaml >/dev/null
                 $KCTL apply -f /mnt/work/agent-rbac.yaml >/dev/null
+                echo "MAINTENANCE_RBAC_PROFILE_RENDERED=true"
                 $KCTL apply -f /mnt/work/leases.yaml >/dev/null
                 $KCTL apply -f /mnt/work/registration-lease-admission.yaml >/dev/null
                 $KCTL apply -f /mnt/work/admission-endpoints.yaml >/dev/null
@@ -2129,6 +2172,8 @@ class TestM3DisconnectedPlatformRuntime(unittest.TestCase):
             )
             k8s_setup = subprocess.run(["podman", "exec", anchor_name, "sh", "-c", k8s_setup_sh], capture_output=True, text=True)
             self.assertEqual(k8s_setup.returncode, 0, msg=f"k8s setup/forged rejection failed:\n{k8s_setup.stdout}\n{k8s_setup.stderr}")
+            self.assertIn("CONNECTION_LEASE_BOOTSTRAP_CREATED=true", k8s_setup.stdout)
+            self.assertIn("MAINTENANCE_RBAC_PROFILE_RENDERED=true", k8s_setup.stdout)
             self.assertIn("FORGED_MAINTENANCE_REJECTED=true", k8s_setup.stdout)
             self.assertIn("AGENT_NODE_PATCH_RBAC_DENIED=true", k8s_setup.stdout)
             self.assertIn("SERVICE_ACCOUNT_KUBECONFIGS_READY=true", k8s_setup.stdout)
