@@ -78,7 +78,7 @@ python3 -m venv "${STATE_DIR}/venv"
 PATH="${BIN_DIR}:$(dirname "$(command -v buildah)"):${PATH}" \
   "${STATE_DIR}/venv/bin/python" - <<'PY'
 import os, subprocess, sys
-expected = {"go": "go1.26.11", "helm": "v3.19.0", "kubectl": "v1.36.4", "cosign": "v3.1.4", "trivy": "0.69.3"}
+expected = {"go": "go1.26.12", "helm": "v3.19.0", "kubectl": "v1.36.4", "cosign": "v3.1.4", "trivy": "0.69.3"}
 commands = {"go": ["go", "version"], "helm": ["helm", "version", "--short"],
             "kubectl": ["kubectl", "version", "--client", "--output=yaml"],
             "cosign": ["cosign", "version"], "trivy": ["trivy", "--version"]}

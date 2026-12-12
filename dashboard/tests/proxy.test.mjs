@@ -62,6 +62,32 @@ test('approval revocation is POST-only and remains organization scoped', async (
   assert.equal(deps.calls[0].options.method, 'POST')
   for (const method of ['GET','PUT','DELETE']) assert.throws(() => scopedProxyTarget('https://hub.example', org, path, method, ''))
 })
+test('registration recovery routes are narrowly method-scoped and organization-scoped', async () => {
+  const deps = dependencies()
+  const recovery = ['clusters', id, 'registration-recoveries']
+  const initiated = await proxyManagementRequest(request('POST', '{"mode":"independent-evidence"}'), recovery, deps)
+  assert.equal(initiated.status, 200)
+  assert.equal(deps.calls[0].url.pathname, `/v1/organizations/${org}/clusters/${id}/registration-recoveries`)
+  assert.equal(deps.calls[0].options.method, 'POST')
+
+  const recoveryID = 'a0bd80f9-f097-4474-86f4-b80986fd5423'
+  const detail = [...recovery, recoveryID]
+  assert.equal(scopedProxyTarget('https://hub.example', org, detail, 'GET', '').pathname,
+    `/v1/organizations/${org}/clusters/${id}/registration-recoveries/${recoveryID}`)
+  const approved = [...detail, 'approve']
+  const approval = await proxyManagementRequest(request('POST', '{}'), approved, deps)
+  assert.equal(approval.status, 200)
+  assert.equal(deps.calls[1].url.pathname, `/v1/organizations/${org}/clusters/${id}/registration-recoveries/${recoveryID}/approve`)
+  const operatorKey = ['clusters', id, 'registration-recovery-operator-key']
+  assert.equal(scopedProxyTarget('https://hub.example', org, operatorKey, 'PUT', '').pathname,
+    `/v1/organizations/${org}/clusters/${id}/registration-recovery-operator-key`)
+
+  for (const method of ['GET', 'PUT', 'DELETE']) assert.throws(() => scopedProxyTarget('https://hub.example', org, recovery, method, ''))
+  for (const method of ['POST', 'PUT', 'DELETE']) assert.throws(() => scopedProxyTarget('https://hub.example', org, detail, method, ''))
+  for (const method of ['GET', 'PUT', 'DELETE']) assert.throws(() => scopedProxyTarget('https://hub.example', org, approved, method, ''))
+  assert.throws(() => scopedProxyTarget('https://hub.example', org,
+    ['clusters', id, 'registration-recoveries', recoveryID, 'unapproved-action'], 'POST', ''))
+})
 test('concurrency policy reads and revision-checked updates stay under the active organization', async () => {
   const deps = dependencies()
   const target = scopedProxyTarget('https://hub.example', org, ['concurrency-policy'], 'PUT', '')

@@ -395,9 +395,6 @@ func (r *Reconciler) Reconcile(ctx context.Context, request ctrl.Request) (recon
 		}
 		return retry, r.transition(ctx, &m, "Draining", "NodeCordoned")
 	case "Draining":
-		if m.Status.Phase == "Blocked" {
-			return retry, r.transition(ctx, &m, "Draining", "SafetyRestored")
-		}
 		if result, err = r.Checker.AllRecovered(ctx, m.Status.Evictions); err != nil {
 			return retry, err
 		}
@@ -454,6 +451,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, request ctrl.Request) (recon
 				return retry, nil
 			}
 			return retry, err
+		}
+		if m.Status.Phase == "Blocked" {
+			// Keep a PDB-blocked operation durably blocked while the actual
+			// eviction boundary is still rejecting it. Re-entering Draining
+			// before each attempt creates a Blocked/Draining event pair on every
+			// retry and can exhaust the bounded audit journal while a replacement
+			// pod is becoming healthy. Record the resume only with the accepted
+			// eviction, which proves the protected action boundary cleared.
+			return retry, r.persist(ctx, &m, "Draining", "EvictionAccepted", string(pod.UID), true)
 		}
 		return retry, r.checkpoint(ctx, &m, "EvictionAccepted", string(pod.UID))
 	case "Executing":

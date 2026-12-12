@@ -331,10 +331,13 @@ done
 resign_bundle
 KUSTOMIZE_OUT="$TMP/configured-kustomize"
 HELM_OUT="$TMP/configured-helm"
+TEST_CLUSTER_ID=733ff86d-5dd0-4ad9-8476-0910f9eac046
 KORDEX_RELEASE_PUBLIC_KEY="$TMP/release-public.pem" "$ROOT/scripts/configure-offline-kustomize.sh" \
-  "$BUNDLE" "$LOCK" 733ff86d-5dd0-4ad9-8476-0910f9eac046 https://hub.dc.example "$TMP/keys.json" "$KUSTOMIZE_OUT" >/dev/null
+  "$BUNDLE" "$LOCK" "$TEST_CLUSTER_ID" https://hub.dc.example "$TMP/keys.json" "$KUSTOMIZE_OUT" >/dev/null
 KORDEX_RELEASE_PUBLIC_KEY="$TMP/release-public.pem" "$ROOT/scripts/configure-offline-helm.sh" \
   "$BUNDLE" "$LOCK" "$HELM_OUT" >/dev/null
+grep -Fq "clusterID: $TEST_CLUSTER_ID" "$KUSTOMIZE_OUT/overlays/self-managed/agent-settings.patch.yaml"
+grep -Fq "managedClusterID: $TEST_CLUSTER_ID" "$KUSTOMIZE_OUT/overlays/self-managed/agent-settings.patch.yaml"
 for image in agent operator; do
   case "$image" in agent) digest_number=1 ;; operator) digest_number=2 ;; esac
   digest="sha256:$(printf '%064d' "$digest_number")"

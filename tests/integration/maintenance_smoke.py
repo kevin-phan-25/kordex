@@ -450,8 +450,44 @@ def print_operator_diagnostics():
 with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
     directory = Path(directory)
     primary_error = None
-    authorization_profile_resources = []
+    authorization_profile_releases = []
     try:
+        # Test actual Helm install/upgrade behavior without running a second
+        # agent alongside the host-process fixture. Only the Deployment is
+        # scaled to zero; packaged RBAC, identity, and Lease resources remain
+        # untouched.
+        post_renderer = directory/'scale-agent-deployment-to-zero.py'
+        post_renderer.write_text('''#!/usr/bin/env python3
+import sys
+import yaml
+objects = list(yaml.safe_load_all(sys.stdin))
+for item in objects:
+    if isinstance(item, dict) and item.get("kind") == "Deployment" and item.get("metadata", {}).get("name", "").endswith("-agent"):
+        item.setdefault("spec", {})["replicas"] = 0
+sys.stdout.write(yaml.safe_dump_all(objects, sort_keys=False))
+''')
+        post_renderer.chmod(0o700)
+
+        def helm_agent_release(release, maintenance_enabled, image_tag='ci'):
+            enabled = 'true' if maintenance_enabled else 'false'
+            args = [helm, 'upgrade', '--install', release,
+                str(root/'deployments/helm/kordex-agent'), '--namespace', namespace,
+                '--set', 'clusterID='+cluster_id,
+                '--set', 'controlPlaneURL=https://hub.example',
+                '--set', 'enrollmentSecretName=enrollment',
+                '--set', 'image.repository=localhost/kordex/agent',
+                '--set', 'image.tag='+image_tag,
+                '--set', 'image.pullPolicy=IfNotPresent',
+                '--set', 'maintenance.enabled='+enabled,
+                '--post-renderer', str(post_renderer)]
+            result = subprocess.run(args, text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, check=False, timeout=180)
+            if result.returncode != 0:
+                raise RuntimeError('actual Helm install/upgrade failed for '+release+': '+result.stdout[-4000:])
+            if release not in authorization_profile_releases:
+                authorization_profile_releases.append(release)
+            return result.stdout
+
         # Set a default namespace in a private kubeconfig copy, without overriding explicit ledger namespaces.
         config = json.loads(k('config', 'view', '--raw', '-o', 'json'))
         for entry in config['contexts']:
@@ -522,11 +558,28 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
                          'templates/rbac.yaml']:
             chart('kordex-operator', template, cluster_id,
                   ['hubPublicKeysConfigMap=hub-trust'], operator_chart_args)
-        # The agent chart alone creates and retains the initially unowned
-        # connection Lease. The operator later initializes it under admission.
-        for template in ['templates/identity.yaml', 'templates/rbac.yaml']:
-            chart('kordex-agent', template, cluster_id, ['controlPlaneURL=https://hub.example',
-                  'enrollmentSecretName=enrollment', 'maintenance.enabled=false'])
+        # Initial installation bootstraps the unowned Lease before the
+        # operator's admission webhook is active. A second upgrade and clean
+        # release install below exercise the live lookup/retention lifecycle
+        # with admission enabled.
+        helm_agent_release('smoke', False)
+        initial_connection = json.loads(k('get', 'lease', 'kordex-hub-connection', '-o', 'json'))
+        bootstrap_lease_uid = initial_connection['metadata'].get('uid')
+        if not bootstrap_lease_uid or initial_connection.get('spec', {}).get('holderIdentity'):
+            raise RuntimeError('initial Helm bootstrap did not create an unclaimed connection Lease')
+        initial_hooks = [item for item in yaml.safe_load_all(
+            command([helm, 'get', 'hooks', 'smoke', '-n', namespace])) if isinstance(item, dict)]
+        hook_identities = {(item.get('kind'), item.get('metadata', {}).get('name'))
+                           for item in initial_hooks}
+        if {('Lease', 'kordex-hub-connection'),
+                ('Secret', 'smoke-agent-identity')} - hook_identities:
+            raise RuntimeError('fresh Helm install did not record retained bootstrap resources as hooks')
+        initial_manifest = [item for item in yaml.safe_load_all(
+            command([helm, 'get', 'manifest', 'smoke', '-n', namespace])) if isinstance(item, dict)]
+        if any((item.get('kind') == 'Lease' and item.get('metadata', {}).get('name') == 'kordex-hub-connection')
+               or (item.get('kind') == 'Secret' and item.get('metadata', {}).get('name') == 'smoke-agent-identity')
+               for item in initial_manifest):
+            raise RuntimeError('retained bootstrap state leaked into the normal Helm release manifest')
 
         agent_config = directory/'agent.kubeconfig'
         service_account_config(agent_config, 'smoke-agent')
@@ -556,32 +609,9 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
             return response.get('status', {}).get('allowed') is True
 
         def install_authorization_profile(release, maintenance_enabled):
-            enabled = 'true' if maintenance_enabled else 'false'
-            manifest = command([helm, 'template', release,
-                str(root/'deployments/helm/kordex-agent'), '--namespace', namespace,
-                '--kube-version', '1.30.0', '--show-only', 'templates/rbac.yaml',
-                '--set', 'clusterID='+cluster_id,
-                '--set', 'controlPlaneURL=https://hub.example',
-                '--set', 'enrollmentSecretName=enrollment',
-                '--set', 'maintenance.enabled='+enabled])
-            rendered_objects = [item for item in yaml.safe_load_all(manifest)
-                                if isinstance(item, dict)]
-            if not rendered_objects:
-                raise RuntimeError('Helm authorization profile rendered no RBAC resources')
-            command([kubectl, 'apply', '-f', '-'], manifest)
-            for item in rendered_objects:
-                kind = item.get('kind')
-                metadata = item.get('metadata', {})
-                if kind in {'ServiceAccount', 'Role', 'RoleBinding', 'ClusterRole',
-                            'ClusterRoleBinding'} and metadata.get('name'):
-                    authorization_profile_resources.append((kind,
-                        metadata.get('namespace', namespace), metadata['name']))
-            service_account = next((item.get('metadata', {}).get('name')
-                for item in rendered_objects if item.get('kind') == 'ServiceAccount'), None)
-            if not service_account:
-                raise RuntimeError('Helm authorization profile omitted its ServiceAccount')
+            helm_agent_release(release, maintenance_enabled)
             kubeconfig = directory/(release+'.kubeconfig')
-            service_account_config(kubeconfig, service_account, namespace)
+            service_account_config(kubeconfig, release+'-agent', namespace)
             return kubeconfig
 
         def verify_authorization_profile(kubeconfig, maintenance_enabled, label):
@@ -744,9 +774,7 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
                 or not agent_can('update', 'leases.coordination.k8s.io', 'kordex-hub-connection')):
             raise RuntimeError('maintenance-disabled agent cannot access its renewal Lease permissions')
 
-        chart('kordex-agent', 'templates/rbac.yaml', cluster_id,
-              ['controlPlaneURL=https://hub.example', 'enrollmentSecretName=enrollment',
-               'maintenance.enabled=true'])
+        helm_agent_release('smoke', True)
         if not agent_can('create', 'nodemaintenances.operations.kordex.local'):
             raise RuntimeError('explicitly enabled agent is missing NodeMaintenance create permission')
         for action, resource in (
@@ -794,6 +822,7 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
 
         projection_thread = threading.Thread(target=refresh_identity_projection, daemon=True)
         projection_thread.start()
+
         def initialized_connection_lease():
             lease = json.loads(k('get', 'lease', 'kordex-hub-connection', '-o', 'json'))
             annotations = lease.get('metadata', {}).get('annotations', {})
@@ -808,29 +837,112 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
                'spec': {'type': 'ClusterIP', 'selector': {'app.kubernetes.io/name': 'kordex-operator',
                     'app.kubernetes.io/instance': 'smoke'},
                     'ports': [{'name': 'https', 'port': 443, 'targetPort': 'admission', 'protocol': 'TCP'}]}})
+        operator_image_tag = os.environ.get('KORDEX_OPERATOR_IMAGE_TAG', 'ci')
         chart_args = operator_chart_args + ['--set', 'registrationRecoveryAdmission.agentServiceAccount=smoke-agent',
             # kind load docker-image imports this host-local reference into each
             # node's containerd image store. Using the explicit localhost name
             # avoids an accidental Docker Hub pull of the same image name.
-            '--set', 'image.repository=localhost/kordex/operator', '--set', 'image.tag=ci',
+            '--set', 'image.repository=localhost/kordex/operator', '--set', 'image.tag='+operator_image_tag,
             '--set', 'image.pullPolicy=IfNotPresent']
         chart('kordex-operator', 'templates/deployment.yaml', cluster_id,
               ['hubPublicKeysConfigMap=hub-trust'], chart_args)
         # Install the operator once before the webhook configuration so it can
-        # initialize the agent-chart-provisioned empty Lease. Its readyz stays false
+        # initialize the separately created empty bootstrap Lease. Its readyz stays false
         # without admission, and maintenance remains disabled during bootstrap.
-        wait_for(initialized_connection_lease)
+        initialized_connection = wait_for(initialized_connection_lease)
+        connection_identity = (
+            initialized_connection['metadata'].get('uid'),
+            initialized_connection.get('spec', {}).get('holderIdentity'),
+            initialized_connection.get('metadata', {}).get('annotations', {}).get(
+                'operations.kordex.local/cluster-uid'),
+            initialized_connection.get('metadata', {}).get('annotations', {}).get(
+                'operations.kordex.local/fencing-generation'),
+        )
+        if connection_identity[0] != bootstrap_lease_uid or connection_identity[1] != cluster_id:
+            raise RuntimeError('operator initialization changed the bootstrapped connection Lease identity')
         chart('kordex-operator', 'templates/registration-lease-admission.yaml', cluster_id,
               ['hubPublicKeysConfigMap=hub-trust'], operator_chart_args)
         k('-n', namespace, 'rollout', 'status', 'deployment/smoke-operator', '--timeout=120s')
         wait_for(admission_service_ready)
 
-        # Exercise replacement registration with the actual customer Helm
-        # configuration while maintenance remains disabled. This covers the
-        # RC11/RC12 deployment gap before the positive maintenance cases below.
-        chart('kordex-agent', 'templates/rbac.yaml', cluster_id,
-              ['controlPlaneURL=https://hub.example', 'enrollmentSecretName=enrollment',
-               'maintenance.enabled=false'])
+        # This is a real Helm installation with the protection webhook active.
+        # lookup must omit the existing runtime Lease from the release manifest.
+        helm_agent_release('smoke', False)
+        initial_connection = json.loads(k('-n', namespace, 'get', 'lease', 'kordex-hub-connection', '-o', 'json'))
+        smoke_manifest = [item for item in yaml.safe_load_all(
+            command([helm, 'get', 'manifest', 'smoke', '-n', namespace])) if isinstance(item, dict)]
+        if any(item.get('kind') == 'Lease' and item.get('metadata', {}).get('name') == 'kordex-hub-connection'
+               for item in smoke_manifest):
+            raise RuntimeError('Helm release unexpectedly owns the protected connection Lease after clean install')
+        for enabled in (True, False):
+            helm_agent_release('smoke', enabled)
+            verify_authorization_profile(agent_config, enabled,
+                'smoke Helm maintenance '+('enabled' if enabled else 'disabled')+' transition')
+            lease = json.loads(k('-n', namespace, 'get', 'lease', 'kordex-hub-connection', '-o', 'json'))
+            observed_identity = (
+                lease['metadata']['uid'],
+                lease.get('spec', {}).get('holderIdentity'),
+                lease['metadata'].get('annotations', {}).get(
+                    'operations.kordex.local/cluster-uid'),
+                lease['metadata'].get('annotations', {}).get(
+                    'operations.kordex.local/fencing-generation'),
+            )
+            if observed_identity != connection_identity:
+                raise RuntimeError('Helm maintenance transition changed protected connection Lease identity')
+
+        # Rollback only between corrected chart revisions whose stored
+        # manifests both omit the runtime-owned Lease. A pre-fix release
+        # manifest containing that Lease is deliberately not treated as a
+        # supported rollback target under active admission.
+        lifecycle_config = install_authorization_profile('smoke-lifecycle', False)
+        lifecycle_manifest = [item for item in yaml.safe_load_all(
+            command([helm, 'get', 'manifest', 'smoke-lifecycle', '-n', namespace])) if isinstance(item, dict)]
+        if any((item.get('kind') == 'Secret' and item.get('metadata', {}).get('name') == 'smoke-lifecycle-agent-identity')
+               or (item.get('kind') == 'Lease' and item.get('metadata', {}).get('name') == 'kordex-hub-connection')
+               for item in lifecycle_manifest):
+            raise RuntimeError('retained identity Secret or connection Lease is in the clean Helm release manifest')
+        lifecycle_hooks = [item for item in yaml.safe_load_all(
+            command([helm, 'get', 'hooks', 'smoke-lifecycle', '-n', namespace])) if isinstance(item, dict)]
+        if ('Secret', 'smoke-lifecycle-agent-identity') not in {
+                (item.get('kind'), item.get('metadata', {}).get('name')) for item in lifecycle_hooks}:
+            raise RuntimeError('clean Helm release did not record its identity bootstrap hook')
+        lifecycle_secret_before = json.loads(k('-n', namespace, 'get', 'secret',
+            'smoke-lifecycle-agent-identity', '-o', 'json'))
+        lifecycle_secret_identity = (
+            lifecycle_secret_before['metadata'].get('uid'),
+            lifecycle_secret_before.get('data', {}).get('state.json'),
+        )
+        lifecycle_history = json.loads(command([helm, 'history', 'smoke-lifecycle',
+            '-n', namespace, '-o', 'json']))
+        if not lifecycle_history:
+            raise RuntimeError('Helm lifecycle release has no initial revision')
+        first_revision = str(lifecycle_history[-1]['revision'])
+        helm_agent_release('smoke-lifecycle', False, image_tag='ci-upgrade')
+        command([helm, 'rollback', 'smoke-lifecycle', first_revision, '--namespace', namespace,
+                 '--wait', '--timeout', '180s'])
+        verify_authorization_profile(lifecycle_config, False, 'Helm rollback maintenance-disabled profile')
+        lifecycle_lease = json.loads(k('-n', namespace, 'get', 'lease',
+            'kordex-hub-connection', '-o', 'json'))
+        lifecycle_identity = (
+            lifecycle_lease['metadata']['uid'],
+            lifecycle_lease.get('spec', {}).get('holderIdentity'),
+            lifecycle_lease['metadata'].get('annotations', {}).get(
+                'operations.kordex.local/cluster-uid'),
+            lifecycle_lease['metadata'].get('annotations', {}).get(
+                'operations.kordex.local/fencing-generation'),
+        )
+        if lifecycle_identity != connection_identity:
+            raise RuntimeError('Helm upgrade/rollback changed protected connection Lease identity')
+        lifecycle_secret_after = json.loads(k('-n', namespace, 'get', 'secret',
+            'smoke-lifecycle-agent-identity', '-o', 'json'))
+        if (lifecycle_secret_after['metadata'].get('uid'),
+                lifecycle_secret_after.get('data', {}).get('state.json')) != lifecycle_secret_identity:
+            raise RuntimeError('Helm upgrade/rollback changed retained identity Secret state')
+        print('Live Helm lifecycle passed: active-admission installation, maintenance enable/disable, '
+              'revision upgrade/rollback, exact RBAC transitions, protected Lease identity retained.', flush=True)
+
+        # The actual Helm chart installed the agent RBAC while maintenance was
+        # disabled. Registration recovery is tested below using this service account.
         rendered_replacement = command([helm, 'template', 'smoke', str(root/'deployments/helm/kordex-agent'),
             '--namespace', namespace, '--kube-version', '1.30.0', '--show-only', 'templates/deployment.yaml',
             '--set', 'clusterID='+cluster_id, '--set', 'managedClusterID='+cluster_id,
@@ -856,6 +968,38 @@ with tempfile.TemporaryDirectory(prefix='kordex-maintenance-') as directory:
         old_state = json.loads(old_identity_state)
         if old_state.get('clusterId') != cluster_id or not old_state.get('clusterUid'):
             raise RuntimeError('original agent registration state was not durably projected')
+        registered_secret_before = json.loads(k('-n', namespace, 'get', 'secret',
+            identity_secret, '-o', 'json'))
+        registered_secret_identity = (
+            registered_secret_before['metadata'].get('uid'),
+            registered_secret_before.get('data', {}).get('state.json'),
+        )
+        registered_history = json.loads(command([helm, 'history', 'smoke',
+            '-n', namespace, '-o', 'json']))
+        if not registered_history:
+            raise RuntimeError('registered Helm release has no rollback revision')
+        registered_revision = str(registered_history[-1]['revision'])
+        helm_agent_release('smoke', False, image_tag='ci-rollback-check')
+        command([helm, 'rollback', 'smoke', registered_revision, '--namespace', namespace,
+                 '--wait', '--timeout', '180s'])
+        verify_authorization_profile(agent_config, False, 'Helm rollback with registered identity')
+        registered_secret_after = json.loads(k('-n', namespace, 'get', 'secret',
+            identity_secret, '-o', 'json'))
+        if (registered_secret_after['metadata'].get('uid'),
+                registered_secret_after.get('data', {}).get('state.json')) != registered_secret_identity:
+            raise RuntimeError('Helm rollback changed registered agent identity state')
+        lease_after_registered_rollback = json.loads(k('-n', namespace, 'get', 'lease',
+            'kordex-hub-connection', '-o', 'json'))
+        observed_lease_identity = (
+            lease_after_registered_rollback['metadata'].get('uid'),
+            lease_after_registered_rollback.get('spec', {}).get('holderIdentity'),
+            lease_after_registered_rollback.get('metadata', {}).get('annotations', {}).get(
+                'operations.kordex.local/cluster-uid'),
+            lease_after_registered_rollback.get('metadata', {}).get('annotations', {}).get(
+                'operations.kordex.local/fencing-generation'),
+        )
+        if observed_lease_identity != connection_identity:
+            raise RuntimeError('Helm rollback changed the registered connection Lease identity')
         connection_before_recovery = json.loads(k('-n', namespace, 'get', 'lease',
             'kordex-hub-connection', '-o', 'json'))
         cluster_uid = json.loads(k('get', 'namespace', 'kube-system', '-o', 'json'))['metadata']['uid']
@@ -1111,10 +1255,18 @@ func main() { _, key, err := ed25519.GenerateKey(rand.Reader); if err != nil { p
                 raise RuntimeError('maintenance-disabled replacement gained execution permission during recovery')
             agent_runtime_env = dict(agent_env, KORDEX_CLUSTER_ID=replacement_id,
                 KORDEX_MANAGED_CLUSTER_ID=cluster_id, KORDEX_ENABLE_MAINTENANCE='false')
+            transferred_connection = json.loads(k('-n', namespace, 'get', 'lease',
+                'kordex-hub-connection', '-o', 'json'))
+            connection_identity = (
+                transferred_connection['metadata'].get('uid'),
+                transferred_connection.get('spec', {}).get('holderIdentity'),
+                transferred_connection['metadata'].get('annotations', {}).get(
+                    'operations.kordex.local/cluster-uid'),
+                transferred_connection['metadata'].get('annotations', {}).get(
+                    'operations.kordex.local/fencing-generation'),
+            )
             print('Authorized Kubernetes recovery passed: two distinct OIDC subjects, operator-signed Lease CAS receipt, fencing generation 1, database completion, replacement active, and old registration absent from active authority.', flush=True)
-        chart('kordex-agent', 'templates/rbac.yaml', cluster_id,
-              ['controlPlaneURL=https://hub.example', 'enrollmentSecretName=enrollment',
-               'maintenance.enabled=true'])
+        helm_agent_release('smoke', True)
         print('Registration recovery smoke passed: maintenance-disabled Helm RBAC, signed replacement evidence, preserved permanent identity and Lease, pending approval, and safe return to the old registration after cancellation.')
 
         # Capture the operator-initialized holder. The real agent process below
@@ -1460,20 +1612,63 @@ func main() { _, key, err := ed25519.GenerateKey(rand.Reader); if err != nil { p
                     cleanup_errors.append(error)
             else:
                 processes.remove(process)
+        if cleanup_errors and primary_error is not None:
+            summary = '; '.join(str(error) for error in cleanup_errors)
+            print(f'Process cleanup also failed after the smoke failure: {summary}')
+        retained_secret_snapshots = {}
+        for release in authorization_profile_releases:
+            secret_name = release+'-agent-identity'
+            result = subprocess.run([kubectl, '-n', namespace, 'get', 'secret', secret_name, '-o', 'json'],
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+            if result.returncode == 0:
+                secret = json.loads(result.stdout)
+                retained_secret_snapshots[secret_name] = (
+                    secret.get('metadata', {}).get('uid'),
+                    secret.get('data', {}).get('state.json'),
+                )
+            elif 'not found' not in result.stderr.lower():
+                cleanup_errors.append(RuntimeError('could not verify retained identity Secret before Helm uninstall'))
+        for release in reversed(authorization_profile_releases):
+            result = subprocess.run([helm, 'uninstall', release, '--namespace', namespace,
+                                     '--wait', '--timeout', '180s'], text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
+            if result.returncode != 0:
+                cleanup_errors.append(RuntimeError(
+                    'could not safely uninstall temporary Helm release '+release+': '+result.stdout[-1200:]))
+        for secret_name, expected_identity in retained_secret_snapshots.items():
+            result = subprocess.run([kubectl, '-n', namespace, 'get', 'secret', secret_name, '-o', 'json'],
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+            if result.returncode != 0:
+                cleanup_errors.append(RuntimeError('Helm uninstall removed retained identity Secret '+secret_name))
+                continue
+            secret = json.loads(result.stdout)
+            observed_identity = (
+                secret.get('metadata', {}).get('uid'),
+                secret.get('data', {}).get('state.json'),
+            )
+            if observed_identity != expected_identity:
+                cleanup_errors.append(RuntimeError('Helm uninstall changed retained identity Secret '+secret_name))
+        if 'connection_identity' in locals():
+            try:
+                lease = json.loads(k('-n', namespace, 'get', 'lease',
+                    'kordex-hub-connection', '-o', 'json'))
+                retained_identity = (
+                    lease['metadata']['uid'],
+                    lease.get('spec', {}).get('holderIdentity'),
+                    lease['metadata'].get('annotations', {}).get(
+                        'operations.kordex.local/cluster-uid'),
+                    lease['metadata'].get('annotations', {}).get(
+                        'operations.kordex.local/fencing-generation'),
+                )
+                if retained_identity != connection_identity:
+                    raise RuntimeError('Helm uninstall changed protected connection Lease identity')
+            except Exception as error:
+                cleanup_errors.append(error)
         if cleanup_errors:
             summary = '; '.join(str(error) for error in cleanup_errors)
             if primary_error is not None:
-                print(f'Process cleanup also failed after the smoke failure: {summary}')
+                print(f'Helm cleanup or protected Lease verification also failed: {summary}')
             else:
                 raise cleanup_errors[0]
-        for kind, resource_namespace, name in reversed(authorization_profile_resources):
-            args = ['delete', kind.lower(), name, '--ignore-not-found=true', '--wait=true']
-            if kind not in {'ClusterRole', 'ClusterRoleBinding'}:
-                args[1:1] = ['-n', resource_namespace]
-            result = subprocess.run([kubectl, *args], text=True, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, check=False)
-            if result.returncode != 0:
-                print('Could not clean temporary RBAC profile resource '+kind+'/'+name+': '
-                      +result.stdout[-1000:])
         for log in logs:
             log.close()

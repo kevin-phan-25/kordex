@@ -119,6 +119,10 @@ class RegistrationLeaseAdmissionPackaging(unittest.TestCase):
             shutil.copytree(ROOT / "deployments/kustomize", copy)
             (copy / "overlays/self-managed/keys.json").write_text('{"keys":[]}', encoding="utf-8")
             rendered = subprocess.run([self.kubectl, "kustomize", str(copy / "overlays/self-managed")], cwd=ROOT, capture_output=True, text=True)
+            bootstrap_lease = yaml.safe_load(
+                (copy / "bootstrap" / "connection-lease.yaml").read_text(encoding="utf-8")
+            )
+            customer_docs = (copy / "README.md").read_text(encoding="utf-8")
         self.assertEqual(rendered.returncode, 0, rendered.stderr)
         objects = documents(rendered.stdout)
         webhook_config = next(obj for obj in objects if obj.get("kind") == "ValidatingWebhookConfiguration" and obj.get("metadata", {}).get("name") == "kordex-registration-recovery")
@@ -127,8 +131,26 @@ class RegistrationLeaseAdmissionPackaging(unittest.TestCase):
         self.assertEqual({item["name"] for item in webhook["matchConditions"]}, {"kordex-namespace", "connection-lease-name"})
         self.assertEqual(webhook["clientConfig"]["caBundle"], "", "unpatched empty trust must leave API admission closed")
         self.assertEqual(webhook["rules"][0]["resources"], ["leases"])
-        connection_lease = next(obj for obj in objects if obj.get("kind") == "Lease" and obj.get("metadata", {}).get("name") == "kordex-hub-connection")
-        self.assertEqual(connection_lease.get("spec", {}), {}, "Kustomize must install an unowned initial Lease")
+        connection_leases = [
+            obj for obj in objects
+            if obj.get("kind") == "Lease"
+            and obj.get("metadata", {}).get("name") == "kordex-hub-connection"
+        ]
+        self.assertEqual(
+            connection_leases, [],
+            "normal Kustomize overlays must not own the runtime-managed connection Lease",
+        )
+        self.assertEqual(bootstrap_lease.get("apiVersion"), "coordination.k8s.io/v1")
+        self.assertEqual(bootstrap_lease.get("kind"), "Lease")
+        self.assertEqual(bootstrap_lease.get("metadata", {}).get("name"), "kordex-hub-connection")
+        self.assertEqual(bootstrap_lease.get("metadata", {}).get("namespace"), "kordex-system")
+        self.assertNotIn("spec", bootstrap_lease, "bootstrap Lease must start unowned")
+        bootstrap_annotations = bootstrap_lease["metadata"].get("annotations", {})
+        self.assertEqual(bootstrap_annotations.get("helm.sh/resource-policy"), "keep")
+        self.assertEqual(bootstrap_annotations.get("argocd.argoproj.io/sync-options"), "Prune=false")
+        self.assertEqual(bootstrap_annotations.get("kustomize.toolkit.fluxcd.io/prune"), "disabled")
+        self.assertIn("kubectl create -f deployments/kustomize/bootstrap/connection-lease.yaml", customer_docs)
+        self.assertIn("skip Lease creation when it already exists", customer_docs)
         deployment = next(obj for obj in objects if obj.get("kind") == "Deployment" and obj.get("metadata", {}).get("name") == "kordex-operator")
         pod_spec = deployment["spec"]["template"]["spec"]
         admission_volume = next(volume for volume in pod_spec["volumes"] if volume["name"] == "k3s-admission-tls")
@@ -141,12 +163,15 @@ class RegistrationLeaseAdmissionPackaging(unittest.TestCase):
 
 
 class MaintenanceSmokeLeaseFixture(unittest.TestCase):
-    def test_connection_lease_fixture_is_rendered_from_agent_chart_only(self) -> None:
+    def test_connection_lease_fixture_uses_retained_helm_bootstrap_hooks(self) -> None:
         source = MAINTENANCE_SMOKE.read_text(encoding="utf-8")
         self.assertNotIn("templates/connection-lease.yaml", source)
-        self.assertIn("'templates/identity.yaml', 'templates/rbac.yaml'", source)
-        operator_templates = "'templates/ledger.yaml', 'templates/capabilities-lease.yaml',\n                         'templates/rbac.yaml'"
-        self.assertIn(operator_templates, source)
+        self.assertIn("def helm_agent_release(release, maintenance_enabled", source)
+        self.assertIn("helm_agent_release('smoke', False)", source)
+        self.assertIn("command([helm, 'get', 'hooks'", source)
+        self.assertIn("('Lease', 'kordex-hub-connection')", source)
+        self.assertIn("retained bootstrap resources as hooks", source)
+        self.assertIn("retained bootstrap state leaked into the normal Helm release manifest", source)
 
 
 if __name__ == "__main__":

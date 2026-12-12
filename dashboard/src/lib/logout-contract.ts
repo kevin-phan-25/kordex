@@ -13,14 +13,23 @@ export function logoutCompletionRedirect(appURL:string,hasSession:boolean,apiTok
   return postLogoutRedirect(appURL,new URL(path,appURL).toString())
 }
 
+// The end-session endpoint is trusted only when it is advertised by the
+// TLS-validated discovery document whose issuer exactly matches configuration.
+// OIDC permits a provider to host this endpoint on a different HTTPS origin;
+// callers must never accept an endpoint supplied by the browser.
 export function validateEndSessionMetadata(issuer:string,metadata:unknown):string{
   if(!metadata||typeof metadata!=='object')throw new Error('Invalid OIDC discovery metadata')
   const value=metadata as Record<string,unknown>
   if(value.issuer!==issuer||typeof value.end_session_endpoint!=='string')throw new Error('Invalid OIDC end-session metadata')
-  return value.end_session_endpoint
+  const issuerURL=new URL(issuer),endpoint=new URL(value.end_session_endpoint)
+  if(issuerURL.protocol!=='https:'||endpoint.protocol!=='https:'||
+    endpoint.username||endpoint.password||endpoint.hash){
+    throw new Error('Invalid OIDC end-session endpoint')
+  }
+  return endpoint.toString()
 }
 
-export function buildKeycloakLogoutURL(input:{
+export function buildOIDCLogoutURL(input:{
   appURL:string
   issuer:string
   endSessionEndpoint:string
@@ -28,9 +37,8 @@ export function buildKeycloakLogoutURL(input:{
   postLogoutRedirectURI:string
 }){
   const issuer=new URL(input.issuer),endpoint=new URL(input.endSessionEndpoint)
-  const expectedPath=`${issuer.pathname.replace(/\/$/,'')}/protocol/openid-connect/logout`
-  if(issuer.protocol!=='https:'||endpoint.protocol!=='https:'||endpoint.origin!==issuer.origin||
-    endpoint.pathname!==expectedPath||endpoint.search||endpoint.hash){
+  if(issuer.protocol!=='https:'||endpoint.protocol!=='https:'||
+    endpoint.username||endpoint.password||endpoint.hash){
     throw new Error('Invalid OIDC end-session endpoint')
   }
   if(!input.clientId)throw new Error('Incomplete OIDC logout request')

@@ -4,8 +4,12 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -14,6 +18,82 @@ import (
 	"kordex.local/api/protocol"
 	"kordex.local/control-plane/internal/store"
 )
+
+type registrationRecoveryIdentityVerifier map[string]string
+
+func (v registrationRecoveryIdentityVerifier) Verify(_ context.Context, token string) (string, error) {
+	subject, ok := v[token]
+	if !ok {
+		return "", errors.New("invalid test token")
+	}
+	return subject, nil
+}
+
+type registrationRecoveryIdentityRepository struct {
+	Repository
+	FleetRepository
+	RegistrationRecoveryRepository
+	roles      map[string]string
+	gotSubject string
+	gotActor   string
+}
+
+func (r *registrationRecoveryIdentityRepository) Membership(_ context.Context, _, subject string) (string, error) {
+	if role := r.roles[subject]; role != "" {
+		return role, nil
+	}
+	return "", store.ErrUnauthorized
+}
+func (r *registrationRecoveryIdentityRepository) IsTokenRevoked(context.Context, []byte) (bool, error) {
+	return false, nil
+}
+func (r *registrationRecoveryIdentityRepository) RevokeToken(context.Context, []byte, time.Time, string, string) error {
+	return nil
+}
+
+func (r *registrationRecoveryIdentityRepository) RegisterRegistrationRecoveryOperatorKey(_ context.Context, _, _, subject, actor, _ string, _ ed25519.PublicKey) error {
+	r.gotSubject, r.gotActor = subject, actor
+	return nil
+}
+
+func TestRegistrationRecoveryOperatorKeyUsesVerifiedSubjectAndPrefixedAuditActor(t *testing.T) {
+	const subject = "raw-verified-oidc-subject"
+	const organization = "55555555-5555-4555-8555-555555555555"
+	const cluster = "a9fa8677-6480-4581-8cde-949b6577eb5c"
+	verifier := registrationRecoveryIdentityVerifier{"valid-admin": subject}
+	repository := &registrationRecoveryIdentityRepository{roles: map[string]string{subject: "administrator"}}
+	handler := NewWithOptions(repository, "", "Kordex", slog.Default(), Options{Verifier: verifier})
+	public, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := x509.MarshalPKIXPublicKey(public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(map[string]string{"publicKeyPem": string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: encoded}))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := func(token string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPut, "/v1/organizations/"+organization+"/clusters/"+cluster+"/registration-recovery-operator-key", strings.NewReader(string(body)))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		return response
+	}
+	if response := request("valid-admin"); response.Code != http.StatusOK {
+		t.Fatalf("administrator registration failed: status=%d body=%s", response.Code, response.Body.String())
+	}
+	if repository.gotSubject != subject || repository.gotActor != "oidc:"+subject {
+		t.Fatalf("authorization/audit identities were not separated: subject=%q actor=%q", repository.gotSubject, repository.gotActor)
+	}
+	if response := request("forged-token"); response.Code != http.StatusUnauthorized {
+		t.Fatalf("unverified token reached recovery-key repository: status=%d body=%s", response.Code, response.Body.String())
+	}
+}
 
 type recoveryAgentHTTPRepository struct {
 	Repository

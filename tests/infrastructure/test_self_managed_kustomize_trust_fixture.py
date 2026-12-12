@@ -26,6 +26,14 @@ OVERLAY_INPUTS = (
 
 
 class SelfManagedTrustRenderTests(unittest.TestCase):
+    def test_customer_readme_documents_cloudflare_and_private_mtls_profiles(self):
+        readme = (ROOT / "deployments/kustomize/README.md").read_text(encoding="utf-8")
+        self.assertIn("The default `overlays/self-managed` selects the Cloudflare Access", readme)
+        self.assertIn("helm/kordex-agent-relay", readme)
+        self.assertIn("agent-mtls.patch.yaml", readme)
+        self.assertIn("chart does not create a public endpoint", readme)
+        self.assertIn("there is no plaintext,", readme)
+
     def test_overlay_renders_with_temporary_non_trust_fixture(self):
         with tempfile.TemporaryDirectory(
             prefix=".m3-self-managed-render-", dir=OVERLAY.parent

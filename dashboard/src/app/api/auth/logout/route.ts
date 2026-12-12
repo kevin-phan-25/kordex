@@ -2,8 +2,20 @@ import {NextResponse} from 'next/server'
 import {apiURL,appURL,clearSession,endSessionEndpoint,getSession} from '../../../../lib/auth'
 import {fetchManagementNoRedirect} from '../../../../lib/proxy'
 import {tokenRevocationConfirmed} from '../../../../lib/oidc-contract'
-import {buildKeycloakLogoutURL,logoutCompletionRedirect} from '../../../../lib/logout-contract'
+import {buildOIDCLogoutURL,logoutCompletionRedirect} from '../../../../lib/logout-contract'
+
+function wantsJSON(request:Request){
+  return request.headers.get('accept')?.split(',').some(value=>value.trim().split(';',1)[0]==='application/json')===true
+}
+
+function setLogoutResponseHeaders(response:NextResponse){
+  response.headers.set('cache-control','no-store')
+  response.headers.set('referrer-policy','no-referrer')
+  return response
+}
+
 export async function POST(request:Request){
+  const json=wantsJSON(request)
   const origin=appURL()
   if(request.headers.get('origin')!==origin)return new NextResponse(null,{status:403})
   const session=await getSession()
@@ -26,13 +38,11 @@ export async function POST(request:Request){
     if(!endpoint)throw new Error('Provider does not advertise an end-session endpoint')
     const redirectURI=logoutCompletionRedirect(origin,Boolean(session),revoked)
     providerLogoutStage='redirect_validation'
-    const logoutURL=buildKeycloakLogoutURL({appURL:origin,issuer,endSessionEndpoint:endpoint,clientId,postLogoutRedirectURI:redirectURI})
+    const logoutURL=buildOIDCLogoutURL({appURL:origin,issuer,endSessionEndpoint:endpoint,clientId,postLogoutRedirectURI:redirectURI})
     providerLogoutStage='redirect'
     console.info(`[auth] logout local_session_cleared=true api_token_revoked=${revoked} provider_logout=redirected`)
-    const response=NextResponse.redirect(logoutURL,303)
-    response.headers.set('cache-control','no-store')
-    response.headers.set('referrer-policy','no-referrer')
-    return response
+    if(json)return setLogoutResponseHeaders(NextResponse.json({logoutUrl:logoutURL}))
+    return setLogoutResponseHeaders(NextResponse.redirect(logoutURL,303))
   }catch(error){
     const failureType=error instanceof Error?error.name:'unknown'
     const message=error instanceof Error?error.message:''
@@ -51,9 +61,7 @@ export async function POST(request:Request){
       current=cause
     }
     console.error(`[auth] logout local_session_cleared=true api_token_revoked=${revoked} provider_logout=unavailable stage=${providerLogoutStage} failure_chain=${chain.join('>')} failure_reason=${failureReason}`)
-    const response=NextResponse.redirect(new URL('/login?error=provider_logout_unavailable',origin),303)
-    response.headers.set('cache-control','no-store')
-    response.headers.set('referrer-policy','no-referrer')
-    return response
+    if(json)return setLogoutResponseHeaders(NextResponse.json({error:'provider_logout_unavailable'}, {status:503}))
+    return setLogoutResponseHeaders(NextResponse.redirect(new URL('/login?error=provider_logout_unavailable',origin),303))
   }
 }

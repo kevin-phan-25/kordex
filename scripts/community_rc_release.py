@@ -701,7 +701,7 @@ def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, di
     destination = output_dir / "kustomize"
     destination.mkdir()
     for relative in (
-        "base", "components/agent", "components/agent-maintenance",
+        "base", "bootstrap", "components/agent", "components/agent-maintenance",
         "components/agent-recovery-ledger",
         "components/operator", "components/private-management-ca",
         "overlays/observe", "overlays/self-managed",
@@ -745,6 +745,10 @@ def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, di
         "`overlays/self-managed/keys.json` and review the site-specific patches. "
         "The overlay pins the agent and operator to the release-manifest digests. "
         "The default self-managed and observe profiles omit maintenance mutation permissions. "
+        "On a clean cluster, first apply `base/namespaces.yaml`, then create the protected connection "
+        "Lease exactly once with `kubectl create -f bootstrap/connection-lease.yaml` before installing "
+        "the overlay; "
+        "skip this when it already exists and never apply, delete, or recreate it. "
         "The agent component retains signed registration-recovery request access required by the "
         "existing recovery workflow; the fail-closed operator admission and signature validation remain "
         "the authority for Lease transfer. To explicitly enable maintenance, add "

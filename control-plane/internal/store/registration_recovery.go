@@ -662,7 +662,9 @@ WHERE id=$1 AND cluster_id=$2 AND organization_id=$3 FOR UPDATE`, completion.Rec
 // RegisterRegistrationRecoveryOperatorKey pins the local operator's public
 // transfer-receipt key. Only an organization administrator may provision it,
 // and it can be set once; rotation requires a separately reviewed procedure.
-func (s *Store) RegisterRegistrationRecoveryOperatorKey(ctx context.Context, org, cluster, actor, request string, public ed25519.PublicKey) error {
+// authorizationSubject is the verified identity used for the membership check;
+// actor is the separately formatted audit identity.
+func (s *Store) RegisterRegistrationRecoveryOperatorKey(ctx context.Context, org, cluster, authorizationSubject, actor, request string, public ed25519.PublicKey) error {
 	if len(public) != ed25519.PublicKeySize {
 		return ErrConflict
 	}
@@ -681,7 +683,10 @@ func (s *Store) RegisterRegistrationRecoveryOperatorKey(ctx context.Context, org
 		return err
 	}
 	var role string
-	if err = tx.QueryRow(ctx, `SELECT role FROM memberships WHERE organization_id=$1 AND subject=$2`, org, actor).Scan(&role); errors.Is(err, pgx.ErrNoRows) || err == nil && role != "administrator" {
+	if authorizationSubject == "" {
+		return ErrUnauthorized
+	}
+	if err = tx.QueryRow(ctx, `SELECT role FROM memberships WHERE organization_id=$1 AND subject=$2`, org, authorizationSubject).Scan(&role); errors.Is(err, pgx.ErrNoRows) || err == nil && role != "administrator" {
 		return ErrUnauthorized
 	}
 	if err != nil {

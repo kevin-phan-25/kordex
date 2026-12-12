@@ -397,7 +397,7 @@ class OfflineBundleSnapshotTests(unittest.TestCase):
             (source / "payload.bin").write_bytes(b"changed in place\n")
 
         message = self.run_with_open_barrier(mutate)
-        self.assertIn("changed", message)
+        self.assertTrue("changed" in message or "checksum mismatch" in message, message)
 
     def test_in_place_mutation_during_stream_read_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

@@ -32,6 +32,30 @@ Kyverno controller and is not installed by the charts.
 
 Build/publish agent/Dockerfile to your registry first. Register a site, fleet and cluster through the management API, then issue a ten-minute enrollment token.
 
+The agent chart bootstraps the empty `kordex-hub-connection` Lease as a
+retained pre-install hook only when the live cluster does not already contain
+it. The identity Secret uses the same one-time hook pattern. Neither resource
+is part of the release's ordinary manifest, so Helm upgrades, native rollbacks
+between releases created with this chart version, and uninstall do not replay
+or remove runtime state. Normal `helm install` and `helm upgrade` therefore
+require a live Kubernetes connection so Helm's `lookup` can see existing
+state. Client-side `helm template` and GitOps renderers cannot see the cluster;
+for those workflows, create the empty Lease once with
+`kubectl create -f deployments/kustomize/bootstrap/connection-lease.yaml`, then
+create and seed the identity Secret with the documented Kustomize bootstrap
+steps. Set both `connectionLeaseBootstrap.enabled=false` and
+`identitySecretBootstrap.enabled=false` in the Helm values used by the
+renderer. Do not apply either bootstrap manifest again or delete/recreate the
+Lease or Secret.
+
+For installations created before this hook-based ownership model, do not use
+native `helm rollback` to a revision whose stored manifest contains the
+bootstrap Lease or identity Secret. Its stored manifest can replay installer
+state over the runtime-owned resource. Roll back to that package by running
+`helm upgrade` with the saved chart package and previously approved image
+digest; live `lookup` omits the existing retained state resources. Native
+rollback is supported between revisions created with the hook-based chart.
+
 Create a separate enrollment Secret using your normal secret delivery system. Install the operator chart first so it creates the dedicated operations-ledger namespace, then confirm `kubectl get namespace kordex-operations-ledger` succeeds before installing the agent. This namespace is required for the agent's narrowly scoped, read-only registration-recovery check even when maintenance is disabled. For a local lab, put the token in a mode-0600 file and run:
 
 ```sh

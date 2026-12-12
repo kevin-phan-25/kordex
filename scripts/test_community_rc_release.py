@@ -417,6 +417,14 @@ class CommunityReleaseContractTests(unittest.TestCase):
                     recovery_component.is_symlink(),
                     "packaged recovery component must be a real extracted directory",
                 )
+                bootstrap_lease = packaged_root / "bootstrap/connection-lease.yaml"
+                self.assertTrue(bootstrap_lease.is_file(), "customer archive omitted the one-time Lease bootstrap")
+                bootstrap_doc = yaml.safe_load(bootstrap_lease.read_text(encoding="utf-8"))
+                self.assertIn("base/namespaces.yaml", (packaged_root / "README.md").read_text(encoding="utf-8"))
+                self.assertIn("bootstrap/connection-lease.yaml", (packaged_root / "README.md").read_text(encoding="utf-8"))
+                self.assertEqual(bootstrap_doc.get("kind"), "Lease")
+                self.assertEqual(bootstrap_doc.get("metadata", {}).get("name"), "kordex-hub-connection")
+                self.assertEqual(bootstrap_doc.get("metadata", {}).get("namespace"), "kordex-system")
 
                 # The self-managed overlay's generator needs the customer public trust fixture.
                 keys_path = packaged_root / "overlays/self-managed/keys.json"
@@ -439,6 +447,19 @@ class CommunityReleaseContractTests(unittest.TestCase):
                         0,
                         f"kubectl kustomize failed for extracted archive overlay {overlay}:\n"
                         f"stdout:\n{rendered.stdout}\nstderr:\n{rendered.stderr}",
+                    )
+                    rendered_objects = list(yaml.safe_load_all(rendered.stdout))
+                    self.assertFalse(
+                        any(item and item.get("kind") == "Lease"
+                            and item.get("metadata", {}).get("name") == "kordex-hub-connection"
+                            for item in rendered_objects),
+                        f"customer overlay {overlay} must not manage the runtime-owned connection Lease",
+                    )
+                    self.assertFalse(
+                        any(item and item.get("kind") == "Secret"
+                            and item.get("metadata", {}).get("name") == "kordex-agent-identity"
+                            for item in rendered_objects),
+                        f"customer overlay {overlay} must not reapply and clear the agent-owned identity Secret",
                     )
 
     def test_generated_helm_and_kustomize_installers_pin_exact_digests(self) -> None:
@@ -644,6 +665,11 @@ class CommunityReleaseContractTests(unittest.TestCase):
                 "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO kordex_runtime;\n"
                 "GRANT USAGE, SELECT ON ALL SEQUENCES",
                 hub_guide,
+            )
+            self.assertIn(
+                "GRANT UPDATE (consumed_at, superseded_at) ON registration_recovery_evidence TO kordex_runtime;",
+                grant_script.read_text(),
+                "runtime recovery must supersede stale evidence without granting broad table UPDATE",
             )
             bootstrap_manifest = output / "hub/overlays/self-hosted-bootstrap/kustomization.yaml"
             self.assertTrue(bootstrap_manifest.is_file())

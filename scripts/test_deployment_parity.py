@@ -256,8 +256,13 @@ def render_spoke_kustomize(kubectl: str, *, overlay: str = "self-managed", maint
         managed_id = "a9fa8677-6480-4581-8cde-949b6577eb5c"
         agent_data = agent_settings.read_text(encoding="utf-8").replace(
             "clusterID: REPLACE_WITH_REGISTERED_CLUSTER_UUID",
-            f"clusterID: {cluster_id}" + (f"\n  managedClusterID: {managed_id}" if overlay == "self-managed" else ""),
+            f"clusterID: {cluster_id}",
         )
+        if overlay == "self-managed":
+            agent_data = agent_data.replace(
+                "managedClusterID: REPLACE_WITH_REGISTERED_CLUSTER_UUID",
+                f"managedClusterID: {managed_id}",
+            )
         if maintenance:
             agent_data = agent_data.replace('maintenanceEnabled: "false"', 'maintenanceEnabled: "true"')
         agent_settings.write_text(agent_data, encoding="utf-8")
@@ -370,6 +375,15 @@ class DeploymentParityTests(unittest.TestCase):
             "--set", "hubPublicKeysConfigMap=kordex-hub-trust",
             "--set-string", "registrationRecoveryAdmission.caBundle=TEST_CA_PEM",
         ])
+        helm_agent_gitops = run([
+            cls.helm, "template", "kordex-agent", "deployments/helm/kordex-agent",
+            "--namespace", "kordex-system",
+            "--set", "controlPlaneURL=https://hub.example",
+            "--set", f"clusterID={CLUSTER_ID}",
+            "--set", "enrollmentSecretName=kordex-enrollment",
+            "--set", "connectionLeaseBootstrap.enabled=false",
+            "--set", "identitySecretBootstrap.enabled=false",
+        ])
         cp_objects = documents(cp)
         cls.helm_otel_objects = documents(cp_otel)
         dashboard_objects = documents(dashboard)
@@ -378,6 +392,15 @@ class DeploymentParityTests(unittest.TestCase):
         operator_objects = documents(operator)
         cls.helm_operator_otel_objects = documents(operator_otel)
         cls.helm_replacement_agent_objects = documents(replacement_agent)
+        cls.helm_agent_gitops_objects = documents(helm_agent_gitops)
+        if any(item.get("kind") == "Secret" and
+               item.get("metadata", {}).get("name") == "kordex-agent-identity"
+               for item in cls.helm_agent_gitops_objects):
+            raise AssertionError("GitOps Helm rendering must not repeatedly render the identity bootstrap Secret")
+        if any(item.get("kind") == "Lease" and
+               item.get("metadata", {}).get("name") == "kordex-hub-connection"
+               for item in cls.helm_agent_gitops_objects):
+            raise AssertionError("GitOps Helm rendering must not render the runtime-owned connection Lease")
         cls.helm_replacement_operator_objects = documents(replacement_operator)
         cls.helm_objects = {
             "control-plane": cp_objects,
@@ -619,12 +642,28 @@ class DeploymentParityTests(unittest.TestCase):
     def test_helm_and_kustomize_bootstrap_contract_is_documented(self) -> None:
         helm_readme = (ROOT / "deployments/helm/README.md").read_text(encoding="utf-8")
         self.assertIn("initial organization bootstrap remain deployment responsibilities", helm_readme)
+        self.assertIn("connectionLeaseBootstrap.enabled=false", helm_readme)
+        self.assertIn("identitySecretBootstrap.enabled=false", helm_readme)
         bootstrap = documents(run([
             self.kubectl, "kustomize", "deployments/kustomize/hub/overlays/self-hosted-bootstrap",
         ]))
         self.assertTrue(any(item.get("kind") == "Job"
                             and item.get("metadata", {}).get("name") == "kordex-first-organization"
                             for item in bootstrap))
+
+    def test_agent_bootstrap_controls_require_boolean_values(self) -> None:
+        for control in ("identitySecretBootstrap.enabled", "connectionLeaseBootstrap.enabled"):
+            with self.subTest(control=control):
+                result = subprocess.run([
+                    self.helm, "template", "kordex-agent", "deployments/helm/kordex-agent",
+                    "--namespace", "kordex-system",
+                    "--set", "controlPlaneURL=https://hub.example",
+                    "--set", f"clusterID={CLUSTER_ID}",
+                    "--set", "enrollmentSecretName=kordex-enrollment",
+                    "--set-string", f"{control}=not-a-boolean",
+                ], cwd=ROOT, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0,
+                    f"Helm should reject a non-boolean bootstrap control: {control}")
 
     def test_host_and_provider_upgrade_gates_remain_off(self) -> None:
         def resolved_env(objects: list[dict[str, Any]], component: str) -> dict[str, str]:
@@ -815,20 +854,53 @@ class DeploymentParityTests(unittest.TestCase):
                               namespace="kordex-operations-ledger"), set(),
                     "the recovery ledger Role must not authorize unrelated Lease names",
                 )
-                bootstrap_name = "kordex-hub-connection" if deployment in {
-                    "helm-disabled", "kustomize-self-managed", "kustomize-production",
-                    "kustomize-restricted-egress",
-                } else "kordex-agent"
-                bootstrap_lease = next(
-                    (item for item in objects if item.get("kind") == "Lease"
-                     and item.get("metadata", {}).get("name") == bootstrap_name), None)
-                self.assertIsNotNone(bootstrap_lease, f"{deployment} omitted Lease bootstrap {bootstrap_name}")
-                self.assertEqual(bootstrap_lease.get("spec", {}), {},
-                                 f"{deployment} must start bootstrap Lease without an owner")
-                if deployment == "helm-disabled":
-                    self.assertEqual(
-                        bootstrap_lease.get("metadata", {}).get("annotations", {}).get("helm.sh/resource-policy"),
-                        "keep", "Helm must retain the connection Lease outside chart ownership")
+                if deployment.startswith("kustomize-"):
+                    self.assertFalse(any(item.get("kind") == "Lease"
+                                         and item.get("metadata", {}).get("name") == "kordex-hub-connection"
+                                         for item in objects),
+                                     f"{deployment} must not manage the runtime-owned connection Lease")
+                    self.assertFalse(any(item.get("kind") == "Lease"
+                                         and item.get("metadata", {}).get("name") == "kordex-agent"
+                                         for item in objects),
+                                     f"{deployment} must not repeatedly apply the one-time agent Lease bootstrap")
+                    self.assertFalse(any(item.get("kind") == "Secret"
+                                         and item.get("metadata", {}).get("name") == "kordex-agent-identity"
+                                         for item in objects),
+                                     f"{deployment} must not reapply agent-owned identity state")
+                elif deployment == "helm-disabled":
+                    bootstrap_lease = next(
+                        (item for item in objects if item.get("kind") == "Lease"
+                         and item.get("metadata", {}).get("name") == "kordex-agent-agent"), None)
+                    self.assertIsNotNone(bootstrap_lease, f"{deployment} omitted its Lease bootstrap")
+                    self.assertEqual(bootstrap_lease.get("spec", {}), {},
+                                     f"{deployment} must start bootstrap Lease without an owner")
+
+        identity_bootstrap = list(yaml.safe_load_all(
+            (ROOT / "deployments/kustomize/components/agent/identity.yaml").read_text(encoding="utf-8")))
+        self.assertTrue(any(item and item.get("kind") == "Secret"
+                            and item.get("metadata", {}).get("name") == "kordex-agent-identity"
+                            for item in identity_bootstrap),
+                        "clean Kustomize installation must retain its explicit one-time identity bootstrap")
+        agent_lease_bootstrap = next(
+            item for item in identity_bootstrap if item and item.get("kind") == "Lease"
+            and item.get("metadata", {}).get("name") == "kordex-agent")
+        self.assertEqual(agent_lease_bootstrap.get("spec", {}), {})
+
+        helm_bootstrap = next(item for item in self.helm_objects["agent"]
+                              if item.get("kind") == "Lease"
+                              and item.get("metadata", {}).get("name") == "kordex-hub-connection")
+        self.assertEqual(helm_bootstrap.get("metadata", {}).get("annotations", {}).get("helm.sh/resource-policy"),
+                         "keep", "fresh live Helm installation must retain the Lease outside later release ownership")
+        self.assertFalse(any(item.get("kind") == "Lease"
+                             and item.get("metadata", {}).get("name") == "kordex-hub-connection"
+                             for item in self.helm_agent_gitops_objects),
+                         "static/GitOps Helm render must be able to exclude the one-time Lease bootstrap")
+        bootstrap_file = ROOT / "deployments/kustomize/bootstrap/connection-lease.yaml"
+        self.assertTrue(bootstrap_file.is_file(), "Kustomize must package the one-time Lease bootstrap separately")
+        bootstrap = yaml.safe_load(bootstrap_file.read_text(encoding="utf-8"))
+        annotations = bootstrap.get("metadata", {}).get("annotations", {})
+        self.assertEqual(annotations.get("argocd.argoproj.io/sync-options"), "Prune=false")
+        self.assertEqual(annotations.get("kustomize.toolkit.fluxcd.io/prune"), "disabled")
 
         inventory_rules = role_rules(self.kustom_gke_inventory)
         self.assertEqual(verbs_for(inventory_rules, "operations.kordex.local", "nodemaintenances"), set())

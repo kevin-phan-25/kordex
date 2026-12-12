@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
-import {buildKeycloakLogoutURL,logoutCompletionRedirect,postLogoutRedirect,validateEndSessionMetadata} from '../src/lib/logout-contract.ts'
+import {buildOIDCLogoutURL,logoutCompletionRedirect,postLogoutRedirect,validateEndSessionMetadata} from '../src/lib/logout-contract.ts'
 import {expireAuthCookies} from '../src/lib/oidc-contract.ts'
 
 const appURL='http://127.0.0.1:3000'
@@ -38,21 +38,33 @@ test('missing and expired sessions complete through the fixed login redirect wit
   assert.equal(logoutCompletionRedirect(appURL,true,false),`${appURL}/login?error=session_revocation_failed`)
 })
 
-test('Keycloak RP logout URL uses client_id, fixed redirect, and no ID token',()=>{
-  const url=new URL(buildKeycloakLogoutURL({appURL,issuer,endSessionEndpoint:endpoint,clientId:'kordex-dashboard',postLogoutRedirectURI:`${appURL}/login`}))
+test('OIDC RP logout URL uses the discovered endpoint, client_id, fixed redirect, and no ID token',()=>{
+  const url=new URL(buildOIDCLogoutURL({appURL,issuer,endSessionEndpoint:endpoint,clientId:'kordex-dashboard',postLogoutRedirectURI:`${appURL}/login`}))
   assert.equal(url.origin,'https://keycloak.localhost:8443')
   assert.equal(url.pathname,'/realms/kordex/protocol/openid-connect/logout')
   assert.equal(url.searchParams.get('client_id'),'kordex-dashboard')
   assert.equal(url.searchParams.get('post_logout_redirect_uri'),`${appURL}/login`)
   assert.equal(url.searchParams.has('id_token_hint'),false)
   assert.equal(url.href.includes('id-token'),false)
-  assert.throws(()=>buildKeycloakLogoutURL({appURL,issuer,endSessionEndpoint:'https://attacker.example/realms/kordex/protocol/openid-connect/logout',clientId:'kordex-dashboard',postLogoutRedirectURI:`${appURL}/login`}),/Invalid OIDC end-session endpoint/)
+})
+
+test('generic OIDC discovery endpoint follows authenticated metadata without Keycloak path assumptions',()=>{
+  const genericIssuer='https://login.example.test/tenant'
+  const generic='https://logout.example.test/provider/end-session'
+  assert.equal(validateEndSessionMetadata(genericIssuer,{issuer:genericIssuer,end_session_endpoint:generic}),generic)
+  const url=new URL(buildOIDCLogoutURL({appURL,issuer:genericIssuer,endSessionEndpoint:generic,clientId:'kordex-dashboard',postLogoutRedirectURI:`${appURL}/login`}))
+  assert.equal(url.origin,'https://logout.example.test')
+  assert.equal(url.pathname,'/provider/end-session')
+  assert.equal(url.searchParams.get('client_id'),'kordex-dashboard')
+  for(const bad of ['http://login.example.test/logout','https://user:pass@login.example.test/logout','https://login.example.test/logout#fragment'])
+    assert.throws(()=>validateEndSessionMetadata(genericIssuer,{issuer:genericIssuer,end_session_endpoint:bad}),/Invalid OIDC end-session endpoint/)
 })
 
 test('logout discovery requires the exact configured issuer and an advertised endpoint',()=>{
   assert.equal(validateEndSessionMetadata(issuer,{issuer,end_session_endpoint:`${issuer}/protocol/openid-connect/logout`}),`${issuer}/protocol/openid-connect/logout`)
   assert.throws(()=>validateEndSessionMetadata(issuer,{issuer:'https://attacker.invalid',end_session_endpoint:`${issuer}/protocol/openid-connect/logout`}))
   assert.throws(()=>validateEndSessionMetadata(issuer,{issuer}))
+  assert.throws(()=>validateEndSessionMetadata('http://issuer.example.test',{issuer:'http://issuer.example.test',end_session_endpoint:'https://logout.example.test/end'}))
 })
 
 test('repeated local logout expiration is idempotent',()=>{

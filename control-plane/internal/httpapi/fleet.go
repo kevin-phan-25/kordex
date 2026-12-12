@@ -73,7 +73,7 @@ type RegistrationRecoveryAgentRepository interface {
 }
 
 type RegistrationRecoveryRepository interface {
-	RegisterRegistrationRecoveryOperatorKey(context.Context, string, string, string, string, ed25519.PublicKey) error
+	RegisterRegistrationRecoveryOperatorKey(context.Context, string, string, string, string, string, ed25519.PublicKey) error
 	InitiateRegistrationRecovery(context.Context, string, string, string, string, string) (store.RegistrationRecovery, error)
 	CancelRegistrationRecovery(context.Context, string, string, string, string, string, *protocol.SignedRegistrationRecoveryCancellationReceipt) error
 	GetRegistrationRecovery(context.Context, string, string, string) (store.RegistrationRecoveryReview, error)

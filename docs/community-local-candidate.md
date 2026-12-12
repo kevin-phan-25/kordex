@@ -21,7 +21,7 @@ From a clean checkout of the protected release tooling:
 bash scripts/acquire_community_local_tools.sh
 ```
 
-The tool lock pins Buildah 1.45.2, Go 1.26.11, Helm 3.19.0, kubectl 1.36.4,
+The tool lock pins Buildah 1.45.2, Go 1.26.12, Helm 3.19.0, kubectl 1.36.4,
 Trivy 0.69.3, Cosign 3.1.4, Python 3.12, PyYAML 6.0.2, and jsonschema 4.23.0.
 The acquisition script verifies downloaded archive checksums and verifies the
 Cosign release with the Cosign installer bootstrap binary pinned by the
