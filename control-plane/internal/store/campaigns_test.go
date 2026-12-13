@@ -1655,6 +1655,83 @@ func TestCampaignManualBudgetAndUnknownSiteHealth(t *testing.T) {
 		t.Fatal("durable progress incorrect")
 	}
 }
+
+func TestSiteCapacityIgnoresRetiredAndUnboundRegistrationHistory(t *testing.T) {
+	l := newCampaignLab(t, 2)
+	request := store.NewID()
+	retiredClusterID := l.clusters[1]
+	if err := l.db.SetMembership(l.ctx, l.org, "creator", "administrator", "creator", request); err != nil {
+		t.Fatal(err)
+	}
+	recoveryPublic, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = l.db.RegisterRegistrationRecoveryOperatorKey(l.ctx, l.org, retiredClusterID, "creator", "creator", request, recoveryPublic); err != nil {
+		t.Fatal(err)
+	}
+	if err = l.db.RevokeAgent(l.ctx, l.org, retiredClusterID, "creator", request); err != nil {
+		t.Fatal(err)
+	}
+	retirement, err := l.db.InitiateRegistrationRetirement(
+		l.ctx, l.org, retiredClusterID, "kube-"+retiredClusterID,
+		protocol.KeyID(recoveryPublic), "retire stale test registration", "creator", request,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = l.db.ApproveRegistrationRetirement(l.ctx, l.org, retiredClusterID, retirement.ID, "independent-approver", request); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = l.db.Pool.Exec(l.ctx, `UPDATE clusters SET last_heartbeat_at=now()-interval '3 minutes',observed_at=now()-interval '3 minutes' WHERE id=$1`, retiredClusterID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = l.db.Pool.Exec(l.ctx, `UPDATE nodes SET inventory=jsonb_set(inventory,'{ready}','false'::jsonb) WHERE cluster_id=$1`, retiredClusterID); err != nil {
+		t.Fatal(err)
+	}
+
+	var fleetID, siteID string
+	if err = l.db.Pool.QueryRow(l.ctx, `SELECT fleet_id,site_id FROM clusters WHERE id=$1`, l.clusters[0]).Scan(&fleetID, &siteID); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"never-bound-placeholder", "abandoned-placeholder"} {
+		cluster, createErr := l.db.CreateCluster(l.ctx, store.Cluster{
+			OrganizationID: l.org, FleetID: fleetID, SiteID: siteID, Name: name, Provider: "self-managed",
+		}, "creator", store.NewID())
+		if createErr != nil {
+			t.Fatal(createErr)
+		}
+		if name == "abandoned-placeholder" {
+			if _, createErr = l.db.AbandonNeverEnrolledRegistration(l.ctx, l.org, cluster.ID, "creator", "creator", store.NewID(), "unused qualification registration"); createErr != nil {
+				t.Fatal(createErr)
+			}
+		}
+	}
+
+	l.spec.ApprovalMode = "None"
+	l.spec.Selection.ClusterIDs = []string{l.clusters[0]}
+	l.spec.Policies = l.spec.Policies[:1]
+	c := l.create()
+	result := l.tick()
+	if len(result.Operations) != 1 || l.get(c.ID).Progress.Active != 1 {
+		t.Fatalf("historical retired/unbound rows blocked healthy cluster admission: operations=%d campaign=%+v", len(result.Operations), l.get(c.ID).Progress)
+	}
+}
+
+func TestSiteCapacityStillFailsClosedForStaleEnrolledSibling(t *testing.T) {
+	l := newCampaignLab(t, 2)
+	if _, err := l.db.Pool.Exec(l.ctx, `UPDATE clusters SET last_heartbeat_at=now()-interval '3 minutes',observed_at=now()-interval '3 minutes' WHERE id=$1`, l.clusters[1]); err != nil {
+		t.Fatal(err)
+	}
+	l.spec.ApprovalMode = "None"
+	l.spec.Selection.ClusterIDs = []string{l.clusters[0]}
+	l.spec.Policies = l.spec.Policies[:1]
+	c := l.create()
+	if result := l.tick(); len(result.Operations) != 0 || l.get(c.ID).Progress.Active != 0 {
+		t.Fatalf("stale enrolled sibling did not fail closed: operations=%d campaign=%+v", len(result.Operations), l.get(c.ID).Progress)
+	}
+}
+
 func TestCampaignScopeBudgetsAndAtomicRollback(t *testing.T) {
 	l := newCampaignLab(t, 3)
 	l.spec.ApprovalMode = "None"
