@@ -1,4 +1,4 @@
-import type {Cluster,InventoryNode,PolicyCatalog,PolicyCatalogEntry,Role} from './types'
+import type {Cluster,ClusterLifecycleState,InventoryNode,PolicyCatalog,PolicyCatalogEntry,Role} from './types'
 
 export type LabelSelector = {
   matchLabels?: Record<string, string>
@@ -195,13 +195,24 @@ export type ActionAvailability = {
   adminApprovalRequired: boolean
 }
 
-export type ClusterLifecycleState = 'NeverEnrolled' | 'Active' | 'Revoked' | 'Abandoned' | 'Retired'
+export type {ClusterLifecycleState}
 
-export function classifyClusterLifecycle(cluster: Pick<Cluster, 'registrationRetiredAt' | 'registrationAbandonedAt' | 'connected' | 'clusterUid'>): ClusterLifecycleState {
+export type ConnectionHealth = 'Connected' | 'Disconnected' | 'NotEnrolled'
+
+export function classifyConnectionHealth(cluster: Pick<Cluster, 'connected' | 'clusterUid' | 'registrationLifecycleState'>): ConnectionHealth {
+  if (cluster.connected) return 'Connected'
+  if (cluster.registrationLifecycleState === 'NeverEnrolled' || (!cluster.registrationLifecycleState && !cluster.clusterUid)) return 'NotEnrolled'
+  return 'Disconnected'
+}
+
+export function classifyClusterLifecycle(
+  cluster: Pick<Cluster, 'registrationRetiredAt' | 'registrationAbandonedAt' | 'registrationLifecycleState' | 'connected' | 'clusterUid'>,
+): ClusterLifecycleState {
+  if (cluster.registrationLifecycleState) return cluster.registrationLifecycleState
   if (cluster.registrationRetiredAt) return 'Retired'
   if (cluster.registrationAbandonedAt) return 'Abandoned'
-  if (cluster.connected) return 'Active'
-  if (cluster.clusterUid) return 'Revoked'
+  // Never infer Revoked from connected=false: a temporarily disconnected active agent remains Active.
+  if (cluster.connected || cluster.clusterUid) return 'Active'
   return 'NeverEnrolled'
 }
 
@@ -214,7 +225,7 @@ export type ClusterLifecycleAction =
   | 'rotate_recovery_key'
 
 export function explainClusterActionAvailability(
-  cluster: Pick<Cluster, 'registrationRetiredAt' | 'registrationAbandonedAt' | 'connected' | 'clusterUid'>,
+  cluster: Pick<Cluster, 'registrationRetiredAt' | 'registrationAbandonedAt' | 'registrationLifecycleState' | 'connected' | 'clusterUid'>,
   action: ClusterLifecycleAction,
   role: Role,
 ): ActionAvailability {
@@ -229,6 +240,17 @@ export function explainClusterActionAvailability(
       why: `Registration is permanently ${state.toLowerCase()}; historical trust records are immutable.`,
       missingPrerequisite: 'Active or never-enrolled registration record',
       nextStep: 'Create a new cluster registration and enroll with fresh trust material.',
+      adminApprovalRequired: true,
+    }
+  }
+
+  if (state === 'Recovering' && (action === 'issue_token' || action === 'abandon' || action === 'retire')) {
+    return {
+      allowed: false,
+      classification: 'safety_blocked',
+      why: `Registration is currently in Recovering state; "${action}" is blocked until recovery completes or is cancelled.`,
+      missingPrerequisite: 'Completion or cancellation of the active registration recovery workflow',
+      nextStep: 'Review the in-progress registration recovery before initiating another lifecycle transition.',
       adminApprovalRequired: true,
     }
   }

@@ -23,6 +23,7 @@ import type {ConcurrencyLimits} from '../lib/concurrency-policy'
 import {date,shortID} from '../lib/format'
 import {
   classifyClusterLifecycle,
+  classifyConnectionHealth,
   effectivePermissionsForRole,
   explainClusterActionAvailability,
   formatLabelSelector,
@@ -298,7 +299,7 @@ export function AdminConsole({
         return
       }
       const targetName = revokeTarget.name
-      setClusters(prev => prev.map(c => (c.id === revokeTarget.id ? {...c, connected: false} : c)))
+      setClusters(prev => prev.map(c => (c.id === revokeTarget.id ? {...c, connected: false, registrationLifecycleState: 'Revoked'} : c)))
       setRevokeTarget(null)
       setRevokeConfirmName('')
       setAgentMessage({kind: 'success', text: `Revoked agent identity and invalidated pending enrollment tokens for ${targetName}. Action recorded in audit history.`})
@@ -358,7 +359,7 @@ export function AdminConsole({
       }
       const result = await response.json() as {abandonedAt?: string; tokensRevoked?: number}
       const targetName = abandonTarget.name
-      setClusters(prev => prev.map(c => (c.id === abandonTarget.id ? {...c, registrationAbandonedAt: result.abandonedAt ?? new Date().toISOString()} : c)))
+      setClusters(prev => prev.map(c => (c.id === abandonTarget.id ? {...c, registrationAbandonedAt: result.abandonedAt ?? new Date().toISOString(), registrationLifecycleState: 'Abandoned'} : c)))
       setAbandonTarget(null)
       setAbandonReason('')
       setAgentMessage({kind: 'success', text: `Permanently abandoned never-enrolled registration ${targetName} (${result.tokensRevoked ?? 0} token(s) cancelled).`})
@@ -588,11 +589,12 @@ export function AdminConsole({
         <div className="table-wrap">
           <table>
             <thead>
-              <tr><th>Cluster</th><th>Provider &amp; Config</th><th>Fleet / Site</th><th>Kubernetes</th><th>Agent State</th><th>Last Heartbeat</th><th>Agent Controls</th></tr>
+              <tr><th>Cluster</th><th>Provider &amp; Config</th><th>Fleet / Site</th><th>Kubernetes</th><th>Registration Lifecycle &amp; Connection Health</th><th>Last Heartbeat</th><th>Agent Controls</th></tr>
             </thead>
             <tbody>
               {clusters.map(c => {
                 const lifecycle = classifyClusterLifecycle(c)
+                const connHealth = classifyConnectionHealth(c)
                 const issueAvail = explainClusterActionAvailability(c, 'issue_token', role)
                 const cancelAvail = explainClusterActionAvailability(c, 'cancel_tokens', role)
                 const revokeAvail = explainClusterActionAvailability(c, 'revoke_agent', role)
@@ -615,7 +617,11 @@ export function AdminConsole({
                 </td>
                 <td>{c.kubernetesVersion || 'Not reported'}<div className="secondary-cell">Observed {date(c.observedAt)}</div></td>
                 <td>
-                  <Status value={lifecycle === 'Active' ? 'Connected' : lifecycle === 'NeverEnrolled' ? 'Pending' : lifecycle}/>
+                  <div style={{display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center'}}>
+                    <Status value={lifecycle}/>
+                    <Status value={connHealth === 'Connected' ? 'Connected' : connHealth === 'NotEnrolled' ? 'Pending' : 'Stale'}/>
+                  </div>
+                  <div className="secondary-cell">Lifecycle: {lifecycle} · Connection: {connHealth}</div>
                   {c.registrationRetiredAt && <div className="secondary-cell">Registration retired {date(c.registrationRetiredAt)}</div>}
                   {c.registrationAbandonedAt && <div className="secondary-cell">Registration abandoned {date(c.registrationAbandonedAt)}</div>}
                 </td>

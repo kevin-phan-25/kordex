@@ -576,7 +576,9 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
     for name in ("community-quickstart.md",
                  "community-private-registry.md", "community-release-supply-chain.md",
                  "community-uninstall.md", "air-gapped-deployment.md",
-                 "secure-diagnostics.md", "installer-preflight.md"):
+                 "secure-diagnostics.md", "installer-preflight.md",
+                 "remote-multisite-onboarding.md", "portable-private-relay.md",
+                 "kordex-doctor.md"):
         source_doc = docs_root / "docs" / name
         if source_doc.is_symlink() or not source_doc.is_file():
             raise ReleaseError(f"customer-facing Community document is missing: {name}")
@@ -658,6 +660,9 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
             "airGappedGuide": "docs/air-gapped-deployment.md",
             "secureDiagnosticsGuide": "docs/secure-diagnostics.md",
             "installerPreflightGuide": "docs/installer-preflight.md",
+            "remoteOnboardingGuide": "docs/remote-multisite-onboarding.md",
+            "portablePrivateRelayGuide": "docs/portable-private-relay.md",
+            "doctorGuide": "docs/kordex-doctor.md",
         },
         "tools": {
             "seed_agent_identity_secret": {
@@ -684,7 +689,28 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
                 "sha256": files["tools/kordex-install-preflight"],
                 "support": ["tools/kordex_install_preflight.py", "tools/kordex_safe_diag.py"],
                 "documentation": "docs/installer-preflight.md",
-            }
+            },
+            "remoteOnboard": {
+                "path": "tools/kordex-remote-onboard",
+                "sourceRevision": source_commit,
+                "sha256": files["tools/kordex-remote-onboard"],
+                "support": ["tools/kordex_remote_onboard.py"],
+                "documentation": "docs/remote-multisite-onboarding.md",
+            },
+            "relayProfile": {
+                "path": "tools/kordex-relay-profile",
+                "sourceRevision": source_commit,
+                "sha256": files["tools/kordex-relay-profile"],
+                "support": ["tools/kordex_relay_profile.py"],
+                "documentation": "docs/portable-private-relay.md",
+            },
+            "doctor": {
+                "path": "tools/kordex-doctor",
+                "sourceRevision": source_commit,
+                "sha256": files["tools/kordex-doctor"],
+                "support": ["tools/kordex_doctor.py", "tools/kordex_safe_diag.py", "tools/kordex_install_preflight.py"],
+                "documentation": "docs/kordex-doctor.md",
+            },
         },
         "files": files,
     }
@@ -717,6 +743,12 @@ CUSTOMER_DIAGNOSTIC_TOOLS = (
     ("scripts/lib/safe-diag.sh", "lib/safe-diag.sh", False),
     ("scripts/kordex-install-preflight", "kordex-install-preflight", True),
     ("scripts/kordex_install_preflight.py", "kordex_install_preflight.py", True),
+    ("scripts/kordex-remote-onboard", "kordex-remote-onboard", True),
+    ("scripts/kordex_remote_onboard.py", "kordex_remote_onboard.py", True),
+    ("scripts/kordex-relay-profile", "kordex-relay-profile", True),
+    ("scripts/kordex_relay_profile.py", "kordex_relay_profile.py", True),
+    ("scripts/kordex-doctor", "kordex-doctor", True),
+    ("scripts/kordex_doctor.py", "kordex_doctor.py", True),
 )
 
 

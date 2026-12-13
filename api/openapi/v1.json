@@ -12485,6 +12485,17 @@
             "type": "string",
             "format": "date-time",
             "nullable": true
+          },
+          "registrationLifecycleState": {
+            "type": "string",
+            "enum": [
+              "NeverEnrolled",
+              "Active",
+              "Revoked",
+              "Abandoned",
+              "Retired",
+              "Recovering"
+            ]
           }
         },
         "required": [

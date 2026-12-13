@@ -2,19 +2,19 @@
 """KORDEX Doctor — Unified, Read-Only, Credential-Safe Diagnostic CLI.
 
 Integrates Deliverable A (scripts/kordex_safe_diag.py) and Deliverable D
-(scripts/kordex_install_preflight.py, when installed) into a single coherent
-diagnostic experience without creating competing diagnostic frameworks.
+(scripts/kordex_install_preflight.py) into a single coherent diagnostic CLI.
 
-Supported flags:
-  --offline             Disconnected mode (zero network probes)
-  --preflight           Run package/overlay/enrollment preflight checks
-  --cluster             Read-only cluster inspection (allowlisted metadata only)
-  --security            Host security posture (SELinux, FIPS, resource limits, certs)
-  --output text|json    Human-readable or machine-readable JSON output
-  --bundle-dir <dir>    Write sanitized, checksummed support bundle (0700)
+Exit codes:
+  0 : PASS (all requested checks completed with zero ERROR or INCOMPLETE findings)
+  1 : FAIL (at least one ERROR finding, or invalid/unsafe bundle directory)
+  3 : INCOMPLETE (zero ERRORs, but at least one requested check could not execute;
+      never returns false PASS)
 
-Read-only by design: never mutates cluster state, firewall rules, credentials,
-or trust material.
+Security invariants:
+  - Read-only by default: never alters firewall rules, credentials, or cluster state.
+  - --bundle-dir must be a fresh, non-existing, non-symlink directory (0700).
+  - Atomic file creation via O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW with fchmod 0600
+    (no arbitrary chmod or overwrite of pre-existing paths).
 """
 
 from __future__ import annotations
@@ -35,19 +35,33 @@ from typing import Any, Dict, List, Optional, Sequence
 try:
     from scripts import kordex_safe_diag as safe_diag
 except ImportError:
-    safe_diag = None  # type: ignore[assignment]
+    try:
+        import kordex_safe_diag as safe_diag  # type: ignore[no-redef]
+    except ImportError:
+        safe_diag = None  # type: ignore[assignment]
 
 try:
     from scripts import kordex_install_preflight as preflight
 except ImportError:
-    preflight = None  # type: ignore[assignment]
+    try:
+        import kordex_install_preflight as preflight  # type: ignore[no-redef]
+    except ImportError:
+        preflight = None  # type: ignore[assignment]
+
+EXIT_PASS = 0
+EXIT_FAIL = 1
+EXIT_INCOMPLETE = 3
+
+
+class DoctorBundleError(ValueError):
+    pass
 
 
 @dataclass
 class DoctorFinding:
     check_id: str
     category: str  # host, security, preflight, cluster, connectivity
-    status: str  # PASS, WARN, ERROR, SKIP
+    status: str  # PASS, WARN, ERROR, INCOMPLETE
     summary: str
     detail: str = ""
     remediation: str = ""
@@ -64,9 +78,25 @@ def _redact(text: str) -> str:
     return out
 
 
+def _atomic_write_file(path: Path, content: str, mode: int = 0o600) -> None:
+    if path.is_symlink() or path.exists():
+        raise DoctorBundleError(f"refusing to overwrite existing path or symlink: {path}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, mode)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+    except Exception:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def check_host_prerequisites() -> List[DoctorFinding]:
     findings: List[DoctorFinding] = []
-    # Required local tools
     for tool, required in (("kubectl", False), ("openssl", True), ("python3", True)):
         found = shutil.which(tool)
         if found:
@@ -92,7 +122,6 @@ def check_host_prerequisites() -> List[DoctorFinding]:
                 )
             )
 
-    # Host inotify limit
     inotify_p = Path("/proc/sys/fs/inotify/max_user_instances")
     if inotify_p.is_file():
         try:
@@ -114,7 +143,6 @@ def check_host_prerequisites() -> List[DoctorFinding]:
         except Exception as exc:
             findings.append(DoctorFinding("host.limits.inotify", "host", "WARN", "Could not read inotify limit", detail=str(exc)))
 
-    # Open file descriptor soft limit
     try:
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
         if soft < 4096:
@@ -138,7 +166,6 @@ def check_host_prerequisites() -> List[DoctorFinding]:
 def check_security_posture(cert_paths: Sequence[Path] = ()) -> List[DoctorFinding]:
     findings: List[DoctorFinding] = []
 
-    # SELinux posture
     enforce_p = Path("/sys/fs/selinux/enforce")
     if enforce_p.is_file():
         mode = enforce_p.read_text(encoding="utf-8").strip()
@@ -147,7 +174,6 @@ def check_security_posture(cert_paths: Sequence[Path] = ()) -> List[DoctorFindin
     else:
         findings.append(DoctorFinding("security.selinux", "security", "PASS", "SELinux sysfs not active on this host"))
 
-    # FIPS posture
     fips_p = Path("/proc/sys/crypto/fips_enabled")
     if fips_p.is_file():
         val = fips_p.read_text(encoding="utf-8").strip()
@@ -162,7 +188,6 @@ def check_security_posture(cert_paths: Sequence[Path] = ()) -> List[DoctorFindin
     else:
         findings.append(DoctorFinding("security.fips", "security", "PASS", "Kernel FIPS sysctl not present"))
 
-    # Optional certificate expiration checks
     for cert in cert_paths:
         if not cert.is_file():
             findings.append(
@@ -206,6 +231,7 @@ def check_preflight_section(
     registry_url: Optional[str],
     oidc_issuer: Optional[str],
     postgres_endpoint: Optional[str],
+    explicitly_requested: bool,
 ) -> List[DoctorFinding]:
     findings: List[DoctorFinding] = []
     if preflight is None:
@@ -213,9 +239,9 @@ def check_preflight_section(
             DoctorFinding(
                 "preflight.module",
                 "preflight",
-                "SKIP",
-                "Installer preflight module (scripts/kordex_install_preflight.py) is not installed in this branch",
-                remediation="Integrate Deliverable D (agy/p0-installer-preflight) to enable full package preflight checks",
+                "INCOMPLETE",
+                "Installer preflight module (scripts/kordex_install_preflight.py) is unavailable",
+                remediation="Ensure scripts/kordex_install_preflight.py is installed alongside kordex-doctor",
             )
         )
         return findings
@@ -243,13 +269,13 @@ def check_preflight_section(
                     remediation=res.action,
                 )
             )
-    else:
+    elif explicitly_requested:
         findings.append(
             DoctorFinding(
                 "preflight.package_dir",
                 "preflight",
-                "SKIP",
-                "No --package-dir provided; skipped static package integrity checks",
+                "INCOMPLETE",
+                "--preflight was requested without --package-dir; static package verification did not run",
                 remediation="Pass --package-dir <path> to validate an extracted KORDEX release bundle",
             )
         )
@@ -277,7 +303,7 @@ def check_preflight_section(
                 "connectivity.offline",
                 "connectivity",
                 "PASS",
-                "Offline mode active: skipped all live network probes",
+                "Offline mode active: live network probes intentionally disabled",
             )
         )
     return findings
@@ -290,8 +316,9 @@ def check_cluster_readonly(namespace: str, offline: bool) -> List[DoctorFinding]
             DoctorFinding(
                 "cluster.offline",
                 "cluster",
-                "SKIP",
-                "Offline mode active: skipped live Kubernetes API inspection",
+                "INCOMPLETE",
+                "--cluster was requested with --offline; live Kubernetes API inspection could not run",
+                remediation="Omit --offline to run read-only live cluster inspection",
             )
         )
         return findings
@@ -300,14 +327,13 @@ def check_cluster_readonly(namespace: str, offline: bool) -> List[DoctorFinding]
             DoctorFinding(
                 "cluster.kubectl",
                 "cluster",
-                "WARN",
+                "INCOMPLETE",
                 "kubectl not found; cannot inspect live Kubernetes cluster",
                 remediation="Install kubectl and configure a read-only KUBECONFIG context",
             )
         )
         return findings
 
-    # Strictly read-only allowlisted metadata check (never reads Secret data!)
     proc = subprocess.run(
         ["kubectl", "get", "pods,leases,networkpolicies", "-n", namespace, "-o", "name"],
         capture_output=True,
@@ -320,7 +346,7 @@ def check_cluster_readonly(namespace: str, offline: bool) -> List[DoctorFinding]
             DoctorFinding(
                 "cluster.api",
                 "cluster",
-                "WARN",
+                "ERROR",
                 f"Could not query namespace {namespace} via kubectl",
                 detail=_redact(proc.stderr.strip()),
                 remediation="Verify KUBECONFIG context and read-only RBAC permissions",
@@ -340,16 +366,26 @@ def check_cluster_readonly(namespace: str, offline: bool) -> List[DoctorFinding]
 
 
 def write_sanitized_bundle(bundle_dir: Path, report: Dict[str, Any]) -> None:
-    bundle_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(bundle_dir, 0o700)
+    """Write a sanitized, checksummed support bundle into a brand-new 0700 directory.
+
+    Refuses existing directories, symlinks, symlink ancestors, and overwrites.
+    """
+    if bundle_dir.is_symlink():
+        raise DoctorBundleError(f"bundle_dir must not be a symlink: {bundle_dir}")
+    if bundle_dir.exists():
+        raise DoctorBundleError(f"bundle_dir already exists; provide a fresh directory path: {bundle_dir}")
+    for anc in (bundle_dir.parent, *bundle_dir.parent.parents):
+        if anc.is_symlink():
+            raise DoctorBundleError(f"bundle_dir ancestor must not be a symlink: {anc}")
+    if not bundle_dir.parent.exists():
+        bundle_dir.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    os.mkdir(bundle_dir, 0o700)
+
     report_json = _redact(json.dumps(report, indent=2)) + "\n"
     report_path = bundle_dir / "doctor-report.json"
-    report_path.write_text(report_json, encoding="utf-8")
-    os.chmod(report_path, 0o600)
+    _atomic_write_file(report_path, report_json, mode=0o600)
     digest = hashlib.sha256(report_path.read_bytes()).hexdigest()
-    sums_path = bundle_dir / "SHA256SUMS"
-    sums_path.write_text(f"{digest}  doctor-report.json\n", encoding="utf-8")
-    os.chmod(sums_path, 0o600)
+    _atomic_write_file(bundle_dir / "SHA256SUMS", f"{digest}  doctor-report.json\n", mode=0o600)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -370,7 +406,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--postgres-endpoint", default=None, help="Live PostgreSQL host:port (skipped under --offline)")
     p.add_argument("--namespace", default="kordex-system", help="Kubernetes namespace for --cluster")
     p.add_argument("--cert", dest="certs", action="append", type=Path, default=[], help="PEM cert to inspect under --security")
-    p.add_argument("--bundle-dir", type=Path, default=None, help="Write sanitized 0700 support bundle to this directory")
+    p.add_argument("--bundle-dir", type=Path, default=None, help="Fresh directory path for sanitized 0700 support bundle")
     return p
 
 
@@ -393,6 +429,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 registry_url=args.registry_url,
                 oidc_issuer=args.oidc_issuer,
                 postgres_endpoint=args.postgres_endpoint,
+                explicitly_requested=args.preflight,
             )
         )
     if args.cluster:
@@ -410,35 +447,49 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for f in findings
     ]
     errors = sum(1 for f in sanitized if f.status == "ERROR")
+    incompletes = sum(1 for f in sanitized if f.status == "INCOMPLETE")
     warns = sum(1 for f in sanitized if f.status == "WARN")
     passes = sum(1 for f in sanitized if f.status == "PASS")
-    skips = sum(1 for f in sanitized if f.status == "SKIP")
+
+    if errors > 0:
+        verdict = "FAIL"
+        exit_code = EXIT_FAIL
+    elif incompletes > 0:
+        verdict = "INCOMPLETE"
+        exit_code = EXIT_INCOMPLETE
+    else:
+        verdict = "PASS"
+        exit_code = EXIT_PASS
 
     report = {
         "tool": "kordex-doctor",
         "readOnly": True,
         "offline": args.offline,
         "generatedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "verdict": "PASS" if errors == 0 else "FAIL",
-        "counts": {"pass": passes, "warn": warns, "error": errors, "skip": skips},
+        "verdict": verdict,
+        "counts": {"pass": passes, "warn": warns, "error": errors, "incomplete": incompletes},
         "findings": [asdict(f) for f in sanitized],
     }
 
     if args.bundle_dir is not None:
-        write_sanitized_bundle(args.bundle_dir, report)
+        try:
+            write_sanitized_bundle(args.bundle_dir, report)
+        except DoctorBundleError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return EXIT_FAIL
 
     if args.output == "json":
         print(_redact(json.dumps(report, indent=2)))
     else:
         for f in sanitized:
-            print(f"{f.status:5s} [{f.check_id}]: {f.summary}")
+            print(f"{f.status:10s} [{f.check_id}]: {f.summary}")
             if f.detail:
-                print(f"      Detail:      {f.detail}")
+                print(f"           Detail:      {f.detail}")
             if f.remediation:
-                print(f"      Remediation: {f.remediation}")
-        print(f"Summary: {report['verdict']} ({passes} passed, {warns} warnings, {errors} errors, {skips} skipped)")
+                print(f"           Remediation: {f.remediation}")
+        print(f"Summary: {verdict} ({passes} passed, {warns} warnings, {errors} errors, {incompletes} incomplete)")
 
-    return 0 if errors == 0 else 1
+    return exit_code
 
 
 if __name__ == "__main__":

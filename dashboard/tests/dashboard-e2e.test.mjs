@@ -6,6 +6,7 @@ import {proxyManagementRequest} from '../src/lib/proxy.ts'
 import {encryptSession, decryptSession} from '../src/lib/session-contract.ts'
 import {
   classifyClusterLifecycle,
+  classifyConnectionHealth,
   explainClusterActionAvailability,
   explainMaintenanceActionAvailability,
   explainCampaignControlAvailability,
@@ -20,17 +21,34 @@ const APP_ORIGIN = 'https://dashboard.kordex.local'
 const SESSION_SECRET = 'kordex-e2e-test-session-secret-0123456789abcdef'
 
 test('actionable availability helpers always explain why, prerequisite, next step, and approval', () => {
-  const neverEnrolled = {registrationRetiredAt: null, registrationAbandonedAt: null, connected: false, clusterUid: null}
-  const active = {registrationRetiredAt: null, registrationAbandonedAt: null, connected: true, clusterUid: 'k8s-uid-1'}
-  const revoked = {registrationRetiredAt: null, registrationAbandonedAt: null, connected: false, clusterUid: 'k8s-uid-1'}
-  const abandoned = {registrationRetiredAt: null, registrationAbandonedAt: '2026-12-12T00:00:00Z', connected: false, clusterUid: null}
-  const retired = {registrationRetiredAt: '2026-12-12T00:00:00Z', registrationAbandonedAt: null, connected: false, clusterUid: 'k8s-uid-1'}
+  const neverEnrolled = {registrationRetiredAt: null, registrationAbandonedAt: null, registrationLifecycleState: 'NeverEnrolled', connected: false, clusterUid: null}
+  const activeConnected = {registrationRetiredAt: null, registrationAbandonedAt: null, registrationLifecycleState: 'Active', connected: true, clusterUid: 'k8s-uid-1'}
+  const activeDisconnected = {registrationRetiredAt: null, registrationAbandonedAt: null, registrationLifecycleState: 'Active', connected: false, clusterUid: 'k8s-uid-1'}
+  const legacyDisconnected = {registrationRetiredAt: null, registrationAbandonedAt: null, connected: false, clusterUid: 'k8s-uid-1'}
+  const recovering = {registrationRetiredAt: null, registrationAbandonedAt: null, registrationLifecycleState: 'Recovering', connected: false, clusterUid: 'k8s-uid-1'}
+  const revoked = {registrationRetiredAt: null, registrationAbandonedAt: null, registrationLifecycleState: 'Revoked', connected: false, clusterUid: 'k8s-uid-1'}
+  const abandoned = {registrationRetiredAt: null, registrationAbandonedAt: '2026-12-12T00:00:00Z', registrationLifecycleState: 'Abandoned', connected: false, clusterUid: null}
+  const retired = {registrationRetiredAt: '2026-12-12T00:00:00Z', registrationAbandonedAt: null, registrationLifecycleState: 'Retired', connected: false, clusterUid: 'k8s-uid-1'}
 
   assert.equal(classifyClusterLifecycle(neverEnrolled), 'NeverEnrolled')
-  assert.equal(classifyClusterLifecycle(active), 'Active')
+  assert.equal(classifyClusterLifecycle(activeConnected), 'Active')
+  // Disconnected active identity MUST remain Active (never misclassified as Revoked), with separate connection health
+  assert.equal(classifyClusterLifecycle(activeDisconnected), 'Active')
+  assert.equal(classifyClusterLifecycle(legacyDisconnected), 'Active')
+  assert.equal(classifyConnectionHealth(activeConnected), 'Connected')
+  assert.equal(classifyConnectionHealth(activeDisconnected), 'Disconnected')
+  assert.equal(classifyConnectionHealth(neverEnrolled), 'NotEnrolled')
+  assert.equal(classifyClusterLifecycle(recovering), 'Recovering')
   assert.equal(classifyClusterLifecycle(revoked), 'Revoked')
   assert.equal(classifyClusterLifecycle(abandoned), 'Abandoned')
   assert.equal(classifyClusterLifecycle(retired), 'Retired')
+
+  // Recovering blocks issue_token, abandon, and retire
+  assert.equal(explainClusterActionAvailability(recovering, 'issue_token', 'administrator').classification, 'safety_blocked')
+  assert.equal(explainClusterActionAvailability(recovering, 'retire', 'administrator').classification, 'safety_blocked')
+  // Disconnected active cannot be retired before revocation
+  assert.equal(explainClusterActionAvailability(activeDisconnected, 'retire', 'administrator').allowed, false)
+  const active = activeConnected
 
   // Never-enrolled can be abandoned by admin, cannot be retired
   assert.equal(explainClusterActionAvailability(neverEnrolled, 'abandon', 'administrator').allowed, true)

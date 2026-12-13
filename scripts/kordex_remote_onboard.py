@@ -8,19 +8,24 @@ second Hub, inbound remote Kubernetes API exposure, shared CNI, public IP,
 Cloudflare, or a built-in VPN.
 
 Security invariants:
+  - Enforces a fresh, non-existing, non-symlink output directory (0700).
+  - Atomic 0600/0700 file creation with O_NOFOLLOW|O_CREAT|O_EXCL.
   - Enforces unique cluster registration IDs across sites (refuses reuse).
+  - Generates separate schema-valid Agent and Operator Helm values with
+    private mTLS enabled, digest-pinned images, and validated Secret/ConfigMap names.
+  - Uses JSON-safe YAML scalar encoding and shlex.quote() shell escaping.
   - Never writes plaintext enrollment tokens into manifests or Helm values.
-  - Validates HTTPS relay origin, pinned sha256 image digests, and transport mode.
-  - Supports both connected private registry and disconnected OCI tar transfer.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 import re
+import shlex
 import sys
 import urllib.parse
 from pathlib import Path
@@ -29,6 +34,9 @@ from typing import Any, Dict, List, Optional, Sequence
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$")
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 SAFE_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$")
+K8S_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")
+IMAGE_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,254}$")
+SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/-]+$")
 VALID_TRANSPORTS = ("private-routed", "site-to-site-vpn", "wireguard", "ssh-lab-tunnel")
 VALID_ENVIRONMENTS = ("production", "staging", "lab", "dr")
 
@@ -37,13 +45,81 @@ class OnboardingError(ValueError):
     pass
 
 
-def validate_https_url(url: str, field: str) -> str:
-    parsed = urllib.parse.urlparse(url.strip())
+def _yaml_scalar(value: str) -> str:
+    """Serialize a string as a JSON-quoted YAML scalar (injection-safe)."""
+    return json.dumps(value)
+
+
+def _atomic_write(path: Path, content: str, mode: int = 0o600) -> None:
+    """Create a brand-new file atomically, refusing symlinks and overwrites."""
+    if path.is_symlink() or path.exists():
+        raise OnboardingError(f"refusing to overwrite existing path or symlink: {path}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, mode)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+    except Exception:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _validate_fresh_output_dir(output_dir: Path) -> None:
+    if output_dir.is_symlink():
+        raise OnboardingError(f"output_dir must not be a symlink: {output_dir}")
+    if output_dir.exists():
+        raise OnboardingError(f"output_dir already exists; provide a fresh directory path: {output_dir}")
+    parent = output_dir.parent
+    for anc in (parent, *parent.parents):
+        if anc.is_symlink():
+            raise OnboardingError(f"output_dir ancestor must not be a symlink: {anc}")
+    if not parent.exists():
+        parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    os.mkdir(output_dir, 0o700)
+
+
+def validate_https_url(url: str, field: str) -> Tuple[str, str]:
+    raw = url.strip()
+    if any(c in raw for c in ("\n", "\r", "\x00", " ", "\t")):
+        raise OnboardingError(f"{field} contains forbidden whitespace or control characters")
+    parsed = urllib.parse.urlparse(raw)
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
         raise OnboardingError(f"{field} must be a valid https:// origin without embedded credentials")
-    if parsed.query or parsed.fragment:
-        raise OnboardingError(f"{field} must not include query parameters or fragments")
-    return url.strip().rstrip("/")
+    if parsed.query or parsed.fragment or parsed.path not in ("", "/"):
+        raise OnboardingError(f"{field} must be an origin without path, query, or fragment")
+    return raw.rstrip("/"), parsed.hostname
+
+
+def _validate_k8s_name(value: str, field: str) -> str:
+    v = value.strip()
+    if not K8S_NAME_RE.match(v) or ".." in v:
+        raise OnboardingError(f"{field} must be a valid DNS-1123 Kubernetes resource name, got {value!r}")
+    return v
+
+
+def _validate_pinned_image(ref: str, field: str) -> tuple[str, str]:
+    raw = ref.strip()
+    if any(c in raw for c in ("\n", "\r", "\x00", " ", "\t")):
+        raise OnboardingError(f"{field} contains forbidden whitespace or control characters")
+    if "@sha256:" not in raw:
+        raise OnboardingError(f"{field} must be pinned by @sha256 digest")
+    repo, digest = raw.split("@", 1)
+    if not IMAGE_REPO_RE.match(repo) or ".." in repo:
+        raise OnboardingError(f"{field} has invalid repository: {repo!r}")
+    if not DIGEST_RE.match(digest):
+        raise OnboardingError(f"{field} has invalid sha256 digest: {digest!r}")
+    return repo, digest
+
+
+def _validate_cidr(cidr: str, field: str) -> str:
+    try:
+        return str(ipaddress.ip_network(cidr.strip(), strict=False))
+    except ValueError as exc:
+        raise OnboardingError(f"{field} must be a valid CIDR: {exc}") from exc
 
 
 def validate_inputs(
@@ -55,8 +131,14 @@ def validate_inputs(
     agent_image: str,
     operator_image: str,
     transport: str,
+    ca_secret_name: str,
+    client_cert_secret_name: str,
+    hub_public_keys_configmap: str,
+    pod_cidr: str,
+    service_cidr: str,
+    offline_oci_dir: Optional[str] = None,
     known_cluster_ids: Sequence[str] = (),
-) -> None:
+) -> Dict[str, Any]:
     if not UUID_RE.match(cluster_id):
         raise OnboardingError(f"cluster_id must be a valid UUID, got {cluster_id!r}")
     if cluster_id in set(known_cluster_ids):
@@ -67,15 +149,32 @@ def validate_inputs(
         raise OnboardingError(f"site_name must be lowercase DNS-compatible, got {site_name!r}")
     if environment not in VALID_ENVIRONMENTS:
         raise OnboardingError(f"environment must be one of {VALID_ENVIRONMENTS}, got {environment!r}")
-    validate_https_url(hub_relay_url, "hub_relay_url")
-    for label, ref in (("agent_image", agent_image), ("operator_image", operator_image)):
-        if "@sha256:" not in ref:
-            raise OnboardingError(f"{label} must be pinned by @sha256 digest")
-        digest = ref.split("@", 1)[1]
-        if not DIGEST_RE.match(digest):
-            raise OnboardingError(f"{label} has invalid sha256 digest: {digest!r}")
+    hub_url, hub_host = validate_https_url(hub_relay_url, "hub_relay_url")
+    agent_repo, agent_digest = _validate_pinned_image(agent_image, "agent_image")
+    op_repo, op_digest = _validate_pinned_image(operator_image, "operator_image")
     if transport not in VALID_TRANSPORTS:
         raise OnboardingError(f"transport must be one of {VALID_TRANSPORTS}, got {transport!r}")
+    ca_secret = _validate_k8s_name(ca_secret_name, "ca_secret_name")
+    client_secret = _validate_k8s_name(client_cert_secret_name, "client_cert_secret_name")
+    hub_keys_cm = _validate_k8s_name(hub_public_keys_configmap, "hub_public_keys_configmap")
+    norm_pod_cidr = _validate_cidr(pod_cidr, "pod_cidr")
+    norm_svc_cidr = _validate_cidr(service_cidr, "service_cidr")
+    if offline_oci_dir is not None:
+        if not SAFE_PATH_RE.match(offline_oci_dir) or ".." in offline_oci_dir:
+            raise OnboardingError(f"offline_oci_dir must be a safe absolute path without '..' or shell metacharacters, got {offline_oci_dir!r}")
+    return {
+        "hub_url": hub_url,
+        "hub_host": hub_host,
+        "agent_repo": agent_repo,
+        "agent_digest": agent_digest,
+        "op_repo": op_repo,
+        "op_digest": op_digest,
+        "ca_secret": ca_secret,
+        "client_secret": client_secret,
+        "hub_keys_cm": hub_keys_cm,
+        "pod_cidr": norm_pod_cidr,
+        "service_cidr": norm_svc_cidr,
+    }
 
 
 def _write_sha256sums(bundle_dir: Path) -> None:
@@ -85,7 +184,7 @@ def _write_sha256sums(bundle_dir: Path) -> None:
             rel = p.relative_to(bundle_dir).as_posix()
             digest = hashlib.sha256(p.read_bytes()).hexdigest()
             entries.append(f"{digest}  {rel}")
-    (bundle_dir / "SHA256SUMS").write_text("\n".join(entries) + "\n", encoding="utf-8")
+    _atomic_write(bundle_dir / "SHA256SUMS", "\n".join(entries) + "\n", mode=0o600)
 
 
 def generate_onboarding_bundle(
@@ -99,6 +198,9 @@ def generate_onboarding_bundle(
     operator_image: str,
     transport: str = "private-routed",
     ca_secret_name: str = "kordex-hub-ca",
+    client_cert_secret_name: str = "kordex-agent-mtls-client",
+    hub_public_keys_configmap: str = "kordex-hub-public-keys",
+    mtls_server_name: Optional[str] = None,
     control_plane_nodes: int = 3,
     worker_nodes: int = 2,
     pod_cidr: str = "10.244.0.0/16",
@@ -106,7 +208,7 @@ def generate_onboarding_bundle(
     offline_oci_dir: Optional[str] = None,
     known_cluster_ids: Sequence[str] = (),
 ) -> Dict[str, Any]:
-    validate_inputs(
+    validated = validate_inputs(
         cluster_id=cluster_id,
         cluster_name=cluster_name,
         site_name=site_name,
@@ -115,35 +217,49 @@ def generate_onboarding_bundle(
         agent_image=agent_image,
         operator_image=operator_image,
         transport=transport,
+        ca_secret_name=ca_secret_name,
+        client_cert_secret_name=client_cert_secret_name,
+        hub_public_keys_configmap=hub_public_keys_configmap,
+        pod_cidr=pod_cidr,
+        service_cidr=service_cidr,
+        offline_oci_dir=offline_oci_dir,
         known_cluster_ids=known_cluster_ids,
     )
     if control_plane_nodes < 1 or worker_nodes < 0:
         raise OnboardingError("control_plane_nodes must be >= 1 and worker_nodes >= 0")
 
-    hub_url = hub_relay_url.strip().rstrip("/")
-    output_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(output_dir, 0o700)
+    server_name = (mtls_server_name or validated["hub_host"]).strip().lower()
+    if not SAFE_NAME_RE.match(server_name):
+        raise OnboardingError(f"mtls_server_name must be a valid DNS name, got {server_name!r}")
+
+    _validate_fresh_output_dir(output_dir)
 
     metadata: Dict[str, Any] = {
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "clusterId": cluster_id,
         "clusterName": cluster_name,
         "siteName": site_name,
         "environment": environment,
-        "hubRelayUrl": hub_url,
+        "hubRelayUrl": validated["hub_url"],
         "transportProfile": transport,
         "topology": {
             "controlPlaneNodes": control_plane_nodes,
             "workerNodes": worker_nodes,
-            "podCidr": pod_cidr,
-            "serviceCidr": service_cidr,
+            "podCidr": validated["pod_cidr"],
+            "serviceCidr": validated["service_cidr"],
             "overlappingCidrsSupported": True,
             "inboundRemoteApiRequired": False,
             "sharedCniRequired": False,
         },
         "images": {
-            "agent": agent_image,
-            "operator": operator_image,
+            "agent": {"repository": validated["agent_repo"], "digest": validated["agent_digest"]},
+            "operator": {"repository": validated["op_repo"], "digest": validated["op_digest"]},
+        },
+        "mtls": {
+            "enabled": True,
+            "clientCertificateSecretName": validated["client_secret"],
+            "serverCASecretName": validated["ca_secret"],
+            "serverName": server_name,
         },
         "distribution": {
             "mode": "disconnected-oci" if offline_oci_dir else "private-registry",
@@ -151,68 +267,134 @@ def generate_onboarding_bundle(
         },
         "secrets": {
             "enrollmentSecretName": "kordex-enrollment",
-            "caSecretName": ca_secret_name,
+            "caSecretName": validated["ca_secret"],
+            "clientCertificateSecretName": validated["client_secret"],
+            "hubPublicKeysConfigMap": validated["hub_keys_cm"],
             "plaintextTokenInManifests": False,
         },
     }
-    (output_dir / "onboarding-manifest.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+    _atomic_write(output_dir / "onboarding-manifest.json", json.dumps(metadata, indent=2) + "\n", mode=0o600)
 
-    # Site-isolated Helm values matching deployments/helm/kordex-agent/values.yaml (zero plaintext tokens)
-    agent_repo, agent_digest = agent_image.split("@", 1)
-    helm_values = f"""# KORDEX Remote Site Agent Values — {cluster_name} ({site_name} / {environment})
-# Generated for outbound-only authenticated relay connectivity.
-# Overlapping pod/service CIDRs ({pod_cidr}, {service_cidr}) require no flat routing.
-image:
-  repository: "{agent_repo}"
-  digest: "{agent_digest}"
-  requireDigest: true
-controlPlaneURL: "{hub_url}"
-clusterID: "{cluster_id}"
-managedClusterID: "{cluster_id}"
-registrationID: "{cluster_id}"
-enrollmentSecretName: "kordex-enrollment"
-caSecretName: "{ca_secret_name}"
-maintenance:
-  enabled: false
-"""
-    (output_dir / "helm-values.yaml").write_text(helm_values, encoding="utf-8")
+    # 1. Separate Agent Helm values matching deployments/helm/kordex-agent/values.yaml (mTLS enabled)
+    agent_values = "\n".join(
+        [
+            f"# KORDEX Remote Site Agent Helm Values — {cluster_name} ({site_name} / {environment})",
+            "image:",
+            f"  repository: {_yaml_scalar(validated['agent_repo'])}",
+            f"  digest: {_yaml_scalar(validated['agent_digest'])}",
+            "  requireDigest: true",
+            f"controlPlaneURL: {_yaml_scalar(validated['hub_url'])}",
+            f"clusterID: {_yaml_scalar(cluster_id)}",
+            f"managedClusterID: {_yaml_scalar(cluster_id)}",
+            f"registrationID: {_yaml_scalar(cluster_id)}",
+            'enrollmentSecretName: "kordex-enrollment"',
+            "mtls:",
+            "  enabled: true",
+            f"  clientCertificateSecretName: {_yaml_scalar(validated['client_secret'])}",
+            f"  serverCASecretName: {_yaml_scalar(validated['ca_secret'])}",
+            f"  serverName: {_yaml_scalar(server_name)}",
+            "maintenance:",
+            "  enabled: false",
+            "",
+        ]
+    )
+    _atomic_write(output_dir / "agent-helm-values.yaml", agent_values, mode=0o600)
 
-    # Site-isolated Kustomize ConfigMap patch (zero plaintext tokens)
-    kustomize_cm = f"""apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: kordex-agent-settings
-  namespace: kordex-system
-  labels:
-    kordex.io/site: "{site_name}"
-    kordex.io/environment: "{environment}"
-data:
-  clusterID: "{cluster_id}"
-  controlPlaneURL: "{hub_url}"
-  maintenanceEnabled: "false"
-  gatewayAuthRequired: "false"
-"""
-    (output_dir / "agent-settings.patch.yaml").write_text(kustomize_cm, encoding="utf-8")
+    # 2. Separate Operator Helm values matching deployments/helm/kordex-operator/values.yaml
+    operator_values = "\n".join(
+        [
+            f"# KORDEX Remote Site Operator Helm Values — {cluster_name} ({site_name} / {environment})",
+            "image:",
+            f"  repository: {_yaml_scalar(validated['op_repo'])}",
+            f"  digest: {_yaml_scalar(validated['op_digest'])}",
+            "  requireDigest: true",
+            f"clusterID: {_yaml_scalar(cluster_id)}",
+            f"registrationID: {_yaml_scalar(cluster_id)}",
+            f"hubPublicKeysConfigMap: {_yaml_scalar(validated['hub_keys_cm'])}",
+            "registrationRecoveryAdmission:",
+            "  enabled: true",
+            '  tlsSecretName: "kordex-operator-admission"',
+            "  # Pass --set-file registrationRecoveryAdmission.caBundle=/path/to/admission-ca.crt at helm install/upgrade.",
+            "registrationRecoverySigningKey:",
+            '  secretName: "kordex-registration-recovery-signer"',
+            '  keyName: "private.pem"',
+            "upgrade:",
+            "  enabled: false",
+            "providerUpgrade:",
+            "  gkeEnabled: false",
+            "",
+        ]
+    )
+    _atomic_write(output_dir / "operator-helm-values.yaml", operator_values, mode=0o600)
 
-    # Enrollment bootstrap script (reads token securely from prompt or 0600 file; never writes to manifests)
+    # 3. Kustomize overlay (buildable directly with kubectl kustomize)
+    kustomize_cm = "\n".join(
+        [
+            "apiVersion: v1",
+            "kind: ConfigMap",
+            "metadata:",
+            "  name: kordex-agent-settings",
+            "  namespace: kordex-system",
+            "  labels:",
+            f"    kordex.io/site: {_yaml_scalar(site_name)}",
+            f"    kordex.io/environment: {_yaml_scalar(environment)}",
+            "data:",
+            f"  clusterID: {_yaml_scalar(cluster_id)}",
+            f"  managedClusterID: {_yaml_scalar(cluster_id)}",
+            f"  registrationID: {_yaml_scalar(cluster_id)}",
+            f"  controlPlaneURL: {_yaml_scalar(validated['hub_url'])}",
+            f"  mtlsServerName: {_yaml_scalar(server_name)}",
+            '  mtlsEnabled: "true"',
+            '  maintenanceEnabled: "false"',
+            '  gatewayAuthRequired: "false"',
+            "",
+        ]
+    )
+    _atomic_write(output_dir / "agent-settings.yaml", kustomize_cm, mode=0o600)
+    kustomization_yaml = "\n".join(
+        [
+            "apiVersion: kustomize.config.k8s.io/v1beta1",
+            "kind: Kustomization",
+            "resources:",
+            "  - agent-settings.yaml",
+            "",
+        ]
+    )
+    _atomic_write(output_dir / "kustomization.yaml", kustomization_yaml, mode=0o600)
+
+    # 4. Enrollment bootstrap script using shlex.quote for all interpolated values
+    q_cluster_name = shlex.quote(cluster_name)
+    q_cluster_id = shlex.quote(cluster_id)
+    q_ca_secret = shlex.quote(validated["ca_secret"])
+    q_client_secret = shlex.quote(validated["client_secret"])
     bootstrap_sh = f"""#!/usr/bin/env bash
 set -euo pipefail
 umask 077
 
-# KORDEX Remote Site Bootstrap — {cluster_name} ({site_name} / {environment})
-# Transport profile: {transport}
-# Hub relay URL:     {hub_url}
-# Cluster ID:        {cluster_id}
-
+CLUSTER_NAME={q_cluster_name}
+CLUSTER_ID={q_cluster_id}
+CA_SECRET_NAME={q_ca_secret}
+CLIENT_CERT_SECRET_NAME={q_client_secret}
 CA_BUNDLE="${{KORDEX_CA_BUNDLE:-}}"
+CLIENT_TLS_CERT="${{KORDEX_CLIENT_TLS_CERT:-}}"
+CLIENT_TLS_KEY="${{KORDEX_CLIENT_TLS_KEY:-}}"
 TOKEN_INPUT_FILE="${{KORDEX_ENROLLMENT_TOKEN_FILE:-}}"
 
 kubectl create namespace kordex-system --dry-run=client -o yaml | kubectl apply -f -
 
 if [[ -n "${{CA_BUNDLE}}" ]]; then
   test -f "${{CA_BUNDLE}}"
-  kubectl -n kordex-system create secret generic "{ca_secret_name}" \\
+  kubectl -n kordex-system create secret generic "${{CA_SECRET_NAME}}" \\
     --from-file=ca.crt="${{CA_BUNDLE}}" \\
+    --dry-run=client -o yaml | kubectl apply -f -
+fi
+
+if [[ -n "${{CLIENT_TLS_CERT}}" && -n "${{CLIENT_TLS_KEY}}" ]]; then
+  test -f "${{CLIENT_TLS_CERT}}"
+  test -f "${{CLIENT_TLS_KEY}}"
+  kubectl -n kordex-system create secret tls "${{CLIENT_CERT_SECRET_NAME}}" \\
+    --cert="${{CLIENT_TLS_CERT}}" \\
+    --key="${{CLIENT_TLS_KEY}}" \\
     --dry-run=client -o yaml | kubectl apply -f -
 fi
 
@@ -222,7 +404,7 @@ if [[ -n "${{TOKEN_INPUT_FILE}}" ]]; then
   test -f "${{TOKEN_INPUT_FILE}}"
   cp "${{TOKEN_INPUT_FILE}}" "${{TMP_TOKEN}}"
 else
-  read -r -s -p "One-time enrollment token for {cluster_name}: " KORDEX_TOKEN
+  read -r -s -p "One-time enrollment token for ${{CLUSTER_NAME}}: " KORDEX_TOKEN
   printf '\\n'
   printf '%s' "${{KORDEX_TOKEN}}" > "${{TMP_TOKEN}}"
   unset KORDEX_TOKEN
@@ -234,29 +416,24 @@ kubectl -n kordex-system create secret generic kordex-enrollment \\
 rm -f "${{TMP_TOKEN}}"
 trap - EXIT
 
-echo "Secret material provisioned for {cluster_name} ({cluster_id})."
-echo "Next: run kordex-install-preflight, then deploy kordex-agent and kordex-operator with helm-values.yaml."
+printf 'Secret material provisioned for %s (%s).\\n' "${{CLUSTER_NAME}}" "${{CLUSTER_ID}}"
+printf 'Next: deploy kordex-agent with agent-helm-values.yaml and kordex-operator with operator-helm-values.yaml.\\n'
 """
-    bs_path = output_dir / "bootstrap-remote-site.sh"
-    bs_path.write_text(bootstrap_sh, encoding="utf-8")
-    os.chmod(bs_path, 0o700)
+    _atomic_write(output_dir / "bootstrap-remote-site.sh", bootstrap_sh, mode=0o700)
 
-    # Optional offline OCI transfer script when disconnected
     if offline_oci_dir:
+        q_oci_dir = shlex.quote(offline_oci_dir)
         oci_sh = f"""#!/usr/bin/env bash
 set -euo pipefail
-# Transfer verified OCI archives to remote cluster nodes without internet access.
-OCI_DIR="{offline_oci_dir}"
+OCI_DIR={q_oci_dir}
 test -d "${{OCI_DIR}}"
 for archive in "${{OCI_DIR}}"/*.tar; do
   test -f "${{archive}}"
-  echo "Importing ${{archive}} into containerd (k8s.io namespace)..."
+  printf 'Importing %s into containerd (k8s.io namespace)...\\n' "${{archive}}"
   ctr -n k8s.io images import "${{archive}}"
 done
 """
-        oci_path = output_dir / "import-offline-oci.sh"
-        oci_path.write_text(oci_sh, encoding="utf-8")
-        os.chmod(oci_path, 0o700)
+        _atomic_write(output_dir / "import-offline-oci.sh", oci_sh, mode=0o700)
 
     _write_sha256sums(output_dir)
     return metadata
@@ -277,6 +454,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--operator-image", required=True)
     p.add_argument("--transport", default="private-routed", choices=VALID_TRANSPORTS)
     p.add_argument("--ca-secret-name", default="kordex-hub-ca")
+    p.add_argument("--client-cert-secret-name", default="kordex-agent-mtls-client")
+    p.add_argument("--hub-public-keys-configmap", default="kordex-hub-public-keys")
+    p.add_argument("--mtls-server-name", default=None)
     p.add_argument("--control-plane-nodes", type=int, default=3)
     p.add_argument("--worker-nodes", type=int, default=2)
     p.add_argument("--pod-cidr", default="10.244.0.0/16")
@@ -302,6 +482,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             operator_image=args.operator_image,
             transport=args.transport,
             ca_secret_name=args.ca_secret_name,
+            client_cert_secret_name=args.client_cert_secret_name,
+            hub_public_keys_configmap=args.hub_public_keys_configmap,
+            mtls_server_name=args.mtls_server_name,
             control_plane_nodes=args.control_plane_nodes,
             worker_nodes=args.worker_nodes,
             pod_cidr=args.pod_cidr,
