@@ -299,7 +299,12 @@ class TestKordexInstallPreflight(unittest.TestCase):
             helper = package / "tools" / "seed_agent_identity_secret.py"
             helper.write_text("#!/usr/bin/env python3\nraise SystemExit(0)\n", encoding="utf-8")
             chart = package / "charts" / "kordex-hub-1.2.3.tgz"
-            chart.write_bytes(b"verified helm chart archive fixture\n")
+            with tarfile.open(chart, "w:gz") as archive:
+                for name in ("kordex/Chart.yaml", "kordex/values.yaml", "kordex/templates/deployment.yaml"):
+                    payload = b"chart fixture\n"
+                    info = tarfile.TarInfo(name)
+                    info.size = len(payload)
+                    archive.addfile(info, io.BytesIO(payload))
             kustomize = package / "installers" / "kustomize-community-v1.2.3.tar.gz"
             with tarfile.open(kustomize, "w:gz") as archive:
                 for name in (
@@ -377,8 +382,10 @@ class TestKordexInstallPreflight(unittest.TestCase):
             (package / "release-manifest.json").write_text(json.dumps({
                 "sourceRevision": "commit",
                 "architecture": "linux/amd64",
-                "components": [{"component": "kordex-agent", "image": "registry.internal/kordex-agent", "digest": DIGEST_B}],
-                "installers": {},
+                "components": [{"component": "kordex-agent", "image": "registry.internal/kordex-agent",
+                                "digest": DIGEST_B, "helmChart": "charts/kordex-agent.tgz"}],
+                "installers": {"helmCharts": ["charts/kordex-agent.tgz"],
+                               "kustomize": "installers/kustomize.tar.gz"},
             }), encoding="utf-8")
             overlay = root / "overlay"
             overlay.mkdir()
@@ -389,6 +396,87 @@ class TestKordexInstallPreflight(unittest.TestCase):
             mismatch = [r for r in results if r.check_id == "registry.image_digest_pin"]
             self.assertEqual(len(mismatch), 1)
             self.assertEqual(mismatch[0].status, "ERROR")
+
+    def test_manifest_package_paths_reject_traversal_and_symlink_escape(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = _create_valid_fixture(Path(td))
+            outside = Path(td) / "outside.sql"
+            outside.write_text("not in package\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                preflight._safe_package_path(fx["pkg"], "../outside.sql")
+            link = fx["pkg"] / "sql" / "external.sql"
+            link.symlink_to(outside)
+            with self.assertRaises(ValueError):
+                preflight._safe_package_path(fx["pkg"], "sql/external.sql")
+
+    def test_empty_architecture_checksum_and_oci_manifests_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = _create_valid_fixture(Path(td))
+            manifest_path = fx["pkg"] / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["architectures"] = []
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            (fx["pkg"] / "SHA256SUMS").write_text("# empty\n", encoding="ascii")
+            (fx["pkg"] / "oci/kordex-agent/index.json").write_text(
+                json.dumps({"schemaVersion": 2, "manifests": []}), encoding="utf-8"
+            )
+            results = preflight.check_artifact_integrity(fx["pkg"], "linux/amd64")
+            errors = {(item.check_id, item.status) for item in results}
+            self.assertIn(("artifact.architecture", "ERROR"), errors)
+            self.assertIn(("artifact.checksums", "ERROR"), errors)
+            self.assertIn(("artifact.oci.index", "ERROR"), errors)
+
+    def test_helm_release_archive_is_validated_and_requires_chart_contents(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            package = root / "package"
+            (package / "charts").mkdir(parents=True)
+            (package / "tools").mkdir()
+            (package / "tools/postgres-runtime-grants.sql").write_text("-- grants\n")
+            (package / "tools/seed_agent_identity_secret.py").write_text("# helper\n")
+            chart = package / "charts/bad.tgz"
+            chart.write_bytes(b"not a tar archive")
+            (package / "release-manifest.json").write_text(json.dumps({
+                "schemaVersion": 1, "release": "Kordex Community", "releaseTag": "v1.2.3",
+                "sourceRevision": "commit", "architecture": "linux/amd64",
+                "components": [{"component": "agent", "image": "registry.invalid/agent",
+                                 "digest": DIGEST_A, "helmChart": "charts/bad.tgz"}],
+                "installers": {"helmCharts": ["charts/bad.tgz"], "kustomize": "../escape.tar.gz"},
+            }), encoding="utf-8")
+            results = preflight.check_artifact_integrity(package, "linux/amd64")
+            self.assertIn("artifact.helm.archive_structure", [r.check_id for r in results])
+            self.assertTrue(any(r.check_id == "artifact.helm.archive_structure" and r.status == "ERROR" for r in results))
+            self.assertTrue(any(r.check_id == "artifact.kustomize.release_archive" and r.status == "ERROR" for r in results))
+
+    def test_missing_overlay_and_zero_scanned_image_pins_do_not_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = _create_valid_fixture(Path(td))
+            missing = Path(td) / "absent-overlay"
+            results = preflight.check_registry_and_overlay_pins(fx["pkg"], missing, "registry.internal:5000")
+            self.assertTrue(any(r.check_id == "registry.overlay.exists" and r.status == "ERROR" for r in results))
+            empty = Path(td) / "empty-overlay"
+            empty.mkdir()
+            results = preflight.check_registry_and_overlay_pins(fx["pkg"], empty, "registry.internal:5000")
+            self.assertTrue(any(r.check_id == "registry.image_digest_pin" and r.status == "ERROR" for r in results))
+
+    def test_empty_registration_id_and_lease_mismatches_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = _create_valid_fixture(Path(td))
+            cfg = json.loads(fx["enrollment"].read_text(encoding="utf-8"))
+            cfg["registrationId"] = ""
+            fx["enrollment"].write_text(json.dumps(cfg), encoding="utf-8")
+            results = preflight.check_enrollment_and_lease(fx["enrollment"], fx["overlay"], fx["lease"])
+            self.assertTrue(any(r.check_id == "enrollment.config.required_fields" and r.status == "ERROR" for r in results))
+
+            cfg["registrationId"] = "reg-1"
+            fx["enrollment"].write_text(json.dumps(cfg), encoding="utf-8")
+            fx["lease"].write_text(json.dumps({"kind": "Lease", "metadata": {"annotations": {
+                "kordex.io/registration-id": "reg-10"}}, "spec": {"holderIdentity": "foreign-reg-1-old"}}))
+            results = preflight.check_enrollment_and_lease(fx["enrollment"], fx["overlay"], fx["lease"])
+            self.assertTrue(any(r.check_id == "enrollment.protected_lease_conflict" and r.status == "ERROR" for r in results))
+
+            results = preflight.check_enrollment_and_lease(fx["enrollment"], fx["overlay"], fx["lease"].parent / "missing.yaml")
+            self.assertTrue(any(r.check_id == "enrollment.protected_lease_conflict" and r.status == "ERROR" for r in results))
 
     def test_extracted_official_kustomize_profile_is_recognized(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -487,6 +487,12 @@ class CommunityReleaseContractTests(unittest.TestCase):
             self.assertTrue((output / "docs/installer-preflight.md").is_file())
             self.assertEqual(manifest["tools"]["safeDiagnostics"]["sourceRevision"], release.SOURCE_COMMIT)
             self.assertEqual(manifest["tools"]["installerPreflight"]["sourceRevision"], release.SOURCE_COMMIT)
+            for tool_name in ("safeDiagnostics", "installerPreflight"):
+                tool = manifest["tools"][tool_name]
+                self.assertEqual(
+                    hashlib.sha256((output / tool["path"]).read_bytes()).hexdigest(),
+                    tool["sha256"],
+                )
             chart_test_values = {
                 "control-plane": ["--set", "credentialsSecretName=test-credentials",
                                   "--set", "oidc.issuer=https://issuer.invalid",

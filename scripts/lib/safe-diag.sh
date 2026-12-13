@@ -4,7 +4,7 @@
 #   source scripts/lib/safe-diag.sh
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
-  echo "scripts/lib/safe-diag.sh must be sourced, not executed directly" >&2
+  echo "safe-diag.sh must be sourced into the calling shell" >&2
   exit 2
 fi
 
@@ -15,38 +15,34 @@ _KORDEX_SAFE_DIAG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # exposure in CI/qualification logs when callers enable `set -x`.
 # IMPORTANT: Pass a 0600 secret file path (never a raw secret value) in argv,
 # because bash traces the outer call line before entering this function.
-kordex_with_trace_disabled() {
-  local had_x=0 had_v=0 rc=0
-  [[ $- == *x* ]] && had_x=1
-  [[ $- == *v* ]] && had_v=1
-  { set +x +v; } 2>/dev/null
-  "$@" || rc=$?
-  (( had_x )) && set -x
-  (( had_v )) && set -v
-  return "$rc"
-}
+kordex_with_trace_disabled() (
+  # A subshell keeps the caller's exact flags and preserves errexit inside a
+  # wrapped shell function. Do not put the wrapped function in an `||` list.
+  set +x +v
+  "$@"
+)
 
 # Create a mode-0600 temporary file for credentials or sensitive payloads.
 kordex_mktemp_secret_file() {
   local prefix="${1:-kordex-secret}"
-  local old_umask f
-  old_umask="$(umask)"
-  umask 0077
-  f="$(mktemp "/tmp/${prefix}.XXXXXXXXXX")"
-  chmod 0600 "$f"
-  umask "$old_umask"
+  local base f
+  [[ "$prefix" =~ ^[A-Za-z0-9._-]{1,64}$ && "$prefix" != *..* ]] || return 2
+  base="${TMPDIR:-/tmp}"
+  base="$(cd -- "$base" && pwd -P)" || return 1
+  f="$(umask 0077; mktemp -- "${base%/}/${prefix}.XXXXXXXXXX")" || return 1
+  chmod 0600 -- "$f" || { rm -f -- "$f"; return 1; }
   printf '%s\n' "$f"
 }
 
 # Create a mode-0700 temporary directory for sensitive staging.
 kordex_mktemp_secret_dir() {
   local prefix="${1:-kordex-secret-dir}"
-  local old_umask d
-  old_umask="$(umask)"
-  umask 0077
-  d="$(mktemp -d "/tmp/${prefix}.XXXXXXXXXX")"
-  chmod 0700 "$d"
-  umask "$old_umask"
+  local base d
+  [[ "$prefix" =~ ^[A-Za-z0-9._-]{1,64}$ && "$prefix" != *..* ]] || return 2
+  base="${TMPDIR:-/tmp}"
+  base="$(cd -- "$base" && pwd -P)" || return 1
+  d="$(umask 0077; mktemp -d -- "${base%/}/${prefix}.XXXXXXXXXX")" || return 1
+  chmod 0700 -- "$d" || { rmdir -- "$d" 2>/dev/null || true; return 1; }
   printf '%s\n' "$d"
 }
 

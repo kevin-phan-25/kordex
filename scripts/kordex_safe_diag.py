@@ -29,6 +29,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Sequence
@@ -38,7 +39,7 @@ REDACTED = "[REDACTED]"
 # --- Compiled credential / secret redaction patterns ---
 
 PEM_PRIVATE_KEY_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)"
 )
 BEARER_AUTH_RE = re.compile(
     r"(?i)(\b(?:authorization\s*[:=]\s*)?bearer\s+)([A-Za-z0-9._~+/=-]{8,})"
@@ -50,7 +51,7 @@ JWT_RE = re.compile(
     r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"
 )
 COOKIE_HEADER_RE = re.compile(
-    r"(?im)^((?:set-)?cookie\s*:\s*)(.+)$"
+    r"(?im)(^|[ \t><{\"'])(set-cookie|cookie)(\"?\s*:\s*)([^\r\n]*)"
 )
 DSN_PASSWORD_RE = re.compile(
     r"(?i)\b((?:postgres(?:ql)?|mysql|mariadb|redis|rediss|amqp|amqps|mongodb(?:\+srv)?|https?)://[^:\s/@\"']{1,128}:)([^@\s\"']{1,512})(@)"
@@ -59,25 +60,31 @@ DOCKER_AUTH_JSON_RE = re.compile(
     r'(?i)("(?:auth|password|identitytoken|registrytoken)"\s*:\s*")([^"]{4,})(")'
 )
 SENSITIVE_HEADER_RE = re.compile(
-    r"(?im)^((?:cf-access-client-secret|x-api-key|x-auth-token|x-kordex-enrollment-token|proxy-authorization)\s*:\s*)(.+)$"
+    r"(?im)(^|[ \t><{\"'])(cf-access-client-secret|x-api-key|x-auth-token|x-kordex-enrollment-token|proxy-authorization)(\"?\s*:\s*)([^\r\n]*)"
 )
 SENSITIVE_ASSIGNMENT_RE = re.compile(
-    r"""(?i)(\b(?:[A-Z0-9_]*?(?:PASSWORD|PASSWD|SECRET|PRIVATE_KEY|ENROLLMENT_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|ID_TOKEN|AUTH_TOKEN|API_KEY|SESSION_SECRET|COOKIE_SECRET|DATABASE_URL|PGPASSWORD|CLIENT_SECRET)|client_secret|enrollment_token|access_token|refresh_token|id_token|databaseURL|migrationDatabaseURL|auditSigningKey|registryPassword)\b\s*[:=]\s*)(?:"([^"\n]{4,})"|'([^'\n]{4,})'|([^\s,;'"`<>]{4,}))"""
+    r"""(?i)(\b(?:[A-Z0-9_]*?(?:PASSWORD|PASSWD|SECRET|TOKEN|PRIVATE_KEY|SIGNING_KEY|API_KEY|DATABASE_URL|PGPASSWORD|CLIENT_SECRET|COOKIE|AUTHORIZATION)|client_secret|enrollment_token|access_token|refresh_token|id_token|databaseURL|migrationDatabaseURL|auditSigningKey|registryPassword)\b\s*[:=]\s*)(?:"([^"\n]{1,})"|'([^'\n]{1,})'|([^\s,;'"`<>]{1,}))"""
 )
-# Base64-like tokens (>= 40 chars) evaluated by decoding and checking for known secret markers.
-BASE64_CANDIDATE_RE = re.compile(r"\b[A-Za-z0-9+/]{40,}={0,2}\b")
+# Base64 candidates include URL-safe alphabet and short Basic-auth payloads.
+# Candidates are decoded in memory and emitted only when they resemble credentials.
+BASE64_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{12,}={0,2}(?![A-Za-z0-9+/_-])")
 
 DECODED_SECRET_MARKERS = (
-    "PRIVATE KEY",
+    "private key",
     '"auths"',
     '"auth":',
     "postgres://",
     "postgresql://",
-    "Bearer ",
+    "bearer ",
     "client_secret",
     "password",
+    "passwd",
     "enrollment",
     "session=",
+    "authorization",
+    "signing_key",
+    "api_key",
+    "private key",
 )
 
 SENSITIVE_KEY_NAME_RE = re.compile(
@@ -89,14 +96,15 @@ def _redact_base64_secret(match: re.Match[str]) -> str:
     # Pad if needed for standard base64 decoding.
     padded = candidate + ("=" * ((4 - len(candidate) % 4) % 4))
     try:
-        raw = base64.b64decode(padded, validate=True)
+        decoder = base64.urlsafe_b64decode if ("-" in candidate or "_" in candidate) else base64.b64decode
+        raw = decoder(padded)
     except Exception:
         return candidate
     try:
         decoded = raw.decode("utf-8", errors="ignore")
     except Exception:
         return candidate
-    if any(marker in decoded for marker in DECODED_SECRET_MARKERS):
+    if any(marker in decoded.casefold() for marker in DECODED_SECRET_MARKERS):
         return f"{REDACTED}:base64"
     # Also redact classic basic-auth user:password base64 strings (printable ASCII with single colon).
     if 6 <= len(decoded) <= 256 and ":" in decoded and all(32 <= ord(ch) < 127 for ch in decoded):
@@ -111,18 +119,23 @@ def sanitize_text(text: str, *, extra_secrets: Sequence[str] = ()) -> str:
     if not text:
         return text
     out = text
+    variants: set[str] = set()
     for secret in extra_secrets:
         if secret and len(secret) >= 4:
-            out = out.replace(secret, REDACTED)
-            b64_secret = base64.b64encode(secret.encode("utf-8")).decode("ascii")
-            out = out.replace(b64_secret, f"{REDACTED}:base64")
+            variants.add(secret)
+            raw = secret.encode("utf-8")
+            variants.add(base64.b64encode(raw).decode("ascii"))
+            variants.add(base64.urlsafe_b64encode(raw).decode("ascii"))
+            variants.add(base64.urlsafe_b64encode(raw).decode("ascii").rstrip("="))
+    for secret in sorted(variants, key=len, reverse=True):
+        out = out.replace(secret, f"{REDACTED}:base64" if secret not in extra_secrets else REDACTED)
     out = PEM_PRIVATE_KEY_RE.sub(f"{REDACTED}:pem-private-key", out)
     out = DSN_PASSWORD_RE.sub(rf"\1{REDACTED}\3", out)
     out = BEARER_AUTH_RE.sub(rf"\1{REDACTED}", out)
     out = BASIC_AUTH_RE.sub(rf"\1{REDACTED}", out)
     out = JWT_RE.sub(f"{REDACTED}:jwt", out)
-    out = COOKIE_HEADER_RE.sub(rf"\1{REDACTED}", out)
-    out = SENSITIVE_HEADER_RE.sub(rf"\1{REDACTED}", out)
+    out = COOKIE_HEADER_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}{REDACTED}", out)
+    out = SENSITIVE_HEADER_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}{REDACTED}", out)
     out = DOCKER_AUTH_JSON_RE.sub(rf"\1{REDACTED}\3", out)
 
     def _assign_repl(m: re.Match[str]) -> str:
@@ -159,22 +172,39 @@ def sanitize_structure(value: Any, *, extra_secrets: Sequence[str] = ()) -> Any:
 # --- Explicit Allowlist Kubernetes Resource Inspection ---
 
 
-def _safe_metadata(meta: dict[str, Any], *, include_key_names: bool = True) -> dict[str, Any]:
+def _safe_str(value: Any, *, extra_secrets: Sequence[str] = (), limit: int = 512) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = sanitize_text(value, extra_secrets=extra_secrets)
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _safe_int(value: Any, default: int | None = None) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else default
+
+
+def _safe_bool(value: Any, default: bool = False) -> bool:
+    return value if isinstance(value, bool) else default
+
+
+def _safe_metadata(
+    meta: dict[str, Any], *, include_key_names: bool = True, extra_secrets: Sequence[str] = ()
+) -> dict[str, Any]:
     """Return fixed metadata fields; arbitrary label/annotation values are never emitted."""
     out: dict[str, Any] = {
-        "name": meta.get("name", ""),
-        "namespace": meta.get("namespace", ""),
-        "uid": meta.get("uid", ""),
-        "resourceVersion": meta.get("resourceVersion", ""),
-        "creationTimestamp": meta.get("creationTimestamp", ""),
+        "name": _safe_str(meta.get("name"), extra_secrets=extra_secrets),
+        "namespace": _safe_str(meta.get("namespace"), extra_secrets=extra_secrets),
+        "uid": _safe_str(meta.get("uid"), extra_secrets=extra_secrets),
+        "resourceVersion": _safe_str(meta.get("resourceVersion"), extra_secrets=extra_secrets),
+        "creationTimestamp": _safe_str(meta.get("creationTimestamp"), extra_secrets=extra_secrets),
     }
     if include_key_names:
         labels = meta.get("labels") or {}
         annotations = meta.get("annotations") or {}
         if isinstance(labels, dict) and labels:
-            out["labelKeys"] = sorted(str(k) for k in labels)
+            out["labelKeys"] = sorted(_safe_str(k, extra_secrets=extra_secrets) for k in labels)
         if isinstance(annotations, dict) and annotations:
-            out["annotationKeys"] = sorted(str(k) for k in annotations)
+            out["annotationKeys"] = sorted(_safe_str(k, extra_secrets=extra_secrets) for k in annotations)
     return out
 
 
@@ -183,35 +213,35 @@ def _safe_container_spec(c: dict[str, Any], *, extra_secrets: Sequence[str] = ()
     for e in c.get("env") or []:
         if not isinstance(e, dict):
             continue
-        item: dict[str, Any] = {"name": str(e.get("name", ""))}
+        item: dict[str, Any] = {"name": _safe_str(e.get("name"), extra_secrets=extra_secrets)}
         if "valueFrom" in e and isinstance(e["valueFrom"], dict):
             vf = e["valueFrom"]
             if "secretKeyRef" in vf and isinstance(vf["secretKeyRef"], dict):
                 item["valueFrom"] = {
                     "secretKeyRef": {
-                        "name": vf["secretKeyRef"].get("name", ""),
-                        "key": vf["secretKeyRef"].get("key", ""),
+                        "name": _safe_str(vf["secretKeyRef"].get("name"), extra_secrets=extra_secrets),
+                        "key": _safe_str(vf["secretKeyRef"].get("key"), extra_secrets=extra_secrets),
                     }
                 }
             elif "configMapKeyRef" in vf and isinstance(vf["configMapKeyRef"], dict):
                 item["valueFrom"] = {
                     "configMapKeyRef": {
-                        "name": vf["configMapKeyRef"].get("name", ""),
-                        "key": vf["configMapKeyRef"].get("key", ""),
+                        "name": _safe_str(vf["configMapKeyRef"].get("name"), extra_secrets=extra_secrets),
+                        "key": _safe_str(vf["configMapKeyRef"].get("key"), extra_secrets=extra_secrets),
                     }
                 }
             elif "fieldRef" in vf and isinstance(vf["fieldRef"], dict):
-                item["valueFrom"] = {"fieldRef": {"fieldPath": vf["fieldRef"].get("fieldPath", "")}}
+                item["valueFrom"] = {"fieldRef": {"fieldPath": _safe_str(vf["fieldRef"].get("fieldPath"), extra_secrets=extra_secrets)}}
         elif "value" in e:
             # Never emit raw container env values; only record that an inline value is set.
             item["value"] = REDACTED
         env_summary.append(item)
     return {
-        "name": c.get("name", ""),
-        "image": sanitize_text(str(c.get("image", "")), extra_secrets=extra_secrets),
-        "imagePullPolicy": c.get("imagePullPolicy", ""),
+        "name": _safe_str(c.get("name"), extra_secrets=extra_secrets),
+        "image": _safe_str(c.get("image"), extra_secrets=extra_secrets),
+        "imagePullPolicy": _safe_str(c.get("imagePullPolicy"), extra_secrets=extra_secrets),
         "ports": [
-            {"name": p.get("name", ""), "containerPort": p.get("containerPort")}
+            {"name": _safe_str(p.get("name"), extra_secrets=extra_secrets), "containerPort": _safe_int(p.get("containerPort"))}
             for p in (c.get("ports") or [])
             if isinstance(p, dict)
         ],
@@ -221,41 +251,41 @@ def _safe_container_spec(c: dict[str, Any], *, extra_secrets: Sequence[str] = ()
 
 def _safe_container_status(cs: dict[str, Any], *, extra_secrets: Sequence[str] = ()) -> dict[str, Any]:
     return {
-        "name": cs.get("name", ""),
-        "ready": bool(cs.get("ready", False)),
-        "started": cs.get("started"),
-        "restartCount": cs.get("restartCount", 0),
-        "image": sanitize_text(str(cs.get("image", "")), extra_secrets=extra_secrets),
-        "imageID": sanitize_text(str(cs.get("imageID", "")), extra_secrets=extra_secrets),
-        "state": _safe_container_state(cs.get("state") or {}),
-        "lastState": _safe_container_state(cs.get("lastState") or {}),
+        "name": _safe_str(cs.get("name"), extra_secrets=extra_secrets),
+        "ready": _safe_bool(cs.get("ready")),
+        "started": _safe_bool(cs.get("started"), default=False) if "started" in cs else None,
+        "restartCount": _safe_int(cs.get("restartCount"), default=0),
+        "image": _safe_str(cs.get("image"), extra_secrets=extra_secrets),
+        "imageID": _safe_str(cs.get("imageID"), extra_secrets=extra_secrets),
+        "state": _safe_container_state(cs.get("state"), extra_secrets=extra_secrets),
+        "lastState": _safe_container_state(cs.get("lastState"), extra_secrets=extra_secrets),
     }
 
 
-def _safe_container_state(state: dict[str, Any]) -> dict[str, Any]:
+def _safe_container_state(state: Any, *, extra_secrets: Sequence[str] = ()) -> dict[str, Any]:
     """Keep stable state fields but omit free-form runtime messages."""
     if not isinstance(state, dict):
         return {}
     out: dict[str, Any] = {}
     waiting = state.get("waiting")
     if isinstance(waiting, dict):
-        out["waiting"] = {"reason": waiting.get("reason", "")}
+        out["waiting"] = {"reason": _safe_str(waiting.get("reason"), extra_secrets=extra_secrets)}
     running = state.get("running")
     if isinstance(running, dict):
-        out["running"] = {"startedAt": running.get("startedAt", "")}
+        out["running"] = {"startedAt": _safe_str(running.get("startedAt"), extra_secrets=extra_secrets)}
     terminated = state.get("terminated")
     if isinstance(terminated, dict):
         out["terminated"] = {
-            "reason": terminated.get("reason", ""),
-            "exitCode": terminated.get("exitCode"),
-            "signal": terminated.get("signal"),
-            "startedAt": terminated.get("startedAt", ""),
-            "finishedAt": terminated.get("finishedAt", ""),
+            "reason": _safe_str(terminated.get("reason"), extra_secrets=extra_secrets),
+            "exitCode": _safe_int(terminated.get("exitCode")),
+            "signal": _safe_int(terminated.get("signal")),
+            "startedAt": _safe_str(terminated.get("startedAt"), extra_secrets=extra_secrets),
+            "finishedAt": _safe_str(terminated.get("finishedAt"), extra_secrets=extra_secrets),
         }
     return out
 
 
-def _safe_conditions(conditions: Any) -> list[dict[str, Any]]:
+def _safe_conditions(conditions: Any, *, extra_secrets: Sequence[str] = ()) -> list[dict[str, Any]]:
     if not isinstance(conditions, list):
         return []
     out: list[dict[str, Any]] = []
@@ -264,29 +294,37 @@ def _safe_conditions(conditions: Any) -> list[dict[str, Any]]:
             continue
         out.append(
             {
-                "type": cond.get("type", ""),
-                "status": cond.get("status", ""),
-                "reason": cond.get("reason", ""),
-                "lastTransitionTime": cond.get("lastTransitionTime", ""),
+                "type": _safe_str(cond.get("type"), extra_secrets=extra_secrets),
+                "status": _safe_str(cond.get("status"), extra_secrets=extra_secrets),
+                "reason": _safe_str(cond.get("reason"), extra_secrets=extra_secrets),
+                "lastTransitionTime": _safe_str(cond.get("lastTransitionTime"), extra_secrets=extra_secrets),
             }
         )
     return out
 
 
-def inspect_k8s_object(obj: dict[str, Any], *, extra_secrets: Sequence[str] = ()) -> dict[str, Any]:
+def inspect_k8s_object(
+    obj: dict[str, Any], *, extra_secrets: Sequence[str] = (), _depth: int = 0
+) -> dict[str, Any]:
     """Extract an allowlisted, credential-free diagnostic summary of a Kubernetes object."""
     if not isinstance(obj, dict):
         raise ValueError("Kubernetes object must be a JSON object")
 
-    kind = str(obj.get("kind", ""))
-    api_version = str(obj.get("apiVersion", ""))
+    kind = _safe_str(obj.get("kind"), extra_secrets=extra_secrets, limit=128)
+    api_version = _safe_str(obj.get("apiVersion"), extra_secrets=extra_secrets, limit=128)
 
-    if kind == "List" and isinstance(obj.get("items"), list):
+    if (kind == "List" or kind.endswith("List")) and isinstance(obj.get("items"), list):
+        items = obj["items"]
+        if _depth >= 8:
+            return {"apiVersion": api_version, "kind": kind, "itemCount": len(items),
+                    "items": [], "truncated": True, "allowlistNote": "list nesting limit reached"}
+        dict_items = [item for item in items[:1000] if isinstance(item, dict)]
         return {
             "apiVersion": api_version,
-            "kind": "List",
-            "itemCount": len(obj["items"]),
-            "items": [inspect_k8s_object(item, extra_secrets=extra_secrets) for item in obj["items"] if isinstance(item, dict)],
+            "kind": kind,
+            "itemCount": len(items),
+            "items": [inspect_k8s_object(item, extra_secrets=extra_secrets, _depth=_depth + 1) for item in dict_items],
+            "truncated": len(items) > len(dict_items),
         }
 
     meta = obj.get("metadata") if isinstance(obj.get("metadata"), dict) else {}
@@ -295,27 +333,34 @@ def inspect_k8s_object(obj: dict[str, Any], *, extra_secrets: Sequence[str] = ()
         "kind": kind,
         # Secret metadata can itself contain accidental credential values in
         # labels or annotations. Emit only the fixed metadata allowlist there.
-        "metadata": _safe_metadata(meta, include_key_names=kind != "Secret"),
+        "metadata": _safe_metadata(meta, include_key_names=kind != "Secret", extra_secrets=extra_secrets),
     }
 
     if kind == "Secret":
         # STRICT ALLOWLIST: never emit .data or .stringData values.
         data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
         string_data = obj.get("stringData") if isinstance(obj.get("stringData"), dict) else {}
-        keys = sorted({*data.keys(), *string_data.keys()})
+        keys = sorted({_safe_str(k, extra_secrets=extra_secrets) for k in {*data.keys(), *string_data.keys()}})
+        # Byte counts use only validated original keys; key names are sanitized
+        # separately before they enter the emitted map.
         key_sizes: dict[str, int] = {}
-        for k in keys:
-            if k in data and isinstance(data[k], str):
-                try:
-                    key_sizes[k] = len(base64.b64decode(data[k], validate=False))
-                except Exception:
-                    key_sizes[k] = len(data[k])
-            elif k in string_data and isinstance(string_data[k], str):
-                key_sizes[k] = len(string_data[k].encode("utf-8"))
-            else:
-                key_sizes[k] = 0
-        summary["type"] = obj.get("type", "Opaque")
-        summary["immutable"] = bool(obj.get("immutable", False))
+        for source in (data, string_data):
+            for raw_key, value in source.items():
+                key = _safe_str(raw_key, extra_secrets=extra_secrets)
+                if key in key_sizes:
+                    continue
+                if isinstance(value, str):
+                    if source is data:
+                        try:
+                            key_sizes[key] = len(base64.b64decode(value, validate=True))
+                        except Exception:
+                            key_sizes[key] = len(value)
+                    else:
+                        key_sizes[key] = len(value.encode("utf-8"))
+                else:
+                    key_sizes[key] = 0
+        summary["type"] = _safe_str(obj.get("type") or "Opaque", extra_secrets=extra_secrets)
+        summary["immutable"] = _safe_bool(obj.get("immutable"))
         summary["dataKeys"] = keys
         summary["dataByteLengths"] = key_sizes
         summary["redactionNote"] = "Secret values are intentionally omitted by allowlist policy."
@@ -325,8 +370,8 @@ def inspect_k8s_object(obj: dict[str, Any], *, extra_secrets: Sequence[str] = ()
         spec = obj.get("spec") if isinstance(obj.get("spec"), dict) else {}
         status = obj.get("status") if isinstance(obj.get("status"), dict) else {}
         summary["spec"] = {
-            "nodeName": spec.get("nodeName", ""),
-            "serviceAccountName": spec.get("serviceAccountName", ""),
+            "nodeName": _safe_str(spec.get("nodeName"), extra_secrets=extra_secrets),
+            "serviceAccountName": _safe_str(spec.get("serviceAccountName"), extra_secrets=extra_secrets),
             "containers": [
                 _safe_container_spec(c, extra_secrets=extra_secrets)
                 for c in (spec.get("containers") or [])
@@ -339,9 +384,9 @@ def inspect_k8s_object(obj: dict[str, Any], *, extra_secrets: Sequence[str] = ()
             ],
         }
         summary["status"] = {
-            "phase": status.get("phase", ""),
-            "podIP": status.get("podIP", ""),
-            "conditions": _safe_conditions(status.get("conditions")),
+            "phase": _safe_str(status.get("phase"), extra_secrets=extra_secrets),
+            "podIP": _safe_str(status.get("podIP"), extra_secrets=extra_secrets),
+            "conditions": _safe_conditions(status.get("conditions"), extra_secrets=extra_secrets),
             "containerStatuses": [
                 _safe_container_status(cs, extra_secrets=extra_secrets)
                 for cs in (status.get("containerStatuses") or [])
@@ -358,10 +403,11 @@ def inspect_k8s_object(obj: dict[str, Any], *, extra_secrets: Sequence[str] = ()
     if kind in {"Deployment", "StatefulSet", "DaemonSet"}:
         spec = obj.get("spec") if isinstance(obj.get("spec"), dict) else {}
         status = obj.get("status") if isinstance(obj.get("status"), dict) else {}
-        pod_spec = (spec.get("template") or {}).get("spec") or {}
+        template = spec.get("template") if isinstance(spec.get("template"), dict) else {}
+        pod_spec = template.get("spec") if isinstance(template.get("spec"), dict) else {}
         summary["spec"] = {
-            "replicas": spec.get("replicas"),
-            "serviceAccountName": pod_spec.get("serviceAccountName", ""),
+            "replicas": _safe_int(spec.get("replicas")),
+            "serviceAccountName": _safe_str(pod_spec.get("serviceAccountName"), extra_secrets=extra_secrets),
             "containers": [
                 _safe_container_spec(c, extra_secrets=extra_secrets)
                 for c in (pod_spec.get("containers") or [])
@@ -369,45 +415,46 @@ def inspect_k8s_object(obj: dict[str, Any], *, extra_secrets: Sequence[str] = ()
             ],
         }
         summary["status"] = {
-            "replicas": status.get("replicas", 0),
-            "readyReplicas": status.get("readyReplicas", 0),
-            "availableReplicas": status.get("availableReplicas", 0),
-            "updatedReplicas": status.get("updatedReplicas", 0),
-            "conditions": _safe_conditions(status.get("conditions")),
+            "replicas": _safe_int(status.get("replicas"), default=0),
+            "readyReplicas": _safe_int(status.get("readyReplicas"), default=0),
+            "availableReplicas": _safe_int(status.get("availableReplicas"), default=0),
+            "updatedReplicas": _safe_int(status.get("updatedReplicas"), default=0),
+            "conditions": _safe_conditions(status.get("conditions"), extra_secrets=extra_secrets),
         }
         return summary
 
     if kind == "Lease":
         spec = obj.get("spec") if isinstance(obj.get("spec"), dict) else {}
         summary["spec"] = {
-            "holderIdentity": sanitize_text(str(spec.get("holderIdentity", "")), extra_secrets=extra_secrets),
-            "leaseDurationSeconds": spec.get("leaseDurationSeconds"),
-            "acquireTime": spec.get("acquireTime"),
-            "renewTime": spec.get("renewTime"),
-            "leaseTransitions": spec.get("leaseTransitions"),
+            "holderIdentity": _safe_str(spec.get("holderIdentity"), extra_secrets=extra_secrets),
+            "leaseDurationSeconds": _safe_int(spec.get("leaseDurationSeconds")),
+            "acquireTime": _safe_str(spec.get("acquireTime"), extra_secrets=extra_secrets),
+            "renewTime": _safe_str(spec.get("renewTime"), extra_secrets=extra_secrets),
+            "leaseTransitions": _safe_int(spec.get("leaseTransitions")),
         }
         return summary
 
     if kind == "ConfigMap":
         data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
-        summary["dataKeys"] = sorted(str(k) for k in data)
+        summary["dataKeys"] = sorted(_safe_str(k, extra_secrets=extra_secrets) for k in data)
         summary["dataByteLengths"] = {
-            str(k): len(v.encode("utf-8")) if isinstance(v, str) else 0
+            _safe_str(k, extra_secrets=extra_secrets): len(v.encode("utf-8")) if isinstance(v, str) else 0
             for k, v in sorted(data.items(), key=lambda item: str(item[0]))
         }
-        summary["binaryDataKeys"] = sorted((obj.get("binaryData") or {}).keys()) if isinstance(obj.get("binaryData"), dict) else []
+        binary_data = obj.get("binaryData") if isinstance(obj.get("binaryData"), dict) else {}
+        summary["binaryDataKeys"] = sorted(_safe_str(k, extra_secrets=extra_secrets) for k in binary_data)
         return summary
 
     if kind == "Event":
         involved = obj.get("involvedObject") if isinstance(obj.get("involvedObject"), dict) else {}
-        summary["type"] = obj.get("type", "")
-        summary["reason"] = obj.get("reason", "")
-        summary["count"] = obj.get("count", 1)
-        summary["lastTimestamp"] = obj.get("lastTimestamp") or obj.get("eventTime") or ""
+        summary["type"] = _safe_str(obj.get("type"), extra_secrets=extra_secrets)
+        summary["reason"] = _safe_str(obj.get("reason"), extra_secrets=extra_secrets)
+        summary["count"] = _safe_int(obj.get("count"), default=1)
+        summary["lastTimestamp"] = _safe_str(obj.get("lastTimestamp") or obj.get("eventTime"), extra_secrets=extra_secrets)
         summary["involvedObject"] = {
-            "kind": involved.get("kind", ""),
-            "name": involved.get("name", ""),
-            "namespace": involved.get("namespace", ""),
+            "kind": _safe_str(involved.get("kind"), extra_secrets=extra_secrets),
+            "name": _safe_str(involved.get("name"), extra_secrets=extra_secrets),
+            "namespace": _safe_str(involved.get("namespace"), extra_secrets=extra_secrets),
         }
         return summary
 
@@ -417,10 +464,10 @@ def inspect_k8s_object(obj: dict[str, Any], *, extra_secrets: Sequence[str] = ()
         summary["status"] = {
             "conditions": _safe_conditions(status.get("conditions")),
             "nodeInfo": {
-                "kubeletVersion": node_info.get("kubeletVersion", ""),
-                "osImage": node_info.get("osImage", ""),
-                "kernelVersion": node_info.get("kernelVersion", ""),
-                "containerRuntimeVersion": node_info.get("containerRuntimeVersion", ""),
+                "kubeletVersion": _safe_str(node_info.get("kubeletVersion"), extra_secrets=extra_secrets),
+                "osImage": _safe_str(node_info.get("osImage"), extra_secrets=extra_secrets),
+                "kernelVersion": _safe_str(node_info.get("kernelVersion"), extra_secrets=extra_secrets),
+                "containerRuntimeVersion": _safe_str(node_info.get("containerRuntimeVersion"), extra_secrets=extra_secrets),
             },
         }
         return summary
@@ -428,9 +475,19 @@ def inspect_k8s_object(obj: dict[str, Any], *, extra_secrets: Sequence[str] = ()
     if kind == "Service":
         spec = obj.get("spec") if isinstance(obj.get("spec"), dict) else {}
         summary["spec"] = {
-            "type": spec.get("type", ""),
-            "clusterIP": spec.get("clusterIP", ""),
-            "ports": sanitize_structure(spec.get("ports") or [], extra_secrets=extra_secrets),
+            "type": _safe_str(spec.get("type"), extra_secrets=extra_secrets),
+            "clusterIP": _safe_str(spec.get("clusterIP"), extra_secrets=extra_secrets),
+            "ports": [
+                {
+                    "name": _safe_str(port.get("name"), extra_secrets=extra_secrets),
+                    "protocol": _safe_str(port.get("protocol"), extra_secrets=extra_secrets),
+                    "port": _safe_int(port.get("port")),
+                    "targetPort": _safe_int(port.get("targetPort")) if isinstance(port.get("targetPort"), int) else _safe_str(port.get("targetPort"), extra_secrets=extra_secrets),
+                    "nodePort": _safe_int(port.get("nodePort")),
+                }
+                for port in (spec.get("ports") if isinstance(spec.get("ports"), list) else [])
+                if isinstance(port, dict)
+            ],
         }
         return summary
 
@@ -445,8 +502,10 @@ def inspect_k8s_object(obj: dict[str, Any], *, extra_secrets: Sequence[str] = ()
 @contextlib.contextmanager
 def secure_temp_dir(prefix: str = "kordex-safe-") -> Iterator[Path]:
     """Create a mode-0700 temporary directory and remove it on exit."""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", prefix) or ".." in prefix:
+        raise ValueError("temporary directory prefix must be a simple name")
     path = Path(tempfile.mkdtemp(prefix=prefix))
-    os.chmod(path, 0o700)
+    os.chmod(path, 0o700, follow_symlinks=False)
     try:
         yield path
     finally:
@@ -455,28 +514,47 @@ def secure_temp_dir(prefix: str = "kordex-safe-") -> Iterator[Path]:
 
 def secure_write_file(path: Path, content: bytes | str, mode: int = 0o600) -> Path:
     """Atomically create a restrictive-mode regular file without following symlinks."""
+    if mode < 0 or mode > 0o777 or mode & 0o077:
+        raise ValueError("secure files must have owner-only permissions")
+    if not path.name or path.name in {".", ".."}:
+        raise ValueError("secure file path must name a file")
     if isinstance(content, str):
         data = content.encode("utf-8")
     else:
         data = content
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-    fd = os.open(str(path), flags, mode)
+    raw_parent = Path(os.path.abspath(path.parent))
+    parent = raw_parent.resolve(strict=True)
+    if raw_parent != parent:
+        raise ValueError("secure file parent must not contain symlinks")
+    parent_fd = os.open(str(parent), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    temp_name = f".{path.name}.{secrets.token_hex(12)}.tmp"
+    fd = -1
     try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        fd = os.open(temp_name, flags, 0o600, dir_fd=parent_fd)
         os.fchmod(fd, mode)
         with os.fdopen(fd, "wb") as fh:
+            fd = -1
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != mode:
+                raise RuntimeError("failed to enforce secure file mode")
+        # linkat is atomic and refuses to overwrite an existing target.
+        os.link(temp_name, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
+        os.unlink(temp_name, dir_fd=parent_fd)
+        os.fsync(parent_fd)
     except BaseException:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
         with contextlib.suppress(OSError):
-            os.unlink(path)
+            os.unlink(temp_name, dir_fd=parent_fd)
         raise
-    st = os.lstat(path)
-    if not stat.S_ISREG(st.st_mode) or (stat.S_IMODE(st.st_mode) != mode):
-        with contextlib.suppress(OSError):
-            os.unlink(path)
-        raise RuntimeError(f"failed to enforce mode {oct(mode)} on {path}")
-    return path
+    finally:
+        os.close(parent_fd)
+    return parent / path.name
 
 
 @dataclass
@@ -499,6 +577,44 @@ class SafeCommandResult:
         }
 
 
+SENSITIVE_ARG_FLAGS = {
+    "-p", "-u", "--auth", "--authorization", "--client-secret", "--client_secret",
+    "--cookie", "--credential", "--password", "--passwd", "--private-key",
+    "--secret", "--signing-key", "--token", "--api-key", "--api_key",
+}
+
+
+def _redact_argv(argv: Sequence[str], *, extra_secrets: Sequence[str] = ()) -> list[str]:
+    out: list[str] = []
+    redact_next = False
+    for raw in argv:
+        arg = str(raw)
+        if redact_next:
+            out.append(REDACTED)
+            redact_next = False
+            continue
+        if arg.lower() in SENSITIVE_ARG_FLAGS:
+            out.append(arg)
+            redact_next = True
+            continue
+        if "=" in arg:
+            flag, _ = arg.split("=", 1)
+            if flag.lower() in SENSITIVE_ARG_FLAGS:
+                out.append(f"{flag}={REDACTED}")
+                continue
+        out.append(sanitize_text(arg, extra_secrets=extra_secrets))
+    return out
+
+
+def _safe_child_env(overrides: dict[str, str] | None = None) -> dict[str, str]:
+    env = os.environ.copy()
+    if overrides:
+        env.update(overrides)
+    for key in ("BASH_XTRACEFD", "SHELLOPTS", "BASHOPTS", "BASH_ENV"):
+        env.pop(key, None)
+    return env
+
+
 def safe_run(
     argv: Sequence[str],
     *,
@@ -519,13 +635,13 @@ def safe_run(
     if stdin_secret:
         scrub_values.append(stdin_secret)
 
-    env = os.environ.copy()
-    # Prevent inherited bash xtrace redirection from leaking invoked tool traces.
-    env.pop("BASH_XTRACEFD", None)
     if env_overrides:
-        env.update(env_overrides)
+        for key, value in env_overrides.items():
+            if SENSITIVE_KEY_NAME_RE.search(key) and value:
+                scrub_values.append(value)
+    env = _safe_child_env(env_overrides)
 
-    redacted_argv = [sanitize_text(str(a), extra_secrets=scrub_values) for a in argv]
+    redacted_argv = _redact_argv(argv, extra_secrets=scrub_values)
     try:
         proc = subprocess.run(
             list(argv),
@@ -553,6 +669,14 @@ def safe_run(
             stdout=sanitize_text(raw_out, extra_secrets=scrub_values),
             stderr=sanitize_text(raw_err or f"command timed out after {timeout_seconds}s", extra_secrets=scrub_values),
             timed_out=True,
+        )
+    except OSError as exc:
+        return SafeCommandResult(
+            argv_redacted=redacted_argv,
+            exit_code=127,
+            stdout="",
+            stderr=f"command could not be started ({type(exc).__name__})",
+            timed_out=False,
         )
 
 
@@ -586,14 +710,18 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def _main_impl(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
     if args.command == "sanitize":
         raw = Path(args.input).read_text(encoding="utf-8", errors="replace") if args.input else sys.stdin.read()
         if args.json:
-            obj = json.loads(raw)
+            try:
+                obj = json.loads(raw)
+            except json.JSONDecodeError:
+                print(json.dumps({"ok": False, "error": "input is not valid JSON"}))
+                return 2
             print(json.dumps(sanitize_structure(obj), indent=2, sort_keys=True))
         else:
             sys.stdout.write(sanitize_text(raw))
@@ -601,26 +729,54 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "k8s-inspect":
         if args.resource:
+            if args.input:
+                print(json.dumps({"ok": False, "error": "choose either --input or --resource"}))
+                return 2
+            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9.,/-]{0,252}", args.resource):
+                print(json.dumps({"ok": False, "error": "invalid Kubernetes resource selector"}))
+                return 2
             cmd = [args.kubectl]
             if args.kubeconfig:
                 cmd.extend(["--kubeconfig", args.kubeconfig])
             if args.context:
                 cmd.extend(["--context", args.context])
-            cmd.extend(["get", args.resource, "-o", "json"])
+            cmd.extend(["get", "-o", "json"])
             if args.all_namespaces:
                 cmd.append("-A")
             elif args.namespace:
                 cmd.extend(["-n", args.namespace])
-            res = safe_run(cmd, timeout_seconds=60)
-            if res.exit_code != 0:
-                print(json.dumps({"ok": False, "error": res.stderr or f"kubectl exited {res.exit_code}"}, indent=2))
-                return res.exit_code
-            raw = res.stdout
+            cmd.extend(["--", args.resource])
+            try:
+                proc = subprocess.run(
+                    cmd, capture_output=True, text=True, timeout=60,
+                    env=_safe_child_env(), check=False,
+                )
+            except subprocess.TimeoutExpired:
+                print(json.dumps({"ok": False, "error": "kubectl inspection timed out"}, indent=2))
+                return 124
+            except OSError as exc:
+                print(json.dumps({"ok": False, "error": f"kubectl could not be started ({type(exc).__name__})"}, indent=2))
+                return 127
+            if proc.returncode != 0:
+                err = sanitize_text(proc.stderr)
+                print(json.dumps({"ok": False, "error": err or f"kubectl exited {proc.returncode}"}, indent=2))
+                return proc.returncode
+            try:
+                obj = json.loads(proc.stdout)
+            except json.JSONDecodeError:
+                print(json.dumps({"ok": False, "error": "kubectl returned invalid JSON"}, indent=2))
+                return 2
+            print(json.dumps(inspect_k8s_object(obj), indent=2, sort_keys=True))
+            return 0
         elif args.input:
             raw = Path(args.input).read_text(encoding="utf-8", errors="replace")
         else:
             raw = sys.stdin.read()
-        obj = json.loads(raw)
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            print(json.dumps({"ok": False, "error": "input is not valid JSON"}, indent=2))
+            return 2
         print(json.dumps(inspect_k8s_object(obj), indent=2, sort_keys=True))
         return 0
 
@@ -635,6 +791,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return res.exit_code
 
     return 2
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    try:
+        return _main_impl(argv)
+    except (OSError, UnicodeError, ValueError, TypeError, AttributeError) as exc:
+        print(json.dumps({"ok": False, "error": f"diagnostic failed safely ({type(exc).__name__})"}), file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

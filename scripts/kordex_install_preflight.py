@@ -31,7 +31,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 EXIT_OK = 0
@@ -112,10 +112,100 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _safe_package_path(package_dir: Path, relative_path: Any) -> Path:
+    """Resolve a manifest path without permitting absolute, traversal, or symlink escapes."""
+    if not isinstance(relative_path, str) or not relative_path or "\x00" in relative_path:
+        raise ValueError("manifest path must be a non-empty relative string")
+    if "\\" in relative_path:
+        raise ValueError("manifest path must use normalized POSIX separators")
+    posix_path = PurePosixPath(relative_path)
+    windows_path = PureWindowsPath(relative_path)
+    if posix_path.is_absolute() or windows_path.is_absolute() or windows_path.drive:
+        raise ValueError("manifest path must be relative")
+    if any(part in ("..", ".") for part in posix_path.parts) or not posix_path.parts:
+        raise ValueError("manifest path must not contain traversal or empty components")
+    if package_dir.is_symlink():
+        raise ValueError("package directory must not be a symlink")
+    root = package_dir.resolve(strict=True)
+    candidate = root
+    for part in posix_path.parts:
+        candidate = candidate / part
+        if candidate.is_symlink():
+            raise ValueError("manifest path must not traverse symlinks")
+    resolved = candidate.resolve(strict=False)
+    try:
+        resolved.relative_to(root)
+    except ValueError as exc:
+        raise ValueError("manifest path escapes the package directory") from exc
+    return resolved
+
+
+def _inspect_tar_archive(
+    archive_path: Path,
+    *,
+    required_files: Sequence[str] = (),
+    chart_layout: bool = False,
+    max_members: int = 10000,
+    max_uncompressed: int = 128 * 1024 * 1024,
+) -> Tuple[bool, str]:
+    """Inspect tar paths and structure without extracting untrusted archive data."""
+    try:
+        if archive_path.is_symlink() or archive_path.stat().st_size > max_uncompressed:
+            return False, "archive is a symlink or exceeds compressed-size limit"
+    except OSError:
+        return False, "archive cannot be inspected"
+    seen: set[str] = set()
+    regular: set[str] = set()
+    total_size = 0
+    member_count = 0
+    try:
+        with tarfile.open(archive_path, "r:*") as archive:
+            for member in archive:
+                member_count += 1
+                name = member.name
+                path = PurePosixPath(name)
+                normalized = path.as_posix()
+                windows_path = PureWindowsPath(name)
+                if (not name or "\x00" in name or "\\" in name or path.is_absolute()
+                        or windows_path.is_absolute() or windows_path.drive
+                        or any(part in ("..", ".") for part in path.parts)
+                        or normalized in seen or member.issym() or member.islnk()):
+                    return False, "unsafe or duplicate archive member path/link"
+                seen.add(normalized)
+                if member.isfile():
+                    regular.add(normalized)
+                    total_size += max(member.size, 0)
+                elif not member.isdir():
+                    return False, "unsupported archive member type"
+                if member_count > max_members or total_size > max_uncompressed:
+                    return False, "archive exceeds member or expanded-size limit"
+    except (OSError, tarfile.TarError):
+        return False, "archive cannot be read as a tar archive"
+
+    missing = [item for item in required_files if item not in regular]
+    if chart_layout:
+        chart_files = {PurePosixPath(item) for item in regular}
+        has_chart = any(item.name == "Chart.yaml" for item in chart_files)
+        has_values = any(item.name == "values.yaml" for item in chart_files)
+        has_templates = any("templates" in item.parts[:-1] for item in chart_files)
+        if not (has_chart and has_values and has_templates):
+            missing.extend(name for name, ok in (
+                ("Chart.yaml", has_chart), ("values.yaml", has_values), ("templates/", has_templates)
+            ) if not ok)
+    if missing:
+        return False, "archive missing required files: " + ", ".join(missing)
+    return True, f"members={member_count} uncompressed_bytes={total_size}"
+
+
 def _load_package_manifest(package_dir: Path) -> Tuple[Optional[Dict[str, Any]], Optional[Path], Optional[str]]:
     """Load either the validator schema or the official Community release manifest."""
-    custom_path = package_dir / "manifest.json"
-    release_path = package_dir / "release-manifest.json"
+    try:
+        custom_path = _safe_package_path(package_dir, "manifest.json")
+        release_path = _safe_package_path(package_dir, "release-manifest.json")
+    except (OSError, ValueError) as exc:
+        return None, None, str(exc)
+    if custom_path.is_symlink() or release_path.is_symlink():
+        return None, None, "manifest must not be a symlink"
     manifest_path = custom_path if custom_path.is_file() else release_path
     if not manifest_path.is_file():
         return None, None, "missing manifest.json or release-manifest.json"
@@ -141,6 +231,13 @@ def _load_package_manifest(package_dir: Path) -> Tuple[Optional[Dict[str, Any]],
             "ociPath": row.get("ociPath") or row.get("candidateArchive") or "",
             "archiveSha256": row.get("candidateArchiveSha256") or "",
         })
+    component_charts = [row.get("helmChart") for row in components if row.get("helmChart") is not None]
+    installer_charts = installers.get("helmCharts")
+    if (not isinstance(installer_charts, list) or not installer_charts
+            or any(not isinstance(path, str) or not path for path in installer_charts)
+            or len(set(installer_charts)) != len(installer_charts)
+            or installer_charts != component_charts):
+        return None, manifest_path, "official release manifest Helm chart list does not match component chart paths"
     architecture = raw.get("architecture")
     if not isinstance(architecture, str) or not architecture.strip():
         return None, manifest_path, "official release manifest lacks architecture"
@@ -150,10 +247,7 @@ def _load_package_manifest(package_dir: Path) -> Tuple[Optional[Dict[str, Any]],
     normalized["images"] = images
     normalized["requiredSqlFiles"] = ["tools/postgres-runtime-grants.sql"]
     normalized["requiredBootstrapHelpers"] = ["tools/seed_agent_identity_secret.py"]
-    normalized["helmCharts"] = [
-        row["helmChart"] for row in components
-        if isinstance(row, dict) and isinstance(row.get("helmChart"), str)
-    ]
+    normalized["helmCharts"] = installer_charts
     normalized["kustomizePackage"] = installers.get("kustomize")
     return normalized, manifest_path, None
 
@@ -271,8 +365,18 @@ def check_artifact_integrity(package_dir: Path, target_arch: str) -> List[CheckR
         )
 
     # Architecture compatibility
-    supported_archs = manifest.get("architectures") or []
-    if supported_archs and target_arch not in supported_archs:
+    supported_archs = manifest.get("architectures")
+    if (not isinstance(supported_archs, list) or not supported_archs
+            or any(not isinstance(item, str) or not item for item in supported_archs)):
+        results.append(CheckResult(
+            check_id="artifact.architecture", domain="artifact", status="ERROR",
+            summary="Manifest has no valid supported architecture list",
+            expected="A non-empty list of supported platform identifiers",
+            actual="missing or invalid architectures",
+            action="Regenerate the customer package with explicit architecture metadata",
+            file=str(manifest_path),
+        ))
+    elif target_arch not in supported_archs:
         results.append(
             CheckResult(
                 check_id="artifact.architecture",
@@ -297,8 +401,11 @@ def check_artifact_integrity(package_dir: Path, target_arch: str) -> List[CheckR
         )
 
     # Checksums (SHA256SUMS)
-    sums_path = package_dir / "SHA256SUMS"
-    if sums_path.is_file():
+    try:
+        sums_path = _safe_package_path(package_dir, "SHA256SUMS")
+    except (OSError, ValueError):
+        sums_path = package_dir / "SHA256SUMS"
+    if sums_path.is_file() and not sums_path.is_symlink():
         bad_checksums: List[str] = []
         checked = 0
         for line in sums_path.read_text(encoding="utf-8").splitlines():
@@ -310,11 +417,13 @@ def check_artifact_integrity(package_dir: Path, target_arch: str) -> List[CheckR
                 bad_checksums.append(f"malformed line: {line[:40]}")
                 continue
             expected_hex, rel_path = parts[0].strip(), parts[1].strip().lstrip("*")
-            target_file = (package_dir / rel_path).resolve()
+            if not re.fullmatch(r"[0-9a-fA-F]{64}", expected_hex):
+                bad_checksums.append("invalid SHA-256 digest entry")
+                continue
             try:
-                target_file.relative_to(package_dir.resolve())
-            except ValueError:
-                bad_checksums.append(f"path escapes package dir: {rel_path}")
+                target_file = _safe_package_path(package_dir, rel_path)
+            except (OSError, ValueError):
+                bad_checksums.append("unsafe checksum path")
                 continue
             if not target_file.is_file():
                 bad_checksums.append(f"missing file: {rel_path}")
@@ -323,6 +432,8 @@ def check_artifact_integrity(package_dir: Path, target_arch: str) -> List[CheckR
             if actual_hex != expected_hex:
                 bad_checksums.append(f"digest mismatch for {rel_path}")
             checked += 1
+        if not checked:
+            bad_checksums.append("checksum manifest contains no file entries")
         if bad_checksums:
             results.append(
                 CheckResult(
@@ -359,10 +470,19 @@ def check_artifact_integrity(package_dir: Path, target_arch: str) -> List[CheckR
         ))
 
     # Required SQL files (e.g. postgres-runtime-grants.sql)
-    required_sql = manifest.get("requiredSqlFiles") or ["sql/postgres-runtime-grants.sql"]
+    required_sql = manifest.get("requiredSqlFiles")
+    if required_sql is None:
+        required_sql = ["sql/postgres-runtime-grants.sql"]
+    if not isinstance(required_sql, list) or not required_sql:
+        required_sql = [None]
     for rel in required_sql:
-        p = package_dir / rel
-        if not p.is_file() or p.stat().st_size == 0:
+        try:
+            p = _safe_package_path(package_dir, rel)
+            valid_path = True
+        except (OSError, ValueError):
+            p = package_dir
+            valid_path = False
+        if not valid_path or not p.is_file() or p.stat().st_size == 0:
             results.append(
                 CheckResult(
                     check_id="artifact.sql.required",
@@ -387,10 +507,19 @@ def check_artifact_integrity(package_dir: Path, target_arch: str) -> List[CheckR
             )
 
     # Required bootstrap helpers
-    required_helpers = manifest.get("requiredBootstrapHelpers") or ["bin/kordex-bootstrap"]
+    required_helpers = manifest.get("requiredBootstrapHelpers")
+    if required_helpers is None:
+        required_helpers = ["bin/kordex-bootstrap"]
+    if not isinstance(required_helpers, list) or not required_helpers:
+        required_helpers = [None]
     for rel in required_helpers:
-        p = package_dir / rel
-        if not p.is_file() or p.stat().st_size == 0:
+        try:
+            p = _safe_package_path(package_dir, rel)
+            valid_path = True
+        except (OSError, ValueError):
+            p = package_dir
+            valid_path = False
+        if not valid_path or not p.is_file() or p.stat().st_size == 0:
             results.append(
                 CheckResult(
                     check_id="artifact.bootstrap.helper",
@@ -415,7 +544,17 @@ def check_artifact_integrity(package_dir: Path, target_arch: str) -> List[CheckR
             )
 
     # OCI payloads and digest consistency
-    images = manifest.get("images") or []
+    images = manifest.get("images")
+    if not isinstance(images, list) or any(not isinstance(img, dict) for img in images):
+        results.append(CheckResult(
+            check_id="artifact.images.present", domain="artifact", status="ERROR",
+            summary="Manifest image list is missing or malformed",
+            expected="A non-empty list of image metadata objects",
+            actual="missing or invalid images field",
+            action="Regenerate the customer package with the complete image manifest",
+            file=str(manifest_path),
+        ))
+        images = []
     if not images:
         results.append(
             CheckResult(
@@ -448,8 +587,13 @@ def check_artifact_integrity(package_dir: Path, target_arch: str) -> List[CheckR
             # Customer release bundles use registry-verified images and do not
             # necessarily embed OCI archives. Candidate bundles may include them.
             continue
-        oci_path = package_dir / oci_rel
-        if not oci_path.exists():
+        try:
+            oci_path = _safe_package_path(package_dir, oci_rel)
+            valid_oci_path = True
+        except (OSError, ValueError):
+            oci_path = package_dir
+            valid_oci_path = False
+        if not valid_oci_path or not oci_path.exists():
             results.append(CheckResult(
                 check_id="artifact.oci.payload", domain="artifact", status="ERROR",
                 summary=f"Missing OCI payload for image {name}: {oci_rel}",
@@ -458,7 +602,18 @@ def check_artifact_integrity(package_dir: Path, target_arch: str) -> List[CheckR
                 file=str(oci_path),
             ))
         elif oci_path.is_dir():
-            idx = oci_path / "index.json"
+            try:
+                idx = _safe_package_path(package_dir, f"{oci_rel}/index.json")
+            except (OSError, ValueError):
+                results.append(CheckResult(
+                    check_id="artifact.oci.index", domain="artifact", status="ERROR",
+                    summary=f"OCI index path is unsafe for {name}",
+                    expected="index.json within the verified OCI package directory",
+                    actual="unsafe package path",
+                    action="Re-export the OCI layout into the package without symlinks or path traversal",
+                    file=str(oci_path),
+                ))
+                continue
             if not idx.is_file():
                 results.append(CheckResult(
                     check_id="artifact.oci.layout", domain="artifact", status="ERROR",
@@ -475,8 +630,18 @@ def check_artifact_integrity(package_dir: Path, target_arch: str) -> List[CheckR
                     actual=idx_err or "invalid", action="Re-export the OCI layout for this image", file=str(idx),
                 ))
                 continue
-            idx_digests = [m.get("digest") for m in idx_data.get("manifests", []) if isinstance(m, dict)]
-            if digest and idx_digests and digest not in idx_digests:
+            raw_manifests = idx_data.get("manifests")
+            idx_digests = [m.get("digest") for m in raw_manifests if isinstance(m, dict)] if isinstance(raw_manifests, list) else []
+            if not idx_digests:
+                results.append(CheckResult(
+                    check_id="artifact.oci.index", domain="artifact", status="ERROR",
+                    summary=f"OCI index has no usable image manifests for {name}",
+                    expected="Non-empty OCI manifests list with digest entries",
+                    actual="empty or invalid manifests list",
+                    action="Re-export the OCI layout with its image manifest descriptor",
+                    file=str(idx),
+                ))
+            elif digest and digest not in idx_digests:
                 results.append(CheckResult(
                     check_id="artifact.image.digest_match", domain="artifact", status="ERROR",
                     summary=f"Image {name} digest pin does not match OCI index.json",
@@ -514,9 +679,16 @@ def check_artifact_integrity(package_dir: Path, target_arch: str) -> List[CheckR
 
     # Official Community installers store versioned Helm chart archives and
     # Kustomize tarballs at the paths recorded in release-manifest.json.
-    for chart_rel in manifest.get("helmCharts") or []:
-        chart_path = package_dir / str(chart_rel)
-        valid = chart_path.is_file() and chart_path.stat().st_size > 0
+    helm_charts = manifest.get("helmCharts")
+    if helm_charts is not None and (not isinstance(helm_charts, list) or not helm_charts):
+        helm_charts = [None]
+    for chart_rel in helm_charts or []:
+        try:
+            chart_path = _safe_package_path(package_dir, chart_rel)
+            valid = chart_path.is_file() and chart_path.stat().st_size > 0
+        except (OSError, ValueError):
+            chart_path = package_dir
+            valid = False
         results.append(CheckResult(
             check_id="artifact.helm.release_chart", domain="artifact",
             status="PASS" if valid else "ERROR",
@@ -526,10 +698,25 @@ def check_artifact_integrity(package_dir: Path, target_arch: str) -> List[CheckR
             action="Regenerate the installer from the same source-pinned release package",
             file=str(chart_path),
         ))
+        if valid:
+            chart_ok, chart_actual = _inspect_tar_archive(chart_path, chart_layout=True)
+            results.append(CheckResult(
+                check_id="artifact.helm.archive_structure", domain="artifact",
+                status="PASS" if chart_ok else "ERROR",
+                summary="Helm chart archive is readable and structurally complete" if chart_ok else "Helm chart archive is unsafe or incomplete",
+                expected="Safe tar archive with Chart.yaml, values.yaml and templates/",
+                actual=chart_actual,
+                action="Rebuild and re-checksum the Helm chart archive",
+                file=str(chart_path),
+            ))
     kustomize_rel = manifest.get("kustomizePackage")
     if kustomize_rel:
-        kustomize_archive = package_dir / str(kustomize_rel)
-        valid = kustomize_archive.is_file() and kustomize_archive.stat().st_size > 0
+        try:
+            kustomize_archive = _safe_package_path(package_dir, kustomize_rel)
+            valid = kustomize_archive.is_file() and kustomize_archive.stat().st_size > 0
+        except (OSError, ValueError):
+            kustomize_archive = package_dir
+            valid = False
         results.append(CheckResult(
             check_id="artifact.kustomize.release_archive", domain="artifact",
             status="PASS" if valid else "ERROR",
@@ -545,55 +732,17 @@ def check_artifact_integrity(package_dir: Path, target_arch: str) -> List[CheckR
                 "kustomize/base/namespaces.yaml",
                 "kustomize/overlays/self-managed/kustomization.yaml",
             }
-            try:
-                with tarfile.open(kustomize_archive, "r:gz") as archive:
-                    member_names = set()
-                    regular_members = set()
-                    unsafe = []
-                    total_size = 0
-                    member_count = 0
-                    for member in archive:
-                        member_count += 1
-                        path = Path(member.name)
-                        if (path.is_absolute() or ".." in path.parts or "\\" in member.name
-                                or member.issym() or member.islnk()):
-                            unsafe.append(member.name)
-                        if member.name in member_names:
-                            unsafe.append(member.name)
-                        member_names.add(member.name)
-                        if member.isfile():
-                            regular_members.add(member.name)
-                        elif not member.isdir():
-                            unsafe.append(member.name)
-                        total_size += max(member.size, 0)
-                        if member_count > 10000 or total_size > 128 * 1024 * 1024:
-                            break
-                missing = sorted(required_members - regular_members)
-                archive_ok = not unsafe and not missing and member_count <= 10000 and total_size <= 128 * 1024 * 1024
-                actual = "unsafe archive member paths or links" if unsafe else (
-                    "missing: " + ", ".join(missing) if missing else
-                    f"members={member_count} uncompressed_bytes={total_size}"
-                )
-                results.append(CheckResult(
-                    check_id="artifact.kustomize.archive_structure",
-                    domain="artifact",
-                    status="PASS" if archive_ok else "ERROR",
-                    summary="Kustomize installer archive has required customer files and safe paths" if archive_ok else "Kustomize installer archive is incomplete, oversized, or contains unsafe paths",
-                    expected="Required customer manifests, no links or path traversal, at most 10,000 files and 128 MiB expanded",
-                    actual=actual,
-                    action="Regenerate and re-checksum the source-pinned Kustomize customer archive",
-                    file=str(kustomize_archive),
-                ))
-            except (OSError, tarfile.TarError) as exc:
-                results.append(CheckResult(
-                    check_id="artifact.kustomize.archive_structure",
-                    domain="artifact", status="ERROR",
-                    summary="Kustomize installer archive cannot be read safely",
-                    expected="Readable gzip tar archive with the required customer files",
-                    actual=type(exc).__name__,
-                    action="Regenerate and re-checksum the source-pinned Kustomize customer archive",
-                    file=str(kustomize_archive),
-                ))
+            archive_ok, actual = _inspect_tar_archive(kustomize_archive, required_files=sorted(required_members))
+            results.append(CheckResult(
+                check_id="artifact.kustomize.archive_structure",
+                domain="artifact",
+                status="PASS" if archive_ok else "ERROR",
+                summary="Kustomize installer archive has required customer files and safe paths" if archive_ok else "Kustomize installer archive is incomplete, oversized, or contains unsafe paths",
+                expected="Required customer manifests, no links or path traversal, at most 10,000 files and 128 MiB expanded",
+                actual=actual,
+                action="Regenerate and re-checksum the source-pinned Kustomize customer archive",
+                file=str(kustomize_archive),
+            ))
 
     # Helm chart completeness (if present)
     helm_dir = package_dir / "charts" / "kordex"
@@ -675,11 +824,21 @@ def check_registry_and_overlay_pins(
                 expected_digests[str(img["name"])] = str(img["digest"])
 
     scan_dirs: List[Path] = []
-    if overlay_dir and overlay_dir.exists():
-        scan_dirs.append(overlay_dir)
+    if overlay_dir is not None:
+        if overlay_dir.is_dir():
+            scan_dirs.append(overlay_dir)
+        else:
+            results.append(CheckResult(
+                check_id="registry.overlay.exists", domain="registry", status="ERROR",
+                summary="Explicit deployment overlay is missing or not a directory",
+                expected="An existing extracted deployment overlay directory",
+                actual="missing or invalid overlay directory",
+                action="Provide the exact extracted customer overlay used for installation",
+                file=str(overlay_dir),
+            ))
     else:
         for candidate in (package_dir / "kustomize", package_dir / "charts" / "kordex"):
-            if candidate.exists():
+            if candidate.is_dir():
                 scan_dirs.append(candidate)
 
     expected_host = ""
@@ -688,6 +847,17 @@ def check_registry_and_overlay_pins(
 
     stale_ip_hits: List[Tuple[str, str]] = []
     digest_mismatches: List[Tuple[str, str, str, str]] = []
+    seen_image_pins: set[str] = set()
+
+    if not scan_dirs and expected_registry:
+        results.append(CheckResult(
+            check_id="registry.overlay.exists", domain="registry", status="ERROR",
+            summary="No supported deployment overlay or chart directory was available to inspect",
+            expected="At least one exact extracted Kustomize overlay or Helm chart directory",
+            actual="no scan directories",
+            action="Extract and provide the deployment overlay used by the installer",
+            file=str(package_dir),
+        ))
 
     for root in scan_dirs:
         for path in _collect_text_files(root, (".yaml", ".yml", ".json")):
@@ -710,6 +880,7 @@ def check_registry_and_overlay_pins(
                     digest = m.group("digest")
                     for img_name, want_digest in expected_digests.items():
                         if repo.endswith(img_name) or repo.split("/")[-1] == img_name:
+                            seen_image_pins.add(img_name)
                             if not digest:
                                 digest_mismatches.append((str(path), img_name, want_digest, "unpinned (no @sha256 digest)"))
                             elif digest != want_digest:
@@ -753,7 +924,7 @@ def check_registry_and_overlay_pins(
                 file=f_path,
             )
         )
-    elif expected_digests:
+    elif expected_digests and seen_image_pins:
         results.append(
             CheckResult(
                 check_id="registry.image_digest_pin",
@@ -762,6 +933,15 @@ def check_registry_and_overlay_pins(
                 summary="Overlay/chart image digest pins match manifest.json",
             )
         )
+    elif expected_digests:
+        results.append(CheckResult(
+            check_id="registry.image_digest_pin", domain="registry", status="ERROR",
+            summary="No image digest references were found in the supplied deployment overlay",
+            expected="At least one image reference matching a packaged component digest",
+            actual="zero matching image references scanned",
+            action="Provide the exact rendered overlay or chart directory and pin its image references",
+            file=str(overlay_dir or package_dir),
+        ))
 
     return results
 
@@ -875,6 +1055,15 @@ def check_enrollment_and_lease(
 ) -> List[CheckResult]:
     results: List[CheckResult] = []
     if not enrollment_config_path:
+        if lease_path is not None:
+            results.append(CheckResult(
+                check_id="enrollment.protected_lease_conflict", domain="enrollment", status="ERROR",
+                summary="A Lease snapshot cannot be checked without an enrollment identity",
+                expected="Both enrollment configuration and the explicitly requested Lease snapshot",
+                actual="enrollment configuration missing",
+                action="Provide authoritative enrollment state with the Lease snapshot or omit the optional Lease check",
+                file=str(lease_path),
+            ))
         return results
     cfg, err = _load_json(enrollment_config_path)
     if err or not isinstance(cfg, dict):
@@ -912,6 +1101,9 @@ def check_enrollment_and_lease(
             malformed.append(name)
     if "relayIdentityEnabled" in cfg and not isinstance(cfg["relayIdentityEnabled"], bool):
         malformed.append("relayIdentityEnabled")
+    raw_registration_id = cfg.get("registrationId", cfg.get("clusterId"))
+    if not isinstance(raw_registration_id, str) or not raw_registration_id.strip():
+        malformed.append("registrationId|clusterId")
     if str(cfg.get("clusterUid") or "").strip() and not isinstance(cfg.get("existingActiveClusterUids"), list):
         malformed.append("existingActiveClusterUids")
     if missing or malformed:
@@ -930,7 +1122,7 @@ def check_enrollment_and_lease(
         )
         return results
 
-    reg_id = str(cfg.get("registrationId") or cfg.get("clusterId") or "").strip()
+    reg_id = raw_registration_id.strip() if isinstance(raw_registration_id, str) else ""
     reg_state = str(cfg.get("registrationState") or "").strip()
     relay_enabled = cfg.get("relayIdentityEnabled")
     enrollment_auth_state = str(cfg.get("enrollmentAuthorizationState") or "").strip()
@@ -1064,44 +1256,65 @@ def check_enrollment_and_lease(
             )
 
     # Protected connection Lease check
-    if lease_path and lease_path.is_file():
-        lease_text = lease_path.read_text(encoding="utf-8", errors="replace")
-        docs = _parse_simple_yaml_docs(lease_text)
-        lease_doc = next((d for d in docs if d.get("kind") == "Lease"), docs[0] if docs else {})
-        holder = ""
-        if isinstance(lease_doc.get("spec"), dict):
-            holder = str(lease_doc["spec"].get("holderIdentity") or "")
-        ann_reg = ""
-        if isinstance(lease_doc.get("metadata"), dict) and isinstance(lease_doc["metadata"].get("annotations"), dict):
-            ann_reg = str(lease_doc["metadata"]["annotations"].get("kordex.io/registration-id") or "")
-        if not ann_reg:
-            m = re.search(r"kordex\.io/registration-id:\s*['\"]?([A-Za-z0-9-]+)['\"]?", lease_text)
-            if m:
-                ann_reg = m.group(1)
-        lease_ref = ann_reg or holder
-        if reg_id and lease_ref and reg_id not in lease_ref:
+    if lease_path is not None:
+        if not lease_path.is_file() or lease_path.is_symlink():
             results.append(
                 CheckResult(
-                    check_id="enrollment.protected_lease_conflict",
-                    domain="enrollment",
-                    status="ERROR",
-                    summary="Protected connection Lease references a foreign registration identity",
-                    expected=f"Lease bound to registration {reg_id}",
-                    actual=f"Lease references {lease_ref}",
-                    action="Do not delete or manually edit the protected Lease; run the supported KORDEX registration recovery or authorized retirement workflow",
+                    check_id="enrollment.protected_lease_conflict", domain="enrollment", status="ERROR",
+                    summary="Explicit protected Lease snapshot is missing, unreadable, or a symlink",
+                    expected="An existing regular Lease snapshot file",
+                    actual="missing or unsafe Lease snapshot",
+                    action="Provide the authoritative Lease snapshot; do not infer that the Lease is absent",
                     file=str(lease_path),
                 )
             )
         else:
-            results.append(
-                CheckResult(
-                    check_id="enrollment.protected_lease_conflict",
-                    domain="enrollment",
-                    status="PASS",
-                    summary="Protected connection Lease matches target registration identity",
+            try:
+                lease_text = lease_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                results.append(CheckResult(
+                    check_id="enrollment.protected_lease_conflict", domain="enrollment", status="ERROR",
+                    summary="Explicit protected Lease snapshot cannot be read",
+                    expected="Readable Lease snapshot file",
+                    actual="read failed",
+                    action="Provide a readable authoritative Lease snapshot",
                     file=str(lease_path),
+                ))
+                return results
+            docs = _parse_simple_yaml_docs(lease_text)
+            lease_doc = next((d for d in docs if d.get("kind") == "Lease"), None)
+            holder = ""
+            ann_reg = ""
+            if lease_doc and isinstance(lease_doc.get("spec"), dict):
+                raw_holder = lease_doc["spec"].get("holderIdentity")
+                holder = raw_holder.strip() if isinstance(raw_holder, str) else ""
+            if lease_doc and isinstance(lease_doc.get("metadata"), dict):
+                annotations = lease_doc["metadata"].get("annotations")
+                if isinstance(annotations, dict):
+                    raw_annotation = annotations.get("kordex.io/registration-id")
+                    ann_reg = raw_annotation.strip() if isinstance(raw_annotation, str) else ""
+            if not ann_reg:
+                annotation_match = re.search(
+                    r"(?m)^\s*kordex\.io/registration-id:\s*['\"]?([^\s'\"#]+)['\"]?\s*(?:#.*)?$",
+                    lease_text,
                 )
-            )
+                if annotation_match:
+                    ann_reg = annotation_match.group(1).strip()
+            holder_tokens = set(re.split(r"[/\s:@=]", holder)) if holder else set()
+            reference_present = bool(ann_reg or holder)
+            annotation_match = not ann_reg or ann_reg == reg_id
+            holder_match = not holder or holder == reg_id or reg_id in holder_tokens
+            valid_lease = bool(lease_doc and reg_id and reference_present and annotation_match and holder_match)
+            results.append(CheckResult(
+                check_id="enrollment.protected_lease_conflict", domain="enrollment",
+                status="PASS" if valid_lease else "ERROR",
+                summary="Protected connection Lease matches target registration identity" if valid_lease
+                        else "Protected connection Lease is malformed, unbound, or references a different registration identity",
+                expected="An exact registration identity reference with no conflicting holder/annotation values",
+                actual="matching reference present" if valid_lease else "missing or mismatching Lease identity reference",
+                action="Do not delete or manually edit the protected Lease; use supported recovery or authorized retirement",
+                file=str(lease_path),
+            ))
 
     return results
 

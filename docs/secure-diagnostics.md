@@ -6,8 +6,8 @@ Their contents are covered by `SHA256SUMS` and `release-manifest.json`. In a
 source checkout, the tools are under `scripts/`.
 
 KORDEX provides reusable, dependency-free diagnostic helpers to prevent
-accidental credential disclosure during local development, CI, and GCP
-qualification runs.
+accidental credential disclosure during local development, CI, qualification,
+and customer-support workflows.
 
 ## Tools
 

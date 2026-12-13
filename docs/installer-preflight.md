@@ -16,13 +16,14 @@ before workloads are deployed.
 
 Requires no network access or Kubernetes API connectivity. Validates:
 
-- **Artifact integrity:** `manifest.json` (`sourceIdentity`, `architectures`),
+- **Artifact integrity:** either the legacy/custom `manifest.json` or official
+  `release-manifest.json` (`sourceRevision`, `architecture`),
   `SHA256SUMS` verification, required SQL files (e.g. `postgres-runtime-grants.sql`),
   required bootstrap helpers, OCI payload presence & digest alignment, Helm chart
   structure, and Kustomize `kustomization.yaml`.
 - **Registry configuration:** detects stale private IP addresses in overlays/charts
   when `--expected-registry` is supplied and verifies every image digest pin matches
-  `manifest.json`.
+  the selected package manifest.
 - **TLS certificates:** inspects X.509 certificate files (`--cert`, repeatable) and
   rejects expired or unparseable certificates.
 - **Enrollment & protected Lease state:** rejects retired, revoked, or abandoned

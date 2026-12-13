@@ -674,14 +674,14 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
             "safeDiagnostics": {
                 "path": "tools/kordex-safe-diag",
                 "sourceRevision": source_commit,
-                "sha256": files["tools/kordex_safe_diag.py"],
+                "sha256": files["tools/kordex-safe-diag"],
                 "support": ["tools/kordex_safe_diag.py", "tools/lib/safe-diag.sh"],
                 "documentation": "docs/secure-diagnostics.md",
             },
             "installerPreflight": {
                 "path": "tools/kordex-install-preflight",
                 "sourceRevision": source_commit,
-                "sha256": files["tools/kordex_install_preflight.py"],
+                "sha256": files["tools/kordex-install-preflight"],
                 "support": ["tools/kordex_install_preflight.py"],
                 "documentation": "docs/installer-preflight.md",
             }
