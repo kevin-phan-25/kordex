@@ -30,6 +30,8 @@ class KordexSafeDiagTests(unittest.TestCase):
     def test_k8s_secret_allowlist_strips_data_stringdata_and_last_applied(self) -> None:
         canary_pw = "CANARY_DB_PASS_9f8e7d6c5b"
         canary_key = "-----BEGIN PRIVATE KEY-----\nCANARY_KEY_BODY_1234567890\n-----END PRIVATE KEY-----"
+        canary_annotation = "SYNTHETIC_SECRET_VALUE_4f91a88d"
+        canary_label = "SYNTHETIC_LABEL_SECRET_0e7a9f22"
         b64_pw = base64.b64encode(canary_pw.encode()).decode()
         b64_key = base64.b64encode(canary_key.encode()).decode()
         secret_obj = {
@@ -46,8 +48,9 @@ class KordexSafeDiagTests(unittest.TestCase):
                     "kubectl.kubernetes.io/last-applied-configuration": json.dumps(
                         {"data": {"dbPassword": b64_pw}}
                     ),
-                    "app.kordex.io/note": "managed",
+                    "app.kordex.io/note": canary_annotation,
                 },
+                "labels": {"team": canary_label},
             },
             "data": {"dbPassword": b64_pw, "tls.key": b64_key},
             "stringData": {"enrollmentToken": "CANARY_ENROLL_TOK_abc123xyz"},
@@ -60,12 +63,20 @@ class KordexSafeDiagTests(unittest.TestCase):
         self.assertEqual(out["dataByteLengths"]["dbPassword"], len(canary_pw))
         self.assertNotIn("data", out)
         self.assertNotIn("stringData", out)
-        for forbidden in (canary_pw, b64_pw, canary_key, b64_key, "CANARY_ENROLL_TOK_abc123xyz"):
+        for forbidden in (
+            canary_pw,
+            b64_pw,
+            canary_key,
+            b64_key,
+            "CANARY_ENROLL_TOK_abc123xyz",
+            canary_annotation,
+            canary_label,
+        ):
             self.assertNotIn(forbidden, serialized)
-        self.assertEqual(
-            out["metadata"]["annotations"]["kubectl.kubernetes.io/last-applied-configuration"],
-            REDACTED,
-        )
+        self.assertNotIn("annotations", out["metadata"])
+        self.assertNotIn("annotationKeys", out["metadata"])
+        self.assertNotIn("labels", out["metadata"])
+        self.assertNotIn("labelKeys", out["metadata"])
 
     def test_k8s_pod_redacts_inline_env_and_preserves_refs_and_unknown_kind_fails_closed(self) -> None:
         pod_obj = {
@@ -96,7 +107,15 @@ class KordexSafeDiagTests(unittest.TestCase):
                         "type": "Ready",
                         "status": "False",
                         "reason": "ProbeFailed",
-                        "message": "dial postgres://kordex:CANARY_DSN_PW_5544@10.0.0.5:5432/kordex failed",
+                        "message": "SYNTHETIC_CONDITION_SECRET_4b7191",
+                    }
+                ],
+                "containerStatuses": [
+                    {
+                        "name": "api",
+                        "ready": False,
+                        "restartCount": 1,
+                        "state": {"waiting": {"reason": "ImagePullBackOff", "message": "SYNTHETIC_STATE_SECRET_2d084e"}},
                     }
                 ],
             },
@@ -104,8 +123,10 @@ class KordexSafeDiagTests(unittest.TestCase):
         out = inspect_k8s_object(pod_obj)
         serialized = json.dumps(out)
         self.assertNotIn("CANARY_INLINE_ENV_SECRET_7788", serialized)
-        self.assertNotIn("CANARY_DSN_PW_5544", serialized)
+        self.assertNotIn("SYNTHETIC_CONDITION_SECRET_4b7191", serialized)
+        self.assertNotIn("SYNTHETIC_STATE_SECRET_2d084e", serialized)
         self.assertEqual(out["spec"]["containers"][0]["env"][0]["value"], REDACTED)
+        self.assertEqual(out["status"]["containerStatuses"][0]["state"]["waiting"]["reason"], "ImagePullBackOff")
         self.assertEqual(
             out["spec"]["containers"][0]["env"][1]["valueFrom"]["secretKeyRef"]["name"],
             "kordex-hub-credentials",
@@ -121,6 +142,31 @@ class KordexSafeDiagTests(unittest.TestCase):
         crd_out = inspect_k8s_object(crd_obj)
         self.assertNotIn("CANARY_CRD_SECRET_9900", json.dumps(crd_out))
         self.assertNotIn("spec", crd_out)
+
+    def test_configmap_and_event_inspection_omit_arbitrary_values(self) -> None:
+        canary_config = "SYNTHETIC_CONFIG_SECRET_28df1b"
+        configmap = {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "app-config", "namespace": "default", "annotations": {"note": canary_config}},
+            "data": {"ordinary-looking-key": canary_config},
+        }
+        config_out = inspect_k8s_object(configmap)
+        self.assertNotIn(canary_config, json.dumps(config_out))
+        self.assertEqual(config_out["dataKeys"], ["ordinary-looking-key"])
+        self.assertEqual(config_out["dataByteLengths"]["ordinary-looking-key"], len(canary_config))
+
+        canary_event = "SYNTHETIC_EVENT_SECRET_a091c0"
+        event = {
+            "apiVersion": "v1",
+            "kind": "Event",
+            "metadata": {"name": "app-event", "namespace": "default"},
+            "reason": "Failed",
+            "message": canary_event,
+        }
+        event_out = inspect_k8s_object(event)
+        self.assertNotIn(canary_event, json.dumps(event_out))
+        self.assertEqual(event_out["reason"], "Failed")
 
     def test_sanitize_text_scrubs_all_canary_classes(self) -> None:
         canaries = {

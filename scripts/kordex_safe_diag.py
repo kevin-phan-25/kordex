@@ -84,13 +84,6 @@ SENSITIVE_KEY_NAME_RE = re.compile(
     r"(?i)(password|passwd|secret|token|private[_-]?key|signing[_-]?key|cookie|dockerconfigjson|auths?|credential|databaseurl|dsn|client[_-]?secret)"
 )
 
-BLOCKED_ANNOTATIONS = frozenset(
-    {
-        "kubectl.kubernetes.io/last-applied-configuration",
-    }
-)
-
-
 def _redact_base64_secret(match: re.Match[str]) -> str:
     candidate = match.group(0)
     # Pad if needed for standard base64 decoding.
@@ -166,21 +159,8 @@ def sanitize_structure(value: Any, *, extra_secrets: Sequence[str] = ()) -> Any:
 # --- Explicit Allowlist Kubernetes Resource Inspection ---
 
 
-def _safe_metadata(meta: dict[str, Any], *, extra_secrets: Sequence[str] = ()) -> dict[str, Any]:
-    raw_annotations = meta.get("annotations") or {}
-    safe_annotations: dict[str, Any] = {}
-    if isinstance(raw_annotations, dict):
-        for k, v in sorted(raw_annotations.items()):
-            if k in BLOCKED_ANNOTATIONS or SENSITIVE_KEY_NAME_RE.search(str(k)):
-                safe_annotations[str(k)] = REDACTED
-            else:
-                safe_annotations[str(k)] = sanitize_text(str(v), extra_secrets=extra_secrets)
-    raw_labels = meta.get("labels") or {}
-    safe_labels = (
-        {str(k): sanitize_text(str(v), extra_secrets=extra_secrets) for k, v in sorted(raw_labels.items())}
-        if isinstance(raw_labels, dict)
-        else {}
-    )
+def _safe_metadata(meta: dict[str, Any], *, include_key_names: bool = True) -> dict[str, Any]:
+    """Return fixed metadata fields; arbitrary label/annotation values are never emitted."""
     out: dict[str, Any] = {
         "name": meta.get("name", ""),
         "namespace": meta.get("namespace", ""),
@@ -188,10 +168,13 @@ def _safe_metadata(meta: dict[str, Any], *, extra_secrets: Sequence[str] = ()) -
         "resourceVersion": meta.get("resourceVersion", ""),
         "creationTimestamp": meta.get("creationTimestamp", ""),
     }
-    if safe_labels:
-        out["labels"] = safe_labels
-    if safe_annotations:
-        out["annotations"] = safe_annotations
+    if include_key_names:
+        labels = meta.get("labels") or {}
+        annotations = meta.get("annotations") or {}
+        if isinstance(labels, dict) and labels:
+            out["labelKeys"] = sorted(str(k) for k in labels)
+        if isinstance(annotations, dict) and annotations:
+            out["annotationKeys"] = sorted(str(k) for k in annotations)
     return out
 
 
@@ -244,12 +227,35 @@ def _safe_container_status(cs: dict[str, Any], *, extra_secrets: Sequence[str] =
         "restartCount": cs.get("restartCount", 0),
         "image": sanitize_text(str(cs.get("image", "")), extra_secrets=extra_secrets),
         "imageID": sanitize_text(str(cs.get("imageID", "")), extra_secrets=extra_secrets),
-        "state": sanitize_structure(cs.get("state") or {}, extra_secrets=extra_secrets),
-        "lastState": sanitize_structure(cs.get("lastState") or {}, extra_secrets=extra_secrets),
+        "state": _safe_container_state(cs.get("state") or {}),
+        "lastState": _safe_container_state(cs.get("lastState") or {}),
     }
 
 
-def _safe_conditions(conditions: Any, *, extra_secrets: Sequence[str] = ()) -> list[dict[str, Any]]:
+def _safe_container_state(state: dict[str, Any]) -> dict[str, Any]:
+    """Keep stable state fields but omit free-form runtime messages."""
+    if not isinstance(state, dict):
+        return {}
+    out: dict[str, Any] = {}
+    waiting = state.get("waiting")
+    if isinstance(waiting, dict):
+        out["waiting"] = {"reason": waiting.get("reason", "")}
+    running = state.get("running")
+    if isinstance(running, dict):
+        out["running"] = {"startedAt": running.get("startedAt", "")}
+    terminated = state.get("terminated")
+    if isinstance(terminated, dict):
+        out["terminated"] = {
+            "reason": terminated.get("reason", ""),
+            "exitCode": terminated.get("exitCode"),
+            "signal": terminated.get("signal"),
+            "startedAt": terminated.get("startedAt", ""),
+            "finishedAt": terminated.get("finishedAt", ""),
+        }
+    return out
+
+
+def _safe_conditions(conditions: Any) -> list[dict[str, Any]]:
     if not isinstance(conditions, list):
         return []
     out: list[dict[str, Any]] = []
@@ -261,7 +267,6 @@ def _safe_conditions(conditions: Any, *, extra_secrets: Sequence[str] = ()) -> l
                 "type": cond.get("type", ""),
                 "status": cond.get("status", ""),
                 "reason": cond.get("reason", ""),
-                "message": sanitize_text(str(cond.get("message", "")), extra_secrets=extra_secrets),
                 "lastTransitionTime": cond.get("lastTransitionTime", ""),
             }
         )
@@ -288,7 +293,9 @@ def inspect_k8s_object(obj: dict[str, Any], *, extra_secrets: Sequence[str] = ()
     summary: dict[str, Any] = {
         "apiVersion": api_version,
         "kind": kind,
-        "metadata": _safe_metadata(meta, extra_secrets=extra_secrets),
+        # Secret metadata can itself contain accidental credential values in
+        # labels or annotations. Emit only the fixed metadata allowlist there.
+        "metadata": _safe_metadata(meta, include_key_names=kind != "Secret"),
     }
 
     if kind == "Secret":
@@ -334,7 +341,7 @@ def inspect_k8s_object(obj: dict[str, Any], *, extra_secrets: Sequence[str] = ()
         summary["status"] = {
             "phase": status.get("phase", ""),
             "podIP": status.get("podIP", ""),
-            "conditions": _safe_conditions(status.get("conditions"), extra_secrets=extra_secrets),
+            "conditions": _safe_conditions(status.get("conditions")),
             "containerStatuses": [
                 _safe_container_status(cs, extra_secrets=extra_secrets)
                 for cs in (status.get("containerStatuses") or [])
@@ -366,7 +373,7 @@ def inspect_k8s_object(obj: dict[str, Any], *, extra_secrets: Sequence[str] = ()
             "readyReplicas": status.get("readyReplicas", 0),
             "availableReplicas": status.get("availableReplicas", 0),
             "updatedReplicas": status.get("updatedReplicas", 0),
-            "conditions": _safe_conditions(status.get("conditions"), extra_secrets=extra_secrets),
+            "conditions": _safe_conditions(status.get("conditions")),
         }
         return summary
 
@@ -383,7 +390,11 @@ def inspect_k8s_object(obj: dict[str, Any], *, extra_secrets: Sequence[str] = ()
 
     if kind == "ConfigMap":
         data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
-        summary["data"] = sanitize_structure(data, extra_secrets=extra_secrets)
+        summary["dataKeys"] = sorted(str(k) for k in data)
+        summary["dataByteLengths"] = {
+            str(k): len(v.encode("utf-8")) if isinstance(v, str) else 0
+            for k, v in sorted(data.items(), key=lambda item: str(item[0]))
+        }
         summary["binaryDataKeys"] = sorted((obj.get("binaryData") or {}).keys()) if isinstance(obj.get("binaryData"), dict) else []
         return summary
 
@@ -398,14 +409,13 @@ def inspect_k8s_object(obj: dict[str, Any], *, extra_secrets: Sequence[str] = ()
             "name": involved.get("name", ""),
             "namespace": involved.get("namespace", ""),
         }
-        summary["message"] = sanitize_text(str(obj.get("message", "")), extra_secrets=extra_secrets)
         return summary
 
     if kind == "Node":
         status = obj.get("status") if isinstance(obj.get("status"), dict) else {}
         node_info = status.get("nodeInfo") if isinstance(status.get("nodeInfo"), dict) else {}
         summary["status"] = {
-            "conditions": _safe_conditions(status.get("conditions"), extra_secrets=extra_secrets),
+            "conditions": _safe_conditions(status.get("conditions")),
             "nodeInfo": {
                 "kubeletVersion": node_info.get("kubeletVersion", ""),
                 "osImage": node_info.get("osImage", ""),
