@@ -1,10 +1,11 @@
--- Retired registrations must have no usable recovery receipt key. Existing
--- retired registrations are backfilled with their retirement time and actor.
+-- Retired and abandoned registrations must have no usable recovery receipt
+-- key. Existing lifecycle states are backfilled with their recorded actor and
+-- reason where available.
 UPDATE cluster_recovery_operator_keys k
 SET state='Revoked',
-    revoked_at=c.registration_retired_at,
-    revoked_by=COALESCE(ret.approved_by, 'migration:032'),
-    revocation_reason=COALESCE(NULLIF(ret.reason, ''), 'registration retired before recovery-key lifecycle')
+    revoked_at=COALESCE(c.registration_retired_at,c.registration_abandoned_at),
+    revoked_by=COALESCE(ret.approved_by,c.registration_abandoned_by,'migration:033'),
+    revocation_reason=COALESCE(NULLIF(ret.reason, ''),NULLIF(c.registration_abandon_reason, ''), 'registration lifecycle ended before recovery-key lifecycle')
 FROM clusters c
 LEFT JOIN LATERAL (
   SELECT r.approved_by, r.reason
@@ -14,12 +15,11 @@ LEFT JOIN LATERAL (
   LIMIT 1
 ) ret ON TRUE
 WHERE k.cluster_id=c.id
-  AND c.registration_retired_at IS NOT NULL
+  AND (c.registration_retired_at IS NOT NULL OR c.registration_abandoned_at IS NOT NULL)
   AND k.state='Active';
 
--- Direct retirement paths also revoke any still-active key in the same
--- transaction. The supported store path records the approving actor/reason
--- first; this trigger is the fail-safe for other retirement writers.
+-- Direct retirement and abandonment paths also revoke any still-active key in
+-- the same transaction.
 CREATE FUNCTION kordex_revoke_recovery_key_on_registration_retirement() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF OLD.registration_retired_at IS NULL AND NEW.registration_retired_at IS NOT NULL THEN
@@ -29,13 +29,20 @@ BEGIN
         revoked_by='system:registration-retirement',
         revocation_reason='registration retired'
     WHERE cluster_id=NEW.id AND state='Active';
+  ELSIF OLD.registration_abandoned_at IS NULL AND NEW.registration_abandoned_at IS NOT NULL THEN
+    UPDATE cluster_recovery_operator_keys
+    SET state='Revoked',
+        revoked_at=NEW.registration_abandoned_at,
+        revoked_by=NEW.registration_abandoned_by,
+        revocation_reason=NEW.registration_abandon_reason
+    WHERE cluster_id=NEW.id AND state='Active';
   END IF;
   RETURN NEW;
 END
 $$;
 
 CREATE TRIGGER clusters_revoke_recovery_operator_key_on_retirement
-  AFTER UPDATE OF registration_retired_at ON clusters
+  AFTER UPDATE OF registration_retired_at,registration_abandoned_at ON clusters
   FOR EACH ROW EXECUTE FUNCTION kordex_revoke_recovery_key_on_registration_retirement();
 
 CREATE UNIQUE INDEX cluster_recovery_operator_keys_one_rotation_generation
@@ -49,15 +56,16 @@ CREATE FUNCTION kordex_guard_recovery_operator_key_insert() RETURNS trigger LANG
 DECLARE
   pinned_key bytea;
   retired_at timestamptz;
+  abandoned_at timestamptz;
   existing_count integer;
 BEGIN
   IF NEW.state <> 'Active' OR NEW.revoked_at IS NOT NULL OR NEW.revoked_by IS NOT NULL OR NEW.revocation_reason IS NOT NULL THEN
     RAISE EXCEPTION 'recovery operator key generations must be created Active without revocation metadata';
   END IF;
-  SELECT recovery_operator_public_key,registration_retired_at
-    INTO pinned_key,retired_at FROM clusters
+  SELECT recovery_operator_public_key,registration_retired_at,registration_abandoned_at
+    INTO pinned_key,retired_at,abandoned_at FROM clusters
     WHERE id=NEW.cluster_id AND organization_id=NEW.organization_id FOR UPDATE;
-  IF NOT FOUND OR retired_at IS NOT NULL THEN
+  IF NOT FOUND OR retired_at IS NOT NULL OR abandoned_at IS NOT NULL THEN
     RAISE EXCEPTION 'new recovery operator key must belong to a live cluster';
   END IF;
   SELECT count(*) INTO existing_count FROM cluster_recovery_operator_keys WHERE cluster_id=NEW.cluster_id;
@@ -97,8 +105,7 @@ CREATE TRIGGER cluster_recovery_operator_keys_insert_guard
   FOR EACH ROW EXECUTE FUNCTION kordex_guard_recovery_operator_key_insert();
 
 -- Every active history row must be the single key pinned on a live cluster;
--- retired clusters must have no Active generation. This also blocks inserting
--- a replacement Active key without a corresponding approved pin/rotation.
+-- retired or abandoned clusters must have no Active generation.
 CREATE FUNCTION kordex_require_recovery_operator_key_state_consistency() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
   target_cluster uuid;
@@ -112,15 +119,15 @@ BEGIN
     SELECT 1 FROM clusters c
     WHERE c.id=target_cluster
       AND (
-        (c.registration_retired_at IS NOT NULL AND EXISTS (
+        ((c.registration_retired_at IS NOT NULL OR c.registration_abandoned_at IS NOT NULL) AND EXISTS (
           SELECT 1 FROM cluster_recovery_operator_keys k WHERE k.cluster_id=c.id AND k.state='Active'
         ))
         OR
-        (c.registration_retired_at IS NULL AND c.recovery_operator_public_key IS NULL AND EXISTS (
+        (c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL AND c.recovery_operator_public_key IS NULL AND EXISTS (
           SELECT 1 FROM cluster_recovery_operator_keys k WHERE k.cluster_id=c.id AND k.state='Active'
         ))
         OR
-        (c.registration_retired_at IS NULL AND c.recovery_operator_public_key IS NOT NULL AND (
+        (c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL AND c.recovery_operator_public_key IS NOT NULL AND (
           (SELECT count(*) FROM cluster_recovery_operator_keys k WHERE k.cluster_id=c.id AND k.state='Active') <> 1
           OR NOT EXISTS (
             SELECT 1 FROM cluster_recovery_operator_keys k
@@ -140,7 +147,7 @@ CREATE CONSTRAINT TRIGGER recovery_operator_key_rows_require_consistency
   FOR EACH ROW EXECUTE FUNCTION kordex_require_recovery_operator_key_state_consistency();
 
 CREATE CONSTRAINT TRIGGER clusters_recovery_operator_key_state_require_consistency
-  AFTER UPDATE OF registration_retired_at, recovery_operator_public_key ON clusters DEFERRABLE INITIALLY DEFERRED
+  AFTER UPDATE OF registration_retired_at, registration_abandoned_at, recovery_operator_public_key ON clusters DEFERRABLE INITIALLY DEFERRED
   FOR EACH ROW EXECUTE FUNCTION kordex_require_recovery_operator_key_state_consistency();
 
 -- The runtime may insert a receipt but must not choose/backdate the

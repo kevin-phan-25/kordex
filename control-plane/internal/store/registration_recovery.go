@@ -56,23 +56,23 @@ func (s *Store) RecordRegistrationRecoveryEvidence(ctx context.Context, evidence
 	// cluster -> registration -> evidence -> recovery.
 	var cluster string
 	if err = tx.QueryRow(ctx, `SELECT a.cluster_id FROM agent_identities a JOIN clusters c ON c.id=a.cluster_id
-WHERE a.registration_id=$1 AND c.registration_retired_at IS NULL`, evidence.OldClusterID).Scan(&cluster); errors.Is(err, pgx.ErrNoRows) {
+WHERE a.registration_id=$1 AND c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL`, evidence.OldClusterID).Scan(&cluster); errors.Is(err, pgx.ErrNoRows) {
 		return ErrUnauthorized
 	} else if err != nil {
 		return err
 	}
 	var org string
 	var clusterUID sql.NullString
-	var retiredAt *time.Time
+	var retiredAt, abandonedAt *time.Time
 	var oldPublic []byte
-	err = tx.QueryRow(ctx, `SELECT organization_id,cluster_uid,registration_retired_at FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&org, &clusterUID, &retiredAt)
+	err = tx.QueryRow(ctx, `SELECT organization_id,cluster_uid,registration_retired_at,registration_abandoned_at FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&org, &clusterUID, &retiredAt, &abandonedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrUnauthorized
 	}
 	if err != nil {
 		return err
 	}
-	if retiredAt != nil {
+	if retiredAt != nil || abandonedAt != nil {
 		return ErrUnauthorized
 	}
 	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('agent-registration:'||$1,0))`, evidence.NewClusterID); err != nil {
@@ -181,15 +181,15 @@ func (s *Store) InitiateRegistrationRecovery(ctx context.Context, org, cluster, 
 	defer tx.Rollback(ctx)
 	var actualOrg string
 	var generation int64
-	var retiredAt *time.Time
-	err = tx.QueryRow(ctx, `SELECT organization_id,fencing_generation,registration_retired_at FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&actualOrg, &generation, &retiredAt)
+	var retiredAt, abandonedAt *time.Time
+	err = tx.QueryRow(ctx, `SELECT organization_id,fencing_generation,registration_retired_at,registration_abandoned_at FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&actualOrg, &generation, &retiredAt, &abandonedAt)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && actualOrg != org {
 		return result, ErrNotFound
 	}
 	if err != nil {
 		return result, err
 	}
-	if retiredAt != nil {
+	if retiredAt != nil || abandonedAt != nil {
 		return result, ErrConflict
 	}
 	if err = expireAuthorizedRecoveries(ctx, tx, org, cluster, s.now()); err != nil {
@@ -425,15 +425,15 @@ func (s *Store) ApproveRegistrationRecovery(ctx context.Context, org, cluster, r
 	var actualOrg string
 	var currentGeneration int64
 	var operatorPublic []byte
-	var retiredAt *time.Time
-	err = tx.QueryRow(ctx, `SELECT organization_id,fencing_generation,recovery_operator_public_key,registration_retired_at FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&actualOrg, &currentGeneration, &operatorPublic, &retiredAt)
+	var retiredAt, abandonedAt *time.Time
+	err = tx.QueryRow(ctx, `SELECT organization_id,fencing_generation,recovery_operator_public_key,registration_retired_at,registration_abandoned_at FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&actualOrg, &currentGeneration, &operatorPublic, &retiredAt, &abandonedAt)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && actualOrg != org {
 		return signed, result, ErrNotFound
 	}
 	if err != nil {
 		return signed, result, err
 	}
-	if retiredAt != nil {
+	if retiredAt != nil || abandonedAt != nil {
 		return signed, result, ErrConflict
 	}
 	if len(operatorPublic) != ed25519.PublicKeySize {
@@ -541,7 +541,7 @@ func (s *Store) RegistrationRecoveryAuthorization(ctx context.Context, registrat
 	err := s.Pool.QueryRow(ctx, `SELECT r.authorization_json,e.evidence FROM registration_recoveries r
 JOIN registration_recovery_evidence e ON e.id=r.evidence_id
 JOIN clusters c ON c.id=r.cluster_id
-WHERE c.registration_retired_at IS NULL AND e.new_registration_id=$1 AND e.new_identity_key_id=$2 AND r.state='Authorized' ORDER BY r.approved_at DESC LIMIT 1`, registrationID, keyID).Scan(&authorizationJSON, &evidenceJSON)
+WHERE c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL AND e.new_registration_id=$1 AND e.new_identity_key_id=$2 AND r.state='Authorized' ORDER BY r.approved_at DESC LIMIT 1`, registrationID, keyID).Scan(&authorizationJSON, &evidenceJSON)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return result, ErrNotFound
 	}
@@ -580,12 +580,12 @@ func (s *Store) CompleteRegistrationRecovery(ctx context.Context, completion pro
 	var org, clusterUID string
 	var generation int64
 	var operatorPublic []byte
-	var retiredAt *time.Time
-	if err = tx.QueryRow(ctx, `SELECT organization_id,cluster_uid,fencing_generation,recovery_operator_public_key,registration_retired_at
-FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&org, &clusterUID, &generation, &operatorPublic, &retiredAt); err != nil {
+	var retiredAt, abandonedAt *time.Time
+	if err = tx.QueryRow(ctx, `SELECT organization_id,cluster_uid,fencing_generation,recovery_operator_public_key,registration_retired_at,registration_abandoned_at
+FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&org, &clusterUID, &generation, &operatorPublic, &retiredAt, &abandonedAt); err != nil {
 		return err
 	}
-	if retiredAt != nil {
+	if retiredAt != nil || abandonedAt != nil {
 		return ErrUnauthorized
 	}
 	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('agent-registration:'||$1,0))`, completion.NewClusterID); err != nil {
@@ -704,15 +704,15 @@ func (s *Store) RegisterRegistrationRecoveryOperatorKey(ctx context.Context, org
 	defer tx.Rollback(ctx)
 	var actualOrg string
 	var current []byte
-	var retiredAt *time.Time
-	err = tx.QueryRow(ctx, `SELECT organization_id,recovery_operator_public_key,registration_retired_at FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&actualOrg, &current, &retiredAt)
+	var retiredAt, abandonedAt *time.Time
+	err = tx.QueryRow(ctx, `SELECT organization_id,recovery_operator_public_key,registration_retired_at,registration_abandoned_at FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&actualOrg, &current, &retiredAt, &abandonedAt)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && actualOrg != org {
 		return ErrNotFound
 	}
 	if err != nil {
 		return err
 	}
-	if retiredAt != nil {
+	if retiredAt != nil || abandonedAt != nil {
 		return ErrConflict
 	}
 	var role string

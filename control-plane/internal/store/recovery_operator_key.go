@@ -81,16 +81,16 @@ func (s *Store) InitiateRecoveryOperatorKeyRotation(
 
 	var actualOrg string
 	var currentKey []byte
-	var retiredAt *time.Time
-	err = tx.QueryRow(ctx, `SELECT organization_id,recovery_operator_public_key,registration_retired_at FROM clusters WHERE id=$1 FOR UPDATE`, cluster).
-		Scan(&actualOrg, &currentKey, &retiredAt)
+	var retiredAt, abandonedAt *time.Time
+	err = tx.QueryRow(ctx, `SELECT organization_id,recovery_operator_public_key,registration_retired_at,registration_abandoned_at FROM clusters WHERE id=$1 FOR UPDATE`, cluster).
+		Scan(&actualOrg, &currentKey, &retiredAt, &abandonedAt)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && actualOrg != org) {
 		return RecoveryOperatorKeyRotation{}, ErrNotFound
 	}
 	if err != nil {
 		return RecoveryOperatorKeyRotation{}, err
 	}
-	if retiredAt != nil || len(currentKey) != ed25519.PublicKeySize {
+	if retiredAt != nil || abandonedAt != nil || len(currentKey) != ed25519.PublicKeySize {
 		return RecoveryOperatorKeyRotation{}, ErrConflict
 	}
 
@@ -248,16 +248,16 @@ func (s *Store) ApproveRecoveryOperatorKeyRotation(
 
 	var actualOrg string
 	var currentKey []byte
-	var retiredAt *time.Time
-	err = tx.QueryRow(ctx, `SELECT organization_id,recovery_operator_public_key,registration_retired_at FROM clusters WHERE id=$1 FOR UPDATE`, cluster).
-		Scan(&actualOrg, &currentKey, &retiredAt)
+	var retiredAt, abandonedAt *time.Time
+	err = tx.QueryRow(ctx, `SELECT organization_id,recovery_operator_public_key,registration_retired_at,registration_abandoned_at FROM clusters WHERE id=$1 FOR UPDATE`, cluster).
+		Scan(&actualOrg, &currentKey, &retiredAt, &abandonedAt)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && actualOrg != org) {
 		return RecoveryOperatorKeyRotation{}, ErrNotFound
 	}
 	if err != nil {
 		return RecoveryOperatorKeyRotation{}, err
 	}
-	if retiredAt != nil || len(currentKey) != ed25519.PublicKeySize {
+	if retiredAt != nil || abandonedAt != nil || len(currentKey) != ed25519.PublicKeySize {
 		return RecoveryOperatorKeyRotation{}, ErrConflict
 	}
 
@@ -491,7 +491,7 @@ func recordVerifiedRecoveryTransferReceipt(
 FROM cluster_recovery_operator_keys k
 JOIN clusters c ON c.id=k.cluster_id
 WHERE k.cluster_id=$1 AND k.organization_id=$2 AND k.state='Active'
-  AND k.public_key=$3 AND c.registration_retired_at IS NULL
+  AND k.public_key=$3 AND c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL
   AND c.recovery_operator_public_key=$3
 FOR SHARE OF k`, cluster, org, []byte(pinnedPublic)).Scan(
 		&active.ClusterID, &active.OrganizationID, &active.Generation, &active.KeyID,

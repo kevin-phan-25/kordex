@@ -39,7 +39,7 @@ func TestRetiredRecoveryOperatorKeyIsRevokedByMigration(t *testing.T) {
 	}
 	sort.Strings(names)
 	if len(names) < 33 {
-		t.Fatalf("expected lifecycle migrations through 033, found %d", len(names))
+		t.Fatalf("expected lifecycle migrations through 034, found %d", len(names))
 	}
 	if _, err = db.Pool.Exec(ctx, `CREATE TABLE schema_migrations (version integer PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())`); err != nil {
 		t.Fatal(err)

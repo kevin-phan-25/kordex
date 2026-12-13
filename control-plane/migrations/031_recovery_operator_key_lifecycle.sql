@@ -73,7 +73,7 @@ SELECT
   encode(sha256(c.recovery_operator_public_key), 'hex'),
   c.recovery_operator_public_key,
   'Active',
-  'migration:030',
+  'migration:031',
   c.created_at
 FROM clusters c
 WHERE c.recovery_operator_public_key IS NOT NULL
@@ -159,8 +159,9 @@ CREATE OR REPLACE FUNCTION kordex_guard_recovery_operator_key() RETURNS trigger 
 BEGIN
   IF OLD.recovery_operator_public_key IS NOT NULL
      AND NEW.recovery_operator_public_key IS DISTINCT FROM OLD.recovery_operator_public_key THEN
-    IF OLD.registration_retired_at IS NOT NULL OR NEW.registration_retired_at IS NOT NULL THEN
-      RAISE EXCEPTION 'retired cluster recovery operator key cannot be rotated';
+    IF OLD.registration_retired_at IS NOT NULL OR NEW.registration_retired_at IS NOT NULL
+       OR OLD.registration_abandoned_at IS NOT NULL OR NEW.registration_abandoned_at IS NOT NULL THEN
+      RAISE EXCEPTION 'retired or abandoned cluster recovery operator key cannot be rotated';
     END IF;
     IF NEW.recovery_operator_public_key IS NULL OR NOT EXISTS (
       SELECT 1 FROM cluster_recovery_operator_key_rotations r
