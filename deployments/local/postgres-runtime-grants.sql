@@ -8,6 +8,39 @@ GRANT USAGE ON SCHEMA public TO kordex_runtime;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO kordex_runtime;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO kordex_runtime;
 
+-- Cluster inventory may advance only through the fields written by the API
+-- and agent store paths. Keep identity, ownership, and lifecycle fields
+-- column-scoped so migration-installed transition guards remain meaningful.
+REVOKE UPDATE ON clusters FROM kordex_runtime;
+GRANT UPDATE (
+  cluster_capabilities,
+  cluster_uid,
+  fencing_generation,
+  kubernetes_version,
+  last_heartbeat_at,
+  maintenance_policy_catalog,
+  maintenance_policy_catalog_observed_at,
+  observed_at,
+  provider_metadata,
+  recovery_operator_public_key,
+  registration_abandon_reason,
+  registration_abandoned_at,
+  registration_abandoned_by,
+  registration_retired_at,
+  snapshot_version,
+  workload_events_complete,
+  workload_events_observed_at,
+  workload_events_resource_version,
+  workload_events_state,
+  workload_inventory,
+  workload_inventory_observed_at
+) ON clusters TO kordex_runtime;
+
+-- Agent key history is read by enrollment and written only through the
+-- migration-owned SECURITY DEFINER identity-history triggers.
+GRANT SELECT ON agent_identity_key_history TO kordex_runtime;
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON agent_identity_key_history FROM kordex_runtime;
+
 -- The app appends audit rows and reads them, but cannot rewrite or remove history.
 REVOKE UPDATE, DELETE, TRUNCATE ON audit_events FROM kordex_runtime;
 GRANT SELECT, INSERT ON audit_events TO kordex_runtime;

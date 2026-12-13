@@ -302,7 +302,14 @@ FROM cluster_recovery_operator_key_rotations WHERE id=$1 AND cluster_id=$2 AND o
 	if rot.InitiatedBy == actor {
 		return RecoveryOperatorKeyRotation{}, ErrUnauthorized
 	}
-	if !time.Now().UTC().Before(rot.ExpiresAt) {
+	// Compare the expiry against the same PostgreSQL transaction clock used to
+	// mint the deadline and to record key revocation. Host clock skew must not
+	// change whether a valid two-person rotation is accepted.
+	var now time.Time
+	if err = tx.QueryRow(ctx, `SELECT transaction_timestamp()`).Scan(&now); err != nil {
+		return RecoveryOperatorKeyRotation{}, err
+	}
+	if !now.Before(rot.ExpiresAt) {
 		if _, expErr := tx.Exec(ctx, `UPDATE cluster_recovery_operator_key_rotations SET state='Expired' WHERE id=$1 AND state='PendingApproval'`, rot.ID); expErr != nil {
 			return RecoveryOperatorKeyRotation{}, expErr
 		}
@@ -328,10 +335,6 @@ FROM cluster_recovery_operator_key_rotations WHERE id=$1 AND cluster_id=$2 AND o
 	// transaction clock for revocation and approval so host clock skew cannot
 	// make an authentic pre-rotation receipt appear post-revocation (or vice
 	// versa).
-	var now time.Time
-	if err = tx.QueryRow(ctx, `SELECT transaction_timestamp()`).Scan(&now); err != nil {
-		return RecoveryOperatorKeyRotation{}, err
-	}
 	// 1. Revoke old generation.
 	tag, err := tx.Exec(ctx, `UPDATE cluster_recovery_operator_keys SET state='Revoked',revoked_at=$3,revoked_by=$4,revocation_reason=$5
 WHERE cluster_id=$1 AND generation=$2 AND key_id=$6 AND state='Active'`,

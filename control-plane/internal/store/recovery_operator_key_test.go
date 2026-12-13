@@ -118,6 +118,31 @@ has_table_privilege('kordex_runtime','cluster_recovery_receipt_records','DELETE'
 	if err = db.RegisterRegistrationRecoveryOperatorKey(ctx, org.ID, cluster.ID, "admin1", "oidc:admin1", store.NewID(), key1Pub); err != nil {
 		t.Fatalf("register initial key: %v", err)
 	}
+	// Runtime credentials may request the one-way revocation transition but
+	// cannot choose a timestamp that changes trusted historical receipt checks.
+	tx, err := db.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(ctx, "SET LOCAL ROLE kordex_runtime"); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	var runtimeRevokedAt, transactionTime time.Time
+	if err = tx.QueryRow(ctx, `UPDATE cluster_recovery_operator_keys
+SET state='Revoked',revoked_at='2000-01-01T00:00:00Z',revoked_by='test-runtime',revocation_reason='timestamp guard test'
+WHERE cluster_id=$1 AND generation=1
+RETURNING revoked_at,transaction_timestamp()`, cluster.ID).Scan(&runtimeRevokedAt, &transactionTime); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("runtime revocation timestamp guard did not execute: %v", err)
+	}
+	if !runtimeRevokedAt.Equal(transactionTime) {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("runtime supplied a backdated recovery-key revocation timestamp: revoked=%s transaction=%s", runtimeRevokedAt, transactionTime)
+	}
+	if err = tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = db.Pool.Exec(ctx, `INSERT INTO cluster_recovery_operator_keys
 (cluster_id,organization_id,generation,key_id,public_key,state,registered_by,revoked_at,revoked_by,revocation_reason)
 VALUES ($1,$2,2,$3,$4,'Revoked','attacker',now(),'attacker','fabricated history')`,

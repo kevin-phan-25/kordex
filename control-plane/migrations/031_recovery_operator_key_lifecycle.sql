@@ -86,6 +86,12 @@ BEGIN
   IF TG_OP = 'DELETE' THEN
     RAISE EXCEPTION 'recovery operator key history cannot be deleted';
   END IF;
+  -- Runtime revocation timestamps are part of the trusted-receipt boundary.
+  -- Ignore caller-supplied values and bind the transition to PostgreSQL's
+  -- transaction clock so a compromised runtime credential cannot backdate it.
+  IF OLD.state = 'Active' AND NEW.state = 'Revoked' AND current_user = 'kordex_runtime' THEN
+    NEW.revoked_at := transaction_timestamp();
+  END IF;
   IF (NEW.cluster_id IS DISTINCT FROM OLD.cluster_id AND pg_trigger_depth() <= 1)
      OR NEW.organization_id IS DISTINCT FROM OLD.organization_id
      OR NEW.generation IS DISTINCT FROM OLD.generation

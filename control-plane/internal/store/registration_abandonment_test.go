@@ -91,6 +91,19 @@ func TestClusterRegistrationLifecycleAbandonCancelAndRevokedGuard(t *testing.T) 
 	if state != store.LifecycleAbandoned {
 		t.Fatalf("expected Abandoned state, got %q", state)
 	}
+	clusters, err := db.ListClusters(ctx, org.ID, 20, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var abandonedVisible bool
+	for _, item := range clusters {
+		if item.ID == neverCluster.ID {
+			abandonedVisible = item.RegistrationAbandonedAt != nil && !item.Connected
+		}
+	}
+	if !abandonedVisible {
+		t.Fatal("cluster inventory omitted the abandoned registration state or reported it connected")
+	}
 	receiptKeys, err := db.ListRecoveryOperatorKeys(ctx, org.ID, neverCluster.ID)
 	if err != nil || len(receiptKeys) != 1 || receiptKeys[0].State != "Revoked" || receiptKeys[0].RevokedBy == nil || *receiptKeys[0].RevokedBy != "oidc:admin" {
 		t.Fatalf("abandonment must revoke and preserve recovery key history: keys=%+v err=%v", receiptKeys, err)

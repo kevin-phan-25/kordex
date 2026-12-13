@@ -45,6 +45,7 @@ BEGIN
          AND r.organization_id=NEW.organization_id
          AND r.state='Applied'
          AND c.registration_retired_at IS NULL
+         AND c.registration_abandoned_at IS NULL
      ) THEN
     RAISE EXCEPTION 'trusted receipt must bind an applied recovery and its active pinned operator key';
   END IF;
