@@ -126,6 +126,14 @@ func TestRevokedAgentSigningKeyCannotBeReusedAfterLaterEnrollment(t *testing.T) 
 	if stateA != "Revoked" || stateB != "Revoked" || stateC != "Active" {
 		t.Fatalf("agent signing key history has unexpected lifecycle state: A=%q B=%q C=%q", stateA, stateB, stateC)
 	}
+	encodedOldKey := protocol.EncodeKey(keyA)
+	rotation := protocol.Rotation{
+		PublicKey: encodedOldKey,
+		Proof:     protocol.Proof(privateA, protocol.RotationMessage(cluster.ID, protocol.KeyID(keyC), encodedOldKey)),
+	}
+	if _, err = db.RotateAgent(ctx, cluster.ID, cluster.ID, protocol.KeyID(keyC), store.NewID(), rotation, store.NewID()); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("RotateAgent did not classify reuse of a revoked signing key as conflict: %v", err)
+	}
 
 	var canSelect, canInsert, canUpdate, canDelete bool
 	if err = db.Pool.QueryRow(ctx, `SELECT

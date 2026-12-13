@@ -83,9 +83,23 @@ func TestClusterRegistrationLifecycleAbandonCancelAndRevokedGuard(t *testing.T) 
 	if err != nil || ab.State != store.LifecycleAbandoned {
 		t.Fatalf("abandon failed: %+v err=%v", ab, err)
 	}
+	if err = db.RevokeAgent(ctx, org.ID, neverCluster.ID, "admin", store.NewID()); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("expected ErrConflict when revoking an abandoned registration, got %v", err)
+	}
 	abRetry, err := db.AbandonNeverEnrolledRegistration(ctx, org.ID, neverCluster.ID, "admin", "oidc:admin", store.NewID(), "abandoned setup")
 	if err != nil || abRetry.State != store.LifecycleAbandoned {
 		t.Fatalf("idempotent abandon failed: %+v err=%v", abRetry, err)
+	}
+	if _, err = db.Pool.Exec(ctx, `UPDATE clusters SET maintenance_policy_catalog='{}'::jsonb,
+maintenance_policy_catalog_observed_at=now(),workload_inventory='{}'::jsonb,workload_inventory_observed_at=now()
+WHERE id=$1`, neverCluster.ID); err != nil {
+		t.Fatalf("seed stale observations for abandoned-registration check: %v", err)
+	}
+	if catalog, catalogErr := db.MaintenancePolicyCatalog(ctx, org.ID, neverCluster.ID); catalogErr != nil || catalog.Fresh {
+		t.Fatalf("abandoned registration must not report a fresh policy catalog: fresh=%t err=%v", catalog.Fresh, catalogErr)
+	}
+	if inventory, inventoryErr := db.ClusterWorkloadInventory(ctx, org.ID, neverCluster.ID); inventoryErr != nil || inventory.Fresh {
+		t.Fatalf("abandoned registration must not report fresh workload inventory: fresh=%t err=%v", inventory.Fresh, inventoryErr)
 	}
 	state, _ = db.GetClusterRegistrationLifecycleState(ctx, org.ID, neverCluster.ID)
 	if state != store.LifecycleAbandoned {

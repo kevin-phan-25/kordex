@@ -503,6 +503,24 @@ has_column_privilege('kordex_runtime','clusters','name','UPDATE')`).Scan(&tableU
 	if tableUpdate || protectedNameUpdate {
 		t.Fatalf("runtime role retains broad cluster UPDATE: table=%t name=%t", tableUpdate, protectedNameUpdate)
 	}
+	var retirementTableUpdate, retirementDelete bool
+	if err = db.Pool.QueryRow(ctx, `SELECT
+has_table_privilege('kordex_runtime','cluster_registration_retirements','UPDATE'),
+has_table_privilege('kordex_runtime','cluster_registration_retirements','DELETE')`).Scan(&retirementTableUpdate, &retirementDelete); err != nil {
+		t.Fatal(err)
+	}
+	if retirementTableUpdate || retirementDelete {
+		t.Fatalf("runtime role retains broad retirement-history privileges: UPDATE=%t DELETE=%t", retirementTableUpdate, retirementDelete)
+	}
+	for _, column := range []string{"state", "approved_by", "approved_at"} {
+		var allowed bool
+		if err = db.Pool.QueryRow(ctx, "SELECT has_column_privilege('kordex_runtime','cluster_registration_retirements',$1,'UPDATE')", column).Scan(&allowed); err != nil {
+			t.Fatal(err)
+		}
+		if !allowed {
+			t.Errorf("runtime role lacks required column-scoped UPDATE for cluster_registration_retirements.%s", column)
+		}
+	}
 	for _, column := range columns {
 		var allowed bool
 		if err = db.Pool.QueryRow(ctx, "SELECT has_column_privilege('kordex_runtime','clusters',$1,'UPDATE')", column).Scan(&allowed); err != nil {

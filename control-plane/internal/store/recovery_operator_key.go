@@ -415,14 +415,21 @@ func (s *Store) RejectRecoveryOperatorKeyRotation(
 		return err
 	}
 
-	tag, err := tx.Exec(ctx, `UPDATE cluster_recovery_operator_key_rotations SET state='Rejected' WHERE id=$1 AND cluster_id=$2 AND organization_id=$3 AND state='PendingApproval'`,
+	var state string
+	err = tx.QueryRow(ctx, `SELECT state FROM cluster_recovery_operator_key_rotations WHERE id=$1 AND cluster_id=$2 AND organization_id=$3 FOR UPDATE`,
 		rotationID, cluster, org,
-	)
-	if err != nil {
-		return classify(err)
+	).Scan(&state)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
 	}
-	if tag.RowsAffected() != 1 {
+	if err != nil {
+		return err
+	}
+	if state != "PendingApproval" {
 		return ErrConflict
+	}
+	if _, err = tx.Exec(ctx, `UPDATE cluster_recovery_operator_key_rotations SET state='Rejected' WHERE id=$1`, rotationID); err != nil {
+		return classify(err)
 	}
 	meta, _ := json.Marshal(map[string]string{"rotationId": rotationID})
 	if err = audit(ctx, tx, org, actor, "registration_recovery.operator_key_rotation_rejected", cluster, requestID, meta); err != nil {

@@ -68,6 +68,12 @@ GRANT UPDATE (consumed_at, superseded_at) ON registration_recovery_evidence TO k
 GRANT UPDATE (state, approved_by, authorization_json, approved_at, completed_at, cancellation_receipt) ON registration_recoveries TO kordex_runtime;
 GRANT UPDATE (registration_id, key_id, public_key, expires_at, revoked_at) ON agent_identities TO kordex_runtime;
 
+-- Registration retirement history is append-only except for its approved
+-- one-way state transition. Preserve the migration's column-scoped grant after
+-- the broad default runtime grants above.
+REVOKE DELETE, TRUNCATE, UPDATE ON cluster_registration_retirements FROM kordex_runtime;
+GRANT UPDATE (state, approved_by, approved_at) ON cluster_registration_retirements TO kordex_runtime;
+
 -- Recovery operator receipt key history and rotation requests are append-only
 -- with narrow column-scoped transitions enforced by triggers.
 REVOKE DELETE, TRUNCATE ON cluster_recovery_operator_keys, cluster_recovery_operator_key_rotations FROM kordex_runtime;

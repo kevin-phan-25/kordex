@@ -462,7 +462,7 @@ func (s *Store) beginAgent(ctx context.Context, cluster, key, nonce string) (pgx
 	}
 	fail := func(err error) (pgx.Tx, string, error) { _ = tx.Rollback(ctx); return nil, "", err }
 	var org string
-	err = tx.QueryRow(ctx, "SELECT organization_id FROM clusters WHERE id=$1 AND registration_retired_at IS NULL FOR UPDATE", cluster).Scan(&org)
+	err = tx.QueryRow(ctx, "SELECT organization_id FROM clusters WHERE id=$1 AND registration_retired_at IS NULL AND registration_abandoned_at IS NULL FOR UPDATE", cluster).Scan(&org)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return fail(ErrUnauthorized)
 	}
@@ -673,7 +673,7 @@ func (s *Store) RotateAgent(ctx context.Context, cluster, registration, key, non
 	defer tx.Rollback(ctx)
 	err = tx.QueryRow(ctx, "UPDATE agent_identities SET public_key=$3,key_id=$4,expires_at=now()+interval '24 hours' WHERE cluster_id=$1 AND registration_id=$2 RETURNING expires_at", cluster, registration, []byte(public), v.KeyID).Scan(&v.ExpiresAt)
 	if err != nil {
-		return v, err
+		return v, classify(err)
 	}
 	if err = audit(ctx, tx, org, "agent:"+key, "agent.key_rotated", cluster, request); err != nil {
 		return v, err
@@ -687,8 +687,8 @@ func (s *Store) RevokeAgent(ctx context.Context, org, cluster, actor, request st
 	}
 	defer tx.Rollback(ctx)
 	var actual string
-	var retiredAt *time.Time
-	err = tx.QueryRow(ctx, "SELECT organization_id,registration_retired_at FROM clusters WHERE id=$1 FOR UPDATE", cluster).Scan(&actual, &retiredAt)
+	var retiredAt, abandonedAt *time.Time
+	err = tx.QueryRow(ctx, "SELECT organization_id,registration_retired_at,registration_abandoned_at FROM clusters WHERE id=$1 FOR UPDATE", cluster).Scan(&actual, &retiredAt, &abandonedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -698,7 +698,7 @@ func (s *Store) RevokeAgent(ctx context.Context, org, cluster, actor, request st
 	if actual != org {
 		return ErrNotFound
 	}
-	if retiredAt != nil {
+	if retiredAt != nil || abandonedAt != nil {
 		return ErrConflict
 	}
 	if _, err = tx.Exec(ctx, "UPDATE agent_identities SET revoked_at=now() WHERE cluster_id=$1", cluster); err != nil {
@@ -744,7 +744,7 @@ func (s *Store) MaintenancePolicyCatalog(ctx context.Context, org, cluster strin
 	result := PolicyCatalogSnapshot{Items: []protocol.MaintenancePolicyCatalogEntry{}}
 	var data []byte
 	err := s.Pool.QueryRow(ctx, `SELECT maintenance_policy_catalog,maintenance_policy_catalog_observed_at,
- coalesce(registration_retired_at IS NULL AND maintenance_policy_catalog_observed_at>now()-interval '90 seconds',false)
+	coalesce(registration_retired_at IS NULL AND registration_abandoned_at IS NULL AND maintenance_policy_catalog_observed_at>now()-interval '90 seconds',false)
  FROM clusters WHERE organization_id=$1 AND id=$2`, org, cluster).Scan(&data, &result.ObservedAt, &result.Fresh)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return result, ErrNotFound
@@ -773,7 +773,7 @@ func (s *Store) ClusterWorkloadInventory(ctx context.Context, org, cluster strin
 	result := WorkloadInventorySnapshot{}
 	var data []byte
 	err := s.Pool.QueryRow(ctx, `SELECT workload_inventory,workload_inventory_observed_at,
- coalesce(registration_retired_at IS NULL AND workload_inventory_observed_at>now()-interval '90 seconds',false)
+	coalesce(registration_retired_at IS NULL AND registration_abandoned_at IS NULL AND workload_inventory_observed_at>now()-interval '90 seconds',false)
  FROM clusters WHERE organization_id=$1 AND id=$2`, org, cluster).Scan(&data, &result.ObservedAt, &result.Fresh)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return result, ErrNotFound

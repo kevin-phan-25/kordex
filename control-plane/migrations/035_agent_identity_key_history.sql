@@ -43,7 +43,7 @@ BEGIN
     EXECUTE format('SELECT EXISTS (SELECT 1 FROM %I.agent_identity_key_history WHERE key_id = $1)', TG_TABLE_SCHEMA)
       INTO key_was_used USING NEW.key_id;
     IF key_was_used THEN
-      RAISE EXCEPTION 'agent signing key has already been used';
+      RAISE EXCEPTION 'agent signing key has already been used' USING ERRCODE = '23505';
     END IF;
     RETURN NEW;
   END IF;
@@ -60,7 +60,7 @@ BEGIN
     EXECUTE format('SELECT EXISTS (SELECT 1 FROM %I.agent_identity_key_history WHERE key_id = $1)', TG_TABLE_SCHEMA)
       INTO key_was_used USING NEW.key_id;
     IF key_was_used THEN
-      RAISE EXCEPTION 'agent signing key has already been used';
+      RAISE EXCEPTION 'agent signing key has already been used' USING ERRCODE = '23505';
     END IF;
   ELSIF OLD.revoked_at IS NOT NULL AND NEW.revoked_at IS NULL THEN
     RAISE EXCEPTION 'revoked agent signing key cannot be reactivated';

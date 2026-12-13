@@ -296,6 +296,9 @@ VALUES ($1,$2,2,$3,$4,'Revoked','attacker',now(),'attacker','fabricated history'
 	}
 
 	// 11. Pending rotation can be rejected cleanly, allowing a fresh rotation afterward.
+	if err = db.RejectRecoveryOperatorKeyRotation(ctx, org.ID, cluster.ID, store.NewID(), "admin2", "oidc:admin2", store.NewID()); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("rejecting a nonexistent rotation should return ErrNotFound, got %v", err)
+	}
 	reqRej := store.NewID()
 	pop3Rej := signPoPForTest(t, org.ID, cluster.ID, protocol.KeyID(key2Pub), reqRej, 3, key3Pub, key3Priv)
 	rotReject, err := db.InitiateRecoveryOperatorKeyRotation(ctx, org.ID, cluster.ID, "admin1", "oidc:admin1", reqRej, key3Pub, pop3Rej, "test reject")
