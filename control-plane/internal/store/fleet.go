@@ -317,8 +317,8 @@ func (s *Store) IssueEnrollment(ctx context.Context, org, cluster, actor, reques
 	}
 	defer tx.Rollback(ctx)
 	var actual string
-	var retiredAt *time.Time
-	err = tx.QueryRow(ctx, "SELECT organization_id,registration_retired_at FROM clusters WHERE id=$1 FOR UPDATE", cluster).Scan(&actual, &retiredAt)
+	var retiredAt, abandonedAt *time.Time
+	err = tx.QueryRow(ctx, "SELECT organization_id,registration_retired_at,registration_abandoned_at FROM clusters WHERE id=$1 FOR UPDATE", cluster).Scan(&actual, &retiredAt, &abandonedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return v, ErrNotFound
 	}
@@ -328,7 +328,7 @@ func (s *Store) IssueEnrollment(ctx context.Context, org, cluster, actor, reques
 	if actual != org {
 		return v, ErrNotFound
 	}
-	if retiredAt != nil {
+	if retiredAt != nil || abandonedAt != nil {
 		return v, ErrConflict
 	}
 	var active bool
@@ -364,15 +364,15 @@ func (s *Store) EnrollAgent(ctx context.Context, e protocol.Enrollment, request 
 	defer tx.Rollback(ctx)
 	var org string
 	var uid *string
-	var retiredAt *time.Time
-	err = tx.QueryRow(ctx, "SELECT organization_id,cluster_uid,registration_retired_at FROM clusters WHERE id=$1 FOR UPDATE", e.ClusterID).Scan(&org, &uid, &retiredAt)
+	var retiredAt, abandonedAt *time.Time
+	err = tx.QueryRow(ctx, "SELECT organization_id,cluster_uid,registration_retired_at,registration_abandoned_at FROM clusters WHERE id=$1 FOR UPDATE", e.ClusterID).Scan(&org, &uid, &retiredAt, &abandonedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return result, ErrUnauthorized
 	}
 	if err != nil {
 		return result, err
 	}
-	if retiredAt != nil {
+	if retiredAt != nil || abandonedAt != nil {
 		return result, ErrUnauthorized
 	}
 	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('agent-registration:'||$1,0))`, e.ClusterID); err != nil {
@@ -418,6 +418,13 @@ func (s *Store) EnrollAgent(ctx context.Context, e protocol.Enrollment, request 
 	if reserved {
 		return result, ErrConflict
 	}
+	var reusedRevokedKey bool
+	if err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM agent_identities WHERE cluster_id=$1 AND key_id=$2 AND revoked_at IS NOT NULL)", e.ClusterID, result.KeyID).Scan(&reusedRevokedKey); err != nil {
+		return result, err
+	}
+	if reusedRevokedKey {
+		return result, ErrConflict
+	}
 	err = tx.QueryRow(ctx, `INSERT INTO agent_identities(cluster_id,registration_id,key_id,public_key,expires_at) VALUES ($1,$1,$2,$3,now()+interval '24 hours') ON CONFLICT(cluster_id) DO UPDATE SET registration_id=excluded.registration_id,key_id=excluded.key_id,public_key=excluded.public_key,expires_at=excluded.expires_at,revoked_at=NULL RETURNING expires_at`, e.ClusterID, result.KeyID, []byte(public)).Scan(&result.ExpiresAt)
 	if err != nil {
 		return result, classify(err)
@@ -438,7 +445,7 @@ func (s *Store) AgentIdentity(ctx context.Context, cluster string) (AgentKey, er
 	var public []byte
 	err := s.Pool.QueryRow(ctx, `SELECT a.cluster_id,a.registration_id,a.public_key,a.key_id,a.expires_at
 FROM agent_identities a JOIN clusters c ON c.id=a.cluster_id
-WHERE a.registration_id=$1 AND a.revoked_at IS NULL AND a.expires_at>now() AND c.registration_retired_at IS NULL`, cluster).Scan(&v.ClusterID, &v.RegistrationID, &public, &v.KeyID, &v.ExpiresAt)
+WHERE a.registration_id=$1 AND a.revoked_at IS NULL AND a.expires_at>now() AND c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL`, cluster).Scan(&v.ClusterID, &v.RegistrationID, &public, &v.KeyID, &v.ExpiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return v, ErrUnauthorized
 	}
