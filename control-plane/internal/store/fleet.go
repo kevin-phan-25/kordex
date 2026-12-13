@@ -27,24 +27,25 @@ type Fleet struct {
 	CreatedAt      time.Time `json:"createdAt"`
 }
 type Cluster struct {
-	ID                      string                          `json:"id"`
-	OrganizationID          string                          `json:"organizationId"`
-	FleetID                 string                          `json:"fleetId"`
-	SiteID                  string                          `json:"siteId"`
-	Name                    string                          `json:"name"`
-	Provider                string                          `json:"provider"`
-	ProviderMetadata        *ProviderMetadata               `json:"providerMetadata,omitempty"`
-	ClusterUID              *string                         `json:"clusterUid"`
-	KubernetesVersion       string                          `json:"kubernetesVersion"`
-	Compatibility           *lifecycle.ClusterCompatibility `json:"compatibility,omitempty"`
-	Capabilities            *protocol.ClusterCapabilities   `json:"capabilities,omitempty"`
-	SnapshotVersion         int64                           `json:"snapshotVersion"`
-	ObservedAt              *time.Time                      `json:"observedAt"`
-	LastHeartbeatAt         *time.Time                      `json:"lastHeartbeatAt"`
-	RegistrationRetiredAt   *time.Time                      `json:"registrationRetiredAt,omitempty"`
-	RegistrationAbandonedAt *time.Time                      `json:"registrationAbandonedAt,omitempty"`
-	CreatedAt               time.Time                       `json:"createdAt"`
-	Connected               bool                            `json:"connected"`
+	ID                         string                          `json:"id"`
+	OrganizationID             string                          `json:"organizationId"`
+	FleetID                    string                          `json:"fleetId"`
+	SiteID                     string                          `json:"siteId"`
+	Name                       string                          `json:"name"`
+	Provider                   string                          `json:"provider"`
+	ProviderMetadata           *ProviderMetadata               `json:"providerMetadata,omitempty"`
+	ClusterUID                 *string                         `json:"clusterUid"`
+	KubernetesVersion          string                          `json:"kubernetesVersion"`
+	Compatibility              *lifecycle.ClusterCompatibility `json:"compatibility,omitempty"`
+	Capabilities               *protocol.ClusterCapabilities   `json:"capabilities,omitempty"`
+	SnapshotVersion            int64                           `json:"snapshotVersion"`
+	ObservedAt                 *time.Time                      `json:"observedAt"`
+	LastHeartbeatAt            *time.Time                      `json:"lastHeartbeatAt"`
+	RegistrationRetiredAt      *time.Time                      `json:"registrationRetiredAt,omitempty"`
+	RegistrationAbandonedAt    *time.Time                      `json:"registrationAbandonedAt,omitempty"`
+	RegistrationLifecycleState string                          `json:"registrationLifecycleState,omitempty"`
+	CreatedAt                  time.Time                       `json:"createdAt"`
+	Connected                  bool                            `json:"connected"`
 }
 type ProviderMetadata struct {
 	GCPProjectID string `json:"gcpProjectId"`
@@ -249,7 +250,16 @@ func validProviderMetadata(provider string, metadata *ProviderMetadata) bool {
 	return true
 }
 func (s *Store) ListClusters(ctx context.Context, org string, limit, offset int) ([]Cluster, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT c.id,c.organization_id,c.fleet_id,c.site_id,c.name,c.provider,c.provider_metadata,c.cluster_uid,c.kubernetes_version,coalesce(c.cluster_capabilities,'null'::jsonb),c.snapshot_version,c.observed_at,c.last_heartbeat_at,c.registration_retired_at,c.registration_abandoned_at,c.created_at,
+	rows, err := s.Pool.Query(ctx, `SELECT c.id,c.organization_id,c.fleet_id,c.site_id,c.name,c.provider,c.provider_metadata,c.cluster_uid,c.kubernetes_version,coalesce(c.cluster_capabilities,'null'::jsonb),c.snapshot_version,c.observed_at,c.last_heartbeat_at,c.registration_retired_at,c.registration_abandoned_at,
+ CASE
+   WHEN c.registration_retired_at IS NOT NULL THEN 'Retired'
+   WHEN c.registration_abandoned_at IS NOT NULL THEN 'Abandoned'
+   WHEN EXISTS(SELECT 1 FROM registration_recoveries rr WHERE rr.cluster_id=c.id AND rr.state IN ('PendingApproval','Authorized')) THEN 'Recovering'
+   WHEN a.cluster_id IS NOT NULL AND a.revoked_at IS NULL THEN 'Active'
+   WHEN a.cluster_id IS NOT NULL AND a.revoked_at IS NOT NULL THEN 'Revoked'
+   ELSE 'NeverEnrolled'
+ END,
+ c.created_at,
  coalesce(c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL AND c.last_heartbeat_at > now()-interval '90 seconds' AND a.revoked_at IS NULL AND a.expires_at > now(),false)
  ,inventory.node_count,inventory.distribution_hints,inventory.os_image_count,inventory.architecture_count
  FROM clusters c LEFT JOIN agent_identities a ON a.cluster_id=c.id
@@ -273,7 +283,7 @@ func (s *Store) ListClusters(ctx context.Context, org string, limit, offset int)
 		var providerMetadata []byte
 		var nodeCount, osImageCount, architectureCount int64
 		var distributionHintsJSON []byte
-		if err = rows.Scan(&v.ID, &v.OrganizationID, &v.FleetID, &v.SiteID, &v.Name, &v.Provider, &providerMetadata, &v.ClusterUID, &v.KubernetesVersion, &capabilities, &v.SnapshotVersion, &v.ObservedAt, &v.LastHeartbeatAt, &v.RegistrationRetiredAt, &v.RegistrationAbandonedAt, &v.CreatedAt, &v.Connected, &nodeCount, &distributionHintsJSON, &osImageCount, &architectureCount); err != nil {
+		if err = rows.Scan(&v.ID, &v.OrganizationID, &v.FleetID, &v.SiteID, &v.Name, &v.Provider, &providerMetadata, &v.ClusterUID, &v.KubernetesVersion, &capabilities, &v.SnapshotVersion, &v.ObservedAt, &v.LastHeartbeatAt, &v.RegistrationRetiredAt, &v.RegistrationAbandonedAt, &v.RegistrationLifecycleState, &v.CreatedAt, &v.Connected, &nodeCount, &distributionHintsJSON, &osImageCount, &architectureCount); err != nil {
 			return nil, err
 		}
 		var metadata ProviderMetadata
