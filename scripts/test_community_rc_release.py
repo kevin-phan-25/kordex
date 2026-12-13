@@ -516,6 +516,7 @@ class CommunityReleaseContractTests(unittest.TestCase):
             self.assertTrue((output / "docs/installer-preflight.md").is_file())
             self.assertEqual(manifest["tools"]["safeDiagnostics"]["sourceRevision"], release.SOURCE_COMMIT)
             self.assertEqual(manifest["tools"]["installerPreflight"]["sourceRevision"], release.SOURCE_COMMIT)
+            self.assertIn("tools/kordex_safe_diag.py", manifest["tools"]["installerPreflight"]["support"])
             for tool_name in ("safeDiagnostics", "installerPreflight"):
                 tool = manifest["tools"][tool_name]
                 self.assertEqual(

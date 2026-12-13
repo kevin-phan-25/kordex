@@ -43,10 +43,37 @@ EXIT_FAIL = 1
 EXIT_USAGE = 2
 
 DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
+MAX_OIDC_DISCOVERY_BYTES = 1024 * 1024
 IMAGE_REF_RE = re.compile(
     r"(?P<registry>[a-zA-Z0-9.-]+(?::\d+)?)/(?P<repo>[a-zA-Z0-9._/-]+)(?::(?P<tag>[a-zA-Z0-9._-]+))?(?:@(?P<digest>sha256:[0-9a-f]{64}))?"
 )
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Allow path redirects only; preflight probes must not leave their endpoint origin."""
+
+    @staticmethod
+    def _origin(url: str) -> Tuple[str, str, int]:
+        parsed = urllib.parse.urlsplit(url)
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").lower()
+        port = parsed.port or (443 if scheme == "https" else 80)
+        return scheme, host, port
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old_scheme, old_host, old_port = self._origin(req.full_url)
+        new_scheme, new_host, new_port = self._origin(newurl)
+        if (not old_host or old_scheme != new_scheme or old_host != new_host or old_port != new_port):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _safe_urlopen(url: str, *, timeout: float, context: Optional[ssl.SSLContext] = None):
+    handlers: List[Any] = [_SameOriginRedirectHandler()]
+    if context is not None:
+        handlers.append(urllib.request.HTTPSHandler(context=context))
+    return urllib.request.build_opener(*handlers).open(url, timeout=timeout)
 
 def redact_text(value: str, extra_canaries: Sequence[str] = ()) -> str:
     """Use the shared diagnostic sanitizer for all preflight result text."""
@@ -207,6 +234,7 @@ def _load_package_manifest(package_dir: Path) -> Tuple[Optional[Dict[str, Any]],
             return None, manifest_path, "official release manifest contains an invalid component"
         images.append({
             "name": row.get("component") or row.get("image") or "unknown",
+            "image": row.get("image") or "",
             "digest": row.get("digest") or "",
             "ociPath": row.get("ociPath") or row.get("candidateArchive") or "",
             "archiveSha256": row.get("candidateArchiveSha256") or "",
@@ -221,6 +249,11 @@ def _load_package_manifest(package_dir: Path) -> Tuple[Optional[Dict[str, Any]],
     architecture = raw.get("architecture")
     if not isinstance(architecture, str) or not architecture.strip():
         return None, manifest_path, "official release manifest lacks architecture"
+    kustomize_package = installers.get("kustomize")
+    hub_kustomize_package = installers.get("hubKustomize")
+    if (not isinstance(kustomize_package, str) or not kustomize_package.strip()
+            or not isinstance(hub_kustomize_package, str) or not hub_kustomize_package.strip()):
+        return None, manifest_path, "official release manifest lacks a Kustomize or Hub Kustomize installer archive"
     normalized = dict(raw)
     normalized["sourceIdentity"] = raw.get("sourceRevision")
     normalized["architectures"] = [architecture]
@@ -228,8 +261,8 @@ def _load_package_manifest(package_dir: Path) -> Tuple[Optional[Dict[str, Any]],
     normalized["requiredSqlFiles"] = ["tools/postgres-runtime-grants.sql"]
     normalized["requiredBootstrapHelpers"] = ["tools/seed_agent_identity_secret.py"]
     normalized["helmCharts"] = installer_charts
-    normalized["kustomizePackage"] = installers.get("kustomize")
-    normalized["hubKustomizePackage"] = installers.get("hubKustomize")
+    normalized["kustomizePackage"] = kustomize_package
+    normalized["hubKustomizePackage"] = hub_kustomize_package
     return normalized, manifest_path, None
 
 
@@ -507,7 +540,7 @@ def check_artifact_integrity(package_dir: Path, target_arch: str) -> List[CheckR
             bad_checksums.append("checksum manifest contains no file entries")
 
         package_files: set[str] = set()
-        for path in package_dir.rglob("*"):
+        for path in package_root.rglob("*"):
             if path.is_symlink():
                 bad_checksums.append("package contains a symlinked file or directory")
                 continue
@@ -1075,7 +1108,7 @@ def check_registry_and_overlay_pins(
                             stale_ip_hits.append((str(path), ip_str))
                 # Check ordinary Kubernetes image fields. Kustomize image
                 # remaps are paired separately because digest is a sibling key.
-                if "image:" not in line:
+                if not re.search(r"(?i)(?:^|[\s,{])['\"]?image['\"]?\s*:", line):
                     continue
                 for m in IMAGE_REF_RE.finditer(line):
                     repo = m.group("repo")
@@ -1089,6 +1122,14 @@ def check_registry_and_overlay_pins(
                                 digest_mismatches.append((str(path), img_name, want_digest, digest))
             if path.name in ("kustomization.yaml", "kustomization.yml"):
                 for repo, digest in _kustomize_image_entries(text):
+                    if expected_registry:
+                        for ip_str in IPV4_RE.findall(repo):
+                            try:
+                                ip_obj = ipaddress.ip_address(ip_str)
+                            except ValueError:
+                                continue
+                            if ip_str != expected_host and not ip_obj.is_loopback:
+                                stale_ip_hits.append((str(path), ip_str))
                     for img_name, (want_digest, expected_image) in expected_digests.items():
                         if _image_matches_component(repo, img_name, expected_image):
                             seen_image_pins.add(img_name)
@@ -1786,8 +1827,9 @@ def run_live_checks(
                 v2_url = f"{parsed_registry.scheme}://{registry_authority}:{registry_port}/v2/"
                 req = urllib.request.Request(v2_url, method="GET")
                 try:
-                    with urllib.request.urlopen(
-                        req, timeout=timeout_sec,
+                    with _safe_urlopen(
+                        req.full_url,
+                        timeout=timeout_sec,
                         context=ssl_ctx if parsed_registry.scheme == "https" else None,
                     ) as resp:
                         results.append(CheckResult(
@@ -1855,12 +1897,16 @@ def run_live_checks(
             ))
             disc_url = issuer_root + "/.well-known/openid-configuration"
             try:
-                with urllib.request.urlopen(
-                    disc_url, timeout=timeout_sec,
+                with _safe_urlopen(
+                    disc_url,
+                    timeout=timeout_sec,
                     context=ssl_ctx if parsed_issuer.scheme == "https" else None,
                 ) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                    if data.get("issuer") and data.get("jwks_uri"):
+                    raw = resp.read(MAX_OIDC_DISCOVERY_BYTES + 1)
+                    if len(raw) > MAX_OIDC_DISCOVERY_BYTES:
+                        raise ValueError("OIDC discovery response exceeds 1 MiB limit")
+                    data = json.loads(raw.decode("utf-8"))
+                    if isinstance(data, dict) and data.get("issuer") and data.get("jwks_uri"):
                         results.append(CheckResult(
                             check_id="live.oidc.discovery", domain="network", status="PASS",
                             summary="OIDC discovery document verified",

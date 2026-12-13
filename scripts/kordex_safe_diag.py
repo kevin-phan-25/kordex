@@ -84,7 +84,6 @@ DECODED_SECRET_MARKERS = (
     "authorization",
     "signing_key",
     "api_key",
-    "private key",
 )
 
 SENSITIVE_KEY_NAME_RE = re.compile(
@@ -462,7 +461,7 @@ def inspect_k8s_object(
         status = obj.get("status") if isinstance(obj.get("status"), dict) else {}
         node_info = status.get("nodeInfo") if isinstance(status.get("nodeInfo"), dict) else {}
         summary["status"] = {
-            "conditions": _safe_conditions(status.get("conditions")),
+            "conditions": _safe_conditions(status.get("conditions"), extra_secrets=extra_secrets),
             "nodeInfo": {
                 "kubeletVersion": _safe_str(node_info.get("kubeletVersion"), extra_secrets=extra_secrets),
                 "osImage": _safe_str(node_info.get("osImage"), extra_secrets=extra_secrets),
@@ -505,7 +504,10 @@ def secure_temp_dir(prefix: str = "kordex-safe-") -> Iterator[Path]:
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", prefix) or ".." in prefix:
         raise ValueError("temporary directory prefix must be a simple name")
     path = Path(tempfile.mkdtemp(prefix=prefix))
-    os.chmod(path, 0o700, follow_symlinks=False)
+    info = os.lstat(path)
+    if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700:
+        shutil.rmtree(path, ignore_errors=True)
+        raise RuntimeError("temporary directory is not a mode-0700 directory")
     try:
         yield path
     finally:

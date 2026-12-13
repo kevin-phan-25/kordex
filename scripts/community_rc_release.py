@@ -682,7 +682,7 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
                 "path": "tools/kordex-install-preflight",
                 "sourceRevision": source_commit,
                 "sha256": files["tools/kordex-install-preflight"],
-                "support": ["tools/kordex_install_preflight.py"],
+                "support": ["tools/kordex_install_preflight.py", "tools/kordex_safe_diag.py"],
                 "documentation": "docs/installer-preflight.md",
             }
         },

@@ -12,11 +12,13 @@ import hashlib
 import http.server
 import io
 import json
+import os
 import socket
 import subprocess
 import tempfile
 import threading
 import tarfile
+import urllib.request
 import unittest
 from pathlib import Path
 
@@ -403,7 +405,8 @@ class TestKordexInstallPreflight(unittest.TestCase):
                 "components": [{"component": "kordex-agent", "image": "registry.internal/kordex-agent",
                                 "digest": DIGEST_B, "helmChart": "charts/kordex-agent.tgz"}],
                 "installers": {"helmCharts": ["charts/kordex-agent.tgz"],
-                               "kustomize": "installers/kustomize.tar.gz"},
+                               "kustomize": "installers/kustomize.tar.gz",
+                               "hubKustomize": "installers/kustomize-hub.tar.gz"},
             }), encoding="utf-8")
             overlay = root / "overlay"
             overlay.mkdir()
@@ -414,6 +417,81 @@ class TestKordexInstallPreflight(unittest.TestCase):
             mismatch = [r for r in results if r.check_id == "registry.image_digest_pin"]
             self.assertEqual(len(mismatch), 1)
             self.assertEqual(mismatch[0].status, "ERROR")
+
+    def test_relative_package_directory_is_validated_without_crashing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = _create_valid_fixture(Path(td))
+            previous = Path.cwd()
+            try:
+                os.chdir(Path(td))
+                results = preflight.check_artifact_integrity(Path("pkg"), "linux/amd64")
+            finally:
+                os.chdir(previous)
+            self.assertFalse(any(r.status == "ERROR" for r in results),
+                             "\n".join(f"{r.check_id}: {r.summary}" for r in results if r.status == "ERROR"))
+
+    def test_stale_ip_in_kustomize_new_name_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = _create_valid_fixture(Path(td))
+            overlay_file = fx["overlay"] / "kustomization.yaml"
+            overlay_file.write_text(
+                """apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+images:
+  - name: kordex/kordex-agent
+    newName: 10.82.0.2:5000/kordex-agent
+    digest: sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+""",
+                encoding="utf-8",
+            )
+            results = preflight.check_registry_and_overlay_pins(
+                fx["pkg"], fx["overlay"], "registry.internal:5000"
+            )
+            stale = next(r for r in results if r.check_id == "registry.stale_ip")
+            self.assertEqual(stale.status, "ERROR")
+            self.assertIn("10.82.0.2", stale.actual)
+
+    def test_json_image_fields_are_checked_for_digest_pins(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = _create_valid_fixture(Path(td))
+            (fx["overlay"] / "deployment.json").write_text(
+                json.dumps({"kind": "Pod", "spec": {"containers": [{
+                    "name": "agent", "image": f"registry.internal/kordex-agent@{DIGEST_WRONG}"
+                }]}}),
+                encoding="utf-8",
+            )
+            results = preflight.check_registry_and_overlay_pins(
+                fx["pkg"], fx["overlay"], "registry.internal:5000"
+            )
+            pins = next(r for r in results if r.check_id == "registry.image_digest_pin")
+            self.assertEqual(pins.status, "ERROR")
+
+    def test_official_manifest_requires_both_supported_kustomize_archives(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            package = Path(td) / "package"
+            package.mkdir()
+            manifest_path = package / "release-manifest.json"
+            manifest_path.write_text(json.dumps({
+                "sourceRevision": "commit",
+                "architecture": "linux/amd64",
+                "components": [{"component": "kordex-agent", "image": "registry.internal/kordex-agent",
+                                "digest": DIGEST_B, "helmChart": "charts/kordex-agent.tgz"}],
+                "installers": {"helmCharts": ["charts/kordex-agent.tgz"],
+                               "kustomize": "installers/kustomize.tar.gz"},
+            }), encoding="utf-8")
+            manifest, _, error = preflight._load_package_manifest(package)
+            self.assertIsNone(manifest)
+            self.assertIn("Hub Kustomize", error or "")
+
+    def test_same_origin_redirect_policy_rejects_origin_change_and_downgrade(self) -> None:
+        handler = preflight._SameOriginRedirectHandler()
+        request = urllib.request.Request("https://registry.internal/v2/")
+        self.assertIsNone(handler.redirect_request(
+            request, None, 302, "Found", {}, "http://registry.internal/v2/"
+        ))
+        self.assertIsNone(handler.redirect_request(
+            request, None, 302, "Found", {}, "https://other.internal/v2/"
+        ))
 
     def test_manifest_package_paths_reject_traversal_and_symlink_escape(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -627,7 +705,8 @@ spec:
                 "sourceRevision": "commit", "architecture": "linux/amd64",
                 "components": [{"component": "agent", "image": "registry.invalid/agent",
                                  "digest": DIGEST_A, "helmChart": "charts/bad.tgz"}],
-                "installers": {"helmCharts": ["charts/bad.tgz"], "kustomize": "../escape.tar.gz"},
+                "installers": {"helmCharts": ["charts/bad.tgz"], "kustomize": "../escape.tar.gz",
+                               "hubKustomize": "../escape-hub.tar.gz"},
             }), encoding="utf-8")
             results = preflight.check_artifact_integrity(package, "linux/amd64")
             self.assertIn("artifact.helm.archive_structure", [r.check_id for r in results])
@@ -883,6 +962,38 @@ spec:
             self.assertEqual(payload["verdict"], "PASS")
             ids = {c["check_id"] for c in payload["checks"]}
             self.assertTrue({"live.registry.dns", "live.registry.http", "live.oidc.discovery", "live.postgres.tcp"} <= ids)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_live_oidc_discovery_response_is_size_bounded(self) -> None:
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                body = b"{" + (b"x" * (preflight.MAX_OIDC_DISCOVERY_BYTES + 8)) + b"}"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            results = preflight.run_live_checks(
+                registry_url=None,
+                ca_bundle=None,
+                oidc_issuer=f"http://127.0.0.1:{port}/realms/kordex",
+                postgres_endpoint=None,
+                timeout_sec=2,
+            )
+            discovery = next(r for r in results if r.check_id == "live.oidc.discovery")
+            self.assertEqual(discovery.status, "ERROR")
+            self.assertIn("1 MiB limit", discovery.actual)
         finally:
             server.shutdown()
             server.server_close()

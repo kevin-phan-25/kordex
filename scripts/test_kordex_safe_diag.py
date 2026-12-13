@@ -143,6 +143,17 @@ class KordexSafeDiagTests(unittest.TestCase):
         self.assertNotIn("CANARY_CRD_SECRET_9900", json.dumps(crd_out))
         self.assertNotIn("spec", crd_out)
 
+    def test_node_condition_uses_extra_secret_canaries(self) -> None:
+        canary = "NODE_CONDITION_SECRET_CANARY_12345"
+        node = {
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": {"name": "worker-1"},
+            "status": {"conditions": [{"type": canary, "status": "True", "reason": canary}]},
+        }
+        summary = inspect_k8s_object(node, extra_secrets=[canary])
+        self.assertNotIn(canary, json.dumps(summary))
+
     def test_configmap_and_event_inspection_omit_arbitrary_values(self) -> None:
         canary_config = "SYNTHETIC_CONFIG_SECRET_28df1b"
         configmap = {
