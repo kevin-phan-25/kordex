@@ -27,20 +27,20 @@ type Fleet struct {
 	CreatedAt      time.Time `json:"createdAt"`
 }
 type Cluster struct {
-	ID                      string                          `json:"id"`
-	OrganizationID          string                          `json:"organizationId"`
-	FleetID                 string                          `json:"fleetId"`
-	SiteID                  string                          `json:"siteId"`
-	Name                    string                          `json:"name"`
-	Provider                string                          `json:"provider"`
-	ProviderMetadata        *ProviderMetadata               `json:"providerMetadata,omitempty"`
-	ClusterUID              *string                         `json:"clusterUid"`
-	KubernetesVersion       string                          `json:"kubernetesVersion"`
-	Compatibility           *lifecycle.ClusterCompatibility `json:"compatibility,omitempty"`
-	Capabilities            *protocol.ClusterCapabilities   `json:"capabilities,omitempty"`
-	SnapshotVersion         int64                           `json:"snapshotVersion"`
-	ObservedAt              *time.Time                      `json:"observedAt"`
-	LastHeartbeatAt         *time.Time                      `json:"lastHeartbeatAt"`
+	ID                         string                          `json:"id"`
+	OrganizationID             string                          `json:"organizationId"`
+	FleetID                    string                          `json:"fleetId"`
+	SiteID                     string                          `json:"siteId"`
+	Name                       string                          `json:"name"`
+	Provider                   string                          `json:"provider"`
+	ProviderMetadata           *ProviderMetadata               `json:"providerMetadata,omitempty"`
+	ClusterUID                 *string                         `json:"clusterUid"`
+	KubernetesVersion          string                          `json:"kubernetesVersion"`
+	Compatibility              *lifecycle.ClusterCompatibility `json:"compatibility,omitempty"`
+	Capabilities               *protocol.ClusterCapabilities   `json:"capabilities,omitempty"`
+	SnapshotVersion            int64                           `json:"snapshotVersion"`
+	ObservedAt                 *time.Time                      `json:"observedAt"`
+	LastHeartbeatAt            *time.Time                      `json:"lastHeartbeatAt"`
 	RegistrationRetiredAt      *time.Time                      `json:"registrationRetiredAt,omitempty"`
 	RegistrationAbandonedAt    *time.Time                      `json:"registrationAbandonedAt,omitempty"`
 	RegistrationLifecycleState string                          `json:"registrationLifecycleState,omitempty"`
