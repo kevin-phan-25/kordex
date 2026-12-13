@@ -37,7 +37,12 @@ for path, item in spec['paths'].items():
             phase = next(parameter for parameter in operation['parameters'] if parameter['name'] == 'phase')
             assert phase['required'] is True
             assert set(phase['schema']['enum']) == {'Blocked', 'RecoveryRequired', 'Failed'}
-assert len(identifiers) == 80
+assert len(identifiers) == 86
+cancel_tokens = spec['paths']['/v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens/cancel']
+assert cancel_tokens['post']['x-kordex-role'] == 'operator'
+abandon = spec['paths']['/v1/organizations/{organizationID}/clusters/{clusterID}/abandon']
+assert abandon['post']['x-kordex-role'] == 'administrator'
+assert spec['components']['schemas']['Cluster']['properties']['registrationAbandonedAt']['nullable'] is True
 retirement = spec['paths']['/v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements']
 assert retirement['post']['x-kordex-role'] == 'administrator'
 assert retirement['post']['requestBody']['content']['application/json']['schema']['$ref'] == '#/components/schemas/RegistrationRetirementRequest'
@@ -50,6 +55,17 @@ assert spec['components']['schemas']['Cluster']['properties']['registrationRetir
 assert spec['components']['schemas']['Cluster']['properties']['registrationRetiredAt']['format'] == 'date-time'
 assert spec['components']['schemas']['Cluster']['properties']['registrationRetiredAt']['nullable'] is True
 assert spec['components']['schemas']['RegistrationRetirement']['properties']['state']['enum'] == ['PendingApproval', 'Retired', 'Rejected']
+recovery_keys = '/v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-keys'
+recovery_rotations = '/v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-key-rotations'
+rotation_item = recovery_rotations + '/{rotationID}'
+assert spec['paths'][recovery_keys]['get']['x-kordex-role'] == 'viewer'
+assert spec['paths'][recovery_keys]['get']['responses']['200']['content']['application/json']['schema']['properties']['items']['items']['$ref'] == '#/components/schemas/RecoveryOperatorKeyRecord'
+assert spec['paths'][recovery_rotations]['post']['x-kordex-role'] == 'administrator'
+assert spec['paths'][recovery_rotations]['post']['requestBody']['content']['application/json']['schema']['required'] == ['publicKeyPem', 'proofOfPossessionSignature', 'reason']
+assert spec['paths'][rotation_item + '/approve']['post']['x-kordex-role'] == 'administrator'
+assert spec['paths'][rotation_item + '/approve']['post']['responses']['200']['content']['application/json']['schema']['$ref'] == '#/components/schemas/RecoveryOperatorKeyRotation'
+assert spec['paths'][rotation_item + '/reject']['post']['x-kordex-role'] == 'administrator'
+assert spec['paths'][rotation_item + '/reject']['post']['responses']['200']['content']['application/json']['schema']['type'] == 'object'
 operation_schema = spec['components']['schemas']['NodeOperation']
 assert operation_schema['properties']['evidence']['$ref'] == '#/components/schemas/OperationEvidence'
 status_schema = operation_schema['properties']['status']

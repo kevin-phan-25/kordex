@@ -47,6 +47,12 @@ func TestRegistrationRecoveryRequiresIndependentApprovalAndCommitsFencingGenerat
 	if !runtimeRoleExists {
 		t.Fatal("restricted runtime role fixture was not provisioned before migrations")
 	}
+	var clusterDelete, clusterTruncate bool
+	if err = db.Pool.QueryRow(ctx, `SELECT
+has_table_privilege('kordex_runtime','clusters','DELETE'),
+has_table_privilege('kordex_runtime','clusters','TRUNCATE')`).Scan(&clusterDelete, &clusterTruncate); err != nil || clusterDelete || clusterTruncate {
+		t.Fatalf("runtime role can delete immutable registration history: DELETE=%t TRUNCATE=%t err=%v", clusterDelete, clusterTruncate, err)
+	}
 	var evidenceRead, evidenceInsert, evidenceConsumed, evidenceSupersede, evidenceRewrite, evidenceDelete bool
 	var recoveryWrite, recoveryReceiptWrite, recoveryDelete, identityBindingWrite, identityDelete bool
 	if err = db.Pool.QueryRow(ctx, `SELECT
@@ -133,6 +139,15 @@ has_column_privilege('kordex_runtime','agent_identities','registration_id','UPDA
 	if err != nil {
 		t.Fatal(err)
 	}
+	previouslyUsedEvidence := evidence
+	previouslyUsedEvidence.NewClusterID = store.NewID()
+	previouslyUsedEvidence, err = protocol.SignRegistrationRecoveryNewIdentity(previouslyUsedEvidence, private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.RecordRegistrationRecoveryEvidence(ctx, previouslyUsedEvidence); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("recovery evidence reused a previously active agent identity key: %v", err)
+	}
 	wrongUID := evidence
 	wrongUID.ClusterUID = "different-kubernetes-cluster-uid"
 	wrongUID, err = protocol.SignRegistrationRecoveryNewIdentity(wrongUID, replacementPrivate)
@@ -181,6 +196,59 @@ has_column_privilege('kordex_runtime','agent_identities','registration_id','UPDA
 	if err = db.Pool.QueryRow(ctx, `SELECT id::text FROM registration_recovery_evidence WHERE cluster_id=$1 AND consumed_at IS NULL AND superseded_at IS NULL`, cluster.ID).Scan(&staleEvidenceID); err != nil {
 		t.Fatal(err)
 	}
+	// Use an isolated second cluster to simulate the race where a candidate key
+	// is recorded, then independently appears in immutable history before the
+	// second-person approval. Keep this probe separate from the stale-proof
+	// refresh scenario below because cancellation consumes its evidence.
+	raceCluster, err := db.CreateCluster(ctx, store.Cluster{OrganizationID: org.ID, FleetID: fleet.ID, SiteID: site.ID, Name: "recovery-key-race", Provider: "self-managed"}, "test", store.NewID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	raceOldPublic, raceOldPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raceToken, err := db.IssueEnrollment(ctx, org.ID, raceCluster.ID, "test", store.NewID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	raceEnrollment := protocol.Enrollment{ClusterID: raceCluster.ID, ClusterUID: "recovery-key-race-uid", Token: raceToken.Token, PublicKey: protocol.EncodeKey(raceOldPublic)}
+	raceEnrollment.Proof = protocol.Proof(raceOldPrivate, protocol.EnrollmentMessage(raceEnrollment))
+	if _, err = db.EnrollAgent(ctx, raceEnrollment, store.NewID()); err != nil {
+		t.Fatal(err)
+	}
+	_, raceCandidatePrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raceEvidence := protocol.RegistrationRecoveryEvidence{OldClusterID: raceCluster.ID, NewClusterID: store.NewID(), ManagedClusterID: raceCluster.ID, ClusterUID: "recovery-key-race-uid", LeaseResourceVersion: "resource-version-1", FencingGeneration: 0, OperationDigest: operationDigest, ObservedAt: time.Now().UTC()}
+	raceEvidence, err = protocol.SignRegistrationRecoveryNewIdentity(raceEvidence, raceCandidatePrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.RecordRegistrationRecoveryEvidence(ctx, raceEvidence); err != nil {
+		t.Fatalf("record recovery-key race evidence: %v", err)
+	}
+	raceCandidatePublic, err := protocol.DecodeKey(raceEvidence.NewIdentityPublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Pool.Exec(ctx, `INSERT INTO agent_identity_key_history
+(key_id,cluster_id,registration_id,public_key,state,revoked_at,revocation_reason)
+VALUES($1,$2,$3,$4,'Revoked',now(),'recovery approval race fixture')`, raceEvidence.NewIdentityKeyID, raceCluster.ID, raceEvidence.NewClusterID, []byte(raceCandidatePublic)); err != nil {
+		t.Fatal(err)
+	}
+	raceRecovery, err := db.InitiateRegistrationRecovery(ctx, org.ID, raceCluster.ID, "oidc:reused-key-initiator", protocol.RecoveryModeIndependent, store.NewID())
+	if err != nil {
+		t.Fatalf("could not prepare reused-key approval regression: %v", err)
+	}
+	if _, _, err = db.ApproveRegistrationRecovery(ctx, org.ID, raceCluster.ID, raceRecovery.ID, "oidc:reused-key-approver", store.NewID(), private); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("approval issued authorization for a key added to used-key history: %v", err)
+	}
+	var raceState string
+	if err = db.Pool.QueryRow(ctx, `SELECT state FROM registration_recoveries WHERE id=$1`, raceRecovery.ID).Scan(&raceState); err != nil || raceState != "PendingApproval" {
+		t.Fatalf("reused-key approval changed recovery state: state=%s err=%v", raceState, err)
+	}
 	// Reproduce the RC13 failure: the first immutable proof ages beyond the
 	// five-minute authorization window, and a retry with the same Lease and
 	// operation snapshot must replace it without rewriting signed evidence.
@@ -189,13 +257,31 @@ has_column_privilege('kordex_runtime','agent_identities','registration_id','UPDA
 	if _, err = db.InitiateRegistrationRecovery(ctx, org.ID, cluster.ID, "oidc:stale-evidence-probe", protocol.RecoveryModeIndependent, store.NewID()); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("expired registration evidence was not rejected before refresh: %v", err)
 	}
+	_, replacementPrivate, err = ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
 	evidence.ObservedAt = recoveryNow
 	evidence, err = protocol.SignRegistrationRecoveryNewIdentity(evidence, replacementPrivate)
 	if err != nil {
 		t.Fatal(err)
 	}
+	var replacementWasUsed, recoveryStillInFlight bool
+	if err = db.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM agent_identity_key_history WHERE key_id=$1)`, evidence.NewIdentityKeyID).Scan(&replacementWasUsed); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM registration_recoveries WHERE cluster_id=$1 AND state IN ('PendingApproval','Authorized'))`, cluster.ID).Scan(&recoveryStillInFlight); err != nil {
+		t.Fatal(err)
+	}
+	if replacementWasUsed || recoveryStillInFlight {
+		t.Fatalf("fresh evidence retry preconditions invalid: replacementKeyUsed=%t recoveryInFlight=%t", replacementWasUsed, recoveryStillInFlight)
+	}
 	if err = db.RecordRegistrationRecoveryEvidence(ctx, evidence); err != nil {
 		t.Fatalf("fresh signed evidence for unchanged recovery snapshot was rejected: %v", err)
+	}
+	var staleWasSuperseded bool
+	if err = db.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM registration_recovery_evidence WHERE id=$1 AND superseded_at IS NOT NULL)`, staleEvidenceID).Scan(&staleWasSuperseded); err != nil || !staleWasSuperseded {
+		t.Fatalf("stale signed evidence was not marked superseded: superseded=%t err=%v", staleWasSuperseded, err)
 	}
 	var evidenceTotal, activeEvidence, supersededEvidence int
 	if err = db.Pool.QueryRow(ctx, `SELECT count(*),count(*) FILTER (WHERE superseded_at IS NULL AND consumed_at IS NULL),count(*) FILTER (WHERE superseded_at IS NOT NULL) FROM registration_recovery_evidence WHERE cluster_id=$1`, cluster.ID).Scan(&evidenceTotal, &activeEvidence, &supersededEvidence); err != nil || evidenceTotal != 2 || activeEvidence != 1 || supersededEvidence != 1 {
@@ -345,10 +431,80 @@ has_column_privilege('kordex_runtime','agent_identities','registration_id','UPDA
 	if generation != 1 || state != "Applied" {
 		t.Fatalf("recovery completion left generation=%d state=%q", generation, state)
 	}
+	var recordedKeyID, recordedDigest string
+	var recordedGeneration int64
+	var recordedAt time.Time
+	if err = db.Pool.QueryRow(ctx, `SELECT operator_key_id,operator_key_generation,receipt_sha256,recorded_at
+FROM cluster_recovery_receipt_records WHERE recovery_id=$1`, recoveryID).Scan(&recordedKeyID, &recordedGeneration, &recordedDigest, &recordedAt); err != nil {
+		t.Fatalf("successful recovery did not atomically record its trusted transfer receipt: %v", err)
+	}
+	if recordedKeyID != protocol.KeyID(recoveryOperatorPublic) || recordedGeneration != 1 || recordedDigest == "" || recordedAt.IsZero() {
+		t.Fatalf("trusted receipt record has unexpected identity: key=%q generation=%d digest=%q recordedAt=%s", recordedKeyID, recordedGeneration, recordedDigest, recordedAt)
+	}
+	// The runtime-facing receipt table must not accept a record for an
+	// Authorized recovery. Exercise the database guard independently of the
+	// application store path.
+	var appliedEvidenceID string
+	if err = db.Pool.QueryRow(ctx, `SELECT evidence_id::text FROM registration_recoveries WHERE id=$1`, recoveryID).Scan(&appliedEvidenceID); err != nil {
+		t.Fatal(err)
+	}
+	unappliedRecoveryID := store.NewID()
+	guardTx, err := db.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = guardTx.Exec(ctx, `INSERT INTO registration_recoveries (id,organization_id,cluster_id,evidence_id,mode,initiated_by,state,authorization_json)
+VALUES ($1,$2,$3,$4,'independent-evidence','test:guard','Authorized','{}'::jsonb)`, unappliedRecoveryID, org.ID, cluster.ID, appliedEvidenceID); err != nil {
+		_ = guardTx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	guardReceipt, err := json.Marshal(map[string]any{"receipt": map[string]any{
+		"recoveryId": unappliedRecoveryID, "organizationId": org.ID, "managedClusterId": cluster.ID,
+		"keyId": protocol.KeyID(recoveryOperatorPublic),
+	}})
+	if err != nil {
+		_ = guardTx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	_, guardErr := guardTx.Exec(ctx, `INSERT INTO cluster_recovery_receipt_records
+(recovery_id,organization_id,cluster_id,operator_key_id,operator_key_generation,receipt_sha256,receipt_json)
+VALUES ($1,$2,$3,$4,1,$5,$6::jsonb)`, unappliedRecoveryID, org.ID, cluster.ID, protocol.KeyID(recoveryOperatorPublic), strings.Repeat("0", 64), guardReceipt)
+	if guardErr == nil {
+		_ = guardTx.Rollback(ctx)
+		t.Fatal("database accepted a trusted receipt record for an Authorized, unapplied recovery")
+	}
+	_ = guardTx.Rollback(ctx)
+	if err = db.SetMembership(ctx, org.ID, "recovery-key-approver", "administrator", "test", request); err != nil {
+		t.Fatal(err)
+	}
+	rotatedPublic, rotatedPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotationRequest := store.NewID()
+	rotationPoP := signPoPForTest(t, org.ID, cluster.ID, protocol.KeyID(recoveryOperatorPublic), rotationRequest, 2, rotatedPublic, rotatedPrivate)
+	rotation, err := db.InitiateRecoveryOperatorKeyRotation(ctx, org.ID, cluster.ID, "test", "oidc:test", rotationRequest, rotatedPublic, rotationPoP, "rotate after successful recovery")
+	if err != nil {
+		t.Fatalf("initiate post-recovery operator-key rotation: %v", err)
+	}
+	if _, err = db.ApproveRecoveryOperatorKeyRotation(ctx, org.ID, cluster.ID, rotation.ID, "recovery-key-approver", "oidc:recovery-key-approver", store.NewID()); err != nil {
+		t.Fatalf("approve post-recovery operator-key rotation: %v", err)
+	}
+	verifiedHistoricalKey, err := db.VerifyHistoricalRecoveryTransferReceipt(ctx, org.ID, cluster.ID, completion.TransferReceipt)
+	if err != nil || verifiedHistoricalKey.Generation != 1 || verifiedHistoricalKey.State != "Revoked" {
+		t.Fatalf("receipt from actual completed recovery did not verify after key rotation: key=%+v err=%v", verifiedHistoricalKey, err)
+	}
+	if err = db.CompleteRegistrationRecovery(ctx, completion); err != nil {
+		t.Fatalf("idempotent completed recovery retry after key rotation failed: %v", err)
+	}
+	var trustedReceiptCount int
+	if err = db.Pool.QueryRow(ctx, `SELECT count(*) FROM cluster_recovery_receipt_records WHERE recovery_id=$1`, recoveryID).Scan(&trustedReceiptCount); err != nil || trustedReceiptCount != 1 {
+		t.Fatalf("idempotent retry changed trusted receipt history: count=%d err=%v", trustedReceiptCount, err)
+	}
 	verifyRuntimeRecoveryStateGuards(t, ctx, db, org.ID, permanentClusterID, recoveryID, cluster.ID, staleEvidenceID)
 	var recoveryAuditEvents int
-	if err = db.Pool.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE organization_id=$1 AND resource_id=$2 AND action LIKE 'registration_recovery.%'`, org.ID, cluster.ID).Scan(&recoveryAuditEvents); err != nil || recoveryAuditEvents != 5 {
-		t.Fatalf("recovery decisions were not recorded exactly once in audit history: events=%d err=%v", recoveryAuditEvents, err)
+	if err = db.Pool.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE organization_id=$1 AND resource_id=$2 AND action LIKE 'registration_recovery.%'`, org.ID, cluster.ID).Scan(&recoveryAuditEvents); err != nil || recoveryAuditEvents != 7 {
+		t.Fatalf("recovery and operator-key decisions were not recorded exactly once in audit history: events=%d err=%v", recoveryAuditEvents, err)
 	}
 	var clusterCount int
 	var stableUID string
@@ -396,7 +552,7 @@ has_column_privilege('kordex_runtime','agent_identities','registration_id','UPDA
 		NewIdentityKeyID: cancellationEvidence.NewIdentityKeyID, ClusterUID: "cluster-uid", ObservedHolderID: replacementID,
 		ExpectedLeaseResourceVersion: cancellationEvidence.LeaseResourceVersion, ObservedLeaseResourceVersion: "resource-version-still-old-holder",
 		ExpectedFencingGeneration: 1, FencingGeneration: 1, OperationDigest: operationDigest, ObservedAt: observedAt,
-	}, recoveryOperatorPrivate)
+	}, rotatedPrivate)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -558,6 +714,7 @@ func verifyRuntimeRecoveryPrivileges(t *testing.T, ctx context.Context, db *stor
 		{name: "operator cancellation receipt remains writable", sql: `UPDATE registration_recoveries SET cancellation_receipt='{}'::jsonb WHERE false`, want: true},
 		{name: "evidence payload rewrite denied", sql: `UPDATE registration_recovery_evidence SET evidence='{}'::jsonb WHERE false`},
 		{name: "evidence deletion denied", sql: `DELETE FROM registration_recovery_evidence WHERE false`},
+		{name: "cluster registration history deletion denied", sql: `DELETE FROM clusters WHERE false`},
 		{name: "recovery requester rewrite denied", sql: `UPDATE registration_recoveries SET initiated_by='attacker' WHERE false`},
 		{name: "identity permanent-cluster rewrite denied", sql: `UPDATE agent_identities SET cluster_id=cluster_id WHERE false`},
 		{name: "identity deletion denied", sql: `DELETE FROM agent_identities WHERE false`},

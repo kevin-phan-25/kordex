@@ -56,23 +56,23 @@ func (s *Store) RecordRegistrationRecoveryEvidence(ctx context.Context, evidence
 	// cluster -> registration -> evidence -> recovery.
 	var cluster string
 	if err = tx.QueryRow(ctx, `SELECT a.cluster_id FROM agent_identities a JOIN clusters c ON c.id=a.cluster_id
-WHERE a.registration_id=$1 AND c.registration_retired_at IS NULL`, evidence.OldClusterID).Scan(&cluster); errors.Is(err, pgx.ErrNoRows) {
+WHERE a.registration_id=$1 AND c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL`, evidence.OldClusterID).Scan(&cluster); errors.Is(err, pgx.ErrNoRows) {
 		return ErrUnauthorized
 	} else if err != nil {
 		return err
 	}
 	var org string
 	var clusterUID sql.NullString
-	var retiredAt *time.Time
+	var retiredAt, abandonedAt *time.Time
 	var oldPublic []byte
-	err = tx.QueryRow(ctx, `SELECT organization_id,cluster_uid,registration_retired_at FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&org, &clusterUID, &retiredAt)
+	err = tx.QueryRow(ctx, `SELECT organization_id,cluster_uid,registration_retired_at,registration_abandoned_at FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&org, &clusterUID, &retiredAt, &abandonedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrUnauthorized
 	}
 	if err != nil {
 		return err
 	}
-	if retiredAt != nil {
+	if retiredAt != nil || abandonedAt != nil {
 		return ErrUnauthorized
 	}
 	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('agent-registration:'||$1,0))`, evidence.NewClusterID); err != nil {
@@ -93,7 +93,14 @@ WHERE a.registration_id=$1 AND c.registration_retired_at IS NULL`, evidence.OldC
 		return err
 	}
 	if generation != evidence.FencingGeneration {
-		return ErrConflict
+		return fmt.Errorf("%w: registration recovery fencing generation changed", ErrConflict)
+	}
+	var previouslyUsedKey bool
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM agent_identity_key_history WHERE key_id=$1)`, evidence.NewIdentityKeyID).Scan(&previouslyUsedKey); err != nil {
+		return err
+	}
+	if previouslyUsedKey {
+		return fmt.Errorf("%w: replacement agent identity key was previously used", ErrConflict)
 	}
 	if evidence.OldIdentityKeyID != "" {
 		if evidence.OldIdentityKeyID != protocol.KeyID(ed25519.PublicKey(oldPublic)) || !protocol.VerifyRegistrationRecoveryOldIdentity(evidence, ed25519.PublicKey(oldPublic)) {
@@ -105,7 +112,7 @@ WHERE a.registration_id=$1 AND c.registration_retired_at IS NULL`, evidence.OldC
 	var activeCluster string
 	err = tx.QueryRow(ctx, `SELECT cluster_id FROM agent_identities WHERE registration_id=$1`, evidence.NewClusterID).Scan(&activeCluster)
 	if err == nil {
-		return ErrConflict
+		return fmt.Errorf("%w: replacement registration already has an active identity", ErrConflict)
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return err
@@ -122,7 +129,7 @@ WHERE a.registration_id=$1 AND c.registration_retired_at IS NULL`, evidence.OldC
 		return err
 	}
 	if reused {
-		return ErrConflict
+		return fmt.Errorf("%w: replacement registration has prior recovery history", ErrConflict)
 	}
 	// A recovery proof is immutable, including its observation time. Once an
 	// unconsumed proof is stale, retain it for audit but mark it superseded so
@@ -155,7 +162,7 @@ WHERE e.cluster_id=$1 AND e.new_registration_id=$2 AND e.consumed_at IS NULL
 		evidence.OldIdentityKeyID, evidence.OldIdentitySignature, protocol.KeyID(ed25519.PublicKey(oldPublic)), evidence.OperationDigest, encoded, evidence.ObservedAt,
 		evidence.NewIdentityKeyID, []byte(newPublic), evidence.NewIdentitySignature, cluster)
 	if err != nil {
-		return classify(err)
+		return fmt.Errorf("insert registration recovery evidence: %w", classify(err))
 	}
 	if inserted.RowsAffected() > 0 {
 		if err = audit(ctx, tx, org, "agent:"+evidence.NewIdentityKeyID, "registration_recovery.evidence_recorded", cluster, evidence.NewClusterID, recoveryMetadata("", evidence.OperationDigest, "pending-registration")); err != nil {
@@ -181,15 +188,15 @@ func (s *Store) InitiateRegistrationRecovery(ctx context.Context, org, cluster, 
 	defer tx.Rollback(ctx)
 	var actualOrg string
 	var generation int64
-	var retiredAt *time.Time
-	err = tx.QueryRow(ctx, `SELECT organization_id,fencing_generation,registration_retired_at FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&actualOrg, &generation, &retiredAt)
+	var retiredAt, abandonedAt *time.Time
+	err = tx.QueryRow(ctx, `SELECT organization_id,fencing_generation,registration_retired_at,registration_abandoned_at FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&actualOrg, &generation, &retiredAt, &abandonedAt)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && actualOrg != org {
 		return result, ErrNotFound
 	}
 	if err != nil {
 		return result, err
 	}
-	if retiredAt != nil {
+	if retiredAt != nil || abandonedAt != nil {
 		return result, ErrConflict
 	}
 	if err = expireAuthorizedRecoveries(ctx, tx, org, cluster, s.now()); err != nil {
@@ -425,15 +432,15 @@ func (s *Store) ApproveRegistrationRecovery(ctx context.Context, org, cluster, r
 	var actualOrg string
 	var currentGeneration int64
 	var operatorPublic []byte
-	var retiredAt *time.Time
-	err = tx.QueryRow(ctx, `SELECT organization_id,fencing_generation,recovery_operator_public_key,registration_retired_at FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&actualOrg, &currentGeneration, &operatorPublic, &retiredAt)
+	var retiredAt, abandonedAt *time.Time
+	err = tx.QueryRow(ctx, `SELECT organization_id,fencing_generation,recovery_operator_public_key,registration_retired_at,registration_abandoned_at FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&actualOrg, &currentGeneration, &operatorPublic, &retiredAt, &abandonedAt)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && actualOrg != org {
 		return signed, result, ErrNotFound
 	}
 	if err != nil {
 		return signed, result, err
 	}
-	if retiredAt != nil {
+	if retiredAt != nil || abandonedAt != nil {
 		return signed, result, ErrConflict
 	}
 	if len(operatorPublic) != ed25519.PublicKeySize {
@@ -471,6 +478,13 @@ FROM registration_recoveries WHERE id=$1 AND cluster_id=$2 FOR UPDATE`, recovery
 	}
 	if err = json.Unmarshal(evidenceJSON, &evidence); err != nil || evidence.ValidateAt(s.now()) != nil || !protocol.VerifyRegistrationRecoveryNewIdentity(evidence) || evidence.ManagedClusterID != "" && evidence.ManagedClusterID != cluster {
 		return signed, result, ErrConflict
+	}
+	var previouslyUsedKey bool
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM agent_identity_key_history WHERE key_id=$1)`, evidence.NewIdentityKeyID).Scan(&previouslyUsedKey); err != nil {
+		return signed, result, err
+	}
+	if previouslyUsedKey {
+		return signed, result, fmt.Errorf("%w: replacement agent identity key was previously used", ErrConflict)
 	}
 	if evidence.FencingGeneration != currentGeneration {
 		return signed, result, ErrConflict
@@ -541,7 +555,7 @@ func (s *Store) RegistrationRecoveryAuthorization(ctx context.Context, registrat
 	err := s.Pool.QueryRow(ctx, `SELECT r.authorization_json,e.evidence FROM registration_recoveries r
 JOIN registration_recovery_evidence e ON e.id=r.evidence_id
 JOIN clusters c ON c.id=r.cluster_id
-WHERE c.registration_retired_at IS NULL AND e.new_registration_id=$1 AND e.new_identity_key_id=$2 AND r.state='Authorized' ORDER BY r.approved_at DESC LIMIT 1`, registrationID, keyID).Scan(&authorizationJSON, &evidenceJSON)
+WHERE c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL AND e.new_registration_id=$1 AND e.new_identity_key_id=$2 AND r.state='Authorized' ORDER BY r.approved_at DESC LIMIT 1`, registrationID, keyID).Scan(&authorizationJSON, &evidenceJSON)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return result, ErrNotFound
 	}
@@ -580,12 +594,12 @@ func (s *Store) CompleteRegistrationRecovery(ctx context.Context, completion pro
 	var org, clusterUID string
 	var generation int64
 	var operatorPublic []byte
-	var retiredAt *time.Time
-	if err = tx.QueryRow(ctx, `SELECT organization_id,cluster_uid,fencing_generation,recovery_operator_public_key,registration_retired_at
-FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&org, &clusterUID, &generation, &operatorPublic, &retiredAt); err != nil {
+	var retiredAt, abandonedAt *time.Time
+	if err = tx.QueryRow(ctx, `SELECT organization_id,cluster_uid,fencing_generation,recovery_operator_public_key,registration_retired_at,registration_abandoned_at
+FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&org, &clusterUID, &generation, &operatorPublic, &retiredAt, &abandonedAt); err != nil {
 		return err
 	}
-	if retiredAt != nil {
+	if retiredAt != nil || abandonedAt != nil {
 		return ErrUnauthorized
 	}
 	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('agent-registration:'||$1,0))`, completion.NewClusterID); err != nil {
@@ -613,9 +627,6 @@ WHERE id=$1 AND cluster_id=$2 AND organization_id=$3 FOR UPDATE`, completion.Rec
 	}
 	var evidence protocol.RegistrationRecoveryEvidence
 	if err = json.Unmarshal(evidenceJSON, &evidence); err != nil || evidence.ManagedClusterID != "" && evidence.ManagedClusterID != completion.ManagedClusterID || evidence.NewIdentityKeyID != completion.NewIdentityKeyID || evidence.ClusterUID != completion.ClusterUID || !protocol.VerifyRegistrationRecoveryNewIdentity(evidence) {
-		return ErrUnauthorized
-	}
-	if len(operatorPublic) != ed25519.PublicKeySize || protocol.VerifyRegistrationRecoveryTransfer(completion.TransferReceipt, ed25519.PublicKey(operatorPublic)) != nil {
 		return ErrUnauthorized
 	}
 	var signed protocol.SignedRegistrationRecoveryAuthorization
@@ -646,10 +657,18 @@ WHERE id=$1 AND cluster_id=$2 AND organization_id=$3 FOR UPDATE`, completion.Rec
 		if activeRegistration != completion.NewClusterID || activeKey != completion.NewIdentityKeyID {
 			return ErrConflict
 		}
+		// An idempotent retry may only verify the receipt recorded by the
+		// successful transaction. Never create trusted history retroactively.
+		if err = verifyRecordedRecoveryTransferReceipt(ctx, tx, org, cluster, completion.TransferReceipt); err != nil {
+			return err
+		}
 		return tx.Commit(ctx)
 	}
 	if state != "Authorized" || generation != authorization.ExpectedFencingGeneration || oldRegistrationID != authorization.OldClusterID {
 		return ErrConflict
+	}
+	if len(operatorPublic) != ed25519.PublicKeySize || protocol.VerifyRegistrationRecoveryTransfer(completion.TransferReceipt, ed25519.PublicKey(operatorPublic)) != nil {
+		return ErrUnauthorized
 	}
 	var activeKey string
 	err = tx.QueryRow(ctx, `SELECT key_id FROM agent_identities WHERE cluster_id=$1 AND registration_id=$2 AND revoked_at IS NULL FOR UPDATE`, completion.ManagedClusterID, authorization.OldClusterID).Scan(&activeKey)
@@ -669,6 +688,12 @@ WHERE id=$1 AND cluster_id=$2 AND organization_id=$3 FOR UPDATE`, completion.Rec
 		return err
 	}
 	if _, err = tx.Exec(ctx, `UPDATE registration_recoveries SET state='Applied',completed_at=now() WHERE id=$1 AND state='Authorized'`, completion.RecoveryID); err != nil {
+		return err
+	}
+	// Record only after the recovery is Applied. The database trigger requires
+	// this state and binds the receipt to the active pinned key in this same
+	// transaction, so a runtime caller cannot manufacture an unrelated record.
+	if err = recordVerifiedRecoveryTransferReceipt(ctx, tx, org, cluster, ed25519.PublicKey(operatorPublic), completion.TransferReceipt); err != nil {
 		return err
 	}
 	if err = audit(ctx, tx, org, "agent:"+completion.NewIdentityKeyID, "registration_recovery.applied", completion.ManagedClusterID, completion.RecoveryID, recoveryMetadata(completion.RecoveryID, "", authorization.Mode)); err != nil {
@@ -693,15 +718,15 @@ func (s *Store) RegisterRegistrationRecoveryOperatorKey(ctx context.Context, org
 	defer tx.Rollback(ctx)
 	var actualOrg string
 	var current []byte
-	var retiredAt *time.Time
-	err = tx.QueryRow(ctx, `SELECT organization_id,recovery_operator_public_key,registration_retired_at FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&actualOrg, &current, &retiredAt)
+	var retiredAt, abandonedAt *time.Time
+	err = tx.QueryRow(ctx, `SELECT organization_id,recovery_operator_public_key,registration_retired_at,registration_abandoned_at FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&actualOrg, &current, &retiredAt, &abandonedAt)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && actualOrg != org {
 		return ErrNotFound
 	}
 	if err != nil {
 		return err
 	}
-	if retiredAt != nil {
+	if retiredAt != nil || abandonedAt != nil {
 		return ErrConflict
 	}
 	var role string
@@ -723,7 +748,12 @@ func (s *Store) RegisterRegistrationRecoveryOperatorKey(ctx context.Context, org
 	if _, err = tx.Exec(ctx, `UPDATE clusters SET recovery_operator_public_key=$2 WHERE id=$1 AND recovery_operator_public_key IS NULL`, cluster, []byte(public)); err != nil {
 		return err
 	}
-	metadata, _ := json.Marshal(map[string]string{"keyId": protocol.KeyID(public)})
+	if _, err = tx.Exec(ctx, `INSERT INTO cluster_recovery_operator_keys (
+  cluster_id,organization_id,generation,key_id,public_key,state,registered_by
+) VALUES ($1,$2,1,$3,$4,'Active',$5)`, cluster, org, protocol.KeyID(public), []byte(public), actor); err != nil {
+		return classify(err)
+	}
+	metadata, _ := json.Marshal(map[string]string{"keyId": protocol.KeyID(public), "generation": "1"})
 	if err = audit(ctx, tx, org, actor, "registration_recovery.operator_key_registered", cluster, request, metadata); err != nil {
 		return err
 	}
