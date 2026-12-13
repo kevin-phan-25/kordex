@@ -196,10 +196,13 @@ func (s *Store) createOperationTx(ctx context.Context, tx pgx.Tx, org, cluster s
 	var actual string
 	var fleet, site string
 	var uid *string
+	var registrationRetiredAt *time.Time
 	var fresh bool
 	var now time.Time
 	var fencingGeneration int64
-	err = tx.QueryRow(ctx, `SELECT organization_id,fleet_id,site_id,cluster_uid,coalesce(last_heartbeat_at>now()-interval '90 seconds' AND observed_at>now()-interval '90 seconds',false),now(),fencing_generation FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&actual, &fleet, &site, &uid, &fresh, &now, &fencingGeneration)
+	err = tx.QueryRow(ctx, `SELECT organization_id,fleet_id,site_id,cluster_uid,registration_retired_at,
+coalesce(last_heartbeat_at>now()-interval '90 seconds' AND observed_at>now()-interval '90 seconds',false),now(),fencing_generation
+FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&actual, &fleet, &site, &uid, &registrationRetiredAt, &fresh, &now, &fencingGeneration)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return empty, ErrNotFound
 	}
@@ -208,6 +211,9 @@ func (s *Store) createOperationTx(ctx context.Context, tx pgx.Tx, org, cluster s
 	}
 	if actual != org {
 		return empty, ErrNotFound
+	}
+	if registrationRetiredAt != nil {
+		return empty, ErrConflict
 	}
 	var recoveryInFlight bool
 	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM registration_recoveries WHERE cluster_id=$1 AND state IN ('PendingApproval','Authorized'))`, cluster).Scan(&recoveryInFlight); err != nil {

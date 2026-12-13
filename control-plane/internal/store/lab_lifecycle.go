@@ -40,7 +40,8 @@ type LabLifecycle struct {
 func lockLabCluster(ctx context.Context, tx pgx.Tx, org, cluster string) error {
 	var actual string
 	var provider string
-	err := tx.QueryRow(ctx, "SELECT organization_id,provider FROM clusters WHERE id=$1 FOR UPDATE", cluster).Scan(&actual, &provider)
+	var retiredAt *time.Time
+	err := tx.QueryRow(ctx, "SELECT organization_id,provider,registration_retired_at FROM clusters WHERE id=$1 FOR UPDATE", cluster).Scan(&actual, &provider, &retiredAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -49,6 +50,9 @@ func lockLabCluster(ctx context.Context, tx pgx.Tx, org, cluster string) error {
 	}
 	if actual != org {
 		return ErrNotFound
+	}
+	if retiredAt != nil {
+		return ErrConflict
 	}
 	if provider != "self-managed" {
 		return ErrConflict

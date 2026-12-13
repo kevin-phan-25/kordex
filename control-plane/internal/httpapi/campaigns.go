@@ -91,6 +91,7 @@ func buildOrganizationRouteAccess() map[string]routeAccess {
 		"GET /v1/organizations/{organizationID}/clusters/{clusterID}/nodes",
 		"GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-policies",
 		"GET /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}",
+		"GET /v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements/{retirementID}",
 		"GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads",
 		"GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads/pods",
 		"GET /v1/organizations/{organizationID}/workloads/pods",
@@ -138,6 +139,8 @@ func buildOrganizationRouteAccess() map[string]routeAccess {
 		"POST /v1/organizations/{organizationID}/campaigns/{campaignID}/cancel",
 	)
 	add(routeApprover,
+		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements/{retirementID}/approve",
+		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements/{retirementID}/reject",
 		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}/approve",
 		"POST /v1/organizations/{organizationID}/campaigns/{campaignID}/approve",
 		"POST /v1/organizations/{organizationID}/campaigns/{campaignID}/reject",
@@ -145,6 +148,7 @@ func buildOrganizationRouteAccess() map[string]routeAccess {
 	)
 	add(routeOperatorOrApprover, "POST /v1/organizations/{organizationID}/campaigns/{campaignID}/resume")
 	add(routeAdministrator,
+		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements",
 		"PUT /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-key",
 		"GET /v1/organizations/{organizationID}/memberships",
 		"PUT /v1/organizations/{organizationID}/memberships",

@@ -27,22 +27,23 @@ type Fleet struct {
 	CreatedAt      time.Time `json:"createdAt"`
 }
 type Cluster struct {
-	ID                string                          `json:"id"`
-	OrganizationID    string                          `json:"organizationId"`
-	FleetID           string                          `json:"fleetId"`
-	SiteID            string                          `json:"siteId"`
-	Name              string                          `json:"name"`
-	Provider          string                          `json:"provider"`
-	ProviderMetadata  *ProviderMetadata               `json:"providerMetadata,omitempty"`
-	ClusterUID        *string                         `json:"clusterUid"`
-	KubernetesVersion string                          `json:"kubernetesVersion"`
-	Compatibility     *lifecycle.ClusterCompatibility `json:"compatibility,omitempty"`
-	Capabilities      *protocol.ClusterCapabilities   `json:"capabilities,omitempty"`
-	SnapshotVersion   int64                           `json:"snapshotVersion"`
-	ObservedAt        *time.Time                      `json:"observedAt"`
-	LastHeartbeatAt   *time.Time                      `json:"lastHeartbeatAt"`
-	CreatedAt         time.Time                       `json:"createdAt"`
-	Connected         bool                            `json:"connected"`
+	ID                    string                          `json:"id"`
+	OrganizationID        string                          `json:"organizationId"`
+	FleetID               string                          `json:"fleetId"`
+	SiteID                string                          `json:"siteId"`
+	Name                  string                          `json:"name"`
+	Provider              string                          `json:"provider"`
+	ProviderMetadata      *ProviderMetadata               `json:"providerMetadata,omitempty"`
+	ClusterUID            *string                         `json:"clusterUid"`
+	KubernetesVersion     string                          `json:"kubernetesVersion"`
+	Compatibility         *lifecycle.ClusterCompatibility `json:"compatibility,omitempty"`
+	Capabilities          *protocol.ClusterCapabilities   `json:"capabilities,omitempty"`
+	SnapshotVersion       int64                           `json:"snapshotVersion"`
+	ObservedAt            *time.Time                      `json:"observedAt"`
+	LastHeartbeatAt       *time.Time                      `json:"lastHeartbeatAt"`
+	RegistrationRetiredAt *time.Time                      `json:"registrationRetiredAt,omitempty"`
+	CreatedAt             time.Time                       `json:"createdAt"`
+	Connected             bool                            `json:"connected"`
 }
 type ProviderMetadata struct {
 	GCPProjectID string `json:"gcpProjectId"`
@@ -132,11 +133,16 @@ func (s *Store) CreateCluster(ctx context.Context, v Cluster, actor, request str
 		}
 		var existingMetadata []byte
 		var existingClusterUID sql.NullString
+		var existingRetiredAt *time.Time
 		var existingFleet, existingSite, existingProvider string
-		err = tx.QueryRow(ctx, `SELECT id,created_at,fleet_id,site_id,provider,provider_metadata,cluster_uid
+		err = tx.QueryRow(ctx, `SELECT id,created_at,fleet_id,site_id,provider,provider_metadata,cluster_uid,registration_retired_at
 FROM clusters WHERE organization_id=$1 AND name=$2 FOR UPDATE`, v.OrganizationID, v.Name).
-			Scan(&v.ID, &v.CreatedAt, &existingFleet, &existingSite, &existingProvider, &existingMetadata, &existingClusterUID)
+			Scan(&v.ID, &v.CreatedAt, &existingFleet, &existingSite, &existingProvider, &existingMetadata, &existingClusterUID, &existingRetiredAt)
 		if err == nil {
+			if existingRetiredAt != nil {
+				_ = tx.Rollback(ctx)
+				return v, ErrConflict
+			}
 			if existingClusterUID.Valid {
 				clusterUID := existingClusterUID.String
 				v.ClusterUID = &clusterUID
@@ -242,8 +248,8 @@ func validProviderMetadata(provider string, metadata *ProviderMetadata) bool {
 	return true
 }
 func (s *Store) ListClusters(ctx context.Context, org string, limit, offset int) ([]Cluster, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT c.id,c.organization_id,c.fleet_id,c.site_id,c.name,c.provider,c.provider_metadata,c.cluster_uid,c.kubernetes_version,coalesce(c.cluster_capabilities,'null'::jsonb),c.snapshot_version,c.observed_at,c.last_heartbeat_at,c.created_at,
- coalesce(c.last_heartbeat_at > now()-interval '90 seconds' AND a.revoked_at IS NULL AND a.expires_at > now(),false)
+	rows, err := s.Pool.Query(ctx, `SELECT c.id,c.organization_id,c.fleet_id,c.site_id,c.name,c.provider,c.provider_metadata,c.cluster_uid,c.kubernetes_version,coalesce(c.cluster_capabilities,'null'::jsonb),c.snapshot_version,c.observed_at,c.last_heartbeat_at,c.registration_retired_at,c.created_at,
+ coalesce(c.registration_retired_at IS NULL AND c.last_heartbeat_at > now()-interval '90 seconds' AND a.revoked_at IS NULL AND a.expires_at > now(),false)
  ,inventory.node_count,inventory.distribution_hints,inventory.os_image_count,inventory.architecture_count
  FROM clusters c LEFT JOIN agent_identities a ON a.cluster_id=c.id
  LEFT JOIN LATERAL (
@@ -266,7 +272,7 @@ func (s *Store) ListClusters(ctx context.Context, org string, limit, offset int)
 		var providerMetadata []byte
 		var nodeCount, osImageCount, architectureCount int64
 		var distributionHintsJSON []byte
-		if err = rows.Scan(&v.ID, &v.OrganizationID, &v.FleetID, &v.SiteID, &v.Name, &v.Provider, &providerMetadata, &v.ClusterUID, &v.KubernetesVersion, &capabilities, &v.SnapshotVersion, &v.ObservedAt, &v.LastHeartbeatAt, &v.CreatedAt, &v.Connected, &nodeCount, &distributionHintsJSON, &osImageCount, &architectureCount); err != nil {
+		if err = rows.Scan(&v.ID, &v.OrganizationID, &v.FleetID, &v.SiteID, &v.Name, &v.Provider, &providerMetadata, &v.ClusterUID, &v.KubernetesVersion, &capabilities, &v.SnapshotVersion, &v.ObservedAt, &v.LastHeartbeatAt, &v.RegistrationRetiredAt, &v.CreatedAt, &v.Connected, &nodeCount, &distributionHintsJSON, &osImageCount, &architectureCount); err != nil {
 			return nil, err
 		}
 		var metadata ProviderMetadata
@@ -311,7 +317,8 @@ func (s *Store) IssueEnrollment(ctx context.Context, org, cluster, actor, reques
 	}
 	defer tx.Rollback(ctx)
 	var actual string
-	err = tx.QueryRow(ctx, "SELECT organization_id FROM clusters WHERE id=$1 FOR UPDATE", cluster).Scan(&actual)
+	var retiredAt *time.Time
+	err = tx.QueryRow(ctx, "SELECT organization_id,registration_retired_at FROM clusters WHERE id=$1 FOR UPDATE", cluster).Scan(&actual, &retiredAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return v, ErrNotFound
 	}
@@ -320,6 +327,9 @@ func (s *Store) IssueEnrollment(ctx context.Context, org, cluster, actor, reques
 	}
 	if actual != org {
 		return v, ErrNotFound
+	}
+	if retiredAt != nil {
+		return v, ErrConflict
 	}
 	var active bool
 	if err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM agent_identities WHERE cluster_id=$1 AND revoked_at IS NULL)", cluster).Scan(&active); err != nil {
@@ -354,12 +364,16 @@ func (s *Store) EnrollAgent(ctx context.Context, e protocol.Enrollment, request 
 	defer tx.Rollback(ctx)
 	var org string
 	var uid *string
-	err = tx.QueryRow(ctx, "SELECT organization_id,cluster_uid FROM clusters WHERE id=$1 FOR UPDATE", e.ClusterID).Scan(&org, &uid)
+	var retiredAt *time.Time
+	err = tx.QueryRow(ctx, "SELECT organization_id,cluster_uid,registration_retired_at FROM clusters WHERE id=$1 FOR UPDATE", e.ClusterID).Scan(&org, &uid, &retiredAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return result, ErrUnauthorized
 	}
 	if err != nil {
 		return result, err
+	}
+	if retiredAt != nil {
+		return result, ErrUnauthorized
 	}
 	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('agent-registration:'||$1,0))`, e.ClusterID); err != nil {
 		return result, err
@@ -422,7 +436,9 @@ func (s *Store) EnrollAgent(ctx context.Context, e protocol.Enrollment, request 
 func (s *Store) AgentIdentity(ctx context.Context, cluster string) (AgentKey, error) {
 	var v AgentKey
 	var public []byte
-	err := s.Pool.QueryRow(ctx, "SELECT cluster_id,registration_id,public_key,key_id,expires_at FROM agent_identities WHERE registration_id=$1 AND revoked_at IS NULL AND expires_at>now()", cluster).Scan(&v.ClusterID, &v.RegistrationID, &public, &v.KeyID, &v.ExpiresAt)
+	err := s.Pool.QueryRow(ctx, `SELECT a.cluster_id,a.registration_id,a.public_key,a.key_id,a.expires_at
+FROM agent_identities a JOIN clusters c ON c.id=a.cluster_id
+WHERE a.registration_id=$1 AND a.revoked_at IS NULL AND a.expires_at>now() AND c.registration_retired_at IS NULL`, cluster).Scan(&v.ClusterID, &v.RegistrationID, &public, &v.KeyID, &v.ExpiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return v, ErrUnauthorized
 	}
@@ -438,7 +454,7 @@ func (s *Store) beginAgent(ctx context.Context, cluster, key, nonce string) (pgx
 	}
 	fail := func(err error) (pgx.Tx, string, error) { _ = tx.Rollback(ctx); return nil, "", err }
 	var org string
-	err = tx.QueryRow(ctx, "SELECT organization_id FROM clusters WHERE id=$1 FOR UPDATE", cluster).Scan(&org)
+	err = tx.QueryRow(ctx, "SELECT organization_id FROM clusters WHERE id=$1 AND registration_retired_at IS NULL FOR UPDATE", cluster).Scan(&org)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return fail(ErrUnauthorized)
 	}
@@ -663,7 +679,8 @@ func (s *Store) RevokeAgent(ctx context.Context, org, cluster, actor, request st
 	}
 	defer tx.Rollback(ctx)
 	var actual string
-	err = tx.QueryRow(ctx, "SELECT organization_id FROM clusters WHERE id=$1 FOR UPDATE", cluster).Scan(&actual)
+	var retiredAt *time.Time
+	err = tx.QueryRow(ctx, "SELECT organization_id,registration_retired_at FROM clusters WHERE id=$1 FOR UPDATE", cluster).Scan(&actual, &retiredAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -672,6 +689,9 @@ func (s *Store) RevokeAgent(ctx context.Context, org, cluster, actor, request st
 	}
 	if actual != org {
 		return ErrNotFound
+	}
+	if retiredAt != nil {
+		return ErrConflict
 	}
 	if _, err = tx.Exec(ctx, "UPDATE agent_identities SET revoked_at=now() WHERE cluster_id=$1", cluster); err != nil {
 		return err
@@ -716,7 +736,7 @@ func (s *Store) MaintenancePolicyCatalog(ctx context.Context, org, cluster strin
 	result := PolicyCatalogSnapshot{Items: []protocol.MaintenancePolicyCatalogEntry{}}
 	var data []byte
 	err := s.Pool.QueryRow(ctx, `SELECT maintenance_policy_catalog,maintenance_policy_catalog_observed_at,
- coalesce(maintenance_policy_catalog_observed_at>now()-interval '90 seconds',false)
+ coalesce(registration_retired_at IS NULL AND maintenance_policy_catalog_observed_at>now()-interval '90 seconds',false)
  FROM clusters WHERE organization_id=$1 AND id=$2`, org, cluster).Scan(&data, &result.ObservedAt, &result.Fresh)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return result, ErrNotFound
@@ -745,7 +765,7 @@ func (s *Store) ClusterWorkloadInventory(ctx context.Context, org, cluster strin
 	result := WorkloadInventorySnapshot{}
 	var data []byte
 	err := s.Pool.QueryRow(ctx, `SELECT workload_inventory,workload_inventory_observed_at,
- coalesce(workload_inventory_observed_at>now()-interval '90 seconds',false)
+ coalesce(registration_retired_at IS NULL AND workload_inventory_observed_at>now()-interval '90 seconds',false)
  FROM clusters WHERE organization_id=$1 AND id=$2`, org, cluster).Scan(&data, &result.ObservedAt, &result.Fresh)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return result, ErrNotFound

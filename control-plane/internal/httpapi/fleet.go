@@ -80,6 +80,13 @@ type RegistrationRecoveryRepository interface {
 	ApproveRegistrationRecovery(context.Context, string, string, string, string, string, ed25519.PrivateKey) (protocol.SignedRegistrationRecoveryAuthorization, store.RegistrationRecovery, error)
 }
 
+type RegistrationRetirementRepository interface {
+	InitiateRegistrationRetirement(context.Context, string, string, string, string, string, string, string) (store.RegistrationRetirement, error)
+	ApproveRegistrationRetirement(context.Context, string, string, string, string, string) (store.RegistrationRetirement, error)
+	RejectRegistrationRetirement(context.Context, string, string, string, string, string, string) error
+	GetRegistrationRetirement(context.Context, string, string, string) (store.RegistrationRetirement, error)
+}
+
 func (s *Server) registerFleetRoutes(mux *http.ServeMux) {
 	for _, route := range []string{"GET /v1/organizations/{organizationID}/fleets", "POST /v1/organizations/{organizationID}/fleets", "GET /v1/organizations/{organizationID}/clusters", "POST /v1/organizations/{organizationID}/clusters", "GET /v1/organizations/{organizationID}/workloads/pods", "GET /v1/organizations/{organizationID}/workloads/events", "GET /v1/organizations/{organizationID}/workloads/incidents", "POST /v1/organizations/{organizationID}/workloads/log-requests", "GET /v1/organizations/{organizationID}/workloads/log-requests/{requestID}", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/revoke", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/nodes", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-policies", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads/pods", "GET /v1/organizations/{organizationID}/memberships", "PUT /v1/organizations/{organizationID}/memberships"} {
 		mux.Handle(route, s.auth(http.HandlerFunc(s.fleetAdmin)))
@@ -89,6 +96,10 @@ func (s *Server) registerFleetRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}", s.auth(http.HandlerFunc(s.registrationRecoveryAdmin)))
 	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}/cancel", s.auth(http.HandlerFunc(s.registrationRecoveryAdmin)))
 	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}/approve", s.auth(http.HandlerFunc(s.registrationRecoveryAdmin)))
+	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements", s.auth(http.HandlerFunc(s.registrationRetirementAdmin)))
+	mux.Handle("GET /v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements/{retirementID}", s.auth(http.HandlerFunc(s.registrationRetirementAdmin)))
+	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements/{retirementID}/approve", s.auth(http.HandlerFunc(s.registrationRetirementAdmin)))
+	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements/{retirementID}/reject", s.auth(http.HandlerFunc(s.registrationRetirementAdmin)))
 	for _, method := range []string{"GET", "POST"} {
 		mux.Handle(method+" /v1/organizations/{organizationID}/clusters/{clusterID}/operations", s.auth(http.HandlerFunc(s.operationAdmin)))
 	}

@@ -725,8 +725,12 @@ func TestPermanentIdentityMigrationPreservesRC10ClusterAndRecoveryEvidence(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	cluster, err := db.CreateCluster(ctx, store.Cluster{OrganizationID: org.ID, FleetID: fleet.ID, SiteID: site.ID, Name: "rc10-permanent-identity", Provider: "self-managed"}, "test", request)
-	if err != nil {
+	// Seed this predecessor-schema fixture directly. The current Store's
+	// CreateCluster query includes post-retirement columns and therefore cannot
+	// be used until the corresponding migration has been applied.
+	cluster := store.Cluster{ID: store.NewID(), OrganizationID: org.ID, FleetID: fleet.ID, SiteID: site.ID, Name: "rc10-permanent-identity", Provider: "self-managed"}
+	if _, err = db.Pool.Exec(ctx, `INSERT INTO clusters(id,organization_id,fleet_id,site_id,name,provider,provider_metadata)
+VALUES ($1,$2,$3,$4,$5,$6,'{}'::jsonb)`, cluster.ID, org.ID, fleet.ID, site.ID, cluster.Name, cluster.Provider); err != nil {
 		t.Fatal(err)
 	}
 	const permanentID = "a9fa8677-6480-4581-8cde-949b6577eb5c"
