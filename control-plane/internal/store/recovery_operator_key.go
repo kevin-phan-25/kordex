@@ -115,6 +115,19 @@ FROM cluster_recovery_operator_key_rotations WHERE cluster_id=$1 AND request_id=
 	)
 	if err == nil {
 		if existing.NewKeyID == newKeyID && existing.Reason == reason && existing.InitiatedBy == actor {
+			popPayload := protocol.RecoveryOperatorKeyProofOfPossession{
+				Version:        protocol.Version,
+				Domain:         protocol.RecoveryOperatorKeyPoPDomain,
+				OrganizationID: org,
+				ClusterID:      cluster,
+				OldKeyID:       existing.OldKeyID,
+				NewKeyID:       newKeyID,
+				NewGeneration:  existing.NewGeneration,
+				RequestID:      requestID,
+			}
+			if err = protocol.VerifyRecoveryOperatorKeyPoP(popPayload, popSignature, newPublic); err != nil {
+				return RecoveryOperatorKeyRotation{}, ErrUnauthorized
+			}
 			if commitErr := tx.Commit(ctx); commitErr != nil {
 				return RecoveryOperatorKeyRotation{}, commitErr
 			}

@@ -7,6 +7,9 @@ END $$;
 GRANT USAGE ON SCHEMA public TO kordex_runtime;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO kordex_runtime;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO kordex_runtime;
+-- Registration abandonment is an immutable audit state, including for
+-- never-enrolled clusters with no child rows to preserve them via a foreign key.
+REVOKE DELETE, TRUNCATE ON clusters FROM kordex_runtime;
 
 -- Cluster inventory may advance only through the fields written by the API
 -- and agent store paths. Keep identity, ownership, and lifecycle fields

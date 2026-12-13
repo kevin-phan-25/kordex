@@ -11786,7 +11786,8 @@
                     "type": "string"
                   },
                   "requestId": {
-                    "type": "string"
+                    "type": "string",
+                    "format": "uuid"
                   }
                 }
               }

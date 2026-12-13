@@ -211,6 +211,9 @@ VALUES ($1,$2,2,$3,$4,'Revoked','attacker',now(),'attacker','fabricated history'
 	if err != nil || rotRetry.ID != rot.ID {
 		t.Fatalf("idempotent retry failed: rot=%+v err=%v", rotRetry, err)
 	}
+	if _, err = db.InitiateRecoveryOperatorKeyRotation(ctx, org.ID, cluster.ID, "admin1", "oidc:admin1", reqRot1, key2Pub, "c2ln", "rotate suspected key"); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("idempotent retry accepted a missing/invalid replacement-key proof: %v", err)
+	}
 	pop3Replay := signPoPForTest(t, org.ID, cluster.ID, protocol.KeyID(key1Pub), reqRot1, 2, key3Pub, key3Priv)
 	if _, err = db.InitiateRecoveryOperatorKeyRotation(ctx, org.ID, cluster.ID, "admin1", "oidc:admin1", reqRot1, key3Pub, pop3Replay, "rotate suspected key"); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("expected ErrConflict on replayed requestId with different key, got %v", err)

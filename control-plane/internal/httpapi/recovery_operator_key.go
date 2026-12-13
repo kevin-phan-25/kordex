@@ -51,6 +51,10 @@ func (s *Server) recoveryOperatorKeyAdmin(w http.ResponseWriter, r *http.Request
 		if !decode(w, r, &input) {
 			return
 		}
+		if input.RequestID != "" && !validID(input.RequestID) {
+			problem(w, http.StatusBadRequest, "invalid_request_id")
+			return
+		}
 		block, rest := pem.Decode([]byte(input.PublicKeyPEM))
 		if block == nil || len(bytes.TrimSpace(rest)) != 0 {
 			problem(w, http.StatusBadRequest, "invalid_recovery_operator_public_key")

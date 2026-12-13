@@ -101,11 +101,20 @@ func TestRecoveryOperatorKeyLifecycleHTTPHandlers(t *testing.T) {
 		t.Fatal(err)
 	}
 	pemStr := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+	invalidRequestPayload, _ := json.Marshal(map[string]string{
+		"publicKeyPem":               pemStr,
+		"proofOfPossessionSignature": "c2ln",
+		"reason":                     "scheduled operator receipt key rotation",
+		"requestId":                  "not-a-uuid",
+	})
+	if got := request(h, http.MethodPost, rotBase, string(invalidRequestPayload), "oidc").Code; got != http.StatusBadRequest || repo.initiated != 0 {
+		t.Fatalf("invalid request id status=%d initiated=%d", got, repo.initiated)
+	}
 	payload, _ := json.Marshal(map[string]string{
 		"publicKeyPem":               pemStr,
 		"proofOfPossessionSignature": "c2ln",
 		"reason":                     "scheduled operator receipt key rotation",
-		"requestId":                  "rot-req-1",
+		"requestId":                  store.NewID(),
 	})
 	if got := request(h, http.MethodPost, rotBase, string(payload), "oidc").Code; got != http.StatusAccepted || repo.initiated != 1 {
 		t.Fatalf("initiate rotation status=%d initiated=%d", got, repo.initiated)

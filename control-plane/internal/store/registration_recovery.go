@@ -93,7 +93,14 @@ WHERE a.registration_id=$1 AND c.registration_retired_at IS NULL AND c.registrat
 		return err
 	}
 	if generation != evidence.FencingGeneration {
-		return ErrConflict
+		return fmt.Errorf("%w: registration recovery fencing generation changed", ErrConflict)
+	}
+	var previouslyUsedKey bool
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM agent_identity_key_history WHERE key_id=$1)`, evidence.NewIdentityKeyID).Scan(&previouslyUsedKey); err != nil {
+		return err
+	}
+	if previouslyUsedKey {
+		return fmt.Errorf("%w: replacement agent identity key was previously used", ErrConflict)
 	}
 	if evidence.OldIdentityKeyID != "" {
 		if evidence.OldIdentityKeyID != protocol.KeyID(ed25519.PublicKey(oldPublic)) || !protocol.VerifyRegistrationRecoveryOldIdentity(evidence, ed25519.PublicKey(oldPublic)) {
@@ -105,7 +112,7 @@ WHERE a.registration_id=$1 AND c.registration_retired_at IS NULL AND c.registrat
 	var activeCluster string
 	err = tx.QueryRow(ctx, `SELECT cluster_id FROM agent_identities WHERE registration_id=$1`, evidence.NewClusterID).Scan(&activeCluster)
 	if err == nil {
-		return ErrConflict
+		return fmt.Errorf("%w: replacement registration already has an active identity", ErrConflict)
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return err
@@ -122,7 +129,7 @@ WHERE a.registration_id=$1 AND c.registration_retired_at IS NULL AND c.registrat
 		return err
 	}
 	if reused {
-		return ErrConflict
+		return fmt.Errorf("%w: replacement registration has prior recovery history", ErrConflict)
 	}
 	// A recovery proof is immutable, including its observation time. Once an
 	// unconsumed proof is stale, retain it for audit but mark it superseded so
@@ -155,7 +162,7 @@ WHERE e.cluster_id=$1 AND e.new_registration_id=$2 AND e.consumed_at IS NULL
 		evidence.OldIdentityKeyID, evidence.OldIdentitySignature, protocol.KeyID(ed25519.PublicKey(oldPublic)), evidence.OperationDigest, encoded, evidence.ObservedAt,
 		evidence.NewIdentityKeyID, []byte(newPublic), evidence.NewIdentitySignature, cluster)
 	if err != nil {
-		return classify(err)
+		return fmt.Errorf("insert registration recovery evidence: %w", classify(err))
 	}
 	if inserted.RowsAffected() > 0 {
 		if err = audit(ctx, tx, org, "agent:"+evidence.NewIdentityKeyID, "registration_recovery.evidence_recorded", cluster, evidence.NewClusterID, recoveryMetadata("", evidence.OperationDigest, "pending-registration")); err != nil {
@@ -471,6 +478,13 @@ FROM registration_recoveries WHERE id=$1 AND cluster_id=$2 FOR UPDATE`, recovery
 	}
 	if err = json.Unmarshal(evidenceJSON, &evidence); err != nil || evidence.ValidateAt(s.now()) != nil || !protocol.VerifyRegistrationRecoveryNewIdentity(evidence) || evidence.ManagedClusterID != "" && evidence.ManagedClusterID != cluster {
 		return signed, result, ErrConflict
+	}
+	var previouslyUsedKey bool
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM agent_identity_key_history WHERE key_id=$1)`, evidence.NewIdentityKeyID).Scan(&previouslyUsedKey); err != nil {
+		return signed, result, err
+	}
+	if previouslyUsedKey {
+		return signed, result, fmt.Errorf("%w: replacement agent identity key was previously used", ErrConflict)
 	}
 	if evidence.FencingGeneration != currentGeneration {
 		return signed, result, ErrConflict
