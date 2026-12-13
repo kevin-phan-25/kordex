@@ -427,6 +427,17 @@ func (s *Store) RejectRecoveryOperatorKeyRotation(
 	if err != nil {
 		return err
 	}
+	if _, err = lockOrganization(ctx, tx, org); err != nil {
+		return err
+	}
+	var actualOrg string
+	err = tx.QueryRow(ctx, `SELECT organization_id FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&actualOrg)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && actualOrg != org {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
 
 	var state string
 	err = tx.QueryRow(ctx, `SELECT state FROM cluster_recovery_operator_key_rotations WHERE id=$1 AND cluster_id=$2 AND organization_id=$3 FOR UPDATE`,

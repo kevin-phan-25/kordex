@@ -56,12 +56,21 @@ FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&actualOrg, &actualUID, &re
 	if retiredAt != nil || actualUID == "" || actualUID != clusterUID || len(recoveryPublic) != ed25519.PublicKeySize || protocol.KeyID(ed25519.PublicKey(recoveryPublic)) != keyID {
 		return ErrConflict
 	}
+	// A pending receipt-key rotation must be explicitly resolved before the
+	// registration can become terminal. Expire timed-out requests here so a
+	// stale request cannot permanently block a safe retirement.
+	if _, err = tx.Exec(ctx, `UPDATE cluster_recovery_operator_key_rotations
+SET state='Expired'
+WHERE cluster_id=$1 AND state='PendingApproval' AND expires_at<=transaction_timestamp()`, cluster); err != nil {
+		return classify(err)
+	}
 	var unsafe bool
 	err = tx.QueryRow(ctx, `SELECT
  NOT EXISTS(SELECT 1 FROM agent_identities WHERE cluster_id=$1 AND revoked_at IS NOT NULL)
  OR EXISTS(SELECT 1 FROM agent_identities WHERE cluster_id=$1 AND revoked_at IS NULL)
  OR EXISTS(SELECT 1 FROM enrollment_tokens WHERE cluster_id=$1 AND consumed_at IS NULL AND expires_at>now())
  OR EXISTS(SELECT 1 FROM registration_recoveries WHERE cluster_id=$1 AND state IN ('PendingApproval','Authorized'))
+ OR EXISTS(SELECT 1 FROM cluster_recovery_operator_key_rotations WHERE cluster_id=$1 AND state='PendingApproval')
  OR EXISTS(SELECT 1 FROM node_operations WHERE cluster_id=$1 AND phase NOT IN ('Succeeded','Failed','Cancelled'))
  OR EXISTS(SELECT 1 FROM operation_reservations WHERE cluster_id=$1 AND released_at IS NULL)
  OR EXISTS(

@@ -151,6 +151,24 @@ FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(
 	if hadIdentity {
 		return RegistrationAbandonment{}, ErrConflict
 	}
+	// Keep the terminal lifecycle transition ordered with recovery-key rotation.
+	// Timed-out requests can be expired; a live request must be rejected or
+	// otherwise resolved by its authorized two-person workflow first.
+	if _, err = tx.Exec(ctx, `UPDATE cluster_recovery_operator_key_rotations
+SET state='Expired'
+WHERE cluster_id=$1 AND state='PendingApproval' AND expires_at<=transaction_timestamp()`, cluster); err != nil {
+		return RegistrationAbandonment{}, classify(err)
+	}
+	var pendingRotation bool
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(
+  SELECT 1 FROM cluster_recovery_operator_key_rotations
+  WHERE cluster_id=$1 AND state='PendingApproval'
+)`, cluster).Scan(&pendingRotation); err != nil {
+		return RegistrationAbandonment{}, err
+	}
+	if pendingRotation {
+		return RegistrationAbandonment{}, ErrConflict
+	}
 
 	tag, err := tx.Exec(ctx, `UPDATE enrollment_tokens SET consumed_at=now() WHERE cluster_id=$1 AND consumed_at IS NULL`, cluster)
 	if err != nil {
