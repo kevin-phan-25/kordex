@@ -1907,6 +1907,15 @@ protocol and HTTP/OpenAPI tests, dashboard typecheck/lint/tests also passed.
 This remains agent-observed advisory inventory; the local operator still
 rechecks live state, and no lifecycle qualification or scale claim follows.
 
+Complete large node-label inventory — 2026-12-13 (partial UPG-14): the agent
+and control plane now accept complete node label sets up to 512 entries and
+24 KiB per node, while preserving the 4 MiB signed-report cap. The collector
+continues to reject over-bound sets instead of truncating labels used by node
+selectors. Protocol-boundary and collector regressions cover a 414-label,
+approximately 20 KiB node. This enables bounded inventory for the observed
+remote cluster; it is not evidence of upgrade execution or lifecycle
+qualification.
+
 Tenant membership safety increment — 2026-11-19 (UPG-16, UPG-18): organization
 membership role changes now serialize on the organization's limits row, and
 the store rejects demotion of the last administrator. The authenticated API

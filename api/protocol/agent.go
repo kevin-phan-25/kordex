@@ -22,6 +22,11 @@ import (
 
 const Version = "1"
 const MaxNodes = 5000
+
+// Node label bounds accommodate complete selector evidence on clusters that
+// attach large CNI and scheduling label sets while keeping each node bounded.
+const MaxNodeLabels = 512
+const MaxNodeLabelBytes = 24 << 10
 const MaxClusterCapabilityObjects = 5000
 const MaxReportBytes = 4 << 20
 const ClockSkew = 2 * time.Minute
@@ -343,7 +348,7 @@ func ValidUUID(s string) bool {
 
 // ValidNodeLabels validates a complete set; collectors must never truncate selector evidence.
 func ValidNodeLabels(values map[string]string) bool {
-	if len(values) > 64 {
+	if len(values) > MaxNodeLabels {
 		return false
 	}
 	size := 0
@@ -353,7 +358,7 @@ func ValidNodeLabels(values map[string]string) bool {
 			return false
 		}
 	}
-	return size <= 4096
+	return size <= MaxNodeLabelBytes
 }
 
 // ValidNodeDetails bounds non-secret Kubernetes metadata before persistence.
