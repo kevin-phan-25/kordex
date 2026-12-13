@@ -100,7 +100,25 @@ func checkCapacity(ctx context.Context, tx pgx.Tx, org, fleet, site, zone, clust
 		return ErrCapacity
 	}
 	var stale bool
-	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM clusters c WHERE c.organization_id=$1 AND c.site_id=$2 AND (c.last_heartbeat_at IS NULL OR c.observed_at IS NULL OR c.last_heartbeat_at<=now()-interval '90 seconds' OR c.observed_at<=now()-interval '90 seconds' OR NOT EXISTS(SELECT 1 FROM agent_identities a WHERE a.cluster_id=c.id AND a.revoked_at IS NULL AND a.expires_at>now())))`, org, site).Scan(&stale); err != nil {
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(
+ SELECT 1 FROM clusters c
+ WHERE c.organization_id=$1 AND c.site_id=$2
+   AND c.registration_retired_at IS NULL
+   AND c.registration_abandoned_at IS NULL
+   AND (
+     c.cluster_uid IS NOT NULL
+     OR c.last_heartbeat_at IS NOT NULL
+     OR c.observed_at IS NOT NULL
+     OR EXISTS(SELECT 1 FROM agent_identities a WHERE a.cluster_id=c.id)
+   )
+   AND (
+     c.last_heartbeat_at IS NULL
+     OR c.observed_at IS NULL
+     OR c.last_heartbeat_at<=now()-interval '90 seconds'
+     OR c.observed_at<=now()-interval '90 seconds'
+     OR NOT EXISTS(SELECT 1 FROM agent_identities a WHERE a.cluster_id=c.id AND a.revoked_at IS NULL AND a.expires_at>now())
+   )
+)`, org, site).Scan(&stale); err != nil {
 		return err
 	}
 	if stale {
@@ -109,7 +127,7 @@ func checkCapacity(ctx context.Context, tx pgx.Tx, org, fleet, site, zone, clust
 	var unavailable int
 	var already bool
 	err = tx.QueryRow(ctx, `WITH unavailable AS (
- SELECT n.cluster_id,n.uid FROM nodes n JOIN clusters c ON c.id=n.cluster_id WHERE c.organization_id=$1 AND c.site_id=$2 AND n.present AND NOT coalesce((n.inventory->>'controlPlane')::boolean,false) AND NOT coalesce((n.inventory->>'ready')::boolean,false)
+ SELECT n.cluster_id,n.uid FROM nodes n JOIN clusters c ON c.id=n.cluster_id WHERE c.organization_id=$1 AND c.site_id=$2 AND c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL AND n.present AND NOT coalesce((n.inventory->>'controlPlane')::boolean,false) AND NOT coalesce((n.inventory->>'ready')::boolean,false)
  UNION SELECT r.cluster_id,r.node_uid FROM operation_reservations r JOIN node_operations o ON o.id=r.operation_id WHERE r.organization_id=$1 AND r.site_id=$2 AND r.released_at IS NULL AND o.phase NOT IN ('Succeeded','Failed','Cancelled'))
  SELECT count(*),coalesce(bool_or(cluster_id=$3 AND uid=$4),false) FROM unavailable`, org, site, cluster, node).Scan(&unavailable, &already)
 	if err != nil {
