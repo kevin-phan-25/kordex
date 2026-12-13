@@ -143,6 +143,17 @@ class KordexSafeDiagTests(unittest.TestCase):
         self.assertNotIn("CANARY_CRD_SECRET_9900", json.dumps(crd_out))
         self.assertNotIn("spec", crd_out)
 
+    def test_node_condition_uses_extra_secret_canaries(self) -> None:
+        canary = "NODE_CONDITION_SECRET_CANARY_12345"
+        node = {
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": {"name": "worker-1"},
+            "status": {"conditions": [{"type": canary, "status": "True", "reason": canary}]},
+        }
+        summary = inspect_k8s_object(node, extra_secrets=[canary])
+        self.assertNotIn(canary, json.dumps(summary))
+
     def test_configmap_and_event_inspection_omit_arbitrary_values(self) -> None:
         canary_config = "SYNTHETIC_CONFIG_SECRET_28df1b"
         configmap = {
@@ -206,6 +217,126 @@ class KordexSafeDiagTests(unittest.TestCase):
         self.assertEqual(struct_out["nested"]["password"], REDACTED)
         self.assertEqual(struct_out["nested"]["okField"], "safe-value")
 
+    def test_prefixed_headers_generic_tokens_short_basic_auth_and_truncated_pem(self) -> None:
+        basic = base64.b64encode(b"svc:shortpw").decode()
+        urlsafe = base64.urlsafe_b64encode(b"PASSWORD=CANARY_URLSAFE_VALUE").decode().rstrip("=")
+        sample = "\n".join([
+            "> Cookie: session=CANARY_COOKIE_PREFIX_123; HttpOnly",
+            "2026-12-12 INFO < Set-Cookie: refresh=CANARY_SETCOOKIE_PREFIX_456; Secure",
+            '> {"X-Kordex-Enrollment-Token": "CANARY_HEADER_PREFIX_789"}',
+            "TOKEN=CANARY_GENERIC_TOKEN_123",
+            "SIGNING_KEY=CANARY_SIGNING_KEY_456",
+            "basic=" + basic,
+            "encoded=" + urlsafe,
+            "-----BEGIN RSA PRIVATE KEY-----\nCANARY_TRUNCATED_PRIVATE_KEY_ABC123",
+        ])
+        cleaned = sanitize_text(sample)
+        for secret in ("CANARY_COOKIE_PREFIX_123", "CANARY_SETCOOKIE_PREFIX_456",
+                       "CANARY_HEADER_PREFIX_789", "CANARY_GENERIC_TOKEN_123",
+                       "CANARY_SIGNING_KEY_456", basic, "CANARY_URLSAFE_VALUE",
+                       "CANARY_TRUNCATED_PRIVATE_KEY_ABC123"):
+            self.assertNotIn(secret, cleaned)
+
+    def test_safe_run_redacts_separate_args_and_sensitive_environment(self) -> None:
+        canary = "CANARY_ARG_PASSWORD_112233"
+        env_secret = "CANARY_ENV_TOKEN_445566"
+        res = safe_run(
+            [sys.executable, "-c", "import os; print(os.environ['API_TOKEN'])", "--password", canary],
+            env_overrides={"API_TOKEN": env_secret, "SHELLOPTS": "xtrace", "BASH_ENV": "/tmp/ignored"},
+        )
+        self.assertEqual(res.exit_code, 0)
+        self.assertNotIn(canary, json.dumps(res.to_dict()))
+        self.assertNotIn(env_secret, json.dumps(res.to_dict()))
+        self.assertEqual(res.argv_redacted[-1], REDACTED)
+        trace = safe_run(["bash", "-c", "printf safe"], env_overrides={"SHELLOPTS": "xtrace"})
+        self.assertEqual(trace.stdout, "safe")
+        self.assertEqual(trace.stderr, "")
+        missing = safe_run(["/nonexistent/kordex-diag-command"])
+        self.assertEqual(missing.exit_code, 127)
+        self.assertNotIn("Traceback", missing.stderr)
+
+    def test_kubectl_resource_path_parses_raw_secret_json_before_output(self) -> None:
+        secret_value = base64.b64encode(b"CANARY_KUBECTL_SECRET_123").decode()
+        with secure_temp_dir("kordex-kubectl-") as tmp:
+            fake = tmp / "kubectl"
+            fake.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json,sys\n"
+                "assert sys.argv[1:] == ['get','-o','json','--','secrets']\n"
+                f"print(json.dumps({{'apiVersion':'v1','kind':'Secret','metadata':{{'name':'test','namespace':'default'}},'data':{{'token':{secret_value!r}}}}}))\n",
+                encoding="utf-8",
+            )
+            fake.chmod(0o700)
+            proc = subprocess.run(
+                [str(REPO_ROOT / "scripts/kordex-safe-diag"), "k8s-inspect",
+                 "--kubectl", str(fake), "--resource", "secrets"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            parsed = json.loads(proc.stdout)
+            self.assertEqual(parsed["dataByteLengths"]["token"], len(b"CANARY_KUBECTL_SECRET_123"))
+            self.assertNotIn(secret_value, proc.stdout)
+            self.assertNotIn("CANARY_KUBECTL_SECRET_123", proc.stdout)
+            invalid = subprocess.run(
+                [str(REPO_ROOT / "scripts/kordex-safe-diag"), "k8s-inspect",
+                 "--kubectl", str(fake), "--resource=--raw=anything"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(invalid.returncode, 2)
+            self.assertIn("invalid Kubernetes resource selector", invalid.stdout)
+
+    def test_untrusted_allowlisted_scalars_and_malformed_workloads_fail_closed(self) -> None:
+        marker = "CANARY_TOKEN=UNTRUSTED_SCALAR_123"
+        pod = {
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": {"credential": marker}, "namespace": [marker]},
+            "spec": {"nodeName": {"token": marker}, "serviceAccountName": marker,
+                     "containers": [{"name": marker, "image": {"secret": marker},
+                                     "ports": [{"name": marker, "containerPort": True}]}]},
+            "status": {"phase": [marker], "conditions": [{"type": marker, "reason": {"secret": marker}}]},
+        }
+        deployment = {"apiVersion": "apps/v1", "kind": "Deployment", "spec": {"template": [marker]},
+                      "status": {"replicas": True, "conditions": [{"reason": marker}]}}
+        service = {"apiVersion": "v1", "kind": "Service", "spec": {"ports": [{"port": marker, "secret": marker}]}}
+        for obj in (pod, deployment, service):
+            summary = inspect_k8s_object(obj)
+            self.assertNotIn(marker, json.dumps(summary))
+        self.assertEqual(inspect_k8s_object(deployment)["spec"]["containers"], [])
+        self.assertEqual(set(inspect_k8s_object(service)["spec"]["ports"][0]),
+                         {"name", "protocol", "port", "targetPort", "nodePort"})
+
+    def test_typed_lists_are_allowlisted_and_recursion_is_bounded(self) -> None:
+        secret = {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "demo"},
+                  "data": {"token": base64.b64encode(b"CANARY_LIST_SECRET_123").decode()}}
+        typed = inspect_k8s_object({"apiVersion": "v1", "kind": "SecretList", "items": [secret]})
+        self.assertEqual(typed["kind"], "SecretList")
+        self.assertEqual(typed["itemCount"], 1)
+        self.assertNotIn("CANARY_LIST_SECRET_123", json.dumps(typed))
+        nested = {"kind": "List", "items": []}
+        for _ in range(12):
+            nested = {"kind": "List", "items": [nested]}
+        result = inspect_k8s_object(nested)
+        self.assertIn("allowlistNote", json.dumps(result))
+
+    def test_secure_temp_prefix_is_bounded_and_secure_file_is_atomic(self) -> None:
+        with secure_temp_dir("kordex-atomic-") as tmp:
+            for prefix in ("../escape", "a/b", ".."):
+                with self.assertRaises(ValueError):
+                    with secure_temp_dir(prefix):
+                        pass
+            with self.assertRaises(ValueError):
+                secure_write_file(tmp / "group-readable", "x", mode=0o640)
+            target_dir = tmp / "target-dir"
+            target_dir.mkdir()
+            linked_dir = tmp / "linked-dir"
+            os.symlink(target_dir, linked_dir)
+            with self.assertRaises(ValueError):
+                secure_write_file(linked_dir / "secret.txt", "x")
+            target = tmp / "atomic.txt"
+            secure_write_file(target, "complete", mode=0o600)
+            self.assertEqual(target.read_text(), "complete")
+            self.assertEqual(stat.S_IMODE(os.lstat(target).st_mode), 0o600)
+
     def test_secure_temp_dir_and_atomic_write_refuse_symlinks(self) -> None:
         with secure_temp_dir("kordex-test-") as tmp:
             self.assertEqual(stat.S_IMODE(os.lstat(tmp).st_mode), 0o700)
@@ -268,6 +399,38 @@ stat -c '%a' "$d"
             self.assertNotIn(canary, proc.stdout)
             lines = [line.strip() for line in proc.stdout.strip().splitlines() if line.strip()]
             self.assertEqual(lines, ["600", "700"])
+
+    def test_shell_helper_preserves_errexit_tmpdir_and_umask_on_failure(self) -> None:
+        with secure_temp_dir("kordex-shell-guard-") as tmp:
+            script = f"""
+set -Eeuo pipefail
+source "{REPO_ROOT}/scripts/lib/safe-diag.sh"
+export TMPDIR="{tmp}"
+before="$(umask)"
+f="$(kordex_mktemp_secret_file safe-file)"
+[[ "$f" == "{tmp}"/* ]]
+[[ "$(stat -c '%a' "$f")" == 600 ]]
+rm -f -- "$f"
+if kordex_mktemp_secret_file ../escape >/dev/null 2>&1; then exit 21; fi
+if TMPDIR=/missing/kordex kordex_mktemp_secret_dir safe-dir >/dev/null 2>&1; then exit 22; fi
+after="$(umask)"
+[[ "$before" == "$after" ]]
+"""
+            proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            failing = """
+set -Eeuo pipefail
+source "$1"
+secret_fn() { false; echo SHOULD_NOT_RUN; }
+kordex_with_trace_disabled secret_fn
+"""
+            failed = subprocess.run(
+                ["bash", "-c", failing, "bash", str(REPO_ROOT / "scripts/lib/safe-diag.sh")],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertNotIn("SHOULD_NOT_RUN", failed.stdout)
 
     def test_cli_sanitize_and_k8s_inspect_from_file(self) -> None:
         with secure_temp_dir("kordex-cli-") as tmp:

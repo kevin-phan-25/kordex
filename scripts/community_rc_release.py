@@ -575,7 +575,8 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
     docs_dir.mkdir()
     for name in ("community-quickstart.md",
                  "community-private-registry.md", "community-release-supply-chain.md",
-                 "community-uninstall.md", "air-gapped-deployment.md"):
+                 "community-uninstall.md", "air-gapped-deployment.md",
+                 "secure-diagnostics.md", "installer-preflight.md"):
         source_doc = docs_root / "docs" / name
         if source_doc.is_symlink() or not source_doc.is_file():
             raise ReleaseError(f"customer-facing Community document is missing: {name}")
@@ -614,6 +615,7 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
     seed_target = tools_dir / "seed_agent_identity_secret.py"
     shutil.copyfile(seed_source, seed_target)
     seed_target.chmod(0o755)
+    _copy_customer_diagnostic_tools(source_root, tools_dir)
     keygen_source = source_root / "api"
     if keygen_source.is_symlink() or not (keygen_source / "go.mod").is_file():
         raise ReleaseError("Community key-generation source is missing from the pinned product source")
@@ -654,6 +656,8 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
             "privateRegistryGuide": "docs/community-private-registry.md",
             "supplyChainGuide": "docs/community-release-supply-chain.md",
             "airGappedGuide": "docs/air-gapped-deployment.md",
+            "secureDiagnosticsGuide": "docs/secure-diagnostics.md",
+            "installerPreflightGuide": "docs/installer-preflight.md",
         },
         "tools": {
             "seed_agent_identity_secret": {
@@ -666,6 +670,20 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
                 "platform": "linux/amd64",
                 "sourceRevision": source_commit,
                 "sha256": files["tools/kordex-keygen"],
+            },
+            "safeDiagnostics": {
+                "path": "tools/kordex-safe-diag",
+                "sourceRevision": source_commit,
+                "sha256": files["tools/kordex-safe-diag"],
+                "support": ["tools/kordex_safe_diag.py", "tools/lib/safe-diag.sh"],
+                "documentation": "docs/secure-diagnostics.md",
+            },
+            "installerPreflight": {
+                "path": "tools/kordex-install-preflight",
+                "sourceRevision": source_commit,
+                "sha256": files["tools/kordex-install-preflight"],
+                "support": ["tools/kordex_install_preflight.py", "tools/kordex_safe_diag.py"],
+                "documentation": "docs/installer-preflight.md",
             }
         },
         "files": files,
@@ -693,6 +711,28 @@ def _read_yaml(path: Path) -> dict:
     return result
 
 
+CUSTOMER_DIAGNOSTIC_TOOLS = (
+    ("scripts/kordex-safe-diag", "kordex-safe-diag", True),
+    ("scripts/kordex_safe_diag.py", "kordex_safe_diag.py", True),
+    ("scripts/lib/safe-diag.sh", "lib/safe-diag.sh", False),
+    ("scripts/kordex-install-preflight", "kordex-install-preflight", True),
+    ("scripts/kordex_install_preflight.py", "kordex_install_preflight.py", True),
+)
+
+
+def _copy_customer_diagnostic_tools(source_root: Path, destination: Path) -> None:
+    """Copy reviewed read-only support tools into a customer package directory."""
+    destination.mkdir(parents=True, exist_ok=True)
+    for source_rel, target_rel, executable in CUSTOMER_DIAGNOSTIC_TOOLS:
+        source = source_root / source_rel
+        if source.is_symlink() or not source.is_file():
+            raise ReleaseError(f"customer diagnostic tool is missing or unsafe: {source_rel}")
+        target = destination / target_rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+        target.chmod(0o755 if executable else 0o644)
+
+
 def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, dict], tag: str) -> None:
     source = source_root / "deployments" / "kustomize"
     grants_source = source_root / "deployments" / "local" / "postgres-runtime-grants.sql"
@@ -715,6 +755,7 @@ def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, di
     seed_destination = tools_destination / "seed_agent_identity_secret.py"
     shutil.copyfile(seed_source, seed_destination)
     seed_destination.chmod(0o755)
+    _copy_customer_diagnostic_tools(source_root, tools_destination)
     overlay_path = destination / "overlays/self-managed/kustomization.yaml"
     overlay = _read_yaml(overlay_path)
     replacements = {"kordex/agent": "agent", "kordex/operator": "operator"}
@@ -766,6 +807,10 @@ def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, di
         "private-management-CA component is included for private HTTPS endpoints. Python 3 is "
         "required for the packaged `tools/seed_agent_identity_secret.py` helper, which initializes "
         "only the agent identity Secret's public empty-state marker before the agent starts.\n\n"
+        "The extracted customer package also includes `tools/kordex-install-preflight` and "
+        "`tools/kordex-safe-diag` with their supporting files. Run preflight from the parent "
+        "artifact directory before applying this overlay; use only documented allowlisted "
+        "safe-inspection commands for credential-sensitive diagnostics.\n\n"
         "Render with `kubectl kustomize overlays/self-managed` from this directory. "
         "Apply only after reviewing the rendered resources and provisioning the "
         "short-lived enrollment secret using the documented onboarding workflow.\n",
@@ -879,7 +924,8 @@ def _write_installation(path: Path, tag: str, source_commit: str, images: list[d
         "a management-hub Kustomize installer, and a managed-cluster agent/operator "
         "installer. PostgreSQL, the OIDC provider, HTTPS gateway, certificates, and "
         "secret management are site-provided prerequisites. Python 3 is required for the "
-        "guided read-only Kustomize enrollment helper included with the spoke installer.", "",
+        "guided read-only Kustomize enrollment helper included with the spoke installer. "
+        "The extracted package also contains diagnostic and installation preflight tools under tools/.", "",
         "## Generate signing keys", "",
         "The source-pinned `tools/kordex-keygen` utility is included for Linux/amd64. "
         "It writes the maintenance key seed in the format expected by the API and its "
@@ -890,6 +936,13 @@ def _write_installation(path: Path, tag: str, source_commit: str, images: list[d
         "./tools/kordex-keygen --private-file site-secrets/maintenance.seed --public-file site-secrets/keys.json",
         "./tools/kordex-keygen --private-file site-secrets/audit.seed --public-file site-secrets/audit-keys.json",
         "```", "",
+        "## Preflight and safe diagnostics", "",
+        "Run tools/kordex-install-preflight static against the extracted package and deployment inputs before installation. "
+        "Its live mode checks only the supplied endpoints and local prerequisites; it does not mutate cluster resources. "
+        "See docs/installer-preflight.md.", "",
+        "Use tools/kordex-safe-diag k8s-inspect for the documented allowlisted Kubernetes metadata output. "
+        "Redaction and safe-inspection tools are defense in depth; they do not make arbitrary commands that read "
+        "credentials safe to display or log. See docs/secure-diagnostics.md.", "",
         "## Images", "",
     ]
     lines.extend(f"- `{item['component']}`: `{item['reference']}`" for item in images)

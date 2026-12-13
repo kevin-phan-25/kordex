@@ -1,8 +1,13 @@
 # Secure Diagnostics and Credential Disclosure Prevention
 
+The extracted Community installer includes these reviewed tools under
+`tools/` (including `tools/lib/safe-diag.sh`) and this guide under `docs/`.
+Their contents are covered by `SHA256SUMS` and `release-manifest.json`. In a
+source checkout, the tools are under `scripts/`.
+
 KORDEX provides reusable, dependency-free diagnostic helpers to prevent
-accidental credential disclosure during local development, CI, and GCP
-qualification runs.
+accidental credential disclosure during local development, CI, qualification,
+and customer-support workflows.
 
 ## Tools
 
@@ -38,16 +43,16 @@ qualification runs.
 
 ```bash
 # Inspect Secrets safely (metadata + key names/sizes only, never values):
-scripts/kordex-safe-diag k8s-inspect -n kordex-system --resource secrets
+tools/kordex-safe-diag k8s-inspect -n kordex-system --resource secrets
 
 # Pipe kubectl JSON directly into allowlisted inspection:
-kubectl -n kordex-system get pods -o json | scripts/kordex-safe-diag k8s-inspect
+kubectl -n kordex-system get pods -o json | tools/kordex-safe-diag k8s-inspect
 
 # Run a diagnostic command with sanitized JSON output:
-scripts/kordex-safe-diag run -- kubectl -n kordex-system get events
+tools/kordex-safe-diag run -- kubectl -n kordex-system get events
 
 # Protect sensitive shell steps from `set -x` trace leaks:
-source scripts/lib/safe-diag.sh
+source tools/lib/safe-diag.sh
 kordex_with_trace_disabled curl -sS --config "$curl_cfg_0600" https://hub.example/healthz
 ```
 
