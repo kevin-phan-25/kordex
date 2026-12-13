@@ -4,14 +4,147 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
+	"sort"
+	"strings"
 	"testing"
 	"time"
 
 	"kordex.local/api/protocol"
 	"kordex.local/control-plane/internal/store"
+	"kordex.local/control-plane/migrations"
 )
+
+func TestRetiredRecoveryOperatorKeyIsRevokedByMigration(t *testing.T) {
+	dsn := os.Getenv("KORDEX_TEST_DATABASE_URL")
+	if dsn == "" {
+		if os.Getenv("CI") == "true" {
+			t.Fatal("disposable database required in CI")
+		}
+		t.Skip("set KORDEX_TEST_DATABASE_URL to a disposable PostgreSQL database")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	db, err := openIsolatedRecoveryDatabase(t, ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names, err := fs.Glob(migrations.Files, "*.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(names)
+	if len(names) < 32 {
+		t.Fatalf("expected lifecycle migrations through 032, found %d", len(names))
+	}
+	if _, err = db.Pool.Exec(ctx, `CREATE TABLE schema_migrations (version integer PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())`); err != nil {
+		t.Fatal(err)
+	}
+	for i, name := range names[:29] {
+		data, readErr := migrations.Files.ReadFile(name)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		checksum := fmt.Sprintf("%x", sha256.Sum256(data))
+		tx, beginErr := db.Pool.Begin(ctx)
+		if beginErr != nil {
+			t.Fatal(beginErr)
+		}
+		if _, err = tx.Exec(ctx, string(data)); err == nil {
+			_, err = tx.Exec(ctx, "INSERT INTO schema_migrations(version,checksum) VALUES ($1,$2)", i+1, checksum)
+		}
+		if err == nil {
+			err = tx.Commit(ctx)
+		} else {
+			_ = tx.Rollback(ctx)
+		}
+		if err != nil {
+			t.Fatalf("apply predecessor migration %d (%s): %v", i+1, name, err)
+		}
+	}
+	request := store.NewID()
+	org, err := db.CreateOrganization(ctx, "retired-key-migration-"+store.NewID(), "admin", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for subject, role := range map[string]string{"admin": "administrator", "approver": "approver"} {
+		if err = db.SetMembership(ctx, org.ID, subject, role, "admin", store.NewID()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	site, err := db.CreateSite(ctx, org.ID, "site", "region", "admin", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fleet, err := db.CreateFleet(ctx, org.ID, "fleet", "admin", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cluster, err := db.CreateCluster(ctx, store.Cluster{OrganizationID: org.ID, FleetID: fleet.ID, SiteID: site.ID, Name: "retired", Provider: "self-managed"}, "admin", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clusterUID := "legacy-uid-" + store.NewID()
+	recoveryPublic, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Pool.Exec(ctx, `UPDATE clusters SET cluster_uid=$2,recovery_operator_public_key=$3 WHERE id=$1`, cluster.ID, clusterUID, []byte(recoveryPublic)); err != nil {
+		t.Fatal(err)
+	}
+	agentPublic, agentPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := db.IssueEnrollment(ctx, org.ID, cluster.ID, "oidc:admin", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enrollment := protocol.Enrollment{ClusterID: cluster.ID, ClusterUID: clusterUID, Token: token.Token, PublicKey: protocol.EncodeKey(agentPublic)}
+	enrollment.Proof = protocol.Proof(agentPrivate, protocol.EnrollmentMessage(enrollment))
+	if _, err = db.EnrollAgent(ctx, enrollment, request); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.RevokeAgent(ctx, org.ID, cluster.ID, "oidc:admin", request); err != nil {
+		t.Fatal(err)
+	}
+	retirement, err := db.InitiateRegistrationRetirement(ctx, org.ID, cluster.ID, clusterUID, protocol.KeyID(recoveryPublic), "legacy retirement before key lifecycle", "oidc:admin", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(ctx, `UPDATE clusters SET registration_retired_at=now() WHERE id=$1`, cluster.ID); err == nil {
+		_, err = tx.Exec(ctx, `UPDATE cluster_registration_retirements SET state='Retired',approved_by='oidc:approver',approved_at=now() WHERE id=$1`, retirement.ID)
+	}
+	if err == nil {
+		err = tx.Commit(ctx)
+	} else {
+		_ = tx.Rollback(ctx)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var state, revokedBy string
+	var revokedAt, retiredAt time.Time
+	if err = db.Pool.QueryRow(ctx, `SELECT k.state,k.revoked_by,k.revoked_at,c.registration_retired_at
+FROM cluster_recovery_operator_keys k JOIN clusters c ON c.id=k.cluster_id WHERE k.cluster_id=$1`, cluster.ID).
+		Scan(&state, &revokedBy, &revokedAt, &retiredAt); err != nil {
+		t.Fatal(err)
+	}
+	if state != "Revoked" || revokedBy != "oidc:approver" || !revokedAt.Equal(retiredAt) {
+		t.Fatalf("migration did not revoke the previously retired key at its retirement boundary: state=%q actor=%q revokedAt=%s retiredAt=%s", state, revokedBy, revokedAt, retiredAt)
+	}
+}
 
 func TestRetiredRegistrationCanBeReplacedWithoutReusingAuthority(t *testing.T) {
 	dsn := os.Getenv("KORDEX_TEST_DATABASE_URL")
@@ -239,6 +372,26 @@ VALUES($1,$2,$3,$4,$5,$6,'retirement-target-node','node','{}'::jsonb,1,0,'Pendin
 	}
 	if retired.State != "Retired" || retired.InitiatedBy == retired.ApprovedBy || retired.RecoveryOperatorKeyID != keyID {
 		t.Fatalf("retirement record lost identity or independent approval: %+v", retired)
+	}
+	var receiptKeyState, receiptKeyActor, receiptKeyReason string
+	var keyRevokedAt, registrationRetiredAt time.Time
+	if err = db.Pool.QueryRow(ctx, `SELECT k.state,k.revoked_by,k.revocation_reason,k.revoked_at,c.registration_retired_at
+FROM cluster_recovery_operator_keys k JOIN clusters c ON c.id=k.cluster_id
+WHERE k.cluster_id=$1 AND k.key_id=$2`, oldCluster.ID, keyID).Scan(
+		&receiptKeyState, &receiptKeyActor, &receiptKeyReason, &keyRevokedAt, &registrationRetiredAt); err != nil {
+		t.Fatal(err)
+	}
+	if receiptKeyState != "Revoked" || receiptKeyActor != "oidc:approver" || keyRevokedAt.IsZero() || !keyRevokedAt.Equal(registrationRetiredAt) || !strings.Contains(receiptKeyReason, "registration retired") {
+		t.Fatalf("retirement did not revoke the pinned recovery key atomically: state=%q actor=%q reason=%q keyAt=%s retiredAt=%s", receiptKeyState, receiptKeyActor, receiptKeyReason, keyRevokedAt, registrationRetiredAt)
+	}
+	roguePublic, _, keyErr := ed25519.GenerateKey(rand.Reader)
+	if keyErr != nil {
+		t.Fatal(keyErr)
+	}
+	if _, keyErr = db.Pool.Exec(ctx, `INSERT INTO cluster_recovery_operator_keys
+(cluster_id,organization_id,generation,key_id,public_key,state,registered_by)
+VALUES ($1,$2,2,$3,$4,'Active','test')`, oldCluster.ID, org.ID, protocol.KeyID(roguePublic), []byte(roguePublic)); keyErr == nil {
+		t.Fatal("retired registration accepted a replacement Active recovery receipt key")
 	}
 	if _, err = db.CheckAgent(ctx, oldCluster.ID, oldIdentity.KeyID, "post-retirement-nonce"); !errors.Is(err, store.ErrUnauthorized) {
 		t.Fatalf("revoked old agent credential remained usable: %v", err)

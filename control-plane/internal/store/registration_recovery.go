@@ -638,6 +638,13 @@ WHERE id=$1 AND cluster_id=$2 AND organization_id=$3 FOR UPDATE`, completion.Rec
 		receipt.TransferredAt.Before(authorization.IssuedAt.Add(-protocol.ClockSkew)) || receipt.TransferredAt.After(authorization.ExpiresAt) {
 		return ErrUnauthorized
 	}
+	// Persist the operator-signed receipt with a database-assigned timestamp in
+	// the same transaction as the identity/fencing change. This is the trusted
+	// historical record used to distinguish completed recoveries from forged,
+	// self-asserted backdated receipts after key rotation.
+	if err = recordVerifiedRecoveryTransferReceipt(ctx, tx, org, cluster, ed25519.PublicKey(operatorPublic), completion.TransferReceipt); err != nil {
+		return err
+	}
 	if state == "Applied" && generation == completion.FencingGeneration {
 		var activeRegistration, activeKey string
 		if err = tx.QueryRow(ctx, `SELECT registration_id::text,key_id FROM agent_identities WHERE cluster_id=$1`, completion.ManagedClusterID).Scan(&activeRegistration, &activeKey); err != nil {

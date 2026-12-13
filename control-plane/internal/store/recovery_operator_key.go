@@ -458,43 +458,42 @@ func canonicalTransferReceiptHash(receipt protocol.SignedRegistrationRecoveryTra
 	return hex.EncodeToString(sum[:]), raw, nil
 }
 
-// RecordVerifiedRecoveryTransferReceipt persists a server-timestamped copy of
-// a transfer receipt verified against the cluster's currently Active operator
-// receipt key. Later historical verification requires this trusted record so a
-// compromised revoked key cannot forge backdated historical receipts.
-func (s *Store) RecordVerifiedRecoveryTransferReceipt(
+// recordVerifiedRecoveryTransferReceipt records a receipt only inside the same
+// transaction that completes registration recovery. The caller holds the
+// cluster row lock and has checked the receipt against the signed recovery
+// authorization; this function binds it again to the currently pinned key.
+func recordVerifiedRecoveryTransferReceipt(
 	ctx context.Context,
+	tx pgx.Tx,
 	org, cluster string,
+	pinnedPublic ed25519.PublicKey,
 	receipt protocol.SignedRegistrationRecoveryTransferReceipt,
-) (RecoveryOperatorKeyRecord, error) {
-	tx, err := s.Pool.Begin(ctx)
-	if err != nil {
-		return RecoveryOperatorKeyRecord{}, err
+) error {
+	if len(pinnedPublic) != ed25519.PublicKeySize || receipt.Receipt.KeyID != protocol.KeyID(pinnedPublic) ||
+		protocol.VerifyRegistrationRecoveryTransfer(receipt, pinnedPublic) != nil {
+		return ErrUnauthorized
 	}
-	defer tx.Rollback(ctx)
-
 	var active RecoveryOperatorKeyRecord
-	err = tx.QueryRow(ctx, `SELECT cluster_id,organization_id,generation,key_id,public_key,state,registered_by,registered_at,rotation_id,revoked_at,revoked_by,revocation_reason
-FROM cluster_recovery_operator_keys WHERE cluster_id=$1 AND organization_id=$2 AND state='Active' FOR SHARE`, cluster, org).Scan(
+	err := tx.QueryRow(ctx, `SELECT k.cluster_id,k.organization_id,k.generation,k.key_id,k.public_key,k.state,k.registered_by,k.registered_at,k.rotation_id,k.revoked_at,k.revoked_by,k.revocation_reason
+FROM cluster_recovery_operator_keys k
+JOIN clusters c ON c.id=k.cluster_id
+WHERE k.cluster_id=$1 AND k.organization_id=$2 AND k.state='Active'
+  AND k.public_key=$3 AND c.registration_retired_at IS NULL
+  AND c.recovery_operator_public_key=$3
+FOR SHARE OF k`, cluster, org, []byte(pinnedPublic)).Scan(
 		&active.ClusterID, &active.OrganizationID, &active.Generation, &active.KeyID,
 		&active.PublicKey, &active.State, &active.RegisteredBy, &active.RegisteredAt,
 		&active.RotationID, &active.RevokedAt, &active.RevokedBy, &active.RevocationReason,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return RecoveryOperatorKeyRecord{}, ErrUnauthorized
+		return ErrUnauthorized
 	}
 	if err != nil {
-		return RecoveryOperatorKeyRecord{}, err
-	}
-	if active.KeyID != receipt.Receipt.KeyID || len(active.PublicKey) != ed25519.PublicKeySize {
-		return RecoveryOperatorKeyRecord{}, ErrUnauthorized
-	}
-	if err := protocol.VerifyRegistrationRecoveryTransfer(receipt, ed25519.PublicKey(active.PublicKey)); err != nil {
-		return RecoveryOperatorKeyRecord{}, ErrUnauthorized
+		return err
 	}
 	digest, rawJSON, err := canonicalTransferReceiptHash(receipt)
 	if err != nil {
-		return RecoveryOperatorKeyRecord{}, err
+		return err
 	}
 	if _, err = tx.Exec(ctx, `INSERT INTO cluster_recovery_receipt_records (
   recovery_id,organization_id,cluster_id,operator_key_id,operator_key_generation,receipt_sha256,receipt_json
@@ -502,21 +501,19 @@ FROM cluster_recovery_operator_keys WHERE cluster_id=$1 AND organization_id=$2 A
 ON CONFLICT (recovery_id) DO NOTHING`,
 		receipt.Receipt.RecoveryID, org, cluster, active.KeyID, active.Generation, digest, rawJSON,
 	); err != nil {
-		return RecoveryOperatorKeyRecord{}, classify(err)
+		return classify(err)
 	}
-	// Verify idempotent match if row already existed.
-	var storedDigest string
-	if err = tx.QueryRow(ctx, `SELECT receipt_sha256 FROM cluster_recovery_receipt_records WHERE recovery_id=$1 AND cluster_id=$2 AND organization_id=$3`,
-		receipt.Receipt.RecoveryID, cluster, org).Scan(&storedDigest); err != nil {
-		return RecoveryOperatorKeyRecord{}, err
+	var storedKeyID, storedDigest string
+	var storedGeneration int64
+	if err = tx.QueryRow(ctx, `SELECT operator_key_id,operator_key_generation,receipt_sha256
+FROM cluster_recovery_receipt_records WHERE recovery_id=$1 AND cluster_id=$2 AND organization_id=$3`,
+		receipt.Receipt.RecoveryID, cluster, org).Scan(&storedKeyID, &storedGeneration, &storedDigest); err != nil {
+		return err
 	}
-	if storedDigest != digest {
-		return RecoveryOperatorKeyRecord{}, ErrConflict
+	if storedKeyID != active.KeyID || storedGeneration != active.Generation || storedDigest != digest {
+		return ErrConflict
 	}
-	if err = tx.Commit(ctx); err != nil {
-		return RecoveryOperatorKeyRecord{}, err
-	}
-	return active, nil
+	return nil
 }
 
 // VerifyHistoricalRecoveryTransferReceipt verifies a previously signed operator

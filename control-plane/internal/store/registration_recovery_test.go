@@ -345,10 +345,40 @@ has_column_privilege('kordex_runtime','agent_identities','registration_id','UPDA
 	if generation != 1 || state != "Applied" {
 		t.Fatalf("recovery completion left generation=%d state=%q", generation, state)
 	}
+	var recordedKeyID, recordedDigest string
+	var recordedGeneration int64
+	var recordedAt time.Time
+	if err = db.Pool.QueryRow(ctx, `SELECT operator_key_id,operator_key_generation,receipt_sha256,recorded_at
+FROM cluster_recovery_receipt_records WHERE recovery_id=$1`, recoveryID).Scan(&recordedKeyID, &recordedGeneration, &recordedDigest, &recordedAt); err != nil {
+		t.Fatalf("successful recovery did not atomically record its trusted transfer receipt: %v", err)
+	}
+	if recordedKeyID != protocol.KeyID(recoveryOperatorPublic) || recordedGeneration != 1 || recordedDigest == "" || recordedAt.IsZero() {
+		t.Fatalf("trusted receipt record has unexpected identity: key=%q generation=%d digest=%q recordedAt=%s", recordedKeyID, recordedGeneration, recordedDigest, recordedAt)
+	}
+	if err = db.SetMembership(ctx, org.ID, "recovery-key-approver", "administrator", "test", request); err != nil {
+		t.Fatal(err)
+	}
+	rotatedPublic, rotatedPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotationRequest := store.NewID()
+	rotationPoP := signPoPForTest(t, org.ID, cluster.ID, protocol.KeyID(recoveryOperatorPublic), rotationRequest, 2, rotatedPublic, rotatedPrivate)
+	rotation, err := db.InitiateRecoveryOperatorKeyRotation(ctx, org.ID, cluster.ID, "test", "oidc:test", rotationRequest, rotatedPublic, rotationPoP, "rotate after successful recovery")
+	if err != nil {
+		t.Fatalf("initiate post-recovery operator-key rotation: %v", err)
+	}
+	if _, err = db.ApproveRecoveryOperatorKeyRotation(ctx, org.ID, cluster.ID, rotation.ID, "recovery-key-approver", "oidc:recovery-key-approver", store.NewID()); err != nil {
+		t.Fatalf("approve post-recovery operator-key rotation: %v", err)
+	}
+	verifiedHistoricalKey, err := db.VerifyHistoricalRecoveryTransferReceipt(ctx, org.ID, cluster.ID, completion.TransferReceipt)
+	if err != nil || verifiedHistoricalKey.Generation != 1 || verifiedHistoricalKey.State != "Revoked" {
+		t.Fatalf("receipt from actual completed recovery did not verify after key rotation: key=%+v err=%v", verifiedHistoricalKey, err)
+	}
 	verifyRuntimeRecoveryStateGuards(t, ctx, db, org.ID, permanentClusterID, recoveryID, cluster.ID, staleEvidenceID)
 	var recoveryAuditEvents int
-	if err = db.Pool.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE organization_id=$1 AND resource_id=$2 AND action LIKE 'registration_recovery.%'`, org.ID, cluster.ID).Scan(&recoveryAuditEvents); err != nil || recoveryAuditEvents != 5 {
-		t.Fatalf("recovery decisions were not recorded exactly once in audit history: events=%d err=%v", recoveryAuditEvents, err)
+	if err = db.Pool.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE organization_id=$1 AND resource_id=$2 AND action LIKE 'registration_recovery.%'`, org.ID, cluster.ID).Scan(&recoveryAuditEvents); err != nil || recoveryAuditEvents != 7 {
+		t.Fatalf("recovery and operator-key decisions were not recorded exactly once in audit history: events=%d err=%v", recoveryAuditEvents, err)
 	}
 	var clusterCount int
 	var stableUID string
@@ -396,7 +426,7 @@ has_column_privilege('kordex_runtime','agent_identities','registration_id','UPDA
 		NewIdentityKeyID: cancellationEvidence.NewIdentityKeyID, ClusterUID: "cluster-uid", ObservedHolderID: replacementID,
 		ExpectedLeaseResourceVersion: cancellationEvidence.LeaseResourceVersion, ObservedLeaseResourceVersion: "resource-version-still-old-holder",
 		ExpectedFencingGeneration: 1, FencingGeneration: 1, OperationDigest: operationDigest, ObservedAt: observedAt,
-	}, recoveryOperatorPrivate)
+	}, rotatedPrivate)
 	if err != nil {
 		t.Fatal(err)
 	}

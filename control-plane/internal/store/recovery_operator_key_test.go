@@ -50,21 +50,23 @@ func TestRecoveryOperatorKeyLifecycleRotationAndHistoricalVerification(t *testin
 	}
 
 	// Verify restricted kordex_runtime privileges on key history, rotations, and receipt records.
-	var selKeys, updKeys, delKeys, updKeyState, delRot, updRec, delRec bool
+	var selKeys, updKeys, delKeys, updKeyState, delRot, insRec, backdateRec, updRec, delRec bool
 	if err = db.Pool.QueryRow(ctx, `SELECT
 has_table_privilege('kordex_runtime','cluster_recovery_operator_keys','SELECT'),
 has_table_privilege('kordex_runtime','cluster_recovery_operator_keys','UPDATE'),
 has_table_privilege('kordex_runtime','cluster_recovery_operator_keys','DELETE'),
 has_column_privilege('kordex_runtime','cluster_recovery_operator_keys','state','UPDATE'),
 has_table_privilege('kordex_runtime','cluster_recovery_operator_key_rotations','DELETE'),
+has_column_privilege('kordex_runtime','cluster_recovery_receipt_records','receipt_json','INSERT'),
+has_column_privilege('kordex_runtime','cluster_recovery_receipt_records','recorded_at','INSERT'),
 has_table_privilege('kordex_runtime','cluster_recovery_receipt_records','UPDATE'),
 has_table_privilege('kordex_runtime','cluster_recovery_receipt_records','DELETE')`).Scan(
-		&selKeys, &updKeys, &delKeys, &updKeyState, &delRot, &updRec, &delRec); err != nil {
+		&selKeys, &updKeys, &delKeys, &updKeyState, &delRot, &insRec, &backdateRec, &updRec, &delRec); err != nil {
 		t.Fatal(err)
 	}
-	if !selKeys || updKeys || delKeys || !updKeyState || delRot || updRec || delRec {
-		t.Fatalf("runtime privileges not narrowly scoped: selKeys=%t updKeys=%t delKeys=%t updKeyState=%t delRot=%t updRec=%t delRec=%t",
-			selKeys, updKeys, delKeys, updKeyState, delRot, updRec, delRec)
+	if !selKeys || updKeys || delKeys || !updKeyState || delRot || !insRec || backdateRec || updRec || delRec {
+		t.Fatalf("runtime privileges not narrowly scoped: selKeys=%t updKeys=%t delKeys=%t updKeyState=%t delRot=%t insRec=%t backdateRec=%t updRec=%t delRec=%t",
+			selKeys, updKeys, delKeys, updKeyState, delRot, insRec, backdateRec, updRec, delRec)
 	}
 
 	org, err := db.CreateOrganization(ctx, "key-rot-"+store.NewID(), "admin1", store.NewID())
@@ -116,8 +118,15 @@ has_table_privilege('kordex_runtime','cluster_recovery_receipt_records','DELETE'
 	if err = db.RegisterRegistrationRecoveryOperatorKey(ctx, org.ID, cluster.ID, "admin1", "oidc:admin1", store.NewID(), key1Pub); err != nil {
 		t.Fatalf("register initial key: %v", err)
 	}
+	if _, err = db.Pool.Exec(ctx, `INSERT INTO cluster_recovery_operator_keys
+(cluster_id,organization_id,generation,key_id,public_key,state,registered_by,revoked_at,revoked_by,revocation_reason)
+VALUES ($1,$2,2,$3,$4,'Revoked','attacker',now(),'attacker','fabricated history')`,
+		cluster.ID, org.ID, protocol.KeyID(key3Pub), []byte(key3Pub)); err == nil {
+		t.Fatal("database accepted fabricated revoked recovery-key history")
+	}
 
-	// Sign AND record a trusted historical receipt with key1 BEFORE rotation.
+	// Sign a receipt-shaped record with key1; without successful recovery it is
+	// intentionally not trusted historical evidence.
 	preRotationTime := time.Now().UTC().Add(-2 * time.Minute)
 	histReceipt, err := protocol.SignRegistrationRecoveryTransfer(protocol.RegistrationRecoveryTransferReceipt{
 		Version:                      protocol.Version,
@@ -139,8 +148,10 @@ has_table_privilege('kordex_runtime','cluster_recovery_receipt_records','DELETE'
 	if err != nil {
 		t.Fatalf("sign historical receipt: %v", err)
 	}
-	if _, err = db.RecordVerifiedRecoveryTransferReceipt(ctx, org.ID, cluster.ID, histReceipt); err != nil {
-		t.Fatalf("record verified receipt before rotation: %v", err)
+	// A valid signature alone is not a trusted historical record. Receipts are
+	// recorded only transactionally by successful registration recovery.
+	if _, err = db.VerifyHistoricalRecoveryTransferReceipt(ctx, org.ID, cluster.ID, histReceipt); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("uncommitted receipt was accepted as trusted history: %v", err)
 	}
 
 	// 2. Non-admin cannot initiate rotation; missing or wrong-key PoP rejected.
@@ -224,11 +235,10 @@ has_table_privilege('kordex_runtime','cluster_recovery_receipt_records','DELETE'
 		t.Fatalf("unexpected key history: %+v", keys)
 	}
 
-	// 10. Trusted pre-revocation recorded receipt STILL verifies; backdated FORGED receipt signed by
-	//     compromised key1 AFTER revocation (with backdated TransferredAt) MUST BE REJECTED!
-	matchedKey, err := db.VerifyHistoricalRecoveryTransferReceipt(ctx, org.ID, cluster.ID, histReceipt)
-	if err != nil || matchedKey.Generation != 1 || matchedKey.State != "Revoked" {
-		t.Fatalf("trusted recorded historical receipt should verify against revoked gen 1: key=%+v err=%v", matchedKey, err)
+	// 10. A valid but unrecorded receipt and a forged backdated receipt signed
+	//     with the compromised key MUST both be rejected.
+	if _, err = db.VerifyHistoricalRecoveryTransferReceipt(ctx, org.ID, cluster.ID, histReceipt); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("unrecorded historical receipt signed by revoked key was accepted: %v", err)
 	}
 	backdatedForged, err := protocol.SignRegistrationRecoveryTransfer(protocol.RegistrationRecoveryTransferReceipt{
 		Version:                      protocol.Version,
@@ -249,9 +259,6 @@ has_table_privilege('kordex_runtime','cluster_recovery_receipt_records','DELETE'
 	}, key1Priv)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if _, err = db.RecordVerifiedRecoveryTransferReceipt(ctx, org.ID, cluster.ID, backdatedForged); !errors.Is(err, store.ErrUnauthorized) {
-		t.Fatalf("expected ErrUnauthorized trying to record receipt signed by revoked key1, got %v", err)
 	}
 	if _, err = db.VerifyHistoricalRecoveryTransferReceipt(ctx, org.ID, cluster.ID, backdatedForged); !errors.Is(err, store.ErrUnauthorized) {
 		t.Fatalf("expected ErrUnauthorized for backdated forged historical receipt, got %v", err)
