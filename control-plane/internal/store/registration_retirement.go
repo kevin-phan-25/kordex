@@ -153,9 +153,9 @@ func (s *Store) ApproveRegistrationRetirement(ctx context.Context, org, cluster,
 	if _, err = lockOrganization(ctx, tx, org); err != nil {
 		return result, err
 	}
-	var clusterUID, keyID string
-	err = tx.QueryRow(ctx, `SELECT cluster_uid,recovery_operator_key_id FROM cluster_registration_retirements
-WHERE id=$1 AND organization_id=$2 AND cluster_id=$3 AND state='PendingApproval' FOR UPDATE`, retirementID, org, cluster).Scan(&clusterUID, &keyID)
+	var clusterUID, keyID, reason string
+	err = tx.QueryRow(ctx, `SELECT cluster_uid,recovery_operator_key_id,reason FROM cluster_registration_retirements
+WHERE id=$1 AND organization_id=$2 AND cluster_id=$3 AND state='PendingApproval' FOR UPDATE`, retirementID, org, cluster).Scan(&clusterUID, &keyID, &reason)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return result, ErrNotFound
 	}
@@ -171,6 +171,15 @@ WHERE id=$1 AND organization_id=$2 AND cluster_id=$3 AND state='PendingApproval'
 	}
 	if actor == "" || actor == initiator {
 		return result, ErrUnauthorized
+	}
+	tag, err := tx.Exec(ctx, `UPDATE cluster_recovery_operator_keys
+SET state='Revoked',revoked_at=now(),revoked_by=$4,revocation_reason=$5
+WHERE cluster_id=$1 AND organization_id=$2 AND key_id=$3 AND state='Active'`, cluster, org, keyID, actor, "registration retired: "+reason)
+	if err != nil {
+		return result, classify(err)
+	}
+	if tag.RowsAffected() != 1 {
+		return result, ErrConflict
 	}
 	if _, err = tx.Exec(ctx, `UPDATE clusters SET registration_retired_at=now() WHERE id=$1 AND registration_retired_at IS NULL`, cluster); err != nil {
 		return result, classify(err)

@@ -93,6 +93,10 @@ func (s *Server) registerFleetRoutes(mux *http.ServeMux) {
 	}
 	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries", s.auth(http.HandlerFunc(s.registrationRecoveryAdmin)))
 	mux.Handle("PUT /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-key", s.auth(http.HandlerFunc(s.registrationRecoveryAdmin)))
+	mux.Handle("GET /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-keys", s.auth(http.HandlerFunc(s.recoveryOperatorKeyAdmin)))
+	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-key-rotations", s.auth(http.HandlerFunc(s.recoveryOperatorKeyAdmin)))
+	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-key-rotations/{rotationID}/approve", s.auth(http.HandlerFunc(s.recoveryOperatorKeyAdmin)))
+	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-key-rotations/{rotationID}/reject", s.auth(http.HandlerFunc(s.recoveryOperatorKeyAdmin)))
 	mux.Handle("GET /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}", s.auth(http.HandlerFunc(s.registrationRecoveryAdmin)))
 	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}/cancel", s.auth(http.HandlerFunc(s.registrationRecoveryAdmin)))
 	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}/approve", s.auth(http.HandlerFunc(s.registrationRecoveryAdmin)))
@@ -100,6 +104,8 @@ func (s *Server) registerFleetRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements/{retirementID}", s.auth(http.HandlerFunc(s.registrationRetirementAdmin)))
 	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements/{retirementID}/approve", s.auth(http.HandlerFunc(s.registrationRetirementAdmin)))
 	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements/{retirementID}/reject", s.auth(http.HandlerFunc(s.registrationRetirementAdmin)))
+	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens/cancel", s.auth(http.HandlerFunc(s.registrationAbandonmentAdmin)))
+	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/abandon", s.auth(http.HandlerFunc(s.registrationAbandonmentAdmin)))
 	for _, method := range []string{"GET", "POST"} {
 		mux.Handle(method+" /v1/organizations/{organizationID}/clusters/{clusterID}/operations", s.auth(http.HandlerFunc(s.operationAdmin)))
 	}
