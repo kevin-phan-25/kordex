@@ -177,6 +177,7 @@ BEGIN
   RETURN NULL;
 END
 $$;
+REVOKE ALL ON FUNCTION kordex_require_terminal_registration_rotation_invariant() FROM PUBLIC;
 
 CREATE CONSTRAINT TRIGGER clusters_terminal_registration_rotation_invariant
   AFTER UPDATE OF registration_retired_at,registration_abandoned_at ON clusters

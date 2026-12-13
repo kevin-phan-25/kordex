@@ -47,6 +47,31 @@ $role$`); err != nil {
 	if _, err = db.Pool.Exec(ctx, string(grants)); err != nil {
 		t.Fatalf("apply supported PostgreSQL runtime grants: %v", err)
 	}
+	var runtimeCanExecuteLockHelper, runtimeCanExecuteInvariant bool
+	if err = db.Pool.QueryRow(ctx, `SELECT
+has_function_privilege('kordex_runtime','public.kordex_lock_nonterminal_registration_for_recovery_rotation()','EXECUTE'),
+has_function_privilege('kordex_runtime','public.kordex_require_terminal_registration_rotation_invariant()','EXECUTE')`).Scan(
+		&runtimeCanExecuteLockHelper, &runtimeCanExecuteInvariant); err != nil {
+		t.Fatal(err)
+	}
+	if runtimeCanExecuteLockHelper || runtimeCanExecuteInvariant {
+		t.Fatalf("trigger-only SECURITY DEFINER helpers must not be executable by the runtime role: lock=%t invariant=%t", runtimeCanExecuteLockHelper, runtimeCanExecuteInvariant)
+	}
+	waitForLock := func(query string, args ...any) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			var waiting bool
+			if queryErr := db.Pool.QueryRow(ctx, query, args...).Scan(&waiting); queryErr != nil {
+				t.Fatalf("inspect PostgreSQL lock wait: %v", queryErr)
+			}
+			if waiting {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("expected PostgreSQL lock wait was not observed")
+	}
 	org, err := db.CreateOrganization(ctx, "rotation-terminal-"+store.NewID(), "admin1", store.NewID())
 	if err != nil {
 		t.Fatal(err)
@@ -112,6 +137,40 @@ $role$`); err != nil {
 			t.Fatalf("initiate rotation: %v", keyErr)
 		}
 		return cluster, rotation, protocol.KeyID(oldPub)
+	}
+
+	// Rejection must take the cluster lock before the rotation row, matching
+	// approval. Otherwise a rejection can hold the rotation row while its
+	// deferred commit trigger waits for a cluster lock held by an approver.
+	lockOrderCluster, lockOrderRotation, _ := newPendingRotation("reject-lock-order", true)
+	lockOrderTx, err := db.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lockedClusterID string
+	if err = lockOrderTx.QueryRow(ctx, `SELECT id FROM clusters WHERE id=$1 FOR UPDATE`, lockOrderCluster.ID).Scan(&lockedClusterID); err != nil {
+		_ = lockOrderTx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	rejectDone := make(chan error, 1)
+	go func() {
+		rejectDone <- db.RejectRecoveryOperatorKeyRotation(ctx, org.ID, lockOrderCluster.ID, lockOrderRotation.ID, "admin2", "oidc:admin2", store.NewID())
+	}()
+	waitForLock(`SELECT EXISTS (
+ SELECT 1 FROM pg_stat_activity
+ WHERE datname=current_database() AND state='active' AND wait_event_type='Lock'
+   AND query LIKE 'SELECT organization_id FROM clusters WHERE id=$1 FOR UPDATE%'
+)`)
+	var lockOrderState string
+	if err = lockOrderTx.QueryRow(ctx, `SELECT state FROM cluster_recovery_operator_key_rotations WHERE id=$1 FOR UPDATE`, lockOrderRotation.ID).Scan(&lockOrderState); err != nil {
+		_ = lockOrderTx.Rollback(ctx)
+		t.Fatalf("rejection acquired the rotation before the cluster lock: %v", err)
+	}
+	if err = lockOrderTx.Commit(ctx); err != nil {
+		t.Fatalf("release cluster-first lock-order transaction: %v", err)
+	}
+	if err = <-rejectDone; err != nil {
+		t.Fatalf("rejection failed after cluster lock release: %v", err)
 	}
 
 	// Abandonment must not strand a still-pending two-person rotation. The
@@ -342,14 +401,17 @@ SET state='Rotated',approved_by='oidc:admin2',approved_at=now() WHERE id=$1`, le
  reason,request_id,state,initiated_by,expires_at)
 VALUES ($1,$2,$3,$4,1,$5,$6,2,'direct terminal insert',$7,'PendingApproval','oidc:admin1',now()+interval '1 hour')`,
 		store.NewID(), org.ID, terminalNoKey.ID, strings.Repeat("1", 64), protocol.KeyID(insertPub), []byte(insertPub), store.NewID())
-	if err != nil {
+	if err == nil {
+		err = insertTx.Commit(ctx)
+	} else {
 		_ = insertTx.Rollback(ctx)
-	} else if err = insertTx.Commit(ctx); err == nil {
+	}
+	if err == nil || !(strings.Contains(err.Error(), "terminal registration cannot create a recovery operator key rotation") || strings.Contains(err.Error(), "terminal registration cannot retain a pending recovery operator key rotation")) {
 		t.Fatal("database accepted a pending rotation on a terminal NULL-key registration")
 	}
 
-	// Exercise the READ COMMITTED race that the deferred, row-locking invariant
-	// is intended to close: a direct rotation insert races the terminal update.
+	// Exercise both READ COMMITTED race orders and wait until PostgreSQL reports
+	// the competing transaction blocked on the cluster row before releasing it.
 	raced, err := db.CreateCluster(ctx, store.Cluster{
 		OrganizationID: org.ID, FleetID: fleet.ID, SiteID: site.ID, Name: "terminal-rotation-race", Provider: "self-managed",
 	}, "admin1", store.NewID())
@@ -375,12 +437,21 @@ VALUES ($1,$2,$3,$4,1,$5,$6,2,'direct terminal insert',$7,'PendingApproval','oid
 		t.Fatal(err)
 	}
 	insertDone := make(chan error, 1)
+	insertReady := make(chan error, 1)
+	appName := "kordex-terminal-insert-race"
 	go func() {
-		_, insertErr := raceInsertTx.Exec(ctx, `INSERT INTO cluster_recovery_operator_key_rotations (
+		_, insertErr := raceInsertTx.Exec(ctx, `SELECT set_config('application_name',$1,true)`, appName)
+		if insertErr == nil {
+			_, insertErr = raceInsertTx.Exec(ctx, `SET LOCAL ROLE kordex_runtime`)
+		}
+		insertReady <- insertErr
+		if insertErr == nil {
+			_, insertErr = raceInsertTx.Exec(ctx, `INSERT INTO cluster_recovery_operator_key_rotations (
  id,organization_id,cluster_id,old_key_id,old_generation,new_key_id,new_public_key,new_generation,
  reason,request_id,state,initiated_by,expires_at)
 VALUES ($1,$2,$3,$4,1,$5,$6,2,'racing terminal update',$7,'PendingApproval','oidc:admin1',now()+interval '1 hour')`,
-			store.NewID(), org.ID, raced.ID, strings.Repeat("2", 64), protocol.KeyID(raceNewPub), []byte(raceNewPub), store.NewID())
+				store.NewID(), org.ID, raced.ID, strings.Repeat("2", 64), protocol.KeyID(raceNewPub), []byte(raceNewPub), store.NewID())
+		}
 		if insertErr == nil {
 			insertErr = raceInsertTx.Commit(ctx)
 		} else {
@@ -388,15 +459,85 @@ VALUES ($1,$2,$3,$4,1,$5,$6,2,'racing terminal update',$7,'PendingApproval','oid
 		}
 		insertDone <- insertErr
 	}()
+	if err = <-insertReady; err != nil {
+		_ = terminalTx.Rollback(ctx)
+		t.Fatalf("prepare direct runtime rotation insert: %v", err)
+	}
+	waitForLock(`SELECT EXISTS (
+ SELECT 1 FROM pg_stat_activity
+ WHERE datname=current_database() AND application_name=$1 AND state='active' AND wait_event_type='Lock'
+)`, appName)
 	if err = terminalTx.Commit(ctx); err != nil {
 		t.Fatalf("terminal lifecycle transaction failed during concurrent insert: %v", err)
 	}
 	select {
 	case err = <-insertDone:
-		if err == nil {
-			t.Fatal("concurrent pending rotation committed after registration became terminal")
+		if err == nil || !strings.Contains(err.Error(), "terminal registration cannot create a recovery operator key rotation") {
+			t.Fatalf("concurrent rotation insert was not rejected by the terminal guard: %v", err)
 		}
 	case <-ctx.Done():
-		t.Fatal("concurrent rotation commit did not resolve after terminal transaction completed")
+		t.Fatal("concurrent rotation insert did not resolve after terminal transaction completed")
+	}
+
+	// In the opposite ordering, the insertion owns the cluster lock first. The
+	// terminal transition must wait, then observe the committed PendingApproval
+	// row and fail closed instead of leaving a terminal registration with a live
+	// key-rotation request.
+	reverse, err := db.CreateCluster(ctx, store.Cluster{
+		OrganizationID: org.ID, FleetID: fleet.ID, SiteID: site.ID, Name: "rotation-before-terminal-race", Provider: "self-managed",
+	}, "admin1", store.NewID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	reversePub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	insertFirstTx, err := db.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = insertFirstTx.Exec(ctx, `SET LOCAL ROLE kordex_runtime`); err != nil {
+		_ = insertFirstTx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if _, err = insertFirstTx.Exec(ctx, `INSERT INTO cluster_recovery_operator_key_rotations (
+ id,organization_id,cluster_id,old_key_id,old_generation,new_key_id,new_public_key,new_generation,
+ reason,request_id,state,initiated_by,expires_at)
+VALUES ($1,$2,$3,$4,1,$5,$6,2,'rotation first race',$7,'PendingApproval','oidc:admin1',now()+interval '1 hour')`,
+		store.NewID(), org.ID, reverse.ID, strings.Repeat("3", 64), protocol.KeyID(reversePub), []byte(reversePub), store.NewID()); err != nil {
+		_ = insertFirstTx.Rollback(ctx)
+		t.Fatalf("prepare rotation-first race: %v", err)
+	}
+	terminalFirstTx, err := db.Pool.Begin(ctx)
+	if err != nil {
+		_ = insertFirstTx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	appName = "kordex-terminal-update-race"
+	if _, err = terminalFirstTx.Exec(ctx, `SELECT set_config('application_name',$1,true)`, appName); err != nil {
+		_ = insertFirstTx.Rollback(ctx)
+		_ = terminalFirstTx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	terminalUpdateDone := make(chan error, 1)
+	go func() {
+		_, updateErr := terminalFirstTx.Exec(ctx, `UPDATE clusters SET registration_abandoned_at=now(), registration_abandoned_by='oidc:admin1', registration_abandon_reason='rotation first concurrent test' WHERE id=$1`, reverse.ID)
+		if updateErr == nil {
+			updateErr = terminalFirstTx.Commit(ctx)
+		} else {
+			_ = terminalFirstTx.Rollback(ctx)
+		}
+		terminalUpdateDone <- updateErr
+	}()
+	waitForLock(`SELECT EXISTS (
+ SELECT 1 FROM pg_stat_activity
+ WHERE datname=current_database() AND application_name=$1 AND state='active' AND wait_event_type='Lock'
+)`, appName)
+	if err = insertFirstTx.Commit(ctx); err != nil {
+		t.Fatalf("commit rotation-first transaction: %v", err)
+	}
+	if err = <-terminalUpdateDone; err == nil || !strings.Contains(err.Error(), "registration cannot become terminal while a recovery operator key rotation is pending") {
+		t.Fatalf("terminal update did not fail closed after waiting for the pending rotation: %v", err)
 	}
 }
