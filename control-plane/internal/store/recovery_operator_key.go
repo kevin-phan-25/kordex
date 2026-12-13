@@ -179,7 +179,13 @@ FROM cluster_recovery_operator_key_rotations WHERE cluster_id=$1 AND request_id=
 		return RecoveryOperatorKeyRotation{}, ErrConflict
 	}
 
-	now := time.Now().UTC()
+	// Use the database transaction clock for durable lifecycle timestamps so
+	// receipt.recorded_at and key revocation cannot disagree because the API
+	// host and PostgreSQL clocks differ.
+	var now time.Time
+	if err = tx.QueryRow(ctx, `SELECT transaction_timestamp()`).Scan(&now); err != nil {
+		return RecoveryOperatorKeyRotation{}, err
+	}
 	rot := RecoveryOperatorKeyRotation{
 		ID:             uuid.NewString(),
 		OrganizationID: org,
@@ -318,7 +324,14 @@ FROM cluster_recovery_operator_key_rotations WHERE id=$1 AND cluster_id=$2 AND o
 		return RecoveryOperatorKeyRotation{}, ErrConflict
 	}
 
-	now := time.Now().UTC()
+	// The receipt ledger assigns recorded_at from PostgreSQL. Use the same
+	// transaction clock for revocation and approval so host clock skew cannot
+	// make an authentic pre-rotation receipt appear post-revocation (or vice
+	// versa).
+	var now time.Time
+	if err = tx.QueryRow(ctx, `SELECT transaction_timestamp()`).Scan(&now); err != nil {
+		return RecoveryOperatorKeyRotation{}, err
+	}
 	// 1. Revoke old generation.
 	tag, err := tx.Exec(ctx, `UPDATE cluster_recovery_operator_keys SET state='Revoked',revoked_at=$3,revoked_by=$4,revocation_reason=$5
 WHERE cluster_id=$1 AND generation=$2 AND key_id=$6 AND state='Active'`,
@@ -512,6 +525,50 @@ FROM cluster_recovery_receipt_records WHERE recovery_id=$1 AND cluster_id=$2 AND
 	}
 	if storedKeyID != active.KeyID || storedGeneration != active.Generation || storedDigest != digest {
 		return ErrConflict
+	}
+	return nil
+}
+
+// verifyRecordedRecoveryTransferReceipt verifies an idempotent completion
+// retry against the immutable record written by the original successful
+// transaction. It deliberately cannot create a record for an Applied recovery.
+func verifyRecordedRecoveryTransferReceipt(
+	ctx context.Context,
+	tx pgx.Tx,
+	org, cluster string,
+	receipt protocol.SignedRegistrationRecoveryTransferReceipt,
+) error {
+	digest, _, err := canonicalTransferReceiptHash(receipt)
+	if err != nil {
+		return ErrUnauthorized
+	}
+	var recordedKeyID, recordedDigest, keyState, recoveryState string
+	var recordedGeneration int64
+	var recordedAt time.Time
+	var publicKey []byte
+	var revokedAt *time.Time
+	err = tx.QueryRow(ctx, `SELECT rr.operator_key_id,rr.operator_key_generation,rr.receipt_sha256,rr.recorded_at,
+       k.public_key,k.state,k.revoked_at,r.state
+FROM cluster_recovery_receipt_records rr
+JOIN cluster_recovery_operator_keys k
+  ON k.cluster_id=rr.cluster_id AND k.generation=rr.operator_key_generation AND k.key_id=rr.operator_key_id
+JOIN registration_recoveries r
+  ON r.id=rr.recovery_id AND r.cluster_id=rr.cluster_id AND r.organization_id=rr.organization_id
+WHERE rr.recovery_id=$1 AND rr.cluster_id=$2 AND rr.organization_id=$3`,
+		receipt.Receipt.RecoveryID, cluster, org,
+	).Scan(&recordedKeyID, &recordedGeneration, &recordedDigest, &recordedAt, &publicKey, &keyState, &revokedAt, &recoveryState)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrUnauthorized
+	}
+	if err != nil {
+		return err
+	}
+	if recoveryState != "Applied" || (keyState != "Active" && keyState != "Revoked") || recordedDigest != digest || recordedKeyID != receipt.Receipt.KeyID ||
+		len(publicKey) != ed25519.PublicKeySize || protocol.VerifyRegistrationRecoveryTransfer(receipt, ed25519.PublicKey(publicKey)) != nil {
+		return ErrUnauthorized
+	}
+	if keyState == "Revoked" && (revokedAt == nil || recordedAt.After(*revokedAt)) {
+		return ErrUnauthorized
 	}
 	return nil
 }

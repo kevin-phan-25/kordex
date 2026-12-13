@@ -10890,6 +10890,7 @@
       "put": {
         "operationId": "registerRegistrationRecoveryOperatorKey",
         "summary": "Pin the local operator recovery receipt key",
+        "x-kordex-role": "administrator",
         "security": [
           {
             "bootstrapBearer": []
@@ -11687,6 +11688,7 @@
       "get": {
         "operationId": "listRecoveryOperatorKeys",
         "summary": "List durable recovery receipt verification key generations for a cluster",
+        "x-kordex-role": "viewer",
         "security": [
           {
             "bootstrapBearer": []
@@ -11753,6 +11755,7 @@
       "post": {
         "operationId": "initiateRecoveryOperatorKeyRotation",
         "summary": "Initiate two-person rotation of a cluster recovery receipt key with proof of possession",
+        "x-kordex-role": "administrator",
         "security": [
           {
             "bootstrapBearer": []
@@ -11852,6 +11855,7 @@
       "post": {
         "operationId": "approveRecoveryOperatorKeyRotation",
         "summary": "Independently approve and atomically commit a pending recovery receipt key rotation",
+        "x-kordex-role": "administrator",
         "security": [
           {
             "bootstrapBearer": []
@@ -11922,6 +11926,7 @@
       "post": {
         "operationId": "rejectRecoveryOperatorKeyRotation",
         "summary": "Reject a pending recovery receipt key rotation",
+        "x-kordex-role": "administrator",
         "security": [
           {
             "bootstrapBearer": []

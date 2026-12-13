@@ -214,6 +214,9 @@ VALUES ($1,$2,2,$3,$4,'Revoked','attacker',now(),'attacker','fabricated history'
 	if rotated.State != "Rotated" || rotated.NewGeneration != 2 {
 		t.Fatalf("expected Rotated gen 2, got %+v", rotated)
 	}
+	if rotated.ApprovedAt == nil {
+		t.Fatal("rotation omitted its database-assigned approval timestamp")
+	}
 	rotatedAgain, err := db.ApproveRecoveryOperatorKeyRotation(ctx, org.ID, cluster.ID, rot.ID, "admin2", "oidc:admin2", store.NewID())
 	if err != nil || rotatedAgain.State != "Rotated" {
 		t.Fatalf("expected idempotent approve retry, got %+v err=%v", rotatedAgain, err)
@@ -233,6 +236,9 @@ VALUES ($1,$2,2,$3,$4,'Revoked','attacker',now(),'attacker','fabricated history'
 	}
 	if len(keys) != 2 || keys[0].Generation != 1 || keys[0].State != "Revoked" || keys[1].Generation != 2 || keys[1].State != "Active" {
 		t.Fatalf("unexpected key history: %+v", keys)
+	}
+	if keys[0].RevokedAt == nil || !keys[0].RevokedAt.Equal(*rotated.ApprovedAt) {
+		t.Fatalf("approval and revocation timestamps must share the database transaction clock: approved=%v revoked=%v", rotated.ApprovedAt, keys[0].RevokedAt)
 	}
 
 	// 10. A valid but unrecorded receipt and a forged backdated receipt signed

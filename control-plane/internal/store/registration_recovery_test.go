@@ -355,6 +355,39 @@ FROM cluster_recovery_receipt_records WHERE recovery_id=$1`, recoveryID).Scan(&r
 	if recordedKeyID != protocol.KeyID(recoveryOperatorPublic) || recordedGeneration != 1 || recordedDigest == "" || recordedAt.IsZero() {
 		t.Fatalf("trusted receipt record has unexpected identity: key=%q generation=%d digest=%q recordedAt=%s", recordedKeyID, recordedGeneration, recordedDigest, recordedAt)
 	}
+	// The runtime-facing receipt table must not accept a record for an
+	// Authorized recovery. Exercise the database guard independently of the
+	// application store path.
+	var appliedEvidenceID string
+	if err = db.Pool.QueryRow(ctx, `SELECT evidence_id::text FROM registration_recoveries WHERE id=$1`, recoveryID).Scan(&appliedEvidenceID); err != nil {
+		t.Fatal(err)
+	}
+	unappliedRecoveryID := store.NewID()
+	guardTx, err := db.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = guardTx.Exec(ctx, `INSERT INTO registration_recoveries (id,organization_id,cluster_id,evidence_id,mode,initiated_by,state,authorization_json)
+VALUES ($1,$2,$3,$4,'independent-evidence','test:guard','Authorized','{}'::jsonb)`, unappliedRecoveryID, org.ID, cluster.ID, appliedEvidenceID); err != nil {
+		_ = guardTx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	guardReceipt, err := json.Marshal(map[string]any{"receipt": map[string]any{
+		"recoveryId": unappliedRecoveryID, "organizationId": org.ID, "managedClusterId": cluster.ID,
+		"keyId": protocol.KeyID(recoveryOperatorPublic),
+	}})
+	if err != nil {
+		_ = guardTx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	_, guardErr := guardTx.Exec(ctx, `INSERT INTO cluster_recovery_receipt_records
+(recovery_id,organization_id,cluster_id,operator_key_id,operator_key_generation,receipt_sha256,receipt_json)
+VALUES ($1,$2,$3,$4,1,$5,$6::jsonb)`, unappliedRecoveryID, org.ID, cluster.ID, protocol.KeyID(recoveryOperatorPublic), strings.Repeat("0", 64), guardReceipt)
+	if guardErr == nil {
+		_ = guardTx.Rollback(ctx)
+		t.Fatal("database accepted a trusted receipt record for an Authorized, unapplied recovery")
+	}
+	_ = guardTx.Rollback(ctx)
 	if err = db.SetMembership(ctx, org.ID, "recovery-key-approver", "administrator", "test", request); err != nil {
 		t.Fatal(err)
 	}
@@ -374,6 +407,13 @@ FROM cluster_recovery_receipt_records WHERE recovery_id=$1`, recoveryID).Scan(&r
 	verifiedHistoricalKey, err := db.VerifyHistoricalRecoveryTransferReceipt(ctx, org.ID, cluster.ID, completion.TransferReceipt)
 	if err != nil || verifiedHistoricalKey.Generation != 1 || verifiedHistoricalKey.State != "Revoked" {
 		t.Fatalf("receipt from actual completed recovery did not verify after key rotation: key=%+v err=%v", verifiedHistoricalKey, err)
+	}
+	if err = db.CompleteRegistrationRecovery(ctx, completion); err != nil {
+		t.Fatalf("idempotent completed recovery retry after key rotation failed: %v", err)
+	}
+	var trustedReceiptCount int
+	if err = db.Pool.QueryRow(ctx, `SELECT count(*) FROM cluster_recovery_receipt_records WHERE recovery_id=$1`, recoveryID).Scan(&trustedReceiptCount); err != nil || trustedReceiptCount != 1 {
+		t.Fatalf("idempotent retry changed trusted receipt history: count=%d err=%v", trustedReceiptCount, err)
 	}
 	verifyRuntimeRecoveryStateGuards(t, ctx, db, org.ID, permanentClusterID, recoveryID, cluster.ID, staleEvidenceID)
 	var recoveryAuditEvents int

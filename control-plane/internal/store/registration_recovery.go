@@ -615,9 +615,6 @@ WHERE id=$1 AND cluster_id=$2 AND organization_id=$3 FOR UPDATE`, completion.Rec
 	if err = json.Unmarshal(evidenceJSON, &evidence); err != nil || evidence.ManagedClusterID != "" && evidence.ManagedClusterID != completion.ManagedClusterID || evidence.NewIdentityKeyID != completion.NewIdentityKeyID || evidence.ClusterUID != completion.ClusterUID || !protocol.VerifyRegistrationRecoveryNewIdentity(evidence) {
 		return ErrUnauthorized
 	}
-	if len(operatorPublic) != ed25519.PublicKeySize || protocol.VerifyRegistrationRecoveryTransfer(completion.TransferReceipt, ed25519.PublicKey(operatorPublic)) != nil {
-		return ErrUnauthorized
-	}
 	var signed protocol.SignedRegistrationRecoveryAuthorization
 	if err = json.Unmarshal(authorizationJSON, &signed); err != nil {
 		return ErrConflict
@@ -638,13 +635,6 @@ WHERE id=$1 AND cluster_id=$2 AND organization_id=$3 FOR UPDATE`, completion.Rec
 		receipt.TransferredAt.Before(authorization.IssuedAt.Add(-protocol.ClockSkew)) || receipt.TransferredAt.After(authorization.ExpiresAt) {
 		return ErrUnauthorized
 	}
-	// Persist the operator-signed receipt with a database-assigned timestamp in
-	// the same transaction as the identity/fencing change. This is the trusted
-	// historical record used to distinguish completed recoveries from forged,
-	// self-asserted backdated receipts after key rotation.
-	if err = recordVerifiedRecoveryTransferReceipt(ctx, tx, org, cluster, ed25519.PublicKey(operatorPublic), completion.TransferReceipt); err != nil {
-		return err
-	}
 	if state == "Applied" && generation == completion.FencingGeneration {
 		var activeRegistration, activeKey string
 		if err = tx.QueryRow(ctx, `SELECT registration_id::text,key_id FROM agent_identities WHERE cluster_id=$1`, completion.ManagedClusterID).Scan(&activeRegistration, &activeKey); err != nil {
@@ -653,10 +643,18 @@ WHERE id=$1 AND cluster_id=$2 AND organization_id=$3 FOR UPDATE`, completion.Rec
 		if activeRegistration != completion.NewClusterID || activeKey != completion.NewIdentityKeyID {
 			return ErrConflict
 		}
+		// An idempotent retry may only verify the receipt recorded by the
+		// successful transaction. Never create trusted history retroactively.
+		if err = verifyRecordedRecoveryTransferReceipt(ctx, tx, org, cluster, completion.TransferReceipt); err != nil {
+			return err
+		}
 		return tx.Commit(ctx)
 	}
 	if state != "Authorized" || generation != authorization.ExpectedFencingGeneration || oldRegistrationID != authorization.OldClusterID {
 		return ErrConflict
+	}
+	if len(operatorPublic) != ed25519.PublicKeySize || protocol.VerifyRegistrationRecoveryTransfer(completion.TransferReceipt, ed25519.PublicKey(operatorPublic)) != nil {
+		return ErrUnauthorized
 	}
 	var activeKey string
 	err = tx.QueryRow(ctx, `SELECT key_id FROM agent_identities WHERE cluster_id=$1 AND registration_id=$2 AND revoked_at IS NULL FOR UPDATE`, completion.ManagedClusterID, authorization.OldClusterID).Scan(&activeKey)
@@ -676,6 +674,12 @@ WHERE id=$1 AND cluster_id=$2 AND organization_id=$3 FOR UPDATE`, completion.Rec
 		return err
 	}
 	if _, err = tx.Exec(ctx, `UPDATE registration_recoveries SET state='Applied',completed_at=now() WHERE id=$1 AND state='Authorized'`, completion.RecoveryID); err != nil {
+		return err
+	}
+	// Record only after the recovery is Applied. The database trigger requires
+	// this state and binds the receipt to the active pinned key in this same
+	// transaction, so a runtime caller cannot manufacture an unrelated record.
+	if err = recordVerifiedRecoveryTransferReceipt(ctx, tx, org, cluster, ed25519.PublicKey(operatorPublic), completion.TransferReceipt); err != nil {
 		return err
 	}
 	if err = audit(ctx, tx, org, "agent:"+completion.NewIdentityKeyID, "registration_recovery.applied", completion.ManagedClusterID, completion.RecoveryID, recoveryMetadata(completion.RecoveryID, "", authorization.Mode)); err != nil {
