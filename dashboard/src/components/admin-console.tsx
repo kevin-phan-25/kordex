@@ -22,7 +22,9 @@ import {Status} from './status'
 import type {ConcurrencyLimits} from '../lib/concurrency-policy'
 import {date,shortID} from '../lib/format'
 import {
+  classifyClusterLifecycle,
   effectivePermissionsForRole,
+  explainClusterActionAvailability,
   formatLabelSelector,
   type NodePolicyEvaluation,
 } from '../lib/safety-visibility'
@@ -114,12 +116,21 @@ export function AdminConsole({
   const [clusterStatus, setClusterStatus] = useState<{kind: 'success' | 'error'; text: string} | null>(null)
   const [clusterBusy, setClusterBusy] = useState(false)
 
-  // Agent enrollment token & revocation state
+  // Agent enrollment token & security lifecycle state
   const [issuedToken, setIssuedToken] = useState<(EnrollmentToken & {clusterName: string}) | null>(null)
   const [agentMessage, setAgentMessage] = useState<{kind: 'success' | 'error' | 'warning'; text: string} | null>(null)
   const [agentBusyId, setAgentBusyId] = useState<string | null>(null)
   const [revokeTarget, setRevokeTarget] = useState<Cluster | null>(null)
   const [revokeConfirmName, setRevokeConfirmName] = useState('')
+  const [abandonTarget, setAbandonTarget] = useState<Cluster | null>(null)
+  const [abandonReason, setAbandonReason] = useState('')
+  const [retireTarget, setRetireTarget] = useState<Cluster | null>(null)
+  const [retireRecoveryKeyId, setRetireRecoveryKeyId] = useState('')
+  const [retireReason, setRetireReason] = useState('')
+  const [rotateTarget, setRotateTarget] = useState<Cluster | null>(null)
+  const [rotatePublicKey, setRotatePublicKey] = useState('')
+  const [rotatePopSignature, setRotatePopSignature] = useState('')
+  const [rotateReason, setRotateReason] = useState('')
 
   // RBAC membership form state
   const [memberSubject, setMemberSubject] = useState('')
@@ -299,6 +310,135 @@ export function AdminConsole({
     }
   }
 
+  async function cancelUnusedTokens(cluster: Cluster) {
+    const avail = explainClusterActionAvailability(cluster, 'cancel_tokens', role)
+    if (!avail.allowed) {
+      setAgentMessage({kind: 'warning', text: `${avail.why} Missing prerequisite: ${avail.missingPrerequisite}. Next step: ${avail.nextStep}`})
+      return
+    }
+    setAgentBusyId(cluster.id)
+    setAgentMessage(null)
+    try {
+      const response = await fetch(`/api/kordex/clusters/${encodeURIComponent(cluster.id)}/enrollment-tokens/cancel`, {
+        method: 'POST',
+        headers,
+        body: '{}',
+        cache: 'no-store',
+      })
+      if (!response.ok) {
+        setAgentMessage({kind: 'error', text: await apiErrorText(response, `Cancel enrollment tokens rejected for ${cluster.name}`)})
+        return
+      }
+      const payload = await response.json().catch(() => ({tokensCancelled: 0})) as {tokensCancelled?: number}
+      setIssuedToken(null)
+      setAgentMessage({kind: 'success', text: `Cancelled ${payload.tokensCancelled ?? 0} unused enrollment token(s) for ${cluster.name}. Active agent identity was not modified.`})
+      router.refresh()
+    } catch {
+      setAgentMessage({kind: 'error', text: `Failed to cancel enrollment tokens for ${cluster.name}.`})
+    } finally {
+      setAgentBusyId(null)
+    }
+  }
+
+  async function confirmAbandonRegistration(event: FormEvent) {
+    event.preventDefault()
+    if (!canEdit || !abandonTarget || !abandonReason.trim()) return
+    setAgentBusyId(abandonTarget.id)
+    setAgentMessage(null)
+    try {
+      const response = await fetch(`/api/kordex/clusters/${encodeURIComponent(abandonTarget.id)}/abandon`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({reason: abandonReason.trim()}),
+        cache: 'no-store',
+      })
+      if (!response.ok) {
+        setAgentMessage({kind: 'error', text: await apiErrorText(response, `Abandonment rejected for ${abandonTarget.name}`)})
+        return
+      }
+      const result = await response.json() as {abandonedAt?: string; tokensRevoked?: number}
+      const targetName = abandonTarget.name
+      setClusters(prev => prev.map(c => (c.id === abandonTarget.id ? {...c, registrationAbandonedAt: result.abandonedAt ?? new Date().toISOString()} : c)))
+      setAbandonTarget(null)
+      setAbandonReason('')
+      setAgentMessage({kind: 'success', text: `Permanently abandoned never-enrolled registration ${targetName} (${result.tokensRevoked ?? 0} token(s) cancelled).`})
+      router.refresh()
+    } catch {
+      setAgentMessage({kind: 'error', text: `Failed to abandon registration ${abandonTarget.name}.`})
+    } finally {
+      setAgentBusyId(null)
+    }
+  }
+
+  async function confirmInitiateRetirement(event: FormEvent) {
+    event.preventDefault()
+    if (!canEdit || !retireTarget || !retireTarget.clusterUid || !retireRecoveryKeyId.trim() || !retireReason.trim()) return
+    setAgentBusyId(retireTarget.id)
+    setAgentMessage(null)
+    try {
+      const response = await fetch(`/api/kordex/clusters/${encodeURIComponent(retireTarget.id)}/registration-retirements`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          expectedClusterUid: retireTarget.clusterUid,
+          recoveryOperatorKeyId: retireRecoveryKeyId.trim(),
+          reason: retireReason.trim(),
+        }),
+        cache: 'no-store',
+      })
+      if (!response.ok) {
+        setAgentMessage({kind: 'error', text: await apiErrorText(response, `Retirement initiation rejected for ${retireTarget.name}`)})
+        return
+      }
+      const created = await response.json() as {id?: string}
+      const targetName = retireTarget.name
+      setRetireTarget(null)
+      setRetireRecoveryKeyId('')
+      setRetireReason('')
+      setAgentMessage({kind: 'success', text: `Initiated two-person retirement ${created.id ? shortID(created.id) : ''} for ${targetName}. An independent approver must approve it before the cluster UID guard is released.`})
+      router.refresh()
+    } catch {
+      setAgentMessage({kind: 'error', text: `Failed to initiate retirement for ${retireTarget.name}.`})
+    } finally {
+      setAgentBusyId(null)
+    }
+  }
+
+  async function confirmInitiateKeyRotation(event: FormEvent) {
+    event.preventDefault()
+    if (!canEdit || !rotateTarget || !rotatePublicKey.trim() || !rotatePopSignature.trim() || !rotateReason.trim()) return
+    setAgentBusyId(rotateTarget.id)
+    setAgentMessage(null)
+    try {
+      const response = await fetch(`/api/kordex/clusters/${encodeURIComponent(rotateTarget.id)}/registration-recovery-operator-key-rotations`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          publicKeyPem: rotatePublicKey.trim(),
+          proofOfPossessionSignature: rotatePopSignature.trim(),
+          reason: rotateReason.trim(),
+        }),
+        cache: 'no-store',
+      })
+      if (!response.ok) {
+        setAgentMessage({kind: 'error', text: await apiErrorText(response, `Recovery key rotation rejected for ${rotateTarget.name}`)})
+        return
+      }
+      const created = await response.json() as {id?: string}
+      const targetName = rotateTarget.name
+      setRotateTarget(null)
+      setRotatePublicKey('')
+      setRotatePopSignature('')
+      setRotateReason('')
+      setAgentMessage({kind: 'success', text: `Initiated recovery receipt key rotation ${created.id ? shortID(created.id) : ''} for ${targetName}. Independent approver sign-off is required to activate the replacement public key.`})
+      router.refresh()
+    } catch {
+      setAgentMessage({kind: 'error', text: `Failed to initiate recovery key rotation for ${rotateTarget.name}.`})
+    } finally {
+      setAgentBusyId(null)
+    }
+  }
+
   async function saveMembership(event: FormEvent) {
     event.preventDefault()
     if (!canEdit) return
@@ -417,6 +557,33 @@ export function AdminConsole({
               <button type="button" className="button" onClick={() => { setRevokeTarget(null); setRevokeConfirmName('') }}>Cancel</button>
             </div>
           </form>}
+          {abandonTarget && <form className="banner warning" onSubmit={confirmAbandonRegistration} style={{flexDirection: 'column', gap: 10}}>
+            <div><strong>Abandon never-enrolled registration {abandonTarget.name}</strong> ({shortID(abandonTarget.id)}). This permanently closes the unused registration and cancels any pending enrollment tokens.</div>
+            <div style={{display: 'flex', gap: 8, width: '100%', maxWidth: 620}}>
+              <input className="text-input" required value={abandonReason} onChange={e => setAbandonReason(e.target.value)} placeholder="Reason (e.g. superseded before enrollment)" aria-label="Abandonment reason"/>
+              <button type="submit" className="button danger" disabled={agentBusyId === abandonTarget.id || !abandonReason.trim()}>Confirm abandon</button>
+              <button type="button" className="button" onClick={() => { setAbandonTarget(null); setAbandonReason('') }}>Cancel</button>
+            </div>
+          </form>}
+          {retireTarget && <form className="banner warning" onSubmit={confirmInitiateRetirement} style={{flexDirection: 'column', gap: 10}}>
+            <div><strong>Initiate two-person retirement for {retireTarget.name}</strong> (UID: <code className="monospace">{retireTarget.clusterUid}</code>). Requires independent approver sign-off before releasing the Kubernetes UID guard.</div>
+            <div style={{display: 'flex', gap: 8, flexWrap: 'wrap', width: '100%'}}>
+              <input className="text-input" required value={retireRecoveryKeyId} onChange={e => setRetireRecoveryKeyId(e.target.value)} placeholder="64-hex recovery operator key ID" aria-label="Recovery operator key ID" style={{flex: 1, minWidth: 220}}/>
+              <input className="text-input" required value={retireReason} onChange={e => setRetireReason(e.target.value)} placeholder="Retirement reason" aria-label="Retirement reason" style={{flex: 1, minWidth: 220}}/>
+              <button type="submit" className="button danger" disabled={agentBusyId === retireTarget.id || !retireRecoveryKeyId.trim() || !retireReason.trim()}>Initiate retirement</button>
+              <button type="button" className="button" onClick={() => { setRetireTarget(null); setRetireRecoveryKeyId(''); setRetireReason('') }}>Cancel</button>
+            </div>
+          </form>}
+          {rotateTarget && <form className="banner info" onSubmit={confirmInitiateKeyRotation} style={{flexDirection: 'column', gap: 10}}>
+            <div><strong>Initiate recovery receipt key rotation for {rotateTarget.name}</strong>. Submit only the replacement Ed25519 <strong>public key</strong> and its Proof of Possession signature generated offline. Never paste private keys into the dashboard.</div>
+            <div style={{display: 'flex', gap: 8, flexWrap: 'wrap', width: '100%'}}>
+              <input className="text-input" required value={rotatePublicKey} onChange={e => setRotatePublicKey(e.target.value)} placeholder="PKIX PEM replacement Ed25519 public key" aria-label="Replacement public key PEM" style={{flex: 1, minWidth: 220}}/>
+              <input className="text-input" required value={rotatePopSignature} onChange={e => setRotatePopSignature(e.target.value)} placeholder="Base64url Proof of Possession signature" aria-label="Proof of possession signature" style={{flex: 1, minWidth: 220}}/>
+              <input className="text-input" required value={rotateReason} onChange={e => setRotateReason(e.target.value)} placeholder="Rotation reason" aria-label="Key rotation reason" style={{flex: 1, minWidth: 180}}/>
+              <button type="submit" className="button primary" disabled={agentBusyId === rotateTarget.id || !rotatePublicKey.trim() || !rotatePopSignature.trim() || !rotateReason.trim()}>Initiate rotation</button>
+              <button type="button" className="button" onClick={() => { setRotateTarget(null); setRotatePublicKey(''); setRotatePopSignature(''); setRotateReason('') }}>Cancel</button>
+            </div>
+          </form>}
         </div>
         <div className="table-wrap">
           <table>
@@ -424,7 +591,15 @@ export function AdminConsole({
               <tr><th>Cluster</th><th>Provider &amp; Config</th><th>Fleet / Site</th><th>Kubernetes</th><th>Agent State</th><th>Last Heartbeat</th><th>Agent Controls</th></tr>
             </thead>
             <tbody>
-              {clusters.map(c => <tr key={c.id}>
+              {clusters.map(c => {
+                const lifecycle = classifyClusterLifecycle(c)
+                const issueAvail = explainClusterActionAvailability(c, 'issue_token', role)
+                const cancelAvail = explainClusterActionAvailability(c, 'cancel_tokens', role)
+                const revokeAvail = explainClusterActionAvailability(c, 'revoke_agent', role)
+                const abandonAvail = explainClusterActionAvailability(c, 'abandon', role)
+                const retireAvail = explainClusterActionAvailability(c, 'retire', role)
+                const rotateAvail = explainClusterActionAvailability(c, 'rotate_recovery_key', role)
+                return <tr key={c.id}>
                 <td className="primary-cell">
                   <Link className="table-link" href={`/fleet/clusters/${encodeURIComponent(c.id)}`}>{c.name}</Link>
                   <div className="secondary-cell monospace">{c.id}</div>
@@ -439,16 +614,24 @@ export function AdminConsole({
                   <div className="secondary-cell">{siteNameById.get(c.siteId) ?? shortID(c.siteId)}</div>
                 </td>
                 <td>{c.kubernetesVersion || 'Not reported'}<div className="secondary-cell">Observed {date(c.observedAt)}</div></td>
-                <td><Status value={c.registrationRetiredAt ? 'Retired' : c.connected ? 'Connected' : c.clusterUid ? 'Stale' : 'Pending'}/>{c.registrationRetiredAt && <div className="secondary-cell">Registration retired {date(c.registrationRetiredAt)}</div>}</td>
+                <td>
+                  <Status value={lifecycle === 'Active' ? 'Connected' : lifecycle === 'NeverEnrolled' ? 'Pending' : lifecycle}/>
+                  {c.registrationRetiredAt && <div className="secondary-cell">Registration retired {date(c.registrationRetiredAt)}</div>}
+                  {c.registrationAbandonedAt && <div className="secondary-cell">Registration abandoned {date(c.registrationAbandonedAt)}</div>}
+                </td>
                 <td>{date(c.lastHeartbeatAt)}</td>
                 <td>
                   <div style={{display: 'flex', gap: 6, flexWrap: 'wrap'}}>
-                    <button type="button" className="button small" disabled={!canEdit || !!c.registrationRetiredAt || agentBusyId === c.id} onClick={() => issueEnrollmentToken(c)}><KeyRound size={12}/>Issue token</button>
-                    <button type="button" className="button small danger" disabled={!canEdit || !!c.registrationRetiredAt || agentBusyId === c.id} onClick={() => { setRevokeTarget(c); setRevokeConfirmName('') }}>Revoke agent</button>
+                    <button type="button" className="button small" title={issueAvail.allowed ? issueAvail.nextStep : `${issueAvail.why} Next: ${issueAvail.nextStep}`} disabled={!issueAvail.allowed || agentBusyId === c.id} onClick={() => issueEnrollmentToken(c)}><KeyRound size={12}/>Issue token</button>
+                    <button type="button" className="button small" title={cancelAvail.allowed ? cancelAvail.nextStep : `${cancelAvail.why} Next: ${cancelAvail.nextStep}`} disabled={!cancelAvail.allowed || agentBusyId === c.id} onClick={() => cancelUnusedTokens(c)}>Cancel tokens</button>
+                    <button type="button" className="button small danger" title={revokeAvail.allowed ? revokeAvail.nextStep : `${revokeAvail.why} Next: ${revokeAvail.nextStep}`} disabled={!revokeAvail.allowed || agentBusyId === c.id} onClick={() => { setRevokeTarget(c); setRevokeConfirmName('') }}>Revoke agent</button>
+                    {lifecycle === 'NeverEnrolled' && <button type="button" className="button small danger" title={abandonAvail.allowed ? abandonAvail.nextStep : `${abandonAvail.why} Next: ${abandonAvail.nextStep}`} disabled={!abandonAvail.allowed || agentBusyId === c.id} onClick={() => { setAbandonTarget(c); setAbandonReason('') }}>Abandon</button>}
+                    {lifecycle !== 'NeverEnrolled' && <button type="button" className="button small danger" title={retireAvail.allowed ? retireAvail.nextStep : `${retireAvail.why} Next: ${retireAvail.nextStep}`} disabled={!retireAvail.allowed || agentBusyId === c.id} onClick={() => { setRetireTarget(c); setRetireRecoveryKeyId(''); setRetireReason('') }}>Retire</button>}
+                    {lifecycle !== 'NeverEnrolled' && <button type="button" className="button small" title={rotateAvail.allowed ? rotateAvail.nextStep : `${rotateAvail.why} Next: ${rotateAvail.nextStep}`} disabled={!rotateAvail.allowed || agentBusyId === c.id} onClick={() => { setRotateTarget(c); setRotatePublicKey(''); setRotatePopSignature(''); setRotateReason('') }}>Rotate recovery key</button>}
                     <Link className="button small" href={`/fleet/clusters/${encodeURIComponent(c.id)}`}>Inspect</Link>
                   </div>
                 </td>
-              </tr>)}
+              </tr>})}
             </tbody>
           </table>
           {clusters.length === 0 && <div className="empty"><strong>No clusters registered</strong>Create a site, fleet, and cluster below to begin enrollment.</div>}

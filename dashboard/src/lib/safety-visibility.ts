@@ -1,4 +1,4 @@
-import type {InventoryNode,PolicyCatalog,PolicyCatalogEntry,Role} from './types'
+import type {Cluster,InventoryNode,PolicyCatalog,PolicyCatalogEntry,Role} from './types'
 
 export type LabelSelector = {
   matchLabels?: Record<string, string>
@@ -177,6 +177,290 @@ export function explainBlockerCode(code?: string | null): string {
   return blockerExplanations[code] ?? `Local operator safety or policy gate reported: ${code}.`
 }
 
+export type ActionClassification =
+  | 'fully_functional'
+  | 'safety_blocked'
+  | 'capability_disabled'
+  | 'qualification_pending'
+  | 'authorization_required'
+  | 'configuration_missing'
+  | 'missing_implementation'
+
+export type ActionAvailability = {
+  allowed: boolean
+  classification: ActionClassification
+  why: string
+  missingPrerequisite: string
+  nextStep: string
+  adminApprovalRequired: boolean
+}
+
+export type ClusterLifecycleState = 'NeverEnrolled' | 'Active' | 'Revoked' | 'Abandoned' | 'Retired'
+
+export function classifyClusterLifecycle(cluster: Pick<Cluster, 'registrationRetiredAt' | 'registrationAbandonedAt' | 'connected' | 'clusterUid'>): ClusterLifecycleState {
+  if (cluster.registrationRetiredAt) return 'Retired'
+  if (cluster.registrationAbandonedAt) return 'Abandoned'
+  if (cluster.connected) return 'Active'
+  if (cluster.clusterUid) return 'Revoked'
+  return 'NeverEnrolled'
+}
+
+export type ClusterLifecycleAction =
+  | 'issue_token'
+  | 'cancel_tokens'
+  | 'revoke_agent'
+  | 'abandon'
+  | 'retire'
+  | 'rotate_recovery_key'
+
+export function explainClusterActionAvailability(
+  cluster: Pick<Cluster, 'registrationRetiredAt' | 'registrationAbandonedAt' | 'connected' | 'clusterUid'>,
+  action: ClusterLifecycleAction,
+  role: Role,
+): ActionAvailability {
+  const state = classifyClusterLifecycle(cluster)
+  const isAdmin = role === 'administrator'
+  const isOperator = role === 'operator' || isAdmin
+
+  if (state === 'Retired' || state === 'Abandoned') {
+    return {
+      allowed: false,
+      classification: 'safety_blocked',
+      why: `Registration is permanently ${state.toLowerCase()}; historical trust records are immutable.`,
+      missingPrerequisite: 'Active or never-enrolled registration record',
+      nextStep: 'Create a new cluster registration and enroll with fresh trust material.',
+      adminApprovalRequired: true,
+    }
+  }
+
+  if (action === 'cancel_tokens') {
+    if (!isOperator) {
+      return {
+        allowed: false,
+        classification: 'authorization_required',
+        why: `Signed-in role "${role}" cannot cancel enrollment tokens.`,
+        missingPrerequisite: 'Operator or administrator organization membership',
+        nextStep: 'Ask an organization operator or administrator to cancel unused enrollment tokens.',
+        adminApprovalRequired: false,
+      }
+    }
+    return {
+      allowed: true,
+      classification: 'fully_functional',
+      why: 'Unused enrollment tokens can be cancelled without affecting active agent identity.',
+      missingPrerequisite: 'None',
+      nextStep: 'Cancel unused tokens if an issued bootstrap token is no longer needed.',
+      adminApprovalRequired: false,
+    }
+  }
+
+  if (!isAdmin) {
+    return {
+      allowed: false,
+      classification: 'authorization_required',
+      why: `Signed-in role "${role}" cannot perform "${action}".`,
+      missingPrerequisite: 'Administrator organization membership',
+      nextStep: 'Ask an organization administrator to perform this security lifecycle action.',
+      adminApprovalRequired: true,
+    }
+  }
+
+  if (action === 'abandon') {
+    if (state !== 'NeverEnrolled') {
+      return {
+        allowed: false,
+        classification: 'safety_blocked',
+        why: 'Only never-enrolled registrations can be abandoned; enrolled clusters hold durable identity and fencing history.',
+        missingPrerequisite: 'Never-enrolled registration with no historical agent identity',
+        nextStep: 'Revoke the agent identity and initiate two-person registration retirement instead.',
+        adminApprovalRequired: true,
+      }
+    }
+    return {
+      allowed: true,
+      classification: 'fully_functional',
+      why: 'Never-enrolled registration can be permanently abandoned and its unused tokens cancelled.',
+      missingPrerequisite: 'None',
+      nextStep: 'Provide an abandonment reason to close out this unused registration.',
+      adminApprovalRequired: false,
+    }
+  }
+
+  if (action === 'retire') {
+    if (state === 'NeverEnrolled') {
+      return {
+        allowed: false,
+        classification: 'configuration_missing',
+        why: 'Cluster has never enrolled and has no bound Kubernetes cluster UID to retire.',
+        missingPrerequisite: 'Enrolled cluster identity bound to a Kubernetes cluster UID',
+        nextStep: 'Use Abandon registration to close out a never-enrolled registration.',
+        adminApprovalRequired: false,
+      }
+    }
+    if (state === 'Active') {
+      return {
+        allowed: false,
+        classification: 'safety_blocked',
+        why: 'An active agent identity must be revoked before initiating two-person retirement.',
+        missingPrerequisite: 'Revoked agent identity and zero active reservations',
+        nextStep: 'Revoke the agent first, then initiate retirement for independent approver sign-off.',
+        adminApprovalRequired: true,
+      }
+    }
+    return {
+      allowed: true,
+      classification: 'fully_functional',
+      why: 'Revoked enrolled registration can enter two-person retirement to release its cluster UID guard.',
+      missingPrerequisite: 'Independent approver confirmation after initiation',
+      nextStep: 'Initiate retirement with the expected cluster UID and recovery key ID, then have an independent approver approve it.',
+      adminApprovalRequired: true,
+    }
+  }
+
+  if (action === 'rotate_recovery_key') {
+    if (state === 'NeverEnrolled') {
+      return {
+        allowed: false,
+        classification: 'configuration_missing',
+        why: 'Cluster has no enrolled identity or registered recovery operator public key to rotate.',
+        missingPrerequisite: 'Enrolled cluster with an active recovery operator public key',
+        nextStep: 'Complete cluster enrollment and register the initial recovery operator public key first.',
+        adminApprovalRequired: true,
+      }
+    }
+    return {
+      allowed: true,
+      classification: 'fully_functional',
+      why: 'Recovery receipt public key can be rotated via two-person approval with replacement-key Proof of Possession.',
+      missingPrerequisite: 'Replacement public key, Proof of Possession signature, and independent approver',
+      nextStep: 'Generate the replacement keypair offline, sign the PoP challenge, and submit only the public key and signature here.',
+      adminApprovalRequired: true,
+    }
+  }
+
+  if (action === 'issue_token' && state === 'Active') {
+    return {
+      allowed: false,
+      classification: 'safety_blocked',
+      why: 'Cluster already has an active, unrevoked agent identity.',
+      missingPrerequisite: 'Revoked agent identity before re-enrollment',
+      nextStep: 'Revoke the existing agent identity before issuing a new single-use enrollment token.',
+      adminApprovalRequired: true,
+    }
+  }
+
+  return {
+    allowed: true,
+    classification: 'fully_functional',
+    why: 'Action is permitted for the current registration state and administrator role.',
+    missingPrerequisite: 'None',
+    nextStep: 'Proceed with the requested cluster lifecycle action.',
+    adminApprovalRequired: false,
+  }
+}
+
+export function explainMaintenanceActionAvailability(
+  action: string,
+  catalog: PolicyCatalog | undefined,
+  role: Role,
+): ActionAvailability {
+  const isOperator = role === 'operator' || role === 'administrator'
+  if (!isOperator) {
+    return {
+      allowed: false,
+      classification: 'authorization_required',
+      why: `Signed-in role "${role}" cannot create or execute maintenance campaigns.`,
+      missingPrerequisite: 'Operator or administrator organization membership',
+      nextStep: 'Ask an operator or administrator to plan the maintenance campaign.',
+      adminApprovalRequired: true,
+    }
+  }
+  if (!catalog || !catalog.fresh) {
+    return {
+      allowed: false,
+      classification: 'safety_blocked',
+      why: 'Cluster policy and capability report is stale or unavailable.',
+      missingPrerequisite: 'Fresh signed agent policy catalog heartbeat',
+      nextStep: 'Verify agent connectivity to the Hub relay and reload the stored policy report.',
+      adminApprovalRequired: false,
+    }
+  }
+  const caps = catalog.operatorCapabilities
+  if (action === 'UpgradePackages' && !caps?.hostUpgrades) {
+    return {
+      allowed: false,
+      classification: 'capability_disabled',
+      why: 'The local Ansible EE host-upgrade executor is disabled on this cluster operator.',
+      missingPrerequisite: 'Operator capability hostUpgrades=true and a signed host upgrade plan',
+      nextStep: 'Enable and qualify the host-upgrade executor on the cluster operator before planning host upgrades.',
+      adminApprovalRequired: true,
+    }
+  }
+  if (action === 'UpgradeNodePool' && !caps?.gkeNodePoolUpgrade) {
+    return {
+      allowed: false,
+      classification: 'capability_disabled',
+      why: 'The local GKE node-pool upgrade adapter is disabled on this cluster operator.',
+      missingPrerequisite: 'Operator capability gkeNodePoolUpgrade=true with Workload Identity',
+      nextStep: 'Enable the GKE node-pool adapter on the cluster operator or select ValidateOnly / DrainAndVerify.',
+      adminApprovalRequired: true,
+    }
+  }
+  if (action === 'UpgradeK3s' && (!caps?.k3sUpgrade || !caps?.nodeMaintenance)) {
+    return {
+      allowed: false,
+      classification: 'capability_disabled',
+      why: 'The local native K3s upgrade executor or node maintenance gate is disabled on this cluster operator.',
+      missingPrerequisite: 'Operator capabilities k3sUpgrade=true and nodeMaintenance=true with a signed K3s plan',
+      nextStep: 'Verify System Upgrade Controller and enable the K3s upgrade capability on the local operator.',
+      adminApprovalRequired: true,
+    }
+  }
+  return {
+    allowed: true,
+    classification: 'fully_functional',
+    why: `Cluster reports fresh policy data for ${action}.`,
+    missingPrerequisite: 'None',
+    nextStep: 'Run safety preflight preview and obtain independent approval before execution.',
+    adminApprovalRequired: action !== 'ValidateOnly',
+  }
+}
+
+export function explainCampaignControlAvailability(
+  campaign: {phase: string},
+  role: Role | string,
+): ActionAvailability {
+  const isOperator = role === 'operator' || role === 'administrator'
+  if (['Draft', 'Cancelled', 'Failed', 'Succeeded', 'CompletedWithFailures', 'Cancelling'].includes(campaign.phase)) {
+    return {
+      allowed: false,
+      classification: 'safety_blocked',
+      why: `Campaign is in "${campaign.phase}" phase; pause, resume, and cancel controls do not apply.`,
+      missingPrerequisite: 'Active (Scheduled, Running, or Paused) campaign phase',
+      nextStep: campaign.phase === 'Draft' ? 'Start the campaign after preflight and required approvals are complete.' : 'Review execution receipts and audit history, or create a new campaign.',
+      adminApprovalRequired: false,
+    }
+  }
+  if (!isOperator) {
+    return {
+      allowed: false,
+      classification: 'authorization_required',
+      why: `Signed-in role "${role}" cannot pause, resume, or cancel active campaigns.`,
+      missingPrerequisite: 'Operator or administrator organization membership',
+      nextStep: 'Ask an operator or administrator to manage campaign execution.',
+      adminApprovalRequired: false,
+    }
+  }
+  return {
+    allowed: true,
+    classification: 'fully_functional',
+    why: 'Campaign lifecycle controls are available for this phase and role.',
+    missingPrerequisite: 'None',
+    nextStep: 'Use Pause, Resume, or Cancel as needed.',
+    adminApprovalRequired: false,
+  }
+}
+
 export type PermissionCapability = {
   area: string
   allowed: boolean
@@ -192,7 +476,10 @@ export function effectivePermissionsForRole(role: Role): PermissionCapability[] 
     {area: 'Read fleet inventory, workloads, policies & audit', allowed: true, scope: 'Organization GET routes', notes: 'All authenticated organization members can inspect inventory and audit history.'},
     {area: 'Create & edit Sites, Fleets, Clusters', allowed: isAdmin, scope: 'POST /sites, /fleets, /clusters', notes: 'Restricted to organization administrators.'},
     {area: 'Issue enrollment tokens & revoke agents', allowed: isAdmin, scope: 'POST /clusters/{id}/enrollment-tokens, /revoke', notes: 'Restricted to administrators; tokens expire in 10 minutes and are single-use.'},
+    {area: 'Cancel unused enrollment tokens', allowed: isOperator, scope: 'POST /clusters/{id}/enrollment-tokens/cancel', notes: 'Operators and administrators can invalidate unused enrollment tokens without affecting active agents.'},
+    {area: 'Abandon never-enrolled cluster registrations', allowed: isAdmin, scope: 'POST /clusters/{id}/abandon', notes: 'Permanently closes never-enrolled registrations and cancels unused tokens.'},
     {area: 'Retire a compromised cluster registration', allowed: isAdmin || isApprover, scope: 'POST /clusters/{id}/registration-retirements and independent approval', notes: 'Two distinct organization identities; preserves the historical registration and disables its agent and recovery authority.'},
+    {area: 'Rotate recovery receipt operator public keys', allowed: isAdmin || isApprover, scope: 'GET /clusters/{id}/registration-recovery-operator-keys, POST /registration-recovery-operator-key-rotations and independent approval', notes: 'Requires replacement-key Proof of Possession and independent approval; private keys never enter the dashboard.'},
     {area: 'Manage Organization / Fleet / Site / Zone concurrency', allowed: isAdmin, scope: 'PUT /concurrency-policy', notes: 'Optimistic revision check; cluster=1 and node=1 invariants cannot be relaxed.'},
     {area: 'Manage Organization RBAC memberships', allowed: isAdmin, scope: 'GET/PUT /memberships', notes: 'Last administrator protection prevents self-lockout.'},
     {area: 'Plan, create, start, pause & cancel campaigns', allowed: isOperator, scope: 'POST/PUT /campaigns, /start, /pause, /cancel', notes: 'Operators and administrators can plan and start campaigns.'},
