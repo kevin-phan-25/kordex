@@ -44,7 +44,9 @@ func TestRetiredRecoveryOperatorKeyIsRevokedByMigration(t *testing.T) {
 	if _, err = db.Pool.Exec(ctx, `CREATE TABLE schema_migrations (version integer PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())`); err != nil {
 		t.Fatal(err)
 	}
-	for i, name := range names[:29] {
+	// Apply the registration-abandonment schema before using the current store
+	// paths, which check that new lifecycle state as well as retirement.
+	for i, name := range names[:30] {
 		data, readErr := migrations.Files.ReadFile(name)
 		if readErr != nil {
 			t.Fatal(readErr)

@@ -121,6 +121,7 @@ func buildOrganizationRouteAccess() map[string]routeAccess {
 		"GET /v1/organizations/{organizationID}/kubernetes-compatibility",
 	)
 	add(routeOperator,
+		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens/cancel",
 		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}/cancel",
 		"POST /v1/organizations/{organizationID}/workloads/log-requests",
 		"GET /v1/organizations/{organizationID}/workloads/log-requests/{requestID}",
@@ -149,6 +150,7 @@ func buildOrganizationRouteAccess() map[string]routeAccess {
 	)
 	add(routeOperatorOrApprover, "POST /v1/organizations/{organizationID}/campaigns/{campaignID}/resume")
 	add(routeAdministrator,
+		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/abandon",
 		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements",
 		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-key-rotations",
 		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-key-rotations/{rotationID}/approve",

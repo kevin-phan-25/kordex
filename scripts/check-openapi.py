@@ -37,7 +37,12 @@ for path, item in spec['paths'].items():
             phase = next(parameter for parameter in operation['parameters'] if parameter['name'] == 'phase')
             assert phase['required'] is True
             assert set(phase['schema']['enum']) == {'Blocked', 'RecoveryRequired', 'Failed'}
-assert len(identifiers) == 84
+assert len(identifiers) == 86
+cancel_tokens = spec['paths']['/v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens/cancel']
+assert cancel_tokens['post']['x-kordex-role'] == 'operator'
+abandon = spec['paths']['/v1/organizations/{organizationID}/clusters/{clusterID}/abandon']
+assert abandon['post']['x-kordex-role'] == 'administrator'
+assert spec['components']['schemas']['Cluster']['properties']['registrationAbandonedAt']['nullable'] is True
 retirement = spec['paths']['/v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements']
 assert retirement['post']['x-kordex-role'] == 'administrator'
 assert retirement['post']['requestBody']['content']['application/json']['schema']['$ref'] == '#/components/schemas/RegistrationRetirementRequest'

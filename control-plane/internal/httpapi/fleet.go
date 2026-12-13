@@ -104,6 +104,8 @@ func (s *Server) registerFleetRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements/{retirementID}", s.auth(http.HandlerFunc(s.registrationRetirementAdmin)))
 	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements/{retirementID}/approve", s.auth(http.HandlerFunc(s.registrationRetirementAdmin)))
 	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements/{retirementID}/reject", s.auth(http.HandlerFunc(s.registrationRetirementAdmin)))
+	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens/cancel", s.auth(http.HandlerFunc(s.registrationAbandonmentAdmin)))
+	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/abandon", s.auth(http.HandlerFunc(s.registrationAbandonmentAdmin)))
 	for _, method := range []string{"GET", "POST"} {
 		mux.Handle(method+" /v1/organizations/{organizationID}/clusters/{clusterID}/operations", s.auth(http.HandlerFunc(s.operationAdmin)))
 	}
