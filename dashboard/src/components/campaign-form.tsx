@@ -6,6 +6,7 @@ import {HelpTip} from './help-tip'
 import type {CampaignPreview,Cluster,Fleet,InventoryNode,PolicyCatalog,PolicyCatalogEntry,Site} from '../lib/types'
 import {concurrencyLimitFields,draftFromLimits,validateConcurrencyLimitDraft,type ConcurrencyLimitDraft,type ConcurrencyLimits} from '../lib/concurrency-policy'
 import {exactWorkerSelector,isSelectableWorker,previewMatchesSelectedNodes} from '../lib/campaign-target'
+import {explainMaintenanceActionAvailability} from '../lib/safety-visibility'
 import {zonedInstant} from '../lib/campaign-window'
 
 type PolicyInput={name:string;uid:string;generation:string}
@@ -51,6 +52,7 @@ function K3sUpgradePlanDetails({entry}:{entry:PolicyCatalogEntry}) {
 function ClusterPolicy({cluster,catalog,action,value,onChoose,onRefresh}:ClusterPolicyProps) {
   const available=policiesForAction(catalog,action)
   const chosen=available.find(item=>item.policy.name===value?.name&&item.policy.uid===value?.uid&&item.policy.generation===Number(value?.generation))
+  const actionAvail=explainMaintenanceActionAvailability(action,catalog,'operator')
   return <fieldset style={{border:'1px solid #e5eaf0',borderRadius:7,padding:12,margin:'0 0 8px'}}>
     <legend style={{fontSize:12,fontWeight:650,padding:'0 5px'}}>{cluster.name}</legend>
     {available.length>0?<>
@@ -59,8 +61,9 @@ function ClusterPolicy({cluster,catalog,action,value,onChoose,onRefresh}:Cluster
         {available.map(item=><option key={item.policy.uid} value={item.policy.uid}>{item.policy.name}{item.upgrade?` · ${item.upgrade.osFamily} host upgrade plan`:''}{item.providerUpgrade?' · GKE node-pool plan':''}</option>)}
       </select>
       {chosen&&<div className="form-note" style={{marginTop:6}}>Reported by the connected cluster agent.{chosen.allowedActions&&<div>Supported operations: {chosen.allowedActions.join(', ')||'none reported'}</div>}{chosen.upgrade&&<><div>{chosen.upgrade.osFamily} / {chosen.upgrade.id} · reboot {chosen.upgrade.reboot} · attempts {chosen.upgrade.maxAttempts}</div><UpgradePlanDetails entry={chosen}/></>}{chosen.providerUpgrade&&<ProviderUpgradePlanDetails entry={chosen}/>} {chosen.k3sUpgrade&&<K3sUpgradePlanDetails entry={chosen}/>}</div>}
-      {(action==='UpgradePackages'||action==='UpgradeNodePool'||action==='UpgradeFleet')&&<div className="form-note" role="status">{!catalog?.operatorCapabilities?'Local operator capability has not been reported recently; campaign preview will block until the operator publishes a fresh status.':action==='UpgradePackages'&&!catalog.operatorCapabilities.hostUpgrades?'The local Ansible EE host-upgrade executor is disabled. Enable and verify it on this cluster before starting an upgrade campaign.':action==='UpgradeNodePool'&&!catalog.operatorCapabilities.gkeNodePoolUpgrade?'The local GKE node-pool adapter is disabled. Enable it with Workload Identity before starting an upgrade campaign.':action==='UpgradeFleet'?'The fleet campaign selects the provider-neutral host executor when its signed plan and gate are available, then falls back to an enabled provider adapter.':'Local operator reports this executor enabled. The operator still validates configuration and safety when the operation arrives.'}</div>}
-    </>:<div className="banner warning" role="status">{catalog?.fresh?`No discovered maintenance policy currently allows ${action==='ValidateOnly'?'validation':action==='DrainAndVerify'?'drain and verify':action} on this cluster.`:'The policy report is stale or unavailable. This page can reload the latest report stored by Kordex, but it cannot request a new agent report. Restore the cluster agent connection and wait for its next report. Policy identity cannot be entered manually.'}<div style={{marginTop:8}}><button className="button" type="button" onClick={onRefresh}>Reload stored policy report</button></div></div>}
+      {!actionAvail.allowed&&<div className="banner warning" role="status" style={{marginTop:8}}><strong>Unavailable ({actionAvail.classification}):</strong> {actionAvail.why} <strong>Missing prerequisite:</strong> {actionAvail.missingPrerequisite}. <strong>Next step:</strong> {actionAvail.nextStep}{actionAvail.adminApprovalRequired?' Administrator approval required.':''}</div>}
+      {actionAvail.allowed&&(action==='UpgradePackages'||action==='UpgradeNodePool'||action==='UpgradeFleet')&&<div className="form-note" role="status">{action==='UpgradeFleet'?'The fleet campaign selects the provider-neutral host executor when its signed plan and gate are available, then falls back to an enabled provider adapter.':'Local operator reports this executor enabled. The operator still validates configuration and safety when the operation arrives.'}</div>}
+    </>:<div className="banner warning" role="status"><strong>Unavailable ({actionAvail.classification}):</strong> {catalog?.fresh?`No discovered maintenance policy currently allows ${action==='ValidateOnly'?'validation':action==='DrainAndVerify'?'drain and verify':action} on this cluster.`:actionAvail.why} <strong>Missing prerequisite:</strong> {actionAvail.missingPrerequisite}. <strong>Next step:</strong> {actionAvail.nextStep}{actionAvail.adminApprovalRequired?' Administrator approval required.':''}<div style={{marginTop:8}}><button className="button" type="button" onClick={onRefresh}>Reload stored policy report</button></div></div>}
   </fieldset>
 }
 

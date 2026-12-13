@@ -26,7 +26,7 @@ test:
 	python3 -m unittest scripts.test_prepare_offline_supporting_image -v
 	python3 -m unittest scripts.test_release_image_workflow -v
 	python3 -m unittest scripts.test_kyverno_image_policy -v
-	python3 -m unittest scripts.test_kordex_safe_diag scripts.test_kordex_install_preflight -v
+	python3 -m unittest scripts.test_kordex_safe_diag scripts.test_kordex_install_preflight scripts.test_kordex_remote_onboard scripts.test_kordex_relay_profile scripts.test_kordex_doctor -v
 integration:
 	@test -n "$$KORDEX_TEST_DATABASE_URL" || (echo 'Set KORDEX_TEST_DATABASE_URL to a disposable database'; exit 1)
 	go test -count=1 ./api/... ./control-plane/... ./agent/... ./operator/... ./integrations/...
