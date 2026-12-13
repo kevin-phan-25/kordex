@@ -28,6 +28,8 @@ BEGIN
       END IF;
       IF NEW.state IN ('Rejected','Cancelled','Expired') THEN
         RETURN NULL;
+      ELSE
+        RAISE EXCEPTION 'terminal registration cannot rotate or reactivate a recovery operator key';
       END IF;
     END IF;
   END IF;
@@ -85,3 +87,103 @@ $$;
 CREATE TRIGGER clusters_guard_pending_recovery_rotation_terminal_state
   BEFORE UPDATE OF registration_retired_at,registration_abandoned_at ON clusters
   FOR EACH ROW EXECUTE FUNCTION kordex_guard_pending_recovery_rotation_terminal_state();
+
+-- A rotation INSERT must take the same cluster-row lock used by retirement and
+-- abandonment before it becomes visible. Without this ordering, a concurrent
+-- terminal update and pending-row insert can each pass an immediate check and
+-- later deadlock or commit an inconsistent state under READ COMMITTED.
+CREATE FUNCTION kordex_lock_nonterminal_registration_for_recovery_rotation() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE
+  retired_at timestamptz;
+  abandoned_at timestamptz;
+BEGIN
+  PERFORM 1 FROM public.clusters WHERE id=NEW.cluster_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'recovery operator key rotation requires an existing registration';
+  END IF;
+
+  SELECT c.registration_retired_at,c.registration_abandoned_at
+    INTO retired_at,abandoned_at
+    FROM public.clusters c WHERE c.id=NEW.cluster_id;
+  IF retired_at IS NOT NULL OR abandoned_at IS NOT NULL THEN
+    RAISE EXCEPTION 'terminal registration cannot create a recovery operator key rotation';
+  END IF;
+  RETURN NEW;
+END
+$$;
+REVOKE ALL ON FUNCTION kordex_lock_nonterminal_registration_for_recovery_rotation() FROM PUBLIC;
+
+CREATE TRIGGER cluster_recovery_operator_key_rotations_lock_registration
+  BEFORE INSERT ON cluster_recovery_operator_key_rotations
+  FOR EACH ROW EXECUTE FUNCTION kordex_lock_nonterminal_registration_for_recovery_rotation();
+
+-- Serialize the invariant at commit as well as in Store methods and the
+-- immediate trigger. This closes the READ COMMITTED race between a terminal
+-- cluster update and an independently inserted pending rotation row. The
+-- definer context is read/lock-only and pins search_path because the runtime
+-- role intentionally has column-scoped, not table-wide, write grants.
+CREATE FUNCTION kordex_require_terminal_registration_rotation_invariant() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE
+  target_cluster uuid;
+  retired_at timestamptz;
+  abandoned_at timestamptz;
+  active_key boolean;
+  pending_rotation boolean;
+BEGIN
+  IF TG_TABLE_NAME='clusters' THEN
+    target_cluster := NEW.id;
+  ELSE
+    target_cluster := NEW.cluster_id;
+  END IF;
+
+  -- Both trigger paths lock the same cluster row. If a direct SQL caller races
+  -- a rotation INSERT against retirement/abandonment, one transaction waits
+  -- and rechecks the other transaction's committed state.
+  PERFORM 1 FROM public.clusters WHERE id=target_cluster FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN NULL;
+  END IF;
+
+  SELECT c.registration_retired_at,c.registration_abandoned_at
+    INTO retired_at,abandoned_at
+    FROM public.clusters c WHERE c.id=target_cluster;
+  IF retired_at IS NULL AND abandoned_at IS NULL THEN
+    RETURN NULL;
+  END IF;
+
+  SELECT EXISTS(
+    SELECT 1 FROM public.cluster_recovery_operator_keys
+    WHERE cluster_id=target_cluster AND state='Active'
+  ) INTO active_key;
+  IF active_key THEN
+    RAISE EXCEPTION 'terminal registration cannot retain an active recovery operator key';
+  END IF;
+
+  IF TG_TABLE_NAME='cluster_recovery_operator_key_rotations' THEN
+    IF NEW.state NOT IN ('Rejected','Cancelled','Expired') THEN
+      RAISE EXCEPTION 'terminal registration cannot create or complete a recovery operator key rotation';
+    END IF;
+  END IF;
+
+  SELECT EXISTS(
+    SELECT 1 FROM public.cluster_recovery_operator_key_rotations
+    WHERE cluster_id=target_cluster AND state='PendingApproval'
+  ) INTO pending_rotation;
+  IF pending_rotation THEN
+    RAISE EXCEPTION 'terminal registration cannot retain a pending recovery operator key rotation';
+  END IF;
+  RETURN NULL;
+END
+$$;
+
+CREATE CONSTRAINT TRIGGER clusters_terminal_registration_rotation_invariant
+  AFTER UPDATE OF registration_retired_at,registration_abandoned_at ON clusters
+  DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW EXECUTE FUNCTION kordex_require_terminal_registration_rotation_invariant();
+
+CREATE CONSTRAINT TRIGGER recovery_rotations_terminal_registration_invariant
+  AFTER INSERT OR UPDATE ON cluster_recovery_operator_key_rotations
+  DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW EXECUTE FUNCTION kordex_require_terminal_registration_rotation_invariant();
