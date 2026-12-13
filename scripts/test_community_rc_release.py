@@ -15,6 +15,7 @@ import yaml
 
 from scripts import community_rc_release as release
 from scripts import build_community_local_candidate as local_candidate
+from scripts import kordex_install_preflight as install_preflight
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -471,6 +472,34 @@ class CommunityReleaseContractTests(unittest.TestCase):
                                                     release.RELEASE_TAG, release.SOURCE_COMMIT)
             self.assertEqual({item["component"] for item in manifest["components"]}, set(release.COMPONENTS))
             self.assertEqual(manifest["architecture"], "linux/amd64")
+            artifact_results = install_preflight.check_artifact_integrity(output, "linux/amd64")
+            artifact_errors = [item for item in artifact_results if item.status == "ERROR"]
+            self.assertEqual(artifact_errors, [], "\n".join(
+                f"{item.check_id}: {item.actual or item.summary}" for item in artifact_errors
+            ))
+            with tempfile.TemporaryDirectory() as extracted:
+                extracted_root = Path(extracted)
+                for archive_rel, directory in (
+                    (manifest["installers"]["kustomize"], "customer"),
+                    (manifest["installers"]["hubKustomize"], "hub"),
+                ):
+                    destination = extracted_root / directory
+                    destination.mkdir()
+                    with tarfile.open(output / archive_rel, "r:gz") as archive:
+                        archive.extractall(destination, filter="data")
+                customer_overlay = extracted_root / "customer" / "kustomize"
+                hub_overlay = extracted_root / "hub" / "hub"
+                for overlay in (
+                    customer_overlay / "overlays" / "self-managed",
+                    hub_overlay / "overlays" / "self-hosted",
+                ):
+                    pin_results = install_preflight.check_registry_and_overlay_pins(
+                        output, overlay, None
+                    )
+                    pin_errors = [item for item in pin_results if item.status == "ERROR"]
+                    self.assertEqual(pin_errors, [], "\n".join(
+                        f"{item.check_id}: {item.actual or item.summary}" for item in pin_errors
+                    ))
             for source_rel, package_rel, executable in release.CUSTOMER_DIAGNOSTIC_TOOLS:
                 packaged_tool = output / "tools" / package_rel
                 self.assertEqual(packaged_tool.read_bytes(), (SOURCE_ROOT / source_rel).read_bytes())

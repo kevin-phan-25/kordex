@@ -72,9 +72,8 @@ def _create_valid_fixture(root: Path) -> dict[str, Path]:
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
     sums = [
-        f"{_sha256(manifest_path)}  manifest.json",
-        f"{_sha256(grants)}  sql/postgres-runtime-grants.sql",
-        f"{_sha256(helper)}  bin/kordex-bootstrap",
+        f"{_sha256(path)}  {path.relative_to(pkg).as_posix()}"
+        for path in sorted(p for p in pkg.rglob("*") if p.is_file() and p.name != "SHA256SUMS")
     ]
     (pkg / "SHA256SUMS").write_text("\n".join(sums) + "\n", encoding="utf-8")
 
@@ -316,6 +315,20 @@ class TestKordexInstallPreflight(unittest.TestCase):
                     info = tarfile.TarInfo(name)
                     info.size = len(payload)
                     archive.addfile(info, io.BytesIO(payload))
+            hub_kustomize = package / "installers" / "kustomize-hub-v1.2.3.tar.gz"
+            with tarfile.open(hub_kustomize, "w:gz") as archive:
+                for name in (
+                    "hub/overlays/self-hosted/kustomization.yaml",
+                    "hub/tools/postgres-runtime-grants.sql",
+                ):
+                    payload = b"hub installer fixture\n"
+                    info = tarfile.TarInfo(name)
+                    info.size = len(payload)
+                    archive.addfile(info, io.BytesIO(payload))
+            payload_files = sorted(
+                path for path in package.rglob("*")
+                if path.is_file() and path.name not in ("release-manifest.json", "SHA256SUMS")
+            )
             manifest_path = package / "release-manifest.json"
             manifest_path.write_text(json.dumps({
                 "schemaVersion": 1,
@@ -332,13 +345,17 @@ class TestKordexInstallPreflight(unittest.TestCase):
                 "installers": {
                     "helmCharts": ["charts/kordex-hub-1.2.3.tgz"],
                     "kustomize": "installers/kustomize-community-v1.2.3.tar.gz",
+                    "hubKustomize": "installers/kustomize-hub-v1.2.3.tar.gz",
                 },
                 "tools": {
                     "seed_agent_identity_secret": {"path": "tools/seed_agent_identity_secret.py"},
                 },
-                "files": {},
+                "files": {
+                    path.relative_to(package).as_posix(): _sha256(path)
+                    for path in payload_files
+                },
             }, indent=2), encoding="utf-8")
-            checksum_files = [grants, helper, chart, kustomize, manifest_path]
+            checksum_files = [*payload_files, manifest_path]
             (package / "SHA256SUMS").write_text(
                 "".join(f"{_sha256(path)}  {path.relative_to(package).as_posix()}\n" for path in checksum_files),
                 encoding="ascii",
@@ -350,6 +367,7 @@ class TestKordexInstallPreflight(unittest.TestCase):
             self.assertIn("artifact.helm.release_chart", [r.check_id for r in results])
             self.assertIn("artifact.kustomize.release_archive", [r.check_id for r in results])
             self.assertIn("artifact.kustomize.archive_structure", [r.check_id for r in results])
+            self.assertIn("artifact.kustomize.hub_archive_structure", [r.check_id for r in results])
 
             with tarfile.open(kustomize, "w:gz") as archive:
                 for name in (
@@ -408,6 +426,174 @@ class TestKordexInstallPreflight(unittest.TestCase):
             link.symlink_to(outside)
             with self.assertRaises(ValueError):
                 preflight._safe_package_path(fx["pkg"], "sql/external.sql")
+
+    def test_checksum_manifest_requires_all_files_and_accepts_uppercase_hex(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = _create_valid_fixture(Path(td))
+            sums = fx["pkg"] / "SHA256SUMS"
+            rows = sums.read_text(encoding="utf-8").splitlines()
+            digest, path = rows[0].split(None, 1)
+            rows[0] = f"{digest.upper()}  {path.strip()}"
+            sums.write_text("\n".join(rows) + "\n", encoding="utf-8")
+            results = preflight.check_artifact_integrity(fx["pkg"], "linux/amd64")
+            self.assertFalse(any(r.check_id == "artifact.checksums" and r.status == "ERROR" for r in results))
+
+            sums.write_text("\n".join(rows[1:]) + "\n", encoding="utf-8")
+            results = preflight.check_artifact_integrity(fx["pkg"], "linux/amd64")
+            checksum = next(r for r in results if r.check_id == "artifact.checksums")
+            self.assertEqual(checksum.status, "ERROR")
+            self.assertIn("not covered", checksum.actual)
+
+    def test_kustomize_image_pins_pair_sibling_digest_and_match_exact_component(self) -> None:
+        text = """apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+images:
+  - name: kordex/agent
+    newName: registry.internal/acme/kordex-agent
+    digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  - name: monitoring/agent
+    newName: registry.internal/acme/monitoring-agent
+    digest: sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+"""
+        entries = preflight._kustomize_image_entries(text)
+        self.assertEqual(entries[0][0], "registry.internal/acme/kordex-agent")
+        self.assertEqual(entries[0][1], "sha256:" + "a" * 64)
+        self.assertFalse(preflight._image_matches_component(entries[1][0], "agent"))
+
+    def test_network_policy_reads_only_spec_pod_selector_and_warns_without_workloads(self) -> None:
+        raw = """apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: selector-order
+spec:
+  egress:
+  - to:
+    - podSelector:
+        matchLabels:
+          app: unrelated
+  podSelector:
+    matchLabels:
+      app: kordex-agent
+"""
+        self.assertEqual(preflight._extract_network_policy_pod_selector(raw), {"app": "kordex-agent"})
+
+    def test_empty_network_policy_selector_is_not_confused_by_nested_peer_selector(self) -> None:
+        raw = """apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: all-pods
+spec:
+  podSelector: {}
+  egress:
+  - to:
+    - podSelector:
+        matchLabels:
+          app: nonexistent
+"""
+        self.assertEqual(preflight._extract_network_policy_pod_selector(raw), {})
+
+    def test_network_policy_without_workloads_warns_instead_of_claiming_match(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            overlay = Path(td)
+            (overlay / "netpol.yaml").write_text("""apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: isolated
+spec:
+  podSelector:
+    matchLabels:
+      app: kordex
+  policyTypes: [Egress]
+""", encoding="utf-8")
+            result = preflight.check_network_manifests(overlay)
+            selector = next(item for item in result if item.check_id == "network.netpol_selector")
+            self.assertEqual(selector.status, "WARN")
+
+    def test_partial_network_policy_patch_warns_for_rendered_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            overlay = Path(td)
+            (overlay / "operator-admission-ingress.patch.yaml").write_text("""apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: operator-admission
+spec:
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: kubernetes-api
+""", encoding="utf-8")
+            result = preflight.check_network_manifests(overlay)
+            selector = next(item for item in result if item.check_id == "network.netpol_selector")
+            self.assertEqual(selector.status, "WARN")
+            self.assertIn("rendered-manifest", selector.summary)
+
+    def test_stale_registry_ip_scan_ignores_cluster_service_ips(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = _create_valid_fixture(Path(td))
+            (fx["overlay"] / "service.yaml").write_text("""apiVersion: v1
+kind: Service
+metadata:
+  name: kube-dns
+spec:
+  clusterIP: 10.43.0.1
+""", encoding="utf-8")
+            (fx["overlay"] / "deployment.yaml").write_text(
+                f"apiVersion: v1\nkind: Pod\nmetadata:\n  name: agent\nspec:\n  containers:\n  - name: agent\n    image: 10.82.0.2:5000/kordex-agent@{DIGEST_B}\n",
+                encoding="utf-8",
+            )
+            result = preflight.check_registry_and_overlay_pins(
+                fx["pkg"], fx["overlay"], "registry.kordex.test"
+            )
+            stale = next(item for item in result if item.check_id == "registry.stale_ip")
+            self.assertEqual(stale.status, "ERROR")
+            self.assertIn("10.82.0.2", stale.actual)
+            self.assertNotIn("10.43.0.1", stale.actual)
+
+    def test_network_policy_unsupported_selector_fails_closed(self) -> None:
+        raw = """apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: expressions
+spec:
+  podSelector:
+    matchExpressions:
+    - key: app
+      operator: In
+      values: [kordex]
+"""
+        self.assertIsNone(preflight._extract_network_policy_pod_selector(raw))
+
+    def test_live_preflight_rejects_embedded_url_credentials_and_invalid_inputs(self) -> None:
+        results = preflight.run_live_checks(
+            registry_url="https://safe-user:CANARY_REGISTRY_PASSWORD@registry.invalid",
+            ca_bundle=None,
+            oidc_issuer="https://alice:CANARY_OIDC_PASSWORD@issuer.invalid/realm",
+            postgres_endpoint="postgres://db.internal:notaport/db",
+        )
+        rendered = preflight.format_json("live", results)
+        self.assertNotIn("CANARY_REGISTRY_PASSWORD", rendered)
+        self.assertNotIn("CANARY_OIDC_PASSWORD", rendered)
+        ids = {result.check_id: result for result in results}
+        self.assertEqual(ids["live.registry.url"].status, "ERROR")
+        self.assertEqual(ids["live.oidc.url"].status, "ERROR")
+        self.assertEqual(ids["live.postgres.endpoint"].status, "ERROR")
+
+    def test_live_preflight_validates_explicit_ca_and_ipv6_endpoint_syntax(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            invalid_ca = Path(td) / "invalid-ca.pem"
+            invalid_ca.write_text("not a certificate\n", encoding="ascii")
+            results = preflight.run_live_checks(
+                registry_url="https://registry.invalid:5443",
+                ca_bundle=invalid_ca,
+                oidc_issuer="file://issuer.invalid/realm",
+                postgres_endpoint="postgresql://[::1]:5432/kordex",
+                timeout_sec=0.01,
+            )
+            ids = {result.check_id: result for result in results}
+            self.assertEqual(ids["live.tls.ca_bundle"].status, "ERROR")
+            self.assertEqual(ids["live.oidc.url"].status, "ERROR")
+            self.assertNotIn("live.postgres.endpoint", ids)
 
     def test_empty_architecture_checksum_and_oci_manifests_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
