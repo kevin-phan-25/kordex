@@ -43,8 +43,14 @@ network, requiring a public IP, or requiring Cloudflare or a built-in VPN.
    ```
    For disconnected sites without registry reachability, add `--offline-oci-dir /path/to/oci-tars`.
 3. **Establish the customer-provided private network path** to the Hub relay endpoint.
-4. **Run preflight** (`./scripts/kordex-install-preflight live --registry-url ...`) to verify DNS, TLS, and CA trust.
-5. **Provision secret material** on the remote cluster using `./site-remote-01/bootstrap-remote-site.sh` (prompts for the single-use enrollment token; never writes tokens into manifests).
-6. **Deploy Agent and Operator** using the generated `helm-values.yaml` or `agent-settings.patch.yaml`.
+4. **Run the packaged preflight** (`kordex-install-preflight live --registry-url ...`) to verify DNS, TLS, and CA trust. The tool is shipped in the customer tooling bundle; it does not require a source checkout.
+5. **Prepare private mTLS inputs** from the customer's PKI: a relay CA bundle, a client certificate bound to this cluster identity, and its private key. Keep these files outside the onboarding bundle and protect them with customer-approved permissions. The generated bootstrap script requires readable paths in `KORDEX_CA_BUNDLE`, `KORDEX_CLIENT_TLS_CERT`, and `KORDEX_CLIENT_TLS_KEY` before it makes any cluster changes or prompts for the one-time enrollment token.
+6. **Provision the Agent and Operator prerequisites.** Set the operator chart's `registrationRecoveryAdmission.enabled=true`; provision its admission TLS Secret and the Hub public-key ConfigMap through the documented operator installation procedure. The generated `operator-helm-values.yaml` enables this admission path but does not contain private signing keys or admission credentials. Provision the private registry `imagePullSecret` in `kordex-system` when the registry requires authentication. Then install the Agent with `agent-helm-values.yaml` and the Operator with `operator-helm-values.yaml`. The generated `kustomization.yaml` only builds the agent settings ConfigMap; it is not a complete Agent/Operator installer.
 7. **Verify inventory in the Dashboard** (`/fleet`, `/fleet/clusters/<id>`): confirm site, control-plane vs worker nodes, health, and CNI/CSI hints.
 8. **Review maintenance readiness** before creating any campaign.
+
+The generated bundle's Helm values are separate files: `agent-helm-values.yaml`
+and `operator-helm-values.yaml`. Do not use legacy names such as
+`helm-values.yaml` or `agent-settings.patch.yaml`. Follow the package's recorded
+image digests and the chart installation documentation; do not source SQL,
+credentials, or helper scripts from a developer workspace.

@@ -9,6 +9,7 @@ injection rejection, fresh output directory enforcement, and symlink protection.
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 import stat
 import subprocess
@@ -26,6 +27,90 @@ CLUSTER_ID_2 = "22222222-2222-4222-8222-222222222222"
 
 
 class TestKordexRemoteOnboard(unittest.TestCase):
+    def test_bootstrap_requires_mtls_files_before_cluster_mutation_or_token_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out = root / "remote-site"
+            onboard.generate_onboarding_bundle(
+                output_dir=out,
+                cluster_id=CLUSTER_ID_1,
+                cluster_name="remote-prod-01",
+                site_name="dc-west-02",
+                environment="production",
+                hub_relay_url="https://relay.kordex.internal:8443",
+                agent_image=AGENT_IMG,
+                operator_image=OP_IMG,
+            )
+            marker = root / "kubectl-was-called"
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_kubectl = fake_bin / "kubectl"
+            fake_kubectl.write_text(
+                "#!/usr/bin/env bash\nprintf called > \"$KORDEX_KUBECTL_MARKER\"\n",
+                encoding="utf-8",
+            )
+            fake_kubectl.chmod(0o700)
+            env = os.environ.copy()
+            env["PATH"] = f"{fake_bin}:{env['PATH']}"
+            env["KORDEX_KUBECTL_MARKER"] = str(marker)
+            for name in ("KORDEX_CA_BUNDLE", "KORDEX_CLIENT_TLS_CERT", "KORDEX_CLIENT_TLS_KEY"):
+                env.pop(name, None)
+
+            proc = subprocess.run(
+                [str(out / "bootstrap-remote-site.sh")],
+                input="should-not-be-used\n",
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertIn("KORDEX_CA_BUNDLE", proc.stderr)
+            self.assertFalse(marker.exists(), "bootstrap must fail before any kubectl mutation")
+
+    def test_bootstrap_rejects_missing_enrollment_file_before_cluster_mutation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out = root / "remote-site"
+            onboard.generate_onboarding_bundle(
+                output_dir=out,
+                cluster_id=CLUSTER_ID_1,
+                cluster_name="remote-prod-01",
+                site_name="dc-west-02",
+                environment="production",
+                hub_relay_url="https://relay.kordex.internal:8443",
+                agent_image=AGENT_IMG,
+                operator_image=OP_IMG,
+            )
+            marker = root / "kubectl-was-called"
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_kubectl = fake_bin / "kubectl"
+            fake_kubectl.write_text(
+                "#!/usr/bin/env bash\nprintf called > \"$KORDEX_KUBECTL_MARKER\"\n",
+                encoding="utf-8",
+            )
+            fake_kubectl.chmod(0o700)
+            tls_inputs = [root / name for name in ("ca.crt", "client.crt", "client.key")]
+            for path in tls_inputs:
+                path.write_text("test-only", encoding="utf-8")
+            env = os.environ.copy()
+            env["PATH"] = f"{fake_bin}:{env['PATH']}"
+            env["KORDEX_KUBECTL_MARKER"] = str(marker)
+            env["KORDEX_CA_BUNDLE"], env["KORDEX_CLIENT_TLS_CERT"], env["KORDEX_CLIENT_TLS_KEY"] = map(str, tls_inputs)
+            env["KORDEX_ENROLLMENT_TOKEN_FILE"] = str(root / "missing-token")
+
+            proc = subprocess.run(
+                [str(out / "bootstrap-remote-site.sh")],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertIn("enrollment token file", proc.stderr)
+            self.assertFalse(marker.exists(), "bootstrap must fail before any kubectl mutation")
+
     def test_generates_isolated_multisite_bundle_and_renders_helm_and_kustomize(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             out = Path(td) / "remote-site-a"

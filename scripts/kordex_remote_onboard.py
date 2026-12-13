@@ -380,28 +380,26 @@ CLIENT_TLS_CERT="${{KORDEX_CLIENT_TLS_CERT:-}}"
 CLIENT_TLS_KEY="${{KORDEX_CLIENT_TLS_KEY:-}}"
 TOKEN_INPUT_FILE="${{KORDEX_ENROLLMENT_TOKEN_FILE:-}}"
 
-kubectl create namespace kordex-system --dry-run=client -o yaml | kubectl apply -f -
-
-if [[ -n "${{CA_BUNDLE}}" ]]; then
-  test -f "${{CA_BUNDLE}}"
-  kubectl -n kordex-system create secret generic "${{CA_SECRET_NAME}}" \\
-    --from-file=ca.crt="${{CA_BUNDLE}}" \\
-    --dry-run=client -o yaml | kubectl apply -f -
+# Validate all private mTLS inputs before creating a namespace, prompting for
+# a single-use token, or otherwise mutating the target cluster.
+if [[ -z "${{CA_BUNDLE}}" || -z "${{CLIENT_TLS_CERT}}" || -z "${{CLIENT_TLS_KEY}}" ]]; then
+  printf '%s\\n' 'mTLS setup requires KORDEX_CA_BUNDLE, KORDEX_CLIENT_TLS_CERT, and KORDEX_CLIENT_TLS_KEY.' >&2
+  exit 2
 fi
-
-if [[ -n "${{CLIENT_TLS_CERT}}" && -n "${{CLIENT_TLS_KEY}}" ]]; then
-  test -f "${{CLIENT_TLS_CERT}}"
-  test -f "${{CLIENT_TLS_KEY}}"
-  kubectl -n kordex-system create secret tls "${{CLIENT_CERT_SECRET_NAME}}" \\
-    --cert="${{CLIENT_TLS_CERT}}" \\
-    --key="${{CLIENT_TLS_KEY}}" \\
-    --dry-run=client -o yaml | kubectl apply -f -
+for required_file in "${{CA_BUNDLE}}" "${{CLIENT_TLS_CERT}}" "${{CLIENT_TLS_KEY}}"; do
+  if [[ ! -f "${{required_file}}" || ! -r "${{required_file}}" ]]; then
+    printf '%s\\n' 'A required mTLS file is missing or unreadable; no cluster resources were changed.' >&2
+    exit 2
+  fi
+done
+if [[ -n "${{TOKEN_INPUT_FILE}}" && ( ! -f "${{TOKEN_INPUT_FILE}}" || ! -r "${{TOKEN_INPUT_FILE}}" ) ]]; then
+  printf '%s\\n' 'The enrollment token file is missing or unreadable; no cluster resources were changed.' >&2
+  exit 2
 fi
 
 TMP_TOKEN="$(mktemp)"
 trap 'rm -f "${{TMP_TOKEN}}"' EXIT
 if [[ -n "${{TOKEN_INPUT_FILE}}" ]]; then
-  test -f "${{TOKEN_INPUT_FILE}}"
   cp "${{TOKEN_INPUT_FILE}}" "${{TMP_TOKEN}}"
 else
   read -r -s -p "One-time enrollment token for ${{CLUSTER_NAME}}: " KORDEX_TOKEN
@@ -409,6 +407,17 @@ else
   printf '%s' "${{KORDEX_TOKEN}}" > "${{TMP_TOKEN}}"
   unset KORDEX_TOKEN
 fi
+
+kubectl create namespace kordex-system --dry-run=client -o yaml | kubectl apply -f -
+
+kubectl -n kordex-system create secret generic "${{CA_SECRET_NAME}}" \\
+  --from-file=ca.crt="${{CA_BUNDLE}}" \\
+  --dry-run=client -o yaml | kubectl apply -f -
+
+kubectl -n kordex-system create secret tls "${{CLIENT_CERT_SECRET_NAME}}" \\
+  --cert="${{CLIENT_TLS_CERT}}" \\
+  --key="${{CLIENT_TLS_KEY}}" \\
+  --dry-run=client -o yaml | kubectl apply -f -
 
 kubectl -n kordex-system create secret generic kordex-enrollment \\
   --from-file=token="${{TMP_TOKEN}}" \\
