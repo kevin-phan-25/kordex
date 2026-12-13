@@ -92,6 +92,7 @@ func buildOrganizationRouteAccess() map[string]routeAccess {
 		"GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-policies",
 		"GET /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}",
 		"GET /v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements/{retirementID}",
+		"GET /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-keys",
 		"GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads",
 		"GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads/pods",
 		"GET /v1/organizations/{organizationID}/workloads/pods",
@@ -149,6 +150,9 @@ func buildOrganizationRouteAccess() map[string]routeAccess {
 	add(routeOperatorOrApprover, "POST /v1/organizations/{organizationID}/campaigns/{campaignID}/resume")
 	add(routeAdministrator,
 		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements",
+		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-key-rotations",
+		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-key-rotations/{rotationID}/approve",
+		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-key-rotations/{rotationID}/reject",
 		"PUT /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-key",
 		"GET /v1/organizations/{organizationID}/memberships",
 		"PUT /v1/organizations/{organizationID}/memberships",

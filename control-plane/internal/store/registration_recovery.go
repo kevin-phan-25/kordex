@@ -723,7 +723,12 @@ func (s *Store) RegisterRegistrationRecoveryOperatorKey(ctx context.Context, org
 	if _, err = tx.Exec(ctx, `UPDATE clusters SET recovery_operator_public_key=$2 WHERE id=$1 AND recovery_operator_public_key IS NULL`, cluster, []byte(public)); err != nil {
 		return err
 	}
-	metadata, _ := json.Marshal(map[string]string{"keyId": protocol.KeyID(public)})
+	if _, err = tx.Exec(ctx, `INSERT INTO cluster_recovery_operator_keys (
+  cluster_id,organization_id,generation,key_id,public_key,state,registered_by
+) VALUES ($1,$2,1,$3,$4,'Active',$5)`, cluster, org, protocol.KeyID(public), []byte(public), actor); err != nil {
+		return classify(err)
+	}
+	metadata, _ := json.Marshal(map[string]string{"keyId": protocol.KeyID(public), "generation": "1"})
 	if err = audit(ctx, tx, org, actor, "registration_recovery.operator_key_registered", cluster, request, metadata); err != nil {
 		return err
 	}
