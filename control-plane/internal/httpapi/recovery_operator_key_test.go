@@ -36,7 +36,7 @@ func (r *recoveryOperatorKeyRouteRepo) ListRecoveryOperatorKeys(_ context.Contex
 	}}, nil
 }
 
-func (r *recoveryOperatorKeyRouteRepo) InitiateRecoveryOperatorKeyRotation(_ context.Context, org, cluster, _, actor, reqID string, pub ed25519.PublicKey, reason string) (store.RecoveryOperatorKeyRotation, error) {
+func (r *recoveryOperatorKeyRouteRepo) InitiateRecoveryOperatorKeyRotation(_ context.Context, org, cluster, _, actor, reqID string, pub ed25519.PublicKey, _, reason string) (store.RecoveryOperatorKeyRotation, error) {
 	r.initiated++
 	r.rotID = store.NewID()
 	return store.RecoveryOperatorKeyRotation{
@@ -102,9 +102,10 @@ func TestRecoveryOperatorKeyLifecycleHTTPHandlers(t *testing.T) {
 	}
 	pemStr := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
 	payload, _ := json.Marshal(map[string]string{
-		"publicKeyPem": pemStr,
-		"reason":       "scheduled operator receipt key rotation",
-		"requestId":    "rot-req-1",
+		"publicKeyPem":               pemStr,
+		"proofOfPossessionSignature": "c2ln",
+		"reason":                     "scheduled operator receipt key rotation",
+		"requestId":                  "rot-req-1",
 	})
 	if got := request(h, http.MethodPost, rotBase, string(payload), "oidc").Code; got != http.StatusAccepted || repo.initiated != 1 {
 		t.Fatalf("initiate rotation status=%d initiated=%d", got, repo.initiated)

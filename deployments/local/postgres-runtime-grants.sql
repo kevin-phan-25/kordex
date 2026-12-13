@@ -42,6 +42,10 @@ REVOKE UPDATE ON cluster_recovery_operator_keys, cluster_recovery_operator_key_r
 GRANT UPDATE (state, revoked_at, revoked_by, revocation_reason) ON cluster_recovery_operator_keys TO kordex_runtime;
 GRANT UPDATE (state, approved_by, approved_at) ON cluster_recovery_operator_key_rotations TO kordex_runtime;
 
+-- Trusted recovery receipt history is strictly append-only.
+REVOKE UPDATE, DELETE, TRUNCATE ON cluster_recovery_receipt_records FROM kordex_runtime;
+GRANT SELECT, INSERT ON cluster_recovery_receipt_records TO kordex_runtime;
+
 -- API bearer-token revocations are append-only until their verified expiry.
 -- The bounded SECURITY DEFINER function can remove only expired rows.
 REVOKE UPDATE, DELETE, TRUNCATE ON oidc_token_revocations FROM kordex_runtime;

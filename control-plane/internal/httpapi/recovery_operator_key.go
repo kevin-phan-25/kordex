@@ -13,7 +13,7 @@ import (
 
 type RecoveryOperatorKeyRepository interface {
 	ListRecoveryOperatorKeys(context.Context, string, string) ([]store.RecoveryOperatorKeyRecord, error)
-	InitiateRecoveryOperatorKeyRotation(context.Context, string, string, string, string, string, ed25519.PublicKey, string) (store.RecoveryOperatorKeyRotation, error)
+	InitiateRecoveryOperatorKeyRotation(context.Context, string, string, string, string, string, ed25519.PublicKey, string, string) (store.RecoveryOperatorKeyRotation, error)
 	ApproveRecoveryOperatorKeyRotation(context.Context, string, string, string, string, string, string) (store.RecoveryOperatorKeyRotation, error)
 	RejectRecoveryOperatorKeyRotation(context.Context, string, string, string, string, string, string) error
 }
@@ -43,9 +43,10 @@ func (s *Server) recoveryOperatorKeyAdmin(w http.ResponseWriter, r *http.Request
 
 	if r.Pattern == "POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-key-rotations" {
 		var input struct {
-			PublicKeyPEM string `json:"publicKeyPem"`
-			Reason       string `json:"reason"`
-			RequestID    string `json:"requestId,omitempty"`
+			PublicKeyPEM               string `json:"publicKeyPem"`
+			ProofOfPossessionSignature string `json:"proofOfPossessionSignature"`
+			Reason                     string `json:"reason"`
+			RequestID                  string `json:"requestId,omitempty"`
 		}
 		if !decode(w, r, &input) {
 			return
@@ -66,7 +67,7 @@ func (s *Server) recoveryOperatorKeyAdmin(w http.ResponseWriter, r *http.Request
 			reqID = requestID(r)
 		}
 		p := principal(r)
-		rot, err := repo.InitiateRecoveryOperatorKeyRotation(r.Context(), org, cluster, p.Subject, actor(r), reqID, public, input.Reason)
+		rot, err := repo.InitiateRecoveryOperatorKeyRotation(r.Context(), org, cluster, p.Subject, actor(r), reqID, public, input.ProofOfPossessionSignature, input.Reason)
 		if err != nil {
 			s.failure(w, r, err)
 			return

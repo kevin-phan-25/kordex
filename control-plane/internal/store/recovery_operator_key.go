@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -60,7 +62,7 @@ func (s *Store) InitiateRecoveryOperatorKeyRotation(
 	ctx context.Context,
 	org, cluster, authorizationSubject, actor, requestID string,
 	newPublic ed25519.PublicKey,
-	reason string,
+	popSignature, reason string,
 ) (RecoveryOperatorKeyRotation, error) {
 	reason = strings.TrimSpace(reason)
 	requestID = strings.TrimSpace(requestID)
@@ -150,6 +152,22 @@ FROM cluster_recovery_operator_key_rotations WHERE cluster_id=$1 AND request_id=
 	}
 	if oldKeyID != protocol.KeyID(currentKey) || newKeyID == oldKeyID {
 		return RecoveryOperatorKeyRotation{}, ErrConflict
+	}
+
+	// Verify proof-of-possession signed by the replacement private key so an
+	// unowned, corrupted, or mistyped public key cannot be pinned.
+	popPayload := protocol.RecoveryOperatorKeyProofOfPossession{
+		Version:        protocol.Version,
+		Domain:         protocol.RecoveryOperatorKeyPoPDomain,
+		OrganizationID: org,
+		ClusterID:      cluster,
+		OldKeyID:       oldKeyID,
+		NewKeyID:       newKeyID,
+		NewGeneration:  oldGen + 1,
+		RequestID:      requestID,
+	}
+	if err = protocol.VerifyRecoveryOperatorKeyPoP(popPayload, popSignature, newPublic); err != nil {
+		return RecoveryOperatorKeyRotation{}, ErrUnauthorized
 	}
 
 	// Reject re-introduction of any previously used or revoked key on this cluster.
@@ -431,22 +449,114 @@ FROM cluster_recovery_operator_keys WHERE cluster_id=$1 AND organization_id=$2 O
 	return out, rows.Err()
 }
 
+func canonicalTransferReceiptHash(receipt protocol.SignedRegistrationRecoveryTransferReceipt) (string, []byte, error) {
+	raw, err := json.Marshal(receipt)
+	if err != nil {
+		return "", nil, err
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), raw, nil
+}
+
+// RecordVerifiedRecoveryTransferReceipt persists a server-timestamped copy of
+// a transfer receipt verified against the cluster's currently Active operator
+// receipt key. Later historical verification requires this trusted record so a
+// compromised revoked key cannot forge backdated historical receipts.
+func (s *Store) RecordVerifiedRecoveryTransferReceipt(
+	ctx context.Context,
+	org, cluster string,
+	receipt protocol.SignedRegistrationRecoveryTransferReceipt,
+) (RecoveryOperatorKeyRecord, error) {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return RecoveryOperatorKeyRecord{}, err
+	}
+	defer tx.Rollback(ctx)
+
+	var active RecoveryOperatorKeyRecord
+	err = tx.QueryRow(ctx, `SELECT cluster_id,organization_id,generation,key_id,public_key,state,registered_by,registered_at,rotation_id,revoked_at,revoked_by,revocation_reason
+FROM cluster_recovery_operator_keys WHERE cluster_id=$1 AND organization_id=$2 AND state='Active' FOR SHARE`, cluster, org).Scan(
+		&active.ClusterID, &active.OrganizationID, &active.Generation, &active.KeyID,
+		&active.PublicKey, &active.State, &active.RegisteredBy, &active.RegisteredAt,
+		&active.RotationID, &active.RevokedAt, &active.RevokedBy, &active.RevocationReason,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return RecoveryOperatorKeyRecord{}, ErrUnauthorized
+	}
+	if err != nil {
+		return RecoveryOperatorKeyRecord{}, err
+	}
+	if active.KeyID != receipt.Receipt.KeyID || len(active.PublicKey) != ed25519.PublicKeySize {
+		return RecoveryOperatorKeyRecord{}, ErrUnauthorized
+	}
+	if err := protocol.VerifyRegistrationRecoveryTransfer(receipt, ed25519.PublicKey(active.PublicKey)); err != nil {
+		return RecoveryOperatorKeyRecord{}, ErrUnauthorized
+	}
+	digest, rawJSON, err := canonicalTransferReceiptHash(receipt)
+	if err != nil {
+		return RecoveryOperatorKeyRecord{}, err
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO cluster_recovery_receipt_records (
+  recovery_id,organization_id,cluster_id,operator_key_id,operator_key_generation,receipt_sha256,receipt_json
+) VALUES ($1,$2,$3,$4,$5,$6,$7)
+ON CONFLICT (recovery_id) DO NOTHING`,
+		receipt.Receipt.RecoveryID, org, cluster, active.KeyID, active.Generation, digest, rawJSON,
+	); err != nil {
+		return RecoveryOperatorKeyRecord{}, classify(err)
+	}
+	// Verify idempotent match if row already existed.
+	var storedDigest string
+	if err = tx.QueryRow(ctx, `SELECT receipt_sha256 FROM cluster_recovery_receipt_records WHERE recovery_id=$1 AND cluster_id=$2 AND organization_id=$3`,
+		receipt.Receipt.RecoveryID, cluster, org).Scan(&storedDigest); err != nil {
+		return RecoveryOperatorKeyRecord{}, err
+	}
+	if storedDigest != digest {
+		return RecoveryOperatorKeyRecord{}, ErrConflict
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return RecoveryOperatorKeyRecord{}, err
+	}
+	return active, nil
+}
+
 // VerifyHistoricalRecoveryTransferReceipt verifies a previously signed operator
-// transfer receipt against the cluster's durable key history (both Active and
-// historically Revoked generations), while ensuring the key was valid when the
-// receipt was signed. Live recovery completion continues to accept ONLY the
-// currently Active pinned key.
+// transfer receipt against BOTH the cluster's durable key history AND the
+// server-recorded trusted receipt log. A compromised revoked key cannot forge
+// a backdated historical receipt because unrecorded receipts are rejected and
+// recorded_at must precede key revocation.
 func (s *Store) VerifyHistoricalRecoveryTransferReceipt(
 	ctx context.Context,
 	org, cluster string,
 	receipt protocol.SignedRegistrationRecoveryTransferReceipt,
 ) (RecoveryOperatorKeyRecord, error) {
+	digest, _, err := canonicalTransferReceiptHash(receipt)
+	if err != nil {
+		return RecoveryOperatorKeyRecord{}, ErrUnauthorized
+	}
+	var recordedKeyID string
+	var recordedGen int64
+	var recordedDigest string
+	var recordedAt time.Time
+	err = s.Pool.QueryRow(ctx, `SELECT operator_key_id,operator_key_generation,receipt_sha256,recorded_at
+FROM cluster_recovery_receipt_records WHERE recovery_id=$1 AND cluster_id=$2 AND organization_id=$3`,
+		receipt.Receipt.RecoveryID, cluster, org).Scan(&recordedKeyID, &recordedGen, &recordedDigest, &recordedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Reject unrecorded receipts (prevents post-revocation backdated forgeries).
+		return RecoveryOperatorKeyRecord{}, ErrUnauthorized
+	}
+	if err != nil {
+		return RecoveryOperatorKeyRecord{}, err
+	}
+	if recordedDigest != digest || recordedKeyID != receipt.Receipt.KeyID {
+		return RecoveryOperatorKeyRecord{}, ErrUnauthorized
+	}
+
 	keys, err := s.ListRecoveryOperatorKeys(ctx, org, cluster)
 	if err != nil {
 		return RecoveryOperatorKeyRecord{}, err
 	}
 	for _, k := range keys {
-		if k.KeyID != receipt.Receipt.KeyID {
+		if k.KeyID != receipt.Receipt.KeyID || k.Generation != recordedGen {
 			continue
 		}
 		if len(k.PublicKey) != ed25519.PublicKeySize {
@@ -455,8 +565,8 @@ func (s *Store) VerifyHistoricalRecoveryTransferReceipt(
 		if err := protocol.VerifyRegistrationRecoveryTransfer(receipt, ed25519.PublicKey(k.PublicKey)); err != nil {
 			return RecoveryOperatorKeyRecord{}, ErrUnauthorized
 		}
-		// Reject receipts stamped after the signing key was revoked.
-		if k.RevokedAt != nil && receipt.Receipt.TransferredAt.After(*k.RevokedAt) {
+		// Trusted server-assigned recorded_at must not be after key revocation.
+		if k.RevokedAt != nil && recordedAt.After(*k.RevokedAt) {
 			return RecoveryOperatorKeyRecord{}, ErrUnauthorized
 		}
 		return k, nil

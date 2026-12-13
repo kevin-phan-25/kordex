@@ -37,7 +37,7 @@ for path, item in spec['paths'].items():
             phase = next(parameter for parameter in operation['parameters'] if parameter['name'] == 'phase')
             assert phase['required'] is True
             assert set(phase['schema']['enum']) == {'Blocked', 'RecoveryRequired', 'Failed'}
-assert len(identifiers) == 80
+assert len(identifiers) == 84
 retirement = spec['paths']['/v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements']
 assert retirement['post']['x-kordex-role'] == 'administrator'
 assert retirement['post']['requestBody']['content']['application/json']['schema']['$ref'] == '#/components/schemas/RegistrationRetirementRequest'

@@ -13,6 +13,24 @@ import (
 	"kordex.local/control-plane/internal/store"
 )
 
+func signPoPForTest(t *testing.T, org, cluster, oldKeyID, reqID string, gen int64, newPub ed25519.PublicKey, newPriv ed25519.PrivateKey) string {
+	t.Helper()
+	sig, err := protocol.SignRecoveryOperatorKeyPoP(protocol.RecoveryOperatorKeyProofOfPossession{
+		Version:        protocol.Version,
+		Domain:         protocol.RecoveryOperatorKeyPoPDomain,
+		OrganizationID: org,
+		ClusterID:      cluster,
+		OldKeyID:       oldKeyID,
+		NewKeyID:       protocol.KeyID(newPub),
+		NewGeneration:  gen,
+		RequestID:      reqID,
+	}, newPriv)
+	if err != nil {
+		t.Fatalf("sign PoP: %v", err)
+	}
+	return sig
+}
+
 func TestRecoveryOperatorKeyLifecycleRotationAndHistoricalVerification(t *testing.T) {
 	dsn := os.Getenv("KORDEX_TEST_DATABASE_URL")
 	if dsn == "" {
@@ -29,6 +47,24 @@ func TestRecoveryOperatorKeyLifecycleRotationAndHistoricalVerification(t *testin
 	}
 	if err = db.Migrate(ctx); err != nil {
 		t.Fatal(err)
+	}
+
+	// Verify restricted kordex_runtime privileges on key history, rotations, and receipt records.
+	var selKeys, updKeys, delKeys, updKeyState, delRot, updRec, delRec bool
+	if err = db.Pool.QueryRow(ctx, `SELECT
+has_table_privilege('kordex_runtime','cluster_recovery_operator_keys','SELECT'),
+has_table_privilege('kordex_runtime','cluster_recovery_operator_keys','UPDATE'),
+has_table_privilege('kordex_runtime','cluster_recovery_operator_keys','DELETE'),
+has_column_privilege('kordex_runtime','cluster_recovery_operator_keys','state','UPDATE'),
+has_table_privilege('kordex_runtime','cluster_recovery_operator_key_rotations','DELETE'),
+has_table_privilege('kordex_runtime','cluster_recovery_receipt_records','UPDATE'),
+has_table_privilege('kordex_runtime','cluster_recovery_receipt_records','DELETE')`).Scan(
+		&selKeys, &updKeys, &delKeys, &updKeyState, &delRot, &updRec, &delRec); err != nil {
+		t.Fatal(err)
+	}
+	if !selKeys || updKeys || delKeys || !updKeyState || delRot || updRec || delRec {
+		t.Fatalf("runtime privileges not narrowly scoped: selKeys=%t updKeys=%t delKeys=%t updKeyState=%t delRot=%t updRec=%t delRec=%t",
+			selKeys, updKeys, delKeys, updKeyState, delRot, updRec, delRec)
 	}
 
 	org, err := db.CreateOrganization(ctx, "key-rot-"+store.NewID(), "admin1", store.NewID())
@@ -67,11 +103,11 @@ func TestRecoveryOperatorKeyLifecycleRotationAndHistoricalVerification(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	key2Pub, _, err := ed25519.GenerateKey(rand.Reader)
+	key2Pub, key2Priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	key3Pub, _, err := ed25519.GenerateKey(rand.Reader)
+	key3Pub, key3Priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +117,7 @@ func TestRecoveryOperatorKeyLifecycleRotationAndHistoricalVerification(t *testin
 		t.Fatalf("register initial key: %v", err)
 	}
 
-	// Sign a historical receipt with key1 BEFORE rotation.
+	// Sign AND record a trusted historical receipt with key1 BEFORE rotation.
 	preRotationTime := time.Now().UTC().Add(-2 * time.Minute)
 	histReceipt, err := protocol.SignRegistrationRecoveryTransfer(protocol.RegistrationRecoveryTransferReceipt{
 		Version:                      protocol.Version,
@@ -103,10 +139,21 @@ func TestRecoveryOperatorKeyLifecycleRotationAndHistoricalVerification(t *testin
 	if err != nil {
 		t.Fatalf("sign historical receipt: %v", err)
 	}
+	if _, err = db.RecordVerifiedRecoveryTransferReceipt(ctx, org.ID, cluster.ID, histReceipt); err != nil {
+		t.Fatalf("record verified receipt before rotation: %v", err)
+	}
 
-	// 2. Non-admin cannot initiate rotation.
-	if _, err = db.InitiateRecoveryOperatorKeyRotation(ctx, org.ID, cluster.ID, "approver", "oidc:approver", store.NewID(), key2Pub, "compromised"); !errors.Is(err, store.ErrUnauthorized) {
+	// 2. Non-admin cannot initiate rotation; missing or wrong-key PoP rejected.
+	reqUnauth := store.NewID()
+	pop2Unauth := signPoPForTest(t, org.ID, cluster.ID, protocol.KeyID(key1Pub), reqUnauth, 2, key2Pub, key2Priv)
+	if _, err = db.InitiateRecoveryOperatorKeyRotation(ctx, org.ID, cluster.ID, "approver", "oidc:approver", reqUnauth, key2Pub, pop2Unauth, "compromised"); !errors.Is(err, store.ErrUnauthorized) {
 		t.Fatalf("expected ErrUnauthorized for non-admin initiate, got %v", err)
+	}
+	reqBadPoP := store.NewID()
+	// Compromised old key1 tries to sign PoP for key2 -> must be rejected.
+	badPoP := signPoPForTest(t, org.ID, cluster.ID, protocol.KeyID(key1Pub), reqBadPoP, 2, key2Pub, key1Priv)
+	if _, err = db.InitiateRecoveryOperatorKeyRotation(ctx, org.ID, cluster.ID, "admin1", "oidc:admin1", reqBadPoP, key2Pub, badPoP, "bad pop"); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for wrong-key PoP, got %v", err)
 	}
 
 	// 3. Direct DB update to clusters.recovery_operator_public_key without approved rotation is blocked by trigger.
@@ -114,25 +161,29 @@ func TestRecoveryOperatorKeyLifecycleRotationAndHistoricalVerification(t *testin
 		t.Fatal("expected trigger to reject unapproved direct key replacement")
 	}
 
-	// 4. Valid initiation by admin1 + idempotent retry + replay with different key rejected.
+	// 4. Valid initiation by admin1 with valid replacement-key PoP + idempotent retry + replay rejected.
 	reqRot1 := store.NewID()
-	rot, err := db.InitiateRecoveryOperatorKeyRotation(ctx, org.ID, cluster.ID, "admin1", "oidc:admin1", reqRot1, key2Pub, "rotate suspected key")
+	pop2 := signPoPForTest(t, org.ID, cluster.ID, protocol.KeyID(key1Pub), reqRot1, 2, key2Pub, key2Priv)
+	rot, err := db.InitiateRecoveryOperatorKeyRotation(ctx, org.ID, cluster.ID, "admin1", "oidc:admin1", reqRot1, key2Pub, pop2, "rotate suspected key")
 	if err != nil {
 		t.Fatalf("initiate rotation: %v", err)
 	}
 	if rot.State != "PendingApproval" || rot.OldGeneration != 1 || rot.NewGeneration != 2 {
 		t.Fatalf("unexpected rotation state: %+v", rot)
 	}
-	rotRetry, err := db.InitiateRecoveryOperatorKeyRotation(ctx, org.ID, cluster.ID, "admin1", "oidc:admin1", reqRot1, key2Pub, "rotate suspected key")
+	rotRetry, err := db.InitiateRecoveryOperatorKeyRotation(ctx, org.ID, cluster.ID, "admin1", "oidc:admin1", reqRot1, key2Pub, pop2, "rotate suspected key")
 	if err != nil || rotRetry.ID != rot.ID {
 		t.Fatalf("idempotent retry failed: rot=%+v err=%v", rotRetry, err)
 	}
-	if _, err = db.InitiateRecoveryOperatorKeyRotation(ctx, org.ID, cluster.ID, "admin1", "oidc:admin1", reqRot1, key3Pub, "rotate suspected key"); !errors.Is(err, store.ErrConflict) {
+	pop3Replay := signPoPForTest(t, org.ID, cluster.ID, protocol.KeyID(key1Pub), reqRot1, 2, key3Pub, key3Priv)
+	if _, err = db.InitiateRecoveryOperatorKeyRotation(ctx, org.ID, cluster.ID, "admin1", "oidc:admin1", reqRot1, key3Pub, pop3Replay, "rotate suspected key"); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("expected ErrConflict on replayed requestId with different key, got %v", err)
 	}
 
 	// 5. Concurrent second rotation on same cluster rejected.
-	if _, err = db.InitiateRecoveryOperatorKeyRotation(ctx, org.ID, cluster.ID, "admin2", "oidc:admin2", store.NewID(), key3Pub, "concurrent"); !errors.Is(err, store.ErrConflict) {
+	reqConc := store.NewID()
+	pop3Conc := signPoPForTest(t, org.ID, cluster.ID, protocol.KeyID(key1Pub), reqConc, 2, key3Pub, key3Priv)
+	if _, err = db.InitiateRecoveryOperatorKeyRotation(ctx, org.ID, cluster.ID, "admin2", "oidc:admin2", reqConc, key3Pub, pop3Conc, "concurrent"); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("expected ErrConflict on concurrent pending rotation, got %v", err)
 	}
 
@@ -158,7 +209,9 @@ func TestRecoveryOperatorKeyLifecycleRotationAndHistoricalVerification(t *testin
 	}
 
 	// 8. Compromised old key1 cannot be re-introduced in a subsequent rotation.
-	if _, err = db.InitiateRecoveryOperatorKeyRotation(ctx, org.ID, cluster.ID, "admin1", "oidc:admin1", store.NewID(), key1Pub, "rollback old key"); !errors.Is(err, store.ErrConflict) {
+	reqReuse := store.NewID()
+	pop1Reuse := signPoPForTest(t, org.ID, cluster.ID, protocol.KeyID(key2Pub), reqReuse, 3, key1Pub, key1Priv)
+	if _, err = db.InitiateRecoveryOperatorKeyRotation(ctx, org.ID, cluster.ID, "admin1", "oidc:admin1", reqReuse, key1Pub, pop1Reuse, "rollback old key"); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("expected ErrConflict when attempting to re-introduce revoked key1, got %v", err)
 	}
 
@@ -171,12 +224,13 @@ func TestRecoveryOperatorKeyLifecycleRotationAndHistoricalVerification(t *testin
 		t.Fatalf("unexpected key history: %+v", keys)
 	}
 
-	// 10. Historical receipt signed before revocation still verifies; receipt stamped after revocation is rejected.
+	// 10. Trusted pre-revocation recorded receipt STILL verifies; backdated FORGED receipt signed by
+	//     compromised key1 AFTER revocation (with backdated TransferredAt) MUST BE REJECTED!
 	matchedKey, err := db.VerifyHistoricalRecoveryTransferReceipt(ctx, org.ID, cluster.ID, histReceipt)
 	if err != nil || matchedKey.Generation != 1 || matchedKey.State != "Revoked" {
-		t.Fatalf("historical receipt should verify against revoked gen 1: key=%+v err=%v", matchedKey, err)
+		t.Fatalf("trusted recorded historical receipt should verify against revoked gen 1: key=%+v err=%v", matchedKey, err)
 	}
-	postRevokeReceipt, err := protocol.SignRegistrationRecoveryTransfer(protocol.RegistrationRecoveryTransferReceipt{
+	backdatedForged, err := protocol.SignRegistrationRecoveryTransfer(protocol.RegistrationRecoveryTransferReceipt{
 		Version:                      protocol.Version,
 		RecoveryID:                   store.NewID(),
 		OrganizationID:               org.ID,
@@ -190,25 +244,32 @@ func TestRecoveryOperatorKeyLifecycleRotationAndHistoricalVerification(t *testin
 		ExpectedFencingGeneration:    2,
 		FencingGeneration:            3,
 		OperationDigest:              protocol.KeyID(key1Pub),
-		TransferredAt:                time.Now().UTC().Add(5 * time.Minute),
+		TransferredAt:                preRotationTime, // Backdated before revocation!
 		KeyID:                        protocol.KeyID(key1Pub),
 	}, key1Priv)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = db.VerifyHistoricalRecoveryTransferReceipt(ctx, org.ID, cluster.ID, postRevokeReceipt); !errors.Is(err, store.ErrUnauthorized) {
-		t.Fatalf("expected ErrUnauthorized for receipt stamped after key revocation, got %v", err)
+	if _, err = db.RecordVerifiedRecoveryTransferReceipt(ctx, org.ID, cluster.ID, backdatedForged); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized trying to record receipt signed by revoked key1, got %v", err)
+	}
+	if _, err = db.VerifyHistoricalRecoveryTransferReceipt(ctx, org.ID, cluster.ID, backdatedForged); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for backdated forged historical receipt, got %v", err)
 	}
 
 	// 11. Pending rotation can be rejected cleanly, allowing a fresh rotation afterward.
-	rotReject, err := db.InitiateRecoveryOperatorKeyRotation(ctx, org.ID, cluster.ID, "admin1", "oidc:admin1", store.NewID(), key3Pub, "test reject")
+	reqRej := store.NewID()
+	pop3Rej := signPoPForTest(t, org.ID, cluster.ID, protocol.KeyID(key2Pub), reqRej, 3, key3Pub, key3Priv)
+	rotReject, err := db.InitiateRecoveryOperatorKeyRotation(ctx, org.ID, cluster.ID, "admin1", "oidc:admin1", reqRej, key3Pub, pop3Rej, "test reject")
 	if err != nil {
 		t.Fatalf("initiate rejectable rotation: %v", err)
 	}
 	if err = db.RejectRecoveryOperatorKeyRotation(ctx, org.ID, cluster.ID, rotReject.ID, "admin2", "oidc:admin2", store.NewID()); err != nil {
 		t.Fatalf("reject rotation: %v", err)
 	}
-	if _, err = db.InitiateRecoveryOperatorKeyRotation(ctx, org.ID, cluster.ID, "admin1", "oidc:admin1", store.NewID(), key3Pub, "after reject"); err != nil {
+	reqAfter := store.NewID()
+	pop3After := signPoPForTest(t, org.ID, cluster.ID, protocol.KeyID(key2Pub), reqAfter, 3, key3Pub, key3Priv)
+	if _, err = db.InitiateRecoveryOperatorKeyRotation(ctx, org.ID, cluster.ID, "admin1", "oidc:admin1", reqAfter, key3Pub, pop3After, "after reject"); err != nil {
 		t.Fatalf("expected fresh rotation after rejection to succeed, got %v", err)
 	}
 }
