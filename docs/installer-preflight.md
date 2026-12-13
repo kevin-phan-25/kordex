@@ -1,6 +1,12 @@
 # KORDEX Installer Preflight and Artifact Validation
 
-`scripts/kordex-install-preflight` validates KORDEX customer packages, overlays,
+The extracted Community installer provides `tools/kordex-install-preflight`.
+In a source checkout, the equivalent wrapper is
+`scripts/kordex-install-preflight`. The package carries the Python
+implementation and checksums both files through `SHA256SUMS` and
+`release-manifest.json`.
+
+`tools/kordex-install-preflight` validates KORDEX customer packages, overlays,
 TLS certificates, enrollment/Lease state, and live infrastructure prerequisites
 before workloads are deployed.
 
@@ -27,7 +33,7 @@ Requires no network access or Kubernetes API connectivity. Validates:
   actual workload template labels and verifies consistent relay Service/URL ports.
 
 ```bash
-./scripts/kordex-install-preflight static \
+./tools/kordex-install-preflight static \
   --package-dir /path/to/extracted-package \
   --overlay-dir /path/to/overlay \
   --expected-registry registry.internal:5000 \
@@ -46,7 +52,7 @@ Checks live DNS resolution, registry TLS + `/v2/` reachability (with optional
 TCP reachability (never logs credentials), and host `fs.inotify.max_user_instances`.
 
 ```bash
-./scripts/kordex-install-preflight live \
+./tools/kordex-install-preflight live \
   --registry-url https://registry.internal:5000 \
   --ca-bundle /path/to/internal-ca.pem \
   --oidc-issuer https://oidc.internal/realms/kordex \

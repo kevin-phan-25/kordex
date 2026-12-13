@@ -471,6 +471,22 @@ class CommunityReleaseContractTests(unittest.TestCase):
                                                     release.RELEASE_TAG, release.SOURCE_COMMIT)
             self.assertEqual({item["component"] for item in manifest["components"]}, set(release.COMPONENTS))
             self.assertEqual(manifest["architecture"], "linux/amd64")
+            for source_rel, package_rel, executable in release.CUSTOMER_DIAGNOSTIC_TOOLS:
+                packaged_tool = output / "tools" / package_rel
+                self.assertEqual(packaged_tool.read_bytes(), (SOURCE_ROOT / source_rel).read_bytes())
+                self.assertEqual(bool(packaged_tool.stat().st_mode & 0o111), executable)
+            for tool in ("kordex-safe-diag", "kordex-install-preflight"):
+                invocation = subprocess.run([str(output / "tools" / tool), "--help"],
+                                            capture_output=True, text=True, check=False)
+                self.assertEqual(invocation.returncode, 0, invocation.stderr)
+            helper_syntax = subprocess.run(["bash", "-n"],
+                                          input=(output / "tools/lib/safe-diag.sh").read_text(),
+                                          capture_output=True, text=True, check=False)
+            self.assertEqual(helper_syntax.returncode, 0, helper_syntax.stderr)
+            self.assertTrue((output / "docs/secure-diagnostics.md").is_file())
+            self.assertTrue((output / "docs/installer-preflight.md").is_file())
+            self.assertEqual(manifest["tools"]["safeDiagnostics"]["sourceRevision"], release.SOURCE_COMMIT)
+            self.assertEqual(manifest["tools"]["installerPreflight"]["sourceRevision"], release.SOURCE_COMMIT)
             chart_test_values = {
                 "control-plane": ["--set", "credentialsSecretName=test-credentials",
                                   "--set", "oidc.issuer=https://issuer.invalid",
@@ -533,10 +549,18 @@ class CommunityReleaseContractTests(unittest.TestCase):
                     "kustomize/overlays/self-managed/kustomization.yaml").read())
                 identity_seed = archive.extractfile(
                     "kustomize/tools/seed_agent_identity_secret.py").read()
+                packaged_diagnostics = {
+                    target_rel: archive.extractfile(f"kustomize/tools/{target_rel}").read()
+                    for _, target_rel, _ in release.CUSTOMER_DIAGNOSTIC_TOOLS
+                }
                 installer_readme = archive.extractfile("kustomize/README.md").read().decode()
             self.assertEqual(identity_seed,
                              (SOURCE_ROOT / "scripts/seed_agent_identity_secret.py").read_bytes())
+            for source_rel, target_rel, _ in release.CUSTOMER_DIAGNOSTIC_TOOLS:
+                self.assertEqual(packaged_diagnostics[target_rel], (SOURCE_ROOT / source_rel).read_bytes())
             self.assertIn("Python 3 is required", installer_readme)
+            self.assertIn("tools/kordex-install-preflight", installer_readme)
+            self.assertIn("tools/kordex-safe-diag", installer_readme)
             image_map = {item["name"]: item for item in kustomization["images"]}
             evidence_by_component = release.collect_evidence(evidence, release.RELEASE_TAG, release.SOURCE_COMMIT)
             for name in ("agent", "operator"):
@@ -604,6 +628,8 @@ class CommunityReleaseContractTests(unittest.TestCase):
             self.assertTrue((output / "docs/community-quickstart.md").is_file())
             self.assertTrue((output / "docs/community-uninstall.md").is_file())
             self.assertTrue((output / "docs/community-capability-matrix.md").is_file())
+            self.assertTrue((output / "docs/secure-diagnostics.md").is_file())
+            self.assertTrue((output / "docs/installer-preflight.md").is_file())
             self.assertEqual(manifest["installers"]["quickstart"], "docs/community-quickstart.md")
             self.assertEqual(manifest["installers"]["uninstall"], "docs/community-uninstall.md")
             capability_matrix = (output / "docs/community-capability-matrix.md").read_text()

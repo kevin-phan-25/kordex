@@ -16,6 +16,7 @@ import socket
 import subprocess
 import tempfile
 import threading
+import tarfile
 import unittest
 from pathlib import Path
 
@@ -286,6 +287,122 @@ class TestKordexInstallPreflight(unittest.TestCase):
             self.assertEqual(data["verdict"], "PASS")
             self.assertEqual(data["counts"]["error"], 0)
 
+    def test_official_community_release_manifest_is_supported(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            package = root / "customer-artifact"
+            (package / "tools").mkdir(parents=True)
+            (package / "charts").mkdir()
+            (package / "installers").mkdir()
+            grants = package / "tools" / "postgres-runtime-grants.sql"
+            grants.write_text("GRANT SELECT ON ALL TABLES IN SCHEMA public TO kordex_runtime;\n", encoding="utf-8")
+            helper = package / "tools" / "seed_agent_identity_secret.py"
+            helper.write_text("#!/usr/bin/env python3\nraise SystemExit(0)\n", encoding="utf-8")
+            chart = package / "charts" / "kordex-hub-1.2.3.tgz"
+            chart.write_bytes(b"verified helm chart archive fixture\n")
+            kustomize = package / "installers" / "kustomize-community-v1.2.3.tar.gz"
+            with tarfile.open(kustomize, "w:gz") as archive:
+                for name in (
+                    "kustomize/README.md",
+                    "kustomize/base/namespaces.yaml",
+                    "kustomize/overlays/self-managed/kustomization.yaml",
+                ):
+                    payload = b"customer installer fixture\n"
+                    info = tarfile.TarInfo(name)
+                    info.size = len(payload)
+                    archive.addfile(info, io.BytesIO(payload))
+            manifest_path = package / "release-manifest.json"
+            manifest_path.write_text(json.dumps({
+                "schemaVersion": 1,
+                "release": "Kordex Community",
+                "releaseTag": "v1.2.3",
+                "sourceRevision": "67323af1d6348b90b5ba63a249675e5336279b84",
+                "architecture": "linux/amd64",
+                "components": [{
+                    "component": "kordex-agent",
+                    "image": "registry.internal/kordex-agent",
+                    "digest": DIGEST_B,
+                    "helmChart": "charts/kordex-hub-1.2.3.tgz",
+                }],
+                "installers": {
+                    "helmCharts": ["charts/kordex-hub-1.2.3.tgz"],
+                    "kustomize": "installers/kustomize-community-v1.2.3.tar.gz",
+                },
+                "tools": {
+                    "seed_agent_identity_secret": {"path": "tools/seed_agent_identity_secret.py"},
+                },
+                "files": {},
+            }, indent=2), encoding="utf-8")
+            checksum_files = [grants, helper, chart, kustomize, manifest_path]
+            (package / "SHA256SUMS").write_text(
+                "".join(f"{_sha256(path)}  {path.relative_to(package).as_posix()}\n" for path in checksum_files),
+                encoding="ascii",
+            )
+
+            results = preflight.check_artifact_integrity(package, "linux/amd64")
+            errors = [r for r in results if r.status == "ERROR"]
+            self.assertEqual(errors, [], "\n".join(f"{r.check_id}: {r.summary}" for r in errors))
+            self.assertIn("artifact.helm.release_chart", [r.check_id for r in results])
+            self.assertIn("artifact.kustomize.release_archive", [r.check_id for r in results])
+            self.assertIn("artifact.kustomize.archive_structure", [r.check_id for r in results])
+
+            with tarfile.open(kustomize, "w:gz") as archive:
+                for name in (
+                    "kustomize/README.md",
+                    "kustomize/base/namespaces.yaml",
+                    "kustomize/overlays/self-managed/kustomization.yaml",
+                ):
+                    payload = b"customer installer fixture\n"
+                    info = tarfile.TarInfo(name)
+                    info.size = len(payload)
+                    archive.addfile(info, io.BytesIO(payload))
+                link = tarfile.TarInfo("kustomize/tools/external-link")
+                link.type = tarfile.SYMTYPE
+                link.linkname = "../../outside"
+                archive.addfile(link)
+            sums = package / "SHA256SUMS"
+            rows = sums.read_text(encoding="ascii").splitlines()
+            rows = [f"{_sha256(kustomize)}  installers/{kustomize.name}" if row.endswith(
+                f"installers/{kustomize.name}") else row for row in rows]
+            sums.write_text("\n".join(rows) + "\n", encoding="ascii")
+            rejected = preflight.check_artifact_integrity(package, "linux/amd64")
+            archive_errors = [r for r in rejected if r.check_id == "artifact.kustomize.archive_structure" and r.status == "ERROR"]
+            self.assertEqual(len(archive_errors), 1)
+
+    def test_official_manifest_digest_pins_are_used(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            package = root / "package"
+            package.mkdir()
+            (package / "release-manifest.json").write_text(json.dumps({
+                "sourceRevision": "commit",
+                "architecture": "linux/amd64",
+                "components": [{"component": "kordex-agent", "image": "registry.internal/kordex-agent", "digest": DIGEST_B}],
+                "installers": {},
+            }), encoding="utf-8")
+            overlay = root / "overlay"
+            overlay.mkdir()
+            (overlay / "deployment.yaml").write_text(
+                f"image: registry.internal/kordex-agent@{DIGEST_WRONG}\n", encoding="utf-8"
+            )
+            results = preflight.check_registry_and_overlay_pins(package, overlay, "registry.internal")
+            mismatch = [r for r in results if r.check_id == "registry.image_digest_pin"]
+            self.assertEqual(len(mismatch), 1)
+            self.assertEqual(mismatch[0].status, "ERROR")
+
+    def test_extracted_official_kustomize_profile_is_recognized(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = _create_valid_fixture(Path(td))
+            kustomize = fx["pkg"] / "kustomize"
+            root_manifest = kustomize / "kustomization.yaml"
+            target = kustomize / "overlays" / "self-managed" / "kustomization.yaml"
+            target.parent.mkdir(parents=True)
+            root_manifest.rename(target)
+            results = preflight.check_artifact_integrity(fx["pkg"], "linux/amd64")
+            completeness = [r for r in results if r.check_id == "artifact.kustomize.completeness"]
+            self.assertEqual(len(completeness), 1)
+            self.assertEqual(completeness[0].status, "PASS")
+
     def test_01_stale_registry_ip(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             fx = _create_valid_fixture(Path(td))
@@ -402,6 +519,30 @@ class TestKordexInstallPreflight(unittest.TestCase):
             fx["enrollment"].write_text(json.dumps(cfg), encoding="utf-8")
             rc, out = _run_cli(self._base_static_args(fx))
             self.assertEqual(rc, 1)
+            self.assertIn("enrollment.authorization", out)
+
+    def test_enrollment_config_missing_security_state_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = _create_valid_fixture(Path(td))
+            cfg = json.loads(fx["enrollment"].read_text(encoding="utf-8"))
+            for field in ("registrationState", "relayIdentityEnabled", "enrollmentAuthorizationState", "revokedRegistrationIds"):
+                cfg.pop(field)
+            fx["enrollment"].write_text(json.dumps(cfg), encoding="utf-8")
+            rc, out = _run_cli(self._base_static_args(fx))
+            self.assertEqual(rc, 1)
+            self.assertIn("enrollment.config.required_fields", out)
+            self.assertNotIn("state (NeverEnrolled) is eligible", out)
+
+    def test_enrollment_config_unknown_states_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = _create_valid_fixture(Path(td))
+            cfg = json.loads(fx["enrollment"].read_text(encoding="utf-8"))
+            cfg["registrationState"] = "Unknown"
+            cfg["enrollmentAuthorizationState"] = "Unknown"
+            fx["enrollment"].write_text(json.dumps(cfg), encoding="utf-8")
+            rc, out = _run_cli(self._base_static_args(fx))
+            self.assertEqual(rc, 1)
+            self.assertIn("enrollment.registration_state", out)
             self.assertIn("enrollment.authorization", out)
 
     def test_13_sensitive_credential_canary_redaction(self) -> None:

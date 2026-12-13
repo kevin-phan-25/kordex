@@ -26,6 +26,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import tarfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -111,6 +112,52 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _load_package_manifest(package_dir: Path) -> Tuple[Optional[Dict[str, Any]], Optional[Path], Optional[str]]:
+    """Load either the validator schema or the official Community release manifest."""
+    custom_path = package_dir / "manifest.json"
+    release_path = package_dir / "release-manifest.json"
+    manifest_path = custom_path if custom_path.is_file() else release_path
+    if not manifest_path.is_file():
+        return None, None, "missing manifest.json or release-manifest.json"
+    raw, err = _load_json(manifest_path)
+    if err or not isinstance(raw, dict):
+        return None, manifest_path, err or "manifest must be a JSON object"
+    if manifest_path == custom_path:
+        return raw, manifest_path, None
+
+    # Normalize the supported customer artifact produced by
+    # scripts/community_rc_release.py without rewriting its release identity.
+    components = raw.get("components")
+    installers = raw.get("installers")
+    if not isinstance(components, list) or not isinstance(installers, dict):
+        return None, manifest_path, "official release manifest lacks components or installers"
+    images = []
+    for row in components:
+        if not isinstance(row, dict):
+            return None, manifest_path, "official release manifest contains an invalid component"
+        images.append({
+            "name": row.get("component") or row.get("image") or "unknown",
+            "digest": row.get("digest") or "",
+            "ociPath": row.get("ociPath") or row.get("candidateArchive") or "",
+            "archiveSha256": row.get("candidateArchiveSha256") or "",
+        })
+    architecture = raw.get("architecture")
+    if not isinstance(architecture, str) or not architecture.strip():
+        return None, manifest_path, "official release manifest lacks architecture"
+    normalized = dict(raw)
+    normalized["sourceIdentity"] = raw.get("sourceRevision")
+    normalized["architectures"] = [architecture]
+    normalized["images"] = images
+    normalized["requiredSqlFiles"] = ["tools/postgres-runtime-grants.sql"]
+    normalized["requiredBootstrapHelpers"] = ["tools/seed_agent_identity_secret.py"]
+    normalized["helmCharts"] = [
+        row["helmChart"] for row in components
+        if isinstance(row, dict) and isinstance(row.get("helmChart"), str)
+    ]
+    normalized["kustomizePackage"] = installers.get("kustomize")
+    return normalized, manifest_path, None
+
+
 def _parse_simple_yaml_docs(text: str) -> List[Dict[str, Any]]:
     """Minimal dependency-free YAML/JSON document splitter for K8s manifests.
 
@@ -180,34 +227,18 @@ def _collect_text_files(root: Path, suffixes: Tuple[str, ...] = (".yaml", ".yml"
 
 def check_artifact_integrity(package_dir: Path, target_arch: str) -> List[CheckResult]:
     results: List[CheckResult] = []
-    manifest_path = package_dir / "manifest.json"
-    if not manifest_path.is_file():
+    manifest, manifest_path, load_error = _load_package_manifest(package_dir)
+    if manifest is None or manifest_path is None:
         results.append(
             CheckResult(
                 check_id="artifact.manifest.exists",
                 domain="artifact",
                 status="ERROR",
-                summary="Package manifest.json is missing",
-                expected=f"{manifest_path} present and valid JSON",
-                actual="missing",
-                action="Re-extract the immutable KORDEX release package or rebuild with scripts/build-offline-bundle.sh",
-                file=str(manifest_path),
-            )
-        )
-        return results
-
-    manifest, err = _load_json(manifest_path)
-    if err or not isinstance(manifest, dict):
-        results.append(
-            CheckResult(
-                check_id="artifact.manifest.valid",
-                domain="artifact",
-                status="ERROR",
-                summary="Package manifest.json is not valid JSON object",
-                expected="Valid JSON object with sourceIdentity, images, sqlFiles, bootstrapHelpers",
-                actual=err or "invalid type",
-                action="Inspect and regenerate manifest.json from the release bundle",
-                file=str(manifest_path),
+                summary="Supported customer artifact manifest is missing or invalid",
+                expected="manifest.json or official release-manifest.json present and valid",
+                actual=load_error or "invalid manifest",
+                action="Use an authoritative KORDEX customer installer artifact with source and component identity",
+                file=str(package_dir),
             )
         )
         return results
@@ -315,6 +346,17 @@ def check_artifact_integrity(package_dir: Path, target_arch: str) -> List[CheckR
                     file=str(sums_path),
                 )
             )
+    else:
+        results.append(CheckResult(
+            check_id="artifact.checksums",
+            domain="artifact",
+            status="ERROR",
+            summary="Package SHA256SUMS is missing",
+            expected="A checksum manifest covering packaged installer files",
+            actual="missing",
+            action="Use a complete customer package with its generated SHA256SUMS",
+            file=str(sums_path),
+        ))
 
     # Required SQL files (e.g. postgres-runtime-grants.sql)
     required_sql = manifest.get("requiredSqlFiles") or ["sql/postgres-runtime-grants.sql"]
@@ -392,112 +434,166 @@ def check_artifact_integrity(package_dir: Path, target_arch: str) -> List[CheckR
         digest = str(img.get("digest") or "")
         oci_rel = str(img.get("ociPath") or "")
         if not DIGEST_RE.fullmatch(digest):
-            results.append(
-                CheckResult(
-                    check_id="artifact.image.digest_format",
-                    domain="artifact",
-                    status="ERROR",
-                    summary=f"Image {name} has invalid or unpinned digest",
-                    expected="sha256:<64 hex chars>",
-                    actual=digest or "empty",
-                    action="Pin all KORDEX images by immutable sha256 digest in manifest.json",
-                    file=str(manifest_path),
-                )
-            )
-        if oci_rel:
-            oci_path = package_dir / oci_rel
-            if not oci_path.exists():
-                results.append(
-                    CheckResult(
-                        check_id="artifact.oci.payload",
-                        domain="artifact",
-                        status="ERROR",
-                        summary=f"Missing OCI payload for image {name}: {oci_rel}",
-                        expected=f"OCI archive or layout directory at {oci_rel}",
-                        actual="missing",
-                        action="Include all required OCI image archives in the offline bundle before installation",
-                        file=str(oci_path),
-                    )
-                )
-            elif oci_path.is_dir():
-                idx = oci_path / "index.json"
-                if not idx.is_file():
-                    results.append(
-                        CheckResult(
-                            check_id="artifact.oci.layout",
-                            domain="artifact",
-                            status="ERROR",
-                            summary=f"Incomplete OCI layout for {name}: missing index.json",
-                            expected=f"{idx} present",
-                            actual="missing index.json",
-                            action="Re-export the OCI layout directory using skopeo copy",
-                            file=str(idx),
-                        )
-                    )
-                else:
-                    idx_data, idx_err = _load_json(idx)
-                    if idx_err or not isinstance(idx_data, dict):
-                        results.append(
-                            CheckResult(
-                                check_id="artifact.oci.index",
-                                domain="artifact",
-                                status="ERROR",
-                                summary=f"Invalid OCI index.json for {name}",
-                                expected="Valid OCI index JSON",
-                                actual=idx_err or "invalid",
-                                action="Re-export the OCI layout for this image",
-                                file=str(idx),
-                            )
-                        )
-                    else:
-                        idx_digests = [m.get("digest") for m in idx_data.get("manifests", []) if isinstance(m, dict)]
-                        if digest and idx_digests and digest not in idx_digests:
-                            results.append(
-                                CheckResult(
-                                    check_id="artifact.image.digest_match",
-                                    domain="artifact",
-                                    status="ERROR",
-                                    summary=f"Image {name} digest pin does not match OCI index.json",
-                                    expected=digest,
-                                    actual=", ".join(str(d) for d in idx_digests),
-                                    action="Align manifest.json image digest with the staged OCI payload",
-                                    file=str(idx),
-                                )
-                            )
-                        else:
-                            results.append(
-                                CheckResult(
-                                    check_id="artifact.oci.payload",
-                                    domain="artifact",
-                                    status="PASS",
-                                    summary=f"OCI layout verified for {name}",
-                                    file=str(oci_path),
-                                )
-                            )
+            results.append(CheckResult(
+                check_id="artifact.image.digest_format",
+                domain="artifact",
+                status="ERROR",
+                summary=f"Image {name} has invalid or unpinned digest",
+                expected="sha256:<64 hex chars>",
+                actual=digest or "empty",
+                action="Pin all KORDEX images by immutable sha256 digest in the package manifest",
+                file=str(manifest_path),
+            ))
+        if not oci_rel:
+            # Customer release bundles use registry-verified images and do not
+            # necessarily embed OCI archives. Candidate bundles may include them.
+            continue
+        oci_path = package_dir / oci_rel
+        if not oci_path.exists():
+            results.append(CheckResult(
+                check_id="artifact.oci.payload", domain="artifact", status="ERROR",
+                summary=f"Missing OCI payload for image {name}: {oci_rel}",
+                expected=f"OCI archive or layout directory at {oci_rel}", actual="missing",
+                action="Include all required OCI image archives in the offline bundle before installation",
+                file=str(oci_path),
+            ))
+        elif oci_path.is_dir():
+            idx = oci_path / "index.json"
+            if not idx.is_file():
+                results.append(CheckResult(
+                    check_id="artifact.oci.layout", domain="artifact", status="ERROR",
+                    summary=f"Incomplete OCI layout for {name}: missing index.json",
+                    expected=f"{idx} present", actual="missing",
+                    action="Re-export the OCI layout directory using skopeo copy", file=str(idx),
+                ))
+                continue
+            idx_data, idx_err = _load_json(idx)
+            if idx_err or not isinstance(idx_data, dict):
+                results.append(CheckResult(
+                    check_id="artifact.oci.index", domain="artifact", status="ERROR",
+                    summary=f"Invalid OCI index.json for {name}", expected="Valid OCI index JSON",
+                    actual=idx_err or "invalid", action="Re-export the OCI layout for this image", file=str(idx),
+                ))
+                continue
+            idx_digests = [m.get("digest") for m in idx_data.get("manifests", []) if isinstance(m, dict)]
+            if digest and idx_digests and digest not in idx_digests:
+                results.append(CheckResult(
+                    check_id="artifact.image.digest_match", domain="artifact", status="ERROR",
+                    summary=f"Image {name} digest pin does not match OCI index.json",
+                    expected=digest, actual=", ".join(str(d) for d in idx_digests),
+                    action="Align the manifest image digest with the staged OCI payload", file=str(idx),
+                ))
             else:
-                if oci_path.stat().st_size == 0:
-                    results.append(
-                        CheckResult(
-                            check_id="artifact.oci.payload",
-                            domain="artifact",
-                            status="ERROR",
-                            summary=f"OCI archive for {name} is empty: {oci_rel}",
-                            expected="Non-empty OCI tar archive",
-                            actual="0 bytes",
-                            action="Re-export the OCI archive into the offline package",
-                            file=str(oci_path),
-                        )
-                    )
-                else:
-                    results.append(
-                        CheckResult(
-                            check_id="artifact.oci.payload",
-                            domain="artifact",
-                            status="PASS",
-                            summary=f"OCI archive present for {name}",
-                            file=str(oci_path),
-                        )
-                    )
+                results.append(CheckResult(
+                    check_id="artifact.oci.payload", domain="artifact", status="PASS",
+                    summary=f"OCI layout verified for {name}", file=str(oci_path),
+                ))
+        elif oci_path.stat().st_size == 0:
+            results.append(CheckResult(
+                check_id="artifact.oci.payload", domain="artifact", status="ERROR",
+                summary=f"OCI archive for {name} is empty: {oci_rel}",
+                expected="Non-empty OCI archive", actual="0 bytes",
+                action="Re-export the OCI archive into the offline package", file=str(oci_path),
+            ))
+        else:
+            archive_digest = str(img.get("archiveSha256") or "")
+            actual_digest = _sha256_file(oci_path)
+            if archive_digest and actual_digest != archive_digest:
+                results.append(CheckResult(
+                    check_id="artifact.oci.archive_digest", domain="artifact", status="ERROR",
+                    summary=f"OCI archive checksum does not match the release manifest for {name}",
+                    expected=archive_digest, actual=actual_digest,
+                    action="Regenerate and re-checksum the source-pinned OCI candidate archive",
+                    file=str(oci_path),
+                ))
+            else:
+                results.append(CheckResult(
+                    check_id="artifact.oci.payload", domain="artifact", status="PASS",
+                    summary=f"OCI archive present for {name}", file=str(oci_path),
+                ))
+
+    # Official Community installers store versioned Helm chart archives and
+    # Kustomize tarballs at the paths recorded in release-manifest.json.
+    for chart_rel in manifest.get("helmCharts") or []:
+        chart_path = package_dir / str(chart_rel)
+        valid = chart_path.is_file() and chart_path.stat().st_size > 0
+        results.append(CheckResult(
+            check_id="artifact.helm.release_chart", domain="artifact",
+            status="PASS" if valid else "ERROR",
+            summary="Versioned Helm chart archive is present" if valid else "Release manifest references a missing or empty Helm chart archive",
+            expected="Non-empty chart archive at the path recorded by the release manifest",
+            actual="present" if valid else "missing or empty",
+            action="Regenerate the installer from the same source-pinned release package",
+            file=str(chart_path),
+        ))
+    kustomize_rel = manifest.get("kustomizePackage")
+    if kustomize_rel:
+        kustomize_archive = package_dir / str(kustomize_rel)
+        valid = kustomize_archive.is_file() and kustomize_archive.stat().st_size > 0
+        results.append(CheckResult(
+            check_id="artifact.kustomize.release_archive", domain="artifact",
+            status="PASS" if valid else "ERROR",
+            summary="Versioned Kustomize installer archive is present" if valid else "Release manifest references a missing or empty Kustomize installer archive",
+            expected="Non-empty Kustomize archive at the path recorded by the release manifest",
+            actual="present" if valid else "missing or empty",
+            action="Regenerate the installer from the same source-pinned release package",
+            file=str(kustomize_archive),
+        ))
+        if valid:
+            required_members = {
+                "kustomize/README.md",
+                "kustomize/base/namespaces.yaml",
+                "kustomize/overlays/self-managed/kustomization.yaml",
+            }
+            try:
+                with tarfile.open(kustomize_archive, "r:gz") as archive:
+                    member_names = set()
+                    regular_members = set()
+                    unsafe = []
+                    total_size = 0
+                    member_count = 0
+                    for member in archive:
+                        member_count += 1
+                        path = Path(member.name)
+                        if (path.is_absolute() or ".." in path.parts or "\\" in member.name
+                                or member.issym() or member.islnk()):
+                            unsafe.append(member.name)
+                        if member.name in member_names:
+                            unsafe.append(member.name)
+                        member_names.add(member.name)
+                        if member.isfile():
+                            regular_members.add(member.name)
+                        elif not member.isdir():
+                            unsafe.append(member.name)
+                        total_size += max(member.size, 0)
+                        if member_count > 10000 or total_size > 128 * 1024 * 1024:
+                            break
+                missing = sorted(required_members - regular_members)
+                archive_ok = not unsafe and not missing and member_count <= 10000 and total_size <= 128 * 1024 * 1024
+                actual = "unsafe archive member paths or links" if unsafe else (
+                    "missing: " + ", ".join(missing) if missing else
+                    f"members={member_count} uncompressed_bytes={total_size}"
+                )
+                results.append(CheckResult(
+                    check_id="artifact.kustomize.archive_structure",
+                    domain="artifact",
+                    status="PASS" if archive_ok else "ERROR",
+                    summary="Kustomize installer archive has required customer files and safe paths" if archive_ok else "Kustomize installer archive is incomplete, oversized, or contains unsafe paths",
+                    expected="Required customer manifests, no links or path traversal, at most 10,000 files and 128 MiB expanded",
+                    actual=actual,
+                    action="Regenerate and re-checksum the source-pinned Kustomize customer archive",
+                    file=str(kustomize_archive),
+                ))
+            except (OSError, tarfile.TarError) as exc:
+                results.append(CheckResult(
+                    check_id="artifact.kustomize.archive_structure",
+                    domain="artifact", status="ERROR",
+                    summary="Kustomize installer archive cannot be read safely",
+                    expected="Readable gzip tar archive with the required customer files",
+                    actual=type(exc).__name__,
+                    action="Regenerate and re-checksum the source-pinned Kustomize customer archive",
+                    file=str(kustomize_archive),
+                ))
 
     # Helm chart completeness (if present)
     helm_dir = package_dir / "charts" / "kordex"
@@ -532,16 +628,22 @@ def check_artifact_integrity(package_dir: Path, target_arch: str) -> List[CheckR
     # Kustomize overlay completeness (if present)
     kustomize_dir = package_dir / "kustomize"
     if kustomize_dir.exists():
-        if not (kustomize_dir / "kustomization.yaml").is_file():
+        kustomization_files = (
+            kustomize_dir / "kustomization.yaml",
+            kustomize_dir / "overlays" / "self-managed" / "kustomization.yaml",
+            kustomize_dir / "overlays" / "observe" / "kustomization.yaml",
+        )
+        present = next((path for path in kustomization_files if path.is_file()), None)
+        if present is None:
             results.append(
                 CheckResult(
                     check_id="artifact.kustomize.completeness",
                     domain="artifact",
                     status="ERROR",
-                    summary="Kustomize overlay is missing kustomization.yaml",
-                    expected=f"{kustomize_dir / 'kustomization.yaml'} present",
+                    summary="Kustomize package is missing a supported overlay kustomization.yaml",
+                    expected="Root, self-managed, or observe kustomization.yaml present",
                     actual="missing",
-                    action="Ensure kustomization.yaml is included in the kustomize overlay directory",
+                    action="Include the supported customer overlay files in the extracted Kustomize package",
                     file=str(kustomize_dir),
                 )
             )
@@ -551,8 +653,8 @@ def check_artifact_integrity(package_dir: Path, target_arch: str) -> List[CheckR
                     check_id="artifact.kustomize.completeness",
                     domain="artifact",
                     status="PASS",
-                    summary="Kustomize overlay contains kustomization.yaml",
-                    file=str(kustomize_dir / "kustomization.yaml"),
+                    summary="Kustomize package contains a supported overlay kustomization.yaml",
+                    file=str(present),
                 )
             )
 
@@ -565,8 +667,7 @@ def check_registry_and_overlay_pins(
     expected_registry: Optional[str],
 ) -> List[CheckResult]:
     results: List[CheckResult] = []
-    manifest_path = package_dir / "manifest.json"
-    manifest, _ = _load_json(manifest_path) if manifest_path.is_file() else (None, None)
+    manifest, _, _ = _load_package_manifest(package_dir)
     expected_digests: Dict[str, str] = {}
     if isinstance(manifest, dict):
         for img in manifest.get("images") or []:
@@ -603,7 +704,7 @@ def check_registry_and_overlay_pins(
                             continue
                         if ip_str != expected_host and not ip_obj.is_loopback:
                             stale_ip_hits.append((str(path), ip_str))
-                # Check digest pin consistency against manifest.json
+                # Check digest pin consistency against the package identity.
                 for m in IMAGE_REF_RE.finditer(line):
                     repo = m.group("repo")
                     digest = m.group("digest")
@@ -791,10 +892,48 @@ def check_enrollment_and_lease(
         )
         return results
 
+    # Enrollment state is a security decision. Missing or malformed fields
+    # must not silently take the safe-looking defaults used by older package
+    # snapshots; require explicit state from the caller's authoritative source.
+    required_fields = (
+        ("registrationId", "clusterId"),
+        ("registrationState",),
+        ("relayIdentityEnabled",),
+        ("enrollmentAuthorizationState",),
+        ("retiredRegistrationIds",),
+        ("abandonedRegistrationIds",),
+        ("revokedRegistrationIds",),
+    )
+    missing = ["registrationId|clusterId" if len(names) > 1 else names[0]
+               for names in required_fields if not any(name in cfg for name in names)]
+    malformed = []
+    for name in ("retiredRegistrationIds", "abandonedRegistrationIds", "revokedRegistrationIds"):
+        if name in cfg and (not isinstance(cfg[name], list) or any(not isinstance(item, str) for item in cfg[name])):
+            malformed.append(name)
+    if "relayIdentityEnabled" in cfg and not isinstance(cfg["relayIdentityEnabled"], bool):
+        malformed.append("relayIdentityEnabled")
+    if str(cfg.get("clusterUid") or "").strip() and not isinstance(cfg.get("existingActiveClusterUids"), list):
+        malformed.append("existingActiveClusterUids")
+    if missing or malformed:
+        fields = sorted(set(missing + malformed))
+        results.append(
+            CheckResult(
+                check_id="enrollment.config.required_fields",
+                domain="enrollment",
+                status="ERROR",
+                summary="Enrollment configuration is missing required explicit lifecycle state",
+                expected="Registration, relay, authorization, and lifecycle-list fields with supported types",
+                actual="missing or invalid fields: " + ", ".join(fields),
+                action="Regenerate the enrollment preflight input from authoritative registration and relay state; do not infer missing security state",
+                file=str(enrollment_config_path),
+            )
+        )
+        return results
+
     reg_id = str(cfg.get("registrationId") or cfg.get("clusterId") or "").strip()
-    reg_state = str(cfg.get("registrationState") or "NeverEnrolled").strip()
-    relay_enabled = cfg.get("relayIdentityEnabled", True)
-    enrollment_auth_state = str(cfg.get("enrollmentAuthorizationState") or "Valid").strip()
+    reg_state = str(cfg.get("registrationState") or "").strip()
+    relay_enabled = cfg.get("relayIdentityEnabled")
+    enrollment_auth_state = str(cfg.get("enrollmentAuthorizationState") or "").strip()
     cluster_uid = str(cfg.get("clusterUid") or "").strip()
     existing_uids = set(str(u) for u in (cfg.get("existingActiveClusterUids") or []) if u)
     retired_ids = set(str(r) for r in (cfg.get("retiredRegistrationIds") or []) if r)
@@ -802,7 +941,7 @@ def check_enrollment_and_lease(
     revoked_ids = set(str(r) for r in (cfg.get("revokedRegistrationIds") or []) if r)
 
     # Registration state check
-    if reg_state in ("Retired", "Revoked", "Abandoned") or reg_id in retired_ids or reg_id in abandoned_ids or reg_id in revoked_ids:
+    if reg_state.lower() not in ("active", "neverenrolled") or reg_id in retired_ids or reg_id in abandoned_ids or reg_id in revoked_ids:
         results.append(
             CheckResult(
                 check_id="enrollment.registration_state",
@@ -852,7 +991,7 @@ def check_enrollment_and_lease(
         )
 
     # Enrollment authorization validity
-    if enrollment_auth_state.lower() in ("revoked", "cancelled", "expired", "consumed"):
+    if enrollment_auth_state.lower() not in ("valid", "issued"):
         results.append(
             CheckResult(
                 check_id="enrollment.authorization",
