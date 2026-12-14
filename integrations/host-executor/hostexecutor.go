@@ -49,16 +49,16 @@ var (
 // Config is provisioned by the host administrator, is root-owned, and is not
 // writable by the SSH service identity. TrustedKeys contain public keys only.
 type Config struct {
-	SchemaVersion             int               `json:"schemaVersion"`
-	OrganizationID            string            `json:"organizationId"`
-	ClusterID                 string            `json:"clusterId"`
-	ClusterUID                string            `json:"clusterUid"`
-	NodeName                  string            `json:"nodeName"`
-	NodeUID                   string            `json:"nodeUid"`
-	MachineID                 string            `json:"machineId"`
-	MinimumFencingGeneration  int64             `json:"minimumFencingGeneration"`
-	AllowedDebianPackageNames []string          `json:"allowedDebianPackageNames"`
-	TrustedKeys               map[string]string `json:"trustedKeys"`
+	SchemaVersion            int                   `json:"schemaVersion"`
+	OrganizationID           string                `json:"organizationId"`
+	ClusterID                string                `json:"clusterId"`
+	ClusterUID               string                `json:"clusterUid"`
+	NodeName                 string                `json:"nodeName"`
+	NodeUID                  string                `json:"nodeUid"`
+	MachineID                string                `json:"machineId"`
+	MinimumFencingGeneration int64                 `json:"minimumFencingGeneration"`
+	AllowedDebianArtifacts   []protocol.PackagePin `json:"allowedDebianArtifacts"`
+	TrustedKeys              map[string]string     `json:"trustedKeys"`
 }
 
 type Request struct {
@@ -149,16 +149,16 @@ func (c Config) Validate() error {
 	if c.SchemaVersion != 1 || !protocol.ValidUUID(c.OrganizationID) || !protocol.ValidUUID(c.ClusterID) ||
 		c.ClusterUID == "" || len(c.ClusterUID) > 128 || !protocol.ValidDNS1123Subdomain(c.NodeName) ||
 		c.NodeUID == "" || len(c.NodeUID) > 128 || !machineID.MatchString(c.MachineID) ||
-		c.MinimumFencingGeneration < 0 || len(c.AllowedDebianPackageNames) == 0 || len(c.AllowedDebianPackageNames) > 128 ||
+		c.MinimumFencingGeneration < 0 || len(c.AllowedDebianArtifacts) == 0 || len(c.AllowedDebianArtifacts) > 128 ||
 		len(c.TrustedKeys) == 0 || len(c.TrustedKeys) > 32 {
 		return errors.New("invalid host executor identity or trust configuration")
 	}
 	seen := map[string]bool{}
-	for _, name := range c.AllowedDebianPackageNames {
-		if !packageName.MatchString(name) || seen[name] {
-			return errors.New("invalid or duplicate package allowlist entry")
+	for _, pin := range c.AllowedDebianArtifacts {
+		if !packageName.MatchString(pin.Name) || !version.MatchString(pin.Version) || !protocol.ValidSHA256Digest(pin.ArtifactSHA256) || seen[pin.Name] {
+			return errors.New("invalid or duplicate root-approved Debian artifact pin")
 		}
-		seen[name] = true
+		seen[pin.Name] = true
 	}
 	for id, encoded := range c.TrustedKeys {
 		key, err := base64.StdEncoding.DecodeString(encoded)
@@ -249,14 +249,15 @@ func (e *Engine) RunContext(parent context.Context, input []byte) (Result, error
 	if err := e.reserve(permit.OperationID, permit.CampaignID, planDigest, permit.NodeUID, permit.FencingGeneration); err != nil {
 		return result, err
 	}
-	allowed := make(map[string]bool, len(c.AllowedDebianPackageNames))
-	for _, name := range c.AllowedDebianPackageNames {
-		allowed[name] = true
+	allowed := make(map[string]protocol.PackagePin, len(c.AllowedDebianArtifacts))
+	for _, pin := range c.AllowedDebianArtifacts {
+		allowed[pin.Name] = pin
 	}
 	paths := make([]string, 0, len(req.Policy.Packages))
 	for _, pin := range req.Policy.Packages {
 		baseName := strings.SplitN(pin.Name, ":", 2)[0]
-		if !allowed[baseName] || !version.MatchString(pin.Version) || len(pin.ArtifactSHA256) != 64 {
+		approved, ok := allowed[baseName]
+		if !ok || !version.MatchString(pin.Version) || approved.Version != pin.Version || approved.ArtifactSHA256 != pin.ArtifactSHA256 {
 			return e.reject(result, "rejected-package")
 		}
 		path := filepath.Join(e.artifactRoot(), pin.ArtifactSHA256+".deb")

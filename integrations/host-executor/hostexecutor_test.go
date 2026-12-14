@@ -103,6 +103,17 @@ func TestHostExecutorRejectsUnauthorizedPackageAndArgumentManipulation(t *testin
 	if len(fx.calls) != 0 {
 		t.Fatalf("modified artifact reached a privileged command: %#v", fx.calls)
 	}
+
+	fx = newFixture(t)
+	fx.request.Policy.Packages[0].Version = "1.16.7-1"
+	fx.resign(t)
+	encoded, _ = json.Marshal(fx.request)
+	if _, err := fx.engine.Run(encoded); err == nil {
+		t.Fatal("package version outside root-approved artifact pin accepted")
+	}
+	if len(fx.calls) != 0 {
+		t.Fatalf("unauthorized package version reached a privileged command: %#v", fx.calls)
+	}
 }
 
 func TestSudoProfileContainsOnlyNoArgumentRootOwnedHelper(t *testing.T) {
@@ -312,7 +323,8 @@ func newFixture(t *testing.T) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	config := Config{SchemaVersion: 1, OrganizationID: testOrg, ClusterID: testClus, ClusterUID: "cluster-uid", NodeName: testNode, NodeUID: testUID, MachineID: testMachine, MinimumFencingGeneration: 4, AllowedDebianPackageNames: []string{"dbus-session-bus-common"}, TrustedKeys: map[string]string{protocol.KeyID(pub): base64.StdEncoding.EncodeToString(pub)}}
+	approvedArtifacts := append([]protocol.PackagePin(nil), policy.Packages...)
+	config := Config{SchemaVersion: 1, OrganizationID: testOrg, ClusterID: testClus, ClusterUID: "cluster-uid", NodeName: testNode, NodeUID: testUID, MachineID: testMachine, MinimumFencingGeneration: 4, AllowedDebianArtifacts: approvedArtifacts, TrustedKeys: map[string]string{protocol.KeyID(pub): base64.StdEncoding.EncodeToString(pub)}}
 	machine := filepath.Join(dir, "machine-id")
 	if err := os.WriteFile(machine, []byte(testMachine+"\n"), 0600); err != nil {
 		t.Fatal(err)

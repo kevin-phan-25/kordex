@@ -5,7 +5,8 @@ that has no command-line arguments. Its only mutation is installing exact
 Debian 13 `.deb` artifacts from `/var/cache/kordex/artifacts/` after it checks
 the fresh Hub-signed `UpgradePackages` permit, organization/cluster/node
 identity, fencing floor, policy digest, local machine ID, OS point release,
-package-name allowlist, artifact SHA-256 and package metadata. It accepts
+root-provisioned exact package/version/artifact-digest pins, artifact SHA-256
+and package metadata. It accepts
 strict forward upgrades only. It invokes fixed `/usr/bin/dpkg-deb` and
 `/usr/bin/dpkg` argument vectors with a sanitized environment; it never runs a
 shell, Ansible module, repository command, arbitrary hook, or caller-selected
@@ -24,10 +25,13 @@ disallowed by the existing operator identity validation; this helper is not an
 SSH daemon configuration tool.
 
 The accepted `.deb` maintainer scripts execute as root as part of Debian's
-package installation model. Therefore the signed policy's exact artifact
-digest must be admitted only after Debian repository metadata/signature
-verification and independent campaign approval. The helper narrows *which*
-root operation can execute; it does not make an untrusted package safe.
+package installation model. Therefore the root-owned host configuration must
+pin the exact package name, version, and artifact digest only after Debian
+repository metadata/signature verification. The signed policy must carry the
+same pin and still pass independent campaign approval. The helper narrows
+*which* root operation can execute; it does not make an untrusted package
+safe. Updating the root-owned allowlist is an explicit administrative action,
+not an automatic side effect of discovery or campaign creation.
 
 ## Scope and current limitation
 
