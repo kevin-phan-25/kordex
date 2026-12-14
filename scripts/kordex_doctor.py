@@ -24,9 +24,11 @@ import datetime
 import hashlib
 import json
 import os
+import pwd
 import re
 import resource
 import shutil
+import stat
 import subprocess
 import sys
 from dataclasses import asdict, dataclass
@@ -48,6 +50,14 @@ except ImportError:
         import kordex_install_preflight as preflight  # type: ignore[no-redef]
     except ImportError:
         preflight = None  # type: ignore[assignment]
+
+try:
+    from scripts import kordex_host_executor_config as host_executor_config
+except ImportError:
+    try:
+        import kordex_host_executor_config as host_executor_config  # type: ignore[no-redef]
+    except ImportError:
+        host_executor_config = None  # type: ignore[assignment]
 
 EXIT_PASS = 0
 EXIT_FAIL = 1
@@ -161,6 +171,268 @@ def check_host_prerequisites() -> List[DoctorFinding]:
     except Exception:
         pass
 
+    return findings
+
+
+def check_host_executor_profile(
+    root: Path = Path("/"),
+    expected_uid: int = 0,
+    account_name: str = "kordex-maintenance",
+) -> List[DoctorFinding]:
+    """Read-only check of the installed restricted Debian execution profile.
+
+    The function never displays profile values or reads SSH credential files.
+    `root` and `expected_uid` are injectable for isolated filesystem tests.
+    """
+    findings: List[DoctorFinding] = []
+    paths = {
+        "helper": (root / "usr/local/libexec/kordex-host-executor", 0o755, "file"),
+        "config": (root / "etc/kordex/host-executor.json", 0o600, "file"),
+        "sudoers": (root / "etc/sudoers.d/kordex-host-executor", 0o440, "file"),
+        "state": (root / "var/lib/kordex/host-executor", 0o700, "dir"),
+        "markers": (root / "var/lib/kordex/operations", 0o700, "dir"),
+        "artifacts": (root / "var/cache/kordex/artifacts", 0o755, "dir"),
+    }
+    parent_paths = (
+        root / "usr/local/libexec",
+        root / "etc/kordex",
+        root / "etc/sudoers.d",
+        root / "var/lib/kordex",
+        root / "var/cache/kordex",
+    )
+    unsafe_parent = False
+    for parent in parent_paths:
+        try:
+            info = parent.lstat()
+        except OSError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != expected_uid or stat.S_IMODE(info.st_mode) & 0o022:
+            unsafe_parent = True
+            findings.append(DoctorFinding(
+                "host.executor.parent-path", "host", "ERROR",
+                "A parent directory for restricted host-executor files is writable or has unsafe ownership/type",
+                remediation="Use root-owned non-symlink directories that are not group- or world-writable; preserve existing state while repairing.",
+            ))
+    existing = 0
+    unsafe = False
+    for name, (path, mode, kind) in paths.items():
+        check_name = "artifacts-directory" if name == "artifacts" else name
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            unsafe = True
+            findings.append(DoctorFinding(
+                f"host.executor.{check_name}", "host", "ERROR",
+                f"Could not inspect the restricted host-executor {name} path",
+                remediation="Check the host profile path and administrator access; do not relax its permissions.",
+            ))
+            continue
+        existing += 1
+        if stat.S_ISLNK(info.st_mode):
+            unsafe = True
+            findings.append(DoctorFinding(
+                f"host.executor.{check_name}", "host", "ERROR",
+                f"Restricted host-executor {name} path is a symlink",
+                remediation="Replace it through the explicit administrator installation workflow after reviewing the target.",
+            ))
+            continue
+        is_expected_type = stat.S_ISREG(info.st_mode) if kind == "file" else stat.S_ISDIR(info.st_mode)
+        if not is_expected_type or info.st_uid != expected_uid or stat.S_IMODE(info.st_mode) != mode:
+            unsafe = True
+            findings.append(DoctorFinding(
+                f"host.executor.{check_name}", "host", "ERROR",
+                f"Restricted host-executor {name} ownership, type, or mode is unsafe",
+                remediation=f"Require a root-owned {kind} with mode {mode:04o}; inspect and repair it using the administrator installation procedure.",
+            ))
+            continue
+        if name == "helper" and not (info.st_mode & 0o111):
+            unsafe = True
+            findings.append(DoctorFinding(
+                "host.executor.helper", "host", "ERROR",
+                "Restricted host-executor helper is not executable",
+                remediation="Reinstall the reviewed helper with the documented root-owned mode.",
+            ))
+            continue
+        findings.append(DoctorFinding(
+            f"host.executor.{check_name}", "host", "PASS",
+            f"Restricted host-executor {name} metadata matches the required ownership and mode",
+        ))
+
+    if existing == 0:
+        return [DoctorFinding(
+            "host.executor.installation", "host", "INCOMPLETE",
+            "Restricted host execution is not installed on this node",
+            remediation="If host execution is required, obtain explicit administrator authorization and use the reviewed offline installer. Discovery does not install privileged components.",
+        )]
+    if existing != len(paths):
+        findings.append(DoctorFinding(
+            "host.executor.installation", "host", "ERROR",
+            "Restricted host-executor installation is incomplete",
+            remediation="Review all required helper, config, sudoers, state, marker, and artifact paths before enabling host execution.",
+        ))
+        return findings
+    if unsafe or unsafe_parent:
+        return findings
+
+    config_path = paths["config"][0]
+    try:
+        if host_executor_config is None:
+            raise RuntimeError("shared validator unavailable")
+        pin_count, key_count = host_executor_config.validate_profile_file(config_path)
+        pins = host_executor_config.profile_artifact_pins(config_path)
+    except Exception:
+        findings.append(DoctorFinding(
+            "host.executor.config", "host", "ERROR",
+            "Restricted host-executor profile is malformed or unreadable",
+            remediation="Revalidate the profile with the packaged shared validator and reinstall only after an administrator reviews its authority bindings.",
+        ))
+        return findings
+    findings.append(DoctorFinding(
+        "host.executor.config", "host", "PASS",
+        "Restricted host-executor profile schema and public-key fingerprints are valid",
+        detail=f"{pin_count} package pin(s), {key_count} trusted public key(s); values are not displayed",
+    ))
+
+    artifact_root = paths["artifacts"][0]
+    bytes_hashed = 0
+    artifact_errors = False
+    artifact_incomplete = False
+    max_hash_bytes = 4 * 1024 * 1024 * 1024
+    for _package, _version, digest in pins:
+        artifact_path = artifact_root / f"{digest}.deb"
+        try:
+            fd = os.open(artifact_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except FileNotFoundError:
+            artifact_incomplete = True
+            continue
+        except OSError:
+            artifact_errors = True
+            continue
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != expected_uid or stat.S_IMODE(info.st_mode) != 0o644:
+                artifact_errors = True
+                continue
+            if bytes_hashed + info.st_size > max_hash_bytes:
+                artifact_incomplete = True
+                continue
+            digest_check = hashlib.sha256()
+            while True:
+                block = os.read(fd, 1024 * 1024)
+                if not block:
+                    break
+                bytes_hashed += len(block)
+                digest_check.update(block)
+            if digest_check.hexdigest() != digest:
+                artifact_errors = True
+        finally:
+            os.close(fd)
+    if artifact_errors:
+        findings.append(DoctorFinding(
+            "host.executor.artifacts", "host", "ERROR",
+            "A staged package artifact is unsafe or does not match its root-approved digest",
+            remediation="Remove only after preserving evidence; restage the exact administrator-approved package artifact and verify its signed repository provenance.",
+        ))
+    elif artifact_incomplete:
+        findings.append(DoctorFinding(
+            "host.executor.artifacts", "host", "INCOMPLETE",
+            "One or more approved package artifacts are missing or exceed Doctor's bounded hashing budget",
+            remediation="Stage each exact pinned artifact using the administrator workflow; hash larger artifacts with the approved offline verifier.",
+        ))
+    else:
+        findings.append(DoctorFinding(
+            "host.executor.artifacts", "host", "PASS",
+            f"All {len(pins)} staged package artifacts match their approved SHA-256 pins",
+        ))
+
+    sudoers_path = paths["sudoers"][0]
+    try:
+        fd = os.open(sudoers_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 8192:
+                raise OSError("unsafe sudoers type or size")
+            raw = os.read(fd, 8193).decode("utf-8")
+        finally:
+            os.close(fd)
+        active_lines = [line.strip() for line in raw.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    except (OSError, UnicodeError):
+        active_lines = []
+    expected_lines = [
+        f"Defaults:{account_name} !setenv",
+        f'{account_name} ALL=(root) NOPASSWD: /usr/local/libexec/kordex-host-executor ""',
+    ]
+    if sorted(active_lines) != sorted(expected_lines):
+        findings.append(DoctorFinding(
+            "host.executor.sudoers-rule", "host", "ERROR",
+            "Sudoers contains a missing or broader-than-approved host-executor rule",
+            remediation="Restrict the service account to the fixed no-argument helper; remove shell, interpreter, package-manager, and wildcard grants.",
+        ))
+        return findings
+    findings.append(DoctorFinding(
+        "host.executor.sudoers-rule", "host", "PASS",
+        "Maintenance account is limited to the fixed no-argument helper",
+    ))
+    if not shutil.which("visudo"):
+        findings.append(DoctorFinding(
+            "host.executor.sudoers-syntax", "host", "INCOMPLETE",
+            "visudo is unavailable, so the restricted sudoers file could not be syntax-checked",
+            remediation="Install the platform sudo package and run visudo validation before enabling host execution.",
+        ))
+    else:
+        try:
+            check = subprocess.run(
+                [shutil.which("visudo") or "visudo", "-cf", str(sudoers_path)],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            check = None
+        if check is None or check.returncode != 0:
+            findings.append(DoctorFinding(
+                "host.executor.sudoers-syntax", "host", "ERROR",
+                "Restricted host-executor sudoers syntax validation failed",
+                remediation="Correct the file with visudo; do not enable host execution while validation fails.",
+            ))
+        else:
+            findings.append(DoctorFinding(
+                "host.executor.sudoers-syntax", "host", "PASS",
+                "Restricted host-executor sudoers syntax is valid",
+            ))
+
+    try:
+        service = pwd.getpwnam(account_name)
+        supplementary = os.getgrouplist(account_name, service.pw_gid)
+        account_ok = (
+            service.pw_uid != 0
+            and supplementary == [service.pw_gid]
+            and service.pw_shell in ("/bin/sh", "/bin/bash")
+        )
+    except (KeyError, OSError):
+        account_ok = False
+    if account_ok:
+        findings.append(DoctorFinding(
+            "host.executor.service-account", "host", "PASS",
+            "Maintenance SSH account is non-root with no supplementary groups",
+        ))
+    else:
+        findings.append(DoctorFinding(
+            "host.executor.service-account", "host", "ERROR",
+            "Maintenance SSH account is missing or has unsafe identity/group settings",
+            remediation="Provision the dedicated non-root account with no supplementary groups; never use root SSH.",
+        ))
+
+    findings.append(DoctorFinding(
+        "host.executor.ssh-credentials", "host", "INCOMPLETE",
+        "SSH credential and pinned known-hosts verification are managed by the Operator and were not inspected",
+        remediation="Verify the configured credential Secret reference and pinned known_hosts using the explicit cluster-target checks; Doctor does not read Secret data.",
+    ))
+    findings.append(DoctorFinding(
+        "host.executor.package-provenance", "host", "INCOMPLETE",
+        "Artifact SHA-256 pins do not prove Debian repository-signature provenance",
+        remediation="Before each campaign, verify the package against authenticated Debian signed repository metadata and retain that evidence with the operation.",
+    ))
     return findings
 
 
@@ -576,6 +848,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--preflight", action="store_true", help="Run installer preflight and artifact validation checks")
     p.add_argument("--cluster", action="store_true", help="Run read-only allowlisted Kubernetes cluster checks")
     p.add_argument("--security", action="store_true", help="Run host security posture checks (SELinux, FIPS, certs)")
+    p.add_argument("--host-executor", action="store_true", help="Read-only check of a locally installed restricted Debian host-executor profile")
     p.add_argument("--output", choices=("text", "json"), default="text", help="Output format (default: text)")
     p.add_argument("--package-dir", type=Path, default=None, help="Extracted KORDEX package directory for --preflight")
     p.add_argument("--overlay-dir", type=Path, default=None, help="Overlay directory for --preflight")
@@ -595,7 +868,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    run_all = not (args.preflight or args.cluster or args.security)
+    run_all = not (args.preflight or args.cluster or args.security or args.host_executor)
 
     findings: List[DoctorFinding] = []
     findings.extend(check_host_prerequisites())
@@ -624,6 +897,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 args.expected_cluster_uid,
             )
         )
+    if args.host_executor:
+        findings.extend(check_host_executor_profile())
 
     sanitized = [
         DoctorFinding(

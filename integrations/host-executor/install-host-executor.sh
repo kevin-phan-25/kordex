@@ -35,60 +35,15 @@ check_digest() {
 }
 
 validate_config() {
-    python3 - "$1" <<'PY'
-import base64, hashlib, json, re, sys
-def strict_object(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate key")
-        result[key] = value
-    return result
-try:
-    with open(sys.argv[1], "rb") as f:
-        raw = f.read(16385)
-    if not raw or len(raw) > 16384:
-        raise ValueError()
-    c = json.loads(raw, object_pairs_hook=strict_object)
-    if set(c) != {"schemaVersion", "organizationId", "clusterId", "clusterUid", "nodeName", "nodeUid", "machineId", "minimumFencingGeneration", "allowedDebianArtifacts", "trustedKeys"}:
-        raise ValueError()
-    uuid = r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
-    package = r"[a-z0-9][a-z0-9+.-]{0,127}(?::[a-z0-9][a-z0-9-]{0,31})?"
-    version = r"(?:[0-9]+:)?[0-9][A-Za-z0-9.+:~_-]{0,127}"
-    if c["schemaVersion"] != 1 or not re.fullmatch(uuid, c["organizationId"]) or not re.fullmatch(uuid, c["clusterId"]):
-        raise ValueError()
-    if not isinstance(c["clusterUid"], str) or not 1 <= len(c["clusterUid"]) <= 128:
-        raise ValueError()
-    if not isinstance(c["nodeName"], str) or len(c["nodeName"]) > 253 or not re.fullmatch(r"[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?", c["nodeName"]):
-        raise ValueError()
-    if not isinstance(c["nodeUid"], str) or not 1 <= len(c["nodeUid"]) <= 128 or not re.fullmatch(r"[a-f0-9]{32}", c["machineId"]):
-        raise ValueError()
-    if not isinstance(c["minimumFencingGeneration"], int) or isinstance(c["minimumFencingGeneration"], bool) or c["minimumFencingGeneration"] < 0:
-        raise ValueError()
-    pins = c["allowedDebianArtifacts"]
-    if not isinstance(pins, list) or not 1 <= len(pins) <= 128:
-        raise ValueError()
-    seen = set()
-    for pin in pins:
-        if set(pin) != {"name", "version", "artifactSHA256"} or not re.fullmatch(package, pin["name"]) or not re.fullmatch(version, pin["version"]) or not re.fullmatch(r"[a-f0-9]{64}", pin["artifactSHA256"]):
-            raise ValueError()
-        if ":" in pin["name"] and pin["name"].split(":", 1)[1] != "amd64":
-            raise ValueError()
-        base = pin["name"].split(":", 1)[0]
-        if base in seen:
-            raise ValueError()
-        seen.add(base)
-    keys = c["trustedKeys"]
-    if not isinstance(keys, dict) or not 1 <= len(keys) <= 32:
-        raise ValueError()
-    for key_id, encoded in keys.items():
-        public = base64.b64decode(encoded, validate=True)
-        if len(public) != 32 or hashlib.sha256(public).hexdigest() != key_id:
-            raise ValueError()
-except Exception:
-    print("host executor configuration is invalid", file=sys.stderr)
-    sys.exit(1)
-PY
+    validator="$script_dir/kordex_host_executor_config.py"
+    if [ ! -f "$validator" ] || [ -L "$validator" ]; then
+        validator="$script_dir/../kordex_host_executor_config.py"
+    fi
+    if [ ! -f "$validator" ] || [ -L "$validator" ]; then
+        validator="$script_dir/../../scripts/kordex_host_executor_config.py"
+    fi
+    [ -f "$validator" ] && [ ! -L "$validator" ] || fail 'shared host executor configuration validator is missing or unsafe'
+    python3 "$validator" --check "$1" >/dev/null
 }
 
 install_profile() {

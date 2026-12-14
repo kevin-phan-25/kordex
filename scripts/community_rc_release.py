@@ -708,8 +708,16 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
                 "path": "tools/kordex-doctor",
                 "sourceRevision": source_commit,
                 "sha256": files["tools/kordex-doctor"],
-                "support": ["tools/kordex_doctor.py", "tools/kordex_safe_diag.py", "tools/kordex_install_preflight.py"],
+                "support": ["tools/kordex_doctor.py", "tools/kordex_safe_diag.py", "tools/kordex_install_preflight.py", "tools/kordex_host_executor_config.py"],
                 "documentation": "docs/kordex-doctor.md",
+            },
+            "restrictedHostExecutorInstaller": {
+                "path": "tools/host-executor/install-host-executor.sh",
+                "sourceRevision": source_commit,
+                "sha256": files["tools/host-executor/install-host-executor.sh"],
+                "support": ["tools/host-executor/sudoers/kordex-host-executor", "tools/kordex_host_executor_config.py"],
+                "documentation": "docs/kordex-doctor.md",
+                "executionEnabledByDefault": False,
             },
         },
         "files": files,
@@ -749,6 +757,9 @@ CUSTOMER_DIAGNOSTIC_TOOLS = (
     ("scripts/kordex_relay_profile.py", "kordex_relay_profile.py", True),
     ("scripts/kordex-doctor", "kordex-doctor", True),
     ("scripts/kordex_doctor.py", "kordex_doctor.py", True),
+    ("scripts/kordex_host_executor_config.py", "kordex_host_executor_config.py", False),
+    ("integrations/host-executor/install-host-executor.sh", "host-executor/install-host-executor.sh", True),
+    ("integrations/host-executor/sudoers/kordex-host-executor", "host-executor/sudoers/kordex-host-executor", False),
 )
 
 
