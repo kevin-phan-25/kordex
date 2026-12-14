@@ -201,6 +201,38 @@ class RequestContractTest(unittest.TestCase):
         wrong_mode["policy"]["artifactMode"] = "Repository"
         self.assert_rejected(wrong_mode)
 
+    def test_restricted_debian_catalog_is_explicit_offline_no_reboot_opt_in(self) -> None:
+        payload = request("preflight")
+        policy = payload["policy"]
+        policy.update({
+            "schemaVersion": 2,
+            "osId": "debian",
+            "osMajor": "13",
+            "osMinor": "",
+            "osPointRelease": "13.8",
+            "playbookCatalogId": "kordex.os-upgrade.debian.restricted.v1",
+            "artifactMode": "OfflineArtifacts",
+            "reboot": "Never",
+            "packages": [{"name": "dbus-session-bus-common", "version": "1.16.6-0+deb13u1", "artifactSHA256": "d" * 64}],
+        })
+        policy.pop("expectedKernelVersion", None)
+        payload["command"] = {"authorization": "{}", "signature": "A" * 88}
+        payload["planDigest"] = upgrade.upgrade_policy_digest(policy)
+        self.assertEqual(self.parse(payload)["policy"]["playbookCatalogId"], "kordex.os-upgrade.debian.restricted.v1")
+
+        for field, value in (("reboot", "Required"), ("schemaVersion", 1), ("osMajor", "12")):
+            with self.subTest(field=field):
+                rejected = json.loads(json.dumps(payload))
+                rejected["policy"][field] = value
+                if field == "schemaVersion":
+                    rejected["policy"].pop("artifactMode", None)
+                    rejected["policy"]["packages"][0].pop("artifactSHA256", None)
+                if field != "osMajor":
+                    rejected["planDigest"] = upgrade.upgrade_policy_digest(rejected["policy"])
+                else:
+                    rejected["planDigest"] = "a" * 64
+                self.assert_rejected(rejected)
+
     def test_offline_artifact_digest_matches_go_protocol_canonicalization(self) -> None:
         policy = request("apply")["policy"]
         policy.update({
@@ -414,11 +446,13 @@ class CatalogContractTest(unittest.TestCase):
         self.assertIsNotNone(match, "Containerfile must generate the versioned fixed-catalog manifest")
         catalog = json.loads(match.group(1).replace("%s", "1"))
         releases = {}
-        for entry in catalog["catalogs"].values():
+        for catalog_id, entry in catalog["catalogs"].items():
             for release in entry["osReleases"]:
                 identity = (release["osId"], release["major"], release["minor"])
-                self.assertNotIn(identity, releases, "catalog release tuples must not be duplicated")
-                releases[identity] = entry["osFamily"]
+                if identity in releases:
+                    self.assertEqual(catalog_id, "kordex.os-upgrade.debian.restricted.v1", "only the separately opted-in restricted profile may share a supported OS tuple")
+                else:
+                    releases[identity] = entry["osFamily"]
         self.assertEqual(releases, {**upgrade.SUPPORTED_OS_RELEASES, ("rhel", "9", "8"): "rhel"})
         self.assertEqual(catalog["catalogs"]["kordex.os-upgrade.rhel.v1"]["minimumMinor"], "8")
 
@@ -520,16 +554,79 @@ class CatalogContractTest(unittest.TestCase):
                     patch("subprocess.run", return_value=type("Completed", (), {"stdout": "ansible-playbook [core 2.17.3]\n"})()):
                 self.assertEqual(upgrade.validate_catalog(policy), rhel)
 
+    def test_restricted_catalog_selects_separate_no_become_playbook(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            restricted = root / "upgrade-debian-restricted.yml"
+            lock = root / "collections.lock"
+            catalog_path = root / "catalog.json"
+            restricted.write_text("fixed restricted Debian playbook", encoding="utf-8")
+            lock.write_text("built-in only", encoding="utf-8")
+            policy = request("preflight")["policy"]
+            policy.update({
+                "schemaVersion": 2, "osId": "debian", "osMajor": "13", "osMinor": "",
+                "osPointRelease": "13.8", "artifactMode": "OfflineArtifacts", "reboot": "Never",
+                "playbookCatalogId": "kordex.os-upgrade.debian.restricted.v1",
+                "packages": [{"name": "dbus-session-bus-common", "version": "1.16.6-0+deb13u1", "artifactSHA256": "e" * 64}],
+            })
+            policy.pop("expectedKernelVersion", None)
+            policy["playbookDigest"] = hashlib.sha256(restricted.read_bytes()).hexdigest()
+            policy["collectionsDigest"] = hashlib.sha256(lock.read_bytes()).hexdigest()
+            catalog_path.write_text(json.dumps({
+                "schemaVersion": 1, "actionMarkerVersion": 1, "collectionsDigest": policy["collectionsDigest"],
+                "baseImage": "registry.example/ansible-ee@sha256:" + "d" * 64,
+                "ansibleVersion": "ansible-playbook [core 2.17.3]",
+                "catalogs": {policy["playbookCatalogId"]: {
+                    "osFamily": "debian", "osReleases": [{"osId": "debian", "major": "13", "minor": ""}],
+                    "playbook": restricted.name, "playbookDigest": policy["playbookDigest"],
+                    "collectionsDigest": policy["collectionsDigest"], "actionMarkerVersion": 1,
+                }},
+            }), encoding="utf-8")
+            with patch.object(upgrade, "CATALOG_PATH", catalog_path), \
+                    patch.object(upgrade, "RESTRICTED_DEBIAN_PLAYBOOK_PATH", restricted), \
+                    patch.object(upgrade, "COLLECTIONS_LOCK_PATH", lock), \
+                    patch("subprocess.run", return_value=type("Completed", (), {"stdout": "ansible-playbook [core 2.17.3]\n"})()):
+                self.assertEqual(upgrade.validate_catalog(policy), restricted)
+
 
 class PlaybookPreflightTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("ansible-playbook"), "ansible-playbook is required for catalog syntax checks")
-    def test_both_fixed_catalogs_parse_before_any_host_execution(self):
-        for name in ("upgrade-debian.yml", "upgrade-rhel.yml"):
+    def test_fixed_catalogs_parse_before_any_host_execution(self):
+        for name in ("upgrade-debian.yml", "upgrade-debian-restricted.yml", "upgrade-rhel.yml"):
             with self.subTest(catalog=name):
                 result = subprocess.run(
                     ["ansible-playbook", "--syntax-check", "-i", "localhost,", str(Path(__file__).with_name(name))],
                     text=True, capture_output=True, timeout=60, check=False)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_restricted_debian_playbook_uses_no_become_and_one_fixed_sudo_entrypoint(self) -> None:
+        play = yaml.safe_load((Path(__file__).with_name("upgrade-debian-restricted.yml")).read_text(encoding="utf-8"))[0]
+        self.assertFalse(play.get("become", False))
+        helper_tasks = []
+        for task in play["tasks"]:
+            self.assertFalse(task.get("become", False), task.get("name"))
+            if "ansible.builtin.command" in task:
+                command = task["ansible.builtin.command"]
+                argv = command.get("argv", [])
+                if argv and argv[0] == "sudo":
+                    helper_tasks.append(task)
+        self.assertEqual(len(helper_tasks), 1)
+        helper = helper_tasks[0]["ansible.builtin.command"]
+        self.assertEqual(helper["argv"], ["sudo", "-n", "/usr/local/libexec/kordex-host-executor"])
+        self.assertIn("kordex_request.command", helper["stdin"])
+        self.assertIn("kordex_policy", helper["stdin"])
+        self.assertNotIn("become", helper_tasks[0])
+
+    def test_restricted_helper_result_is_bound_to_the_signed_authorization(self) -> None:
+        play = yaml.safe_load((Path(__file__).with_name("upgrade-debian-restricted.yml")).read_text(encoding="utf-8"))[0]
+        task = next(task for task in play["tasks"] if task.get("name") == "Verify helper result against the signed KORDEX authorization")
+        assertions = task["ansible.builtin.assert"]["that"]
+        for binding in (
+            "organizationId", "clusterId", "clusterUid", "campaignId", "campaignStage",
+            "campaignPlanGeneration", "snapshotDigest", "attempt", "policyUid", "policyGeneration",
+            "fencingGeneration", "authorizationKeyId", "signedCommandDigest",
+        ):
+            self.assertTrue(any(binding in assertion for assertion in assertions), binding)
 
     def test_both_playbooks_require_action_marker_before_host_work(self) -> None:
         for filename in ("upgrade-debian.yml", "upgrade-rhel.yml"):

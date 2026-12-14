@@ -39,7 +39,7 @@ func TestRestrictedHostAuthorizationBindsCampaignClusterNodeAndPlan(t *testing.T
 	policy := protocol.UpgradePolicy{
 		SchemaVersion: 2, ID: "debian13-dbus", OSFamily: "debian", OSID: "debian", OSMajor: "13", OSPointRelease: "13.8",
 		ArtifactMode: "OfflineArtifacts", ExecutionBackend: "ansible-ee", ActionMarkerVersion: 1,
-		PlaybookCatalogID: "kordex.os-upgrade.debian.v2", ExecutionEnvironment: "registry.example/kordex/ee@sha256:" + strings.Repeat("a", 64),
+		PlaybookCatalogID: protocol.DebianRestrictedCatalogID, ExecutionEnvironment: "registry.example/kordex/ee@sha256:" + strings.Repeat("a", 64),
 		PlaybookDigest: strings.Repeat("b", 64), CollectionsDigest: strings.Repeat("c", 64),
 		Packages: []protocol.PackagePin{{Name: "dbus-session-bus-common", Version: "1.16.6-0+deb13u1", ArtifactSHA256: strings.Repeat("d", 64)}},
 		Channel:  "stable", Reboot: protocol.RebootNever, ExecutionTimeout: time.Minute, RebootTimeout: time.Minute,

@@ -1,0 +1,315 @@
+---
+- name: Kordex restricted Debian 13 package execution
+  hosts: kordex_target
+  gather_facts: true
+  become: false
+  vars:
+    kordex_request: "{{ lookup('file', '/etc/kordex/request.json') | from_json }}"
+    kordex_policy: "{{ kordex_request.policy }}"
+    kordex_expected_artifact_root: /var/cache/kordex/artifacts
+  tasks:
+    - name: Require the non-root Debian restricted profile
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.os_family == 'Debian'
+          - ansible_facts.distribution == 'Debian'
+          - ansible_facts.distribution_major_version == '13'
+          - ansible_facts.architecture in ['x86_64', 'amd64']
+          - ansible_facts.service_mgr == 'systemd'
+          - kordex_policy.schemaVersion == 2
+          - kordex_policy.osFamily == 'debian'
+          - kordex_policy.osId == 'debian'
+          - kordex_policy.osMajor == '13'
+          - kordex_policy.reboot == 'Never'
+          - kordex_policy.playbookCatalogId == 'kordex.os-upgrade.debian.restricted.v1'
+          - kordex_policy.actionMarkerVersion == 1
+          - kordex_request.phase in ['preflight', 'apply', 'inspect']
+        fail_msg: restricted execution accepts only Debian 13 offline package plans without reboot
+
+    - name: Read exact Debian point release
+      ansible.builtin.command:
+        argv: [cat, /etc/debian_version]
+      register: kordex_point_release
+      changed_when: false
+
+    - name: Require point release to match the signed policy
+      ansible.builtin.assert:
+        that:
+          - kordex_point_release.stdout | trim == kordex_policy.osPointRelease
+          - kordex_point_release.stdout | trim is match('^13\\.[0-9]+$')
+        fail_msg: Debian point release does not match the signed host policy
+
+    - name: Read machine identity
+      ansible.builtin.command:
+        argv: [cat, /etc/machine-id]
+      register: kordex_machine_id
+      changed_when: false
+
+    - name: Read boot identity
+      ansible.builtin.command:
+        argv: [cat, /proc/sys/kernel/random/boot_id]
+      register: kordex_boot_id
+      changed_when: false
+
+    - name: Read cgroup v2 controller availability
+      ansible.builtin.command:
+        argv: [cat, /sys/fs/cgroup/cgroup.controllers]
+      register: kordex_cgroup_controllers
+      changed_when: false
+      failed_when: false
+
+    - name: Inspect cgroup v1 controller paths when cgroup v2 is unavailable
+      ansible.builtin.stat:
+        path: "/sys/fs/cgroup/{{ item }}"
+        follow: false
+      loop: [cpu, memory, pids]
+      register: kordex_cgroup_v1_paths
+      when: kordex_cgroup_controllers.rc != 0
+
+    - name: Require usable CPU memory and process controllers
+      ansible.builtin.assert:
+        that:
+          - (kordex_cgroup_controllers.rc == 0 and 'cpu' in kordex_cgroup_controllers.stdout.split() and 'memory' in kordex_cgroup_controllers.stdout.split() and 'pids' in kordex_cgroup_controllers.stdout.split()) or (kordex_cgroup_controllers.rc != 0 and kordex_cgroup_v1_paths.results | map(attribute='stat.isdir') | list | min)
+        fail_msg: restricted Debian host profile requires CPU, memory and process cgroup controllers
+
+    - name: Select the observed cgroup mode
+      ansible.builtin.set_fact:
+        kordex_cgroup_mode: "{{ 'v2' if kordex_cgroup_controllers.rc == 0 else 'v1' }}"
+
+    - name: Verify the preflighted host identity before apply or recovery inspection
+      ansible.builtin.assert:
+        that:
+          - kordex_machine_id.stdout | trim == kordex_request.node.machineId
+          - kordex_boot_id.stdout | trim == kordex_request.node.bootId
+        fail_msg: Debian host identity differs from the KORDEX operation checkpoint
+      when: kordex_request.phase in ['apply', 'inspect']
+
+    - name: Read requested installed package versions without privilege escalation
+      ansible.builtin.command:
+        argv:
+          - dpkg-query
+          - --show
+          - --showformat=${Version}
+          - --
+          - "{{ item.name }}"
+      loop: "{{ kordex_policy.packages }}"
+      register: kordex_baseline_queries
+      changed_when: false
+      failed_when: kordex_baseline_queries.rc not in [0, 1]
+      when: kordex_request.phase == 'preflight'
+
+    - name: Inspect the package artifact directory without following links
+      ansible.builtin.stat:
+        path: "{{ kordex_expected_artifact_root }}"
+        follow: false
+      register: kordex_artifact_directory
+
+    - name: Require the package artifact directory to be root-owned and not writable by its users
+      ansible.builtin.assert:
+        that:
+          - kordex_artifact_directory.stat.isdir | default(false)
+          - kordex_artifact_directory.stat.pw_name == 'root'
+          - kordex_artifact_directory.stat.mode == '0755'
+        fail_msg: package artifact directory is missing or unsafe
+
+    - name: Require each package to be installed before the upgrade
+      ansible.builtin.assert:
+        that:
+          - item.rc == 0
+          - item.stdout | trim is match('^([0-9]+:)?[0-9][A-Za-z0-9.+:~_-]{0,127}$')
+        fail_msg: restricted host execution upgrades installed packages only
+      loop: "{{ kordex_baseline_queries.results | default([]) }}"
+      when: kordex_request.phase == 'preflight'
+
+    - name: Verify every staged package artifact is a readable root-owned regular file
+      ansible.builtin.stat:
+        path: "{{ kordex_expected_artifact_root }}/{{ item.artifactSHA256 }}.deb"
+        follow: false
+        get_checksum: true
+        checksum_algorithm: sha256
+      loop: "{{ kordex_policy.packages }}"
+      register: kordex_artifact_stats
+
+    - name: Reject missing, substituted, symlinked, or unreadable package artifacts
+      ansible.builtin.assert:
+        that:
+          - item.stat.exists | default(false)
+          - item.stat.isreg | default(false)
+          - item.stat.pw_name == 'root'
+          - item.stat.checksum == item.item.artifactSHA256
+          - item.stat.mode == '0644'
+        fail_msg: staged package artifact is missing, unsafe, or does not match the signed digest
+      loop: "{{ kordex_artifact_stats.results }}"
+
+    - name: Verify staged Debian package identity
+      ansible.builtin.command:
+        argv:
+          - dpkg-deb
+          - --field
+          - "{{ kordex_expected_artifact_root }}/{{ item.item.artifactSHA256 }}.deb"
+          - Package
+      loop: "{{ kordex_artifact_stats.results }}"
+      register: kordex_artifact_packages
+      changed_when: false
+
+    - name: Verify staged Debian package version
+      ansible.builtin.command:
+        argv:
+          - dpkg-deb
+          - --field
+          - "{{ kordex_expected_artifact_root }}/{{ item.item.artifactSHA256 }}.deb"
+          - Version
+      loop: "{{ kordex_artifact_stats.results }}"
+      register: kordex_artifact_versions
+      changed_when: false
+
+    - name: Bind package metadata to the signed package pins
+      ansible.builtin.assert:
+        that:
+          - kordex_artifact_packages.results[item.0].stdout | trim == item.1.name.split(':', 1)[0]
+          - kordex_artifact_versions.results[item.0].stdout | trim == item.1.version
+        fail_msg: staged Debian package metadata does not match the signed package pin
+      loop: "{{ range(0, kordex_policy.packages | length) | zip(kordex_policy.packages) | list }}"
+
+    - name: Verify a strict forward package version transition during preflight
+      ansible.builtin.command:
+        argv:
+          - dpkg
+          - --compare-versions
+          - "{{ kordex_baseline_queries.results[item.0].stdout | trim }}"
+          - lt
+          - "{{ item.1.version }}"
+      loop: "{{ range(0, kordex_policy.packages | length) | zip(kordex_policy.packages) | list }}"
+      register: kordex_version_comparisons
+      changed_when: false
+      when: kordex_request.phase == 'preflight'
+
+    - name: Require every package to be a strict upgrade
+      ansible.builtin.assert:
+        that: item.rc == 0
+        fail_msg: target package version is not a strict forward upgrade
+      loop: "{{ kordex_version_comparisons.results | default([]) }}"
+      when: kordex_request.phase == 'preflight'
+
+    - name: Build read-only baseline package map
+      ansible.builtin.set_fact:
+        kordex_baseline_packages: "{{ kordex_baseline_packages | default({}) | combine({item.item.name: item.stdout | trim}) }}"
+      loop: "{{ kordex_baseline_queries.results | default([]) }}"
+      when: kordex_request.phase == 'preflight'
+
+    - name: Run the signed campaign through the root-owned restricted helper
+      ansible.builtin.command:
+        argv: [sudo, -n, /usr/local/libexec/kordex-host-executor]
+        stdin: "{{ {'phase': kordex_request.phase, 'expectedBootId': kordex_request.node.bootId | default(''), 'command': kordex_request.command, 'policy': kordex_policy} | to_json }}"
+        stdin_add_newline: true
+      register: kordex_host_execution
+      changed_when: kordex_request.phase == 'apply'
+      when: kordex_request.phase in ['apply', 'inspect']
+
+    - name: Decode the restricted helper result
+      ansible.builtin.set_fact:
+        kordex_host_result: "{{ kordex_host_execution.stdout | from_json }}"
+        kordex_permit: "{{ kordex_request.command.authorization | from_json }}"
+      when: kordex_request.phase in ['apply', 'inspect']
+
+    - name: Verify helper result against the signed KORDEX authorization
+      ansible.builtin.assert:
+        that:
+          - kordex_host_result.operationId == kordex_request.operationId
+          - kordex_host_result.organizationId == kordex_permit.organizationId
+          - kordex_host_result.clusterId == kordex_permit.clusterId
+          - kordex_host_result.clusterUid == kordex_permit.clusterUid
+          - kordex_host_result.campaignId == kordex_permit.campaignId
+          - kordex_host_result.campaignStage == kordex_permit.campaignStage
+          - kordex_host_result.campaignPlanGeneration == kordex_permit.campaignPlanGeneration
+          - kordex_host_result.snapshotDigest == kordex_permit.snapshotDigest
+          - kordex_host_result.attempt == kordex_permit.attempt
+          - kordex_host_result.policyName == kordex_permit.policy.name
+          - kordex_host_result.policyUid == kordex_permit.policy.uid
+          - kordex_host_result.policyGeneration == kordex_permit.policy.generation
+          - kordex_host_result.planDigest == kordex_request.planDigest
+          - kordex_host_result.nodeUid == kordex_request.node.uid
+          - kordex_host_result.fencingGeneration == kordex_permit.fencingGeneration
+          - kordex_permit.operationId == kordex_request.operationId
+          - kordex_permit.clusterId == kordex_request.clusterId
+          - kordex_permit.clusterUid == kordex_request.clusterUid
+          - kordex_permit.nodeName == kordex_request.node.name
+          - kordex_permit.nodeUid == kordex_request.node.uid
+          - kordex_permit.action == 'UpgradePackages'
+          - kordex_permit.planDigest == kordex_request.planDigest
+          - kordex_host_result.authorizationKeyId == kordex_permit.keyId
+          - kordex_host_result.signedCommandDigest == ((kordex_request.command.authorization ~ '\n' ~ kordex_request.command.signature) | hash('sha256'))
+          - kordex_host_result.machineId == kordex_machine_id.stdout | trim
+          - kordex_host_result.bootIdBefore == kordex_boot_id.stdout | trim
+          - kordex_host_result.bootIdAfter == kordex_boot_id.stdout | trim
+          - kordex_host_result.actionMarker.operationId == kordex_request.operationId
+          - kordex_host_result.actionMarker.actionDigest == kordex_request.planDigest
+          - kordex_host_result.actionMarker.phase == 'packages-verified'
+          - kordex_host_result.actionMarker.sequence == 2
+          - kordex_host_result.actionMarker.sha256 is match('^[a-f0-9]{64}$')
+          - kordex_host_result.outcome in ['packages-installed', 'inspection-verified']
+          - kordex_host_result.packages == dict(kordex_policy.packages | map(attribute='name') | zip(kordex_policy.packages | map(attribute='version')))
+        fail_msg: restricted helper result does not match the signed KORDEX operation
+      when: kordex_request.phase in ['apply', 'inspect']
+
+    - name: Construct the standard KORDEX read-only preflight receipt
+      ansible.builtin.set_fact:
+        kordex_receipt:
+          operationId: "{{ kordex_request.operationId }}"
+          planDigest: "{{ kordex_request.planDigest }}"
+          nodeUid: "{{ kordex_request.node.uid }}"
+          machineId: "{{ kordex_machine_id.stdout | trim }}"
+          bootIdBefore: "{{ kordex_boot_id.stdout | trim }}"
+          bootIdAfter: "{{ kordex_boot_id.stdout | trim }}"
+          osFamily: debian
+          osId: debian
+          osVersion: "{{ ansible_facts.distribution_version }}"
+          osPointRelease: "{{ kordex_point_release.stdout | trim }}"
+          architecture: amd64
+          serviceManager: "{{ ansible_facts.service_mgr }}"
+          cgroupMode: "{{ kordex_cgroup_mode }}"
+          selinuxMode: NotApplicable
+          firewallState: not-applicable
+          kernelVersion: "{{ ansible_facts.kernel }}"
+          expectedKernelVersion: "{{ kordex_policy.expectedKernelVersion | default('') }}"
+          rebooted: false
+          rebootRequired: false
+          packages: {}
+          baselinePackages: "{{ kordex_baseline_packages }}"
+          completedAt: "{{ ansible_date_time.iso8601 }}"
+      when: kordex_request.phase == 'preflight'
+
+    - name: Construct the standard KORDEX package or recovery receipt
+      ansible.builtin.set_fact:
+        kordex_receipt:
+          operationId: "{{ kordex_request.operationId }}"
+          planDigest: "{{ kordex_request.planDigest }}"
+          nodeUid: "{{ kordex_request.node.uid }}"
+          machineId: "{{ kordex_host_result.machineId }}"
+          bootIdBefore: "{{ kordex_host_result.bootIdBefore }}"
+          bootIdAfter: "{{ kordex_host_result.bootIdAfter }}"
+          osFamily: debian
+          osId: debian
+          osVersion: "{{ ansible_facts.distribution_version }}"
+          osPointRelease: "{{ kordex_point_release.stdout | trim }}"
+          architecture: amd64
+          serviceManager: "{{ ansible_facts.service_mgr }}"
+          cgroupMode: "{{ kordex_cgroup_mode }}"
+          selinuxMode: NotApplicable
+          firewallState: not-applicable
+          kernelVersion: "{{ kordex_host_result.kernelVersion }}"
+          expectedKernelVersion: "{{ kordex_policy.expectedKernelVersion | default('') }}"
+          rebooted: false
+          rebootRequired: false
+          packages: "{{ kordex_host_result.packages }}"
+          actionMarker: "{{ kordex_host_result.actionMarker }}"
+          completedAt: "{{ kordex_host_result.completedAt }}"
+      when: kordex_request.phase in ['apply', 'inspect']
+
+    - name: Write the standard KORDEX receipt on the EE controller
+      ansible.builtin.copy:
+        content: "{{ kordex_receipt | to_nice_json }}"
+        dest: /var/run/kordex/result.json
+        mode: "0600"
+      delegate_to: localhost
+      run_once: true

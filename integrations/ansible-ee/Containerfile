@@ -3,6 +3,7 @@ FROM ${KORDEX_EE_BASE}
 
 ARG KORDEX_EE_BASE
 ARG KORDEX_DEBIAN_PLAYBOOK_SHA256
+ARG KORDEX_DEBIAN_RESTRICTED_PLAYBOOK_SHA256
 ARG KORDEX_RHEL_PLAYBOOK_SHA256
 ARG KORDEX_COLLECTIONS_SHA256
 ARG KORDEX_REQUIREMENTS_SHA256
@@ -11,7 +12,7 @@ ARG KORDEX_ACTION_MARKER_VERSION=1
 LABEL org.opencontainers.image.title="Kordex fixed-catalog Linux upgrade execution environment" \
       org.opencontainers.image.base.name="${KORDEX_EE_BASE}" \
       org.opencontainers.image.source="https://github.com/kevin-phan-25/kordex" \
-      io.kordex.catalogs="kordex.os-upgrade.debian.v2,kordex.os-upgrade.rhel.v1" \
+      io.kordex.catalogs="kordex.os-upgrade.debian.v2,kordex.os-upgrade.debian.restricted.v1,kordex.os-upgrade.rhel.v1" \
       io.kordex.python.requirements.sha256="${KORDEX_REQUIREMENTS_SHA256}"
 
 USER 0
@@ -46,6 +47,7 @@ RUN set -eux; \
 
 COPY upgrade.py /usr/local/bin/kordex-upgrade
 COPY upgrade-debian.yml /usr/share/kordex/upgrade-debian.yml
+COPY upgrade-debian-restricted.yml /usr/share/kordex/upgrade-debian-restricted.yml
 COPY upgrade-rhel.yml /usr/share/kordex/upgrade-rhel.yml
 COPY collections.lock /usr/share/kordex/collections.lock
 RUN addgroup -S -g 1000 kordex \
@@ -56,13 +58,14 @@ RUN addgroup -S -g 1000 kordex \
     && test -x "$(command -v ansible-playbook)" \
     && printf '%s\n' "${KORDEX_EE_BASE}" | grep -Eq '^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?(/[a-z0-9]+([._-][a-z0-9]+)*)+@sha256:[a-f0-9]{64}$' \
     && test "$(sha256sum /usr/share/kordex/upgrade-debian.yml | cut -d' ' -f1)" = "${KORDEX_DEBIAN_PLAYBOOK_SHA256}" \
+    && test "$(sha256sum /usr/share/kordex/upgrade-debian-restricted.yml | cut -d' ' -f1)" = "${KORDEX_DEBIAN_RESTRICTED_PLAYBOOK_SHA256}" \
     && test "$(sha256sum /usr/share/kordex/upgrade-rhel.yml | cut -d' ' -f1)" = "${KORDEX_RHEL_PLAYBOOK_SHA256}" \
     && test "$(sha256sum /usr/share/kordex/collections.lock | cut -d' ' -f1)" = "${KORDEX_COLLECTIONS_SHA256}" \
     && test "$(sha256sum /usr/share/kordex/requirements.lock | cut -d' ' -f1)" = "${KORDEX_REQUIREMENTS_SHA256}" \
     && ANSIBLE_VERSION="$(ansible-playbook --version | sed -n '1p')" \
     && test "${KORDEX_ACTION_MARKER_VERSION}" = 1 \
-    && printf '{"schemaVersion":1,"actionMarkerVersion":%s,"collectionsDigest":"%s","baseImage":"%s","ansibleVersion":"%s","catalogs":{"kordex.os-upgrade.debian.v2":{"osFamily":"debian","osReleases":[{"osId":"ubuntu","major":"24","minor":"04"},{"osId":"debian","major":"13","minor":""}],"playbook":"upgrade-debian.yml","playbookDigest":"%s","collectionsDigest":"%s"},"kordex.os-upgrade.rhel.v1":{"osFamily":"rhel","osReleases":[{"osId":"rhel","major":"9","minor":"8"},{"osId":"amzn","major":"2023","minor":""}],"minimumMinor":"8","playbook":"upgrade-rhel.yml","playbookDigest":"%s","collectionsDigest":"%s"}}}\n' "${KORDEX_ACTION_MARKER_VERSION}" "${KORDEX_COLLECTIONS_SHA256}" "${KORDEX_EE_BASE}" "${ANSIBLE_VERSION}" "${KORDEX_DEBIAN_PLAYBOOK_SHA256}" "${KORDEX_COLLECTIONS_SHA256}" "${KORDEX_RHEL_PLAYBOOK_SHA256}" "${KORDEX_COLLECTIONS_SHA256}" > /usr/share/kordex/catalog.json \
-    && chmod 0444 /usr/share/kordex/catalog.json /usr/share/kordex/requirements.lock /usr/share/kordex/upgrade-debian.yml /usr/share/kordex/upgrade-rhel.yml /usr/share/kordex/collections.lock
+    && printf '{"schemaVersion":1,"actionMarkerVersion":%s,"collectionsDigest":"%s","baseImage":"%s","ansibleVersion":"%s","catalogs":{"kordex.os-upgrade.debian.v2":{"osFamily":"debian","osReleases":[{"osId":"ubuntu","major":"24","minor":"04"},{"osId":"debian","major":"13","minor":""}],"playbook":"upgrade-debian.yml","playbookDigest":"%s","collectionsDigest":"%s"},"kordex.os-upgrade.debian.restricted.v1":{"osFamily":"debian","osReleases":[{"osId":"debian","major":"13","minor":""}],"playbook":"upgrade-debian-restricted.yml","playbookDigest":"%s","collectionsDigest":"%s"},"kordex.os-upgrade.rhel.v1":{"osFamily":"rhel","osReleases":[{"osId":"rhel","major":"9","minor":"8"},{"osId":"amzn","major":"2023","minor":""}],"minimumMinor":"8","playbook":"upgrade-rhel.yml","playbookDigest":"%s","collectionsDigest":"%s"}}}\n' "${KORDEX_ACTION_MARKER_VERSION}" "${KORDEX_COLLECTIONS_SHA256}" "${KORDEX_EE_BASE}" "${ANSIBLE_VERSION}" "${KORDEX_DEBIAN_PLAYBOOK_SHA256}" "${KORDEX_COLLECTIONS_SHA256}" "${KORDEX_DEBIAN_RESTRICTED_PLAYBOOK_SHA256}" "${KORDEX_COLLECTIONS_SHA256}" "${KORDEX_RHEL_PLAYBOOK_SHA256}" "${KORDEX_COLLECTIONS_SHA256}" > /usr/share/kordex/catalog.json \
+    && chmod 0444 /usr/share/kordex/catalog.json /usr/share/kordex/requirements.lock /usr/share/kordex/upgrade-debian.yml /usr/share/kordex/upgrade-debian-restricted.yml /usr/share/kordex/upgrade-rhel.yml /usr/share/kordex/collections.lock
 
 ENV HOME=/var/run/kordex/home \
     ANSIBLE_HOME=/var/run/kordex/ansible \
