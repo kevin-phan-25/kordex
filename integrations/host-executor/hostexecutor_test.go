@@ -1,0 +1,286 @@
+package hostexecutor
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"kordex.local/api/protocol"
+)
+
+const (
+	testOrg     = "11111111-1111-4111-8111-111111111111"
+	testClus    = "22222222-2222-4222-8222-222222222222"
+	testOp      = "33333333-3333-4333-8333-333333333333"
+	testNode    = "worker-1"
+	testUID     = "node-uid-1"
+	testMachine = "0123456789abcdef0123456789abcdef"
+)
+
+func TestRootOwnedHelperAllowsOnlySignedPinnedPackageInstall(t *testing.T) {
+	fx := newFixture(t)
+	output, err := json.Marshal(fx.request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := fx.engine.Run(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Outcome != "packages-installed" || result.Packages["dbus-session-bus-common"] != "1.16.6-0+deb13u1" {
+		t.Fatalf("unexpected result: %+v", result)
+	}
+	want := [][]string{
+		{"/usr/bin/dpkg-query", "--show", "--showformat=${Version}", "dbus-session-bus-common"},
+		{"/usr/bin/dpkg", "--compare-versions", "1.16.2-2", "lt", "1.16.6-0+deb13u1"},
+		{"/usr/bin/dpkg-deb", "--field", filepath.Join(fx.artifacts, fx.digest+".deb"), "Package"},
+		{"/usr/bin/dpkg-deb", "--field", filepath.Join(fx.artifacts, fx.digest+".deb"), "Version"},
+		{"/usr/bin/dpkg-deb", "--field", filepath.Join(fx.artifacts, fx.digest+".deb"), "Architecture"},
+		{"/usr/bin/dpkg", "--install", filepath.Join(fx.artifacts, fx.digest+".deb")},
+	}
+	if !reflect.DeepEqual(fx.calls, want) {
+		t.Fatalf("privileged commands differ\n got: %#v\nwant: %#v", fx.calls, want)
+	}
+	if _, err := os.Stat(filepath.Join(fx.state, "operations.jsonl")); err != nil {
+		t.Fatalf("durable operation audit missing: %v", err)
+	}
+}
+
+func TestHostExecutorRejectsArgumentAndCommandInjectionBeforeExecution(t *testing.T) {
+	fx := newFixture(t)
+	if code := RunCLI([]string{"/bin/sh"}, "/does/not/matter", strings.NewReader(""), &strings.Builder{}, &strings.Builder{}); code != 2 {
+		t.Fatalf("helper accepted caller arguments, exit=%d", code)
+	}
+	fx.request.Policy.Packages[0].Name = "dbus-session-bus-common;touch /tmp/pwned"
+	encoded, _ := json.Marshal(fx.request)
+	if _, err := fx.engine.Run(encoded); err == nil {
+		t.Fatal("command-shaped package name accepted")
+	}
+	if len(fx.calls) != 0 {
+		t.Fatalf("rejected command executed privileged commands: %#v", fx.calls)
+	}
+}
+
+func TestHostExecutorRejectsUnauthorizedPackageAndArgumentManipulation(t *testing.T) {
+	fx := newFixture(t)
+	fx.request.Policy.Packages[0].Name = "openssh-server"
+	fx.resign(t)
+	encoded, _ := json.Marshal(fx.request)
+	if _, err := fx.engine.Run(encoded); err == nil {
+		t.Fatal("package outside root-owned allowlist accepted")
+	}
+	if len(fx.calls) != 0 {
+		t.Fatalf("unauthorized package reached a privileged command: %#v", fx.calls)
+	}
+
+	fx = newFixture(t)
+	fx.request.Policy.Packages[0].ArtifactSHA256 = strings.Repeat("a", 64)
+	fx.resign(t)
+	encoded, _ = json.Marshal(fx.request)
+	if _, err := fx.engine.Run(encoded); err == nil {
+		t.Fatal("modified artifact selection accepted")
+	}
+	if len(fx.calls) != 0 {
+		t.Fatalf("modified artifact reached a privileged command: %#v", fx.calls)
+	}
+}
+
+func TestSudoProfileContainsOnlyNoArgumentRootOwnedHelper(t *testing.T) {
+	data, err := os.ReadFile("sudoers/kordex-host-executor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var active []string
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" && !strings.HasPrefix(line, "#") {
+			active = append(active, line)
+		}
+	}
+	text := strings.Join(active, "\n")
+	want := `kordex-maintenance ALL=(root) NOPASSWD: /usr/local/libexec/kordex-host-executor ""`
+	if !strings.Contains(text, want) {
+		t.Fatalf("no-argument helper rule missing: %s", text)
+	}
+	for _, forbidden := range []string{"/bin/sh", "/usr/bin/python", "dpkg", "apt", "ansible", "ALL=(ALL)", "!authenticate"} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("broad privilege rule found (%q)", forbidden)
+		}
+	}
+}
+
+func TestHostExecutorRejectsInvalidSignatureExpiredAuthorityAndWrongHost(t *testing.T) {
+	tests := map[string]func(*fixture){
+		"signature": func(f *fixture) { f.request.Command.Signature = base64.StdEncoding.EncodeToString(make([]byte, 64)) },
+		"expired": func(f *fixture) {
+			f.engine.Now = func() time.Time { return time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC) }
+		},
+		"wrong cluster": func(f *fixture) { f.engine.Config.ClusterUID = "other-cluster" },
+		"stale fencing": func(f *fixture) { f.engine.Config.MinimumFencingGeneration = 9 },
+		"wrong node":    func(f *fixture) { f.engine.Config.NodeUID = "other-node" },
+	}
+	for name, mutate := range tests {
+		t.Run(name, func(t *testing.T) {
+			fx := newFixture(t)
+			mutate(fx)
+			encoded, _ := json.Marshal(fx.request)
+			if _, err := fx.engine.Run(encoded); err == nil {
+				t.Fatal("invalid authorization or host binding accepted")
+			}
+			if len(fx.calls) != 0 {
+				t.Fatalf("rejected request executed commands: %#v", fx.calls)
+			}
+		})
+	}
+}
+
+func TestHostExecutorConsumesOperationBeforeMutationAndRejectsReplay(t *testing.T) {
+	fx := newFixture(t)
+	encoded, _ := json.Marshal(fx.request)
+	if _, err := fx.engine.Run(encoded); err != nil {
+		t.Fatal(err)
+	}
+	firstCalls := len(fx.calls)
+	if _, err := fx.engine.Run(encoded); err == nil || !strings.Contains(err.Error(), "already consumed") {
+		t.Fatalf("replay was not rejected: %v", err)
+	}
+	if len(fx.calls) != firstCalls {
+		t.Fatal("replay invoked privileged commands")
+	}
+}
+
+func TestHostExecutorRejectsDowngradeNoopAndInvalidArtifact(t *testing.T) {
+	for _, current := range []string{"1.16.6-0+deb13u1", "1.16.7-1"} {
+		t.Run(current, func(t *testing.T) {
+			fx := newFixture(t)
+			fx.currentVersion = current
+			encoded, _ := json.Marshal(fx.request)
+			if _, err := fx.engine.Run(encoded); err == nil {
+				t.Fatal("downgrade or no-op accepted")
+			}
+			for _, call := range fx.calls {
+				if call[0] == "/usr/bin/dpkg" && len(call) > 1 && call[1] == "--install" {
+					t.Fatal("package was installed after downgrade rejection")
+				}
+			}
+		})
+	}
+	fx := newFixture(t)
+	_ = os.WriteFile(filepath.Join(fx.artifacts, fx.digest+".deb"), []byte("tampered"), 0644)
+	encoded, _ := json.Marshal(fx.request)
+	if _, err := fx.engine.Run(encoded); err == nil {
+		t.Fatal("modified artifact accepted")
+	}
+}
+
+type fixture struct {
+	engine                   *Engine
+	request                  Request
+	calls                    [][]string
+	artifacts, state, digest string
+	currentVersion           string
+	private                  ed25519.PrivateKey
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	dir := t.TempDir()
+	artifacts, state := filepath.Join(dir, "artifacts"), filepath.Join(dir, "state")
+	if err := os.Mkdir(artifacts, 0755); err != nil {
+		t.Fatal(err)
+	}
+	body := []byte("fixture Debian package; runner metadata is isolated")
+	sum := sha256.Sum256(body)
+	digest := hex.EncodeToString(sum[:])
+	if err := os.WriteFile(filepath.Join(artifacts, digest+".deb"), body, 0644); err != nil {
+		t.Fatal(err)
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	point := time.Date(2026, 12, 14, 11, 0, 0, 0, time.UTC)
+	policy := protocol.UpgradePolicy{SchemaVersion: 2, ID: "debian13-dbus", OSFamily: "debian", OSID: "debian", OSMajor: "13", OSPointRelease: "13.8", ArtifactMode: "OfflineArtifacts", ExecutionBackend: "ansible-ee", ActionMarkerVersion: 1, PlaybookCatalogID: "kordex.os-upgrade.debian.v2", ExecutionEnvironment: "registry.example/kordex/ansible-ee@sha256:" + strings.Repeat("a", 64), PlaybookDigest: strings.Repeat("b", 64), CollectionsDigest: strings.Repeat("c", 64), Packages: []protocol.PackagePin{{Name: "dbus-session-bus-common", Version: "1.16.6-0+deb13u1", ArtifactSHA256: digest}}, Channel: "stable", Reboot: protocol.RebootNever, ExecutionTimeout: time.Minute, RebootTimeout: time.Minute, VerificationTimeout: time.Minute, MaxAttempts: 1}
+	planDigest, err := policy.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	permit := protocol.MaintenancePermit{OrganizationID: testOrg, ClusterID: testClus, ClusterUID: "cluster-uid", FencingGeneration: 4, MaintenanceRequest: protocol.MaintenanceRequest{OperationID: testOp, NodeName: testNode, NodeUID: testUID, Policy: protocol.PolicyReference{Name: "debian13-dbus", UID: "policy-uid", Generation: 1}, Action: protocol.UpgradePackages, PlanDigest: planDigest}, CampaignID: "44444444-4444-4444-8444-444444444444", CampaignStage: 1, CampaignPlanGeneration: 1, SnapshotDigest: strings.Repeat("e", 64), Attempt: 1, IssuedAt: point, NotBefore: point, ExpiresAt: point.Add(5 * time.Minute)}
+	command, err := protocol.SignMaintenance(permit, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := Config{SchemaVersion: 1, OrganizationID: testOrg, ClusterID: testClus, ClusterUID: "cluster-uid", NodeName: testNode, NodeUID: testUID, MachineID: testMachine, MinimumFencingGeneration: 4, AllowedDebianPackageNames: []string{"dbus-session-bus-common"}, TrustedKeys: map[string]string{protocol.KeyID(pub): base64.StdEncoding.EncodeToString(pub)}}
+	machine := filepath.Join(dir, "machine-id")
+	if err := os.WriteFile(machine, []byte(testMachine+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	osRelease := filepath.Join(dir, "os-release")
+	if err := os.WriteFile(osRelease, []byte("ID=debian\nVERSION_ID=13\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	debianVersion := filepath.Join(dir, "debian-version")
+	if err := os.WriteFile(debianVersion, []byte("13.8\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fx := &fixture{artifacts: artifacts, state: state, digest: digest, currentVersion: "1.16.2-2", private: priv}
+	fx.engine = &Engine{Config: config, Now: func() time.Time { return point.Add(time.Minute) }, MachineIDPath: machine, OSReleasePath: osRelease, DebianVersionPath: debianVersion, ArtifactRoot: artifacts, StateRoot: state, RequiredOwnerID: uint32(os.Getuid())}
+	fx.engine.Runner = func(name string, args ...string) ([]byte, error) {
+		call := append([]string{name}, args...)
+		fx.calls = append(fx.calls, call)
+		switch name {
+		case "/usr/bin/dpkg-query":
+			return []byte(fx.currentVersion + "\n"), nil
+		case "/usr/bin/dpkg":
+			if len(args) > 0 && args[0] == "--compare-versions" {
+				if args[1] == "1.16.2-2" && args[3] == "1.16.6-0+deb13u1" {
+					return nil, nil
+				}
+				return nil, os.ErrInvalid
+			}
+			return []byte("ok"), nil
+		case "/usr/bin/dpkg-deb":
+			switch args[len(args)-1] {
+			case "Package":
+				return []byte("dbus-session-bus-common\n"), nil
+			case "Version":
+				return []byte("1.16.6-0+deb13u1\n"), nil
+			case "Architecture":
+				return []byte("all\n"), nil
+			}
+			return nil, os.ErrInvalid
+		default:
+			return nil, os.ErrNotExist
+		}
+	}
+	fx.request = Request{Command: command, Policy: policy}
+	return fx
+}
+
+func (f *fixture) resign(t *testing.T) {
+	t.Helper()
+	digest, err := f.request.Policy.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	publicKey := f.private.Public().(ed25519.PublicKey)
+	permit, err := protocol.DecodeMaintenance(f.request.Command, map[string]ed25519.PublicKey{protocol.KeyID(publicKey): publicKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	permit.PlanDigest = digest
+	command, err := protocol.SignMaintenance(permit, f.private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.request.Command = command
+}
