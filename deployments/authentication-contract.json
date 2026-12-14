@@ -1,0 +1,86 @@
+{
+  "contractVersion": 1,
+  "bundledKeycloak": {
+    "administrativeRealm": "master",
+    "applicationRealm": "kordex",
+    "issuer": "https://keycloak.localhost:8443/realms/kordex",
+    "discovery": {
+      "endpoint": "https://keycloak.localhost:8443/realms/kordex/.well-known/openid-configuration",
+      "metadataIssuerMustEqualConfiguredIssuer": true,
+      "jwksUriMustComeFromVerifiedDiscovery": true
+    },
+    "client": {
+      "id": "kordex-dashboard",
+      "type": "public",
+      "flow": "authorization_code",
+      "pkce": "S256",
+      "implicitFlow": false,
+      "passwordGrant": false,
+      "apiAudience": "kordex-dashboard",
+      "apiTokenMode": "id_token",
+      "scopes": ["openid", "profile", "email"],
+      "redirectUris": ["http://127.0.0.1:3000/api/auth/callback"],
+      "postLogoutRedirectUris": ["http://127.0.0.1:3000/*"]
+    },
+    "tls": {
+      "required": true,
+      "verification": "system_or_explicit_customer_ca",
+      "verificationBypassAllowed": false
+    }
+  },
+  "identity": {
+    "principalKey": ["verified_issuer", "verified_opaque_subject"],
+    "subjectComparison": "exact_case_sensitive",
+    "usernameOrEmailSubstitutionAllowed": false,
+    "userProvisioning": "explicit_administrator_workflow_reuses_existing_identity_without_password_reset",
+    "organizationMembership": "explicitly_provisioned",
+    "authenticatedUserAutoMembership": false,
+    "organizationCreation": "explicit_administrator_action",
+    "membershipSource": "Kordex organization membership API, keyed by verified issuer subject",
+    "roles": ["viewer", "operator", "approver", "administrator"],
+    "realmRoleAutomaticallyGrantsKordexRole": false,
+    "campaignApproval": "independent_approver_required_when_policy_requires",
+    "campaignCreatorMaySelfApprove": false,
+    "ordinaryUserPrivilegeExpansion": false
+  },
+  "dashboardSession": {
+    "httpOnly": true,
+    "sameSite": "Lax",
+    "secure": "required_for_https_and_production",
+    "hostOnlyCookie": true,
+    "cookieDomainOverride": false,
+    "stateNoncePkce": true,
+    "providerLogout": true,
+    "sessionLifetime": "bounded_by_token_expiry_and_dashboard_ttl"
+  },
+  "configuration": {
+    "bundledDefaultsAreProfileScoped": true,
+    "customerManagedOidc": {
+      "supported": true,
+      "issuer": "required_external_configuration",
+      "dashboardClientId": "required_external_configuration",
+      "apiAudience": "required_external_configuration",
+      "realmName": "provider_defined_and_not_assumed_by_kordex",
+      "tlsCa": "system_or_explicit_customer_ca"
+    },
+    "helm": {
+      "dashboardIssuer": "dashboard.oidc.issuer",
+      "dashboardClientId": "dashboard.oidc.clientID",
+      "apiIssuer": "control-plane.oidc.issuer",
+      "apiAudience": "control-plane.oidc.audience",
+      "dashboardBaseUrl": "dashboard.dashboardURL",
+      "customerCaSecret": "chart.caSecretName"
+    },
+    "kustomize": {
+      "issuer": "kordex-hub-settings.data.oidcIssuer",
+      "dashboardClientId": "kordex-hub-settings.data.oidcClientID",
+      "apiAudience": "kordex-hub-settings.data.oidcAudience",
+      "dashboardUrl": "kordex-hub-settings.data.dashboardURL"
+    },
+    "secrets": "provision_outside_source_and_non_secret_values_files"
+  },
+  "enterprise": {
+    "nmdTokenExchange": "optional_disabled_by_default",
+    "communityDependency": false
+  }
+}
