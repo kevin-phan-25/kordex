@@ -207,6 +207,8 @@ def generate_onboarding_bundle(
     service_cidr: str = "10.96.0.0/12",
     offline_oci_dir: Optional[str] = None,
     known_cluster_ids: Sequence[str] = (),
+    kube_context: Optional[str] = None,
+    expected_kubernetes_cluster_uid: Optional[str] = None,
 ) -> Dict[str, Any]:
     validated = validate_inputs(
         cluster_id=cluster_id,
@@ -227,6 +229,12 @@ def generate_onboarding_bundle(
     )
     if control_plane_nodes < 1 or worker_nodes < 0:
         raise OnboardingError("control_plane_nodes must be >= 1 and worker_nodes >= 0")
+    kube_context = (kube_context or "").strip()
+    expected_kubernetes_cluster_uid = (expected_kubernetes_cluster_uid or "").strip()
+    if not kube_context or any(ord(ch) < 32 for ch in kube_context):
+        raise OnboardingError("an explicit kube_context without control characters is required")
+    if not UUID_RE.fullmatch(expected_kubernetes_cluster_uid):
+        raise OnboardingError("expected_kubernetes_cluster_uid must be the verified kube-system namespace UID")
 
     server_name = (mtls_server_name or validated["hub_host"]).strip().lower()
     if not SAFE_NAME_RE.match(server_name):
@@ -235,8 +243,9 @@ def generate_onboarding_bundle(
     _validate_fresh_output_dir(output_dir)
 
     metadata: Dict[str, Any] = {
-        "schemaVersion": 2,
+        "schemaVersion": 3,
         "clusterId": cluster_id,
+        "targetKubernetes": {"context": kube_context, "namespace": "kordex-system", "namespaceUid": expected_kubernetes_cluster_uid},
         "clusterName": cluster_name,
         "siteName": site_name,
         "environment": environment,
@@ -367,12 +376,18 @@ def generate_onboarding_bundle(
     q_cluster_id = shlex.quote(cluster_id)
     q_ca_secret = shlex.quote(validated["ca_secret"])
     q_client_secret = shlex.quote(validated["client_secret"])
+    q_kube_context = shlex.quote(kube_context)
+    q_cluster_uid = shlex.quote(expected_kubernetes_cluster_uid)
     bootstrap_sh = f"""#!/usr/bin/env bash
 set -euo pipefail
 umask 077
 
 CLUSTER_NAME={q_cluster_name}
 CLUSTER_ID={q_cluster_id}
+EXPECTED_KUBE_CONTEXT={q_kube_context}
+EXPECTED_KUBERNETES_CLUSTER_UID={q_cluster_uid}
+KUBECONFIG_PATH="${{KORDEX_KUBECONFIG:-}}"
+KUBE_CONTEXT="${{KORDEX_KUBE_CONTEXT:-}}"
 CA_SECRET_NAME={q_ca_secret}
 CLIENT_CERT_SECRET_NAME={q_client_secret}
 CA_BUNDLE="${{KORDEX_CA_BUNDLE:-}}"
@@ -397,6 +412,44 @@ if [[ -n "${{TOKEN_INPUT_FILE}}" && ( ! -f "${{TOKEN_INPUT_FILE}}" || ! -r "${{T
   exit 2
 fi
 
+# Require an explicit kubeconfig/context and verify the target cluster UID before mutation.
+if [[ -z "${{KUBECONFIG_PATH}}" || "${{KUBECONFIG_PATH}}" != /* || ! -r "${{KUBECONFIG_PATH}}" ]]; then
+  printf '%s\n' 'Set KORDEX_KUBECONFIG to a readable absolute kubeconfig path; no resources changed.' >&2; exit 2
+fi
+if [[ -z "${{KUBE_CONTEXT}}" || "${{KUBE_CONTEXT}}" != "${{EXPECTED_KUBE_CONTEXT}}" ]]; then
+  printf 'KORDEX_KUBE_CONTEXT must match this bundle target (%s); no resources changed.\n' "${{EXPECTED_KUBE_CONTEXT}}" >&2; exit 2
+fi
+KUBECTL=(kubectl --kubeconfig "${{KUBECONFIG_PATH}}" --context "${{KUBE_CONTEXT}}")
+if ! ACTUAL_KUBE_UID="$("${{KUBECTL[@]}}" get namespace kube-system -o jsonpath='{{.metadata.uid}}' 2>/dev/null)" || [[ "${{ACTUAL_KUBE_UID}}" != "${{EXPECTED_KUBERNETES_CLUSTER_UID}}" ]]; then
+  printf '%s\n' 'Kubernetes cluster UID does not match this enrollment bundle; no resources changed.' >&2; exit 2
+fi
+get_optional() {{
+  "${{KUBECTL[@]}}" "$@" --ignore-not-found 2>/dev/null
+}}
+if ! NAMESPACE_UID="$(get_optional get namespace kordex-system -o jsonpath='{{.metadata.uid}}')"; then
+  printf '%s\\n' 'Could not verify existing Kordex namespace ownership; no resources changed.' >&2; exit 2
+fi
+if [[ -n "${{NAMESPACE_UID}}" ]]; then
+  if ! NS_REGISTRATION="$(get_optional get namespace kordex-system -o jsonpath='{{.metadata.labels.kordex\\.io/registration-id}}')" || \\
+     ! NS_CLUSTER_UID="$(get_optional get namespace kordex-system -o jsonpath='{{.metadata.labels.kordex\\.io/kubernetes-cluster-uid}}')" || \\
+     ! AGENT_REGISTRATION="$(get_optional -n kordex-system get configmap kordex-agent-settings -o jsonpath='{{.data.clusterID}}')" || \\
+     ! OPERATOR_REGISTRATION="$(get_optional -n kordex-system get configmap kordex-operator-settings -o jsonpath='{{.data.registrationID}}')" || \\
+     ! CONNECTION_HOLDER="$(get_optional -n kordex-system get lease kordex-hub-connection -o jsonpath='{{.spec.holderIdentity}}')"; then
+    printf '%s\\n' 'Could not verify existing Kordex workload ownership; no resources changed.' >&2; exit 2
+  fi
+  for owner in "${{NS_REGISTRATION}}" "${{AGENT_REGISTRATION}}" "${{OPERATOR_REGISTRATION}}" "${{CONNECTION_HOLDER}}"; do
+    if [[ -n "${{owner}}" && "${{owner}}" != "${{CLUSTER_ID}}" ]]; then
+      printf '%s\n' 'Existing Kordex namespace or deployment belongs to another registration; no resources changed.' >&2; exit 2
+    fi
+  done
+  if [[ -n "${{NS_CLUSTER_UID}}" && "${{NS_CLUSTER_UID}}" != "${{EXPECTED_KUBERNETES_CLUSTER_UID}}" ]]; then
+    printf '%s\n' 'Existing Kordex namespace belongs to another Kubernetes cluster; no resources changed.' >&2; exit 2
+  fi
+  if [[ -z "${{NS_REGISTRATION}}" && -z "${{AGENT_REGISTRATION}}" && -z "${{OPERATOR_REGISTRATION}}" && -z "${{CONNECTION_HOLDER}}" ]]; then
+    printf '%s\n' 'Existing kordex-system ownership is unverified; inspect it before onboarding; no resources changed.' >&2; exit 2
+  fi
+fi
+
 TMP_TOKEN="$(mktemp)"
 trap 'rm -f "${{TMP_TOKEN}}"' EXIT
 if [[ -n "${{TOKEN_INPUT_FILE}}" ]]; then
@@ -408,20 +461,21 @@ else
   unset KORDEX_TOKEN
 fi
 
-kubectl create namespace kordex-system --dry-run=client -o yaml | kubectl apply -f -
+"${{KUBECTL[@]}}" create namespace kordex-system --dry-run=client -o yaml | "${{KUBECTL[@]}}" apply -f -
+"${{KUBECTL[@]}}" label namespace kordex-system "kordex.io/registration-id=${{CLUSTER_ID}}" "kordex.io/kubernetes-cluster-uid=${{EXPECTED_KUBERNETES_CLUSTER_UID}}" --overwrite
 
-kubectl -n kordex-system create secret generic "${{CA_SECRET_NAME}}" \\
+"${{KUBECTL[@]}}" -n kordex-system create secret generic "${{CA_SECRET_NAME}}" \\
   --from-file=ca.crt="${{CA_BUNDLE}}" \\
-  --dry-run=client -o yaml | kubectl apply -f -
+  --dry-run=client -o yaml | "${{KUBECTL[@]}}" apply -f -
 
-kubectl -n kordex-system create secret tls "${{CLIENT_CERT_SECRET_NAME}}" \\
+"${{KUBECTL[@]}}" -n kordex-system create secret tls "${{CLIENT_CERT_SECRET_NAME}}" \\
   --cert="${{CLIENT_TLS_CERT}}" \\
   --key="${{CLIENT_TLS_KEY}}" \\
-  --dry-run=client -o yaml | kubectl apply -f -
+  --dry-run=client -o yaml | "${{KUBECTL[@]}}" apply -f -
 
-kubectl -n kordex-system create secret generic kordex-enrollment \\
+"${{KUBECTL[@]}}" -n kordex-system create secret generic kordex-enrollment \\
   --from-file=token="${{TMP_TOKEN}}" \\
-  --dry-run=client -o yaml | kubectl apply -f -
+  --dry-run=client -o yaml | "${{KUBECTL[@]}}" apply -f -
 rm -f "${{TMP_TOKEN}}"
 trap - EXIT
 
@@ -455,6 +509,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--output-dir", required=True, type=Path)
     p.add_argument("--cluster-id", required=True)
+    p.add_argument("--kube-context", required=True, help="Exact target kubectl context name recorded in the bundle")
+    p.add_argument("--expected-kubernetes-cluster-uid", required=True, help="Verified kube-system namespace UID for the target cluster")
     p.add_argument("--cluster-name", required=True)
     p.add_argument("--site-name", required=True)
     p.add_argument("--environment", default="production", choices=VALID_ENVIRONMENTS)
@@ -483,6 +539,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         meta = generate_onboarding_bundle(
             output_dir=args.output_dir,
             cluster_id=args.cluster_id,
+            kube_context=args.kube_context,
+            expected_kubernetes_cluster_uid=args.expected_kubernetes_cluster_uid,
             cluster_name=args.cluster_name,
             site_name=args.site_name,
             environment=args.environment,

@@ -309,7 +309,13 @@ def check_preflight_section(
     return findings
 
 
-def check_cluster_readonly(namespace: str, offline: bool) -> List[DoctorFinding]:
+def check_cluster_readonly(
+    namespace: str,
+    offline: bool,
+    kubeconfig: Optional[Path],
+    context: Optional[str],
+    expected_cluster_uid: Optional[str],
+) -> List[DoctorFinding]:
     findings: List[DoctorFinding] = []
     if offline:
         findings.append(
@@ -319,6 +325,24 @@ def check_cluster_readonly(namespace: str, offline: bool) -> List[DoctorFinding]
                 "INCOMPLETE",
                 "--cluster was requested with --offline; live Kubernetes API inspection could not run",
                 remediation="Omit --offline to run read-only live cluster inspection",
+            )
+        )
+        return findings
+    if (
+        kubeconfig is None
+        or not kubeconfig.is_absolute()
+        or not kubeconfig.is_file()
+        or not os.access(kubeconfig, os.R_OK)
+        or not context
+        or not expected_cluster_uid
+    ):
+        findings.append(
+            DoctorFinding(
+                "cluster.target",
+                "cluster",
+                "INCOMPLETE",
+                "An explicit readable absolute kubeconfig, context, and expected Kubernetes cluster UID are required",
+                remediation="Pass --kubeconfig, --context, and --expected-cluster-uid for the intended cluster",
             )
         )
         return findings
@@ -334,8 +358,42 @@ def check_cluster_readonly(namespace: str, offline: bool) -> List[DoctorFinding]
         )
         return findings
 
+    target = ["kubectl", "--kubeconfig", str(kubeconfig), "--context", context]
+    identity = subprocess.run(
+        target + ["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if identity.returncode != 0:
+        findings.append(
+            DoctorFinding(
+                "cluster.identity",
+                "cluster",
+                "ERROR",
+                "Could not verify the selected Kubernetes cluster identity",
+                detail=_redact(identity.stderr.strip()),
+                remediation="Verify the explicit kubeconfig and context and retry before using cluster-specific instructions",
+            )
+        )
+        return findings
+    actual_cluster_uid = identity.stdout.strip()
+    if actual_cluster_uid != expected_cluster_uid:
+        findings.append(
+            DoctorFinding(
+                "cluster.identity",
+                "cluster",
+                "ERROR",
+                "Selected Kubernetes cluster UID does not match the expected target",
+                detail=f"Expected {expected_cluster_uid}; actual {actual_cluster_uid or '<empty>'}",
+                remediation="Select the kubeconfig/context belonging to the intended cluster; no namespace inspection was run",
+            )
+        )
+        return findings
+
     proc = subprocess.run(
-        ["kubectl", "get", "pods,leases,networkpolicies", "-n", namespace, "-o", "name"],
+        target + ["get", "pods,leases,networkpolicies", "-n", namespace, "-o", "name"],
         capture_output=True,
         text=True,
         timeout=10,
@@ -405,6 +463,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--oidc-issuer", default=None, help="Live OIDC issuer URL (skipped under --offline)")
     p.add_argument("--postgres-endpoint", default=None, help="Live PostgreSQL host:port (skipped under --offline)")
     p.add_argument("--namespace", default="kordex-system", help="Kubernetes namespace for --cluster")
+    p.add_argument("--kubeconfig", type=Path, default=None, help="Explicit kubeconfig for --cluster")
+    p.add_argument("--context", default=None, help="Explicit Kubernetes context for --cluster")
+    p.add_argument("--expected-cluster-uid", default=None, help="Expected kube-system namespace UID for --cluster")
     p.add_argument("--cert", dest="certs", action="append", type=Path, default=[], help="PEM cert to inspect under --security")
     p.add_argument("--bundle-dir", type=Path, default=None, help="Fresh directory path for sanitized 0700 support bundle")
     return p
@@ -433,7 +494,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
         )
     if args.cluster:
-        findings.extend(check_cluster_readonly(args.namespace, args.offline))
+        findings.extend(
+            check_cluster_readonly(
+                args.namespace,
+                args.offline,
+                args.kubeconfig,
+                args.context,
+                args.expected_cluster_uid,
+            )
+        )
 
     sanitized = [
         DoctorFinding(

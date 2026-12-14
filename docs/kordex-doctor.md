@@ -14,7 +14,9 @@
 ./scripts/kordex-doctor --offline --security --preflight --package-dir /path/to/pkg
 
 # Read-only cluster metadata check (never reads Kubernetes Secret data)
-./scripts/kordex-doctor --cluster --namespace kordex-system
+./scripts/kordex-doctor --cluster --namespace kordex-system \
+  --kubeconfig "$KUBECONFIG" --context "$KUBE_CONTEXT" \
+  --expected-cluster-uid "$EXPECTED_KUBE_SYSTEM_UID"
 
 # Machine-readable JSON + sanitized 0700 support bundle
 ./scripts/kordex-doctor --offline --security --output json --bundle-dir ./kordex-support-bundle
@@ -24,6 +26,9 @@
 
 - **Read-only by default:** never alters firewall rules, rotates credentials,
   deletes Kubernetes objects, or mutates trust state.
+- **Explicit cluster target:** live cluster inspection requires an absolute
+  kubeconfig path, an explicit context, and the expected `kube-system`
+  namespace UID. A mismatch stops before namespace resource inspection.
 - **Credential-safe:** uses allowlisted metadata inspection and redacts sensitive
   patterns before printing or writing support bundles.
 - **Disconnected-ready:** `--offline` guarantees zero external network calls.
