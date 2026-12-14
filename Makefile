@@ -12,6 +12,7 @@ build:
 	go build -trimpath -o bin/kordex-security-audit-export ./control-plane/cmd/kordex-security-audit-export
 test:
 	go test ./api/... ./control-plane/... ./agent/... ./operator/... ./integrations/...
+	integrations/host-executor/test-install-host-executor.sh
 	python3 -m unittest scripts.test_authentication_contract -v
 	python3 -m unittest scripts.test_policy_catalog_readonly -v
 	python3 -m unittest scripts.test_offline_bundle_snapshot -v

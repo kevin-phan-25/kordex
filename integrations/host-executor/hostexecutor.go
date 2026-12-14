@@ -41,7 +41,7 @@ const (
 )
 
 var (
-	packageName = regexp.MustCompile(`^[a-z0-9][a-z0-9+.-]{0,127}$`)
+	packageName = regexp.MustCompile(`^[a-z0-9][a-z0-9+.-]{0,127}(:[a-z0-9][a-z0-9-]{0,31})?$`)
 	version     = regexp.MustCompile(`^([0-9]+:)?[0-9][A-Za-z0-9.+:~_-]{0,127}$`)
 	machineID   = regexp.MustCompile(`^[a-f0-9]{32}$`)
 )
@@ -62,24 +62,41 @@ type Config struct {
 }
 
 type Request struct {
-	Command protocol.MaintenanceCommand `json:"command"`
-	Policy  protocol.UpgradePolicy      `json:"policy"`
+	Phase          string                      `json:"phase"`
+	ExpectedBootID string                      `json:"expectedBootId,omitempty"`
+	Command        protocol.MaintenanceCommand `json:"command"`
+	Policy         protocol.UpgradePolicy      `json:"policy"`
 }
 
 type Result struct {
-	OperationID       string                         `json:"operationId"`
-	CampaignID        string                         `json:"campaignId"`
-	PlanDigest        string                         `json:"planDigest"`
-	NodeUID           string                         `json:"nodeUid"`
-	FencingGeneration int64                          `json:"fencingGeneration"`
-	MachineID         string                         `json:"machineId,omitempty"`
-	BootIDBefore      string                         `json:"bootIdBefore,omitempty"`
-	BootIDAfter       string                         `json:"bootIdAfter,omitempty"`
-	KernelVersion     string                         `json:"kernelVersion,omitempty"`
-	Outcome           string                         `json:"outcome"`
-	Packages          map[string]string              `json:"packages,omitempty"`
-	ActionMarker      *protocol.ActionMarkerEvidence `json:"actionMarker,omitempty"`
-	CompletedAt       time.Time                      `json:"completedAt"`
+	OperationID            string                         `json:"operationId"`
+	OrganizationID         string                         `json:"organizationId"`
+	ClusterID              string                         `json:"clusterId"`
+	ClusterUID             string                         `json:"clusterUid"`
+	CampaignID             string                         `json:"campaignId"`
+	CampaignStage          int                            `json:"campaignStage"`
+	CampaignPlanGeneration int64                          `json:"campaignPlanGeneration"`
+	SnapshotDigest         string                         `json:"snapshotDigest"`
+	Attempt                int                            `json:"attempt"`
+	PolicyName             string                         `json:"policyName"`
+	PolicyUID              string                         `json:"policyUid"`
+	PolicyGeneration       int64                          `json:"policyGeneration"`
+	PlanDigest             string                         `json:"planDigest"`
+	NodeUID                string                         `json:"nodeUid"`
+	FencingGeneration      int64                          `json:"fencingGeneration"`
+	IssuedAt               time.Time                      `json:"issuedAt"`
+	NotBefore              time.Time                      `json:"notBefore"`
+	ExpiresAt              time.Time                      `json:"expiresAt"`
+	AuthorizationKeyID     string                         `json:"authorizationKeyId"`
+	SignedCommandDigest    string                         `json:"signedCommandDigest"`
+	MachineID              string                         `json:"machineId,omitempty"`
+	BootIDBefore           string                         `json:"bootIdBefore,omitempty"`
+	BootIDAfter            string                         `json:"bootIdAfter,omitempty"`
+	KernelVersion          string                         `json:"kernelVersion,omitempty"`
+	Outcome                string                         `json:"outcome"`
+	Packages               map[string]string              `json:"packages,omitempty"`
+	ActionMarker           *protocol.ActionMarkerEvidence `json:"actionMarker,omitempty"`
+	CompletedAt            time.Time                      `json:"completedAt"`
 }
 
 // Runner is injectable so tests can prove that rejected requests execute no
@@ -105,14 +122,29 @@ type Engine struct {
 }
 
 type auditEvent struct {
-	OperationID       string    `json:"operationId"`
-	CampaignID        string    `json:"campaignId"`
-	PlanDigest        string    `json:"planDigest"`
-	NodeUID           string    `json:"nodeUid"`
-	FencingGeneration int64     `json:"fencingGeneration,omitempty"`
-	Action            string    `json:"action"`
-	Outcome           string    `json:"outcome"`
-	Time              time.Time `json:"time"`
+	OperationID            string    `json:"operationId"`
+	OrganizationID         string    `json:"organizationId,omitempty"`
+	ClusterID              string    `json:"clusterId,omitempty"`
+	ClusterUID             string    `json:"clusterUid,omitempty"`
+	CampaignID             string    `json:"campaignId"`
+	CampaignStage          int       `json:"campaignStage,omitempty"`
+	CampaignPlanGeneration int64     `json:"campaignPlanGeneration,omitempty"`
+	SnapshotDigest         string    `json:"snapshotDigest,omitempty"`
+	Attempt                int       `json:"attempt,omitempty"`
+	PolicyName             string    `json:"policyName,omitempty"`
+	PolicyUID              string    `json:"policyUid,omitempty"`
+	PolicyGeneration       int64     `json:"policyGeneration,omitempty"`
+	PlanDigest             string    `json:"planDigest"`
+	NodeUID                string    `json:"nodeUid"`
+	FencingGeneration      int64     `json:"fencingGeneration,omitempty"`
+	IssuedAt               time.Time `json:"issuedAt,omitempty"`
+	NotBefore              time.Time `json:"notBefore,omitempty"`
+	ExpiresAt              time.Time `json:"expiresAt,omitempty"`
+	AuthorizationKeyID     string    `json:"authorizationKeyId,omitempty"`
+	SignedCommandDigest    string    `json:"signedCommandDigest,omitempty"`
+	Action                 string    `json:"action"`
+	Outcome                string    `json:"outcome"`
+	Time                   time.Time `json:"time"`
 }
 
 type durableActionMarker struct {
@@ -126,6 +158,17 @@ type durableActionMarker struct {
 	Sequence     int64                 `json:"sequence"`
 	Packages     []protocol.PackagePin `json:"packages"`
 	UpdatedAt    time.Time             `json:"updatedAt"`
+}
+
+func (r Result) auditEvent(outcome string, at time.Time) auditEvent {
+	return auditEvent{
+		OperationID: r.OperationID, OrganizationID: r.OrganizationID, ClusterID: r.ClusterID, ClusterUID: r.ClusterUID,
+		CampaignID: r.CampaignID, CampaignStage: r.CampaignStage, CampaignPlanGeneration: r.CampaignPlanGeneration, SnapshotDigest: r.SnapshotDigest,
+		Attempt: r.Attempt, PolicyName: r.PolicyName, PolicyUID: r.PolicyUID, PolicyGeneration: r.PolicyGeneration,
+		PlanDigest: r.PlanDigest, NodeUID: r.NodeUID, FencingGeneration: r.FencingGeneration,
+		IssuedAt: r.IssuedAt, NotBefore: r.NotBefore, ExpiresAt: r.ExpiresAt, AuthorizationKeyID: r.AuthorizationKeyID, SignedCommandDigest: r.SignedCommandDigest,
+		Action: protocol.UpgradePackages, Outcome: outcome, Time: at.UTC(),
+	}
 }
 
 func DecodeConfig(r io.Reader) (Config, error) {
@@ -155,10 +198,15 @@ func (c Config) Validate() error {
 	}
 	seen := map[string]bool{}
 	for _, pin := range c.AllowedDebianArtifacts {
-		if !packageName.MatchString(pin.Name) || !version.MatchString(pin.Version) || !protocol.ValidSHA256Digest(pin.ArtifactSHA256) || seen[pin.Name] {
+		parts := strings.SplitN(pin.Name, ":", 2)
+		baseName := parts[0]
+		if len(parts) == 2 && parts[1] != "amd64" {
+			return errors.New("host executor accepts only Debian amd64 artifacts")
+		}
+		if !packageName.MatchString(pin.Name) || !version.MatchString(pin.Version) || !protocol.ValidSHA256Digest(pin.ArtifactSHA256) || seen[baseName] {
 			return errors.New("invalid or duplicate root-approved Debian artifact pin")
 		}
-		seen[pin.Name] = true
+		seen[baseName] = true
 	}
 	for id, encoded := range c.TrustedKeys {
 		key, err := base64.StdEncoding.DecodeString(encoded)
@@ -217,12 +265,19 @@ func (e *Engine) RunContext(parent context.Context, input []byte) (Result, error
 	c := e.Config
 	if permit.OrganizationID != c.OrganizationID || permit.ClusterID != c.ClusterID || permit.ClusterUID != c.ClusterUID ||
 		permit.FencingGeneration < c.MinimumFencingGeneration || permit.NodeName != c.NodeName || permit.NodeUID != c.NodeUID ||
-		permit.Action != protocol.UpgradePackages {
+		permit.Action != protocol.UpgradePackages || permit.Policy.Name != req.Policy.ID {
 		return result, errors.New("maintenance authorization is outside this host profile")
 	}
 	if err := req.Policy.Validate(); err != nil || req.Policy.OSFamily != "debian" || req.Policy.OSID != "debian" ||
-		req.Policy.OSMajor != "13" || req.Policy.SchemaVersion != 2 || req.Policy.ArtifactMode != "OfflineArtifacts" {
+		req.Policy.OSMajor != "13" || req.Policy.SchemaVersion != 2 || req.Policy.ArtifactMode != "OfflineArtifacts" ||
+		req.Policy.PlaybookCatalogID != "kordex.os-upgrade.debian.restricted.v1" {
 		return result, errors.New("host profile accepts only digest-pinned offline Debian 13 packages")
+	}
+	if req.Phase != "apply" && req.Phase != "inspect" || req.Phase == "inspect" && !protocol.ValidUUID(req.ExpectedBootID) || req.Phase == "apply" && req.ExpectedBootID != "" {
+		return result, errors.New("host profile requires a supported signed apply or recovery-inspection phase")
+	}
+	if req.Policy.Reboot != protocol.RebootNever {
+		return result, errors.New("restricted Debian host profile does not authorize reboot operations")
 	}
 	ctx, cancel := context.WithTimeout(parent, req.Policy.ExecutionTimeout)
 	defer cancel()
@@ -245,19 +300,30 @@ func (e *Engine) RunContext(parent context.Context, input []byte) (Result, error
 	if err != nil || strings.TrimSpace(string(kernel)) == "" {
 		return result, errors.New("host kernel identity unavailable")
 	}
-	result = Result{OperationID: permit.OperationID, CampaignID: permit.CampaignID, PlanDigest: planDigest, NodeUID: permit.NodeUID, FencingGeneration: permit.FencingGeneration, MachineID: c.MachineID, BootIDBefore: strings.TrimSpace(string(bootID)), BootIDAfter: strings.TrimSpace(string(bootID)), KernelVersion: strings.TrimSpace(string(kernel)), Outcome: "reserved", Packages: map[string]string{}}
-	if err := e.reserve(permit.OperationID, permit.CampaignID, planDigest, permit.NodeUID, permit.FencingGeneration); err != nil {
+	result = Result{OperationID: permit.OperationID, OrganizationID: permit.OrganizationID, ClusterID: permit.ClusterID, ClusterUID: permit.ClusterUID, CampaignID: permit.CampaignID, CampaignStage: permit.CampaignStage, CampaignPlanGeneration: permit.CampaignPlanGeneration, SnapshotDigest: permit.SnapshotDigest, Attempt: permit.Attempt, PolicyName: permit.Policy.Name, PolicyUID: permit.Policy.UID, PolicyGeneration: permit.Policy.Generation, PlanDigest: planDigest, NodeUID: permit.NodeUID, FencingGeneration: permit.FencingGeneration, IssuedAt: permit.IssuedAt.UTC(), NotBefore: permit.NotBefore.UTC(), ExpiresAt: permit.ExpiresAt.UTC(), AuthorizationKeyID: permit.KeyID, SignedCommandDigest: req.Command.Digest(), MachineID: c.MachineID, BootIDBefore: strings.TrimSpace(string(bootID)), BootIDAfter: strings.TrimSpace(string(bootID)), KernelVersion: strings.TrimSpace(string(kernel)), Outcome: "reserved", Packages: map[string]string{}}
+	unlock, err := e.lockExecution(ctx)
+	if err != nil {
+		return result, err
+	}
+	defer unlock()
+	if req.Phase == "inspect" {
+		if result.BootIDBefore != req.ExpectedBootID {
+			return result, errors.New("host boot identity differs from the recovery checkpoint")
+		}
+		return e.inspectAppliedPackage(ctx, result, req.Policy.Packages)
+	}
+	if err := e.reserveBound(result); err != nil {
 		return result, err
 	}
 	allowed := make(map[string]protocol.PackagePin, len(c.AllowedDebianArtifacts))
 	for _, pin := range c.AllowedDebianArtifacts {
-		allowed[pin.Name] = pin
+		allowed[strings.SplitN(pin.Name, ":", 2)[0]] = pin
 	}
 	paths := make([]string, 0, len(req.Policy.Packages))
 	for _, pin := range req.Policy.Packages {
 		baseName := strings.SplitN(pin.Name, ":", 2)[0]
 		approved, ok := allowed[baseName]
-		if !ok || !version.MatchString(pin.Version) || approved.Version != pin.Version || approved.ArtifactSHA256 != pin.ArtifactSHA256 {
+		if !ok || approved.Name != pin.Name || !version.MatchString(pin.Version) || approved.Version != pin.Version || approved.ArtifactSHA256 != pin.ArtifactSHA256 {
 			return e.reject(result, "rejected-package")
 		}
 		path := filepath.Join(e.artifactRoot(), pin.ArtifactSHA256+".deb")
@@ -289,7 +355,7 @@ func (e *Engine) RunContext(parent context.Context, input []byte) (Result, error
 		packageValue = []byte(strings.TrimSpace(string(packageValue)))
 		versionValue = []byte(strings.TrimSpace(string(versionValue)))
 		architectureValue = []byte(strings.TrimSpace(string(architectureValue)))
-		if string(packageValue) != baseName || string(versionValue) != pin.Version || string(architectureValue) == "" {
+		if string(packageValue) != baseName || string(versionValue) != pin.Version || (string(architectureValue) != "amd64" && string(architectureValue) != "all") {
 			return e.reject(result, "artifact-identity-mismatch")
 		}
 		if strings.Contains(pin.Name, ":") && string(architectureValue) != strings.SplitN(pin.Name, ":", 2)[1] {
@@ -339,10 +405,103 @@ func (e *Engine) RunContext(parent context.Context, input []byte) (Result, error
 		return e.reject(result, "action-marker-persistence-failed")
 	}
 	result.ActionMarker = marker
-	if err := e.appendAudit(auditEvent{OperationID: result.OperationID, CampaignID: result.CampaignID, PlanDigest: planDigest, NodeUID: result.NodeUID, FencingGeneration: result.FencingGeneration, Action: protocol.UpgradePackages, Outcome: result.Outcome, Time: result.CompletedAt}); err != nil {
+	if err := e.appendAudit(result.auditEvent(result.Outcome, result.CompletedAt)); err != nil {
 		return Result{}, errors.New("package operation completed but audit persistence failed; keep node fenced")
 	}
 	return result, nil
+}
+
+func (e *Engine) inspectAppliedPackage(ctx context.Context, result Result, packages []protocol.PackagePin) (Result, error) {
+	if err := e.verifyAcceptedIntent(result); err != nil {
+		return result, err
+	}
+	path := filepath.Join(e.markerRoot(), result.OperationID+".json")
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return result, errors.New("durable package apply marker unavailable; keep node fenced")
+	}
+	if err := checkOwnerMode(f, e.ownerID(), 0600); err != nil {
+		_ = f.Close()
+		return result, errors.New("durable package apply marker permissions are unsafe")
+	}
+	markerBytes, readErr := io.ReadAll(io.LimitReader(f, 64<<10))
+	_ = f.Close()
+	var marker durableActionMarker
+	if readErr != nil || json.Unmarshal(markerBytes, &marker) != nil || marker.OperationID != result.OperationID || marker.ActionDigest != result.PlanDigest || marker.NodeUID != result.NodeUID || marker.MachineID != result.MachineID || marker.BootID != result.BootIDBefore || marker.Sequence != int64(map[string]int{"apply-intent": 1, "packages-verified": 2}[marker.Phase]) || marker.Phase == "" || !samePackagePins(marker.Packages, packages) {
+		return result, errors.New("durable package marker identity is invalid; keep node fenced")
+	}
+	for _, pin := range packages {
+		baseName := strings.SplitN(pin.Name, ":", 2)[0]
+		installed, err := e.run(ctx, "/usr/bin/dpkg-query", "--show", "--showformat=${Version}", baseName)
+		if err != nil || strings.TrimSpace(string(installed)) != pin.Version {
+			return result, errors.New("package state does not match the authorized operation; keep node fenced")
+		}
+		result.Packages[pin.Name] = pin.Version
+	}
+	if _, err := os.Lstat(e.rebootRequiredPath()); err == nil {
+		return result, errors.New("package state requires an unauthorized reboot; keep node fenced")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return result, errors.New("reboot requirement cannot be inspected; keep node fenced")
+	}
+	if marker.Phase == "apply-intent" {
+		evidence, err := e.writeActionMarker(marker.OperationID, marker.ActionDigest, marker.NodeUID, marker.MachineID, marker.BootID, packages, e.now(), "packages-verified", 2)
+		if err != nil {
+			return result, errors.New("recovery marker could not be finalized; keep node fenced")
+		}
+		result.ActionMarker = evidence
+	} else {
+		digest := sha256.Sum256(markerBytes)
+		result.ActionMarker = &protocol.ActionMarkerEvidence{Version: 1, OperationID: marker.OperationID, ActionDigest: marker.ActionDigest, NodeUID: marker.NodeUID, MachineID: marker.MachineID, BootID: marker.BootID, Phase: marker.Phase, Sequence: marker.Sequence, SHA256: hex.EncodeToString(digest[:])}
+	}
+	if result.ActionMarker == nil || result.ActionMarker.Validate() != nil {
+		return result, errors.New("recovery action marker failed validation; keep node fenced")
+	}
+	result.Outcome = "inspection-verified"
+	result.CompletedAt = e.now().UTC()
+	if err := e.appendAudit(result.auditEvent(result.Outcome, result.CompletedAt)); err != nil {
+		return Result{}, errors.New("recovery inspection completed but audit persistence failed; keep node fenced")
+	}
+	return result, nil
+}
+
+func (e *Engine) verifyAcceptedIntent(result Result) error {
+	path := filepath.Join(e.stateRoot(), "operations.jsonl")
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return errors.New("host operation journal unavailable; keep node fenced")
+	}
+	defer f.Close()
+	if err := checkOwnerMode(f, e.ownerID(), 0600); err != nil {
+		return errors.New("host operation journal permissions are unsafe")
+	}
+	stat, err := f.Stat()
+	if err != nil || stat.Size() > 4<<20 {
+		return errors.New("host operation journal exceeds its safe verification bound")
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
+		return errors.New("host operation journal cannot be locked")
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	scanner := bufio.NewScanner(io.LimitReader(f, 4<<20))
+	scanner.Buffer(make([]byte, 1024), 16<<10)
+	accepted := false
+	for scanner.Scan() {
+		var event auditEvent
+		if json.Unmarshal(scanner.Bytes(), &event) != nil {
+			return errors.New("host operation journal is corrupt; keep node fenced")
+		}
+		if event.OperationID == result.OperationID && event.OrganizationID == result.OrganizationID && event.ClusterID == result.ClusterID && event.ClusterUID == result.ClusterUID &&
+			event.CampaignID == result.CampaignID && event.CampaignStage == result.CampaignStage && event.CampaignPlanGeneration == result.CampaignPlanGeneration && event.SnapshotDigest == result.SnapshotDigest && event.Attempt == result.Attempt &&
+			event.PolicyName == result.PolicyName && event.PolicyUID == result.PolicyUID && event.PolicyGeneration == result.PolicyGeneration &&
+			event.PlanDigest == result.PlanDigest && event.NodeUID == result.NodeUID && event.FencingGeneration == result.FencingGeneration &&
+			event.Outcome == "accepted-intent" {
+			accepted = true
+		}
+	}
+	if scanner.Err() != nil || !accepted {
+		return errors.New("host operation lacks a durable accepted intent; keep node fenced")
+	}
+	return nil
 }
 
 func (e *Engine) run(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -368,6 +527,54 @@ func (e *Engine) publicKeys() (map[string]ed25519.PublicKey, error) {
 }
 
 func (e *Engine) reserve(id, campaignID, digest, nodeUID string, fencingGeneration int64) error {
+	return e.reserveEvent(auditEvent{OperationID: id, CampaignID: campaignID, PlanDigest: digest, NodeUID: nodeUID, FencingGeneration: fencingGeneration, Action: protocol.UpgradePackages})
+}
+
+// lockExecution serializes all helper operations on one host across process
+// restarts. dpkg itself serializes package database writes, but it does not
+// preserve Kordex's fencing and recovery ordering between distinct campaigns.
+func (e *Engine) lockExecution(ctx context.Context) (func(), error) {
+	if err := e.ensureStateDir(); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(e.stateRoot(), "execution.lock")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return nil, errors.New("host execution lock unavailable")
+	}
+	if err := checkOwnerMode(f, e.ownerID(), 0600); err != nil {
+		_ = f.Close()
+		return nil, errors.New("host execution lock permissions are unsafe")
+	}
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+			_ = f.Close()
+			return nil, errors.New("host execution lock cannot be acquired")
+		}
+		select {
+		case <-ctx.Done():
+			_ = f.Close()
+			return nil, errors.New("host execution lock acquisition timed out or was cancelled")
+		case <-ticker.C:
+		}
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
+}
+
+func (e *Engine) reserveBound(result Result) error {
+	return e.reserveEvent(result.auditEvent("", time.Time{}))
+}
+
+func (e *Engine) reserveEvent(intent auditEvent) error {
 	if err := e.ensureStateDir(); err != nil {
 		return err
 	}
@@ -402,15 +609,17 @@ func (e *Engine) reserve(id, campaignID, digest, nodeUID string, fencingGenerati
 		if event.FencingGeneration > highestFencingGeneration {
 			highestFencingGeneration = event.FencingGeneration
 		}
-		if event.OperationID == id {
+		if event.OperationID == intent.OperationID {
 			return errors.New("maintenance operation was already consumed")
 		}
 	}
 	if scanner.Err() != nil {
 		return errors.New("host replay journal is unreadable")
 	}
-	if fencingGeneration < highestFencingGeneration {
-		event, _ := json.Marshal(auditEvent{OperationID: id, CampaignID: campaignID, PlanDigest: digest, NodeUID: nodeUID, FencingGeneration: fencingGeneration, Action: protocol.UpgradePackages, Outcome: "stale-fencing-rejected", Time: e.now().UTC()})
+	if intent.FencingGeneration < highestFencingGeneration {
+		intent.Outcome = "stale-fencing-rejected"
+		intent.Time = e.now().UTC()
+		event, _ := json.Marshal(intent)
 		if _, err := f.Seek(0, io.SeekEnd); err != nil {
 			return errors.New("stale fencing decision could not be audited")
 		}
@@ -419,7 +628,9 @@ func (e *Engine) reserve(id, campaignID, digest, nodeUID string, fencingGenerati
 		}
 		return errors.New("maintenance authorization fencing generation is stale")
 	}
-	event, _ := json.Marshal(auditEvent{OperationID: id, CampaignID: campaignID, PlanDigest: digest, NodeUID: nodeUID, FencingGeneration: fencingGeneration, Action: protocol.UpgradePackages, Outcome: "accepted-intent", Time: e.now().UTC()})
+	intent.Outcome = "accepted-intent"
+	intent.Time = e.now().UTC()
+	event, _ := json.Marshal(intent)
 	if _, err := f.Seek(0, io.SeekEnd); err != nil {
 		return errors.New("host replay journal append unavailable")
 	}
@@ -608,7 +819,7 @@ func (e *Engine) verifyArtifact(path, expected string) error {
 }
 
 func (e *Engine) reject(result Result, outcome string) (Result, error) {
-	if err := e.appendAudit(auditEvent{OperationID: result.OperationID, CampaignID: result.CampaignID, PlanDigest: result.PlanDigest, NodeUID: result.NodeUID, FencingGeneration: result.FencingGeneration, Action: protocol.UpgradePackages, Outcome: outcome, Time: e.now().UTC()}); err != nil {
+	if err := e.appendAudit(result.auditEvent(outcome, e.now().UTC())); err != nil {
 		return result, errors.New("operation rejected and rejection could not be audited; keep node fenced")
 	}
 	return result, fmt.Errorf("host operation rejected: %s", outcome)

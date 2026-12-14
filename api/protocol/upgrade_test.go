@@ -98,6 +98,37 @@ func TestUpgradePolicyRejectsUnsupportedCatalogBehavior(t *testing.T) {
 	}
 }
 
+func TestRestrictedDebianCatalogIsOptInAndNeverAuthorizesReboot(t *testing.T) {
+	policy := validUpgradePolicyForTest()
+	policy.SchemaVersion = 2
+	policy.ID = "debian13-restricted"
+	policy.OSID = "debian"
+	policy.OSMajor = "13"
+	policy.OSMinor = ""
+	policy.OSPointRelease = "13.8"
+	policy.PlaybookCatalogID = DebianRestrictedCatalogID
+	policy.ArtifactMode = "OfflineArtifacts"
+	policy.Packages = []PackagePin{{Name: "dbus-session-bus-common", Version: "1.16.6-0+deb13u1", ArtifactSHA256: strings.Repeat("d", 64)}}
+	if err := policy.Validate(); err != nil {
+		t.Fatalf("valid restricted Debian package plan rejected: %v", err)
+	}
+	for name, mutate := range map[string]func(*UpgradePolicy){
+		"schema v1":        func(p *UpgradePolicy) { p.SchemaVersion = 1; p.ArtifactMode = ""; p.Packages[0].ArtifactSHA256 = "" },
+		"non-Debian OS":    func(p *UpgradePolicy) { p.OSID = "ubuntu" },
+		"non-Debian major": func(p *UpgradePolicy) { p.OSMajor = "12" },
+		"reboot allowed":   func(p *UpgradePolicy) { p.Reboot = RebootIfNeeded },
+	} {
+		t.Run(name, func(t *testing.T) {
+			candidate := policy
+			candidate.Packages = append([]PackagePin(nil), policy.Packages...)
+			mutate(&candidate)
+			if err := candidate.Validate(); err == nil {
+				t.Fatal("restricted catalog accepted an unsupported execution profile")
+			}
+		})
+	}
+}
+
 func TestUpgradePolicyBindsDebianStablePointAndRHELMinor(t *testing.T) {
 	debian := validUpgradePolicyForTest()
 	debian.OSID, debian.OSMajor, debian.OSMinor = "debian", "13", ""

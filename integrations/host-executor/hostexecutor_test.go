@@ -180,6 +180,149 @@ func TestHostExecutorConsumesOperationBeforeMutationAndRejectsReplay(t *testing.
 	}
 }
 
+func TestHostExecutorRecoveryInspectionVerifiesTargetStateWithoutReapplying(t *testing.T) {
+	fx := newFixture(t)
+	encoded, _ := json.Marshal(fx.request)
+	if _, err := fx.engine.Run(encoded); err != nil {
+		t.Fatal(err)
+	}
+	publicKey := fx.private.Public().(ed25519.PublicKey)
+	permit, err := protocol.DecodeMaintenance(fx.request.Command, map[string]ed25519.PublicKey{protocol.KeyID(publicKey): publicKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	permit.IssuedAt = permit.IssuedAt.Add(30 * time.Second)
+	permit.NotBefore = permit.IssuedAt
+	permit.ExpiresAt = permit.NotBefore.Add(5 * time.Minute)
+	fx.request.Command, err = protocol.SignMaintenance(permit, fx.private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.request.Phase = "inspect"
+	fx.request.ExpectedBootID = "33333333-3333-4333-8333-333333333333"
+	encoded, _ = json.Marshal(fx.request)
+	result, err := fx.engine.Run(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Outcome != "inspection-verified" || result.ActionMarker == nil || result.ActionMarker.Phase != "packages-verified" || result.Packages["dbus-session-bus-common"] != "1.16.6-0+deb13u1" {
+		t.Fatalf("unexpected recovery inspection: %+v", result)
+	}
+	installCalls := 0
+	for _, call := range fx.calls {
+		if len(call) > 1 && call[0] == "/usr/bin/dpkg" && call[1] == "--install" {
+			installCalls++
+		}
+	}
+	if installCalls != 1 {
+		t.Fatalf("inspection repeated package mutation %d times", installCalls)
+	}
+}
+
+func TestHostExecutorRecoveryInspectionRejectsDifferentAuthorizationLineage(t *testing.T) {
+	mutations := map[string]func(*protocol.MaintenancePermit){
+		"campaign":          func(p *protocol.MaintenancePermit) { p.CampaignID = "55555555-5555-4555-8555-555555555555" },
+		"snapshot":          func(p *protocol.MaintenancePermit) { p.SnapshotDigest = strings.Repeat("f", 64) },
+		"policy-uid":        func(p *protocol.MaintenancePermit) { p.Policy.UID = "different-policy" },
+		"policy-generation": func(p *protocol.MaintenancePermit) { p.Policy.Generation++ },
+		"node":              func(p *protocol.MaintenancePermit) { p.NodeUID = "different-node" },
+		"fencing":           func(p *protocol.MaintenancePermit) { p.FencingGeneration++ },
+	}
+	for name, mutate := range mutations {
+		t.Run(name, func(t *testing.T) {
+			fx := newFixture(t)
+			requestBytes, _ := json.Marshal(fx.request)
+			if _, err := fx.engine.Run(requestBytes); err != nil {
+				t.Fatal(err)
+			}
+			permit, err := protocol.DecodeMaintenance(fx.request.Command, map[string]ed25519.PublicKey{protocol.KeyID(fx.private.Public().(ed25519.PublicKey)): fx.private.Public().(ed25519.PublicKey)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			mutate(&permit)
+			fx.request.Command, err = protocol.SignMaintenance(permit, fx.private)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fx.request.Phase = "inspect"
+			fx.request.ExpectedBootID = "33333333-3333-4333-8333-333333333333"
+			requestBytes, _ = json.Marshal(fx.request)
+			if _, err := fx.engine.Run(requestBytes); err == nil {
+				t.Fatal("recovery inspection accepted a different signed authorization lineage")
+			}
+			installs := 0
+			for _, call := range fx.calls {
+				if len(call) > 1 && call[0] == "/usr/bin/dpkg" && call[1] == "--install" {
+					installs++
+				}
+			}
+			if installs != 1 {
+				t.Fatalf("recovery inspection performed package mutation again: installs=%d", installs)
+			}
+		})
+	}
+}
+
+func TestHostExecutorSerializesDistinctOperationsAcrossPackageMutation(t *testing.T) {
+	fx := newFixture(t)
+	installEntered := make(chan struct{})
+	releaseInstall := make(chan struct{})
+	originalRunner := fx.engine.Runner
+	fx.engine.Runner = func(name string, args ...string) ([]byte, error) {
+		if name == "/usr/bin/dpkg" && len(args) > 0 && args[0] == "--install" {
+			close(installEntered)
+			<-releaseInstall
+		}
+		return originalRunner(name, args...)
+	}
+	firstRequest, _ := json.Marshal(fx.request)
+	firstResult := make(chan error, 1)
+	go func() {
+		_, err := fx.engine.Run(firstRequest)
+		firstResult <- err
+	}()
+	select {
+	case <-installEntered:
+	case <-time.After(time.Second):
+		t.Fatal("first operation did not reach package mutation")
+	}
+
+	second := fx.request
+	pub, err := base64.StdEncoding.DecodeString(fx.engine.Config.TrustedKeys[protocol.KeyID(fx.private.Public().(ed25519.PublicKey))])
+	if err != nil {
+		t.Fatal(err)
+	}
+	permit, err := protocol.DecodeMaintenance(second.Command, map[string]ed25519.PublicKey{protocol.KeyID(ed25519.PublicKey(pub)): ed25519.PublicKey(pub)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	permit.OperationID = "55555555-5555-4555-8555-555555555555"
+	permit.FencingGeneration = 5
+	permit.Attempt = 2
+	second.Command, err = protocol.SignMaintenance(permit, fx.private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondRequest, _ := json.Marshal(second)
+	secondResult := make(chan error, 1)
+	go func() {
+		_, err := fx.engine.Run(secondRequest)
+		secondResult <- err
+	}()
+	select {
+	case err := <-secondResult:
+		t.Fatalf("second operation passed the host execution lock while first mutation was active: %v", err)
+	case <-time.After(75 * time.Millisecond):
+	}
+	close(releaseInstall)
+	if err := <-firstResult; err != nil {
+		t.Fatalf("first operation failed: %v", err)
+	}
+	if err := <-secondResult; err == nil || !strings.Contains(err.Error(), "downgrade-or-noop-rejected") {
+		t.Fatalf("second operation did not observe the serialized post-upgrade package state: %v", err)
+	}
+}
+
 func TestHostExecutorFencingFloorSurvivesEngineRestart(t *testing.T) {
 	fx := newFixture(t)
 	const newerOperation = "55555555-5555-4555-8555-555555555555"
@@ -313,7 +456,7 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	point := time.Date(2026, 12, 14, 11, 0, 0, 0, time.UTC)
-	policy := protocol.UpgradePolicy{SchemaVersion: 2, ID: "debian13-dbus", OSFamily: "debian", OSID: "debian", OSMajor: "13", OSPointRelease: "13.8", ArtifactMode: "OfflineArtifacts", ExecutionBackend: "ansible-ee", ActionMarkerVersion: 1, PlaybookCatalogID: "kordex.os-upgrade.debian.v2", ExecutionEnvironment: "registry.example/kordex/ansible-ee@sha256:" + strings.Repeat("a", 64), PlaybookDigest: strings.Repeat("b", 64), CollectionsDigest: strings.Repeat("c", 64), Packages: []protocol.PackagePin{{Name: "dbus-session-bus-common", Version: "1.16.6-0+deb13u1", ArtifactSHA256: digest}}, Channel: "stable", Reboot: protocol.RebootNever, ExecutionTimeout: time.Minute, RebootTimeout: time.Minute, VerificationTimeout: time.Minute, MaxAttempts: 1}
+	policy := protocol.UpgradePolicy{SchemaVersion: 2, ID: "debian13-dbus", OSFamily: "debian", OSID: "debian", OSMajor: "13", OSPointRelease: "13.8", ArtifactMode: "OfflineArtifacts", ExecutionBackend: "ansible-ee", ActionMarkerVersion: 1, PlaybookCatalogID: protocol.DebianRestrictedCatalogID, ExecutionEnvironment: "registry.example/kordex/ansible-ee@sha256:" + strings.Repeat("a", 64), PlaybookDigest: strings.Repeat("b", 64), CollectionsDigest: strings.Repeat("c", 64), Packages: []protocol.PackagePin{{Name: "dbus-session-bus-common", Version: "1.16.6-0+deb13u1", ArtifactSHA256: digest}}, Channel: "stable", Reboot: protocol.RebootNever, ExecutionTimeout: time.Minute, RebootTimeout: time.Minute, VerificationTimeout: time.Minute, MaxAttempts: 1}
 	planDigest, err := policy.Digest()
 	if err != nil {
 		t.Fatal(err)
@@ -380,7 +523,7 @@ func newFixture(t *testing.T) *fixture {
 			return nil, os.ErrNotExist
 		}
 	}
-	fx.request = Request{Command: command, Policy: policy}
+	fx.request = Request{Phase: "apply", Command: command, Policy: policy}
 	return fx
 }
 
