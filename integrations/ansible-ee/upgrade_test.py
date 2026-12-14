@@ -63,6 +63,31 @@ def request(phase: str, reboot_authorized: bool = False) -> dict:
 
 
 class RequestContractTest(unittest.TestCase):
+    def test_fixed_playbooks_verify_non_root_ssh_identity_before_privileged_tasks(self) -> None:
+        for filename in ("upgrade-debian.yml", "upgrade-rhel.yml"):
+            with self.subTest(filename=filename):
+                play = yaml.safe_load((Path(__file__).with_name(filename)).read_text(encoding="utf-8"))[0]
+                self.assertFalse(play["gather_facts"])
+                tasks = play["tasks"]
+                uid_task = next(i for i, task in enumerate(tasks)
+                                if task.get("name") == "Read SSH login UID before privilege escalation")
+                identity_task = next(i for i, task in enumerate(tasks)
+                                     if task.get("name") == "Require a non-root SSH service identity")
+                facts_task = next(i for i, task in enumerate(tasks)
+                                  if task.get("name") == "Gather minimum host facts as the SSH service identity")
+                first_host_task = next(i for i, task in enumerate(tasks)
+                                       if task.get("name") == "Check requested operating system identity")
+                self.assertLess(uid_task, identity_task)
+                self.assertLess(identity_task, facts_task)
+                self.assertLess(facts_task, first_host_task)
+                self.assertEqual(tasks[uid_task]["ansible.builtin.command"]["argv"], ["id", "-u"])
+                self.assertFalse(tasks[uid_task]["become"])
+                self.assertFalse(tasks[identity_task]["become"])
+                self.assertFalse(tasks[facts_task]["become"])
+                assertion = tasks[identity_task]["ansible.builtin.assert"]["that"]
+                self.assertIn("kordex_ssh_login_uid.rc == 0", assertion)
+                self.assertTrue(any("^[1-9][0-9]*$" in condition for condition in assertion))
+
     def test_debian_baseline_tasks_render_installed_absent_and_query_failure(self) -> None:
         ansible = shutil.which("ansible-playbook")
         if not ansible:
@@ -510,7 +535,9 @@ class PlaybookPreflightTest(unittest.TestCase):
         for filename in ("upgrade-debian.yml", "upgrade-rhel.yml"):
             with self.subTest(filename=filename):
                 plays = yaml.safe_load((Path(__file__).with_name(filename)).read_text(encoding="utf-8"))
-                assertion = plays[0]["tasks"][0]["ansible.builtin.assert"]
+                marker_task = next(task for task in plays[0]["tasks"]
+                                   if task.get("name") == "Check requested operating system identity")
+                assertion = marker_task["ansible.builtin.assert"]
                 self.assertIn("(kordex_policy.actionMarkerVersion | default(0) | int) == 1", assertion["that"])
 
     @unittest.skipUnless(shutil.which("ansible-playbook"), "ansible-playbook is required for identity assertion regression")
@@ -553,7 +580,8 @@ class PlaybookPreflightTest(unittest.TestCase):
 
     def test_qualification_profiles_fail_closed_on_point_release_and_rhel_security_state(self) -> None:
         debian = yaml.safe_load(Path(__file__).with_name("upgrade-debian.yml").read_text(encoding="utf-8"))[0]["tasks"]
-        debian_identity = debian[0]["ansible.builtin.assert"]["that"]
+        debian_identity = next(task["ansible.builtin.assert"]["that"] for task in debian
+                               if task.get("name") == "Check requested operating system identity")
         self.assertTrue(any("osMajor == '13'" in condition and "kordex_os_minor == ''" in condition for condition in debian_identity))
         self.assertTrue(any("osId != 'debian' or kordex_policy.osPointRelease is match" in condition
                             for condition in debian_identity))
@@ -562,7 +590,8 @@ class PlaybookPreflightTest(unittest.TestCase):
                            if task.get("name") == "Require a Debian 13 point release"))
 
         rhel = yaml.safe_load(Path(__file__).with_name("upgrade-rhel.yml").read_text(encoding="utf-8"))[0]["tasks"]
-        rhel_identity = rhel[0]["ansible.builtin.assert"]["that"]
+        rhel_identity = next(task["ansible.builtin.assert"]["that"] for task in rhel
+                             if task.get("name") == "Check requested operating system identity")
         self.assertTrue(any("osMinor | int) >= 8" in condition for condition in rhel_identity))
         self.assertTrue(any("osId != 'rhel' or kordex_policy.osPointRelease == ansible_facts.distribution_version" in condition
                             for condition in rhel_identity))

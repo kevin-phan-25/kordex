@@ -1697,6 +1697,11 @@ func validSSHUser(value string) bool {
 	if len(value) == 0 || len(value) > 32 {
 		return false
 	}
+	// Host upgrades must connect as a dedicated account and elevate only for
+	// the fixed, signed Kordex playbook. Direct root SSH bypasses that boundary.
+	if strings.EqualFold(value, "root") {
+		return false
+	}
 	for _, r := range value {
 		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' || r == '.') {
 			return false

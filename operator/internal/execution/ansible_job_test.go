@@ -204,6 +204,16 @@ func TestExecutorJobCannotScheduleOnMaintenanceTarget(t *testing.T) {
 	}
 }
 
+func TestValidSSHUserRejectsRootAccount(t *testing.T) {
+	for _, user := range []string{"", "root", "ROOT", "Root", "kordex", "kordex-host"} {
+		got := validSSHUser(user)
+		want := user != "" && !strings.EqualFold(user, "root")
+		if got != want {
+			t.Errorf("validSSHUser(%q) = %t, want %t", user, got, want)
+		}
+	}
+}
+
 func TestPreflightBaselineVersionsAreValidatedAndRetained(t *testing.T) {
 	request := AnsibleJobRequest{OperationID: "operation", NodeUID: "node", PlanDigest: strings.Repeat("a", 64), Phase: EEPhasePreflight,
 		Policy: protocol.UpgradePolicy{OSFamily: "debian", OSID: "ubuntu", OSMajor: "24", OSMinor: "04", Packages: []protocol.PackagePin{{Name: "curl", Version: "8.5.0-1"}}}}
