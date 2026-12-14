@@ -294,6 +294,11 @@ if KORDEX_UPGRADE_SSH_USER='lab ops' KORDEX_UPGRADE_SSH_SECRET=ssh-auth KORDEX_U
   733ff86d-5dd0-4ad9-8476-0910f9eac046 https://hub.dc.example "$KEYS" "$TMP/invalid-ssh-user" >/dev/null 2>&1; then
   echo 'accepted invalid host-upgrade SSH user' >&2; exit 1
 fi
+if KORDEX_UPGRADE_SSH_USER=ROOT KORDEX_UPGRADE_SSH_SECRET=ssh-auth KORDEX_UPGRADE_KNOWN_HOSTS=known-hosts \
+  KORDEX_RELEASE_PUBLIC_KEY="$TMP/release-public.pem" "$ROOT/scripts/configure-offline-kustomize.sh" "$BUNDLE" "$LOCK" \
+  733ff86d-5dd0-4ad9-8476-0910f9eac046 https://hub.dc.example "$KEYS" "$TMP/root-ssh-user" >/dev/null 2>&1; then
+  echo 'accepted root host-upgrade SSH identity' >&2; exit 1
+fi
 cat > "$TMP/reject-verifier.sh" <<'EOF_VERIFIER'
 #!/usr/bin/env bash
 exit 1

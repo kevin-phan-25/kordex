@@ -84,6 +84,10 @@ if KORDEX_UPGRADE_SSH_USER=labops KORDEX_RELEASE_PUBLIC_KEY="$TMP/release-public
   "$ROOT/scripts/configure-offline-helm.sh" "$BUNDLE" "$LOCK" "$TMP/partial-ssh-config" >/dev/null 2>&1; then
   echo 'accepted incomplete host-upgrade SSH configuration' >&2; exit 1
 fi
+if KORDEX_UPGRADE_SSH_USER=root KORDEX_UPGRADE_SSH_SECRET=ssh-auth KORDEX_UPGRADE_KNOWN_HOSTS=known-hosts \
+  KORDEX_RELEASE_PUBLIC_KEY="$TMP/release-public.pem" "$ROOT/scripts/configure-offline-helm.sh" "$BUNDLE" "$LOCK" "$TMP/root-ssh-user" >/dev/null 2>&1; then
+  echo 'accepted root host-upgrade SSH identity' >&2; exit 1
+fi
 if KORDEX_UPGRADE_SSH_USER=labops KORDEX_UPGRADE_SSH_SECRET=ssh-auth KORDEX_UPGRADE_KNOWN_HOSTS='known hosts' \
   KORDEX_RELEASE_PUBLIC_KEY="$TMP/release-public.pem" "$ROOT/scripts/configure-offline-helm.sh" "$BUNDLE" "$LOCK" "$TMP/invalid-ssh-resource" >/dev/null 2>&1; then
   echo 'accepted invalid host-upgrade Kubernetes resource name' >&2; exit 1

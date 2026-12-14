@@ -24,6 +24,10 @@ if [[ -n "$UPGRADE_SSH_USER$UPGRADE_SSH_SECRET$UPGRADE_KNOWN_HOSTS" ]]; then
     echo "upgrade SSH user must contain 1 to 32 letters, digits, dots, underscores, or hyphens" >&2
     exit 2
   fi
+  if [[ "${UPGRADE_SSH_USER,,}" == root ]]; then
+    echo "host execution requires a dedicated non-root SSH service identity" >&2
+    exit 2
+  fi
   for resource_name in "$UPGRADE_SSH_SECRET" "$UPGRADE_KNOWN_HOSTS"; do
     if [[ ! "$resource_name" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ || ${#resource_name} -gt 63 ]]; then
       echo "upgrade SSH Secret and known-hosts ConfigMap names must be DNS labels of at most 63 characters" >&2
