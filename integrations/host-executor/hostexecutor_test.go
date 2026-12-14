@@ -40,6 +40,9 @@ func TestRootOwnedHelperAllowsOnlySignedPinnedPackageInstall(t *testing.T) {
 	if result.Outcome != "packages-installed" || result.Packages["dbus-session-bus-common"] != "1.16.6-0+deb13u1" {
 		t.Fatalf("unexpected result: %+v", result)
 	}
+	if result.MachineID != testMachine || result.BootIDBefore != result.BootIDAfter || result.ActionMarker == nil || result.ActionMarker.Validate() != nil {
+		t.Fatalf("result lacks verified machine identity or durable marker evidence: %+v", result)
+	}
 	want := [][]string{
 		{"/usr/bin/dpkg-query", "--show", "--showformat=${Version}", "dbus-session-bus-common"},
 		{"/usr/bin/dpkg", "--compare-versions", "1.16.2-2", "lt", "1.16.6-0+deb13u1"},
@@ -47,12 +50,19 @@ func TestRootOwnedHelperAllowsOnlySignedPinnedPackageInstall(t *testing.T) {
 		{"/usr/bin/dpkg-deb", "--field", filepath.Join(fx.artifacts, fx.digest+".deb"), "Version"},
 		{"/usr/bin/dpkg-deb", "--field", filepath.Join(fx.artifacts, fx.digest+".deb"), "Architecture"},
 		{"/usr/bin/dpkg", "--install", filepath.Join(fx.artifacts, fx.digest+".deb")},
+		{"/usr/bin/dpkg-query", "--show", "--showformat=${Version}", "dbus-session-bus-common"},
 	}
 	if !reflect.DeepEqual(fx.calls, want) {
 		t.Fatalf("privileged commands differ\n got: %#v\nwant: %#v", fx.calls, want)
 	}
 	if _, err := os.Stat(filepath.Join(fx.state, "operations.jsonl")); err != nil {
 		t.Fatalf("durable operation audit missing: %v", err)
+	}
+	markerPath := filepath.Join(fx.engine.markerRoot(), testOp+".json")
+	markerBytes, err := os.ReadFile(markerPath)
+	markerSum := sha256.Sum256(markerBytes)
+	if err != nil || result.ActionMarker.SHA256 != hex.EncodeToString(markerSum[:]) {
+		t.Fatal("durable action marker missing")
 	}
 }
 
@@ -176,6 +186,8 @@ func TestHostExecutorFencingFloorSurvivesEngineRestart(t *testing.T) {
 		Config: fx.engine.Config, Runner: fx.engine.Runner,
 		MachineIDPath: fx.engine.MachineIDPath, OSReleasePath: fx.engine.OSReleasePath,
 		DebianVersionPath: fx.engine.DebianVersionPath, ArtifactRoot: fx.engine.ArtifactRoot,
+		BootIDPath: fx.engine.BootIDPath, KernelVersionPath: fx.engine.KernelVersionPath,
+		RebootRequiredPath: fx.engine.RebootRequiredPath, MarkerRoot: fx.engine.MarkerRoot,
 		StateRoot: fx.engine.StateRoot, RequiredOwnerID: fx.engine.RequiredOwnerID, Now: fx.engine.Now,
 	}
 	encoded, err := json.Marshal(fx.request)
@@ -227,6 +239,15 @@ func TestHostExecutorCancellationConsumesOperationAndRejectsReplay(t *testing.T)
 	data, err := os.ReadFile(filepath.Join(fx.state, "operations.jsonl"))
 	if err != nil || !strings.Contains(string(data), `"outcome":"package-install-interrupted"`) {
 		t.Fatal("interrupted package operation was not durably audited")
+	}
+	markerPath := filepath.Join(fx.engine.markerRoot(), testOp+".json")
+	markerData, err := os.ReadFile(markerPath)
+	var marker durableActionMarker
+	if err != nil || json.Unmarshal(markerData, &marker) != nil || marker.Phase != "apply-intent" || marker.Sequence != 1 || marker.OperationID != testOp {
+		t.Fatal("interrupted operation did not preserve its durable apply intent")
+	}
+	if _, err := os.Stat(markerPath + ".final"); !os.IsNotExist(err) {
+		t.Fatal("interrupted operation unexpectedly left a final marker")
 	}
 }
 
@@ -304,8 +325,18 @@ func newFixture(t *testing.T) *fixture {
 	if err := os.WriteFile(debianVersion, []byte("13.8\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	bootID := filepath.Join(dir, "boot-id")
+	if err := os.WriteFile(bootID, []byte("33333333-3333-4333-8333-333333333333\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	kernelVersion := filepath.Join(dir, "kernel-version")
+	if err := os.WriteFile(kernelVersion, []byte("6.12.0-test\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	markerRoot := filepath.Join(dir, "operations")
+	rebootRequired := filepath.Join(dir, "reboot-required")
 	fx := &fixture{artifacts: artifacts, state: state, digest: digest, currentVersion: "1.16.2-2", private: priv}
-	fx.engine = &Engine{Config: config, Now: func() time.Time { return point.Add(time.Minute) }, MachineIDPath: machine, OSReleasePath: osRelease, DebianVersionPath: debianVersion, ArtifactRoot: artifacts, StateRoot: state, RequiredOwnerID: uint32(os.Getuid())}
+	fx.engine = &Engine{Config: config, Now: func() time.Time { return point.Add(time.Minute) }, MachineIDPath: machine, OSReleasePath: osRelease, DebianVersionPath: debianVersion, BootIDPath: bootID, KernelVersionPath: kernelVersion, RebootRequiredPath: rebootRequired, ArtifactRoot: artifacts, StateRoot: state, MarkerRoot: markerRoot, RequiredOwnerID: uint32(os.Getuid())}
 	fx.engine.Runner = func(name string, args ...string) ([]byte, error) {
 		call := append([]string{name}, args...)
 		fx.calls = append(fx.calls, call)
@@ -318,6 +349,9 @@ func newFixture(t *testing.T) *fixture {
 					return nil, nil
 				}
 				return nil, os.ErrInvalid
+			}
+			if len(args) > 0 && args[0] == "--install" {
+				fx.currentVersion = "1.16.6-0+deb13u1"
 			}
 			return []byte("ok"), nil
 		case "/usr/bin/dpkg-deb":

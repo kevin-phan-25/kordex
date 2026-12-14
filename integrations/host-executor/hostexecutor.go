@@ -67,14 +67,19 @@ type Request struct {
 }
 
 type Result struct {
-	OperationID       string            `json:"operationId"`
-	CampaignID        string            `json:"campaignId"`
-	PlanDigest        string            `json:"planDigest"`
-	NodeUID           string            `json:"nodeUid"`
-	FencingGeneration int64             `json:"fencingGeneration"`
-	Outcome           string            `json:"outcome"`
-	Packages          map[string]string `json:"packages,omitempty"`
-	CompletedAt       time.Time         `json:"completedAt"`
+	OperationID       string                         `json:"operationId"`
+	CampaignID        string                         `json:"campaignId"`
+	PlanDigest        string                         `json:"planDigest"`
+	NodeUID           string                         `json:"nodeUid"`
+	FencingGeneration int64                          `json:"fencingGeneration"`
+	MachineID         string                         `json:"machineId,omitempty"`
+	BootIDBefore      string                         `json:"bootIdBefore,omitempty"`
+	BootIDAfter       string                         `json:"bootIdAfter,omitempty"`
+	KernelVersion     string                         `json:"kernelVersion,omitempty"`
+	Outcome           string                         `json:"outcome"`
+	Packages          map[string]string              `json:"packages,omitempty"`
+	ActionMarker      *protocol.ActionMarkerEvidence `json:"actionMarker,omitempty"`
+	CompletedAt       time.Time                      `json:"completedAt"`
 }
 
 // Runner is injectable so tests can prove that rejected requests execute no
@@ -83,16 +88,20 @@ type Runner func(name string, args ...string) ([]byte, error)
 type ContextRunner func(context.Context, string, ...string) ([]byte, error)
 
 type Engine struct {
-	Config            Config
-	Runner            Runner
-	ContextRunner     ContextRunner
-	Now               func() time.Time
-	MachineIDPath     string
-	OSReleasePath     string
-	DebianVersionPath string
-	ArtifactRoot      string
-	StateRoot         string
-	RequiredOwnerID   uint32
+	Config             Config
+	Runner             Runner
+	ContextRunner      ContextRunner
+	Now                func() time.Time
+	MachineIDPath      string
+	OSReleasePath      string
+	DebianVersionPath  string
+	BootIDPath         string
+	KernelVersionPath  string
+	RebootRequiredPath string
+	ArtifactRoot       string
+	StateRoot          string
+	MarkerRoot         string
+	RequiredOwnerID    uint32
 }
 
 type auditEvent struct {
@@ -104,6 +113,19 @@ type auditEvent struct {
 	Action            string    `json:"action"`
 	Outcome           string    `json:"outcome"`
 	Time              time.Time `json:"time"`
+}
+
+type durableActionMarker struct {
+	Version      int                   `json:"version"`
+	OperationID  string                `json:"operationId"`
+	ActionDigest string                `json:"actionDigest"`
+	NodeUID      string                `json:"nodeUid"`
+	MachineID    string                `json:"machineId"`
+	BootID       string                `json:"bootId"`
+	Phase        string                `json:"phase"`
+	Sequence     int64                 `json:"sequence"`
+	Packages     []protocol.PackagePin `json:"packages"`
+	UpdatedAt    time.Time             `json:"updatedAt"`
 }
 
 func DecodeConfig(r io.Reader) (Config, error) {
@@ -215,7 +237,15 @@ func (e *Engine) RunContext(parent context.Context, input []byte) (Result, error
 	if err := e.verifyDebianIdentity(req.Policy.OSPointRelease); err != nil {
 		return result, err
 	}
-	result = Result{OperationID: permit.OperationID, CampaignID: permit.CampaignID, PlanDigest: planDigest, NodeUID: permit.NodeUID, FencingGeneration: permit.FencingGeneration, Outcome: "reserved", Packages: map[string]string{}}
+	bootID, err := os.ReadFile(e.bootIDPath())
+	if err != nil || !protocol.ValidUUID(strings.TrimSpace(string(bootID))) {
+		return result, errors.New("host boot identity unavailable")
+	}
+	kernel, err := os.ReadFile(e.kernelVersionPath())
+	if err != nil || strings.TrimSpace(string(kernel)) == "" {
+		return result, errors.New("host kernel identity unavailable")
+	}
+	result = Result{OperationID: permit.OperationID, CampaignID: permit.CampaignID, PlanDigest: planDigest, NodeUID: permit.NodeUID, FencingGeneration: permit.FencingGeneration, MachineID: c.MachineID, BootIDBefore: strings.TrimSpace(string(bootID)), BootIDAfter: strings.TrimSpace(string(bootID)), KernelVersion: strings.TrimSpace(string(kernel)), Outcome: "reserved", Packages: map[string]string{}}
 	if err := e.reserve(permit.OperationID, permit.CampaignID, planDigest, permit.NodeUID, permit.FencingGeneration); err != nil {
 		return result, err
 	}
@@ -270,6 +300,9 @@ func (e *Engine) RunContext(parent context.Context, input []byte) (Result, error
 	if len(paths) == 0 {
 		return e.reject(result, "empty-package-set")
 	}
+	if _, err := e.writeActionMarker(result.OperationID, planDigest, result.NodeUID, result.MachineID, result.BootIDBefore, req.Policy.Packages, e.now(), "apply-intent", 1); err != nil {
+		return e.reject(result, "action-intent-persistence-failed")
+	}
 	args := append([]string{"--install"}, paths...)
 	if _, err := e.run(ctx, "/usr/bin/dpkg", args...); err != nil {
 		outcome := "package-install-failed"
@@ -278,9 +311,34 @@ func (e *Engine) RunContext(parent context.Context, input []byte) (Result, error
 		}
 		return e.reject(result, outcome)
 	}
+	for _, pin := range req.Policy.Packages {
+		baseName := strings.SplitN(pin.Name, ":", 2)[0]
+		installed, err := e.run(ctx, "/usr/bin/dpkg-query", "--show", "--showformat=${Version}", baseName)
+		if err != nil || strings.TrimSpace(string(installed)) != pin.Version {
+			return e.reject(result, "installed-version-verification-failed")
+		}
+	}
+	bootAfter, err := os.ReadFile(e.bootIDPath())
+	if err != nil || strings.TrimSpace(string(bootAfter)) != result.BootIDBefore {
+		return e.reject(result, "unexpected-reboot-during-package-operation")
+	}
+	kernelAfter, err := os.ReadFile(e.kernelVersionPath())
+	if err != nil || strings.TrimSpace(string(kernelAfter)) != result.KernelVersion {
+		return e.reject(result, "kernel-changed-during-package-operation")
+	}
+	if _, err := os.Lstat(e.rebootRequiredPath()); err == nil {
+		return e.reject(result, "reboot-required-but-not-authorized-by-host-profile")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return e.reject(result, "reboot-requirement-unavailable")
+	}
 	result.Outcome = "packages-installed"
 	result.CompletedAt = e.now().UTC()
-	if err := e.appendAudit(auditEvent{OperationID: result.OperationID, CampaignID: result.CampaignID, PlanDigest: planDigest, NodeUID: result.NodeUID, Action: protocol.UpgradePackages, Outcome: result.Outcome, Time: result.CompletedAt}); err != nil {
+	marker, err := e.writeActionMarker(result.OperationID, planDigest, result.NodeUID, result.MachineID, result.BootIDBefore, req.Policy.Packages, result.CompletedAt, "packages-verified", 2)
+	if err != nil {
+		return e.reject(result, "action-marker-persistence-failed")
+	}
+	result.ActionMarker = marker
+	if err := e.appendAudit(auditEvent{OperationID: result.OperationID, CampaignID: result.CampaignID, PlanDigest: planDigest, NodeUID: result.NodeUID, FencingGeneration: result.FencingGeneration, Action: protocol.UpgradePackages, Outcome: result.Outcome, Time: result.CompletedAt}); err != nil {
 		return Result{}, errors.New("package operation completed but audit persistence failed; keep node fenced")
 	}
 	return result, nil
@@ -400,6 +458,127 @@ func (e *Engine) appendAudit(event auditEvent) error {
 	return f.Sync()
 }
 
+func (e *Engine) writeActionMarker(operationID, planDigest, nodeUID, hostMachineID, bootID string, packages []protocol.PackagePin, at time.Time, phase string, sequence int64) (*protocol.ActionMarkerEvidence, error) {
+	directory := e.markerRoot()
+	if err := os.MkdirAll(directory, 0700); err != nil {
+		return nil, errors.New("host action marker directory unavailable")
+	}
+	dirInfo, err := os.Lstat(directory)
+	if err != nil || !dirInfo.IsDir() || dirInfo.Mode()&os.ModeSymlink != 0 || checkInfoOwnerMode(dirInfo, e.ownerID(), 0700) != nil {
+		return nil, errors.New("host action marker directory permissions are unsafe")
+	}
+	marker := durableActionMarker{Version: 1, OperationID: operationID, ActionDigest: planDigest, NodeUID: nodeUID, MachineID: hostMachineID, BootID: bootID, Phase: phase, Sequence: sequence, Packages: packages, UpdatedAt: at.UTC()}
+	data, err := json.Marshal(marker)
+	if err != nil {
+		return nil, errors.New("host action marker encoding failed")
+	}
+	path := filepath.Join(directory, operationID+".json")
+	if phase == "apply-intent" {
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW|syscall.O_SYNC, 0600)
+		if err != nil {
+			return nil, errors.New("host action marker already exists or cannot be created")
+		}
+		if err := checkOwnerMode(f, e.ownerID(), 0600); err != nil {
+			_ = f.Close()
+			return nil, errors.New("host action marker ownership or mode is unsafe")
+		}
+		if _, err := f.Write(data); err != nil {
+			_ = f.Close()
+			return nil, errors.New("host action marker write failed; keep node fenced")
+		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return nil, errors.New("host action marker flush failed; keep node fenced")
+		}
+		if err := f.Close(); err != nil {
+			return nil, errors.New("host action marker close failed; keep node fenced")
+		}
+	} else {
+		if err := e.replaceVerifiedIntent(path, marker); err != nil {
+			return nil, err
+		}
+	}
+	dir, err := os.Open(directory)
+	if err != nil {
+		return nil, errors.New("host action marker directory flush unavailable")
+	}
+	err = dir.Sync()
+	_ = dir.Close()
+	if err != nil {
+		return nil, errors.New("host action marker directory flush failed; keep node fenced")
+	}
+	digest := sha256.Sum256(data)
+	evidence := &protocol.ActionMarkerEvidence{Version: 1, OperationID: operationID, ActionDigest: planDigest, NodeUID: nodeUID, MachineID: hostMachineID, BootID: bootID, Phase: marker.Phase, Sequence: marker.Sequence, SHA256: hex.EncodeToString(digest[:])}
+	if evidence.Validate() != nil {
+		return nil, errors.New("host action marker evidence failed validation")
+	}
+	return evidence, nil
+}
+
+func (e *Engine) replaceVerifiedIntent(path string, final durableActionMarker) error {
+	currentFile, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return errors.New("host apply-intent marker unavailable")
+	}
+	if err := checkOwnerMode(currentFile, e.ownerID(), 0600); err != nil {
+		_ = currentFile.Close()
+		return errors.New("host apply-intent marker permissions are unsafe")
+	}
+	data, readErr := io.ReadAll(io.LimitReader(currentFile, 64<<10))
+	_ = currentFile.Close()
+	var intent durableActionMarker
+	if readErr != nil || json.Unmarshal(data, &intent) != nil || intent.OperationID != final.OperationID || intent.ActionDigest != final.ActionDigest || intent.NodeUID != final.NodeUID || intent.MachineID != final.MachineID || intent.BootID != final.BootID || intent.Phase != "apply-intent" || intent.Sequence != 1 || !samePackagePins(intent.Packages, final.Packages) {
+		return errors.New("host apply-intent marker identity is invalid")
+	}
+	encoded, err := json.Marshal(final)
+	if err != nil {
+		return errors.New("host action marker encoding failed")
+	}
+	tmp := path + ".final"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW|syscall.O_SYNC, 0600)
+	if err != nil {
+		return errors.New("host final action marker staging failed")
+	}
+	if err := checkOwnerMode(f, e.ownerID(), 0600); err != nil {
+		_ = f.Close()
+		return errors.New("host final action marker staging permissions are unsafe")
+	}
+	if _, err := f.Write(encoded); err != nil {
+		_ = f.Close()
+		return errors.New("host final action marker write failed; keep node fenced")
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return errors.New("host final action marker flush failed; keep node fenced")
+	}
+	if err := f.Close(); err != nil {
+		return errors.New("host final action marker close failed; keep node fenced")
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return errors.New("host final action marker atomic replacement failed; keep node fenced")
+	}
+	return nil
+}
+
+func samePackagePins(left, right []protocol.PackagePin) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	byName := make(map[string]protocol.PackagePin, len(left))
+	for _, pin := range left {
+		if _, exists := byName[pin.Name]; exists {
+			return false
+		}
+		byName[pin.Name] = pin
+	}
+	for _, pin := range right {
+		if byName[pin.Name] != pin {
+			return false
+		}
+	}
+	return true
+}
+
 func (e *Engine) verifyArtifact(path, expected string) error {
 	dir, err := os.Lstat(e.artifactRoot())
 	if err != nil || !dir.IsDir() || dir.Mode()&os.ModeSymlink != 0 || checkInfoOwnerMode(dir, e.ownerID(), 0755) != nil {
@@ -487,6 +666,24 @@ func (e *Engine) debianVersionPath() string {
 	}
 	return "/etc/debian_version"
 }
+func (e *Engine) bootIDPath() string {
+	if e.BootIDPath != "" {
+		return e.BootIDPath
+	}
+	return "/proc/sys/kernel/random/boot_id"
+}
+func (e *Engine) kernelVersionPath() string {
+	if e.KernelVersionPath != "" {
+		return e.KernelVersionPath
+	}
+	return "/proc/sys/kernel/osrelease"
+}
+func (e *Engine) rebootRequiredPath() string {
+	if e.RebootRequiredPath != "" {
+		return e.RebootRequiredPath
+	}
+	return "/var/run/reboot-required"
+}
 func (e *Engine) artifactRoot() string {
 	if e.ArtifactRoot != "" {
 		return e.ArtifactRoot
@@ -498,6 +695,12 @@ func (e *Engine) stateRoot() string {
 		return e.StateRoot
 	}
 	return StateDir
+}
+func (e *Engine) markerRoot() string {
+	if e.MarkerRoot != "" {
+		return e.MarkerRoot
+	}
+	return "/var/lib/kordex/operations"
 }
 func (e *Engine) ownerID() uint32 { return e.RequiredOwnerID }
 func (e *Engine) now() time.Time {
