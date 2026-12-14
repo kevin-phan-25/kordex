@@ -105,6 +105,46 @@ func TestFailedJobDoesNotBecomeHistorical(t *testing.T) {
 	}
 }
 
+func TestFailedPodBecomesHistoricalOnlyWhenExactControllerHasRecovered(t *testing.T) {
+	pod := protocol.PodObservation{
+		UID: "old-evicted-pod", Namespace: "system", Name: "nfd-old", Phase: string(corev1.PodFailed),
+		Reason: "Evicted", OwnerKind: "Deployment", OwnerName: "nfd", OwnerUID: "deployment-uid",
+		Issues: []protocol.PodIssueEvidence{{Code: "Failed", Severity: "Critical", State: "Active"}, {Code: "Evicted", Severity: "Critical", State: "Active"}},
+	}
+	healthy := protocol.WorkloadControllerEvidence{Kind: "Deployment", Namespace: "system", Name: "nfd", UID: "deployment-uid", Replicas: 1, AvailableReplicas: 1, Healthy: true}
+	clonePod := func() protocol.PodObservation {
+		clone := pod
+		clone.Issues = append([]protocol.PodIssueEvidence(nil), pod.Issues...)
+		return clone
+	}
+
+	recovered := []protocol.PodObservation{clonePod()}
+	markRecoveredControllerPodIssues(recovered, []protocol.WorkloadControllerEvidence{healthy})
+	for _, issue := range recovered[0].Issues {
+		if issue.State != "Historical" {
+			t.Fatalf("failed pod issue remained active despite recovered exact controller: %+v", recovered[0])
+		}
+	}
+	if recovered[0].UID != pod.UID || recovered[0].Reason != "Evicted" {
+		t.Fatalf("historical pod evidence was discarded: %+v", recovered[0])
+	}
+
+	for name, workload := range map[string]protocol.WorkloadControllerEvidence{
+		"degraded":        {Kind: "Deployment", Namespace: "system", UID: "deployment-uid", Replicas: 1, AvailableReplicas: 0, Healthy: false},
+		"wrong UID":       {Kind: "Deployment", Namespace: "system", UID: "other-deployment", Replicas: 1, AvailableReplicas: 1, Healthy: true},
+		"wrong namespace": {Kind: "Deployment", Namespace: "other", UID: "deployment-uid", Replicas: 1, AvailableReplicas: 1, Healthy: true},
+		"wrong kind":      {Kind: "StatefulSet", Namespace: "system", UID: "deployment-uid", Replicas: 1, AvailableReplicas: 1, Healthy: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stillActive := []protocol.PodObservation{clonePod()}
+			markRecoveredControllerPodIssues(stillActive, []protocol.WorkloadControllerEvidence{workload})
+			if stillActive[0].Issues[0].State != "Active" {
+				t.Fatalf("issue was downgraded without exact healthy controller evidence: %+v", stillActive[0])
+			}
+		})
+	}
+}
+
 func TestPodObservationClassifiesCrashLoopSchedulingAndImages(t *testing.T) {
 	crashLoop := corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{UID: "uid-crash", Namespace: "apps", Name: "crash"},

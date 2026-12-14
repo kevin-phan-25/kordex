@@ -829,6 +829,7 @@ func (c Collector) collectWorkloadInventory(ctx context.Context, rawNodes []core
 			evidenceOverflow = true
 		}
 	}
+	markRecoveredControllerPodIssues(out.PodObservations, out.Workloads)
 	if evidenceOverflow {
 		markRead("boundedInventoryEvidence", errInventoryItemLimit)
 	}
@@ -1254,6 +1255,36 @@ func markCompletedJobPodIssues(pods []protocol.PodObservation) {
 		for j := range pods[i].Issues {
 			if pods[i].Issues[j].State == "Active" {
 				pods[i].Issues[j].State = "Historical"
+			}
+		}
+	}
+}
+
+// A terminal failed pod is historical when the exact current controller
+// reports its desired capacity available. Keep the pod and its issue details
+// in inventory; only move the issue out of the active-impact count.
+func markRecoveredControllerPodIssues(pods []protocol.PodObservation, workloads []protocol.WorkloadControllerEvidence) {
+	byIdentity := make(map[string]protocol.WorkloadControllerEvidence, len(workloads))
+	for _, workload := range workloads {
+		if workload.UID == "" {
+			continue
+		}
+		key := workload.Kind + "\x00" + workload.Namespace + "\x00" + workload.UID
+		byIdentity[key] = workload
+	}
+	for i := range pods {
+		pod := &pods[i]
+		if pod.Phase != string(corev1.PodFailed) || pod.OwnerUID == "" || pod.OwnerKind == "" {
+			continue
+		}
+		key := pod.OwnerKind + "\x00" + pod.Namespace + "\x00" + pod.OwnerUID
+		workload, ok := byIdentity[key]
+		if !ok || !workload.Healthy || workload.AvailableReplicas < workload.Replicas {
+			continue
+		}
+		for j := range pod.Issues {
+			if pod.Issues[j].State == "Active" {
+				pod.Issues[j].State = "Historical"
 			}
 		}
 	}
