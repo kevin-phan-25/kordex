@@ -9,6 +9,7 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -131,6 +132,14 @@ func (c Collector) collectWorkloadInventory(ctx context.Context, rawNodes []core
 		return inventoryListPage[appsv1.ReplicaSet]{Items: list.Items, Meta: list.ListMeta}, nil
 	}, workloadInventoryMaxItems, snapshotResourceVersion)
 	readTyped("replicaSets", "replicaSets", replicaSetsRV, replicaSetsErr)
+	jobs, jobsRV, jobsErr := collectInventoryPages(ctx, func(ctx context.Context, options metav1.ListOptions) (inventoryListPage[batchv1.Job], error) {
+		list, err := c.Client.BatchV1().Jobs(metav1.NamespaceAll).List(ctx, options)
+		if err != nil {
+			return inventoryListPage[batchv1.Job]{}, err
+		}
+		return inventoryListPage[batchv1.Job]{Items: list.Items, Meta: list.ListMeta}, nil
+	}, workloadInventoryMaxItems, snapshotResourceVersion)
+	readTyped("jobs", "jobs", jobsRV, jobsErr)
 	statefulSets, statefulSetsRV, statefulSetsErr := collectInventoryPages(ctx, func(ctx context.Context, options metav1.ListOptions) (inventoryListPage[appsv1.StatefulSet], error) {
 		list, err := c.Client.AppsV1().StatefulSets(metav1.NamespaceAll).List(ctx, options)
 		if err != nil {
@@ -175,19 +184,35 @@ func (c Collector) collectWorkloadInventory(ctx context.Context, rawNodes []core
 	pdbItems, pvItems, pvcItems := pdbs, pvs, pvcs
 
 	// Build RS -> Deployment map and deployment health map
-	rsToDeploy := map[string]string{}
+	rsToDeploy := map[string]podOwnerIdentity{}
 	for i := range rsItems {
 		rs := &rsItems[i]
 		owner := metav1.GetControllerOf(rs)
 		if owner != nil && owner.Kind == "Deployment" && owner.APIVersion == "apps/v1" {
-			rsToDeploy[rs.Namespace+"/"+rs.Name] = owner.Name
+			rsToDeploy[rs.Namespace+"/"+rs.Name] = podOwnerIdentity{APIVersion: owner.APIVersion, Kind: owner.Kind, Name: owner.Name, UID: string(owner.UID)}
 		}
 	}
+	jobOwners := make(map[string]podOwnerIdentity, len(jobs))
+	for i := range jobs {
+		job := &jobs[i]
+		state := "Active"
+		if jobConditionTrue(job.Status.Conditions, batchv1.JobComplete) {
+			state = "Complete"
+		} else if jobConditionTrue(job.Status.Conditions, batchv1.JobFailed) {
+			state = "Failed"
+		}
+		identity := podOwnerIdentity{APIVersion: "batch/v1", Kind: "Job", Name: job.Name, UID: string(job.UID), WorkloadState: state}
+		if owner := metav1.GetControllerOf(job); owner != nil && owner.Kind == "CronJob" && owner.APIVersion == "batch/v1" {
+			identity = podOwnerIdentity{APIVersion: owner.APIVersion, Kind: owner.Kind, Name: owner.Name, UID: string(owner.UID), WorkloadState: state}
+		}
+		jobOwners[job.Namespace+"/"+job.Name] = identity
+	}
 	var podObservationsComplete bool
-	out.PodObservations, podObservationsComplete = collectPodObservations(pods, rsToDeploy, time.Now().UTC())
+	out.PodObservations, podObservationsComplete = collectPodObservationsWithJobs(pods, rsToDeploy, jobOwners, time.Now().UTC())
 	if out.EventsComplete {
 		applyBackOffEventIssues(out.PodObservations, out.Events, time.Now().UTC())
 	}
+	markCompletedJobPodIssues(out.PodObservations)
 	out.PodObservationsComplete = podsErr == nil && podObservationsComplete
 	if !podObservationsComplete {
 		markRead("podObservationEvidence", errInventoryItemLimit)
@@ -450,13 +475,13 @@ func (c Collector) collectWorkloadInventory(ctx context.Context, rawNodes []core
 	workloadFlags := map[string]*protocol.WorkloadControllerEvidence{}
 	evidenceOverflow := false
 
-	ensureWL := func(kind, ns, name string) *protocol.WorkloadControllerEvidence {
+	ensureWL := func(kind, ns, name, uid string) *protocol.WorkloadControllerEvidence {
 		k := kind + "/" + ns + "/" + name
 		if existing, ok := workloadFlags[k]; ok {
 			return existing
 		}
 		w := &protocol.WorkloadControllerEvidence{
-			Kind: kind, Namespace: ns, Name: name,
+			Kind: kind, Namespace: ns, Name: name, UID: uid,
 			Nodes: []string{}, PDBNames: []string{}, Tolerations: []string{}, Blockers: []string{},
 		}
 		workloadFlags[k] = w
@@ -465,7 +490,7 @@ func (c Collector) collectWorkloadInventory(ctx context.Context, rawNodes []core
 
 	for i := range deployItems {
 		d := &deployItems[i]
-		w := ensureWL("Deployment", d.Namespace, d.Name)
+		w := ensureWL("Deployment", d.Namespace, d.Name, string(d.UID))
 		desired := int32(1)
 		if d.Spec.Replicas != nil {
 			desired = *d.Spec.Replicas
@@ -481,7 +506,7 @@ func (c Collector) collectWorkloadInventory(ctx context.Context, rawNodes []core
 	}
 	for i := range stsItems {
 		s := &stsItems[i]
-		w := ensureWL("StatefulSet", s.Namespace, s.Name)
+		w := ensureWL("StatefulSet", s.Namespace, s.Name, string(s.UID))
 		desired := int32(1)
 		if s.Spec.Replicas != nil {
 			desired = *s.Spec.Replicas
@@ -498,7 +523,7 @@ func (c Collector) collectWorkloadInventory(ctx context.Context, rawNodes []core
 	}
 	for i := range dsItems {
 		ds := &dsItems[i]
-		w := ensureWL("DaemonSet", ds.Namespace, ds.Name)
+		w := ensureWL("DaemonSet", ds.Namespace, ds.Name, string(ds.UID))
 		w.Replicas = ds.Status.DesiredNumberScheduled
 		w.ReadyReplicas = ds.Status.NumberReady
 		w.AvailableReplicas = ds.Status.NumberAvailable
@@ -606,7 +631,7 @@ func (c Collector) collectWorkloadInventory(ctx context.Context, rawNodes []core
 				continue
 			}
 			nodeEv.PodCount++
-			ownerKind, ownerName := resolvePodOwner(pod, rsToDeploy)
+			ownerKind, ownerName, _, _ := resolvePodOwner(pod, rsToDeploy)
 			wlKey := ""
 			if ownerKind == "Deployment" || ownerKind == "StatefulSet" || ownerKind == "DaemonSet" {
 				wlKey = ownerKind + "/" + pod.Namespace + "/" + ownerName
@@ -1183,18 +1208,64 @@ func agentPodSatisfiesAntiAffinity(pod *corev1.Pod, peer *corev1.Node, allPods [
 	return true, true
 }
 
-func resolvePodOwner(pod *corev1.Pod, rsToDeploy map[string]string) (string, string) {
+type podOwnerIdentity struct {
+	APIVersion    string
+	Kind          string
+	Name          string
+	UID           string
+	WorkloadState string
+}
+
+func resolvePodOwner(pod *corev1.Pod, rsToDeploy map[string]podOwnerIdentity) (string, string, string, []protocol.PodOwnerReference) {
+	kind, name, uid, chain, _ := resolvePodOwnerWithJobs(pod, rsToDeploy, nil)
+	return kind, name, uid, chain
+}
+
+func resolvePodOwnerWithJobs(pod *corev1.Pod, rsToDeploy, jobOwners map[string]podOwnerIdentity) (string, string, string, []protocol.PodOwnerReference, string) {
 	owner := metav1.GetControllerOf(pod)
 	if owner == nil {
-		return "Standalone", pod.Name
+		return "Standalone", pod.Name, string(pod.UID), []protocol.PodOwnerReference{{APIVersion: "v1", Kind: "Pod", Name: pod.Name, UID: string(pod.UID)}}, ""
 	}
+	direct := protocol.PodOwnerReference{APIVersion: owner.APIVersion, Kind: owner.Kind, Name: owner.Name, UID: string(owner.UID)}
+	chain := []protocol.PodOwnerReference{direct}
 	if owner.Kind == "ReplicaSet" && owner.APIVersion == "apps/v1" {
-		if dep, ok := rsToDeploy[pod.Namespace+"/"+owner.Name]; ok {
-			return "Deployment", dep
+		if dep, ok := rsToDeploy[pod.Namespace+"/"+owner.Name]; ok && dep.UID != "" {
+			chain = append(chain, protocol.PodOwnerReference{APIVersion: dep.APIVersion, Kind: dep.Kind, Name: dep.Name, UID: dep.UID})
+			return dep.Kind, dep.Name, dep.UID, chain, ""
 		}
-		return "ReplicaSet", owner.Name
+		return "ReplicaSet", owner.Name, string(owner.UID), chain, ""
 	}
-	return owner.Kind, owner.Name
+	if owner.Kind == "Job" && owner.APIVersion == "batch/v1" {
+		if parent, ok := jobOwners[pod.Namespace+"/"+owner.Name]; ok {
+			if parent.Kind == "CronJob" {
+				chain = append(chain, protocol.PodOwnerReference{APIVersion: parent.APIVersion, Kind: parent.Kind, Name: parent.Name, UID: parent.UID})
+			}
+			return parent.Kind, parent.Name, parent.UID, chain, parent.WorkloadState
+		}
+	}
+	return owner.Kind, owner.Name, string(owner.UID), chain, ""
+}
+
+func markCompletedJobPodIssues(pods []protocol.PodObservation) {
+	for i := range pods {
+		if pods[i].OwnerWorkloadState != "Complete" || pods[i].Phase != string(corev1.PodFailed) {
+			continue
+		}
+		for j := range pods[i].Issues {
+			if pods[i].Issues[j].State == "Active" {
+				pods[i].Issues[j].State = "Historical"
+			}
+		}
+	}
+}
+
+func jobConditionTrue(conditions []batchv1.JobCondition, conditionType batchv1.JobConditionType) bool {
+	for _, condition := range conditions {
+		if condition.Type == conditionType && condition.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
 }
 
 func applyPodSpecSummary(w *protocol.WorkloadControllerEvidence, spec *corev1.PodSpec, ns string, pvcLocalMap map[string]bool) {

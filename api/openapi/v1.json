@@ -16135,6 +16135,10 @@
               "type": "string"
             },
             "nullable": true
+          },
+          "uid": {
+            "type": "string",
+            "maxLength": 128
           }
         },
         "additionalProperties": false,
@@ -16631,6 +16635,30 @@
               "$ref": "#/components/schemas/PodIssueEvidence"
             },
             "maxItems": 16
+          },
+          "ownerUid": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "ownerChain": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PodOwnerReference"
+            },
+            "maxItems": 4
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "ownerWorkloadState": {
+            "type": "string",
+            "enum": [
+              "Active",
+              "Complete",
+              "Failed",
+              "Unknown"
+            ]
           }
         },
         "additionalProperties": false,
@@ -17027,6 +17055,9 @@
           },
           "connected": {
             "type": "boolean"
+          },
+          "workloadController": {
+            "$ref": "#/components/schemas/WorkloadControllerEvidence"
           }
         },
         "additionalProperties": false,
@@ -17089,6 +17120,18 @@
           "incompleteClusters": {
             "type": "integer",
             "minimum": 0
+          },
+          "affectedPods": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "affectedWorkloads": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "workloadIdentityIncompletePods": {
+            "type": "integer",
+            "minimum": 0
           }
         },
         "additionalProperties": false,
@@ -17101,7 +17144,10 @@
           "warningIssues",
           "unknownPods",
           "staleClusters",
-          "incompleteClusters"
+          "incompleteClusters",
+          "affectedPods",
+          "affectedWorkloads",
+          "workloadIdentityIncompletePods"
         ]
       },
       "FleetWorkloadPage": {
@@ -18632,6 +18678,34 @@
           "requestId"
         ],
         "additionalProperties": false
+      },
+      "PodOwnerReference": {
+        "type": "object",
+        "properties": {
+          "apiVersion": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "kind": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 253
+          },
+          "uid": {
+            "type": "string",
+            "maxLength": 128
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "apiVersion",
+          "kind",
+          "name",
+          "uid"
+        ]
       }
     }
   }

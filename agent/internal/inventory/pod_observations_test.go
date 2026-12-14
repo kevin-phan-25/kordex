@@ -44,6 +44,67 @@ func TestPodObservationCapturesContainerStateAndHistoricalOOM(t *testing.T) {
 	}
 }
 
+func TestPodObservationPreservesControllerChainAndWorkloadUID(t *testing.T) {
+	controller := true
+	pod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			UID: "pod-uid", Namespace: "system", Name: "master-old-abc",
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "master-old", UID: "rs-uid", Controller: &controller}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodFailed, Reason: "Evicted"},
+	}
+	owners := map[string]podOwnerIdentity{"system/master-old": {APIVersion: "apps/v1", Kind: "Deployment", Name: "master", UID: "deployment-uid"}}
+	got, complete := observePod(&pod, owners, time.Now().UTC())
+	if !complete {
+		t.Fatal("owner evidence unexpectedly incomplete")
+	}
+	if got.OwnerKind != "Deployment" || got.OwnerName != "master" || got.OwnerUID != "deployment-uid" || got.Reason != "Evicted" {
+		t.Fatalf("canonical workload identity or failure reason missing: %+v", got)
+	}
+	if len(got.OwnerChain) != 2 || got.OwnerChain[0].Kind != "ReplicaSet" || got.OwnerChain[0].UID != "rs-uid" || got.OwnerChain[1].Kind != "Deployment" || got.OwnerChain[1].UID != "deployment-uid" {
+		t.Fatalf("controller ownership chain was not preserved: %+v", got.OwnerChain)
+	}
+}
+
+func TestCompletedCronJobFailureIsRetainedAsHistoricalEvidence(t *testing.T) {
+	controller := true
+	pod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "failed-pod", Namespace: "batch", Name: "backup-123", OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: "backup-123", UID: "job-uid", Controller: &controller}}},
+		Status:     corev1.PodStatus{Phase: corev1.PodFailed, Reason: "Evicted"},
+	}
+	jobs := map[string]podOwnerIdentity{"batch/backup-123": {APIVersion: "batch/v1", Kind: "CronJob", Name: "backup", UID: "cronjob-uid", WorkloadState: "Complete"}}
+	got, complete := observePodWithJobs(&pod, nil, jobs, time.Now().UTC())
+	if !complete {
+		t.Fatal("owner evidence unexpectedly incomplete")
+	}
+	if got.OwnerKind != "CronJob" || got.OwnerName != "backup" || got.OwnerUID != "cronjob-uid" || got.OwnerWorkloadState != "Complete" || got.Reason != "Evicted" {
+		t.Fatalf("completed job owner evidence missing: %+v", got)
+	}
+	if len(got.OwnerChain) != 2 || got.OwnerChain[0].Kind != "Job" || got.OwnerChain[0].UID != "job-uid" || got.OwnerChain[1].Kind != "CronJob" || got.OwnerChain[1].UID != "cronjob-uid" {
+		t.Fatalf("Job to CronJob chain was not preserved: %+v", got.OwnerChain)
+	}
+	if !hasPodIssue(got.Issues, "Failed", "Active") {
+		t.Fatalf("failed pod evidence missing before Job status reconciliation: %+v", got.Issues)
+	}
+	observations := []protocol.PodObservation{got}
+	markCompletedJobPodIssues(observations)
+	got = observations[0]
+	if !hasPodIssue(got.Issues, "Failed", "Historical") {
+		t.Fatalf("completed Job pod failure was not retained as historical: %+v", got.Issues)
+	}
+}
+
+func TestFailedJobDoesNotBecomeHistorical(t *testing.T) {
+	controller := true
+	pod := corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "failed-pod", Namespace: "batch", Name: "job-123", OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: "job-123", UID: "job-uid", Controller: &controller}}}, Status: corev1.PodStatus{Phase: corev1.PodFailed}}
+	jobs := map[string]podOwnerIdentity{"batch/job-123": {APIVersion: "batch/v1", Kind: "Job", Name: "job-123", UID: "job-uid", WorkloadState: "Failed"}}
+	got, _ := observePodWithJobs(&pod, nil, jobs, time.Now().UTC())
+	markCompletedJobPodIssues([]protocol.PodObservation{got})
+	if !hasPodIssue(got.Issues, "Failed", "Active") {
+		t.Fatalf("failed Job evidence was incorrectly downgraded: %+v", got.Issues)
+	}
+}
+
 func TestPodObservationClassifiesCrashLoopSchedulingAndImages(t *testing.T) {
 	crashLoop := corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{UID: "uid-crash", Namespace: "apps", Name: "crash"},
