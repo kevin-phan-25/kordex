@@ -135,6 +135,8 @@ class TestKordexDoctor(unittest.TestCase):
             responses = [
                 subprocess.CompletedProcess([], 0, stdout="mylab-uid", stderr=""),
                 subprocess.CompletedProcess([], 0, stdout="pod/agent-123\n", stderr=""),
+                subprocess.CompletedProcess([], 0, stdout=json.dumps({"items": [{"metadata": {"name": "main-w1"}}]}), stderr=""),
+                subprocess.CompletedProcess([], 0, stdout="main-w1 500m 10% 1Gi 20%\n", stderr=""),
             ]
             with patch.object(doctor.shutil, "which", return_value="/usr/bin/kubectl"), patch.object(
                 doctor.subprocess, "run", side_effect=responses
@@ -144,10 +146,57 @@ class TestKordexDoctor(unittest.TestCase):
                 )
             self.assertEqual(findings[0].check_id, "cluster.api")
             self.assertEqual(findings[0].status, "PASS")
-            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_count, 4)
             self.assertEqual(run.call_args_list[1].args[0][:5], [
                 "kubectl", "--kubeconfig", str(kubeconfig), "--context", "main"
             ])
+            self.assertEqual(run.call_args_list[2].args[0][-3:], ["nodes", "-o", "json"])
+            self.assertEqual(run.call_args_list[3].args[0][-3:], ["top", "nodes", "--no-headers"])
+
+    def test_metrics_coverage_reports_missing_node_without_failing_cluster_connectivity(self) -> None:
+        responses = [
+            subprocess.CompletedProcess(
+                [], 0,
+                stdout=json.dumps({"items": [{"metadata": {"name": "main-w1"}}, {"metadata": {"name": "main-w3"}}]}),
+                stderr="",
+            ),
+            subprocess.CompletedProcess([], 0, stdout="main-w1 500m 10% 1Gi 20%\n", stderr=""),
+        ]
+        with patch.object(doctor.subprocess, "run", side_effect=responses):
+            findings = doctor.check_cluster_metrics_coverage(["kubectl", "--context", "main"])
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].check_id, "cluster.metrics.coverage")
+        self.assertEqual(findings[0].status, "WARN")
+        self.assertIn("1 of 2", findings[0].summary)
+        self.assertIn("main-w3", findings[0].detail)
+        self.assertIn("keep TLS verification enabled", findings[0].remediation)
+
+    def test_metrics_api_unavailable_is_not_reported_as_cluster_disconnection(self) -> None:
+        responses = [
+            subprocess.CompletedProcess([], 0, stdout=json.dumps({"items": [{"metadata": {"name": "main-w1"}}]}), stderr=""),
+            subprocess.CompletedProcess([], 1, stdout="", stderr="metrics.k8s.io unavailable"),
+        ]
+        with patch.object(doctor.subprocess, "run", side_effect=responses):
+            findings = doctor.check_cluster_metrics_coverage(["kubectl", "--context", "main"])
+        self.assertEqual(findings[0].check_id, "cluster.metrics.api")
+        self.assertEqual(findings[0].status, "WARN")
+        self.assertIn("does not by itself indicate cluster disconnection", findings[0].summary)
+
+    def test_metrics_timeouts_are_actionable_and_do_not_raise(self) -> None:
+        node_timeout = subprocess.TimeoutExpired(cmd="kubectl", timeout=15)
+        with patch.object(doctor.subprocess, "run", side_effect=node_timeout):
+            nodes = doctor.check_cluster_metrics_coverage(["kubectl", "--context", "main"])
+        self.assertEqual(nodes[0].status, "INCOMPLETE")
+        self.assertIn("Timed out", nodes[0].summary)
+
+        responses = [
+            subprocess.CompletedProcess([], 0, stdout=json.dumps({"items": [{"metadata": {"name": "main-w1"}}]}), stderr=""),
+            subprocess.TimeoutExpired(cmd="kubectl", timeout=20),
+        ]
+        with patch.object(doctor.subprocess, "run", side_effect=responses):
+            metrics = doctor.check_cluster_metrics_coverage(["kubectl", "--context", "main"])
+        self.assertEqual(metrics[0].check_id, "cluster.metrics.api")
+        self.assertEqual(metrics[0].status, "WARN")
 
     def test_missing_certificate_fails_closed(self) -> None:
         rc, out = _run(["--offline", "--security", "--cert", "/nonexistent/missing.crt", "--output", "json"])

@@ -32,3 +32,8 @@
 - **Credential-safe:** uses allowlisted metadata inspection and redacts sensitive
   patterns before printing or writing support bundles.
 - **Disconnected-ready:** `--offline` guarantees zero external network calls.
+- **Metrics coverage:** `--cluster` compares the selected cluster's node list
+  with `kubectl top nodes`. Missing metrics are reported as a warning separate
+  from Kubernetes API or Agent connectivity. The remediation points to
+  metrics-server, kubelet TCP 10250 reachability, certificate trust, and the
+  node firewall/CNI path; Doctor never disables TLS verification.
