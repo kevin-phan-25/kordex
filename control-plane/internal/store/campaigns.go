@@ -828,20 +828,30 @@ func snapshotTargets(ctx context.Context, tx pgx.Tx, org string, spec campaign.S
 		return nil, "", err
 	}
 	if len(assessment.targets) == 0 {
-		return nil, "", ErrInvalid
+		return nil, "", newCampaignRejection(campaignStartRejectionCause(assessment.nodes), assessment.nodes, true)
 	}
 	for _, node := range assessment.nodes {
 		if !node.Blocking {
 			continue
 		}
-		switch node.Reason {
-		case "PolicyBindingMissing", "PolicySuspended":
-			return nil, "", ErrInvalid
-		default:
-			return nil, "", ErrStale
-		}
+		return nil, "", newCampaignRejection(campaignStartRejectionCause([]CampaignPreviewNode{node}), assessment.nodes, false)
 	}
 	return assessment.targets, assessment.digest, nil
+}
+
+func campaignStartRejectionCause(nodes []CampaignPreviewNode) error {
+	for _, node := range nodes {
+		if !node.Blocking {
+			continue
+		}
+		switch node.Reason {
+		case "PolicyBindingMissing", "PolicySuspended":
+			return ErrInvalid
+		default:
+			return ErrStale
+		}
+	}
+	return ErrInvalid
 }
 
 // PreviewCampaign resolves the same immutable candidate plan that campaign
@@ -890,6 +900,17 @@ func nilIfEmpty(values []string) []string {
 	return values
 }
 func (s *Store) StartCampaign(ctx context.Context, org, id string, revision int64, actor, request string) (Campaign, error) {
+	c, err := s.startCampaign(ctx, org, id, revision, actor, request)
+	var rejection *CampaignRejection
+	if errors.As(err, &rejection) {
+		// The start transaction is already rolled back; record the refusal
+		// separately so a rejected request is never mistaken for a started one.
+		s.auditRejectedStart(ctx, org, id, actor, request, rejection)
+	}
+	return c, err
+}
+
+func (s *Store) startCampaign(ctx context.Context, org, id string, revision int64, actor, request string) (Campaign, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return Campaign{}, err
@@ -907,6 +928,15 @@ func (s *Store) StartCampaign(ctx context.Context, org, id string, revision int6
 	}
 	targets, digest, err := snapshotTargets(ctx, tx, org, c.Spec)
 	if err != nil {
+		var rejection *CampaignRejection
+		if errors.As(err, &rejection) {
+			// Preserve the exact campaign version evaluated under the start
+			// transaction. The rejection audit is written after rollback and must
+			// not describe a newer draft changed by a concurrent request.
+			rejection.action = string(c.Spec.Action)
+			rejection.phase = c.Phase
+			rejection.revision = c.Revision
+		}
 		return c, err
 	}
 	rows := make([][]any, 0, len(targets))
