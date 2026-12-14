@@ -67,13 +67,14 @@ type Request struct {
 }
 
 type Result struct {
-	OperationID string            `json:"operationId"`
-	CampaignID  string            `json:"campaignId"`
-	PlanDigest  string            `json:"planDigest"`
-	NodeUID     string            `json:"nodeUid"`
-	Outcome     string            `json:"outcome"`
-	Packages    map[string]string `json:"packages,omitempty"`
-	CompletedAt time.Time         `json:"completedAt"`
+	OperationID       string            `json:"operationId"`
+	CampaignID        string            `json:"campaignId"`
+	PlanDigest        string            `json:"planDigest"`
+	NodeUID           string            `json:"nodeUid"`
+	FencingGeneration int64             `json:"fencingGeneration"`
+	Outcome           string            `json:"outcome"`
+	Packages          map[string]string `json:"packages,omitempty"`
+	CompletedAt       time.Time         `json:"completedAt"`
 }
 
 // Runner is injectable so tests can prove that rejected requests execute no
@@ -95,13 +96,14 @@ type Engine struct {
 }
 
 type auditEvent struct {
-	OperationID string    `json:"operationId"`
-	CampaignID  string    `json:"campaignId"`
-	PlanDigest  string    `json:"planDigest"`
-	NodeUID     string    `json:"nodeUid"`
-	Action      string    `json:"action"`
-	Outcome     string    `json:"outcome"`
-	Time        time.Time `json:"time"`
+	OperationID       string    `json:"operationId"`
+	CampaignID        string    `json:"campaignId"`
+	PlanDigest        string    `json:"planDigest"`
+	NodeUID           string    `json:"nodeUid"`
+	FencingGeneration int64     `json:"fencingGeneration,omitempty"`
+	Action            string    `json:"action"`
+	Outcome           string    `json:"outcome"`
+	Time              time.Time `json:"time"`
 }
 
 func DecodeConfig(r io.Reader) (Config, error) {
@@ -213,10 +215,10 @@ func (e *Engine) RunContext(parent context.Context, input []byte) (Result, error
 	if err := e.verifyDebianIdentity(req.Policy.OSPointRelease); err != nil {
 		return result, err
 	}
-	if err := e.reserve(permit.OperationID, permit.CampaignID, planDigest, permit.NodeUID); err != nil {
+	result = Result{OperationID: permit.OperationID, CampaignID: permit.CampaignID, PlanDigest: planDigest, NodeUID: permit.NodeUID, FencingGeneration: permit.FencingGeneration, Outcome: "reserved", Packages: map[string]string{}}
+	if err := e.reserve(permit.OperationID, permit.CampaignID, planDigest, permit.NodeUID, permit.FencingGeneration); err != nil {
 		return result, err
 	}
-	result = Result{OperationID: permit.OperationID, CampaignID: permit.CampaignID, PlanDigest: planDigest, NodeUID: permit.NodeUID, Outcome: "reserved", Packages: map[string]string{}}
 	allowed := make(map[string]bool, len(c.AllowedDebianPackageNames))
 	for _, name := range c.AllowedDebianPackageNames {
 		allowed[name] = true
@@ -306,7 +308,7 @@ func (e *Engine) publicKeys() (map[string]ed25519.PublicKey, error) {
 	return keys, nil
 }
 
-func (e *Engine) reserve(id, campaignID, digest, nodeUID string) error {
+func (e *Engine) reserve(id, campaignID, digest, nodeUID string, fencingGeneration int64) error {
 	if err := e.ensureStateDir(); err != nil {
 		return err
 	}
@@ -332,10 +334,14 @@ func (e *Engine) reserve(id, campaignID, digest, nodeUID string) error {
 	}
 	scanner := bufio.NewScanner(io.LimitReader(f, 4<<20))
 	scanner.Buffer(make([]byte, 1024), 16<<10)
+	highestFencingGeneration := e.Config.MinimumFencingGeneration
 	for scanner.Scan() {
 		var event auditEvent
 		if json.Unmarshal(scanner.Bytes(), &event) != nil || event.OperationID == "" {
 			return errors.New("host replay journal is corrupt; execution refused")
+		}
+		if event.FencingGeneration > highestFencingGeneration {
+			highestFencingGeneration = event.FencingGeneration
 		}
 		if event.OperationID == id {
 			return errors.New("maintenance operation was already consumed")
@@ -344,7 +350,17 @@ func (e *Engine) reserve(id, campaignID, digest, nodeUID string) error {
 	if scanner.Err() != nil {
 		return errors.New("host replay journal is unreadable")
 	}
-	event, _ := json.Marshal(auditEvent{OperationID: id, CampaignID: campaignID, PlanDigest: digest, NodeUID: nodeUID, Action: protocol.UpgradePackages, Outcome: "accepted-intent", Time: e.now().UTC()})
+	if fencingGeneration < highestFencingGeneration {
+		event, _ := json.Marshal(auditEvent{OperationID: id, CampaignID: campaignID, PlanDigest: digest, NodeUID: nodeUID, FencingGeneration: fencingGeneration, Action: protocol.UpgradePackages, Outcome: "stale-fencing-rejected", Time: e.now().UTC()})
+		if _, err := f.Seek(0, io.SeekEnd); err != nil {
+			return errors.New("stale fencing decision could not be audited")
+		}
+		if _, err := f.Write(append(event, '\n')); err != nil || f.Sync() != nil {
+			return errors.New("stale fencing decision could not be audited")
+		}
+		return errors.New("maintenance authorization fencing generation is stale")
+	}
+	event, _ := json.Marshal(auditEvent{OperationID: id, CampaignID: campaignID, PlanDigest: digest, NodeUID: nodeUID, FencingGeneration: fencingGeneration, Action: protocol.UpgradePackages, Outcome: "accepted-intent", Time: e.now().UTC()})
 	if _, err := f.Seek(0, io.SeekEnd); err != nil {
 		return errors.New("host replay journal append unavailable")
 	}
@@ -412,7 +428,7 @@ func (e *Engine) verifyArtifact(path, expected string) error {
 }
 
 func (e *Engine) reject(result Result, outcome string) (Result, error) {
-	if err := e.appendAudit(auditEvent{OperationID: result.OperationID, CampaignID: result.CampaignID, PlanDigest: result.PlanDigest, NodeUID: result.NodeUID, Action: protocol.UpgradePackages, Outcome: outcome, Time: e.now().UTC()}); err != nil {
+	if err := e.appendAudit(auditEvent{OperationID: result.OperationID, CampaignID: result.CampaignID, PlanDigest: result.PlanDigest, NodeUID: result.NodeUID, FencingGeneration: result.FencingGeneration, Action: protocol.UpgradePackages, Outcome: outcome, Time: e.now().UTC()}); err != nil {
 		return result, errors.New("operation rejected and rejection could not be audited; keep node fenced")
 	}
 	return result, fmt.Errorf("host operation rejected: %s", outcome)

@@ -2231,10 +2231,12 @@ execution evidence; no production or GCP image was rebuilt or deployed.
 Restricted helper cancellation increment — 2026-12-14 (partial UPG-04/UPG-09):
 the Debian helper now applies the signed policy execution timeout to package
 queries and mutation, handles termination by signaling the package-manager
-process group, records an interrupted install, and consumes the operation ID
-so an interrupted request cannot be retried. A focused test cancels during the
-package-install boundary and verifies durable interruption audit plus replay
-rejection. A source-built helper was exercised through the exact no-argument
+process group, persists the highest accepted fencing generation in its
+root-owned journal across process restart, records stale-fencing decisions,
+records interrupted installs, and consumes operation IDs so rejected or
+interrupted requests cannot be replayed. Focused tests verify fencing survives
+an Engine restart and cancellation during the package-install boundary is
+durably audited with replay rejection. A source-built helper was exercised through the exact no-argument
 sudo rule in an isolated Debian 13 container with networking disabled: the
 verified package moved from `1.16.2-2` to `1.16.6-0+deb13u1`; direct shell,
 direct `dpkg`, helper arguments, and replay were rejected. This used a

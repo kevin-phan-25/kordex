@@ -159,6 +159,41 @@ func TestHostExecutorConsumesOperationBeforeMutationAndRejectsReplay(t *testing.
 	}
 }
 
+func TestHostExecutorFencingFloorSurvivesEngineRestart(t *testing.T) {
+	fx := newFixture(t)
+	const newerOperation = "55555555-5555-4555-8555-555555555555"
+	const campaign = "66666666-6666-4666-8666-666666666666"
+	digest, err := fx.request.Policy.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.engine.reserve(newerOperation, campaign, digest, testUID, 9); err != nil {
+		t.Fatal(err)
+	}
+	// A new Engine instance simulates process restart while preserving the
+	// root-only host journal and the provisioned identity configuration.
+	restarted := &Engine{
+		Config: fx.engine.Config, Runner: fx.engine.Runner,
+		MachineIDPath: fx.engine.MachineIDPath, OSReleasePath: fx.engine.OSReleasePath,
+		DebianVersionPath: fx.engine.DebianVersionPath, ArtifactRoot: fx.engine.ArtifactRoot,
+		StateRoot: fx.engine.StateRoot, RequiredOwnerID: fx.engine.RequiredOwnerID, Now: fx.engine.Now,
+	}
+	encoded, err := json.Marshal(fx.request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restarted.Run(encoded); err == nil || !strings.Contains(err.Error(), "fencing generation is stale") {
+		t.Fatalf("lower fencing generation accepted after helper restart: %v", err)
+	}
+	if len(fx.calls) != 0 {
+		t.Fatalf("stale fencing authorization reached package commands: %#v", fx.calls)
+	}
+	data, err := os.ReadFile(filepath.Join(fx.state, "operations.jsonl"))
+	if err != nil || !strings.Contains(string(data), `"outcome":"stale-fencing-rejected"`) {
+		t.Fatal("stale fencing decision was not durably audited")
+	}
+}
+
 func TestHostExecutorCancellationConsumesOperationAndRejectsReplay(t *testing.T) {
 	fx := newFixture(t)
 	encoded, err := json.Marshal(fx.request)
