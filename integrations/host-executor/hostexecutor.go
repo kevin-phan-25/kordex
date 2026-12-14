@@ -11,6 +11,7 @@ package hostexecutor
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -21,6 +22,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -77,10 +79,12 @@ type Result struct {
 // Runner is injectable so tests can prove that rejected requests execute no
 // privileged command. The production CLI supplies exec.CommandContext.
 type Runner func(name string, args ...string) ([]byte, error)
+type ContextRunner func(context.Context, string, ...string) ([]byte, error)
 
 type Engine struct {
 	Config            Config
 	Runner            Runner
+	ContextRunner     ContextRunner
 	Now               func() time.Time
 	MachineIDPath     string
 	OSReleasePath     string
@@ -146,9 +150,22 @@ func (c Config) Validate() error {
 // dpkg-deb and dpkg command forms. Failed or interrupted operation IDs remain
 // consumed; recovery is inspection/replacement, never blind replay.
 func (e *Engine) Run(input []byte) (Result, error) {
+	return e.RunContext(context.Background(), input)
+}
+
+// RunContext executes only within the signed policy timeout and caller
+// cancellation boundary. A cancelled package-manager subprocess consumes the
+// operation ID and leaves recovery to Kordex; the helper never retries it.
+func (e *Engine) RunContext(parent context.Context, input []byte) (Result, error) {
 	var result Result
-	if e.Runner == nil {
+	if e.Runner == nil && e.ContextRunner == nil {
 		return result, errors.New("host executor command runner unavailable")
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	if err := parent.Err(); err != nil {
+		return result, errors.New("host executor request cancelled before validation")
 	}
 	if len(input) == 0 || len(input) > MaxRequestBytes {
 		return result, errors.New("invalid host executor request size")
@@ -183,6 +200,8 @@ func (e *Engine) Run(input []byte) (Result, error) {
 		req.Policy.OSMajor != "13" || req.Policy.SchemaVersion != 2 || req.Policy.ArtifactMode != "OfflineArtifacts" {
 		return result, errors.New("host profile accepts only digest-pinned offline Debian 13 packages")
 	}
+	ctx, cancel := context.WithTimeout(parent, req.Policy.ExecutionTimeout)
+	defer cancel()
 	planDigest, err := req.Policy.Digest()
 	if err != nil || planDigest != permit.PlanDigest {
 		return result, errors.New("package policy differs from signed authorization")
@@ -212,25 +231,25 @@ func (e *Engine) Run(input []byte) (Result, error) {
 		if err := e.verifyArtifact(path, pin.ArtifactSHA256); err != nil {
 			return e.reject(result, "artifact-invalid")
 		}
-		installed, err := e.Runner("/usr/bin/dpkg-query", "--show", "--showformat=${Version}", baseName)
+		installed, err := e.run(ctx, "/usr/bin/dpkg-query", "--show", "--showformat=${Version}", baseName)
 		if err != nil || strings.TrimSpace(string(installed)) == "" {
 			return e.reject(result, "installed-version-unavailable")
 		}
 		// Only a strict forward upgrade is accepted by this profile. This is
 		// defense in depth; the campaign policy continues to enforce the same
 		// invariant before the request reaches the host.
-		if _, err := e.Runner("/usr/bin/dpkg", "--compare-versions", strings.TrimSpace(string(installed)), "lt", pin.Version); err != nil {
+		if _, err := e.run(ctx, "/usr/bin/dpkg", "--compare-versions", strings.TrimSpace(string(installed)), "lt", pin.Version); err != nil {
 			return e.reject(result, "downgrade-or-noop-rejected")
 		}
-		packageValue, err := e.Runner("/usr/bin/dpkg-deb", "--field", path, "Package")
+		packageValue, err := e.run(ctx, "/usr/bin/dpkg-deb", "--field", path, "Package")
 		if err != nil {
 			return e.reject(result, "artifact-invalid")
 		}
-		versionValue, err := e.Runner("/usr/bin/dpkg-deb", "--field", path, "Version")
+		versionValue, err := e.run(ctx, "/usr/bin/dpkg-deb", "--field", path, "Version")
 		if err != nil {
 			return e.reject(result, "artifact-invalid")
 		}
-		architectureValue, err := e.Runner("/usr/bin/dpkg-deb", "--field", path, "Architecture")
+		architectureValue, err := e.run(ctx, "/usr/bin/dpkg-deb", "--field", path, "Architecture")
 		if err != nil {
 			return e.reject(result, "artifact-invalid")
 		}
@@ -250,8 +269,12 @@ func (e *Engine) Run(input []byte) (Result, error) {
 		return e.reject(result, "empty-package-set")
 	}
 	args := append([]string{"--install"}, paths...)
-	if _, err := e.Runner("/usr/bin/dpkg", args...); err != nil {
-		return e.reject(result, "package-install-failed")
+	if _, err := e.run(ctx, "/usr/bin/dpkg", args...); err != nil {
+		outcome := "package-install-failed"
+		if ctx.Err() != nil {
+			outcome = "package-install-interrupted"
+		}
+		return e.reject(result, outcome)
 	}
 	result.Outcome = "packages-installed"
 	result.CompletedAt = e.now().UTC()
@@ -259,6 +282,16 @@ func (e *Engine) Run(input []byte) (Result, error) {
 		return Result{}, errors.New("package operation completed but audit persistence failed; keep node fenced")
 	}
 	return result, nil
+}
+
+func (e *Engine) run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if e.ContextRunner != nil {
+		return e.ContextRunner(ctx, name, args...)
+	}
+	return e.Runner(name, args...)
 }
 
 func (e *Engine) publicKeys() (map[string]ed25519.PublicKey, error) {
@@ -506,12 +539,38 @@ func RunCLI(args []string, configPath string, stdin io.Reader, stdout, stderr io
 		fmt.Fprintln(stderr, "host executor request invalid")
 		return 2
 	}
-	engine := Engine{Config: cfg, Runner: func(name string, args ...string) ([]byte, error) {
-		cmd := exec.Command(name, args...)
+	engine := Engine{Config: cfg, ContextRunner: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		cmd := exec.CommandContext(ctx, name, args...)
 		cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C"}
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.WaitDelay = 6 * time.Second
+		cmd.Cancel = func() error {
+			if cmd.Process == nil {
+				return nil
+			}
+			pid := cmd.Process.Pid
+			err := syscall.Kill(-pid, syscall.SIGTERM)
+			if err != nil && !errors.Is(err, syscall.ESRCH) {
+				return err
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if err := syscall.Kill(-pid, 0); errors.Is(err, syscall.ESRCH) {
+					return nil
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			if err := syscall.Kill(-pid, syscall.SIGKILL); errors.Is(err, syscall.ESRCH) {
+				return nil
+			} else {
+				return err
+			}
+		}
 		return cmd.CombinedOutput()
 	}}
-	result, err := engine.Run(input)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	result, err := engine.RunContext(ctx, input)
 	if err != nil {
 		fmt.Fprintln(stderr, "host operation rejected: "+err.Error())
 		return 1

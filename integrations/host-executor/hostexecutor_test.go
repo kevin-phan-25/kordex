@@ -1,6 +1,7 @@
 package hostexecutor
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -155,6 +156,42 @@ func TestHostExecutorConsumesOperationBeforeMutationAndRejectsReplay(t *testing.
 	}
 	if len(fx.calls) != firstCalls {
 		t.Fatal("replay invoked privileged commands")
+	}
+}
+
+func TestHostExecutorCancellationConsumesOperationAndRejectsReplay(t *testing.T) {
+	fx := newFixture(t)
+	encoded, err := json.Marshal(fx.request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	installStarted := make(chan struct{})
+	fx.engine.ContextRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "/usr/bin/dpkg" && len(args) > 0 && args[0] == "--install" {
+			fx.calls = append(fx.calls, append([]string{name}, args...))
+			close(installStarted)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return fx.engine.Runner(name, args...)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, runErr := fx.engine.RunContext(ctx, encoded)
+		done <- runErr
+	}()
+	<-installStarted
+	cancel()
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "package-install-interrupted") {
+		t.Fatalf("cancelled package action did not fail closed with an auditable interruption: %v", err)
+	}
+	if _, err := fx.engine.Run(encoded); err == nil || !strings.Contains(err.Error(), "already consumed") {
+		t.Fatalf("interrupted operation ID was replayed: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(fx.state, "operations.jsonl"))
+	if err != nil || !strings.Contains(string(data), `"outcome":"package-install-interrupted"`) {
+		t.Fatal("interrupted package operation was not durably audited")
 	}
 }
 

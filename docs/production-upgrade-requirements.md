@@ -2227,3 +2227,21 @@ executed. Host execution must remain disabled until those gaps, independent
 review, and isolated VM recovery qualification are complete. Focused Operator
 execution, controller, and helper tests are recorded in the December 14
 execution evidence; no production or GCP image was rebuilt or deployed.
+
+Restricted helper cancellation increment — 2026-12-14 (partial UPG-04/UPG-09):
+the Debian helper now applies the signed policy execution timeout to package
+queries and mutation, handles termination by signaling the package-manager
+process group, records an interrupted install, and consumes the operation ID
+so an interrupted request cannot be retried. A focused test cancels during the
+package-install boundary and verifies durable interruption audit plus replay
+rejection. A source-built helper was exercised through the exact no-argument
+sudo rule in an isolated Debian 13 container with networking disabled: the
+verified package moved from `1.16.2-2` to `1.16.6-0+deb13u1`; direct shell,
+direct `dpkg`, helper arguments, and replay were rejected. This used a
+test-signed helper request, not a Hub campaign: independent approval, Operator
+safety checks, Ansible invocation, integrated receipt, and VM recovery were
+not exercised. The helper is not yet invoked by the Ansible playbook, and the
+broad-become playbooks are unchanged. Host execution remains disabled pending
+the restricted playbook, secure artifact staging and installation path,
+independent review, and VM recovery qualification. Evidence:
+`/home/cyanide/.local/state/kordex/execution/gcp-runtime-window-20261214/evidence/host-executor-exact-source-runtime-20261214.json`.
