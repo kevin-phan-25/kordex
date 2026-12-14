@@ -67,10 +67,11 @@ type AgentKey struct {
 }
 
 type PolicyCatalogSnapshot struct {
-	ObservedAt   *time.Time                               `json:"observedAt"`
-	Fresh        bool                                     `json:"fresh"`
-	Capabilities *protocol.OperatorCapabilities           `json:"operatorCapabilities,omitempty"`
-	Items        []protocol.MaintenancePolicyCatalogEntry `json:"items"`
+	ObservedAt                 *time.Time                               `json:"observedAt"`
+	Fresh                      bool                                     `json:"fresh"`
+	MaintenanceDeliveryEnabled *bool                                    `json:"maintenanceDeliveryEnabled,omitempty"`
+	Capabilities               *protocol.OperatorCapabilities           `json:"operatorCapabilities,omitempty"`
+	Items                      []protocol.MaintenancePolicyCatalogEntry `json:"items"`
 }
 
 type WorkloadInventorySnapshot struct {
@@ -770,6 +771,7 @@ func (s *Store) MaintenancePolicyCatalog(ctx context.Context, org, cluster strin
 		return result, err
 	}
 	result.Items = catalog.Items
+	result.MaintenanceDeliveryEnabled = catalog.MaintenanceDeliveryEnabled
 	if catalog.Capabilities != nil && catalog.Capabilities.Fresh(time.Now().UTC()) {
 		result.Capabilities = catalog.Capabilities
 	}

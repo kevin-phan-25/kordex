@@ -164,12 +164,19 @@ func run(logger *slog.Logger) error {
 		}
 		durable = &state.ProjectedSecretStore{Client: kube, Namespace: namespace, Name: name, Path: path}
 	}
-	collector := inventory.Collector{Client: kube, Metadata: metadata, Dynamic: dynamicClient, Namespace: namespace, Logger: logger}
+	// Policy and Operator capability reports are read-only observations. Keep
+	// them available in the default maintenance-disabled profile so the Hub can
+	// distinguish an empty policy catalog from missing or stale evidence.
+	maintenanceDeliveryEnabled := os.Getenv("KORDEX_ENABLE_MAINTENANCE") == "true"
+	collector := inventory.Collector{
+		Client: kube, Metadata: metadata, Dynamic: dynamicClient, Namespace: namespace, Logger: logger,
+		PolicyReader:               dynamicClient.Resource(inventory.MaintenancePoliciesGVR).Namespace(namespace),
+		OperatorLease:              kube.CoordinationV1().Leases(namespace),
+		MaintenanceDeliveryEnabled: &maintenanceDeliveryEnabled,
+	}
 	operationBridge := &operations.Bridge{Remote: remote, Dynamic: dynamicClient, Kubernetes: kube, Namespace: namespace, ManagedClusterID: envOrDefault("KORDEX_MANAGED_CLUSTER_ID", remote.ClusterID)}
 	worker := &runner.Runner{Client: remote, Store: durable, Collector: collector, EnrollmentToken: enrollment, Logger: logger, Logs: &operations.PodLogBridge{Remote: remote, Kubernetes: kube}, Recovery: operationBridge}
-	if os.Getenv("KORDEX_ENABLE_MAINTENANCE") == "true" {
-		collector.PolicyReader = dynamicClient.Resource(inventory.MaintenancePoliciesGVR).Namespace(namespace)
-		collector.OperatorLease = kube.CoordinationV1().Leases(namespace)
+	if maintenanceDeliveryEnabled {
 		worker.Collector = collector
 		worker.Operations = operationBridge
 		worker.Interval = 15 * time.Second

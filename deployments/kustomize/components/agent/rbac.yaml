@@ -97,6 +97,15 @@ rules:
   - apiGroups: [operations.kordex.local]
     resources: [registrationrecoveries]
     verbs: [get, list, create]
+  # Read-only readiness evidence is available in every profile. The optional
+  # agent-maintenance component adds only NodeMaintenance mutation verbs.
+  - apiGroups: [operations.kordex.local]
+    resources: [maintenancepolicies]
+    verbs: [get, list]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    resourceNames: [kordex-operator-capabilities]
+    verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

@@ -7808,6 +7808,10 @@
                     "fresh": {
                       "type": "boolean"
                     },
+                    "maintenanceDeliveryEnabled": {
+                      "type": "boolean",
+                      "description": "Agent configuration controlling command delivery. When false, read-only inventory and policy discovery may still be active. Omitted by agent versions that do not report this setting."
+                    },
                     "operatorCapabilities": {
                       "type": "object",
                       "properties": {

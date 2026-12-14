@@ -104,17 +104,19 @@ rules:
   - apiGroups: [operations.kordex.local]
     resources: [nodemaintenances]
     verbs: [get, list]
-{{- if .Values.maintenance.enabled }}
+  # Read-only readiness evidence is available in every profile. Mutation
+  # permissions remain gated by maintenance.enabled below.
   - apiGroups: [operations.kordex.local]
     resources: [maintenancepolicies]
     verbs: [get, list]
-  - apiGroups: [operations.kordex.local]
-    resources: [nodemaintenances]
-    verbs: [create, patch]
   - apiGroups: [coordination.k8s.io]
     resources: [leases]
     resourceNames: [kordex-operator-capabilities]
     verbs: [get]
+{{- if .Values.maintenance.enabled }}
+  - apiGroups: [operations.kordex.local]
+    resources: [nodemaintenances]
+    verbs: [create, patch]
 {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1

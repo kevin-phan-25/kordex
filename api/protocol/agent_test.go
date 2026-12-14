@@ -83,9 +83,18 @@ func TestUUIDValidation(t *testing.T) {
 
 func TestMaintenancePolicyCatalogValidation(t *testing.T) {
 	now := time.Now().UTC()
-	catalog := MaintenancePolicyCatalog{ObservedAt: now, Items: []MaintenancePolicyCatalogEntry{{Policy: PolicyReference{Name: "worker-maintenance", UID: "policy-uid", Generation: 2}, NodeSelector: metav1.LabelSelector{MatchLabels: map[string]string{"pool": "worker"}}}}}
+	disabled := false
+	catalog := MaintenancePolicyCatalog{ObservedAt: now, MaintenanceDeliveryEnabled: &disabled, Items: []MaintenancePolicyCatalogEntry{{Policy: PolicyReference{Name: "worker-maintenance", UID: "policy-uid", Generation: 2}, NodeSelector: metav1.LabelSelector{MatchLabels: map[string]string{"pool": "worker"}}}}}
 	if err := catalog.Validate(now); err != nil {
 		t.Fatalf("valid catalog rejected: %v", err)
+	}
+	encoded, err := json.Marshal(catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded MaintenancePolicyCatalog
+	if err = json.Unmarshal(encoded, &decoded); err != nil || decoded.MaintenanceDeliveryEnabled == nil || *decoded.MaintenanceDeliveryEnabled {
+		t.Fatalf("explicit disabled state was not preserved: %s (%v)", encoded, err)
 	}
 	if MaintenancePolicyAllows(catalog.Items[0].AllowedActions, ValidateOnly) {
 		t.Fatal("catalog without an explicit action list authorized a legacy policy")
