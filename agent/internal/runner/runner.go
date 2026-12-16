@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net"
+	"net/http"
 	"time"
 
 	"kordex.local/agent/internal/client"
@@ -28,6 +30,9 @@ type RegistrationRecoveryBridge interface {
 type CycleObserver interface {
 	RecordCycle(error)
 }
+type IdentityLifecycleObserver interface {
+	RecordIdentityLifecycle(expiresAt, lastRotatedAt, lastFailureAt *time.Time, failureCode string, renewalWindow time.Duration)
+}
 type Runner struct {
 	Operations      OperationBridge
 	Recovery        RegistrationRecoveryBridge
@@ -39,9 +44,31 @@ type Runner struct {
 	EnrollmentToken string
 	Logger          *slog.Logger
 	Interval        time.Duration
+	RenewalWindow   time.Duration
 }
 
 const maximumRetryBackoff = 5 * time.Minute
+const identityFailurePersistInterval = 15 * time.Minute
+
+func (r *Runner) renewalWindow() time.Duration {
+	if r.RenewalWindow <= 0 {
+		return protocol.KeyRotationInterval
+	}
+	return r.RenewalWindow
+}
+
+// ParseRenewalWindow accepts an optional operator override while ensuring a
+// rotation window cannot exceed the current 24-hour registration lifetime.
+func ParseRenewalWindow(value string) (time.Duration, error) {
+	if value == "" {
+		return protocol.KeyRotationInterval, nil
+	}
+	window, err := time.ParseDuration(value)
+	if err != nil || window < time.Minute || window >= 24*time.Hour {
+		return 0, fmt.Errorf("identity renewal window must be at least 1m and less than 24h")
+	}
+	return window, nil
+}
 
 func nextRetryBackoff(current time.Duration) time.Duration {
 	if current <= 0 {
@@ -60,7 +87,13 @@ func jitteredRetryDelay(backoff time.Duration, randomByte byte) time.Duration {
 	if backoff > maximumRetryBackoff {
 		backoff = maximumRetryBackoff
 	}
-	return backoff + time.Duration(randomByte)*backoff/1024
+	minimum := backoff * 3 / 4
+	span := backoff / 2
+	delay := minimum + time.Duration(randomByte)*span/255
+	if delay > maximumRetryBackoff {
+		return maximumRetryBackoff
+	}
+	return delay
 }
 
 func unauthorized(err error) bool {
@@ -74,6 +107,7 @@ func (r *Runner) Step(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("load durable agent state: %w", err)
 	}
+	r.observeIdentity(&s)
 	uid, err := r.Collector.ClusterUID(ctx)
 	if err != nil {
 		return fmt.Errorf("read cluster identity: %w", err)
@@ -89,20 +123,31 @@ func (r *Runner) Step(ctx context.Context) error {
 		s.PrivateKey = key
 		s.ClusterID = r.Client.ClusterID
 		s.ClusterUID = uid
+		s.IdentityRenewalWindowSeconds = int64(r.renewalWindow().Seconds())
 		if err = r.Store.Save(ctx, &s); err != nil {
 			return err
+		}
+	} else if s.IdentityRenewalWindowSeconds != int64(r.renewalWindow().Seconds()) {
+		s.IdentityRenewalWindowSeconds = int64(r.renewalWindow().Seconds())
+		if err = r.Store.Save(ctx, &s); err != nil {
+			return fmt.Errorf("persist agent identity renewal window: %w", err)
 		}
 	}
 	// A rotation response may have been lost. Probe the pending key before falling back.
 	if len(s.PendingKey) > 0 {
-		if _, err = r.Client.Identity(ctx, ed25519.PrivateKey(s.PendingKey)); err == nil {
+		if pendingIdentity, pendingErr := r.Client.Identity(ctx, ed25519.PrivateKey(s.PendingKey)); pendingErr == nil {
 			s.PrivateKey = s.PendingKey
 			s.PendingKey = nil
+			s.IdentityExpiresAt = timePtr(pendingIdentity.ExpiresAt.UTC())
+			rotatedAt := time.Now().UTC()
+			s.IdentityLastRotatedAt = &rotatedAt
+			s.IdentityLastRenewalFailureAt = nil
+			s.IdentityLastRenewalFailureCode = ""
 			if err = r.Store.Save(ctx, &s); err != nil {
 				return err
 			}
-		} else if !unauthorized(err) {
-			return err
+		} else if !unauthorized(pendingErr) {
+			return pendingErr
 		}
 	}
 	private := ed25519.PrivateKey(s.PrivateKey)
@@ -126,9 +171,11 @@ func (r *Runner) Step(ctx context.Context) error {
 	}
 	if unauthorized(err) {
 		if recoveryAttempted {
+			r.recordIdentityFailure(ctx, &s, identityRejectionCode(&s))
 			return fmt.Errorf("identity remains unauthorized after local registration recovery")
 		}
 		if r.EnrollmentToken == "" {
+			r.recordIdentityFailure(ctx, &s, identityRejectionCode(&s))
 			return fmt.Errorf("identity rejected; enrollment or administrator recovery required")
 		}
 		identity, err = r.Client.Enroll(ctx, uid, r.EnrollmentToken, private)
@@ -141,6 +188,13 @@ func (r *Runner) Step(ctx context.Context) error {
 		}
 	}
 	if err != nil {
+		if s.IdentityExpiresAt != nil && !time.Now().Before(*s.IdentityExpiresAt) {
+			r.recordIdentityFailure(ctx, &s, "identity_expired")
+		} else if unauthorized(err) {
+			r.recordIdentityFailure(ctx, &s, "identity_rejected")
+		} else if len(s.PendingKey) > 0 || (s.IdentityExpiresAt != nil && time.Until(*s.IdentityExpiresAt) < r.renewalWindow()) {
+			r.recordIdentityFailure(ctx, &s, identityFailureCode(err, len(s.PendingKey) > 0))
+		}
 		return err
 	}
 	registrationID := identity.RegistrationID
@@ -159,6 +213,19 @@ func (r *Runner) Step(ctx context.Context) error {
 			return err
 		}
 	}
+	identityChanged := s.IdentityExpiresAt == nil || !s.IdentityExpiresAt.Equal(identity.ExpiresAt)
+	s.IdentityExpiresAt = timePtr(identity.ExpiresAt.UTC())
+	clearFailure := s.IdentityLastRenewalFailureAt != nil && time.Until(identity.ExpiresAt) >= r.renewalWindow()
+	if clearFailure {
+		s.IdentityLastRenewalFailureAt = nil
+		s.IdentityLastRenewalFailureCode = ""
+	}
+	if identityChanged || clearFailure {
+		if err = r.Store.Save(ctx, &s); err != nil {
+			return fmt.Errorf("persist agent identity expiry: %w", err)
+		}
+	}
+	r.observeIdentity(&s)
 	// A replacement registration inherits the permanent cluster's inventory
 	// history, while its local identity file starts with a fresh sequence. Raise
 	// the durable checkpoint to the server's committed high-water mark before
@@ -169,7 +236,7 @@ func (r *Runner) Step(ctx context.Context) error {
 			return err
 		}
 	}
-	if time.Until(identity.ExpiresAt) < protocol.KeyRotationInterval {
+	if time.Until(identity.ExpiresAt) < r.renewalWindow() {
 		if len(s.PendingKey) == 0 {
 			_, next, err := ed25519.GenerateKey(rand.Reader)
 			if err != nil {
@@ -185,10 +252,15 @@ func (r *Runner) Step(ctx context.Context) error {
 		input := protocol.Rotation{PublicKey: encoded, Proof: protocol.Proof(next, protocol.RotationMessage(s.ClusterID, identity.KeyID, encoded))}
 		var rotated protocol.Identity
 		if err = r.Client.Call(ctx, "POST", "/v1/agent/rotate", input, &rotated, private); err != nil {
+			r.recordIdentityFailure(ctx, &s, identityFailureCode(err, true))
 			return err
 		}
 		if rotated.KeyID != protocol.KeyID(next.Public().(ed25519.PublicKey)) {
 			return fmt.Errorf("rotated identity response mismatch")
+		}
+		if !rotated.ExpiresAt.After(time.Now()) {
+			r.recordIdentityFailure(ctx, &s, "rotation_rejected")
+			return fmt.Errorf("rotated identity response is expired")
 		}
 		if rotated.ManagedClusterID != "" {
 			if s.ManagedClusterID != "" && s.ManagedClusterID != rotated.ManagedClusterID {
@@ -198,9 +270,15 @@ func (r *Runner) Step(ctx context.Context) error {
 		}
 		s.PrivateKey = s.PendingKey
 		s.PendingKey = nil
+		s.IdentityExpiresAt = timePtr(rotated.ExpiresAt.UTC())
+		now := time.Now().UTC()
+		s.IdentityLastRotatedAt = &now
+		s.IdentityLastRenewalFailureAt = nil
+		s.IdentityLastRenewalFailureCode = ""
 		if err = r.Store.Save(ctx, &s); err != nil {
 			return err
 		}
+		r.observeIdentity(&s)
 		private = ed25519.PrivateKey(s.PrivateKey)
 	}
 	if r.Logs != nil {
@@ -232,6 +310,60 @@ func (r *Runner) Step(ctx context.Context) error {
 		return err
 	}
 	return r.Client.Call(ctx, "POST", "/v1/agent/report", report, nil, private)
+}
+
+func timePtr(value time.Time) *time.Time { return &value }
+
+func identityRejectionCode(s *state.State) string {
+	if s != nil && s.IdentityExpiresAt != nil && !time.Now().Before(*s.IdentityExpiresAt) {
+		return "identity_expired"
+	}
+	return "identity_rejected"
+}
+
+func identityFailureCode(err error, rotation bool) string {
+	var apiErr *client.APIError
+	if errors.As(err, &apiErr) {
+		if apiErr.Status >= http.StatusInternalServerError || apiErr.Status == http.StatusTooManyRequests {
+			return "hub_unavailable"
+		}
+		if rotation {
+			return "rotation_rejected"
+		}
+		return "identity_rejected"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return "hub_unavailable"
+	}
+	if rotation {
+		return "rotation_rejected"
+	}
+	return "identity_rejected"
+}
+
+func (r *Runner) recordIdentityFailure(ctx context.Context, s *state.State, code string) {
+	now := time.Now().UTC()
+	if s.IdentityLastRenewalFailureAt != nil && s.IdentityLastRenewalFailureCode == code && now.Sub(*s.IdentityLastRenewalFailureAt) < identityFailurePersistInterval {
+		return
+	}
+	s.IdentityLastRenewalFailureAt = &now
+	s.IdentityLastRenewalFailureCode = code
+	if err := r.Store.Save(ctx, s); err != nil {
+		if r.Logger != nil {
+			r.Logger.Warn("agent identity lifecycle status could not be persisted", "reason", "state_write_failed")
+		}
+		return
+	}
+	r.observeIdentity(s)
+}
+
+func (r *Runner) observeIdentity(s *state.State) {
+	observer, ok := r.Observer.(IdentityLifecycleObserver)
+	if !ok || s == nil {
+		return
+	}
+	observer.RecordIdentityLifecycle(s.IdentityExpiresAt, s.IdentityLastRotatedAt, s.IdentityLastRenewalFailureAt, s.IdentityLastRenewalFailureCode, r.renewalWindow())
 }
 func (r *Runner) Run(ctx context.Context) error {
 	interval := r.Interval

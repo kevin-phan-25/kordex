@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -25,13 +26,18 @@ import (
 type State struct {
 	// ClusterID is the active agent registration identity. ManagedClusterID is
 	// the permanent KORDEX cluster identity and survives registration recovery.
-	ClusterID        string `json:"clusterId"`
-	ManagedClusterID string `json:"managedClusterId,omitempty"`
-	ClusterUID       string `json:"clusterUid"`
-	PrivateKey       []byte `json:"privateKey"`
-	PendingKey       []byte `json:"pendingKey,omitempty"`
-	Version          int64  `json:"version"`
-	Revision         string `json:"-"`
+	ClusterID                      string     `json:"clusterId"`
+	ManagedClusterID               string     `json:"managedClusterId,omitempty"`
+	ClusterUID                     string     `json:"clusterUid"`
+	PrivateKey                     []byte     `json:"privateKey"`
+	PendingKey                     []byte     `json:"pendingKey,omitempty"`
+	Version                        int64      `json:"version"`
+	IdentityExpiresAt              *time.Time `json:"identityExpiresAt,omitempty"`
+	IdentityRenewalWindowSeconds   int64      `json:"identityRenewalWindowSeconds,omitempty"`
+	IdentityLastRotatedAt          *time.Time `json:"identityLastRotatedAt,omitempty"`
+	IdentityLastRenewalFailureAt   *time.Time `json:"identityLastRenewalFailureAt,omitempty"`
+	IdentityLastRenewalFailureCode string     `json:"identityLastRenewalFailureCode,omitempty"`
+	Revision                       string     `json:"-"`
 }
 
 func (s State) Validate() error {
@@ -45,7 +51,7 @@ func (s State) Validate() error {
 		return fmt.Errorf("invalid inventory version")
 	}
 	if len(s.PrivateKey) == 0 {
-		if s.ClusterID != "" || s.ManagedClusterID != "" || s.ClusterUID != "" || len(s.PendingKey) != 0 || s.Version != 0 {
+		if s.ClusterID != "" || s.ManagedClusterID != "" || s.ClusterUID != "" || len(s.PendingKey) != 0 || s.Version != 0 || s.IdentityExpiresAt != nil || s.IdentityRenewalWindowSeconds != 0 || s.IdentityLastRotatedAt != nil || s.IdentityLastRenewalFailureAt != nil || s.IdentityLastRenewalFailureCode != "" {
 			return fmt.Errorf("incomplete stored agent identity")
 		}
 		return nil
@@ -58,6 +64,22 @@ func (s State) Validate() error {
 	}
 	if len(s.PendingKey) != 0 && bytes.Equal(s.PrivateKey, s.PendingKey) {
 		return fmt.Errorf("pending rotation key must differ from current identity key")
+	}
+	for _, timestamp := range []*time.Time{s.IdentityExpiresAt, s.IdentityLastRotatedAt, s.IdentityLastRenewalFailureAt} {
+		if timestamp != nil && (timestamp.IsZero() || timestamp.Location() == nil) {
+			return fmt.Errorf("invalid agent identity lifecycle timestamp")
+		}
+	}
+	switch s.IdentityLastRenewalFailureCode {
+	case "", "hub_unavailable", "identity_expired", "identity_rejected", "rotation_rejected", "rotation_unavailable":
+	default:
+		return fmt.Errorf("invalid agent identity renewal failure code")
+	}
+	if (s.IdentityLastRenewalFailureAt == nil) != (s.IdentityLastRenewalFailureCode == "") {
+		return fmt.Errorf("agent identity renewal failure timestamp and code must be paired")
+	}
+	if s.IdentityRenewalWindowSeconds < 0 || s.IdentityRenewalWindowSeconds >= int64((24*time.Hour).Seconds()) {
+		return fmt.Errorf("invalid agent identity renewal window")
 	}
 	return nil
 }

@@ -201,7 +201,7 @@ func TestRegistrationAndTenantIsolation(t *testing.T) {
 		t.Fatal("lifecycle inventory did not survive signed report persistence")
 	}
 	clusters, err := db.ListClusters(ctx, org.ID, 100, 0)
-	if err != nil || len(clusters) != 1 || clusters[0].ProviderMetadata == nil || clusters[0].ProviderMetadata.GCPProjectID != "test-project-123" || clusters[0].ProviderMetadata.Location != "us-east1-b" || clusters[0].Capabilities == nil || clusters[0].Capabilities.CSIDrivers.Values[0] != "pd.csi.storage.example" || clusters[0].Capabilities.StorageProvisioners.State != "Unknown" {
+	if err != nil || len(clusters) != 1 || clusters[0].ProviderMetadata == nil || clusters[0].ProviderMetadata.GCPProjectID != "test-project-123" || clusters[0].ProviderMetadata.Location != "us-east1-b" || clusters[0].Capabilities == nil || clusters[0].Capabilities.CSIDrivers.Values[0] != "pd.csi.storage.example" || clusters[0].Capabilities.StorageProvisioners.State != "Unknown" || clusters[0].AgentIdentityStatus != "Valid" || clusters[0].AgentIdentityExpiresAt == nil {
 		t.Fatalf("cluster capability inventory not persisted or exposed: clusters=%+v err=%v", clusters, err)
 	}
 	if clusters[0].Compatibility == nil || clusters[0].Compatibility.Status != "Unqualified" || len(clusters[0].Compatibility.DistributionHints) != 1 || clusters[0].Compatibility.DistributionHints[0] != "k3s" || clusters[0].Compatibility.NodeCount != 1 {
@@ -260,6 +260,10 @@ func TestRegistrationAndTenantIsolation(t *testing.T) {
 	expect(makeRequest("GET", "/v1/agent/identity", nil, nextPrivate), 200)
 	if _, err = db.Pool.Exec(ctx, "UPDATE agent_identities SET expires_at=now()-interval '1 minute' WHERE cluster_id=$1", cluster.ID); err != nil {
 		t.Fatal(err)
+	}
+	clusters, err = db.ListClusters(ctx, org.ID, 100, 0)
+	if err != nil || len(clusters) != 1 || clusters[0].AgentIdentityStatus != "Expired" || clusters[0].AgentIdentityExpiresAt == nil || clusters[0].Connected {
+		t.Fatalf("expired Agent identity was not distinguished from connectivity: clusters=%+v err=%v", clusters, err)
 	}
 	expect(makeRequest("GET", "/v1/agent/identity", nil, nextPrivate), 401)
 	if _, err = db.Pool.Exec(ctx, "UPDATE agent_identities SET expires_at=now()+interval '1 hour' WHERE cluster_id=$1", cluster.ID); err != nil {

@@ -12462,6 +12462,22 @@
           "connected": {
             "type": "boolean"
           },
+          "agentIdentityStatus": {
+            "type": "string",
+            "enum": [
+              "NotEnrolled",
+              "Revoked",
+              "Expired",
+              "Valid",
+              "Unknown"
+            ],
+            "description": "Credential validity is distinct from cluster connectivity, Kubernetes node health, and inventory freshness."
+          },
+          "agentIdentityExpiresAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
           "capabilities": {
             "allOf": [
               {
