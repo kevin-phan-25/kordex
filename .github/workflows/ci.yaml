@@ -318,6 +318,7 @@ jobs:
           format: table
           exit-code: '1'
           severity: HIGH,CRITICAL
+          trivy-config: ${{ matrix.component == 'ansible-ee' && 'integrations/ansible-ee/trivy.yaml' || '' }}
       - name: Generate CycloneDX SBOM for runtime image
         uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
         with:
@@ -477,6 +478,7 @@ jobs:
           format: table
           exit-code: '1'
           severity: HIGH,CRITICAL
+          trivy-config: ${{ matrix.component == 'ansible-ee' && 'integrations/ansible-ee/trivy.yaml' || '' }}
       - name: Generate CycloneDX SBOM for the evaluated platform image
         uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
         with:
@@ -955,6 +957,7 @@ jobs:
           format: table
           exit-code: '1'
           severity: HIGH,CRITICAL
+          trivy-config: ${{ matrix.component == 'ansible-ee' && 'integrations/ansible-ee/trivy.yaml' || '' }}
       - name: Generate CycloneDX SBOM for exact candidate digest
         uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
         with:
