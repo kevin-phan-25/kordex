@@ -231,6 +231,23 @@ class TestKordexDoctor(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "HTTPS origin"):
             doctor._recovery_api_get("http://hub.example", "/v1/test", "synthetic-token", None)
 
+    def test_recovery_api_error_output_never_contains_token_or_response_text(self) -> None:
+        token = "synthetic-token-never-valid"
+        with tempfile.TemporaryDirectory() as td:
+            token_file = Path(td) / "token"
+            token_file.write_text(token, encoding="utf-8")
+            token_file.chmod(0o600)
+            with patch.object(doctor, "_recovery_api_get", side_effect=doctor.urllib.error.URLError(token + " response-body")):
+                findings = doctor.check_recovery_readiness(
+                    "https://hub.example", token_file,
+                    "11111111-1111-4111-8111-111111111111",
+                    "22222222-2222-4222-8222-222222222222", None, None, 168,
+                )
+        rendered = json.dumps([finding.__dict__ for finding in findings])
+        self.assertNotIn(token, rendered)
+        self.assertNotIn("response-body", rendered)
+        self.assertIn("URLError", rendered)
+
     def test_agent_certificate_expiry_is_reported_without_certificate_contents(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cert = Path(td) / "agent.crt"
