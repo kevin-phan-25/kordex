@@ -14,6 +14,17 @@ separate OIDC-only API listener. The existing bootstrap API remains on port
 creates an organization; it only creates/reuses the explicitly named Keycloak
 user and grants the explicitly confirmed role in an existing organization.
 
+`scripts/local-oidc-up.sh` also accepts a host-specific Compose overlay at
+`$KORDEX_LOCAL_OIDC_DIR/compose.override.yaml` (or the explicit
+`KORDEX_LOCAL_OIDC_COMPOSE_OVERLAY` path). This is for a local Kubernetes Hub
+that must reach Podman-hosted Keycloak from cluster pods. The overlay is only
+loaded when it is an owner-owned, non-symlink regular file with mode `0600`.
+Bind the additional TLS port only to the host's cluster-facing address; retain
+the loopback binding used by the owner's browser and the existing issuer URL.
+Do not bind this local identity service to a public interface. Keep the Hub's
+`keycloak.localhost` resolution pointed at that cluster-facing address and
+verify the CA and DNS SAN from a pod before restarting the API.
+
 Do not run `podman-compose down -v`. PostgreSQL and Keycloak use persistent
 volumes.
 
