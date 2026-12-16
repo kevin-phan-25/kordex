@@ -5,6 +5,6 @@
   "sourceArchive": "vendor/gosu-1.20.tar.gz",
   "sha256": "207a2045e890d3ca3326027c5f585733085960b401a49dbc00e3bb628c054cf8",
   "license": "Apache-2.0",
-  "buildGo": "go1.27.3",
-  "goBuilderIndex": "sha256:fa3d596898d9f126af7c01d14ee7597bab3f39cccf392ef36b69fe77cd681f18"
+  "buildGo": "go1.27.5",
+  "goBuilderIndex": "sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868"
 }
