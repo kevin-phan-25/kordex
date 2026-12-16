@@ -123,6 +123,7 @@ func (r *Runner) Step(ctx context.Context) error {
 		s.PrivateKey = key
 		s.ClusterID = r.Client.ClusterID
 		s.ClusterUID = uid
+		s.EnrollmentPending = true
 		s.IdentityRenewalWindowSeconds = int64(r.renewalWindow().Seconds())
 		if err = r.Store.Save(ctx, &s); err != nil {
 			return err
@@ -174,9 +175,13 @@ func (r *Runner) Step(ctx context.Context) error {
 			r.recordIdentityFailure(ctx, &s, identityRejectionCode(&s))
 			return fmt.Errorf("identity remains unauthorized after local registration recovery")
 		}
+		if !s.EnrollmentPending {
+			r.recordIdentityFailure(ctx, &s, identityRejectionCode(&s))
+			return fmt.Errorf("identity rejected; supported registration recovery required")
+		}
 		if r.EnrollmentToken == "" {
 			r.recordIdentityFailure(ctx, &s, identityRejectionCode(&s))
-			return fmt.Errorf("identity rejected; enrollment or administrator recovery required")
+			return fmt.Errorf("initial enrollment requires an enrollment token")
 		}
 		identity, err = r.Client.Enroll(ctx, uid, r.EnrollmentToken, private)
 		if err != nil {
@@ -204,6 +209,8 @@ func (r *Runner) Step(ctx context.Context) error {
 	if registrationID != s.ClusterID || identity.KeyID != protocol.KeyID(private.Public().(ed25519.PublicKey)) {
 		return fmt.Errorf("management identity response mismatch")
 	}
+	enrollmentCompleted := s.EnrollmentPending
+	s.EnrollmentPending = false
 	if identity.ManagedClusterID != "" {
 		if s.ManagedClusterID != "" && s.ManagedClusterID != identity.ManagedClusterID {
 			return fmt.Errorf("management identity belongs to a different permanent cluster")
@@ -220,7 +227,7 @@ func (r *Runner) Step(ctx context.Context) error {
 		s.IdentityLastRenewalFailureAt = nil
 		s.IdentityLastRenewalFailureCode = ""
 	}
-	if identityChanged || clearFailure {
+	if identityChanged || clearFailure || enrollmentCompleted {
 		if err = r.Store.Save(ctx, &s); err != nil {
 			return fmt.Errorf("persist agent identity expiry: %w", err)
 		}

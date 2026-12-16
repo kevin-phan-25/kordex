@@ -169,10 +169,14 @@ func TestExpiredIdentityFailsClosedAndPersistsRecoveryGuidanceCode(t *testing.T)
 		t.Fatal(err)
 	}
 	var nonIdentityCalls atomic.Int32
+	var enrollmentCalls atomic.Int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/agent/identity" {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
+		}
+		if r.URL.Path == "/v1/agent/enroll" {
+			enrollmentCalls.Add(1)
 		}
 		nonIdentityCalls.Add(1)
 		w.WriteHeader(http.StatusOK)
@@ -189,7 +193,7 @@ func TestExpiredIdentityFailsClosedAndPersistsRecoveryGuidanceCode(t *testing.T)
 	if err = store.Save(context.Background(), &initial); err != nil {
 		t.Fatal(err)
 	}
-	worker := Runner{Client: remote, Store: store, Collector: collector{}, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))}
+	worker := Runner{Client: remote, Store: store, Collector: collector{}, EnrollmentToken: "still-mounted-bootstrap-token", Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))}
 	if err = worker.Step(context.Background()); err == nil {
 		t.Fatal("expired Agent identity was accepted")
 	}
@@ -199,6 +203,9 @@ func TestExpiredIdentityFailsClosedAndPersistsRecoveryGuidanceCode(t *testing.T)
 	}
 	if nonIdentityCalls.Load() != 0 {
 		t.Fatal("expired identity reached inventory or maintenance routes")
+	}
+	if enrollmentCalls.Load() != 0 {
+		t.Fatal("expired identity fell back to bootstrap enrollment instead of authorized recovery")
 	}
 }
 
@@ -534,7 +541,7 @@ func TestLostEnrollmentResponseRecoversPersistedKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	saved, err := durable.Load(context.Background())
-	if err != nil || saved.Version != 1 {
+	if err != nil || saved.Version != 1 || saved.EnrollmentPending {
 		t.Fatal("enrollment response recovery failed")
 	}
 }

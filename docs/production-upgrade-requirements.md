@@ -21,6 +21,17 @@ outage, relay, or recovery behavior. UPG-04/UPG-05/UPG-09/UPG-14/UPG-18 remain
 partial and are not closed. The current local deployment has not been updated
 with this candidate; independent review and runtime verification remain open.
 
+Focused adversarial review of PR #73 found that a previously registered,
+expired identity could reach the bootstrap-token enrollment fallback if a
+token remained mounted. The candidate now persists an explicit
+initial-enrollment-pending state and permits token enrollment only for that
+unfinished bootstrap; expired or otherwise rejected existing identities remain
+fail-closed for supported registration recovery. Regression tests cover the
+expired-identity-with-mounted-token denial and clearing the bootstrap marker
+after lost enrollment-response recovery. Focused Agent state/runner tests pass.
+This fix remains in the unreviewed, undeployed PR candidate and does not qualify
+live recovery.
+
 This document tracks the production bar requested for Kordex as an infrastructure upgrade platform. A requirement is complete only when its code, failure behavior, audit evidence, and deployment evidence meet the acceptance criteria below. A Go interface or simulator alone does not count as an integration.
 
 ## Qualification status — authoritative record

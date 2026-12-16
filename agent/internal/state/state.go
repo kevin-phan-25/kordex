@@ -31,6 +31,7 @@ type State struct {
 	ClusterUID                     string     `json:"clusterUid"`
 	PrivateKey                     []byte     `json:"privateKey"`
 	PendingKey                     []byte     `json:"pendingKey,omitempty"`
+	EnrollmentPending              bool       `json:"enrollmentPending,omitempty"`
 	Version                        int64      `json:"version"`
 	IdentityExpiresAt              *time.Time `json:"identityExpiresAt,omitempty"`
 	IdentityRenewalWindowSeconds   int64      `json:"identityRenewalWindowSeconds,omitempty"`
@@ -64,6 +65,9 @@ func (s State) Validate() error {
 	}
 	if len(s.PendingKey) != 0 && bytes.Equal(s.PrivateKey, s.PendingKey) {
 		return fmt.Errorf("pending rotation key must differ from current identity key")
+	}
+	if s.EnrollmentPending && (len(s.PrivateKey) == 0 || s.ClusterID == "" || s.ClusterUID == "") {
+		return fmt.Errorf("pending enrollment requires a persisted agent identity key and cluster identity")
 	}
 	for _, timestamp := range []*time.Time{s.IdentityExpiresAt, s.IdentityLastRotatedAt, s.IdentityLastRenewalFailureAt} {
 		if timestamp != nil && (timestamp.IsZero() || timestamp.Location() == nil) {
