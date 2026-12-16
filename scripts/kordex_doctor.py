@@ -28,9 +28,13 @@ import pwd
 import re
 import resource
 import shutil
+import ssl
 import stat
 import subprocess
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
@@ -496,6 +500,227 @@ def check_security_posture(cert_paths: Sequence[Path] = ()) -> List[DoctorFindin
     return findings
 
 
+def _read_bearer_token(path: Path) -> str:
+    """Read a user-owned, private token file without ever rendering its value."""
+    if not path.is_absolute() or path.is_symlink():
+        raise ValueError("token file must be an absolute, non-symlink path")
+    fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+            raise ValueError("token file must be a regular file owned by the invoking user")
+        if stat.S_IMODE(info.st_mode) & 0o077:
+            raise ValueError("token file permissions must be 0600 or stricter")
+        if info.st_size <= 0 or info.st_size > 16 * 1024:
+            raise ValueError("token file has an invalid size")
+        raw = os.read(fd, 16 * 1024 + 1)
+    finally:
+        os.close(fd)
+    token = raw.decode("utf-8", errors="strict").strip()
+    if not token or any(character.isspace() or ord(character) < 0x20 for character in token):
+        raise ValueError("token file must contain one non-empty token")
+    return token
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _recovery_api_get(
+    api_url: str,
+    path: str,
+    token: str,
+    ca_file: Optional[Path],
+) -> Dict[str, Any]:
+    parsed = urllib.parse.urlsplit(api_url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("API URL must be an HTTPS origin without credentials, query, or fragment")
+    if parsed.path not in ("", "/"):
+        raise ValueError("API URL must be an HTTPS origin without a path")
+    context = ssl.create_default_context()
+    if ca_file is not None:
+        if not ca_file.is_absolute() or ca_file.is_symlink() or not ca_file.is_file():
+            raise ValueError("CA file must be an absolute, regular, non-symlink file")
+        context.load_verify_locations(cafile=str(ca_file))
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=context), _NoRedirect()
+    )
+    request = urllib.request.Request(
+        api_url.rstrip("/") + path,
+        headers={"Authorization": "Bearer " + token, "Accept": "application/json"},
+        method="GET",
+    )
+    with opener.open(request, timeout=10) as response:
+        raw = response.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise ValueError("API response exceeded the safe size limit")
+    value = json.loads(raw.decode("utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError("API response was not a JSON object")
+    return value
+
+
+def check_agent_certificate(cert_path: Optional[Path], renewal_window_hours: int) -> List[DoctorFinding]:
+    if cert_path is None:
+        return [DoctorFinding(
+            "recovery.agent-certificate", "recovery", "INCOMPLETE",
+            "Agent certificate expiry was not inspected",
+            remediation="Pass --agent-cert with the Agent client certificate PEM; the certificate is public metadata and no private key is read.",
+        )]
+    if not cert_path.is_absolute() or cert_path.is_symlink() or not cert_path.is_file() or not os.access(cert_path, os.R_OK):
+        return [DoctorFinding(
+            "recovery.agent-certificate", "recovery", "ERROR",
+            "Agent client certificate path is unavailable or unsafe",
+            remediation="Provide an absolute, readable, regular certificate file; never provide a private-key path.",
+        )]
+    if not shutil.which("openssl"):
+        return [DoctorFinding(
+            "recovery.agent-certificate", "recovery", "INCOMPLETE",
+            "OpenSSL is unavailable, so certificate expiry could not be read",
+            remediation="Install OpenSSL or use a supported certificate inspection environment.",
+        )]
+    try:
+        proc = subprocess.run(
+            ["openssl", "x509", "-in", str(cert_path), "-noout", "-dates"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return [DoctorFinding(
+            "recovery.agent-certificate", "recovery", "INCOMPLETE",
+            "OpenSSL could not inspect the Agent certificate",
+            remediation="Check local certificate-file readability and OpenSSL availability; do not provide a private key.",
+        )]
+    if proc.returncode != 0:
+        return [DoctorFinding(
+            "recovery.agent-certificate", "recovery", "ERROR",
+            "Agent certificate is not a readable X.509 PEM certificate",
+            remediation="Supply only the Agent client certificate PEM and verify its trust chain separately.",
+        )]
+    try:
+        cert_dates = {}
+        for line in proc.stdout.splitlines():
+            name, value = line.split("=", 1)
+            cert_dates[name] = datetime.datetime.strptime(value, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=datetime.timezone.utc)
+        not_before = cert_dates["notBefore"]
+        expires = cert_dates["notAfter"]
+    except (ValueError, KeyError):
+        return [DoctorFinding(
+            "recovery.agent-certificate", "recovery", "INCOMPLETE",
+            "Agent certificate expiry could not be parsed",
+            remediation="Inspect the certificate with the supported PKI tooling.",
+        )]
+    remaining = expires - datetime.datetime.now(datetime.timezone.utc)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    status = "ERROR" if now < not_before or remaining.total_seconds() <= 0 else ("WARN" if remaining.total_seconds() <= renewal_window_hours * 3600 else "PASS")
+    summary = "Agent client certificate is not yet valid" if now < not_before else ("Agent client certificate is expired" if status == "ERROR" else (
+        f"Agent client certificate expires within the configured {renewal_window_hours}-hour renewal window"
+        if status == "WARN" else "Agent client certificate is outside the configured renewal window"
+    ))
+    return [DoctorFinding(
+        "recovery.agent-certificate", "recovery", status, summary,
+        detail=f"Valid from {not_before.isoformat().replace('+00:00', 'Z')} until {expires.isoformat().replace('+00:00', 'Z')}; approximately {max(0, int(remaining.total_seconds() // 3600))} hours remain",
+        remediation="Verify proactive renewal telemetry and relay acceptance; renew before expiry. Expiry alone does not revoke the identity.",
+    ), DoctorFinding(
+        "recovery.agent-certificate-trust", "recovery", "INCOMPLETE",
+        "Agent certificate trust-chain and relay acceptance were not verified",
+        remediation="Verify certificate chain, cluster mapping, and relay acceptance using the supported authenticated connectivity check.",
+    )]
+
+
+def check_recovery_readiness(
+    api_url: Optional[str], token_file: Optional[Path], organization_id: Optional[str],
+    cluster_id: Optional[str], ca_file: Optional[Path], cert_path: Optional[Path],
+    renewal_window_hours: int, offline: bool = False,
+) -> List[DoctorFinding]:
+    findings = check_agent_certificate(cert_path, renewal_window_hours)
+    if offline:
+        findings.append(DoctorFinding(
+            "recovery.offline", "recovery", "INCOMPLETE",
+            "Offline mode prevented Hub recovery-prerequisite queries",
+            remediation="Omit --offline to query the explicitly selected Hub over validated HTTPS; no operation is performed.",
+        ))
+        return findings
+    if not api_url or token_file is None or not organization_id or not cluster_id:
+        findings.append(DoctorFinding(
+            "recovery.hub-prerequisites", "recovery", "INCOMPLETE",
+            "Hub recovery prerequisites were not queried",
+            remediation="Provide an HTTPS Hub origin, a private administrator bearer-token file, organization ID, and cluster ID.",
+        ))
+        findings.extend([
+            DoctorFinding("recovery.renewal-telemetry", "recovery", "INCOMPLETE", "Proactive renewal status is not exposed by the read-only recovery APIs", remediation="Check Agent renewal telemetry through the supported operational status view; do not infer renewal success from certificate validity alone."),
+            DoctorFinding("recovery.enrollment-token", "recovery", "INCOMPLETE", "Enrollment-token state cannot be queried by the supported read-only API", remediation="An authorized organization administrator or operator can invoke the cancellation endpoint; its result covers unused tokens only and does not establish whether a token was previously consumed."),
+        ])
+        return findings
+    try:
+        if not re.fullmatch(r"[0-9a-fA-F-]{36}", organization_id) or not re.fullmatch(r"[0-9a-fA-F-]{36}", cluster_id):
+            raise ValueError("organization and cluster IDs must be UUIDs")
+        token = _read_bearer_token(token_file)
+        base = f"/v1/organizations/{organization_id}/clusters/{cluster_id}"
+        key_doc = _recovery_api_get(api_url, base + "/registration-recovery-operator-keys", token, ca_file)
+        keys = key_doc.get("items")
+        if not isinstance(keys, list):
+            raise ValueError("recovery-key response schema is unsupported")
+        active = [item for item in keys if isinstance(item, dict) and item.get("state") == "Active"]
+        if len(active) == 1:
+            findings.append(DoctorFinding(
+                "recovery.operator-key", "recovery", "PASS",
+                "Exactly one active recovery-operator key is registered",
+                detail=f"{len(keys)} key generation record(s) are available; public key material is not displayed.",
+            ))
+        else:
+            findings.append(DoctorFinding(
+                "recovery.operator-key", "recovery", "ERROR" if len(active) > 1 else "INCOMPLETE",
+                "Recovery-operator key state is missing or ambiguous",
+                detail=f"{len(active)} active key record(s) among {len(keys)} total records; key material is not displayed.",
+                remediation="Use the supported two-administrator recovery-key lifecycle; do not edit trust records directly.",
+            ))
+        membership_items: List[dict[str, Any]] = []
+        memberships_complete = True
+        for offset in range(0, 500, 100):
+            page = _recovery_api_get(
+                api_url,
+                f"/v1/organizations/{organization_id}/memberships?limit=100&offset={offset}",
+                token, ca_file,
+            )
+            items = page.get("items")
+            if not isinstance(items, list):
+                raise ValueError("membership response schema is unsupported")
+            membership_items.extend(item for item in items if isinstance(item, dict))
+            if len(items) < 100:
+                break
+            if offset == 400:
+                memberships_complete = False
+        admins = {item.get("subject") for item in membership_items if item.get("role") == "administrator" and isinstance(item.get("subject"), str)}
+        approvers = {item.get("subject") for item in membership_items if item.get("role") == "approver" and isinstance(item.get("subject"), str)}
+        findings.append(DoctorFinding(
+            "recovery.admin-quorum", "recovery", "WARN" if len(admins) >= 2 else "INCOMPLETE",
+            f"{'At least ' if not memberships_complete else ''}{len(admins)} distinct administrator account(s) are configured; human independence is unverified",
+            remediation="Confirm two genuinely distinct, available human organization administrators before a recovery-key rotation. Account count alone does not prove two-person independence.",
+        ))
+        findings.append(DoctorFinding(
+            "recovery.separate-approver", "recovery", "WARN" if approvers else "INCOMPLETE",
+            "Approver-role account presence is visible; separate human approval is not established by account configuration",
+            detail=f"{len(approvers)} approver-role account(s) configured; approver role does not replace the two-administrator key-rotation quorum.",
+            remediation="Use a distinct human approver for recovery authorization and two distinct human administrators for key rotation.",
+        ))
+        findings.extend([
+            DoctorFinding("recovery.renewal-telemetry", "recovery", "INCOMPLETE", "Proactive renewal status is not exposed by the read-only recovery APIs", remediation="Check Agent renewal telemetry through the supported operational status view; do not infer renewal success from certificate validity alone."),
+            DoctorFinding("recovery.enrollment-token", "recovery", "INCOMPLETE", "Enrollment-token state cannot be queried by the supported read-only API", remediation="An authorized organization administrator or operator can invoke the cancellation endpoint; its result covers unused tokens only and does not establish whether a token was previously consumed."),
+        ])
+    except (OSError, UnicodeError, ValueError, urllib.error.URLError, urllib.error.HTTPError, TimeoutError, json.JSONDecodeError) as exc:
+        # Deliberately omit exception text: HTTP errors and parsing context may carry
+        # request or response data. Only disclose the failure class.
+        status = "ERROR" if isinstance(exc, (urllib.error.HTTPError, ssl.SSLError)) else "INCOMPLETE"
+        findings.append(DoctorFinding(
+            "recovery.hub-prerequisites", "recovery", status,
+            "Could not verify Hub recovery prerequisites using the supported read-only API",
+            detail=f"Failure type: {type(exc).__name__}; response bodies and credentials were suppressed.",
+            remediation="Check HTTPS trust, administrator read permissions, API version, and the private token file without sharing credential contents.",
+        ))
+    return findings
+
+
 def check_preflight_section(
     package_dir: Optional[Path],
     overlay_dir: Optional[Path],
@@ -849,6 +1074,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cluster", action="store_true", help="Run read-only allowlisted Kubernetes cluster checks")
     p.add_argument("--security", action="store_true", help="Run host security posture checks (SELinux, FIPS, certs)")
     p.add_argument("--host-executor", action="store_true", help="Read-only check of a locally installed restricted Debian host-executor profile")
+    p.add_argument("--recovery-readiness", action="store_true", help="Read-only Agent certificate and Hub recovery-prerequisite checks")
     p.add_argument("--output", choices=("text", "json"), default="text", help="Output format (default: text)")
     p.add_argument("--package-dir", type=Path, default=None, help="Extracted KORDEX package directory for --preflight")
     p.add_argument("--overlay-dir", type=Path, default=None, help="Overlay directory for --preflight")
@@ -861,6 +1087,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--context", default=None, help="Explicit Kubernetes context for --cluster")
     p.add_argument("--expected-cluster-uid", default=None, help="Expected kube-system namespace UID for --cluster")
     p.add_argument("--cert", dest="certs", action="append", type=Path, default=[], help="PEM cert to inspect under --security")
+    p.add_argument("--agent-cert", type=Path, default=None, help="Agent client certificate PEM to inspect under --recovery-readiness (never a private key)")
+    p.add_argument("--renewal-window-hours", type=int, default=168, help="Certificate expiry warning window for --recovery-readiness (default: 168)")
+    p.add_argument("--api-url", default=None, help="HTTPS Hub origin for --recovery-readiness; normal TLS verification is always enabled")
+    p.add_argument("--token-file", type=Path, default=None, help="0600-or-stricter administrator bearer token file; its contents are never displayed")
+    p.add_argument("--api-ca", type=Path, default=None, help="Optional CA bundle for private Hub PKI under --recovery-readiness")
+    p.add_argument("--organization-id", default=None, help="Organization UUID for --recovery-readiness")
+    p.add_argument("--cluster-id", default=None, help="Cluster UUID for --recovery-readiness")
     p.add_argument("--bundle-dir", type=Path, default=None, help="Fresh directory path for sanitized 0700 support bundle")
     return p
 
@@ -868,7 +1101,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    run_all = not (args.preflight or args.cluster or args.security or args.host_executor)
+    run_all = not (args.preflight or args.cluster or args.security or args.host_executor or args.recovery_readiness)
 
     findings: List[DoctorFinding] = []
     findings.extend(check_host_prerequisites())
@@ -899,6 +1132,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
     if args.host_executor:
         findings.extend(check_host_executor_profile())
+    if args.recovery_readiness:
+        if args.renewal_window_hours < 1 or args.renewal_window_hours > 8760:
+            parser.error("--renewal-window-hours must be between 1 and 8760")
+        findings.extend(check_recovery_readiness(
+            args.api_url, args.token_file, args.organization_id, args.cluster_id,
+            args.api_ca, args.agent_cert, args.renewal_window_hours, args.offline,
+        ))
 
     sanitized = [
         DoctorFinding(

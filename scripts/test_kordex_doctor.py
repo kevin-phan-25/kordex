@@ -177,6 +177,116 @@ class TestKordexDoctor(unittest.TestCase):
         self.assertEqual(json.loads(out)["verdict"], "INCOMPLETE")
         check.assert_called_once_with()
 
+    def test_recovery_readiness_counts_accounts_without_claiming_human_independence(self) -> None:
+        token = "synthetic-never-valid-token"
+        key_path = "/v1/organizations/11111111-1111-4111-8111-111111111111/clusters/22222222-2222-4222-8222-222222222222/registration-recovery-operator-keys"
+        membership_path = "/v1/organizations/11111111-1111-4111-8111-111111111111/memberships?limit=100&offset=0"
+        responses = {
+            key_path: {"items": [{"state": "Revoked", "generation": 1}, {"state": "Active", "generation": 2, "keyId": "not-rendered"}]},
+            membership_path: {"items": [
+                {"subject": "admin-a", "role": "administrator"},
+                {"subject": "admin-b", "role": "administrator"},
+                {"subject": "approver-a", "role": "approver"},
+            ]},
+        }
+        def fake_get(api_url, path, actual_token, ca_file):
+            self.assertEqual(actual_token, token)
+            return responses[path]
+
+        with tempfile.TemporaryDirectory() as td:
+            token_file = Path(td) / "token"
+            token_file.write_text(token, encoding="utf-8")
+            token_file.chmod(0o600)
+            with patch.object(doctor, "_recovery_api_get", side_effect=fake_get), patch.object(
+                doctor, "_read_bearer_token", return_value=token
+            ):
+                findings = doctor.check_recovery_readiness(
+                    "https://hub.example", token_file,
+                    "11111111-1111-4111-8111-111111111111",
+                    "22222222-2222-4222-8222-222222222222", None, None, 168,
+                )
+        by_id = {finding.check_id: finding for finding in findings}
+        self.assertEqual(by_id["recovery.operator-key"].status, "PASS")
+        self.assertEqual(by_id["recovery.admin-quorum"].status, "WARN")
+        self.assertIn("human independence is unverified", by_id["recovery.admin-quorum"].summary)
+        self.assertIn("does not replace", by_id["recovery.separate-approver"].detail)
+        rendered = json.dumps([finding.__dict__ for finding in findings])
+        for sensitive_or_internal in (token, "admin-a", "admin-b", "approver-a", "not-rendered"):
+            self.assertNotIn(sensitive_or_internal, rendered)
+
+    def test_recovery_token_file_requires_private_user_owned_regular_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            token_file = Path(td) / "token"
+            token_file.write_text("synthetic-token", encoding="utf-8")
+            token_file.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, "permissions"):
+                doctor._read_bearer_token(token_file)
+            token_file.chmod(0o600)
+            link = Path(td) / "token-link"
+            link.symlink_to(token_file)
+            with self.assertRaisesRegex(ValueError, "non-symlink"):
+                doctor._read_bearer_token(link)
+
+    def test_recovery_api_url_requires_https_and_does_not_follow_redirects(self) -> None:
+        with self.assertRaisesRegex(ValueError, "HTTPS origin"):
+            doctor._recovery_api_get("http://hub.example", "/v1/test", "synthetic-token", None)
+
+    def test_agent_certificate_expiry_is_reported_without_certificate_contents(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cert = Path(td) / "agent.crt"
+            cert.write_text("synthetic-certificate-pem", encoding="utf-8")
+            not_before = (doctor.datetime.datetime.now(doctor.datetime.timezone.utc) - doctor.datetime.timedelta(hours=1))
+            expiry = (doctor.datetime.datetime.now(doctor.datetime.timezone.utc) + doctor.datetime.timedelta(hours=2))
+            openssl_dates = (
+                f"notBefore={not_before.strftime('%b %d %H:%M:%S %Y GMT')}\n"
+                f"notAfter={expiry.strftime('%b %d %H:%M:%S %Y GMT')}\n"
+            )
+            with patch.object(doctor.shutil, "which", return_value="/usr/bin/openssl"), patch.object(
+                doctor.subprocess, "run",
+                return_value=subprocess.CompletedProcess([], 0, stdout=openssl_dates, stderr=""),
+            ):
+                findings = doctor.check_agent_certificate(cert, 24)
+        self.assertEqual(findings[0].status, "WARN")
+        self.assertIn("renewal window", findings[0].summary)
+        self.assertNotIn("synthetic-certificate-pem", json.dumps(findings[0].__dict__))
+
+    def test_agent_certificate_not_yet_valid_is_an_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cert = Path(td) / "agent.crt"
+            cert.write_text("synthetic-certificate-pem", encoding="utf-8")
+            not_before = (doctor.datetime.datetime.now(doctor.datetime.timezone.utc) + doctor.datetime.timedelta(hours=1))
+            expiry = (doctor.datetime.datetime.now(doctor.datetime.timezone.utc) + doctor.datetime.timedelta(days=30))
+            openssl_dates = (
+                f"notBefore={not_before.strftime('%b %d %H:%M:%S %Y GMT')}\n"
+                f"notAfter={expiry.strftime('%b %d %H:%M:%S %Y GMT')}\n"
+            )
+            with patch.object(doctor.shutil, "which", return_value="/usr/bin/openssl"), patch.object(
+                doctor.subprocess, "run",
+                return_value=subprocess.CompletedProcess([], 0, stdout=openssl_dates, stderr=""),
+            ):
+                finding = doctor.check_agent_certificate(cert, 24)[0]
+        self.assertEqual(finding.status, "ERROR")
+        self.assertIn("not yet valid", finding.summary)
+
+    def test_recovery_cli_reports_unavailable_renewal_and_token_status_without_false_pass(self) -> None:
+        rc, out = _run(["--recovery-readiness", "--output", "json"])
+        self.assertEqual(rc, doctor.EXIT_INCOMPLETE)
+        payload = json.loads(out)
+        self.assertEqual(payload["verdict"], "INCOMPLETE")
+        ids = {finding["check_id"] for finding in payload["findings"]}
+        self.assertIn("recovery.renewal-telemetry", ids)
+        self.assertIn("recovery.enrollment-token", ids)
+
+    def test_recovery_readiness_offline_mode_never_queries_hub(self) -> None:
+        with patch.object(doctor, "_recovery_api_get") as get:
+            findings = doctor.check_recovery_readiness(
+                "https://hub.example", Path("/unused"),
+                "11111111-1111-4111-8111-111111111111",
+                "22222222-2222-4222-8222-222222222222", None, None, 168, offline=True,
+            )
+        self.assertIn("recovery.offline", {finding.check_id for finding in findings})
+        get.assert_not_called()
+
     def test_offline_security_json_output_and_fresh_sanitized_bundle(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             bundle = Path(td) / "support-bundle"
