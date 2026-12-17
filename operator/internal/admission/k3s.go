@@ -34,8 +34,9 @@ import (
 )
 
 const (
-	K3sOperationAnnotation = "kordex.io/operation-id"
-	K3sJobControllerUser   = "system:kube-controller-manager"
+	K3sOperationAnnotation            = "kordex.io/operation-id"
+	K3sJobControllerUser              = "system:kube-controller-manager"
+	K3sTTLAfterFinishedControllerUser = "system:serviceaccount:kube-system:ttl-after-finished-controller"
 )
 
 var sucPlanGVR = schema.GroupVersionResource{Group: "upgrade.cattle.io", Version: "v1", Resource: "plans"}
@@ -45,16 +46,17 @@ var sucPlanGVR = schema.GroupVersionResource{Group: "upgrade.cattle.io", Version
 // The execution capability remains unavailable unless a separately configured
 // Kordex controller advances the durable checkpoint before unpausing a Job.
 type K3sBoundary struct {
-	Reader                 client.Reader
-	Kube                   kubernetes.Interface
-	Dynamic                dynamic.Interface
-	Keys                   map[string]ed25519.PublicKey
-	ClusterID              string
-	OperationNamespace     string
-	SUCNamespace           string
-	OperatorServiceAccount string
-	JobControllerPrincipal string
-	Now                    func() time.Time
+	Reader                              client.Reader
+	Kube                                kubernetes.Interface
+	Dynamic                             dynamic.Interface
+	Keys                                map[string]ed25519.PublicKey
+	ClusterID                           string
+	OperationNamespace                  string
+	SUCNamespace                        string
+	OperatorServiceAccount              string
+	JobControllerPrincipal              string
+	TTLAfterFinishedControllerPrincipal string
+	Now                                 func() time.Time
 }
 
 func (b *K3sBoundary) Handle(ctx context.Context, req admission.Request) admission.Response {
@@ -387,7 +389,7 @@ func (b *K3sBoundary) handleJob(ctx context.Context, req admission.Request) admi
 		}
 		recovered := state.checkpoint.WorkloadsRecovered && (state.checkpoint.Phase == protocol.K3sCheckpointWorkloadRecovery || state.checkpoint.Phase == protocol.K3sCheckpointCompleted)
 		jobController := b.JobControllerPrincipal
-		principalAllowed := req.UserInfo.Username == operator || req.UserInfo.Username == controller || (jobController != "" && req.UserInfo.Username == jobController)
+		principalAllowed := isSUCJobCleanupPrincipalAllowed(req.UserInfo.Username, operator, controller, jobController, b.TTLAfterFinishedControllerPrincipal)
 		if state.checkpoint.JobUID == "" || string(job.UID) != state.checkpoint.JobUID || !terminal || job.Status.Active != 0 {
 			return admission.Denied("Job cleanup requires a terminal exact-UID operation Job and durable workload recovery")
 		}
@@ -431,6 +433,12 @@ func (b *K3sBoundary) handleJob(ctx context.Context, req admission.Request) admi
 		return denyOrError(err)
 	}
 	return admission.Allowed("SUC Job matches the operation-bound execution profile")
+}
+
+func isSUCJobCleanupPrincipalAllowed(principal, operator, sucController, jobController, ttlAfterFinishedController string) bool {
+	return principal == operator || principal == sucController ||
+		(jobController != "" && principal == jobController) ||
+		(ttlAfterFinishedController != "" && principal == ttlAfterFinishedController)
 }
 
 func operatorMayDeleteFencedK3sJob(principal, operator string, checkpoint protocol.K3sUpgradeCheckpoint, job *batchv1.Job, node *corev1.Node, operationID string, maintenanceUID types.UID) bool {

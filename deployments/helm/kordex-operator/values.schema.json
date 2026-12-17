@@ -36,6 +36,7 @@
         "enabled": {"type": "boolean"},
         "sucNamespace": {"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"},
         "jobControllerPrincipal": {"type": "string", "minLength": 1, "maxLength": 253},
+        "ttlAfterFinishedControllerPrincipal": {"type": "string", "minLength": 1, "maxLength": 253},
         "tlsSecretName": {"type": "string", "minLength": 1, "maxLength": 253, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"},
         "caBundle": {"type": "string"},
         "ingressPeers": {
@@ -59,7 +60,7 @@
       "allOf": [{
         "if": {"properties": {"enabled": {"const": true}}, "required": ["enabled"]},
         "then": {
-          "required": ["caBundle", "ingressPeers", "jobControllerPrincipal"],
+          "required": ["caBundle", "ingressPeers", "jobControllerPrincipal", "ttlAfterFinishedControllerPrincipal"],
           "properties": {
             "caBundle": {"minLength": 1},
             "ingressPeers": {"minItems": 1}

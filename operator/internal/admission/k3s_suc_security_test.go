@@ -76,6 +76,37 @@ func TestSafeSUCControllerTemplateRejectsAmbiguousSecuritySettings(t *testing.T)
 	}
 }
 
+func TestSUCJobCleanupPrincipalsAreExplicit(t *testing.T) {
+	operator := "system:serviceaccount:kordex-system:kordex-operator"
+	suc := "system:serviceaccount:system-upgrade:system-upgrade"
+	jobController := "system:serviceaccount:kube-system:job-controller"
+	ttlController := K3sTTLAfterFinishedControllerUser
+	cases := []struct {
+		name          string
+		principal     string
+		configuredTTL bool
+		want          bool
+	}{
+		{name: "operator", principal: operator, want: true},
+		{name: "SUC controller", principal: suc, want: true},
+		{name: "configured Job controller", principal: jobController, want: true},
+		{name: "configured TTL after finished controller", principal: ttlController, configuredTTL: true, want: true},
+		{name: "unrelated service account", principal: "system:serviceaccount:kube-system:other", want: false},
+		{name: "unconfigured TTL controller", principal: ttlController, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			configuredTTL := ""
+			if tc.configuredTTL {
+				configuredTTL = ttlController
+			}
+			if got := isSUCJobCleanupPrincipalAllowed(tc.principal, operator, suc, jobController, configuredTTL); got != tc.want {
+				t.Fatalf("cleanup principal allowed = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestK3sPrivilegedPodClassificationFailsClosed(t *testing.T) {
 	if !k3sPrivilegedPod(corev1.PodSpec{}) {
 		t.Fatal("empty/default PodSpec was not treated as unsafe")
