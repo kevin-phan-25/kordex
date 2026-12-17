@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
@@ -62,6 +63,8 @@ def main() -> int:
     target_sha256 = hashlib.sha256(args.target_package.read_bytes()).hexdigest()
     if not re.fullmatch(r"[a-f0-9]{64}", args.target_sha256) or target_sha256 != args.target_sha256:
         raise RuntimeError("target package checksum differs from the supplied verified digest")
+    if args.baseline_version == args.target_version:
+        raise RuntimeError("baseline and target package versions must differ")
 
     network = "kordex-ee-test-" + uuid.uuid4().hex[:10]
     fixture_name = "kordex-ee-ssh-" + uuid.uuid4().hex[:10]
@@ -105,20 +108,38 @@ def main() -> int:
             known_file.write_text("worker-01 " + host_key[0] + " " + host_key[1] + "\n", encoding="ascii")
             known_file.chmod(0o444)
 
-            root_login = run([
+            # Podman rootless maps container UID 1000 to its subordinate range.
+            # Make the key readable before any SSH probe, including the negative
+            # root-login check, so a local key-permission failure cannot pass it.
+            unshare_chown(private_dir, "1000:1000")
+
+            root_login_args = [
                 "podman", "run", "--rm", "--passwd=false", "--user", "1000:1000",
                 "--read-only", *target_arch_args, "--cap-drop=all", "--security-opt=no-new-privileges",
                 "--network", network,
                 "-v", f"{private_dir}:/run/kordex-ssh:ro,Z",
                 "-v", f"{known_dir}:/run/kordex-known-hosts:ro,Z",
                 "--entrypoint", "/usr/bin/ssh", image,
-                "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "StrictHostKeyChecking=yes",
                 "-o", "UserKnownHostsFile=/run/kordex-known-hosts/known_hosts",
                 "-o", "HostKeyAlias=worker-01", "-o", "IdentitiesOnly=yes",
                 "-i", "/run/kordex-ssh/id_ed25519", "root@" + address, "true",
-            ], capture=True, check=False)
-            if root_login.returncode == 0:
-                raise RuntimeError("the disposable SSH fixture unexpectedly accepted direct root authentication")
+            ]
+            root_login = None
+            deadline = time.monotonic() + 12
+            while time.monotonic() < deadline:
+                root_login = run(root_login_args, capture=True, check=False)
+                if (root_login.returncode == 255 and
+                        "Permission denied (publickey)" in (root_login.stdout or "")):
+                    break
+                if "Connection refused" not in (root_login.stdout or ""):
+                    raise RuntimeError(
+                        "root SSH probe failed for a reason other than authentication rejection:\n" +
+                        (root_login.stdout or "<no output>")
+                    )
+                time.sleep(0.25)
+            else:
+                raise RuntimeError("SSH fixture did not reach an authentication decision before timeout")
 
             distro_version = run(["podman", "exec", fixture_name, "cat", "/etc/debian_version"], capture=True).stdout.strip()
             if not distro_version.startswith("13."):
@@ -175,10 +196,8 @@ def main() -> int:
             request_file.write_text(json.dumps(request), encoding="utf-8")
             request_file.chmod(0o444)
 
-            # Podman rootless maps container UID 1000 to its subordinate range.
-            # Prepare only this disposable runtime directory, then restore its host
-            # ownership before TemporaryDirectory removes test-generated files.
-            unshare_chown(private_dir, "1000:1000")
+            # Prepare only this disposable runtime directory, then restore its
+            # host ownership before TemporaryDirectory removes test-generated files.
             unshare_chown(runtime_dir, "1000:1000")
             diagnostic_args = (
                 ["-e", "KORDEX_EE_DIAGNOSTIC_OUTPUT=true"]
