@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Exercise the built Ansible EE as UID 1000 without Podman passwd injection."""
+"""Exercise the restricted Debian preflight over pinned non-root SSH in an isolated container."""
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -36,6 +38,12 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--image", required=True, help="already-built local Ansible EE image")
     parser.add_argument("--arch", choices=("amd64", "arm64"), help="target image architecture to execute")
+    parser.add_argument("--baseline-package", required=True, type=Path)
+    parser.add_argument("--target-package", required=True, type=Path)
+    parser.add_argument("--package-name", required=True)
+    parser.add_argument("--baseline-version", required=True)
+    parser.add_argument("--target-version", required=True)
+    parser.add_argument("--target-sha256", required=True)
     args = parser.parse_args()
     image = args.image
     image_info = json.loads(run(["podman", "image", "inspect", image], capture=True).stdout)[0]
@@ -47,6 +55,13 @@ def main() -> int:
     digest = image_info.get("Digest", "")
     if not digest.startswith("sha256:") or len(digest) != 71:
         raise RuntimeError("Podman did not report a local manifest digest for the built EE image")
+    if not args.baseline_package.is_file() or args.baseline_package.is_symlink():
+        raise RuntimeError("baseline package must be a regular, non-symlink file")
+    if not args.target_package.is_file() or args.target_package.is_symlink():
+        raise RuntimeError("target package must be a regular, non-symlink file")
+    target_sha256 = hashlib.sha256(args.target_package.read_bytes()).hexdigest()
+    if not re.fullmatch(r"[a-f0-9]{64}", args.target_sha256) or target_sha256 != args.target_sha256:
+        raise RuntimeError("target package checksum differs from the supplied verified digest")
 
     network = "kordex-ee-test-" + uuid.uuid4().hex[:10]
     fixture_name = "kordex-ee-ssh-" + uuid.uuid4().hex[:10]
@@ -90,25 +105,53 @@ def main() -> int:
             known_file.write_text("worker-01 " + host_key[0] + " " + host_key[1] + "\n", encoding="ascii")
             known_file.chmod(0o444)
 
+            root_login = run([
+                "podman", "run", "--rm", "--passwd=false", "--user", "1000:1000",
+                "--read-only", *target_arch_args, "--cap-drop=all", "--security-opt=no-new-privileges",
+                "--network", network,
+                "-v", f"{private_dir}:/run/kordex-ssh:ro,Z",
+                "-v", f"{known_dir}:/run/kordex-known-hosts:ro,Z",
+                "--entrypoint", "/usr/bin/ssh", image,
+                "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                "-o", "UserKnownHostsFile=/run/kordex-known-hosts/known_hosts",
+                "-o", "HostKeyAlias=worker-01", "-o", "IdentitiesOnly=yes",
+                "-i", "/run/kordex-ssh/id_ed25519", "root@" + address, "true",
+            ], capture=True, check=False)
+            if root_login.returncode == 0:
+                raise RuntimeError("the disposable SSH fixture unexpectedly accepted direct root authentication")
+
             distro_version = run(["podman", "exec", fixture_name, "cat", "/etc/debian_version"], capture=True).stdout.strip()
             if not distro_version.startswith("13."):
                 raise RuntimeError(f"fixture is outside supported Debian 13 range: {distro_version}")
-            bash_version = run(["podman", "exec", fixture_name, "dpkg-query", "-W", "-f=${Version}", "bash"], capture=True).stdout.strip()
+            run(["podman", "cp", str(args.baseline_package), fixture_name + ":/tmp/kordex-baseline.deb"])
+            run(["podman", "cp", str(args.target_package), fixture_name + ":/tmp/kordex-target.deb"])
+            baseline_name = run(["podman", "exec", fixture_name, "dpkg-deb", "--field", "/tmp/kordex-baseline.deb", "Package"], capture=True).stdout.strip()
+            baseline_version = run(["podman", "exec", fixture_name, "dpkg-deb", "--field", "/tmp/kordex-baseline.deb", "Version"], capture=True).stdout.strip()
+            target_name = run(["podman", "exec", fixture_name, "dpkg-deb", "--field", "/tmp/kordex-target.deb", "Package"], capture=True).stdout.strip()
+            target_version = run(["podman", "exec", fixture_name, "dpkg-deb", "--field", "/tmp/kordex-target.deb", "Version"], capture=True).stdout.strip()
+            expected_metadata = (args.package_name, args.baseline_version, args.package_name, args.target_version)
+            if (baseline_name, baseline_version, target_name, target_version) != expected_metadata:
+                raise RuntimeError("Debian package metadata differs from the requested operation fixture")
+            run(["podman", "exec", fixture_name, "dpkg", "-i", "/tmp/kordex-baseline.deb"])
+            run(["podman", "exec", fixture_name, "install", "-d", "-o", "root", "-g", "root", "-m", "0755", "/var/cache/kordex/artifacts"])
+            run(["podman", "exec", fixture_name, "install", "-o", "root", "-g", "root", "-m", "0644", "/tmp/kordex-target.deb", "/var/cache/kordex/artifacts/" + target_sha256 + ".deb"])
+            run(["podman", "exec", fixture_name, "rm", "-f", "/tmp/kordex-baseline.deb", "/tmp/kordex-target.deb"])
             machine_id = run(["podman", "exec", fixture_name, "cat", "/etc/machine-id"], capture=True, check=False).stdout.strip()
             if len(machine_id) != 32:
                 machine_id = hashlib.sha256((fixture_name + "-machine").encode()).hexdigest()[:32]
             boot_id = run(["podman", "exec", fixture_name, "cat", "/proc/sys/kernel/random/boot_id"], capture=True).stdout.strip()
 
             policy = {
-                "schemaVersion": 1, "id": "isolated-ssh-preflight", "osFamily": "debian",
+                "schemaVersion": 2, "id": "isolated-restricted-ssh-preflight",
+                "artifactMode": "OfflineArtifacts", "osFamily": "debian",
                 "osId": "debian", "osMajor": "13", "osMinor": "", "osPointRelease": distro_version,
                 "executionBackend": "ansible-ee", "actionMarkerVersion": 1,
-                "playbookCatalogId": "kordex.os-upgrade.debian.v2",
+                "playbookCatalogId": "kordex.os-upgrade.debian.restricted.v1",
                 "executionEnvironment": "registry.example/kordex/ansible-ee@" + digest,
-                "playbookDigest": hashlib.sha256((ROOT / "integrations/ansible-ee/upgrade-debian.yml").read_bytes()).hexdigest(),
+                "playbookDigest": hashlib.sha256((ROOT / "integrations/ansible-ee/upgrade-debian-restricted.yml").read_bytes()).hexdigest(),
                 "collectionsDigest": hashlib.sha256((ROOT / "integrations/ansible-ee/collections.lock").read_bytes()).hexdigest(),
                 "channel": "stable", "reboot": "Never", "preHooks": [], "postHooks": [],
-                "packages": [{"name": "bash", "version": bash_version}],
+                "packages": [{"name": args.package_name, "version": args.target_version, "artifactSHA256": target_sha256}],
                 "executionTimeout": 300_000_000_000, "rebootTimeout": 300_000_000_000,
                 "verificationTimeout": 300_000_000_000, "maxAttempts": 1,
             }
@@ -121,7 +164,12 @@ def main() -> int:
                 "operationId": str(uuid.uuid4()), "phase": "preflight", "rebootAuthorized": False,
                 "node": {"name": "worker-01", "uid": str(uuid.uuid4()), "address": address,
                          "machineId": machine_id, "bootId": boot_id},
+                "clusterId": str(uuid.uuid4()), "clusterUid": str(uuid.uuid4()),
                 "policy": policy,
+            }
+            request["command"] = {
+                "authorization": json.dumps({"developmentFixtureOnly": True}, separators=(",", ":")),
+                "signature": base64.b64encode(b"development-fixture".ljust(64, b"0")).decode("ascii"),
             }
             request["planDigest"] = upgrade.upgrade_policy_digest(policy)
             request_file.write_text(json.dumps(request), encoding="utf-8")
@@ -132,6 +180,11 @@ def main() -> int:
             # ownership before TemporaryDirectory removes test-generated files.
             unshare_chown(private_dir, "1000:1000")
             unshare_chown(runtime_dir, "1000:1000")
+            diagnostic_args = (
+                ["-e", "KORDEX_EE_DIAGNOSTIC_OUTPUT=true"]
+                if os.environ.get("KORDEX_EE_TEST_DIAGNOSTICS") == "true"
+                else []
+            )
             try:
                 probe_script = (
                     "test \"$(id -u)\" = 1000; test \"$(id -g)\" = 1000; "
@@ -157,7 +210,8 @@ def main() -> int:
                 result = run([
                     "podman", "run", "--rm", *target_arch_args, "--passwd=false", "--user", "1000:1000",
                     "--read-only", "--cap-drop=all", "--security-opt=no-new-privileges",
-                    "--network", network, "-e", "KORDEX_ANSIBLE_USER=root",
+                    "--network", network, "-e", "KORDEX_ANSIBLE_USER=kordex-maint",
+                    *diagnostic_args,
                     "-v", f"{request_file}:/etc/kordex/request.json:ro,Z",
                     "-v", f"{private_dir}:/run/kordex-ssh:ro,Z",
                     "-v", f"{known_dir}:/run/kordex-known-hosts:ro,Z",
@@ -178,10 +232,18 @@ def main() -> int:
                     if result.returncode != 1 or len(diagnostics) != 1 or errors != ["KORDEX_EE_ERROR=PlaybookFailedAmbiguous"]:
                         raise RuntimeError("supported read-only preflight failed outside the expected test-fixture gate:\n" + output)
                     diagnostic = json.loads(diagnostics[0])
-                    if diagnostic.get("taskName") != "Require systemd, amd64, and usable CPU, memory, and PID cgroups":
-                        raise RuntimeError("isolated fixture reached an unexpected safety gate: " + diagnostics[0])
+                    if diagnostic.get("taskName") != "Require the non-root Debian restricted profile":
+                        detail = output if os.environ.get("KORDEX_EE_TEST_DIAGNOSTICS") == "true" else diagnostics[0]
+                        raise RuntimeError("isolated fixture reached an unexpected safety gate: " + detail)
                     print("UID/GID 1000, no passwd injection, read-only root, UTF-8 locale, SSH host-key validation, Ansible catalog validation, and remote task execution passed")
                     print("read-only test fixture correctly stopped at the host systemd/cgroup safety gate; this container test is not host qualification")
+                observed_package = run([
+                    "podman", "exec", fixture_name, "dpkg-query", "--show",
+                    "--showformat=${db:Status-Status} ${Version}", "--", args.package_name,
+                ], capture=True).stdout.strip()
+                if observed_package != "installed " + args.baseline_version:
+                    raise RuntimeError("read-only preflight changed the fixture package version")
+                print("direct root SSH rejected; package remains at its baseline version")
             finally:
                 unshare_chown(runtime_dir, "0:0")
         finally:

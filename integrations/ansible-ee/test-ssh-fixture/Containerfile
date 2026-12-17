@@ -2,6 +2,8 @@ FROM docker.io/library/debian@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d5
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
     && apt-get install -y --no-install-recommends bash iptables openssh-server python3 sudo systemd \
+    && useradd --create-home --shell /bin/sh kordex-maint \
+    && passwd --delete kordex-maint \
     && mkdir -p /run/systemd/system /run/sshd /etc/kordex \
     && apt-get clean
 COPY entrypoint.sh /usr/local/sbin/kordex-ssh-fixture

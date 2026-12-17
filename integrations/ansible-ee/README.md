@@ -28,7 +28,18 @@ and do not inherit this restricted profile's guarantees.
 
 ## Build an EE image
 
-The candidate runtime uses `docker.io/library/python@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89` as its immutable base, then installs only the locked `ansible-core`, PyYAML and their Python dependencies. Pip is restricted to hash-locked wheels with `--only-binary=:all:`; release builds cannot fall back to source distributions. The OpenSSH client and security-relevant Alpine package updates are installed from per-architecture SHA-256 locks; build-time APK index refreshes are not used. The final image contains fixed `/etc/passwd` and `/etc/group` entries for `kordex` UID/GID 1000 and runs as UID/GID 1000:1000. Its sanitized Ansible environment sets `LANG` and `LC_ALL` to the image-verified `C.UTF-8`. The operator Job supplies writable `HOME`, `ANSIBLE_HOME`, and `ANSIBLE_LOCAL_TEMP` paths on its bounded work volume, and retains read-only root and restricted egress controls. `python3 scripts/test_ansible_ee_runtime_container.py --image <built-image>` exercises the image with Podman `--passwd=false`, read-only root, and an isolated key-authenticated SSH fixture. This candidate still requires independent review, hosted AMD64/ARM64 build verification, and build-authority approval before release use.
+The candidate runtime uses `docker.io/library/python@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89` as its immutable base, then installs only the locked `ansible-core`, PyYAML and their Python dependencies. Pip is restricted to hash-locked wheels with `--only-binary=:all:`; release builds cannot fall back to source distributions. The OpenSSH client and security-relevant Alpine package updates are installed from per-architecture SHA-256 locks; build-time APK index refreshes are not used. The final image contains fixed `/etc/passwd` and `/etc/group` entries for `kordex` UID/GID 1000 and runs as UID/GID 1000:1000. Its sanitized Ansible environment sets `LANG` and `LC_ALL` to the image-verified `C.UTF-8`. The operator Job supplies writable `HOME`, `ANSIBLE_HOME`, and `ANSIBLE_LOCAL_TEMP` paths on its bounded work volume, and retains read-only root and restricted egress controls. The runtime test uses a disposable Debian 13 SSH fixture and a locally verified package pair:
+
+```sh
+python3 scripts/test_ansible_ee_runtime_container.py \
+  --image <built-image> --arch amd64 \
+  --baseline-package <baseline.deb> --target-package <target.deb> \
+  --package-name dbus-session-bus-common \
+  --baseline-version 1.16.2-2 --target-version 1.16.6-0+deb13u1 \
+  --target-sha256 <verified-target-sha256>
+```
+
+This verifies non-root SSH, host-key pinning, EE catalog validation, and the restricted read-only preflight. The disposable container stops at its systemd/cgroup readiness gate; this is not a host upgrade, signed KORDEX campaign, or VM recovery qualification. The candidate still requires independent review, hosted AMD64/ARM64 build verification, and build-authority approval before release use.
 
 The build verifies and embeds the base image reference, Ansible runtime version, Python requirements lock, playbook digests, and collections-lock digest in image metadata and the fixed catalog. At runtime, the entrypoint rechecks the catalog files and installed Ansible version. Do not use a mutable base tag or treat a local image scan as release provenance.
 
