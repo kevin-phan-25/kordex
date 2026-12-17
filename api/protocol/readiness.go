@@ -11,7 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 )
 
-var strictK3sVersionPattern = regexp.MustCompile(`^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\+k3s[1-9]\d*(-rc[0-9]+)?$`)
+var strictK3sVersionPattern = regexp.MustCompile(`^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-(rc|alpha|beta)\.?[0-9]+)?\+k3s[1-9]\d*$`)
 
 // ReadinessStatus classifies maintenance readiness without ever promoting
 // unknown or unqualified states into Eligible.

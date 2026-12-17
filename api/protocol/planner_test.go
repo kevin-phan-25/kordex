@@ -147,6 +147,9 @@ func TestK3sDistributionEvidenceMatrix(t *testing.T) {
 		wantCode       string
 	}{
 		{"verified-k3s", "k3s", "v1.31.4+k3s1", true, ReadinessEligible, ""},
+		{"verified-k3s-prerelease-rc", "k3s", "v1.37.4-rc3+k3s1", true, ReadinessEligible, ""},
+		{"malformed-k3s-empty-prerelease", "k3s", "v1.37.4-+k3s1", true, ReadinessUnknown, "MalformedK3sVersionEvidence"},
+		{"malformed-k3s-zero-build", "k3s", "v1.37.4+k3s0", true, ReadinessUnknown, "MalformedK3sVersionEvidence"},
 		{"missing-distribution", "", "v1.31.4+k3s1", true, ReadinessUnknown, "K3sDistributionEvidenceMissing"},
 		{"stale-distribution", "k3s", "v1.31.4+k3s1", false, ReadinessUnknown, "NodeInventoryStaleOrMissing"},
 		{"generic-kubernetes", "kubernetes", "v1.31.4", true, ReadinessUnsupported, "NonK3sDistribution"},
@@ -603,6 +606,48 @@ func TestCodexReviewR1R2R6MultiPodPackingDaemonSetPeerOverheadInvalidPeerAndGPUW
 			if gpuActive > 1 {
 				t.Fatalf("R6: expected g1 and g2 split across waves due to shared 1-GPU spare pool, got wave %+v", w)
 			}
+		}
+	}
+
+	// R5+R6: 4 workers (w1 free spare, w2 actively reserved, w3 & w4 each using 1 GPU / 4 CPU).
+	// Canary wave takes w1 (1 node); remaining worker wave considers w3 and w4 concurrently
+	// with MaxConcurrentPerCluster=2. Because w2 is actively reserved, it MUST NOT contribute
+	// its free CPU/GPU to peer capacity — so w3 and w4 (needing 2 GPUs / 8 CPU together)
+	// exceed w1's remaining 1 GPU / 4 CPU and MUST be split into separate waves!
+	resvPlan, err := PlanFleetMaintenance("org-1", []ReadinessAssessmentInput{{
+		ClusterID: "11111111-1111-4111-8111-111111111111", ClusterName: "resv-wave",
+		Connected: true, RegistrationLifecycleState: "Active",
+		InventoryObservedAt: &now, InventoryFresh: true,
+		WorkloadInventoryObserved: &now, WorkloadInventoryFresh: true,
+		PolicyCatalogObserved: &now, PolicyCatalogFresh: true,
+		ReservedNodes: []string{"u2"},
+		Nodes: []Node{
+			{Name: "w1", UID: "u1", Ready: true, Zone: "z1", Capacity: map[string]string{"nvidia.com/gpu": "1"}, Allocatable: map[string]string{"cpu": "4", "memory": "16Gi", "nvidia.com/gpu": "1"}},
+			{Name: "w2", UID: "u2", Ready: true, Zone: "z2", Capacity: map[string]string{"nvidia.com/gpu": "1"}, Allocatable: map[string]string{"cpu": "4", "memory": "16Gi", "nvidia.com/gpu": "1"}},
+			{Name: "w3", UID: "u3", Ready: true, Zone: "z3", Capacity: map[string]string{"nvidia.com/gpu": "1"}, Allocatable: map[string]string{"cpu": "4", "memory": "16Gi", "nvidia.com/gpu": "1"}},
+			{Name: "w4", UID: "u4", Ready: true, Zone: "z4", Capacity: map[string]string{"nvidia.com/gpu": "1"}, Allocatable: map[string]string{"cpu": "4", "memory": "16Gi", "nvidia.com/gpu": "1"}},
+		},
+		WorkloadInventory: &ClusterWorkloadInventory{
+			ObservedAt: now, State: "Observed", PodObservationsComplete: true,
+			PodObservations: []PodObservation{
+				{Namespace: "ml", Name: "job-w3", NodeName: "w3", Containers: []PodContainerEvidence{{Name: "c", Kind: "container", Requests: map[string]string{"cpu": "3", "nvidia.com/gpu": "1"}}}},
+				{Namespace: "ml", Name: "job-w4", NodeName: "w4", Containers: []PodContainerEvidence{{Name: "c", Kind: "container", Requests: map[string]string{"cpu": "3", "nvidia.com/gpu": "1"}}}},
+			},
+			StorageSystems: ClusterStorageSystems{
+				RookCeph: StorageSystemEvidence{System: "rook-ceph", State: "NotInstalled"},
+				Longhorn: StorageSystemEvidence{System: "longhorn", State: "NotInstalled"},
+			},
+		},
+	}}, MaintenancePlanRequest{Operation: OperationDrainAndVerify, MaxConcurrentPerCluster: 2, CanaryCount: 1}, now)
+	if err != nil {
+		t.Fatalf("R5 resvPlan failed: %v", err)
+	}
+	if resvPlan.PlannedNodes != 3 || resvPlan.ExcludedCount != 1 {
+		t.Fatalf("R5: expected planned=3 excluded=1, got planned=%d excluded=%d", resvPlan.PlannedNodes, resvPlan.ExcludedCount)
+	}
+	for _, w := range resvPlan.Waves {
+		if len(w.Targets) > 1 {
+			t.Fatalf("R5: reserved node w2 must not contribute free CPU/GPU to justify concurrent wave of 2 workers, got wave %+v", w)
 		}
 	}
 }

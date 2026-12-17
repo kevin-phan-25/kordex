@@ -198,12 +198,22 @@ func PlanFleetMaintenance(orgID string, inputs []ReadinessAssessmentInput, req M
 			}
 		}
 
+		reservedSet := map[string]bool{}
+		for _, rn := range in.ReservedNodes {
+			if rn != "" {
+				reservedSet[rn] = true
+			}
+		}
+		isReserved := func(n Node) bool {
+			return reservedSet[n.Name] || (n.UID != "" && reservedSet[n.UID])
+		}
+
 		nodeByName := map[string]Node{}
 		clusterNodeCap[in.ClusterID] = map[string]nodeCapacity{}
 		clusterTotalFreeOther[in.ClusterID] = map[string]int64{}
 		for _, n := range in.Nodes {
 			nodeByName[n.Name] = n
-			if !n.ControlPlane && n.Ready && !n.Unschedulable {
+			if !n.ControlPlane && n.Ready && !n.Unschedulable && !isReserved(n) {
 				readyWorkersByCluster[in.ClusterID]++
 				var drainCPU, drainMem, occCPU, occMem int64
 				var drainOther, occOther map[string]int64

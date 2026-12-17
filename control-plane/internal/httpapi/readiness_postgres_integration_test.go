@@ -705,7 +705,7 @@ func TestActiveOperationReservationBlocksReadinessAndPlannerInPostgres(t *testin
 		t.Fatalf("enroll: %v", err)
 	}
 
-	w1UID, w2UID, w3UID := store.NewID(), store.NewID(), store.NewID()
+	w1UID, w2UID, w3UID, w4UID := store.NewID(), store.NewID(), store.NewID(), store.NewID()
 	now := time.Now().UTC()
 	if err := db.AcceptReport(ctx, cl.ID, id.KeyID, store.NewID(), protocol.Report{
 		ClusterUID: clUID, Version: 1, ObservedAt: now, KubernetesVersion: "v1.31.4",
@@ -713,9 +713,14 @@ func TestActiveOperationReservationBlocksReadinessAndPlannerInPostgres(t *testin
 			{Name: "w1", UID: w1UID, Ready: true, Zone: "z1", Allocatable: map[string]string{"cpu": "4", "memory": "8Gi"}},
 			{Name: "w2", UID: w2UID, Ready: true, Zone: "z2", Allocatable: map[string]string{"cpu": "4", "memory": "8Gi"}},
 			{Name: "w3", UID: w3UID, Ready: true, Zone: "z3", Allocatable: map[string]string{"cpu": "4", "memory": "8Gi"}},
+			{Name: "w4", UID: w4UID, Ready: true, Zone: "z4", Allocatable: map[string]string{"cpu": "4", "memory": "8Gi"}},
 		},
 		WorkloadInventory: &protocol.ClusterWorkloadInventory{
 			ObservedAt: now, State: "Observed", PodObservationsComplete: true,
+			PodObservations: []protocol.PodObservation{
+				{Namespace: "app", Name: "p3", NodeName: "w3", Containers: []protocol.PodContainerEvidence{{Name: "c", Kind: "container", Requests: map[string]string{"cpu": "3", "memory": "1Gi"}}}},
+				{Namespace: "app", Name: "p4", NodeName: "w4", Containers: []protocol.PodContainerEvidence{{Name: "c", Kind: "container", Requests: map[string]string{"cpu": "3", "memory": "1Gi"}}}},
+			},
 			StorageSystems: protocol.ClusterStorageSystems{
 				RookCeph: protocol.StorageSystemEvidence{System: "rook-ceph", State: "NotInstalled", Source: "api", Summary: "Not installed", Resources: []string{}, Pods: []string{}},
 				Longhorn: protocol.StorageSystemEvidence{System: "longhorn", State: "NotInstalled", Source: "api", Summary: "Not installed", Resources: []string{}, Pods: []string{}},
@@ -768,8 +773,9 @@ func TestActiveOperationReservationBlocksReadinessAndPlannerInPostgres(t *testin
 		t.Fatalf("expected NodeReservedByActiveMaintenance finding on w2, got %+v", report.Operations[0].Nodes)
 	}
 
-	// 2. Dry-run planner must exclude w2 (only w1 and w3 planned)
-	planReq := httptest.NewRequest(http.MethodPost, "/v1/organizations/"+org.ID+"/maintenance-plans/dry-run", bytes.NewBufferString(`{"operation":"DrainAndVerify","canaryCount":1}`))
+	// 2. Dry-run planner with maxConcurrentPerCluster=2, canaryCount=0 must exclude w2
+	// AND serialize w1 and w3 into separate waves (because reserved w2 cannot act as spare!)
+	planReq := httptest.NewRequest(http.MethodPost, "/v1/organizations/"+org.ID+"/maintenance-plans/dry-run", bytes.NewBufferString(`{"operation":"DrainAndVerify","maxConcurrentPerCluster":2,"canaryCount":1}`))
 	planReq.Header.Set("Authorization", "Bearer "+viewerTok)
 	planReq.Header.Set("Content-Type", "application/json")
 	planRec := httptest.NewRecorder()
@@ -779,10 +785,15 @@ func TestActiveOperationReservationBlocksReadinessAndPlannerInPostgres(t *testin
 	}
 	var plan protocol.AdvisoryMaintenancePlan
 	_ = json.Unmarshal(planRec.Body.Bytes(), &plan)
-	if plan.PlannedNodes != 2 || plan.ExcludedCount != 1 {
-		t.Fatalf("expected planned=2 excluded=1 with w2 reserved, got planned=%d excluded=%d", plan.PlannedNodes, plan.ExcludedCount)
+	if plan.PlannedNodes != 3 || plan.ExcludedCount != 1 {
+		t.Fatalf("expected planned=3 excluded=1 with w2 reserved, got planned=%d excluded=%d", plan.PlannedNodes, plan.ExcludedCount)
 	}
-	t.Logf("ACTIVE_RESERVATION_PG_INTEGRATION_PASS planned=%d excluded=%d", plan.PlannedNodes, plan.ExcludedCount)
+	for _, w := range plan.Waves {
+		if len(w.Targets) > 1 {
+			t.Fatalf("reserved node w2 must not justify concurrent wave of 2 targets in API dry-run, got wave %+v", w)
+		}
+	}
+	t.Logf("ACTIVE_RESERVATION_PG_INTEGRATION_PASS planned=%d excluded=%d waves=%d", plan.PlannedNodes, plan.ExcludedCount, len(plan.Waves))
 }
 
 type subjectByTokenVerifier map[string]string
