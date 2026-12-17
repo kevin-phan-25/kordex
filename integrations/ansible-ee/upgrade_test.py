@@ -629,6 +629,8 @@ class PlaybookPreflightTest(unittest.TestCase):
         self.assertIn("ansible_facts.user_uid != 0", identity_assertion["ansible.builtin.assert"]["that"])
         baseline = next(task for task in play["tasks"] if task.get("name") == "Read requested installed package versions without privilege escalation")
         self.assertIn("${db:Status-Status}", baseline["ansible.builtin.command"]["argv"][2])
+        self.assertFalse(baseline["ansible.builtin.command"]["expand_argument_vars"])
+        self.assertNotIn("args", baseline)
 
     def test_restricted_helper_result_is_bound_to_the_signed_authorization(self) -> None:
         play = yaml.safe_load((Path(__file__).with_name("upgrade-debian-restricted.yml")).read_text(encoding="utf-8"))[0]
