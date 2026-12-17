@@ -65,6 +65,7 @@ var executionEnvironmentDigest = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]*[a-z0-
 type AnsibleJobExecutor struct {
 	Client    kubernetes.Interface
 	Namespace string
+	Now       func() time.Time
 	// LedgerNamespace holds immutable action receipts independently of the
 	// NodeMaintenance object lifecycle. Receipt records intentionally have no
 	// owner reference so deleting an acknowledged operation cannot erase the
@@ -342,6 +343,9 @@ func (e *AnsibleJobExecutor) Ensure(ctx context.Context, request AnsibleJobReque
 		}
 		return actual.Name, nil
 	}
+	if err := e.requireFreshAuthorization(request); err != nil {
+		return "", err
+	}
 	job := e.job(request, jobName)
 	actual, err := e.Client.BatchV1().Jobs(e.Namespace).Create(ctx, job, metav1.CreateOptions{})
 	if err == nil {
@@ -427,6 +431,9 @@ func (e *AnsibleJobExecutor) Start(ctx context.Context, request AnsibleJobReques
 	if job.Spec.Suspend == nil || !*job.Spec.Suspend {
 		return nil
 	}
+	if err := e.requireFreshAuthorization(request); err != nil {
+		return err
+	}
 	job.Spec.Suspend = boolptr(false)
 	_, err = e.Client.BatchV1().Jobs(e.Namespace).Update(ctx, job, metav1.UpdateOptions{})
 	if apierrors.IsConflict(err) {
@@ -439,6 +446,9 @@ func (e *AnsibleJobExecutor) Start(ctx context.Context, request AnsibleJobReques
 		}
 		if job.Spec.Suspend == nil || !*job.Spec.Suspend {
 			return nil
+		}
+		if err := e.requireFreshAuthorization(request); err != nil {
+			return err
 		}
 		job.Spec.Suspend = boolptr(false)
 		_, err = e.Client.BatchV1().Jobs(e.Namespace).Update(ctx, job, metav1.UpdateOptions{})
@@ -944,7 +954,7 @@ func (e *AnsibleJobExecutor) validateRequest(request AnsibleJobRequest) error {
 	}
 	if e.RequireSignedAuthorization {
 		permit, err := protocol.DecodeMaintenance(request.Command, e.AuthorizationKeys)
-		if err != nil || !permit.Fresh(time.Now().UTC()) || permit.Action != protocol.UpgradePackages ||
+		if err != nil || permit.Action != protocol.UpgradePackages ||
 			permit.CampaignID == "" || permit.CampaignPlanGeneration < 1 || permit.Attempt < 1 ||
 			permit.ClusterID != request.ClusterID || permit.ClusterUID != request.ClusterUID ||
 			permit.OperationID != request.OperationID || permit.NodeName != request.NodeName ||
@@ -971,6 +981,27 @@ func (e *AnsibleJobExecutor) validateRequest(request AnsibleJobRequest) error {
 		}
 	}
 	return errors.New("Ansible EE execution environment is not in the operator allowlist")
+}
+
+func (e *AnsibleJobExecutor) now() time.Time {
+	if e.Now != nil {
+		return e.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+// requireFreshAuthorization is called only at transitions that can initiate
+// execution. Existing Jobs and receipts remain observable after expiry so the
+// operator can reconcile an in-flight or interrupted operation.
+func (e *AnsibleJobExecutor) requireFreshAuthorization(request AnsibleJobRequest) error {
+	if !e.RequireSignedAuthorization {
+		return nil
+	}
+	permit, err := protocol.DecodeMaintenance(request.Command, e.AuthorizationKeys)
+	if err != nil || !permit.Fresh(e.now()) {
+		return errors.New("Ansible EE execution authorization is expired or invalid for a new execution transition")
+	}
+	return nil
 }
 
 func (e *AnsibleJobExecutor) ensureRequestConfigMap(ctx context.Context, request AnsibleJobRequest, jobName string, data []byte) (bool, error) {

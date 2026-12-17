@@ -103,6 +103,32 @@ func TestRestrictedAnsiblePlaybookStdinContractRunsWithBoundBootID(t *testing.T)
 	}
 }
 
+func TestHostExecutorSeparatesMaintenancePolicyNameFromUpgradePolicyID(t *testing.T) {
+	fx := newFixture(t)
+	permit, err := protocol.DecodeMaintenance(fx.request.Command, map[string]ed25519.PublicKey{
+		protocol.KeyID(fx.private.Public().(ed25519.PublicKey)): fx.private.Public().(ed25519.PublicKey),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	permit.Policy.Name = "debian13-maintenance"
+	fx.request.Command, err = protocol.SignMaintenance(permit, fx.private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(fx.request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := fx.engine.Run(encoded)
+	if err != nil {
+		t.Fatalf("valid signed campaign with distinct maintenance policy name and upgrade ID was rejected: %v", err)
+	}
+	if result.Outcome != "packages-installed" || result.PolicyName != "debian13-maintenance" {
+		t.Fatalf("execution result is not bound to the signed MaintenancePolicy: %+v", result)
+	}
+}
+
 func TestHostExecutorRejectsApplyWhenOperationBootIdentityIsStale(t *testing.T) {
 	fx := newFixture(t)
 	fx.request.ExpectedBootID = "44444444-4444-4444-8444-444444444444"
@@ -322,6 +348,21 @@ func TestHostExecutorRecoveryInspectionVerifiesTargetStateWithoutReapplying(t *t
 	}
 	if installCalls != 1 {
 		t.Fatalf("inspection repeated package mutation %d times", installCalls)
+	}
+	journalPath := filepath.Join(fx.state, "operations.jsonl")
+	before, err := os.Stat(journalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.engine.Run(encoded); err != nil {
+		t.Fatalf("repeated recovery inspection failed: %v", err)
+	}
+	after, err := os.Stat(journalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Size() != before.Size() {
+		t.Fatalf("repeated inspection grew the audit journal: %d -> %d", before.Size(), after.Size())
 	}
 }
 

@@ -283,6 +283,12 @@ func TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed(t *testing.T) {
 	}
 	latestHash := strings.Repeat("a", 48)
 	createdPlan.Object["status"] = map[string]any{"latestHash": latestHash, "latestVersion": expectedPlan.Spec.Version}
+	if _, err := sucDynamic.Resource(sucPlanGVR).Namespace(expectedPlan.Metadata.Namespace).UpdateStatus(ctx, createdPlan.DeepCopy(), metav1.UpdateOptions{}); err == nil || !apierrors.IsForbidden(err) {
+		t.Fatalf("SUC status with the non-normalized K3s target was admitted: %v", err)
+	}
+	if err := unstructured.SetNestedField(createdPlan.Object, lifecycle.SUCStatusVersion(expectedPlan.Spec.Version), "status", "latestVersion"); err != nil {
+		t.Fatal(err)
+	}
 	createdPlan, err = sucDynamic.Resource(sucPlanGVR).Namespace(expectedPlan.Metadata.Namespace).UpdateStatus(ctx, createdPlan, metav1.UpdateOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -322,7 +328,7 @@ func TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed(t *testing.T) {
 	if err := boundaryClient.Status().Update(ctx, &pinnedController); err != nil {
 		t.Fatal(err)
 	}
-	if err := unstructured.SetNestedField(createdPlan.Object, expectedPlan.Spec.Version, "status", "latestVersion"); err != nil {
+	if err := unstructured.SetNestedField(createdPlan.Object, lifecycle.SUCStatusVersion(expectedPlan.Spec.Version), "status", "latestVersion"); err != nil {
 		t.Fatal(err)
 	}
 	if err := unstructured.SetNestedStringSlice(createdPlan.Object, []string{"worker-1-host"}, "status", "applying"); err != nil {
@@ -472,6 +478,9 @@ func TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed(t *testing.T) {
 	if _, err := adminKube.BatchV1().Jobs("system-upgrade").UpdateStatus(ctx, completedJob, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
+	if err := sucKube.BatchV1().Jobs("system-upgrade").Delete(ctx, liveJob.Name, metav1.DeleteOptions{}); err == nil || !apierrors.IsForbidden(err) {
+		t.Fatalf("SUC TTL cleanup removed the completed Job before durable workload recovery: %v", err)
+	}
 	var fencedNode *corev1.Node
 	fencedNode, err = adminKube.CoreV1().Nodes().Get(ctx, "worker-1", metav1.GetOptions{})
 	if err != nil {
@@ -581,6 +590,10 @@ func TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed(t *testing.T) {
 	if err := boundaryClient.Status().Update(ctx, &maintenance); err != nil {
 		t.Fatal(err)
 	}
+	// Kubernetes TTL cleanup must remain safe after the authorization expires:
+	// recovery is durable, the exact Job is terminal, and admission still binds
+	// deletion to its persisted UID.
+	boundary.Now = func() time.Time { return time.Now().Add(24 * time.Hour) }
 	if err := sucKube.BatchV1().Jobs("system-upgrade").Delete(ctx, liveJob.Name, metav1.DeleteOptions{}); err != nil {
 		t.Fatalf("pinned SUC controller could not perform native TTL cleanup after durable workload recovery: %v", err)
 	}

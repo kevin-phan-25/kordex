@@ -265,7 +265,7 @@ func (e *Engine) RunContext(parent context.Context, input []byte) (Result, error
 	c := e.Config
 	if permit.OrganizationID != c.OrganizationID || permit.ClusterID != c.ClusterID || permit.ClusterUID != c.ClusterUID ||
 		permit.FencingGeneration < c.MinimumFencingGeneration || permit.NodeName != c.NodeName || permit.NodeUID != c.NodeUID ||
-		permit.Action != protocol.UpgradePackages || permit.Policy.Name != req.Policy.ID {
+		permit.Action != protocol.UpgradePackages {
 		return result, errors.New("maintenance authorization is outside this host profile")
 	}
 	if err := req.Policy.Validate(); err != nil || req.Policy.OSFamily != "debian" || req.Policy.OSID != "debian" ||
@@ -669,8 +669,11 @@ func (e *Engine) reserveEvent(intent auditEvent) error {
 }
 
 func (e *Engine) appendAudit(event auditEvent) error {
+	if err := e.ensureStateDir(); err != nil {
+		return err
+	}
 	path := filepath.Join(e.stateRoot(), "operations.jsonl")
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|syscall.O_NOFOLLOW, 0600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return err
 	}
@@ -682,7 +685,33 @@ func (e *Engine) appendAudit(event auditEvent) error {
 		return err
 	}
 	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	stat, err := f.Stat()
+	if err != nil || stat.Size() > 4<<20 {
+		return errors.New("host replay journal exceeds its safe verification bound")
+	}
+	if event.Outcome == "inspection-verified" {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return errors.New("host replay journal unreadable")
+		}
+		scanner := bufio.NewScanner(io.LimitReader(f, 4<<20))
+		scanner.Buffer(make([]byte, 1024), 16<<10)
+		for scanner.Scan() {
+			var existing auditEvent
+			if json.Unmarshal(scanner.Bytes(), &existing) != nil {
+				return errors.New("host replay journal is corrupt; execution refused")
+			}
+			if existing.OperationID == event.OperationID && existing.SignedCommandDigest == event.SignedCommandDigest && existing.Outcome == event.Outcome {
+				return nil
+			}
+		}
+		if scanner.Err() != nil {
+			return errors.New("host replay journal is unreadable")
+		}
+	}
 	data, _ := json.Marshal(event)
+	if stat.Size()+int64(len(data))+1 > 4<<20 {
+		return errors.New("host replay journal has reached its safe size bound")
+	}
 	if _, err := f.Write(append(data, '\n')); err != nil {
 		return err
 	}

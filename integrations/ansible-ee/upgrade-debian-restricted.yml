@@ -105,6 +105,7 @@
         path: "{{ kordex_expected_artifact_root }}"
         follow: false
       register: kordex_artifact_directory
+      when: kordex_request.phase in ['preflight', 'apply']
 
     - name: Require the package artifact directory to be root-owned and not writable by its users
       ansible.builtin.assert:
@@ -113,6 +114,7 @@
           - kordex_artifact_directory.stat.pw_name == 'root'
           - kordex_artifact_directory.stat.mode == '0755'
         fail_msg: package artifact directory is missing or unsafe
+      when: kordex_request.phase in ['preflight', 'apply']
 
     - name: Require each package to be installed before the upgrade
       ansible.builtin.assert:
@@ -133,6 +135,7 @@
         checksum_algorithm: sha256
       loop: "{{ kordex_policy.packages }}"
       register: kordex_artifact_stats
+      when: kordex_request.phase in ['preflight', 'apply']
 
     - name: Reject missing, substituted, symlinked, or unreadable package artifacts
       ansible.builtin.assert:
@@ -144,6 +147,7 @@
           - item.stat.mode == '0644'
         fail_msg: staged package artifact is missing, unsafe, or does not match the signed digest
       loop: "{{ kordex_artifact_stats.results }}"
+      when: kordex_request.phase in ['preflight', 'apply']
 
     - name: Verify staged Debian package identity
       ansible.builtin.command:
@@ -155,6 +159,7 @@
       loop: "{{ kordex_artifact_stats.results }}"
       register: kordex_artifact_packages
       changed_when: false
+      when: kordex_request.phase in ['preflight', 'apply']
 
     - name: Verify staged Debian package version
       ansible.builtin.command:
@@ -166,6 +171,7 @@
       loop: "{{ kordex_artifact_stats.results }}"
       register: kordex_artifact_versions
       changed_when: false
+      when: kordex_request.phase in ['preflight', 'apply']
 
     - name: Bind package metadata to the signed package pins
       ansible.builtin.assert:
@@ -174,6 +180,7 @@
           - kordex_artifact_versions.results[item.0].stdout | trim == item.1.version
         fail_msg: staged Debian package metadata does not match the signed package pin
       loop: "{{ range(0, kordex_policy.packages | length) | zip(kordex_policy.packages) | list }}"
+      when: kordex_request.phase in ['preflight', 'apply']
 
     - name: Verify a strict forward package version transition during preflight
       ansible.builtin.command:

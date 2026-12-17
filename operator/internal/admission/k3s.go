@@ -117,7 +117,7 @@ func (b *K3sBoundary) handleSUCNode(ctx context.Context, req admission.Request) 
 		return admission.Denied("SUC Node update target is not held by the operation's local safety fence")
 	}
 	latestVersion, found, err := unstructured.NestedString(plan.Object, "status", "latestVersion")
-	if err != nil || !found || latestVersion != state.permit.K3sTransition.TargetVersion {
+	if err != nil || !found || latestVersion != lifecycle.SUCStatusVersion(state.permit.K3sTransition.TargetVersion) {
 		return admission.Denied("SUC Plan has not resolved the operation's exact target version")
 	}
 	job, err := b.Kube.BatchV1().Jobs(b.SUCNamespace).Get(ctx, checkpoint.JobName, metav1.GetOptions{})
@@ -374,8 +374,16 @@ func (b *K3sBoundary) handleJob(ctx context.Context, req admission.Request) admi
 	} else if req.Operation == admissionv1.Delete {
 		operator := "system:serviceaccount:" + b.OperationNamespace + ":" + b.OperatorServiceAccount
 		controller := b.sucControllerPrincipal(ctx, state)
-		if (req.UserInfo.Username != operator && req.UserInfo.Username != controller) || state.checkpoint.JobUID == "" || string(job.UID) != state.checkpoint.JobUID || state.checkpoint.Phase != protocol.K3sCheckpointWorkloadRecovery || !state.checkpoint.WorkloadsRecovered {
-			return admission.Denied("Job cleanup requires the local Operator or pinned SUC controller after verified workload recovery for the exact Job UID")
+		terminal := false
+		for _, condition := range job.Status.Conditions {
+			if condition.Status == corev1.ConditionTrue && (condition.Type == batchv1.JobComplete || condition.Type == batchv1.JobFailed) {
+				terminal = true
+				break
+			}
+		}
+		recovered := state.checkpoint.WorkloadsRecovered && (state.checkpoint.Phase == protocol.K3sCheckpointWorkloadRecovery || state.checkpoint.Phase == protocol.K3sCheckpointCompleted)
+		if (req.UserInfo.Username != operator && req.UserInfo.Username != controller) || state.checkpoint.JobUID == "" || string(job.UID) != state.checkpoint.JobUID || !terminal || !recovered {
+			return admission.Denied("Job cleanup requires a terminal exact-UID operation Job and durable workload recovery")
 		}
 		if err := lifecycle.ValidateK3sSUCJob(expected, latestHash, state.policy.Spec.K3sUpgrade.SUCControllerName, node, &job, job.Spec.Parallelism != nil && *job.Spec.Parallelism == 1, state.checkpoint.JobUID); err != nil {
 			return admission.Denied("cleanup target no longer matches the operation-bound Job")
