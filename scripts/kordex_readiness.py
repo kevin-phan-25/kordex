@@ -54,20 +54,26 @@ def _read_token_file(path: Path) -> str:
 def fetch_readiness(
     api_url: str,
     org_id: str,
-    cluster_id: str,
+    cluster_id: Optional[str],
     token_file: Path,
     ca_file: Optional[Path] = None,
     operation: Optional[str] = None,
+    fleet: bool = False,
 ) -> Dict[str, Any]:
     parsed = urllib.parse.urlsplit(api_url)
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
         raise ValueError("API URL must be an HTTPS origin without embedded credentials")
-    if not re.fullmatch(r"[0-9a-fA-F-]{36}", org_id) or not re.fullmatch(r"[0-9a-fA-F-]{36}", cluster_id):
-        raise ValueError("organization and cluster IDs must be UUIDs")
+    if not re.fullmatch(r"[0-9a-fA-F-]{36}", org_id):
+        raise ValueError("organization ID must be a UUID")
+    if not fleet and (not cluster_id or not re.fullmatch(r"[0-9a-fA-F-]{36}", cluster_id)):
+        raise ValueError("cluster ID must be a UUID unless --fleet is set")
     if operation and operation not in ALLOWED_OPERATIONS:
         raise ValueError(f"unsupported operation: {operation}")
     token = _read_token_file(token_file)
-    path = f"/v1/organizations/{org_id}/clusters/{cluster_id}/maintenance-readiness"
+    if fleet:
+        path = f"/v1/organizations/{org_id}/maintenance-readiness"
+    else:
+        path = f"/v1/organizations/{org_id}/clusters/{cluster_id}/maintenance-readiness"
     if operation:
         path += "?operation=" + urllib.parse.quote(operation, safe="")
     ctx = ssl.create_default_context()
@@ -145,6 +151,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--api-url", default=None, help="HTTPS Hub origin")
     parser.add_argument("--organization-id", default=None)
     parser.add_argument("--cluster-id", default=None)
+    parser.add_argument("--fleet", action="store_true", help="Query fleet-wide readiness summary for the organization")
     parser.add_argument("--token-file", type=Path, default=None)
     parser.add_argument("--api-ca", type=Path, default=None)
     parser.add_argument("--operation", choices=ALLOWED_OPERATIONS, default=None)
@@ -154,10 +161,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         if args.input_json is not None:
             report = json.loads(args.input_json.read_text(encoding="utf-8"))
-        elif args.api_url and args.organization_id and args.cluster_id and args.token_file:
-            report = fetch_readiness(args.api_url, args.organization_id, args.cluster_id, args.token_file, args.api_ca, args.operation)
+        elif args.api_url and args.organization_id and args.token_file and (args.fleet or args.cluster_id):
+            report = fetch_readiness(args.api_url, args.organization_id, args.cluster_id, args.token_file, args.api_ca, args.operation, fleet=args.fleet)
         else:
-            parser.error("Provide --input-json or (--api-url, --organization-id, --cluster-id, --token-file)")
+            parser.error("Provide --input-json or (--api-url, --organization-id, --token-file, and --cluster-id or --fleet)")
             return 2
     except (OSError, ValueError, json.JSONDecodeError, urllib.error.URLError) as exc:
         print(f"ERROR: readiness assessment unavailable ({type(exc).__name__})", file=sys.stderr)

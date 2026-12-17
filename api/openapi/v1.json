@@ -12121,6 +12121,124 @@
           }
         }
       }
+    },
+    "/v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-readiness": {
+      "get": {
+        "summary": "Assess operation-specific maintenance readiness for a cluster (read-only advisory)",
+        "description": "Evaluates technical readiness, execution capability, policy authorization, and read-only application-aware signals without requiring maintenance mode. Advisory only; local Operator retains final execution veto.",
+        "parameters": [
+          {
+            "name": "organizationID",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "clusterID",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "operation",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "DrainAndVerify",
+                "NodeReboot",
+                "UpgradePackages",
+                "UpgradeKernel",
+                "UpgradeK3s"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Advisory cluster maintenance readiness report",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MaintenanceReadinessReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid cluster ID or operation filter"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Cluster not found in organization"
+          }
+        }
+      }
+    },
+    "/v1/organizations/{organizationID}/maintenance-readiness": {
+      "get": {
+        "summary": "Assess fleet-wide maintenance readiness summary for an organization (read-only advisory)",
+        "description": "Aggregates cluster and node maintenance readiness for a single selected operation (default DrainAndVerify) while preserving freshness, disconnected clusters, top blockers, and advisory boundaries.",
+        "parameters": [
+          {
+            "name": "organizationID",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "operation",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "DrainAndVerify",
+                "NodeReboot",
+                "UpgradePackages",
+                "UpgradeKernel",
+                "UpgradeK3s"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Advisory fleet maintenance readiness summary",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FleetMaintenanceReadinessSummary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid organization ID or operation filter"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -18538,6 +18656,479 @@
           "tokensRevoked": {
             "type": "integer",
             "minimum": 0
+          }
+        }
+      },
+      "ReadinessStatus": {
+        "type": "string",
+        "enum": [
+          "Eligible",
+          "Conditional",
+          "Blocked",
+          "Unknown",
+          "Unsupported"
+        ]
+      },
+      "ReadinessOperation": {
+        "type": "string",
+        "enum": [
+          "DrainAndVerify",
+          "NodeReboot",
+          "UpgradePackages",
+          "UpgradeKernel",
+          "UpgradeK3s"
+        ]
+      },
+      "ReadinessFinding": {
+        "type": "object",
+        "required": [
+          "reasonCode",
+          "category",
+          "severity",
+          "impact",
+          "explanation",
+          "affectedResources",
+          "evidenceSource",
+          "evidenceFreshness",
+          "remediation",
+          "humanInterventionRequired",
+          "autoReassessable"
+        ],
+        "properties": {
+          "reasonCode": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string"
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "Critical",
+              "Warning",
+              "Info"
+            ]
+          },
+          "impact": {
+            "$ref": "#/components/schemas/ReadinessStatus"
+          },
+          "explanation": {
+            "type": "string"
+          },
+          "affectedResources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "evidenceSource": {
+            "type": "string"
+          },
+          "evidenceFreshness": {
+            "type": "string",
+            "enum": [
+              "Fresh",
+              "Stale",
+              "Unknown"
+            ]
+          },
+          "observedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "remediation": {
+            "type": "string"
+          },
+          "humanInterventionRequired": {
+            "type": "boolean"
+          },
+          "autoReassessable": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ApplicationContractSignal": {
+        "type": "object",
+        "required": [
+          "adapter",
+          "state",
+          "health",
+          "detected",
+          "healthObservable",
+          "healthVerified",
+          "contractAvailable",
+          "contractSatisfied",
+          "contractStatus",
+          "evidenceFreshness",
+          "affectedResources",
+          "summary",
+          "humanInterventionRequired"
+        ],
+        "properties": {
+          "adapter": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "Observed",
+              "NotDetected",
+              "Unknown"
+            ]
+          },
+          "health": {
+            "type": "string",
+            "enum": [
+              "Healthy",
+              "Degraded",
+              "Unknown",
+              "NotApplicable"
+            ]
+          },
+          "detected": {
+            "type": "boolean"
+          },
+          "healthObservable": {
+            "type": "boolean"
+          },
+          "healthVerified": {
+            "type": "boolean"
+          },
+          "contractAvailable": {
+            "type": "boolean"
+          },
+          "contractSatisfied": {
+            "type": "boolean"
+          },
+          "contractStatus": {
+            "type": "string",
+            "enum": [
+              "NotDetected",
+              "DetectedHealthUnverified",
+              "HealthVerified",
+              "ContractAvailable",
+              "ContractSatisfied",
+              "Unsupported",
+              "Unknown"
+            ]
+          },
+          "evidenceFreshness": {
+            "type": "string",
+            "enum": [
+              "Fresh",
+              "Stale",
+              "Unknown"
+            ]
+          },
+          "observedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "affectedResources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "summary": {
+            "type": "string"
+          },
+          "humanInterventionRequired": {
+            "type": "boolean"
+          }
+        }
+      },
+      "NodeOperationReadiness": {
+        "type": "object",
+        "required": [
+          "nodeName",
+          "nodeUid",
+          "controlPlane",
+          "ready",
+          "unschedulable",
+          "technicalReadiness",
+          "status",
+          "blockerCount",
+          "conditionCount",
+          "findings"
+        ],
+        "properties": {
+          "nodeName": {
+            "type": "string"
+          },
+          "nodeUid": {
+            "type": "string"
+          },
+          "controlPlane": {
+            "type": "boolean"
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "unschedulable": {
+            "type": "boolean"
+          },
+          "technicalReadiness": {
+            "$ref": "#/components/schemas/ReadinessStatus"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ReadinessStatus"
+          },
+          "blockerCount": {
+            "type": "integer"
+          },
+          "conditionCount": {
+            "type": "integer"
+          },
+          "findings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReadinessFinding"
+            }
+          }
+        }
+      },
+      "OperationReadiness": {
+        "type": "object",
+        "required": [
+          "operation",
+          "status",
+          "technicalReadiness",
+          "executionSupport",
+          "executionConfiguration",
+          "executionAuthorization",
+          "approvalRequirement",
+          "eligibleNodes",
+          "conditionalNodes",
+          "blockedNodes",
+          "unknownNodes",
+          "unsupportedNodes",
+          "clusterFindings",
+          "nodes"
+        ],
+        "properties": {
+          "operation": {
+            "$ref": "#/components/schemas/ReadinessOperation"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ReadinessStatus"
+          },
+          "technicalReadiness": {
+            "$ref": "#/components/schemas/ReadinessStatus"
+          },
+          "executionSupport": {
+            "type": "string",
+            "enum": [
+              "Supported",
+              "PolicyRequired",
+              "Unqualified"
+            ]
+          },
+          "executionConfiguration": {
+            "type": "string",
+            "enum": [
+              "Enabled",
+              "Disabled",
+              "Unknown"
+            ]
+          },
+          "executionAuthorization": {
+            "type": "string",
+            "enum": [
+              "PolicyAuthorized",
+              "PolicyRequired",
+              "NotAuthorized",
+              "Unknown"
+            ]
+          },
+          "approvalRequirement": {
+            "type": "string",
+            "enum": [
+              "TwoPersonApprovalRequired",
+              "ApprovalRequired",
+              "NotExecutable"
+            ]
+          },
+          "eligibleNodes": {
+            "type": "integer"
+          },
+          "conditionalNodes": {
+            "type": "integer"
+          },
+          "blockedNodes": {
+            "type": "integer"
+          },
+          "unknownNodes": {
+            "type": "integer"
+          },
+          "unsupportedNodes": {
+            "type": "integer"
+          },
+          "clusterFindings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReadinessFinding"
+            }
+          },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NodeOperationReadiness"
+            }
+          }
+        }
+      },
+      "MaintenanceReadinessReport": {
+        "type": "object",
+        "required": [
+          "schemaVersion",
+          "clusterId",
+          "evaluatedAt",
+          "advisoryOnly",
+          "maintenanceModeRequired",
+          "notice",
+          "overallStatus",
+          "technicalReadiness",
+          "applicationSignals",
+          "operations"
+        ],
+        "properties": {
+          "schemaVersion": {
+            "type": "integer"
+          },
+          "clusterId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "clusterName": {
+            "type": "string"
+          },
+          "evaluatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "advisoryOnly": {
+            "type": "boolean"
+          },
+          "maintenanceModeRequired": {
+            "type": "boolean"
+          },
+          "notice": {
+            "type": "string"
+          },
+          "overallStatus": {
+            "$ref": "#/components/schemas/ReadinessStatus"
+          },
+          "technicalReadiness": {
+            "$ref": "#/components/schemas/ReadinessStatus"
+          },
+          "applicationSignals": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ApplicationContractSignal"
+            }
+          },
+          "operations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OperationReadiness"
+            }
+          }
+        }
+      },
+      "FleetMaintenanceReadinessSummary": {
+        "type": "object",
+        "required": [
+          "schemaVersion",
+          "organizationId",
+          "evaluatedAt",
+          "operation",
+          "advisoryOnly",
+          "maintenanceModeRequired",
+          "notice",
+          "totalClusters",
+          "totalNodes",
+          "eligibleNodes",
+          "conditionalNodes",
+          "blockedNodes",
+          "unknownNodes",
+          "unsupportedOperations",
+          "disconnectedClusters",
+          "staleInventoryClusters",
+          "topBlockers",
+          "affectedWorkloads",
+          "clusters"
+        ],
+        "properties": {
+          "schemaVersion": {
+            "type": "integer"
+          },
+          "organizationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "evaluatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "operation": {
+            "$ref": "#/components/schemas/ReadinessOperation"
+          },
+          "advisoryOnly": {
+            "type": "boolean"
+          },
+          "maintenanceModeRequired": {
+            "type": "boolean"
+          },
+          "notice": {
+            "type": "string"
+          },
+          "totalClusters": {
+            "type": "integer"
+          },
+          "totalNodes": {
+            "type": "integer"
+          },
+          "eligibleNodes": {
+            "type": "integer"
+          },
+          "conditionalNodes": {
+            "type": "integer"
+          },
+          "blockedNodes": {
+            "type": "integer"
+          },
+          "unknownNodes": {
+            "type": "integer"
+          },
+          "unsupportedOperations": {
+            "type": "integer"
+          },
+          "disconnectedClusters": {
+            "type": "integer"
+          },
+          "staleInventoryClusters": {
+            "type": "integer"
+          },
+          "topBlockers": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "affectedWorkloads": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "clusters": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
           }
         }
       }
