@@ -337,6 +337,22 @@ autonomous Plan or GCP resource was enabled. Evidence is recorded in the
 owner-only execution store. The existing 2026-12-04 admission evidence above
 is preserved and was not rerun.
 
+SUC node-mutation admission regression — 2026-12-17 (partial UPG-01/UPG-04):
+source commit `c5965865c3006e3e41eb9135df9deab653ea9a0e` adds fail-closed
+node-difference checks and the digest-pinned optional v0.20.2 installation
+profile. On the changed source, `TestSafeSUCControllerTemplateRejectsAmbiguousSecuritySettings`
+and `TestK3sPrivilegedPodClassificationFailsClosed` passed. The first attempt
+without `KUBEBUILDER_ASSETS` correctly skipped the API-server test; rerunning
+`TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed` with the already
+installed envtest 1.37.0 binaries and `KORDEX_REQUIRE_ENVTEST=true` passed
+against a real disposable kube-apiserver/etcd, rejecting SUC attempts to
+modify the Kordex reservation label, annotations, taints, and pod CIDR. The
+local Kind runtime is unavailable because rootless containerd is not running.
+This verifies the admission regression slice only: no SUC controller, Plan,
+Job, or Pod was deployed, and no signed campaign, positive execution, upgrade,
+recovery, or audit receipt was qualified. The executor remains disabled by
+default; no release status changes.
+
 GCP API-server admission follow-up — 2026-12-04 (partial
 UPG-01/UPG-04/UPG-14/UPG-24): a server-side dry-run against the actual managed
 K3s API server exposed that an unowned SUC Plan in the dedicated
