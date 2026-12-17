@@ -222,6 +222,8 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         containerfile = (ROOT / "integrations/ansible-ee/Containerfile").read_text(encoding="utf-8")
         requirements = (ROOT / "integrations/ansible-ee/requirements.lock").read_text(encoding="utf-8")
         self.assertIn("ansible-core==2.21.7", requirements)
+        self.assertIn("setuptools==84.2.1", requirements)
+        self.assertIn("ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2", requirements)
         self.assertIn("--require-hashes", containerfile)
         self.assertIn("apk-packages-amd64.lock", containerfile)
         self.assertIn("apk-packages-arm64.lock", containerfile)

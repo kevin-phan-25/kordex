@@ -1,5 +1,25 @@
 # Production upgrade requirements and delivery plan
 
+Ansible EE CI preflight and vulnerability remediation — 2026-12-17 (partial
+UPG-08/UPG-24): hosted run `50103168310` on exact source
+`816790384b724ec3561eab94d556d8606f6217df` confirmed the pinned package
+fixtures and Ansible EE runtime checks execute after required versions and
+digest are supplied. The remaining EE scan failure is `CVE-2025-47273` in
+setuptools 70.3.0 inherited from the approved Python base image; both
+architectures report the same HIGH finding, fixed upstream in 78.1.1. The EE
+lock now pins verified PyPI wheel `setuptools==84.2.1` by SHA-256, and the
+image build asserts that installed version. The wheel hash and Python metadata
+were verified locally. Release scan gates remain enabled; the source fix
+awaits exact-source hosted CI.
+
+The same run classified the Kind registration failure as report upload. Agent
+readiness now classifies only allowlisted report responses (invalid, stale,
+oversized, unauthorized, rate-limited, server-error, or other rejected) and
+never reflects response text. Agent Go tests, five redaction/diagnostic tests,
+and 18 release workflow contract tests passed locally. The actual report
+rejection class awaits the next disposable Kind run; registration remains
+unqualified.
+
 Bounded Agent cycle-failure diagnostics and CI runtime-fixture correction —
 2026-12-17 (partial UPG-04/UPG-14): Agent readiness now reports only a
 closed-set cycle stage (for example, inventory collection or report upload)

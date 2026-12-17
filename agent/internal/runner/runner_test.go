@@ -24,6 +24,32 @@ import (
 
 type collector struct{}
 
+func TestSafeStepFailureCodeClassifiesReportRejectionsWithoutReflectingServerText(t *testing.T) {
+	tests := []struct {
+		name  string
+		stage string
+		err   error
+		want  string
+	}{
+		{name: "invalid report", stage: "inventory_report_upload", err: &client.APIError{Status: http.StatusBadRequest, Code: "invalid_report"}, want: "inventory_report_invalid"},
+		{name: "stale report", stage: "inventory_report_upload", err: &client.APIError{Status: http.StatusConflict, Code: "stale_report"}, want: "inventory_report_stale"},
+		{name: "unknown code", stage: "inventory_report_upload", err: &client.APIError{Status: http.StatusBadRequest, Code: "synthetic-private-value"}, want: "inventory_report_rejected"},
+		{name: "server error", stage: "inventory_report_upload", err: &client.APIError{Status: http.StatusServiceUnavailable, Code: "internal"}, want: "inventory_report_server_error"},
+		{name: "non report stage", stage: "maintenance_sync", err: &client.APIError{Status: http.StatusBadRequest, Code: "invalid_report"}, want: "maintenance_sync"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := safeStepFailureCode(test.stage, test.err)
+			if got != test.want {
+				t.Fatalf("safeStepFailureCode() = %q, want %q", got, test.want)
+			}
+			if strings.Contains(got, "synthetic-private-value") {
+				t.Fatalf("error text was reflected into diagnostic: %q", got)
+			}
+		})
+	}
+}
+
 func (collector) ClusterUID(context.Context) (string, error) { return "kube-system-uid", nil }
 func (collector) Collect(context.Context) (protocol.Report, error) {
 	return protocol.Report{ClusterUID: "kube-system-uid", ObservedAt: time.Now(), KubernetesVersion: "v1.35.0", Nodes: []protocol.Node{}}, nil

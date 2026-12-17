@@ -420,3 +420,7 @@ resolvelib==1.2.1 \
     --hash=sha256:7d08a2022f6e16ce405d60b68c390f054efcfd0477d4b9bd019cc941c28fad1c \
     --hash=sha256:fb06b66c8da04172d9e72a21d7d06186d8919e32ae5ab5cdf5b9d920be805ac2
     # via ansible-core
+# Replace the setuptools 70.3.0 supplied by the pinned base image; 84.2.1
+# includes the fix for CVE-2025-47273 and is locked to its PyPI wheel digest.
+setuptools==84.2.1 \
+    --hash=sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2

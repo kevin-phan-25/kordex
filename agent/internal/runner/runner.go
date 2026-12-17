@@ -110,12 +110,40 @@ func (e *stepFailure) Error() string       { return e.cause.Error() }
 func (e *stepFailure) Unwrap() error       { return e.cause }
 func (e *stepFailure) FailureCode() string { return e.code }
 
+func safeStepFailureCode(stage string, err error) string {
+	if stage != "inventory_report_upload" {
+		return stage
+	}
+	var apiErr *client.APIError
+	if !errors.As(err, &apiErr) {
+		return stage
+	}
+	switch apiErr.Code {
+	case "invalid_report":
+		return "inventory_report_invalid"
+	case "stale_report":
+		return "inventory_report_stale"
+	case "report_too_large":
+		return "inventory_report_too_large"
+	case "unauthorized":
+		return "inventory_report_unauthorized"
+	}
+	switch {
+	case apiErr.Status == http.StatusTooManyRequests:
+		return "inventory_report_rate_limited"
+	case apiErr.Status >= 500:
+		return "inventory_report_server_error"
+	default:
+		return "inventory_report_rejected"
+	}
+}
+
 // Step is restart-safe: persist keys and monotonically increasing versions before sending.
 func (r *Runner) Step(ctx context.Context) (stepErr error) {
 	stage := "agent_state_load"
 	defer func() {
 		if stepErr != nil {
-			stepErr = &stepFailure{code: stage, cause: stepErr}
+			stepErr = &stepFailure{code: safeStepFailureCode(stage, stepErr), cause: stepErr}
 		}
 	}()
 	s, err := r.Store.Load(ctx)

@@ -94,6 +94,14 @@ func TestReadinessExposesOnlyAllowlistedCycleStage(t *testing.T) {
 	}
 }
 
+func TestReadinessAllowsBoundedReportFailureClass(t *testing.T) {
+	state := New(time.Minute)
+	state.RecordCycle(classifiedCycleError{code: "inventory_report_invalid", err: "server response with synthetic-token"})
+	if got := state.SnapshotAt(time.Now().UTC()).LastFailureCode; got != "inventory_report_invalid" {
+		t.Fatalf("bounded report failure class not recorded: %q", got)
+	}
+}
+
 func TestIdentityLifecycleReadinessReportsExpiryAndRenewalFailureWithoutSecrets(t *testing.T) {
 	state := New(time.Minute)
 	now := time.Now().UTC()

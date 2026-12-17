@@ -7,7 +7,9 @@ FAILURE_CODES = {
     "local_identity_validation", "identity_state_write", "hub_identity_read",
     "registration_recovery", "initial_enrollment", "identity_contract_validation",
     "identity_renewal", "maintenance_sync", "inventory_collection",
-    "inventory_checkpoint_write", "inventory_report_upload",
+    "inventory_checkpoint_write", "inventory_report_upload", "inventory_report_invalid",
+    "inventory_report_stale", "inventory_report_too_large", "inventory_report_unauthorized",
+    "inventory_report_rate_limited", "inventory_report_server_error", "inventory_report_rejected",
 }
 
 
