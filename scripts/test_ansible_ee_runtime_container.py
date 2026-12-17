@@ -21,9 +21,10 @@ FIXTURE = ROOT / "integrations/ansible-ee/test-ssh-fixture"
 FIXTURE_IMAGE = "localhost/kordex/ee-ssh-fixture:event370"
 
 
-def run(args: list[str], *, capture: bool = False, check: bool = True) -> subprocess.CompletedProcess:
+def run(args: list[str], *, capture: bool = False, check: bool = True,
+        timeout: float | None = None) -> subprocess.CompletedProcess:
     result = subprocess.run(args, text=True, stdout=subprocess.PIPE if capture else None,
-                            stderr=subprocess.STDOUT if capture else None)
+                            stderr=subprocess.STDOUT if capture else None, timeout=timeout)
     if check and result.returncode:
         raise RuntimeError(f"command failed ({result.returncode}): {' '.join(args)}\n{result.stdout or ''}")
     return result
@@ -128,14 +129,17 @@ def main() -> int:
             root_login = None
             deadline = time.monotonic() + 12
             while time.monotonic() < deadline:
-                root_login = run(root_login_args, capture=True, check=False)
+                root_login = run(root_login_args, capture=True, check=False, timeout=4)
+                root_output = root_login.stdout or ""
                 if (root_login.returncode == 255 and
-                        "Permission denied (publickey)" in (root_login.stdout or "")):
+                        "Permission denied (publickey)" in root_output and
+                        "Load key" not in root_output and
+                        "UNPROTECTED PRIVATE KEY FILE" not in root_output):
                     break
-                if "Connection refused" not in (root_login.stdout or ""):
+                if "Connection refused" not in root_output:
                     raise RuntimeError(
                         "root SSH probe failed for a reason other than authentication rejection:\n" +
-                        (root_login.stdout or "<no output>")
+                        (root_output or "<no output>")
                     )
                 time.sleep(0.25)
             else:
