@@ -619,6 +619,8 @@ jobs:
         run: bash scripts/test-agent-inventory-rbac.sh
       - name: Require immutable images in production Helm profiles
         run: bash scripts/test-helm-production-image-pin.sh
+      - name: Verify optional SUC image, namespace, and least-privilege RBAC contract
+        run: python3 scripts/test_suc_helm_rbac.py -v
 
       - run: >-
           helm lint deployments/helm/kordex-dashboard

@@ -353,6 +353,18 @@ Job, or Pod was deployed, and no signed campaign, positive execution, upgrade,
 recovery, or audit receipt was qualified. The executor remains disabled by
 default; no release status changes.
 
+SUC chart permission contract — 2026-12-17 (partial UPG-01/UPG-04/UPG-06/UPG-24):
+`scripts/test_suc_helm_rbac.py` renders the optional v0.20.2 chart and checks
+that the default profile creates no controller or RBAC, while the enabled
+profile requires a digest, dedicated namespace, one replica, and the exact
+reviewed namespaced and cluster-scoped permission rules. It rejects invalid
+digests, an alternate namespace, and multiple replicas. The check is wired into
+the Helm CI job. This is a rendered-manifest regression test, not a live
+Kubernetes authorization test or SUC execution qualification. The enabled
+profile still depends on the fail-closed Kordex Node admission boundary to
+constrain SUC's cluster-scoped Node update; no upgrade capability is enabled
+by this evidence and no acceptance requirement is closed.
+
 GCP API-server admission follow-up — 2026-12-04 (partial
 UPG-01/UPG-04/UPG-14/UPG-24): a server-side dry-run against the actual managed
 K3s API server exposed that an unowned SUC Plan in the dedicated
