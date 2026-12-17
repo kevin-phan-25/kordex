@@ -44,6 +44,10 @@ class TestKordexDoctor(unittest.TestCase):
             path = root / relative
             path.mkdir(parents=True, exist_ok=True)
             path.chmod(0o700 if relative.endswith(("host-executor", "operations")) else 0o755)
+        for relative in ("usr/local/libexec", "etc", "etc/kordex", "etc/sudoers.d", "var", "var/lib", "var/lib/kordex", "var/cache", "var/cache/kordex"):
+            path = root / relative
+            if path.exists():
+                path.chmod(0o755)
         helper = root / "usr/local/libexec/kordex-host-executor"
         helper.write_bytes(b"fixture binary")
         helper.chmod(0o755)
@@ -247,6 +251,48 @@ class TestKordexDoctor(unittest.TestCase):
         self.assertNotIn(token, rendered)
         self.assertNotIn("response-body", rendered)
         self.assertIn("URLError", rendered)
+
+    def test_recovery_tls_and_invalid_inputs_are_errors_but_connectivity_is_incomplete(self) -> None:
+        token = "synthetic-token-never-valid"
+        with tempfile.TemporaryDirectory() as td:
+            token_file = Path(td) / "token"
+            token_file.write_text(token, encoding="utf-8")
+            token_file.chmod(0o600)
+            wrapped_tls = doctor.urllib.error.URLError(doctor.ssl.SSLCertVerificationError("synthetic certificate failure"))
+            cases = [
+                (wrapped_tls, "ERROR"),
+                (ValueError("synthetic invalid HTTPS origin"), "ERROR"),
+                (doctor.urllib.error.URLError(ConnectionRefusedError("synthetic unavailable Hub")), "INCOMPLETE"),
+            ]
+            for failure, expected_status in cases:
+                with self.subTest(expected_status=expected_status), patch.object(
+                    doctor, "_recovery_api_get", side_effect=failure
+                ):
+                    findings = doctor.check_recovery_readiness(
+                        "https://hub.example", token_file,
+                        "11111111-1111-4111-8111-111111111111",
+                        "22222222-2222-4222-8222-222222222222", None, None, 168,
+                    )
+                finding = next(f for f in findings if f.check_id == "recovery.hub-prerequisites")
+                self.assertEqual(finding.status, expected_status)
+                rendered = json.dumps(finding.__dict__)
+                self.assertNotIn(token, rendered)
+                self.assertNotIn("synthetic certificate failure", rendered)
+
+    def test_certificate_dates_force_c_locale(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cert = Path(td) / "agent.crt"
+            cert.write_text("synthetic-certificate-pem", encoding="utf-8")
+            now = doctor.datetime.datetime.now(doctor.datetime.timezone.utc)
+            openssl_dates = (
+                f"notBefore={(now - doctor.datetime.timedelta(hours=1)).strftime('%b %d %H:%M:%S %Y GMT')}\n"
+                f"notAfter={(now + doctor.datetime.timedelta(days=30)).strftime('%b %d %H:%M:%S %Y GMT')}\n"
+            )
+            with patch.object(doctor.shutil, "which", return_value="/usr/bin/openssl"), patch.object(
+                doctor.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=openssl_dates, stderr="")
+            ) as run:
+                doctor.check_agent_certificate(cert, 24)
+            self.assertEqual(run.call_args.kwargs["env"]["LC_ALL"], "C")
 
     def test_agent_certificate_expiry_is_reported_without_certificate_contents(self) -> None:
         with tempfile.TemporaryDirectory() as td:

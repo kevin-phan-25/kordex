@@ -584,6 +584,7 @@ def check_agent_certificate(cert_path: Optional[Path], renewal_window_hours: int
         proc = subprocess.run(
             ["openssl", "x509", "-in", str(cert_path), "-noout", "-dates"],
             capture_output=True, text=True, timeout=10, check=False,
+            env={**os.environ, "LC_ALL": "C"},
         )
     except (OSError, subprocess.TimeoutExpired):
         return [DoctorFinding(
@@ -711,7 +712,11 @@ def check_recovery_readiness(
     except (OSError, UnicodeError, ValueError, urllib.error.URLError, urllib.error.HTTPError, TimeoutError, json.JSONDecodeError) as exc:
         # Deliberately omit exception text: HTTP errors and parsing context may carry
         # request or response data. Only disclose the failure class.
-        status = "ERROR" if isinstance(exc, (urllib.error.HTTPError, ssl.SSLError)) else "INCOMPLETE"
+        tls_verification_error = isinstance(exc, ssl.SSLError) or (
+            isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, ssl.SSLError)
+        )
+        invalid_input = isinstance(exc, ValueError)
+        status = "ERROR" if isinstance(exc, urllib.error.HTTPError) or tls_verification_error or invalid_input else "INCOMPLETE"
         findings.append(DoctorFinding(
             "recovery.hub-prerequisites", "recovery", status,
             "Could not verify Hub recovery prerequisites using the supported read-only API",
