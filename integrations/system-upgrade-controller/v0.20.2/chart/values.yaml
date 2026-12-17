@@ -1,0 +1,9 @@
+enabled: false
+image:
+  repository: rancher/system-upgrade-controller
+  digest: ""
+  pullPolicy: IfNotPresent
+replicaCount: 1
+controller:
+  name: system-upgrade-controller
+  threads: 2

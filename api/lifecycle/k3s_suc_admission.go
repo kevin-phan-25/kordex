@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"sort"
 	"strconv"
+	"strings"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -28,11 +30,12 @@ const (
 )
 
 // SUCVersionLabelValue returns the Kubernetes-label-safe identity used by the
-// Kordex-patched SUC controller. The exact upstream version remains in the
-// Plan, operation annotation, and upgrade Job environment; the label carries
-// a collision-resistant reference because valid K3s versions contain '+',
-// which Kubernetes forbids in label values.
+// Kordex-patched SUC controller. SUC normalizes K3s build metadata from
+// "+k3sN" to "-k3sN" in status.latestVersion before creating Jobs, so hash
+// that representation. The exact version remains in the Plan, operation
+// annotation, and upgrade Job environment.
 func SUCVersionLabelValue(version string) string {
+	version = strings.Replace(version, "+k3s", "-k3s", 1)
 	digest := sha256.Sum256([]byte(version))
 	// Kubernetes label values are limited to 63 characters. A 240-bit digest
 	// remains collision resistant for this scoped identity and fits as 60 hex
@@ -74,7 +77,7 @@ func ValidateK3sSUCJob(expected K3sSUCPlan, latestHash, controllerName string, n
 		wantLabels[key] = value
 	}
 	if !reflect.DeepEqual(job.Labels, wantLabels) {
-		return errors.New("SUC Job has labels outside the pinned K3s execution profile")
+		return fmt.Errorf("SUC Job has labels outside the pinned K3s execution profile (mismatched keys: %s)", strings.Join(mismatchedLabelKeys(job.Labels, wantLabels), ", "))
 	}
 	wantAnnotations := make(map[string]string, len(expected.Metadata.Annotations)+1)
 	for key, value := range expected.Metadata.Annotations {
@@ -122,6 +125,27 @@ func ValidateK3sSUCJob(expected K3sSUCPlan, latestHash, controllerName string, n
 		return fmt.Errorf("unsafe SUC privileged Job template: %w", err)
 	}
 	return nil
+}
+
+// mismatchedLabelKeys reports only Kubernetes metadata keys, never arbitrary
+// label values, so admission diagnostics are actionable without echoing
+// potentially sensitive user-controlled metadata.
+func mismatchedLabelKeys(actual, expected map[string]string) []string {
+	keys := make(map[string]struct{}, len(actual)+len(expected))
+	for key := range actual {
+		keys[key] = struct{}{}
+	}
+	for key := range expected {
+		keys[key] = struct{}{}
+	}
+	var mismatched []string
+	for key := range keys {
+		if actual[key] != expected[key] {
+			mismatched = append(mismatched, key)
+		}
+	}
+	sort.Strings(mismatched)
+	return mismatched
 }
 
 func sucJobTemplateLabelsMatch(job *batchv1.Job) bool {

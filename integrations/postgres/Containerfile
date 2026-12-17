@@ -33,14 +33,13 @@ RUN set -eux; \
     cp "/usr/share/kordex/apk-packages-${target_arch}.lock" /tmp/kordex-apks/lock.tsv; \
     while read -r name version digest; do \
       file="${name}-${version}.apk"; \
-      wget -q -O "/tmp/kordex-apks/${file}" "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/${alpine_arch}/${file}"; \
+      wget -q -O "/tmp/kordex-apks/${file}" "https://dl-cdn.alpinelinux.org/alpine/v3.25/main/${alpine_arch}/${file}"; \
       printf '%s  %s\n' "${digest}" "/tmp/kordex-apks/${file}" | sha256sum -c -; \
     done < /tmp/kordex-apks/lock.tsv; \
     apk add --no-network --no-cache --upgrade /tmp/kordex-apks/*.apk; \
-    test "$(apk list --installed busybox | cut -d' ' -f1)" = "busybox-1.37.0-r32"; \
-    test "$(apk list --installed libcrypto3 | cut -d' ' -f1)" = "libcrypto3-3.5.10-r0"; \
-    test "$(apk list --installed libssl3 | cut -d' ' -f1)" = "libssl3-3.5.10-r0"; \
-    test "$(apk list --installed libxml2 | cut -d' ' -f1)" = "libxml2-2.13.9-r5"; \
+    while read -r name version digest; do \
+      test "$(apk list --installed "${name}" | cut -d' ' -f1)" = "${name}-${version}"; \
+    done < /tmp/kordex-apks/lock.tsv; \
     gosu --version | grep -F 'go1.27.5'; \
     postgres --version | grep -F '17.12'; \
     rm -rf /tmp/kordex-apks

@@ -25,6 +25,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1beta1 "k8s.io/api/policy/v1beta1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -45,6 +46,7 @@ import (
 	"kordex.local/api/lifecycle"
 	operations "kordex.local/api/operations/v1alpha1"
 	"kordex.local/api/protocol"
+	"kordex.local/operator/internal/execution"
 )
 
 func TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed(t *testing.T) {
@@ -132,7 +134,12 @@ func TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed(t *testing.T) {
 		t.Fatalf("API server did not reject unauthorized SUC Plan through admission: %v", err)
 	}
 
-	operatorDynamic, sucDynamic, expectedPlan := setupValidK3sAdmissionOperation(t, ctx, cfg, boundaryClient, adminKube, boundary)
+	operatorDynamic, sucDynamic, sucKube, expectedPlan := setupValidK3sAdmissionOperation(t, ctx, cfg, boundaryClient, adminKube, boundary)
+	// The no-drain installation grants SUC Node update so it can record its
+	// completed Plan hash, but deliberately omits Pod eviction rights.
+	if err := sucKube.CoreV1().Pods("default").Evict(ctx, &policyv1beta1.Eviction{ObjectMeta: metav1.ObjectMeta{Name: "unrelated-pod", Namespace: "default"}}); err == nil || !apierrors.IsForbidden(err) {
+		t.Fatalf("SUC service account unexpectedly has authority to evict an unrelated Pod: %v", err)
+	}
 	// The SUC namespace is dedicated to Kordex because any Plan can cause SUC
 	// to create a privileged host-mutating Job. Even a Plan that currently
 	// selects another Node is rejected unless it is bound to a live operation.
@@ -144,6 +151,9 @@ func TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed(t *testing.T) {
 	if _, err := adminDynamic.Resource(sucPlanGVR).Namespace("system-upgrade").Create(ctx, unrelatedPlan, metav1.CreateOptions{}); err == nil || !apierrors.IsForbidden(err) {
 		t.Fatalf("API server admitted an unowned SUC Plan that does not select the currently reserved Node: %v", err)
 	}
+	if _, err := sucDynamic.Resource(sucPlanGVR).Namespace("system-upgrade").Create(ctx, unrelatedPlan.DeepCopy(), metav1.CreateOptions{}); err == nil || !apierrors.IsForbidden(err) {
+		t.Fatalf("SUC service account created an unauthorized Plan: %v", err)
+	}
 	conflictingPlan := unrelatedPlan.DeepCopy()
 	conflictingPlan.SetName("conflicting-suc-plan")
 	if err := unstructured.SetNestedStringMap(conflictingPlan.Object, map[string]string{lifecycle.K3sUpgradeOperationLabel: "123e4567-e89b-42d3-a456-426614174000"}, "spec", "nodeSelector", "matchLabels"); err != nil {
@@ -153,8 +163,8 @@ func TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed(t *testing.T) {
 		t.Fatalf("API server admitted an unowned SUC Plan that selects a Kordex-reserved Node: %v", err)
 	}
 	unrelatedJob := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: "system-upgrade", Name: "unrelated-job"}, Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{RestartPolicy: corev1.RestartPolicyNever, Containers: []corev1.Container{{Name: "plain", Image: "busybox:1.36"}}}}}}
-	if _, err := api.BatchV1().Jobs("system-upgrade").Create(ctx, unrelatedJob, metav1.CreateOptions{}); err != nil {
-		t.Fatalf("API server blocked an unrelated Job in the SUC namespace: %v", err)
+	if _, err := api.BatchV1().Jobs("system-upgrade").Create(ctx, unrelatedJob, metav1.CreateOptions{}); err == nil || !apierrors.IsForbidden(err) {
+		t.Fatalf("API server admitted an unowned Job in the SUC namespace: %v", err)
 	}
 	privileged := true
 	unauthorizedPrivilegedJob := unrelatedJob.DeepCopy()
@@ -165,9 +175,15 @@ func TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed(t *testing.T) {
 	if _, err := api.BatchV1().Jobs("system-upgrade").Create(ctx, unauthorizedPrivilegedJob, metav1.CreateOptions{}); err == nil || !apierrors.IsForbidden(err) {
 		t.Fatalf("API server admitted an unowned privileged Job in the SUC namespace: %v", err)
 	}
+	if _, err := sucKube.BatchV1().Jobs("system-upgrade").Create(ctx, unauthorizedPrivilegedJob, metav1.CreateOptions{}); err == nil || !apierrors.IsForbidden(err) {
+		t.Fatalf("SUC service account created an unowned privileged Job: %v", err)
+	}
+	if _, err := sucKube.BatchV1().Jobs("system-upgrade").Create(ctx, unrelatedJob.DeepCopy(), metav1.CreateOptions{}); err == nil || !apierrors.IsForbidden(err) {
+		t.Fatalf("SUC service account created an unowned non-privileged Job: %v", err)
+	}
 	unrelatedPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "system-upgrade", Name: "unrelated-pod"}, Spec: corev1.PodSpec{RestartPolicy: corev1.RestartPolicyNever, Containers: []corev1.Container{{Name: "plain", Image: "busybox:1.36"}}}}
-	if _, err := api.CoreV1().Pods("system-upgrade").Create(ctx, unrelatedPod, metav1.CreateOptions{}); err != nil {
-		t.Fatalf("API server blocked an unrelated Pod in the SUC namespace: %v", err)
+	if _, err := api.CoreV1().Pods("system-upgrade").Create(ctx, unrelatedPod, metav1.CreateOptions{}); err == nil || !apierrors.IsForbidden(err) {
+		t.Fatalf("API server admitted an unowned Pod in the SUC namespace: %v", err)
 	}
 	unauthorizedPrivilegedPod := unrelatedPod.DeepCopy()
 	unauthorizedPrivilegedPod.Name = "unowned-privileged-pod"
@@ -203,6 +219,48 @@ func TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed(t *testing.T) {
 	if err := adminKube.CoreV1().Nodes().Delete(ctx, duplicateNode.Name, metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
+	// SUC's upstream manifest may source controller settings through envFrom.
+	// Those external values are not part of the signed policy, so the live
+	// controller must be rejected until its required safety settings are inline.
+	var controllerDeployment appsv1.Deployment
+	if err := boundaryClient.Get(ctx, types.NamespacedName{Namespace: expectedPlan.Metadata.Namespace, Name: expectedPlan.Metadata.Annotations["kordex.io/suc-controller-name"]}, &controllerDeployment); err != nil {
+		t.Fatal(err)
+	}
+	controllerTemplate := controllerDeployment.Spec.Template.DeepCopy()
+	controllerDeployment.Spec.Template.Spec.Containers[0].EnvFrom = []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "unverified-suc-settings"}}}}
+	if err := boundaryClient.Update(ctx, &controllerDeployment); err != nil {
+		t.Fatal(err)
+	}
+	controllerDeployment.Status.ObservedGeneration = controllerDeployment.Generation
+	controllerDeployment.Status.AvailableReplicas = 1
+	if err := boundaryClient.Status().Update(ctx, &controllerDeployment); err != nil {
+		t.Fatal(err)
+	}
+	if len(controllerDeployment.Spec.Template.Spec.Containers[0].EnvFrom) != 1 || safeSUCControllerTemplate(&controllerDeployment.Spec.Template) {
+		t.Fatal("test fixture did not preserve the unverified SUC envFrom configuration")
+	}
+	var testPolicy operations.MaintenancePolicy
+	if err := boundaryClient.Get(ctx, types.NamespacedName{Namespace: "kordex-system", Name: "k3s-policy"}, &testPolicy); err != nil {
+		t.Fatal(err)
+	}
+	if err := boundary.verifyController(ctx, testPolicy.Spec.K3sUpgrade); err == nil {
+		t.Fatal("SUC controller verification accepted unverified envFrom configuration")
+	}
+	if _, err := operatorDynamic.Resource(sucPlanGVR).Namespace(expectedPlan.Metadata.Namespace).Create(ctx, planObject.DeepCopy(), metav1.CreateOptions{}); err == nil || !apierrors.IsForbidden(err) {
+		t.Fatalf("API server admitted a SUC Plan while controller safety settings were sourced from an unverified ConfigMap: %v", err)
+	}
+	if err := boundaryClient.Get(ctx, types.NamespacedName{Namespace: expectedPlan.Metadata.Namespace, Name: expectedPlan.Metadata.Annotations["kordex.io/suc-controller-name"]}, &controllerDeployment); err != nil {
+		t.Fatal(err)
+	}
+	controllerDeployment.Spec.Template = *controllerTemplate
+	if err := boundaryClient.Update(ctx, &controllerDeployment); err != nil {
+		t.Fatal(err)
+	}
+	controllerDeployment.Status.ObservedGeneration = controllerDeployment.Generation
+	controllerDeployment.Status.AvailableReplicas = 1
+	if err := boundaryClient.Status().Update(ctx, &controllerDeployment); err != nil {
+		t.Fatal(err)
+	}
 	createdPlan, err := operatorDynamic.Resource(sucPlanGVR).Namespace(expectedPlan.Metadata.Namespace).Create(ctx, planObject, metav1.CreateOptions{})
 	if err != nil {
 		t.Fatalf("valid signed SUC Plan was rejected by API-server admission: %v", err)
@@ -224,9 +282,47 @@ func TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed(t *testing.T) {
 		t.Fatalf("API server admitted a modified operation-bound SUC Plan: %v", err)
 	}
 	latestHash := strings.Repeat("a", 48)
-	createdPlan.Object["status"] = map[string]any{"latestHash": latestHash}
+	createdPlan.Object["status"] = map[string]any{"latestHash": latestHash, "latestVersion": expectedPlan.Spec.Version}
 	createdPlan, err = sucDynamic.Resource(sucPlanGVR).Namespace(expectedPlan.Metadata.Namespace).UpdateStatus(ctx, createdPlan, metav1.UpdateOptions{})
 	if err != nil {
+		t.Fatal(err)
+	}
+	// A valid service-account principal cannot update Plan status while the
+	// live controller template violates its pinned security profile.
+	var pinnedController appsv1.Deployment
+	controllerName := expectedPlan.Metadata.Annotations["kordex.io/suc-controller-name"]
+	if err := boundaryClient.Get(ctx, types.NamespacedName{Namespace: expectedPlan.Metadata.Namespace, Name: controllerName}, &pinnedController); err != nil {
+		t.Fatal(err)
+	}
+	pinnedTemplate := pinnedController.Spec.Template.DeepCopy()
+	pinnedController.Spec.Template.Spec.Containers[0].EnvFrom = []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "late-unverified-config"}}}}
+	if err := boundaryClient.Update(ctx, &pinnedController); err != nil {
+		t.Fatal(err)
+	}
+	pinnedController.Status.ObservedGeneration = pinnedController.Generation
+	pinnedController.Status.AvailableReplicas = 1
+	if err := boundaryClient.Status().Update(ctx, &pinnedController); err != nil {
+		t.Fatal(err)
+	}
+	if err := unstructured.SetNestedField(createdPlan.Object, "v1.36.8+k3s1", "status", "latestVersion"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sucDynamic.Resource(sucPlanGVR).Namespace(expectedPlan.Metadata.Namespace).UpdateStatus(ctx, createdPlan, metav1.UpdateOptions{}); err == nil || !apierrors.IsForbidden(err) {
+		t.Fatalf("SUC status update bypassed live controller verification: %v", err)
+	}
+	if err := boundaryClient.Get(ctx, types.NamespacedName{Namespace: expectedPlan.Metadata.Namespace, Name: controllerName}, &pinnedController); err != nil {
+		t.Fatal(err)
+	}
+	pinnedController.Spec.Template = *pinnedTemplate
+	if err := boundaryClient.Update(ctx, &pinnedController); err != nil {
+		t.Fatal(err)
+	}
+	pinnedController.Status.ObservedGeneration = pinnedController.Generation
+	pinnedController.Status.AvailableReplicas = 1
+	if err := boundaryClient.Status().Update(ctx, &pinnedController); err != nil {
+		t.Fatal(err)
+	}
+	if err := unstructured.SetNestedField(createdPlan.Object, expectedPlan.Spec.Version, "status", "latestVersion"); err != nil {
 		t.Fatal(err)
 	}
 	if err := unstructured.SetNestedStringSlice(createdPlan.Object, []string{"worker-1-host"}, "status", "applying"); err != nil {
@@ -309,6 +405,9 @@ func TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("valid paused SUC Job was rejected by API-server admission: %v", err)
 	}
+	if err := sucKube.BatchV1().Jobs("system-upgrade").Delete(ctx, createdJob.GetName(), metav1.DeleteOptions{}); err == nil || !apierrors.IsForbidden(err) {
+		t.Fatalf("SUC deleted its operation Job before Kordex recovery verification: %v", err)
+	}
 	badJob := createdJob.DeepCopy()
 	badJobLabels := badJob.GetLabels()
 	badJobLabels[lifecycle.SUCLabelVersion] = lifecycle.SUCVersionLabelValue("v1.36.8+k3s1")
@@ -354,6 +453,98 @@ func TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed(t *testing.T) {
 	if _, err := sucDynamic.Resource(schema.GroupVersionResource{Group: "batch", Version: "v1", Resource: "jobs"}).Namespace("system-upgrade").Update(ctx, liveUnstructured, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("SUC could not start the checkpointed native Job after Kordex intent: %v", err)
 	}
+	// Model SUC's successful native Job reconciliation. Upstream SUC writes
+	// only the Plan hash label to the node after completion. Its broad Node
+	// update permission is fenced by the Kordex webhook to this exact write.
+	var completedJob *batchv1.Job
+	completedJob, err = adminKube.BatchV1().Jobs("system-upgrade").Get(ctx, liveJob.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	completedJob.Status.Succeeded = 1
+	jobFinishedAt := metav1.Now()
+	completedJob.Status.StartTime = &jobFinishedAt
+	completedJob.Status.CompletionTime = &jobFinishedAt
+	completedJob.Status.Conditions = []batchv1.JobCondition{
+		{Type: batchv1.JobSuccessCriteriaMet, Status: corev1.ConditionTrue, LastTransitionTime: jobFinishedAt},
+		{Type: batchv1.JobComplete, Status: corev1.ConditionTrue, LastTransitionTime: jobFinishedAt},
+	}
+	if _, err := adminKube.BatchV1().Jobs("system-upgrade").UpdateStatus(ctx, completedJob, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	var fencedNode *corev1.Node
+	fencedNode, err = adminKube.CoreV1().Nodes().Get(ctx, "worker-1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fencedNode.Spec.Unschedulable = true
+	fencedNode.Annotations = map[string]string{execution.OwnerAnnotation: string(maintenance.UID)}
+	if _, err := adminKube.CoreV1().Nodes().Update(ctx, fencedNode, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	otherNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "unrelated-worker", Labels: map[string]string{corev1.LabelHostname: "unrelated-worker-host"}}}
+	if _, err := adminKube.CoreV1().Nodes().Create(ctx, otherNode, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	otherNode, err = sucKube.CoreV1().Nodes().Get(ctx, otherNode.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherNode.Labels["test.invalid/unrelated-change"] = "denied"
+	if _, err := sucKube.CoreV1().Nodes().Update(ctx, otherNode, metav1.UpdateOptions{}); err == nil || !apierrors.IsForbidden(err) {
+		t.Fatalf("SUC changed an unrelated Node: %v", err)
+	}
+	fencedNode, err = sucKube.CoreV1().Nodes().Get(ctx, "worker-1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fencedNode.Labels["test.invalid/unrelated-change"] = "denied"
+	fencedNode.Labels[lifecycle.SUCPlanLabelPrefix+expectedPlan.Metadata.Name] = latestHash
+	if _, err := sucKube.CoreV1().Nodes().Update(ctx, fencedNode, metav1.UpdateOptions{}); err == nil || !apierrors.IsForbidden(err) {
+		t.Fatalf("SUC changed additional target Node metadata while recording Plan completion: %v", err)
+	}
+	fencedNode, err = sucKube.CoreV1().Nodes().Get(ctx, "worker-1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fencedNode.Spec.Unschedulable = false
+	fencedNode.Labels[lifecycle.SUCPlanLabelPrefix+expectedPlan.Metadata.Name] = latestHash
+	if _, err := sucKube.CoreV1().Nodes().Update(ctx, fencedNode, metav1.UpdateOptions{}); err == nil || !apierrors.IsForbidden(err) {
+		t.Fatalf("SUC uncordoned the target before Kordex recovery: %v", err)
+	}
+	fencedNode, err = sucKube.CoreV1().Nodes().Get(ctx, "worker-1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*corev1.Node)
+	}{
+		{name: "Kordex reservation label", mutate: func(n *corev1.Node) {
+			n.Labels[lifecycle.K3sUpgradeOperationLabel] = "123e4567-e89b-42d3-a456-426614174099"
+		}},
+		{name: "annotation", mutate: func(n *corev1.Node) { n.Annotations["test.invalid/metadata"] = "denied" }},
+		{name: "taint", mutate: func(n *corev1.Node) {
+			n.Spec.Taints = append(n.Spec.Taints, corev1.Taint{Key: "test.invalid/maintenance", Value: "denied", Effect: corev1.TaintEffectNoSchedule})
+		}},
+		{name: "pod CIDR", mutate: func(n *corev1.Node) { n.Spec.PodCIDR = "192.0.2.0/24" }},
+	} {
+		t.Run("SUC node update cannot change "+tc.name, func(t *testing.T) {
+			candidate, err := sucKube.CoreV1().Nodes().Get(ctx, "worker-1", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			candidate.Labels[lifecycle.SUCPlanLabelPrefix+expectedPlan.Metadata.Name] = latestHash
+			tc.mutate(candidate)
+			if _, err := sucKube.CoreV1().Nodes().Update(ctx, candidate, metav1.UpdateOptions{}); err == nil || !apierrors.IsForbidden(err) {
+				t.Fatalf("SUC changed protected Node %s: %v", tc.name, err)
+			}
+		})
+	}
+	fencedNode.Labels[lifecycle.SUCPlanLabelPrefix+expectedPlan.Metadata.Name] = latestHash
+	if _, err := sucKube.CoreV1().Nodes().Update(ctx, fencedNode, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("SUC could not record the completed authorized Plan hash on its fenced target: %v", err)
+	}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "system-upgrade", Name: "authorized-suc-pod", Labels: liveJob.Spec.Template.Labels, Annotations: liveJob.Spec.Template.Annotations, OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: liveJob.Name, UID: liveJob.UID, Controller: ptr.To(true)}}}, Spec: liveJob.Spec.Template.Spec}
 	if _, err := adminKube.CoreV1().Pods("system-upgrade").Create(ctx, pod, metav1.CreateOptions{}); err == nil || !apierrors.IsForbidden(err) {
 		t.Fatalf("API server admitted a matching Pod submitted by an unauthorized principal: %v", err)
@@ -389,6 +580,9 @@ func TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed(t *testing.T) {
 	maintenance.Status.K3sUpgradeCheckpoint = &checkpoint
 	if err := boundaryClient.Status().Update(ctx, &maintenance); err != nil {
 		t.Fatal(err)
+	}
+	if err := sucKube.BatchV1().Jobs("system-upgrade").Delete(ctx, liveJob.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("pinned SUC controller could not perform native TTL cleanup after durable workload recovery: %v", err)
 	}
 	if err := adminDynamic.Resource(sucPlanGVR).Namespace(expectedPlan.Metadata.Namespace).Delete(ctx, expectedPlan.Metadata.Name, metav1.DeleteOptions{}); err == nil || !apierrors.IsForbidden(err) {
 		t.Fatalf("API server allowed an unauthorized identity to delete the operation-bound Plan: %v", err)
@@ -577,12 +771,22 @@ func testK3sWebhookConfiguration() *admissionregistrationv1.ValidatingWebhookCon
 	}
 	planWebhook := makeWebhook("plans.k3s-admission.kordex.io", "upgrade.cattle.io", []string{"plans", "plans/status"})
 	planWebhook.Rules[0].Operations = append(planWebhook.Rules[0].Operations, admissionregistrationv1.Delete)
+	jobWebhook := makeWebhook("jobs.k3s-admission.kordex.io", "batch", []string{"jobs"})
+	jobWebhook.Rules[0].Operations = append(jobWebhook.Rules[0].Operations, admissionregistrationv1.Delete)
+	nodeWebhook := admissionregistrationv1.ValidatingWebhook{
+		Name: "nodes.k3s-admission.kordex.io", AdmissionReviewVersions: []string{"v1"}, FailurePolicy: &failure,
+		MatchPolicy: &match, SideEffects: &sideEffects, TimeoutSeconds: testPtr(int32(5)),
+		ClientConfig:    admissionregistrationv1.WebhookClientConfig{Service: &admissionregistrationv1.ServiceReference{Name: "ignored", Namespace: "default", Path: &path}},
+		MatchConditions: []admissionregistrationv1.MatchCondition{{Name: "pinned-suc-controller-only", Expression: `request.userInfo.username == "system:serviceaccount:system-upgrade:system-upgrade"`}},
+		Rules:           []admissionregistrationv1.RuleWithOperations{{Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update, admissionregistrationv1.Delete}, Rule: admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"nodes", "nodes/status"}, Scope: testPtr(admissionregistrationv1.ClusterScope)}}},
+	}
 	return &admissionregistrationv1.ValidatingWebhookConfiguration{
 		ObjectMeta: metav1.ObjectMeta{Name: "kordex-k3s-envtest"},
 		Webhooks: []admissionregistrationv1.ValidatingWebhook{
 			planWebhook,
-			makeWebhook("jobs.k3s-admission.kordex.io", "batch", []string{"jobs"}),
+			jobWebhook,
 			makeWebhook("pods.k3s-admission.kordex.io", "", []string{"pods", "pods/ephemeralcontainers"}),
+			nodeWebhook,
 		},
 	}
 }
@@ -664,7 +868,7 @@ func admissionTestServiceAccountConfig(ctx context.Context, cfg *rest.Config, ku
 
 func testPtr[T any](value T) *T { return &value }
 
-func setupValidK3sAdmissionOperation(t *testing.T, ctx context.Context, cfg *rest.Config, c client.Client, kube kubernetes.Interface, boundary *K3sBoundary) (dynamic.Interface, dynamic.Interface, lifecycle.K3sSUCPlan) {
+func setupValidK3sAdmissionOperation(t *testing.T, ctx context.Context, cfg *rest.Config, c client.Client, kube kubernetes.Interface, boundary *K3sBoundary) (dynamic.Interface, dynamic.Interface, kubernetes.Interface, lifecycle.K3sSUCPlan) {
 	t.Helper()
 	for _, name := range []string{protocol.SlotNamespace} {
 		if _, err := kube.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}, metav1.CreateOptions{}); err != nil {
@@ -807,7 +1011,7 @@ func setupValidK3sAdmissionOperation(t *testing.T, ctx context.Context, cfg *res
 	if err := c.Create(ctx, serviceAccount); err != nil {
 		t.Fatal(err)
 	}
-	role := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: "system-upgrade", Name: "kordex-plan-submitter"}, Rules: []rbacv1.PolicyRule{{APIGroups: []string{"upgrade.cattle.io"}, Resources: []string{"plans"}, Verbs: []string{"get", "list", "watch", "create", "delete"}}, {APIGroups: []string{"batch"}, Resources: []string{"jobs"}, Verbs: []string{"get", "update"}}}}
+	role := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: "system-upgrade", Name: "kordex-plan-submitter"}, Rules: []rbacv1.PolicyRule{{APIGroups: []string{"upgrade.cattle.io"}, Resources: []string{"plans"}, Verbs: []string{"get", "list", "watch", "create", "delete"}}, {APIGroups: []string{"batch"}, Resources: []string{"jobs"}, Verbs: []string{"get", "update", "delete"}}}}
 	if err := c.Create(ctx, role); err != nil {
 		t.Fatal(err)
 	}
@@ -837,11 +1041,18 @@ func setupValidK3sAdmissionOperation(t *testing.T, ctx context.Context, cfg *res
 	if err != nil {
 		t.Fatal(err)
 	}
-	sucRole := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: "system-upgrade", Name: "system-upgrade-controller"}, Rules: []rbacv1.PolicyRule{{APIGroups: []string{"batch"}, Resources: []string{"jobs"}, Verbs: []string{"create", "update"}}, {APIGroups: []string{"upgrade.cattle.io"}, Resources: []string{"plans/status"}, Verbs: []string{"get", "update", "patch"}}}}
+	sucRole := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: "system-upgrade", Name: "system-upgrade-controller"}, Rules: []rbacv1.PolicyRule{{APIGroups: []string{"batch"}, Resources: []string{"jobs"}, Verbs: []string{"get", "list", "watch", "create", "update", "patch", "delete"}}, {APIGroups: []string{"upgrade.cattle.io"}, Resources: []string{"plans"}, Verbs: []string{"get", "list", "watch"}}, {APIGroups: []string{"upgrade.cattle.io"}, Resources: []string{"plans/status"}, Verbs: []string{"get", "update", "patch"}}, {APIGroups: []string{""}, Resources: []string{"events", "secrets"}, Verbs: []string{"get", "list", "watch", "create", "patch"}}}}
 	if err := c.Create(ctx, sucRole); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Create(ctx, &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: "system-upgrade", Name: "system-upgrade-controller"}, RoleRef: rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "Role", Name: sucRole.Name}, Subjects: []rbacv1.Subject{{Kind: "ServiceAccount", Name: "system-upgrade", Namespace: "system-upgrade"}}}); err != nil {
+		t.Fatal(err)
+	}
+	sucClusterRole := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "system-upgrade-controller-node-update"}, Rules: []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"nodes"}, Verbs: []string{"get", "list", "watch", "update"}}, {APIGroups: []string{""}, Resources: []string{"namespaces"}, ResourceNames: []string{"kube-system"}, Verbs: []string{"get"}}}}
+	if err := c.Create(ctx, sucClusterRole); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Create(ctx, &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: sucClusterRole.Name}, RoleRef: rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: sucClusterRole.Name}, Subjects: []rbacv1.Subject{{Kind: "ServiceAccount", Name: "system-upgrade", Namespace: "system-upgrade"}}}); err != nil {
 		t.Fatal(err)
 	}
 	sucToken, err := kube.CoreV1().ServiceAccounts("system-upgrade").CreateToken(ctx, "system-upgrade", &authenticationv1.TokenRequest{Spec: authenticationv1.TokenRequestSpec{ExpirationSeconds: ptr.To[int64](600)}}, metav1.CreateOptions{})
@@ -860,7 +1071,11 @@ func setupValidK3sAdmissionOperation(t *testing.T, ctx context.Context, cfg *res
 	if err != nil {
 		t.Fatal(err)
 	}
-	return operatorDynamic, sucDynamic, plan
+	sucKube, err := kubernetes.NewForConfig(sucConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return operatorDynamic, sucDynamic, sucKube, plan
 }
 
 func planToUnstructured(plan lifecycle.K3sSUCPlan) (*unstructured.Unstructured, error) {

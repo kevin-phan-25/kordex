@@ -304,6 +304,67 @@ worker cannot qualify K3s maintenance; no native K3s mutation, workload-bearing
 worker upgrade, application availability measurement, or host recovery was
 performed. K3s mutation remains unsupported and disabled by default.
 
+SUC controller reconciliation probe — 2026-12-17 (partial
+UPG-01/UPG-04/UPG-05/UPG-06/UPG-14/UPG-24): source commit
+`7cff416a094eb2506adf96dd342db37be2fdfe6` normalizes K3s `+k3sN` versions to
+SUC's `-k3sN` `status.latestVersion` form before computing the Job version
+label. The API lifecycle and Operator suites passed, including Kubernetes
+1.37.0 envtest that rejects an SUC controller template whose safety settings
+come from unverified `envFrom` data. In a disposable rootless-Podman Kind
+cluster running Kubernetes 1.37.0, the pinned Kordex-patched SUC v0.20.2
+controller (manifest digest
+`sha256:c7100271ca0ea5b48dc13b716c91732016487bf7af5756eaf3984317f0649037`)
+started Ready; its Plan CRD established, SUC RBAC objects were installed, and
+the Kordex admission webhook was active. The installed upstream SUC role still
+grants cluster-wide Node updates and Pod eviction/deletion; reducing those
+permissions for Kordex's no-drain Plans remains open. An unowned Plan was
+denied. SUC resolved a synthetic operation-bound Plan and attempted its native
+Job; the current
+admission path passed the Job-label/profile checks and rejected the request
+because the synthetic signed permit had expired. No Job or upgrade Pod was
+persisted. This confirms controller reconciliation and fail-closed expiry
+behavior, not an authorized Job start: the fixture was not a Hub campaign and
+had no distinct human approver. The target was synthetic and tainted against
+scheduling; no K3s or host mutation occurred. The temporary Operator image was
+an unreviewed development overlay, not an accepted or release artifact.
+
+The disposable SUC manifest used inline controller settings and a test-only
+scheduler affinity adjustment; it is not a supported customer installation
+manifest. Live K3s upgrade, positive Job/Pod start, operation-status completion,
+recovery, cancellation, and signed execution receipt remain unqualified.
+SUC remains an adapter under the Kordex admission and safety boundary; no
+autonomous Plan or GCP resource was enabled. Evidence is recorded in the
+owner-only execution store. The existing 2026-12-04 admission evidence above
+is preserved and was not rerun.
+
+SUC node-mutation admission regression — 2026-12-17 (partial UPG-01/UPG-04):
+source commit `c5965865c3006e3e41eb9135df9deab653ea9a0e` adds fail-closed
+node-difference checks and the digest-pinned optional v0.20.2 installation
+profile. On the changed source, `TestSafeSUCControllerTemplateRejectsAmbiguousSecuritySettings`
+and `TestK3sPrivilegedPodClassificationFailsClosed` passed. The first attempt
+without `KUBEBUILDER_ASSETS` correctly skipped the API-server test; rerunning
+`TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed` with the already
+installed envtest 1.37.0 binaries and `KORDEX_REQUIRE_ENVTEST=true` passed
+against a real disposable kube-apiserver/etcd, rejecting SUC attempts to
+modify the Kordex reservation label, annotations, taints, and pod CIDR. The
+local Kind runtime is unavailable because rootless containerd is not running.
+This verifies the admission regression slice only: no SUC controller, Plan,
+Job, or Pod was deployed, and no signed campaign, positive execution, upgrade,
+recovery, or audit receipt was qualified. The executor remains disabled by
+default; no release status changes.
+
+SUC chart permission contract — 2026-12-17 (partial UPG-01/UPG-04/UPG-06/UPG-24):
+`scripts/test_suc_helm_rbac.py` renders the optional v0.20.2 chart and checks
+that the default profile creates no controller or RBAC, while the enabled
+profile requires a digest, dedicated namespace, one replica, and the exact
+reviewed namespaced and cluster-scoped permission rules. It rejects invalid
+digests, an alternate namespace, and multiple replicas. The check is wired into
+the Helm CI job. This is a rendered-manifest regression test, not a live
+Kubernetes authorization test or SUC execution qualification. The enabled
+profile still depends on the fail-closed Kordex Node admission boundary to
+constrain SUC's cluster-scoped Node update; no upgrade capability is enabled
+by this evidence and no acceptance requirement is closed.
+
 GCP API-server admission follow-up — 2026-12-04 (partial
 UPG-01/UPG-04/UPG-14/UPG-24): a server-side dry-run against the actual managed
 K3s API server exposed that an unowned SUC Plan in the dedicated
@@ -1939,6 +2000,15 @@ protocol and HTTP/OpenAPI tests, dashboard typecheck/lint/tests also passed.
 This remains agent-observed advisory inventory; the local operator still
 rechecks live state, and no lifecycle qualification or scale claim follows.
 
+Complete large node-label inventory — 2026-12-13 (partial UPG-14): the agent
+and control plane now accept complete node label sets up to 512 entries and
+24 KiB per node, while preserving the 4 MiB signed-report cap. The collector
+continues to reject over-bound sets instead of truncating labels used by node
+selectors. Protocol-boundary and collector regressions cover a 414-label,
+approximately 20 KiB node. This enables bounded inventory for the observed
+remote cluster; it is not evidence of upgrade execution or lifecycle
+qualification.
+
 Tenant membership safety increment — 2026-11-19 (UPG-16, UPG-18): organization
 membership role changes now serialize on the organization's limits row, and
 the store rejects demotion of the last administrator. The authenticated API
@@ -2279,3 +2349,22 @@ broad-become playbooks are unchanged. Host execution remains disabled pending
 the restricted playbook, secure artifact staging and installation path,
 independent review, and VM recovery qualification. Evidence:
 `/home/cyanide/.local/state/kordex/execution/gcp-runtime-window-20261214/evidence/host-executor-exact-source-runtime-20261214.json`.
+
+Multi-architecture image build-input rollover remediation — 2026-12-17
+(partial UPG-19/UPG-25; source-tested, image build and review pending): integrated develop CI run
+50026101958 failed image jobs after Alpine 3.24 package artifacts pinned by
+the runtime locks returned HTTP 404 from the upstream mirror. The ARM64
+BusyBox 1.37 lock also failed the configured HIGH/CRITICAL scan. The source
+candidate moves the Node, PostgreSQL and Python build bases to digest-pinned
+Alpine 3.25 manifests and refreshes amd64/arm64 package locks from the Alpine
+3.25 repository. Runtime checks now compare every installed package with its
+architecture-specific lock, including packages whose release revision differs
+between architectures. The package-fetcher test, release-workflow and base-lock
+tests pass (25 tests total); all 36 locked APK archive checksums match the
+downloaded bytes, and the three upstream image tags resolve to the recorded
+manifest digests on both amd64 and arm64. This does not establish APK signature
+acceptance in a built image, vulnerability-scan clearance, reproducible image
+builds, or release provenance. The protected CI base-image variables still
+require the approved digest update before hosted evaluation; no image was
+built, published, or deployed from this remediation. Independent delta review
+and exact-source CI remain required.

@@ -1,5 +1,5 @@
-ARG KORDEX_NODE_BASE=docker.io/library/node:22.23.5-alpine3.24@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a
-ARG KORDEX_NODE_RUNTIME_BASE=docker.io/library/node:22.23.5-alpine3.24@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a
+ARG KORDEX_NODE_BASE=docker.io/library/node:22.23.5-alpine3.25@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694
+ARG KORDEX_NODE_RUNTIME_BASE=docker.io/library/node:22.23.5-alpine3.25@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694
 FROM ${KORDEX_NODE_BASE} AS deps
 WORKDIR /app
 COPY dashboard/package.json dashboard/package-lock.json ./
@@ -23,10 +23,11 @@ ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 PORT=3000 HOSTNAME=0.0.0.0
 RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
     /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack
 COPY --from=runtime-apk-packages /tmp/runtime-apk-packages/*.apk /tmp/runtime-apk-packages/
+COPY --from=runtime-apk-packages /tmp/runtime-apk-packages/installed-package-lock.tsv /tmp/runtime-apk-packages/
 RUN apk add --no-network --no-cache --upgrade /tmp/runtime-apk-packages/*.apk \
-    && for package in busybox-1.37.0-r32 busybox-binsh-1.37.0-r32 ssl_client-1.37.0-r32 libcrypto3-3.5.10-r0 libssl3-3.5.10-r0; do \
-      apk list -I | grep -Fq "${package} "; \
-    done \
+    && while read -r name version; do \
+      test "$(apk list --installed "${name}" | cut -d' ' -f1)" = "${name}-${version}"; \
+    done < /tmp/runtime-apk-packages/installed-package-lock.tsv \
     && test -s /etc/ssl/cert.pem \
     && rm -rf /tmp/runtime-apk-packages
 COPY --from=build --chown=65532:65532 /app/public ./public
