@@ -1,5 +1,5 @@
 ARG KORDEX_POSTGRES_BASE
-ARG KORDEX_GOSU_BUILD_BASE=docker.io/library/golang:1.27.3-alpine3.24@sha256:fa3d596898d9f126af7c01d14ee7597bab3f39cccf392ef36b69fe77cd681f18
+ARG KORDEX_GOSU_BUILD_BASE=docker.io/library/golang:1.27.5-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868
 
 FROM --platform=$BUILDPLATFORM ${KORDEX_GOSU_BUILD_BASE} AS gosu-build
 ARG TARGETARCH
@@ -9,7 +9,7 @@ RUN echo "207a2045e890d3ca3326027c5f585733085960b401a49dbc00e3bb628c054cf8  /tmp
     && tar -xzf /tmp/gosu-1.20.tar.gz --strip-components=1 -C /src \
     && mkdir -p /out \
     && GOTOOLCHAIN=local GOOS=linux GOARCH="${TARGETARCH}" CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o /out/gosu . \
-    && go version -m /out/gosu | grep -F 'go1.27.3' \
+    && go version -m /out/gosu | grep -F 'go1.27.5' \
     && go version -m /out/gosu | grep -F "GOARCH=${TARGETARCH}"
 
 FROM ${KORDEX_POSTGRES_BASE} AS runtime
@@ -41,6 +41,6 @@ RUN set -eux; \
     test "$(apk list --installed libcrypto3 | cut -d' ' -f1)" = "libcrypto3-3.5.10-r0"; \
     test "$(apk list --installed libssl3 | cut -d' ' -f1)" = "libssl3-3.5.10-r0"; \
     test "$(apk list --installed libxml2 | cut -d' ' -f1)" = "libxml2-2.13.9-r5"; \
-    gosu --version | grep -F 'go1.27.3'; \
+    gosu --version | grep -F 'go1.27.5'; \
     postgres --version | grep -F '17.12'; \
     rm -rf /tmp/kordex-apks

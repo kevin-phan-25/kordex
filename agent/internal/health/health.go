@@ -8,26 +8,60 @@ import (
 )
 
 type Snapshot struct {
-	Ready               bool       `json:"ready"`
-	Leader              bool       `json:"leader"`
-	StartedAt           time.Time  `json:"startedAt"`
-	LastSuccessfulSync  *time.Time `json:"lastSuccessfulSync,omitempty"`
-	LastFailedSync      *time.Time `json:"lastFailedSync,omitempty"`
-	ConsecutiveFailures uint64     `json:"consecutiveFailures"`
-	LastFailureCode     string     `json:"lastFailureCode,omitempty"`
+	Ready                          bool       `json:"ready"`
+	Leader                         bool       `json:"leader"`
+	StartedAt                      time.Time  `json:"startedAt"`
+	LastSuccessfulSync             *time.Time `json:"lastSuccessfulSync,omitempty"`
+	LastFailedSync                 *time.Time `json:"lastFailedSync,omitempty"`
+	ConsecutiveFailures            uint64     `json:"consecutiveFailures"`
+	LastFailureCode                string     `json:"lastFailureCode,omitempty"`
+	IdentityStatus                 string     `json:"identityStatus"`
+	IdentityExpiresAt              *time.Time `json:"identityExpiresAt,omitempty"`
+	IdentityRemainingSeconds       *int64     `json:"identityRemainingSeconds,omitempty"`
+	IdentityLastRotatedAt          *time.Time `json:"identityLastRotatedAt,omitempty"`
+	IdentityLastRenewalFailureAt   *time.Time `json:"identityLastRenewalFailureAt,omitempty"`
+	IdentityLastRenewalFailureCode string     `json:"identityLastRenewalFailureCode,omitempty"`
+	IdentityRenewalWindowSeconds   int64      `json:"identityRenewalWindowSeconds"`
 }
 
 // State records only non-sensitive connection and worker health signals. It
 // deliberately does not expose raw errors, credentials, node names, or tokens.
 type State struct {
-	mu                  sync.RWMutex
-	startedAt           time.Time
-	maxSyncAge          time.Duration
-	leader              bool
-	lastSuccessfulSync  *time.Time
-	lastFailedSync      *time.Time
-	consecutiveFailures uint64
-	lastFailureCode     string
+	mu                             sync.RWMutex
+	startedAt                      time.Time
+	maxSyncAge                     time.Duration
+	leader                         bool
+	lastSuccessfulSync             *time.Time
+	lastFailedSync                 *time.Time
+	consecutiveFailures            uint64
+	lastFailureCode                string
+	identityExpiresAt              *time.Time
+	identityLastRotatedAt          *time.Time
+	identityLastRenewalFailureAt   *time.Time
+	identityLastRenewalFailureCode string
+	identityRenewalWindow          time.Duration
+}
+
+// RecordIdentityLifecycle publishes only non-secret timestamps and bounded
+// status codes. It never exposes registration IDs, keys, or raw errors.
+func (s *State) RecordIdentityLifecycle(expiresAt, lastRotatedAt, lastFailureAt *time.Time, failureCode string, renewalWindow time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.identityExpiresAt = copyTime(expiresAt)
+	s.identityLastRotatedAt = copyTime(lastRotatedAt)
+	s.identityLastRenewalFailureAt = copyTime(lastFailureAt)
+	s.identityLastRenewalFailureCode = failureCode
+	if renewalWindow > 0 {
+		s.identityRenewalWindow = renewalWindow
+	}
+}
+
+func copyTime(value *time.Time) *time.Time {
+	if value == nil {
+		return nil
+	}
+	copy := *value
+	return &copy
 }
 
 func New(maxSyncAge time.Duration) *State {
@@ -75,10 +109,29 @@ func (s *State) SnapshotAt(now time.Time) Snapshot {
 		age := now.Sub(*lastSuccess)
 		ready = age >= 0 && age <= s.maxSyncAge
 	}
+	identityStatus := "unknown"
+	var remaining *int64
+	if s.identityExpiresAt != nil {
+		seconds := int64(s.identityExpiresAt.Sub(now).Seconds())
+		remaining = &seconds
+		switch {
+		case seconds <= 0:
+			identityStatus = "expired"
+		case s.identityRenewalWindow > 0 && time.Duration(seconds)*time.Second < s.identityRenewalWindow && s.identityLastRenewalFailureAt != nil:
+			identityStatus = "renewal_failed"
+		case s.identityRenewalWindow > 0 && time.Duration(seconds)*time.Second < s.identityRenewalWindow:
+			identityStatus = "renewal_due"
+		default:
+			identityStatus = "valid"
+		}
+	}
 	return Snapshot{
 		Ready: ready, Leader: s.leader, StartedAt: s.startedAt,
 		LastSuccessfulSync: lastSuccess, LastFailedSync: lastFailure,
 		ConsecutiveFailures: s.consecutiveFailures, LastFailureCode: s.lastFailureCode,
+		IdentityStatus: identityStatus, IdentityExpiresAt: copyTime(s.identityExpiresAt), IdentityRemainingSeconds: remaining,
+		IdentityLastRotatedAt: copyTime(s.identityLastRotatedAt), IdentityLastRenewalFailureAt: copyTime(s.identityLastRenewalFailureAt),
+		IdentityLastRenewalFailureCode: s.identityLastRenewalFailureCode, IdentityRenewalWindowSeconds: int64(s.identityRenewalWindow.Seconds()),
 	}
 }
 

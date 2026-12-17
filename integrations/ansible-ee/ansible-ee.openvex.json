@@ -1,0 +1,22 @@
+{
+  "@context": "https://openvex.dev/ns/v0.2.0",
+  "@id": "https://github.com/kevin-phan-25/kordex/security/vex/CVE-2026-119586/sqlite-libs",
+  "author": "KORDEX Community maintainers",
+  "timestamp": "2026-12-16T20:17:55Z",
+  "version": 1,
+  "statements": [
+    {
+      "vulnerability": {
+        "name": "CVE-2026-119586"
+      },
+      "products": [
+        {
+          "@id": "pkg:apk/alpine/sqlite-libs"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The upstream SQLite advisory identifies this issue in the sqlite3 command-line shell .recover dot-command, not in the core SQLite library. The Ansible EE image contains sqlite-libs but does not install the sqlite CLI package or sqlite3 executable. The VEX is limited to this CVE and the sqlite-libs package; other SQLite findings and all other HIGH or CRITICAL findings remain gated by the scanner."
+    }
+  ]
+}

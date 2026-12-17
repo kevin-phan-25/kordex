@@ -66,3 +66,26 @@ func TestHealthDiagnosticsRedactCycleErrorsAndRecoverReadiness(t *testing.T) {
 		t.Fatalf("health endpoint accepted non-GET method: %d", response.Code)
 	}
 }
+
+func TestIdentityLifecycleReadinessReportsExpiryAndRenewalFailureWithoutSecrets(t *testing.T) {
+	state := New(time.Minute)
+	now := time.Now().UTC()
+	expires := now.Add(30 * time.Minute)
+	rotated := now.Add(-23 * time.Hour)
+	failed := now.Add(-2 * time.Minute)
+	state.RecordIdentityLifecycle(&expires, &rotated, &failed, "hub_unavailable", time.Hour)
+	snapshot := state.SnapshotAt(now)
+	if snapshot.IdentityStatus != "renewal_failed" || snapshot.IdentityExpiresAt == nil || snapshot.IdentityLastRotatedAt == nil || snapshot.IdentityLastRenewalFailureCode != "hub_unavailable" || snapshot.IdentityRemainingSeconds == nil || *snapshot.IdentityRemainingSeconds != 1800 {
+		t.Fatalf("identity lifecycle status missing or inaccurate: %+v", snapshot)
+	}
+	response := httptest.NewRecorder()
+	state.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	body := response.Body.String()
+	if !strings.Contains(body, `"identityStatus":"renewal_failed"`) || strings.Contains(body, "private-key") || strings.Contains(body, "registration-id") {
+		t.Fatalf("readiness did not expose safe identity status: %s", body)
+	}
+	state.RecordIdentityLifecycle(&expires, &rotated, nil, "", time.Hour)
+	if got := state.SnapshotAt(now.Add(2 * time.Hour)); got.IdentityStatus != "expired" {
+		t.Fatalf("expired identity not distinguished: %+v", got)
+	}
+}

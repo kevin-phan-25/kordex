@@ -44,6 +44,8 @@ type Cluster struct {
 	RegistrationRetiredAt      *time.Time                      `json:"registrationRetiredAt,omitempty"`
 	RegistrationAbandonedAt    *time.Time                      `json:"registrationAbandonedAt,omitempty"`
 	RegistrationLifecycleState string                          `json:"registrationLifecycleState,omitempty"`
+	AgentIdentityStatus        string                          `json:"agentIdentityStatus,omitempty"`
+	AgentIdentityExpiresAt     *time.Time                      `json:"agentIdentityExpiresAt,omitempty"`
 	CreatedAt                  time.Time                       `json:"createdAt"`
 	Connected                  bool                            `json:"connected"`
 }
@@ -260,6 +262,14 @@ func (s *Store) ListClusters(ctx context.Context, org string, limit, offset int)
    ELSE 'NeverEnrolled'
  END,
  c.created_at,
+ CASE
+   WHEN a.cluster_id IS NULL THEN 'NotEnrolled'
+   WHEN a.revoked_at IS NOT NULL THEN 'Revoked'
+   WHEN a.expires_at IS NULL THEN 'Unknown'
+   WHEN a.expires_at <= now() THEN 'Expired'
+   ELSE 'Valid'
+ END,
+ a.expires_at,
  coalesce(c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL AND c.last_heartbeat_at > now()-interval '90 seconds' AND a.revoked_at IS NULL AND a.expires_at > now(),false)
  ,inventory.node_count,inventory.distribution_hints,inventory.os_image_count,inventory.architecture_count
  FROM clusters c LEFT JOIN agent_identities a ON a.cluster_id=c.id
@@ -283,8 +293,13 @@ func (s *Store) ListClusters(ctx context.Context, org string, limit, offset int)
 		var providerMetadata []byte
 		var nodeCount, osImageCount, architectureCount int64
 		var distributionHintsJSON []byte
-		if err = rows.Scan(&v.ID, &v.OrganizationID, &v.FleetID, &v.SiteID, &v.Name, &v.Provider, &providerMetadata, &v.ClusterUID, &v.KubernetesVersion, &capabilities, &v.SnapshotVersion, &v.ObservedAt, &v.LastHeartbeatAt, &v.RegistrationRetiredAt, &v.RegistrationAbandonedAt, &v.RegistrationLifecycleState, &v.CreatedAt, &v.Connected, &nodeCount, &distributionHintsJSON, &osImageCount, &architectureCount); err != nil {
+		var agentIdentityExpiresAt sql.NullTime
+		if err = rows.Scan(&v.ID, &v.OrganizationID, &v.FleetID, &v.SiteID, &v.Name, &v.Provider, &providerMetadata, &v.ClusterUID, &v.KubernetesVersion, &capabilities, &v.SnapshotVersion, &v.ObservedAt, &v.LastHeartbeatAt, &v.RegistrationRetiredAt, &v.RegistrationAbandonedAt, &v.RegistrationLifecycleState, &v.CreatedAt, &v.AgentIdentityStatus, &agentIdentityExpiresAt, &v.Connected, &nodeCount, &distributionHintsJSON, &osImageCount, &architectureCount); err != nil {
 			return nil, err
+		}
+		if agentIdentityExpiresAt.Valid {
+			expires := agentIdentityExpiresAt.Time.UTC()
+			v.AgentIdentityExpiresAt = &expires
 		}
 		var metadata ProviderMetadata
 		if err = json.Unmarshal(providerMetadata, &metadata); err != nil {

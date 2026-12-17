@@ -360,15 +360,15 @@ def admission_service_ready():
     if not result.stdout.strip():
         return False
     try:
-        slices = json.loads(result.stdout).get('items', [])
+        slices = json.loads(result.stdout).get('items') or []
     except json.JSONDecodeError as error:
         raise RuntimeError('kubectl returned invalid admission EndpointSlice JSON') from error
     for endpoint_slice in slices:
         if not any(port.get('port') == 9443 and port.get('protocol', 'TCP') == 'TCP'
-                   for port in endpoint_slice.get('ports', [])):
+                   for port in (endpoint_slice.get('ports') or [])):
             continue
         if any(endpoint.get('addresses') and (endpoint.get('conditions') or {}).get('ready') is not False
-               for endpoint in endpoint_slice.get('endpoints', [])):
+               for endpoint in (endpoint_slice.get('endpoints') or [])):
             return True
     return False
 
