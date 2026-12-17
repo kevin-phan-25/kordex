@@ -203,6 +203,48 @@ func TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed(t *testing.T) {
 	if err := adminKube.CoreV1().Nodes().Delete(ctx, duplicateNode.Name, metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
+	// SUC's upstream manifest may source controller settings through envFrom.
+	// Those external values are not part of the signed policy, so the live
+	// controller must be rejected until its required safety settings are inline.
+	var controllerDeployment appsv1.Deployment
+	if err := boundaryClient.Get(ctx, types.NamespacedName{Namespace: expectedPlan.Metadata.Namespace, Name: expectedPlan.Metadata.Annotations["kordex.io/suc-controller-name"]}, &controllerDeployment); err != nil {
+		t.Fatal(err)
+	}
+	controllerTemplate := controllerDeployment.Spec.Template.DeepCopy()
+	controllerDeployment.Spec.Template.Spec.Containers[0].EnvFrom = []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "unverified-suc-settings"}}}}
+	if err := boundaryClient.Update(ctx, &controllerDeployment); err != nil {
+		t.Fatal(err)
+	}
+	controllerDeployment.Status.ObservedGeneration = controllerDeployment.Generation
+	controllerDeployment.Status.AvailableReplicas = 1
+	if err := boundaryClient.Status().Update(ctx, &controllerDeployment); err != nil {
+		t.Fatal(err)
+	}
+	if len(controllerDeployment.Spec.Template.Spec.Containers[0].EnvFrom) != 1 || safeSUCControllerTemplate(&controllerDeployment.Spec.Template) {
+		t.Fatal("test fixture did not preserve the unverified SUC envFrom configuration")
+	}
+	var testPolicy operations.MaintenancePolicy
+	if err := boundaryClient.Get(ctx, types.NamespacedName{Namespace: "kordex-system", Name: "k3s-policy"}, &testPolicy); err != nil {
+		t.Fatal(err)
+	}
+	if err := boundary.verifyController(ctx, testPolicy.Spec.K3sUpgrade); err == nil {
+		t.Fatal("SUC controller verification accepted unverified envFrom configuration")
+	}
+	if _, err := operatorDynamic.Resource(sucPlanGVR).Namespace(expectedPlan.Metadata.Namespace).Create(ctx, planObject.DeepCopy(), metav1.CreateOptions{}); err == nil || !apierrors.IsForbidden(err) {
+		t.Fatalf("API server admitted a SUC Plan while controller safety settings were sourced from an unverified ConfigMap: %v", err)
+	}
+	if err := boundaryClient.Get(ctx, types.NamespacedName{Namespace: expectedPlan.Metadata.Namespace, Name: expectedPlan.Metadata.Annotations["kordex.io/suc-controller-name"]}, &controllerDeployment); err != nil {
+		t.Fatal(err)
+	}
+	controllerDeployment.Spec.Template = *controllerTemplate
+	if err := boundaryClient.Update(ctx, &controllerDeployment); err != nil {
+		t.Fatal(err)
+	}
+	controllerDeployment.Status.ObservedGeneration = controllerDeployment.Generation
+	controllerDeployment.Status.AvailableReplicas = 1
+	if err := boundaryClient.Status().Update(ctx, &controllerDeployment); err != nil {
+		t.Fatal(err)
+	}
 	createdPlan, err := operatorDynamic.Resource(sucPlanGVR).Namespace(expectedPlan.Metadata.Namespace).Create(ctx, planObject, metav1.CreateOptions{})
 	if err != nil {
 		t.Fatalf("valid signed SUC Plan was rejected by API-server admission: %v", err)

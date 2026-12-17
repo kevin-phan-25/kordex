@@ -468,7 +468,10 @@ func safeSUCControllerTemplate(template *corev1.PodTemplateSpec) bool {
 		return false
 	}
 	container := template.Spec.Containers[0]
-	if container.Name != "system-upgrade-controller" || !strings.Contains(container.Image, "@sha256:") {
+	// SUC controller policy is verified from the Pod template below. Reject
+	// envFrom because values loaded from a ConfigMap or Secret can override the
+	// inline safety settings without being represented in the pinned policy.
+	if container.Name != "system-upgrade-controller" || len(container.EnvFrom) != 0 || !strings.Contains(container.Image, "@sha256:") {
 		return false
 	}
 	imageDigest := container.Image[strings.LastIndex(container.Image, "@sha256:")+len("@sha256:"):]
@@ -753,6 +756,9 @@ func (b *K3sBoundary) verifyController(ctx context.Context, policy *protocol.K3s
 	}
 	if string(deployment.UID) != policy.SUCControllerUID || deployment.Spec.Replicas == nil || *deployment.Spec.Replicas != 1 || deployment.Status.ObservedGeneration < deployment.Generation || deployment.Status.AvailableReplicas != 1 || len(deployment.Spec.Template.Spec.Containers) != 1 {
 		return errors.New("live SUC controller identity, topology, or readiness is not the pinned single controller")
+	}
+	if !safeSUCControllerTemplate(&deployment.Spec.Template) {
+		return errors.New("live SUC controller template violates the approved execution profile")
 	}
 	controller := deployment.Spec.Template.Spec.Containers[0]
 	if !strings.HasSuffix(controller.Image, "@"+policy.SUCControllerImageDigest) {

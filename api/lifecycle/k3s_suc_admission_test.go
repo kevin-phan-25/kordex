@@ -80,7 +80,7 @@ func validK3sSUCJobForAdmission(t *testing.T) (K3sSUCPlan, *corev1.Node, *batchv
 func TestSUCVersionLabelValueIsKubernetesSafeAndStable(t *testing.T) {
 	version := "v1.36.7+k3s1"
 	label := SUCVersionLabelValue(version)
-	if len(label) != 60 || label != SUCVersionLabelValue(version) || label == SUCVersionLabelValue("v1.36.7+k3s2") {
+	if len(label) != 60 || label != SUCVersionLabelValue(version) || label != SUCVersionLabelValue("v1.36.7-k3s1") || label == SUCVersionLabelValue("v1.36.7+k3s2") {
 		t.Fatalf("unexpected SUC version label encoding %q", label)
 	}
 	for _, char := range label {
@@ -165,6 +165,18 @@ func TestValidateK3sSUCJobRejectsPrivilegedTemplateMutation(t *testing.T) {
 				t.Fatal("unsafe privileged SUC Job mutation was accepted")
 			}
 		})
+	}
+}
+
+func TestValidateK3sSUCJobReportsOnlyMismatchedLabelKeys(t *testing.T) {
+	plan, node, job := validK3sSUCJobForAdmission(t)
+	job.Labels["attacker.invalid/launch"] = "synthetic-sensitive-value"
+	err := ValidateK3sSUCJob(plan, "approved-suc-plan-hash", "system-upgrade-controller", node, job, false, "")
+	if err == nil || !strings.Contains(err.Error(), "attacker.invalid/launch") {
+		t.Fatalf("expected actionable label-key diagnostic, got %v", err)
+	}
+	if strings.Contains(err.Error(), "synthetic-sensitive-value") {
+		t.Fatalf("diagnostic disclosed a user-controlled label value: %v", err)
 	}
 }
 
