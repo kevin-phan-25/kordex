@@ -2,6 +2,7 @@ package health
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"sync"
 	"time"
@@ -90,6 +91,23 @@ func (s *State) RecordCycle(err error) {
 	s.lastFailedSync = &now
 	s.consecutiveFailures++
 	s.lastFailureCode = "CycleFailed"
+	var failure interface{ FailureCode() string }
+	if errors.As(err, &failure) && knownFailureCode(failure.FailureCode()) {
+		s.lastFailureCode = failure.FailureCode()
+	}
+}
+
+func knownFailureCode(value string) bool {
+	switch value {
+	case "agent_state_load", "cluster_identity_read", "local_identity_validation",
+		"identity_state_write", "hub_identity_read", "registration_recovery",
+		"initial_enrollment", "identity_contract_validation", "identity_renewal",
+		"maintenance_sync", "inventory_collection", "inventory_checkpoint_write",
+		"inventory_report_upload":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *State) SnapshotAt(now time.Time) Snapshot {

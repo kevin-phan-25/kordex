@@ -101,17 +101,34 @@ func unauthorized(err error) bool {
 	return errors.As(err, &e) && e.Status == 401
 }
 
+type stepFailure struct {
+	code  string
+	cause error
+}
+
+func (e *stepFailure) Error() string       { return e.cause.Error() }
+func (e *stepFailure) Unwrap() error       { return e.cause }
+func (e *stepFailure) FailureCode() string { return e.code }
+
 // Step is restart-safe: persist keys and monotonically increasing versions before sending.
-func (r *Runner) Step(ctx context.Context) error {
+func (r *Runner) Step(ctx context.Context) (stepErr error) {
+	stage := "agent_state_load"
+	defer func() {
+		if stepErr != nil {
+			stepErr = &stepFailure{code: stage, cause: stepErr}
+		}
+	}()
 	s, err := r.Store.Load(ctx)
 	if err != nil {
 		return fmt.Errorf("load durable agent state: %w", err)
 	}
 	r.observeIdentity(&s)
+	stage = "cluster_identity_read"
 	uid, err := r.Collector.ClusterUID(ctx)
 	if err != nil {
 		return fmt.Errorf("read cluster identity: %w", err)
 	}
+	stage = "local_identity_validation"
 	if (s.ClusterID != "" && s.ClusterID != r.Client.ClusterID) || (s.ClusterUID != "" && s.ClusterUID != uid) {
 		return fmt.Errorf("stored identity belongs to a different cluster; explicit administrator recovery required")
 	}
@@ -125,17 +142,20 @@ func (r *Runner) Step(ctx context.Context) error {
 		s.ClusterUID = uid
 		s.EnrollmentPending = true
 		s.IdentityRenewalWindowSeconds = int64(r.renewalWindow().Seconds())
+		stage = "identity_state_write"
 		if err = r.Store.Save(ctx, &s); err != nil {
 			return err
 		}
 	} else if s.IdentityRenewalWindowSeconds != int64(r.renewalWindow().Seconds()) {
 		s.IdentityRenewalWindowSeconds = int64(r.renewalWindow().Seconds())
+		stage = "identity_state_write"
 		if err = r.Store.Save(ctx, &s); err != nil {
 			return fmt.Errorf("persist agent identity renewal window: %w", err)
 		}
 	}
 	// A rotation response may have been lost. Probe the pending key before falling back.
 	if len(s.PendingKey) > 0 {
+		stage = "hub_identity_read"
 		if pendingIdentity, pendingErr := r.Client.Identity(ctx, ed25519.PrivateKey(s.PendingKey)); pendingErr == nil {
 			s.PrivateKey = s.PendingKey
 			s.PendingKey = nil
@@ -144,6 +164,7 @@ func (r *Runner) Step(ctx context.Context) error {
 			s.IdentityLastRotatedAt = &rotatedAt
 			s.IdentityLastRenewalFailureAt = nil
 			s.IdentityLastRenewalFailureCode = ""
+			stage = "identity_state_write"
 			if err = r.Store.Save(ctx, &s); err != nil {
 				return err
 			}
@@ -152,6 +173,7 @@ func (r *Runner) Step(ctx context.Context) error {
 		}
 	}
 	private := ed25519.PrivateKey(s.PrivateKey)
+	stage = "hub_identity_read"
 	identity, err := r.Client.Identity(ctx, private)
 	recoveryAttempted := false
 	if unauthorized(err) {
@@ -160,6 +182,7 @@ func (r *Runner) Step(ctx context.Context) error {
 			recovery, _ = r.Operations.(RegistrationRecoveryBridge)
 		}
 		if recovery != nil {
+			stage = "registration_recovery"
 			attempted, recoveryErr := recovery.RecoverRegistration(ctx, private)
 			if recoveryErr != nil {
 				return fmt.Errorf("registration recovery: %w", recoveryErr)
@@ -183,6 +206,7 @@ func (r *Runner) Step(ctx context.Context) error {
 			r.recordIdentityFailure(ctx, &s, identityRejectionCode(&s))
 			return fmt.Errorf("initial enrollment requires an enrollment token")
 		}
+		stage = "initial_enrollment"
 		identity, err = r.Client.Enroll(ctx, uid, r.EnrollmentToken, private)
 		if err != nil {
 			// Enrollment may have committed before its response was lost; never reuse a consumed token as a new identity.
@@ -202,6 +226,7 @@ func (r *Runner) Step(ctx context.Context) error {
 		}
 		return err
 	}
+	stage = "identity_contract_validation"
 	registrationID := identity.RegistrationID
 	if registrationID == "" {
 		registrationID = identity.ClusterID
@@ -216,6 +241,7 @@ func (r *Runner) Step(ctx context.Context) error {
 			return fmt.Errorf("management identity belongs to a different permanent cluster")
 		}
 		s.ManagedClusterID = identity.ManagedClusterID
+		stage = "identity_state_write"
 		if err = r.Store.Save(ctx, &s); err != nil {
 			return err
 		}
@@ -228,6 +254,7 @@ func (r *Runner) Step(ctx context.Context) error {
 		s.IdentityLastRenewalFailureCode = ""
 	}
 	if identityChanged || clearFailure || enrollmentCompleted {
+		stage = "identity_state_write"
 		if err = r.Store.Save(ctx, &s); err != nil {
 			return fmt.Errorf("persist agent identity expiry: %w", err)
 		}
@@ -239,17 +266,20 @@ func (r *Runner) Step(ctx context.Context) error {
 	// the next report so the first post-recovery snapshot is accepted.
 	if identity.SnapshotVersion > s.Version {
 		s.Version = identity.SnapshotVersion
+		stage = "identity_state_write"
 		if err = r.Store.Save(ctx, &s); err != nil {
 			return err
 		}
 	}
 	if time.Until(identity.ExpiresAt) < r.renewalWindow() {
 		if len(s.PendingKey) == 0 {
+			stage = "identity_renewal"
 			_, next, err := ed25519.GenerateKey(rand.Reader)
 			if err != nil {
 				return err
 			}
 			s.PendingKey = next
+			stage = "identity_state_write"
 			if err = r.Store.Save(ctx, &s); err != nil {
 				return err
 			}
@@ -258,6 +288,7 @@ func (r *Runner) Step(ctx context.Context) error {
 		encoded := protocol.EncodeKey(next.Public().(ed25519.PublicKey))
 		input := protocol.Rotation{PublicKey: encoded, Proof: protocol.Proof(next, protocol.RotationMessage(s.ClusterID, identity.KeyID, encoded))}
 		var rotated protocol.Identity
+		stage = "identity_renewal"
 		if err = r.Client.Call(ctx, "POST", "/v1/agent/rotate", input, &rotated, private); err != nil {
 			r.recordIdentityFailure(ctx, &s, identityFailureCode(err, true))
 			return err
@@ -282,6 +313,7 @@ func (r *Runner) Step(ctx context.Context) error {
 		s.IdentityLastRotatedAt = &now
 		s.IdentityLastRenewalFailureAt = nil
 		s.IdentityLastRenewalFailureCode = ""
+		stage = "identity_state_write"
 		if err = r.Store.Save(ctx, &s); err != nil {
 			return err
 		}
@@ -297,10 +329,12 @@ func (r *Runner) Step(ctx context.Context) error {
 		}
 	}
 	if r.Operations != nil {
+		stage = "maintenance_sync"
 		if err = r.Operations.Sync(ctx, private); err != nil {
 			return fmt.Errorf("maintenance synchronization: %w", err)
 		}
 	}
+	stage = "inventory_collection"
 	report, err := r.Collector.Collect(ctx)
 	if err != nil {
 		return fmt.Errorf("collect inventory: %w", err)
@@ -313,9 +347,11 @@ func (r *Runner) Step(ctx context.Context) error {
 	}
 	s.Version++
 	report.Version = s.Version
+	stage = "inventory_checkpoint_write"
 	if err = r.Store.Save(ctx, &s); err != nil {
 		return err
 	}
+	stage = "inventory_report_upload"
 	return r.Client.Call(ctx, "POST", "/v1/agent/report", report, nil, private)
 }
 

@@ -2,7 +2,13 @@
 
 
 IDENTITY_STATES = {"unknown", "valid", "renewal_due", "renewal_failed", "expired"}
-FAILURE_CODES = {"", "CycleFailed"}
+FAILURE_CODES = {
+    "", "CycleFailed", "agent_state_load", "cluster_identity_read",
+    "local_identity_validation", "identity_state_write", "hub_identity_read",
+    "registration_recovery", "initial_enrollment", "identity_contract_validation",
+    "identity_renewal", "maintenance_sync", "inventory_collection",
+    "inventory_checkpoint_write", "inventory_report_upload",
+}
 
 
 def summarize_agent_readiness(value):

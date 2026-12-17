@@ -1,5 +1,22 @@
 # Production upgrade requirements and delivery plan
 
+Bounded Agent cycle-failure diagnostics and CI runtime-fixture correction —
+2026-12-17 (partial UPG-04/UPG-14): Agent readiness now reports only a
+closed-set cycle stage (for example, inventory collection or report upload)
+when a cycle fails; raw errors and credential-bearing details remain excluded.
+The registration smoke diagnostic allowlist exposes those stages safely.
+Agent tests passed with `go test ./... -count=1`; four diagnostic tests passed,
+including synthetic-secret omission. The exact PR #74 CI failure was the EE
+runtime test being invoked without its required Debian package fixtures and
+version/digest arguments. CI now fetches the two previously verified package
+artifacts over HTTPS, checks exact sizes and SHA-256 values, and supplies all
+required arguments in both component and multi-architecture evaluations. A
+local fetch reproduced both expected package hashes and sizes; the workflow
+YAML and Python syntax checks pass. These changes have not yet run in hosted
+CI, and the new Agent stage signal is intended to identify the Kind smoke
+failure boundary on the next CI run; neither issue is closed by source tests.
+No runtime maintenance qualification changes.
+
 Agent identity lifecycle observability and renewal controls — 2026-12-16
 (partial UPG-04/UPG-05/UPG-09/UPG-14/UPG-18): the Agent source now accepts a
 bounded configurable proactive Ed25519 identity renewal window, persists
