@@ -16,8 +16,8 @@ type MaintenancePlanRequest struct {
 	MaxNodesPerWave         int                `json:"maxNodesPerWave,omitempty"`
 	CanaryCount             int                `json:"canaryCount,omitempty"`
 	FailureDomainLabel      string             `json:"failureDomainLabel,omitempty"`
-	MeasuredNodeMinutesMin  int                `json:"measuredNodeMinutesMin,omitempty"`
-	MeasuredNodeMinutesMax  int                `json:"measuredNodeMinutesMax,omitempty"`
+	EstimatedNodeMinutesMin int                `json:"estimatedNodeMinutesMin,omitempty"`
+	EstimatedNodeMinutesMax int                `json:"estimatedNodeMinutesMax,omitempty"`
 }
 
 // Validate normalizes and bounds dry-run planning parameters.
@@ -49,8 +49,8 @@ func (r *MaintenancePlanRequest) Validate() error {
 	if r.FailureDomainLabel == "" {
 		r.FailureDomainLabel = "topology.kubernetes.io/zone"
 	}
-	if r.MeasuredNodeMinutesMin < 0 || r.MeasuredNodeMinutesMax < 0 || (r.MeasuredNodeMinutesMax > 0 && r.MeasuredNodeMinutesMin > r.MeasuredNodeMinutesMax) {
-		return fmt.Errorf("invalid measured duration range")
+	if r.EstimatedNodeMinutesMin < 0 || r.EstimatedNodeMinutesMax < 0 || (r.EstimatedNodeMinutesMax > 0 && r.EstimatedNodeMinutesMin > r.EstimatedNodeMinutesMax) {
+		return fmt.Errorf("invalid estimated duration range")
 	}
 	return nil
 }
@@ -76,7 +76,7 @@ type PlannedWave struct {
 	FailureDomains          []string            `json:"failureDomains"`
 	EstimatedMinMinutes     int                 `json:"estimatedMinMinutes"`
 	EstimatedMaxMinutes     int                 `json:"estimatedMaxMinutes"`
-	DurationEstimateSource  string              `json:"durationEstimateSource"` // MeasuredHistoricalEvidence | DefaultHeuristicUncertain
+	DurationEstimateSource  string              `json:"durationEstimateSource"` // CallerSuppliedEstimate | DefaultHeuristicUncertain
 	Constraints             []string            `json:"constraints"`
 	Targets                 []PlannedNodeTarget `json:"targets"`
 }
@@ -171,17 +171,58 @@ func PlanFleetMaintenance(orgID string, inputs []ReadinessAssessmentInput, req M
 	var cpTargets []PlannedNodeTarget
 	var workerTargets []PlannedNodeTarget
 	readyWorkersByCluster := map[string]int{}
+	type nodeCapacity struct {
+		reqCPU   int64
+		reqMem   int64
+		freeCPU  int64
+		freeMem  int64
+		hasAlloc bool
+	}
+	clusterNodeCap := map[string]map[string]nodeCapacity{}
+	clusterTotalFreeCPU := map[string]int64{}
+	clusterTotalFreeMem := map[string]int64{}
+	clusterAllocKnown := map[string]bool{}
 
 	for _, in := range sortedInputs {
 		in.OperationsFilter = []ReadinessOperation{req.Operation}
 		report := AssessMaintenanceReadiness(in, now)
 		opRes := report.Operations[0]
 
+		podsByNode := map[string][]PodObservation{}
+		if in.WorkloadInventory != nil {
+			for _, p := range in.WorkloadInventory.PodObservations {
+				podsByNode[p.NodeName] = append(podsByNode[p.NodeName], p)
+			}
+		}
+
 		nodeByName := map[string]Node{}
+		clusterNodeCap[in.ClusterID] = map[string]nodeCapacity{}
 		for _, n := range in.Nodes {
 			nodeByName[n.Name] = n
 			if !n.ControlPlane && n.Ready && !n.Unschedulable {
 				readyWorkersByCluster[in.ClusterID]++
+				var reqCPU, reqMem int64
+				for _, p := range podsByNode[n.Name] {
+					c, m, _ := effectivePodRequests(p)
+					reqCPU += c
+					reqMem += m
+				}
+				allocCPU, allocMem, invalidAlloc := parseNodeAllocatable(n)
+				hasAlloc := !invalidAlloc && (allocCPU > 0 || allocMem > 0)
+				freeCPU := max(int64(0), allocCPU-reqCPU)
+				freeMem := max(int64(0), allocMem-reqMem)
+				clusterNodeCap[in.ClusterID][n.Name] = nodeCapacity{
+					reqCPU:   reqCPU,
+					reqMem:   reqMem,
+					freeCPU:  freeCPU,
+					freeMem:  freeMem,
+					hasAlloc: hasAlloc,
+				}
+				if hasAlloc {
+					clusterAllocKnown[in.ClusterID] = true
+					clusterTotalFreeCPU[in.ClusterID] += freeCPU
+					clusterTotalFreeMem[in.ClusterID] += freeMem
+				}
 			}
 		}
 
@@ -257,8 +298,8 @@ func PlanFleetMaintenance(orgID string, inputs []ReadinessAssessmentInput, req M
 	}
 
 	minPerNode, maxPerNode, durSource := 5, 15, "DefaultHeuristicUncertain"
-	if req.MeasuredNodeMinutesMin > 0 && req.MeasuredNodeMinutesMax > 0 {
-		minPerNode, maxPerNode, durSource = req.MeasuredNodeMinutesMin, req.MeasuredNodeMinutesMax, "MeasuredHistoricalEvidence"
+	if req.EstimatedNodeMinutesMin > 0 && req.EstimatedNodeMinutesMax > 0 {
+		minPerNode, maxPerNode, durSource = req.EstimatedNodeMinutesMin, req.EstimatedNodeMinutesMax, "CallerSuppliedEstimate"
 	}
 
 	waveNum := 0
@@ -310,6 +351,10 @@ func PlanFleetMaintenance(orgID string, inputs []ReadinessAssessmentInput, req M
 		nextRemaining := []PlannedNodeTarget{}
 		clusterWaveCount := map[string]int{}
 		clusterZoneUsed := map[string]map[string]bool{}
+		clusterWaveDrainCPU := map[string]int64{}
+		clusterWaveDrainMem := map[string]int64{}
+		clusterWaveLostFreeCPU := map[string]int64{}
+		clusterWaveLostFreeMem := map[string]int64{}
 
 		for _, t := range remaining {
 			// Cumulative disruption cap: never exceed MaxConcurrentPerCluster OR leave <1 spare worker
@@ -329,9 +374,26 @@ func PlanFleetMaintenance(orgID string, inputs []ReadinessAssessmentInput, req M
 				nextRemaining = append(nextRemaining, t)
 				continue
 			}
+			// Cumulative capacity guard: multiple individually eligible nodes must not
+			// collectively exceed the remaining peer free CPU or memory in the same wave.
+			nc := clusterNodeCap[t.ClusterID][t.NodeName]
+			if clusterWaveCount[t.ClusterID] > 0 && clusterAllocKnown[t.ClusterID] {
+				combinedDrainCPU := clusterWaveDrainCPU[t.ClusterID] + nc.reqCPU
+				combinedDrainMem := clusterWaveDrainMem[t.ClusterID] + nc.reqMem
+				remFreeCPU := clusterTotalFreeCPU[t.ClusterID] - clusterWaveLostFreeCPU[t.ClusterID] - nc.freeCPU
+				remFreeMem := clusterTotalFreeMem[t.ClusterID] - clusterWaveLostFreeMem[t.ClusterID] - nc.freeMem
+				if combinedDrainCPU > remFreeCPU || combinedDrainMem > remFreeMem {
+					nextRemaining = append(nextRemaining, t)
+					continue
+				}
+			}
 			waveTargets = append(waveTargets, t)
 			clusterWaveCount[t.ClusterID]++
 			clusterZoneUsed[t.ClusterID][t.FailureDomain] = true
+			clusterWaveDrainCPU[t.ClusterID] += nc.reqCPU
+			clusterWaveDrainMem[t.ClusterID] += nc.reqMem
+			clusterWaveLostFreeCPU[t.ClusterID] += nc.freeCPU
+			clusterWaveLostFreeMem[t.ClusterID] += nc.freeMem
 		}
 
 		// Guarantee forward progress if all remaining nodes share one zone

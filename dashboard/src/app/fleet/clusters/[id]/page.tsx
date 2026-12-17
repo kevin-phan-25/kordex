@@ -103,11 +103,15 @@ export default async function ClusterDetailPage({params}:{params:Promise<{id:str
             <Status value={readinessReport.overallStatus}/>
           </div>
           <div className="table-wrap"><table>
-            <thead><tr><th>Operation</th><th>Status</th><th>Support</th><th>Eligible</th><th>Conditional</th><th>Blocked</th><th>Unknown</th><th>Unsupported</th></tr></thead>
+            <thead><tr><th>Operation</th><th>Technical readiness</th><th>Execution status</th><th>Support</th><th>Execution config</th><th>Authorization</th><th>Approval</th><th>Eligible</th><th>Conditional</th><th>Blocked</th><th>Unknown</th><th>Unsupported</th></tr></thead>
             <tbody>{readinessReport.operations.map(op=><tr key={op.operation}>
               <td className="primary-cell">{op.operation}</td>
+              <td><Status value={op.technicalReadiness}/></td>
               <td><Status value={op.status}/></td>
               <td>{op.executionSupport}</td>
+              <td>{op.executionConfiguration}</td>
+              <td>{op.executionAuthorization}</td>
+              <td>{op.approvalRequirement}</td>
               <td>{op.eligibleNodes}</td>
               <td>{op.conditionalNodes}</td>
               <td>{op.blockedNodes}</td>

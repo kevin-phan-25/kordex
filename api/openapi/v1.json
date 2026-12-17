@@ -12183,6 +12183,9 @@
           },
           "404": {
             "description": "Cluster not found in organization"
+          },
+          "413": {
+            "description": "Cluster node count exceeds supported synchronous readiness limit"
           }
         }
       }
@@ -12236,6 +12239,9 @@
           },
           "403": {
             "description": "Forbidden"
+          },
+          "413": {
+            "description": "Fleet cluster count or cluster node count exceeds supported synchronous readiness limit"
           }
         }
       }
@@ -12284,6 +12290,9 @@
           },
           "403": {
             "description": "Forbidden"
+          },
+          "413": {
+            "description": "Fleet cluster count or cluster node count exceeds supported synchronous planning limit"
           }
         }
       }
@@ -19211,11 +19220,11 @@
           "failureDomainLabel": {
             "type": "string"
           },
-          "measuredNodeMinutesMin": {
+          "estimatedNodeMinutesMin": {
             "type": "integer",
             "minimum": 0
           },
-          "measuredNodeMinutesMax": {
+          "estimatedNodeMinutesMax": {
             "type": "integer",
             "minimum": 0
           }

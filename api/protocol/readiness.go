@@ -87,28 +87,47 @@ type ApplicationContractSignal struct {
 	HumanInterventionRequired bool       `json:"humanInterventionRequired"`
 }
 
-// Validate enforces strict consistency across the 7 canonical application
-// contract states so contradictory combinations cannot claim verified health
-// or satisfied contracts.
+// Validate enforces strict 1-to-1 consistency across all 7 canonical
+// application contract states so contradictory combinations cannot claim
+// verified health or satisfied contracts.
 func (s ApplicationContractSignal) Validate() error {
-	validStatuses := []string{"NotDetected", "DetectedHealthUnverified", "HealthVerified", "ContractAvailable", "ContractSatisfied", "Unsupported", "Unknown"}
-	if !slices.Contains(validStatuses, s.ContractStatus) {
-		return fmt.Errorf("invalid application contract status %q", s.ContractStatus)
-	}
 	if s.HealthVerified && (!s.Detected || !s.HealthObservable) {
 		return fmt.Errorf("adapter %s cannot claim healthVerified without detected and observable health", s.Adapter)
 	}
 	if s.ContractSatisfied && (!s.ContractAvailable || !s.HealthVerified) {
 		return fmt.Errorf("adapter %s cannot claim contractSatisfied without available contract and verified health", s.Adapter)
 	}
-	if s.ContractStatus == "ContractSatisfied" && !s.ContractSatisfied {
-		return fmt.Errorf("adapter %s ContractStatus=ContractSatisfied requires contractSatisfied=true", s.Adapter)
-	}
-	if s.ContractStatus == "HealthVerified" && !s.HealthVerified {
-		return fmt.Errorf("adapter %s ContractStatus=HealthVerified requires healthVerified=true", s.Adapter)
-	}
-	if s.ContractStatus == "NotDetected" && s.Detected {
-		return fmt.Errorf("adapter %s ContractStatus=NotDetected contradicts detected=true", s.Adapter)
+	switch s.ContractStatus {
+	case "NotDetected":
+		if s.Detected || s.HealthVerified || s.ContractSatisfied {
+			return fmt.Errorf("adapter %s ContractStatus=NotDetected contradicts boolean fields", s.Adapter)
+		}
+	case "DetectedHealthUnverified":
+		if !s.Detected || s.HealthVerified || s.ContractSatisfied {
+			return fmt.Errorf("adapter %s ContractStatus=DetectedHealthUnverified contradicts boolean fields", s.Adapter)
+		}
+	case "HealthVerified":
+		if !s.Detected || !s.HealthObservable || !s.HealthVerified || s.ContractSatisfied {
+			return fmt.Errorf("adapter %s ContractStatus=HealthVerified contradicts boolean fields", s.Adapter)
+		}
+	case "ContractAvailable":
+		if !s.Detected || !s.ContractAvailable || s.ContractSatisfied {
+			return fmt.Errorf("adapter %s ContractStatus=ContractAvailable contradicts boolean fields", s.Adapter)
+		}
+	case "ContractSatisfied":
+		if !s.Detected || !s.HealthObservable || !s.HealthVerified || !s.ContractAvailable || !s.ContractSatisfied {
+			return fmt.Errorf("adapter %s ContractStatus=ContractSatisfied contradicts boolean fields", s.Adapter)
+		}
+	case "Unsupported":
+		if !s.Detected || s.ContractSatisfied {
+			return fmt.Errorf("adapter %s ContractStatus=Unsupported contradicts boolean fields", s.Adapter)
+		}
+	case "Unknown":
+		if s.HealthVerified || s.ContractSatisfied {
+			return fmt.Errorf("adapter %s ContractStatus=Unknown contradicts boolean fields", s.Adapter)
+		}
+	default:
+		return fmt.Errorf("invalid application contract status %q", s.ContractStatus)
 	}
 	return nil
 }
@@ -758,6 +777,7 @@ func assessOperation(in ReadinessAssessmentInput, op ReadinessOperation, appSign
 	var totalWorkerAllocCPU, totalWorkerAllocMem int64
 	nodeAllocCPU := map[string]int64{}
 	nodeAllocMem := map[string]int64{}
+	invalidResourceNodes := map[string]bool{}
 	for _, n := range in.Nodes {
 		if n.ControlPlane {
 			totalControlPlanes++
@@ -775,7 +795,10 @@ func assessOperation(in ReadinessAssessmentInput, op ReadinessOperation, appSign
 			if it := n.Labels["node.kubernetes.io/instance-type"]; it != "" {
 				instanceTypePeers[it]++
 			}
-			cpuMilli, memBytes := parseNodeAllocatable(n)
+			cpuMilli, memBytes, invalid := parseNodeAllocatable(n)
+			if invalid {
+				invalidResourceNodes[n.Name] = true
+			}
 			nodeAllocCPU[n.Name] = cpuMilli
 			nodeAllocMem[n.Name] = memBytes
 			totalWorkerAllocCPU += cpuMilli
@@ -783,28 +806,50 @@ func assessOperation(in ReadinessAssessmentInput, op ReadinessOperation, appSign
 		}
 	}
 
-	// Sum requested CPU/memory per node from PodObservations if present
+	// Sum effective Kubernetes Pod CPU/memory requests per node (regular sum vs init max)
+	// and track total allocated requests across ready schedulable workers so peer free
+	// capacity accounts for already-running workloads.
 	nodeReqCPU := map[string]int64{}
 	nodeReqMem := map[string]int64{}
+	var totalWorkerReqCPU, totalWorkerReqMem int64
+	readyWorkerSet := map[string]bool{}
+	for _, n := range in.Nodes {
+		if !n.ControlPlane && n.Ready && !n.Unschedulable {
+			readyWorkerSet[n.Name] = true
+		}
+	}
 	if in.WorkloadInventory != nil {
+		if len(in.WorkloadInventory.PodObservations) > 0 && !in.WorkloadInventory.PodObservationsComplete {
+			f := ReadinessFinding{
+				ReasonCode:                "PodResourceCoverageIncomplete",
+				Category:                  "capacity",
+				Severity:                  "Warning",
+				Impact:                    string(ReadinessConditional),
+				Explanation:               "Pod observation coverage is incomplete; exact replacement resource capacity cannot be fully verified.",
+				AffectedResources:         []string{"cluster/" + in.ClusterID},
+				EvidenceSource:            "workload.inventory",
+				EvidenceFreshness:         freshnessLabel(in.WorkloadInventoryFresh, in.WorkloadInventoryObserved != nil),
+				ObservedAt:                in.WorkloadInventoryObserved,
+				Remediation:               "Verify complete pod observation coverage before relying on capacity feasibility.",
+				HumanInterventionRequired: false,
+				AutoReassessable:          true,
+			}
+			res.ClusterFindings = append(res.ClusterFindings, f)
+			techClusterFindings = append(techClusterFindings, f)
+		}
 		for _, pod := range in.WorkloadInventory.PodObservations {
 			if pod.NodeName == "" || pod.OwnerKind == "DaemonSet" {
 				continue
 			}
-			for _, c := range pod.Containers {
-				if c.Kind != "container" {
-					continue
-				}
-				if rawCPU, ok := c.Requests["cpu"]; ok {
-					if q, err := resource.ParseQuantity(rawCPU); err == nil {
-						nodeReqCPU[pod.NodeName] += q.MilliValue()
-					}
-				}
-				if rawMem, ok := c.Requests["memory"]; ok {
-					if q, err := resource.ParseQuantity(rawMem); err == nil {
-						nodeReqMem[pod.NodeName] += q.Value()
-					}
-				}
+			cpuMilli, memBytes, invalid := effectivePodRequests(pod)
+			if invalid {
+				invalidResourceNodes[pod.NodeName] = true
+			}
+			nodeReqCPU[pod.NodeName] += cpuMilli
+			nodeReqMem[pod.NodeName] += memBytes
+			if readyWorkerSet[pod.NodeName] {
+				totalWorkerReqCPU += cpuMilli
+				totalWorkerReqMem += memBytes
 			}
 		}
 	}
@@ -822,13 +867,18 @@ func assessOperation(in ReadinessAssessmentInput, op ReadinessOperation, appSign
 	sort.Slice(sortedNodes, func(i, j int) bool { return sortedNodes[i].Name < sortedNodes[j].Name })
 
 	for _, node := range sortedNodes {
-		peerCPU := totalWorkerAllocCPU - nodeAllocCPU[node.Name]
-		peerMem := totalWorkerAllocMem - nodeAllocMem[node.Name]
+		peerAllocCPU := totalWorkerAllocCPU - nodeAllocCPU[node.Name]
+		peerAllocMem := totalWorkerAllocMem - nodeAllocMem[node.Name]
+		peerReqCPU := totalWorkerReqCPU - nodeReqCPU[node.Name]
+		peerReqMem := totalWorkerReqMem - nodeReqMem[node.Name]
+		peerFreeCPU := peerAllocCPU - peerReqCPU
+		peerFreeMem := peerAllocMem - peerReqMem
 		nodeRes := assessNodeForOperation(
 			in, node, op, nodeSafetyByName[node.Name],
 			totalControlPlanes, readyControlPlanes, readySchedulableWorkers,
 			gpuPeers, archPeers, instanceTypePeers,
-			nodeReqCPU[node.Name], nodeReqMem[node.Name], peerCPU, peerMem,
+			nodeReqCPU[node.Name], nodeReqMem[node.Name], peerAllocCPU, peerAllocMem, peerFreeCPU, peerFreeMem,
+			invalidResourceNodes[node.Name],
 			res.ClusterFindings, techClusterFindings,
 		)
 		res.Nodes = append(res.Nodes, nodeRes)
@@ -858,7 +908,8 @@ func assessNodeForOperation(
 	safety NodeSafetyEvidence,
 	totalControlPlanes, readyControlPlanes, readySchedulableWorkers int,
 	gpuPeers, archPeers, instanceTypePeers map[string]int,
-	reqCPU, reqMem, peerAllocCPU, peerAllocMem int64,
+	reqCPU, reqMem, peerAllocCPU, peerAllocMem, peerFreeCPU, peerFreeMem int64,
+	invalidResourceEvidence bool,
 	clusterFindings, techClusterFindings []ReadinessFinding,
 ) NodeOperationReadiness {
 	out := NodeOperationReadiness{
@@ -957,13 +1008,28 @@ func assessNodeForOperation(
 				HumanInterventionRequired: true,
 				AutoReassessable:          true,
 			})
-		} else if (reqCPU > 0 && peerAllocCPU > 0 && reqCPU > peerAllocCPU) || (reqMem > 0 && peerAllocMem > 0 && reqMem > peerAllocMem) {
+		} else if invalidResourceEvidence {
+			out.Findings = append(out.Findings, ReadinessFinding{
+				ReasonCode:                "InvalidResourceQuantityEvidence",
+				Category:                  "capacity",
+				Severity:                  "Warning",
+				Impact:                    string(ReadinessUnknown),
+				Explanation:               fmt.Sprintf("Node %s or its hosted pods contain malformed Kubernetes resource quantity values; replacement capacity cannot be verified.", node.Name),
+				AffectedResources:         []string{nodeRef},
+				EvidenceSource:            "workload.inventory",
+				EvidenceFreshness:         invFresh,
+				ObservedAt:                in.WorkloadInventoryObserved,
+				Remediation:               "Inspect pod container/init-container requests and node allocatable quantities for valid Kubernetes resource formats.",
+				HumanInterventionRequired: true,
+				AutoReassessable:          true,
+			})
+		} else if (reqCPU > 0 && peerAllocCPU > 0 && reqCPU > peerFreeCPU) || (reqMem > 0 && peerAllocMem > 0 && reqMem > peerFreeMem) {
 			out.Findings = append(out.Findings, ReadinessFinding{
 				ReasonCode:                "InsufficientPeerResourceCapacity",
 				Category:                  "capacity",
 				Severity:                  "Critical",
 				Impact:                    string(ReadinessBlocked),
-				Explanation:               fmt.Sprintf("Non-DaemonSet pod CPU/memory requests on %s exceed aggregate peer worker allocatable capacity.", node.Name),
+				Explanation:               fmt.Sprintf("Effective non-DaemonSet pod CPU/memory requests on %s exceed remaining unallocated peer worker capacity.", node.Name),
 				AffectedResources:         []string{nodeRef},
 				EvidenceSource:            "workload.inventory",
 				EvidenceFreshness:         invFresh,
@@ -1129,20 +1195,63 @@ func assessNodeForOperation(
 		}
 	}
 
-	// Operation-specific host / K3s checks
-	if op == OperationUpgradeK3s && node.Lifecycle != nil {
-		if dist := strings.ToLower(node.Lifecycle.Kubernetes.Distribution); dist != "" && dist != "k3s" {
+	// Operation-specific K3s distribution & version verification (fail-closed on missing or contradictory evidence)
+	if op == OperationUpgradeK3s {
+		dist := ""
+		if node.Lifecycle != nil {
+			dist = strings.ToLower(strings.TrimSpace(node.Lifecycle.Kubernetes.Distribution))
+		}
+		kv := strings.TrimSpace(node.KubeletVersion)
+		kvHasK3s := strings.Contains(strings.ToLower(kv), "+k3s")
+		switch {
+		case dist == "":
 			out.Findings = append(out.Findings, ReadinessFinding{
-				ReasonCode:                "NonK3sDistribution",
+				ReasonCode:                "K3sDistributionEvidenceMissing",
+				Category:                  "capability",
+				Severity:                  "Critical",
+				Impact:                    string(ReadinessUnknown),
+				Explanation:               fmt.Sprintf("Node %s lacks verified Kubernetes distribution lifecycle evidence; UpgradeK3s cannot be assumed eligible from version strings alone.", node.Name),
+				AffectedResources:         []string{nodeRef},
+				EvidenceSource:            "node.lifecycle",
+				EvidenceFreshness:         nodeFresh,
+				ObservedAt:                in.InventoryObservedAt,
+				Remediation:               "Collect fresh node lifecycle distribution evidence confirming K3s before assessing UpgradeK3s.",
+				HumanInterventionRequired: true,
+				AutoReassessable:          true,
+			})
+		case dist != "k3s":
+			code := "NonK3sDistribution"
+			expl := fmt.Sprintf("Node %s reports Kubernetes distribution %q; UpgradeK3s applies only to K3s nodes.", node.Name, node.Lifecycle.Kubernetes.Distribution)
+			if kvHasK3s {
+				code = "K3sVersionContradictsDistribution"
+				expl = fmt.Sprintf("Node %s reports distribution %q contradicting kubeletVersion %q.", node.Name, node.Lifecycle.Kubernetes.Distribution, kv)
+			}
+			out.Findings = append(out.Findings, ReadinessFinding{
+				ReasonCode:                code,
 				Category:                  "capability",
 				Severity:                  "Critical",
 				Impact:                    string(ReadinessUnsupported),
-				Explanation:               fmt.Sprintf("Node %s reports Kubernetes distribution %q; UpgradeK3s applies only to K3s nodes.", node.Name, node.Lifecycle.Kubernetes.Distribution),
+				Explanation:               expl,
 				AffectedResources:         []string{nodeRef},
 				EvidenceSource:            "node.lifecycle",
 				EvidenceFreshness:         nodeFresh,
 				ObservedAt:                in.InventoryObservedAt,
 				Remediation:               "Use the provider- or distribution-specific upgrade workflow for this node.",
+				HumanInterventionRequired: true,
+				AutoReassessable:          true,
+			})
+		case kv == "" || !strings.HasPrefix(kv, "v") || !kvHasK3s:
+			out.Findings = append(out.Findings, ReadinessFinding{
+				ReasonCode:                "K3sVersionContradictsDistribution",
+				Category:                  "capability",
+				Severity:                  "Critical",
+				Impact:                    string(ReadinessUnknown),
+				Explanation:               fmt.Sprintf("Node %s reports K3s distribution but kubeletVersion %q is missing or not a valid K3s version.", node.Name, kv),
+				AffectedResources:         []string{nodeRef},
+				EvidenceSource:            "node.lifecycle",
+				EvidenceFreshness:         nodeFresh,
+				ObservedAt:                in.InventoryObservedAt,
+				Remediation:               "Verify kubelet version and K3s distribution metadata before planning a K3s upgrade.",
 				HumanInterventionRequired: true,
 				AutoReassessable:          true,
 			})
@@ -1433,19 +1542,69 @@ func aggregateOperationStatuses(ops []OperationReadiness, technical bool) Readin
 	return ops[0].Status
 }
 
-func parseNodeAllocatable(n Node) (int64, int64) {
+func parseNodeAllocatable(n Node) (int64, int64, bool) {
 	var cpuMilli, memBytes int64
-	if raw, ok := n.Allocatable["cpu"]; ok {
-		if q, err := resource.ParseQuantity(raw); err == nil {
+	invalid := false
+	if raw, ok := n.Allocatable["cpu"]; ok && raw != "" {
+		q, err := resource.ParseQuantity(raw)
+		if err != nil || q.Sign() < 0 {
+			invalid = true
+		} else {
 			cpuMilli = q.MilliValue()
 		}
 	}
-	if raw, ok := n.Allocatable["memory"]; ok {
-		if q, err := resource.ParseQuantity(raw); err == nil {
+	if raw, ok := n.Allocatable["memory"]; ok && raw != "" {
+		q, err := resource.ParseQuantity(raw)
+		if err != nil || q.Sign() < 0 {
+			invalid = true
+		} else {
 			memBytes = q.Value()
 		}
 	}
-	return cpuMilli, memBytes
+	return cpuMilli, memBytes, invalid
+}
+
+// effectivePodRequests computes Kubernetes Pod effective requests:
+// max(sum(regular containers), max(init containers)) for CPU and memory,
+// failing closed (invalid=true) on any unparseable or negative quantity.
+func effectivePodRequests(pod PodObservation) (int64, int64, bool) {
+	var regCPU, regMem int64
+	var initMaxCPU, initMaxMem int64
+	invalid := false
+	for _, c := range pod.Containers {
+		if c.Kind != "container" && c.Kind != "init" {
+			continue
+		}
+		var cCPU, cMem int64
+		if rawCPU, ok := c.Requests["cpu"]; ok && rawCPU != "" {
+			q, err := resource.ParseQuantity(rawCPU)
+			if err != nil || q.Sign() < 0 {
+				invalid = true
+			} else {
+				cCPU = q.MilliValue()
+			}
+		}
+		if rawMem, ok := c.Requests["memory"]; ok && rawMem != "" {
+			q, err := resource.ParseQuantity(rawMem)
+			if err != nil || q.Sign() < 0 {
+				invalid = true
+			} else {
+				cMem = q.Value()
+			}
+		}
+		if c.Kind == "container" {
+			regCPU += cCPU
+			regMem += cMem
+		} else if c.Kind == "init" {
+			if cCPU > initMaxCPU {
+				initMaxCPU = cCPU
+			}
+			if cMem > initMaxMem {
+				initMaxMem = cMem
+			}
+		}
+	}
+	return max(regCPU, initMaxCPU), max(regMem, initMaxMem), invalid
 }
 
 func hasPlacementConstrainedPod(pods []NodePodEvidence) bool {
