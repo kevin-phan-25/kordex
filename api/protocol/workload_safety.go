@@ -15,7 +15,7 @@ const (
 	MaxWorkloadInventoryPVCs                = 512
 	MaxWorkloadInventoryNodePods            = 256
 	MaxWorkloadInventoryBlockers            = 128
-	MaxWorkloadInventoryResourceVersions    = 13
+	MaxWorkloadInventoryResourceVersions    = 14
 	MaxWorkloadInventoryStorageItems        = 256
 	MaxWorkloadInventoryPodObservations     = 2000
 	MaxWorkloadInventoryPodContainers       = 8192
@@ -426,7 +426,7 @@ func (w ClusterWorkloadInventory) Validate(now time.Time) error {
 	}
 	snapshotVersion := ""
 	for resource, version := range w.ResourceVersions {
-		if !slices.Contains([]string{"nodes", "pods", "deployments", "replicaSets", "statefulSets", "daemonSets", "podDisruptionBudgets", "persistentVolumes", "persistentVolumeClaims", "rookCephClusters", "longhornVolumes", "longhornNodes", "events"}, resource) || version == "0" || !validEvidenceText(version, 128) {
+		if !slices.Contains([]string{"nodes", "pods", "deployments", "replicaSets", "jobs", "statefulSets", "daemonSets", "podDisruptionBudgets", "persistentVolumes", "persistentVolumeClaims", "rookCephClusters", "longhornVolumes", "longhornNodes", "events"}, resource) || version == "0" || !validEvidenceText(version, 128) {
 			return fmt.Errorf("invalid workload inventory resource version")
 		}
 		if snapshotVersion == "" {
