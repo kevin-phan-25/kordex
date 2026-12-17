@@ -272,6 +272,36 @@ worker cannot qualify K3s maintenance; no native K3s mutation, workload-bearing
 worker upgrade, application availability measurement, or host recovery was
 performed. K3s mutation remains unsupported and disabled by default.
 
+SUC controller reconciliation probe — 2026-12-17 (partial
+UPG-01/UPG-04/UPG-05/UPG-06/UPG-14/UPG-24): source commit
+`7cff416a094eb2506adf96dd342db37be2fdfe6` normalizes K3s `+k3sN` versions to
+SUC's `-k3sN` `status.latestVersion` form before computing the Job version
+label. The API lifecycle and Operator suites passed, including Kubernetes
+1.37.0 envtest that rejects an SUC controller template whose safety settings
+come from unverified `envFrom` data. In a disposable rootless-Podman Kind
+cluster running Kubernetes 1.37.0, the pinned Kordex-patched SUC v0.20.2
+controller (manifest digest
+`sha256:c7100271ca0ea5b48dc13b716c91732016487bf7af5756eaf3984317f0649037`)
+started Ready; its Plan CRD established, scoped RBAC was installed, and the
+Kordex admission webhook was active. An unowned Plan was denied. SUC resolved
+a synthetic operation-bound Plan and attempted its native Job; the current
+admission path passed the Job-label/profile checks and rejected the request
+because the synthetic signed permit had expired. No Job or upgrade Pod was
+persisted. This confirms controller reconciliation and fail-closed expiry
+behavior, not an authorized Job start: the fixture was not a Hub campaign and
+had no distinct human approver. The target was synthetic and tainted against
+scheduling; no K3s or host mutation occurred. The temporary Operator image was
+an unreviewed development overlay, not an accepted or release artifact.
+
+The disposable SUC manifest used inline controller settings and a test-only
+scheduler affinity adjustment; it is not a supported customer installation
+manifest. Live K3s upgrade, positive Job/Pod start, operation-status completion,
+recovery, cancellation, and signed execution receipt remain unqualified.
+SUC remains an adapter under the Kordex admission and safety boundary; no
+autonomous Plan or GCP resource was enabled. Evidence is recorded in the
+owner-only execution store. The existing 2026-12-04 admission evidence above
+is preserved and was not rerun.
+
 GCP API-server admission follow-up — 2026-12-04 (partial
 UPG-01/UPG-04/UPG-14/UPG-24): a server-side dry-run against the actual managed
 K3s API server exposed that an unowned SUC Plan in the dedicated
