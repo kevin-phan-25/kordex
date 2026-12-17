@@ -1,0 +1,35 @@
+"""Non-secret summaries for registration smoke failures."""
+
+
+IDENTITY_STATES = {"unknown", "valid", "renewal_due", "renewal_failed", "expired"}
+FAILURE_CODES = {"", "CycleFailed"}
+
+
+def summarize_agent_readiness(value):
+    """Return only the health API fields intended for operational diagnostics."""
+    if not isinstance(value, dict):
+        return {"available": False}
+
+    identity_status = value.get("identityStatus")
+    failure_code = value.get("lastFailureCode")
+    consecutive = value.get("consecutiveFailures")
+    return {
+        "available": True,
+        "ready": value.get("ready") is True,
+        "leader": value.get("leader") is True,
+        "consecutiveFailures": consecutive if type(consecutive) is int and consecutive >= 0 else None,
+        "lastFailureCode": failure_code if isinstance(failure_code, str) and failure_code in FAILURE_CODES else "Unknown",
+        "identityStatus": identity_status if isinstance(identity_status, str) and identity_status in IDENTITY_STATES else "unknown",
+    }
+
+
+def summarize_cluster_registration(value):
+    """Keep registration diagnostics to connectivity and monotonic inventory state."""
+    if not isinstance(value, dict):
+        return {"available": False}
+    version = value.get("snapshotVersion")
+    return {
+        "available": True,
+        "connected": value.get("connected") is True,
+        "snapshotVersion": version if type(version) is int and version >= 0 else None,
+    }
