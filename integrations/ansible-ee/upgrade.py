@@ -82,6 +82,12 @@ def fail(message: str) -> None:
     raise SystemExit(1)
 
 
+def validate_ssh_user(value: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", value) or value.casefold() == "root":
+        fail("SSHUserUnavailable")
+    return value
+
+
 def redacted_ansible_failure_output(output: str) -> str:
     """Keep bounded task context while removing credential-like values."""
     safe = PRIVATE_KEY_BLOCK.sub("[REDACTED PRIVATE KEY]", output)
@@ -503,8 +509,7 @@ def run(request_path: Path, result_path: Path) -> None:
     policy = request["policy"]
     playbook_path = validate_catalog(policy)
     ssh_user = os.environ.get("KORDEX_ANSIBLE_USER", "")
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", ssh_user):
-        fail("SSHUserUnavailable")
+    ssh_user = validate_ssh_user(ssh_user)
     if not KEY_SOURCE.is_file() or not KNOWN_HOSTS.is_file() or KNOWN_HOSTS.stat().st_size == 0:
         fail("SSHTrustMaterialUnavailable")
 

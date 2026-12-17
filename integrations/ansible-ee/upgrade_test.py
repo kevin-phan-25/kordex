@@ -63,6 +63,13 @@ def request(phase: str, reboot_authorized: bool = False) -> dict:
 
 
 class RequestContractTest(unittest.TestCase):
+    def test_ee_entrypoint_rejects_root_ssh_names_case_insensitively(self) -> None:
+        for user in ("root", "ROOT", "Root"):
+            with self.subTest(user=user), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as raised:
+                upgrade.validate_ssh_user(user)
+            self.assertEqual(raised.exception.code, 1)
+        self.assertEqual(upgrade.validate_ssh_user("kordex-maintenance"), "kordex-maintenance")
+
     def test_fixed_playbooks_verify_non_root_ssh_identity_before_privileged_tasks(self) -> None:
         for filename in ("upgrade-debian.yml", "upgrade-rhel.yml"):
             with self.subTest(filename=filename):
@@ -615,7 +622,13 @@ class PlaybookPreflightTest(unittest.TestCase):
         self.assertEqual(helper["argv"], ["sudo", "-n", "/usr/local/libexec/kordex-host-executor"])
         self.assertIn("kordex_request.command", helper["stdin"])
         self.assertIn("kordex_policy", helper["stdin"])
+        self.assertIn("expectedBootId", helper["stdin"])
+        self.assertIn("kordex_request.node.bootId", helper["stdin"])
         self.assertNotIn("become", helper_tasks[0])
+        identity_assertion = next(task for task in play["tasks"] if task.get("name") == "Require the non-root Debian restricted profile")
+        self.assertIn("ansible_facts.user_uid != 0", identity_assertion["ansible.builtin.assert"]["that"])
+        baseline = next(task for task in play["tasks"] if task.get("name") == "Read requested installed package versions without privilege escalation")
+        self.assertIn("${db:Status-Status}", baseline["ansible.builtin.command"]["argv"][2])
 
     def test_restricted_helper_result_is_bound_to_the_signed_authorization(self) -> None:
         play = yaml.safe_load((Path(__file__).with_name("upgrade-debian-restricted.yml")).read_text(encoding="utf-8"))[0]

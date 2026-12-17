@@ -273,8 +273,8 @@ func (e *Engine) RunContext(parent context.Context, input []byte) (Result, error
 		req.Policy.PlaybookCatalogID != "kordex.os-upgrade.debian.restricted.v1" {
 		return result, errors.New("host profile accepts only digest-pinned offline Debian 13 packages")
 	}
-	if req.Phase != "apply" && req.Phase != "inspect" || req.Phase == "inspect" && !protocol.ValidUUID(req.ExpectedBootID) || req.Phase == "apply" && req.ExpectedBootID != "" {
-		return result, errors.New("host profile requires a supported signed apply or recovery-inspection phase")
+	if (req.Phase != "apply" && req.Phase != "inspect") || !protocol.ValidUUID(req.ExpectedBootID) {
+		return result, errors.New("host profile requires an apply or recovery-inspection phase bound to the observed boot identity")
 	}
 	if req.Policy.Reboot != protocol.RebootNever {
 		return result, errors.New("restricted Debian host profile does not authorize reboot operations")
@@ -296,6 +296,9 @@ func (e *Engine) RunContext(parent context.Context, input []byte) (Result, error
 	if err != nil || !protocol.ValidUUID(strings.TrimSpace(string(bootID))) {
 		return result, errors.New("host boot identity unavailable")
 	}
+	if strings.TrimSpace(string(bootID)) != req.ExpectedBootID {
+		return result, errors.New("host boot identity differs from the operation checkpoint")
+	}
 	kernel, err := os.ReadFile(e.kernelVersionPath())
 	if err != nil || strings.TrimSpace(string(kernel)) == "" {
 		return result, errors.New("host kernel identity unavailable")
@@ -306,6 +309,10 @@ func (e *Engine) RunContext(parent context.Context, input []byte) (Result, error
 		return result, err
 	}
 	defer unlock()
+	currentBootID, err := os.ReadFile(e.bootIDPath())
+	if err != nil || strings.TrimSpace(string(currentBootID)) != req.ExpectedBootID {
+		return result, errors.New("host boot identity changed before restricted execution")
+	}
 	if req.Phase == "inspect" {
 		if result.BootIDBefore != req.ExpectedBootID {
 			return result, errors.New("host boot identity differs from the recovery checkpoint")
@@ -330,14 +337,14 @@ func (e *Engine) RunContext(parent context.Context, input []byte) (Result, error
 		if err := e.verifyArtifact(path, pin.ArtifactSHA256); err != nil {
 			return e.reject(result, "artifact-invalid")
 		}
-		installed, err := e.run(ctx, "/usr/bin/dpkg-query", "--show", "--showformat=${Version}", baseName)
-		if err != nil || strings.TrimSpace(string(installed)) == "" {
+		installed, err := e.installedPackageVersion(ctx, baseName)
+		if err != nil {
 			return e.reject(result, "installed-version-unavailable")
 		}
 		// Only a strict forward upgrade is accepted by this profile. This is
 		// defense in depth; the campaign policy continues to enforce the same
 		// invariant before the request reaches the host.
-		if _, err := e.run(ctx, "/usr/bin/dpkg", "--compare-versions", strings.TrimSpace(string(installed)), "lt", pin.Version); err != nil {
+		if _, err := e.run(ctx, "/usr/bin/dpkg", "--compare-versions", installed, "lt", pin.Version); err != nil {
 			return e.reject(result, "downgrade-or-noop-rejected")
 		}
 		packageValue, err := e.run(ctx, "/usr/bin/dpkg-deb", "--field", path, "Package")
@@ -380,8 +387,8 @@ func (e *Engine) RunContext(parent context.Context, input []byte) (Result, error
 	}
 	for _, pin := range req.Policy.Packages {
 		baseName := strings.SplitN(pin.Name, ":", 2)[0]
-		installed, err := e.run(ctx, "/usr/bin/dpkg-query", "--show", "--showformat=${Version}", baseName)
-		if err != nil || strings.TrimSpace(string(installed)) != pin.Version {
+		installed, err := e.installedPackageVersion(ctx, baseName)
+		if err != nil || installed != pin.Version {
 			return e.reject(result, "installed-version-verification-failed")
 		}
 	}
@@ -411,6 +418,18 @@ func (e *Engine) RunContext(parent context.Context, input []byte) (Result, error
 	return result, nil
 }
 
+func (e *Engine) installedPackageVersion(ctx context.Context, packageName string) (string, error) {
+	output, err := e.run(ctx, "/usr/bin/dpkg-query", "--show", "--showformat=${db:Status-Status}\t${Version}", "--", packageName)
+	if err != nil {
+		return "", errors.New("dpkg package state query failed")
+	}
+	fields := strings.Split(strings.TrimSuffix(string(output), "\n"), "\t")
+	if len(fields) != 2 || fields[0] != "installed" || !version.MatchString(fields[1]) {
+		return "", errors.New("package is not in the fully installed state")
+	}
+	return fields[1], nil
+}
+
 func (e *Engine) inspectAppliedPackage(ctx context.Context, result Result, packages []protocol.PackagePin) (Result, error) {
 	if err := e.verifyAcceptedIntent(result); err != nil {
 		return result, err
@@ -432,8 +451,8 @@ func (e *Engine) inspectAppliedPackage(ctx context.Context, result Result, packa
 	}
 	for _, pin := range packages {
 		baseName := strings.SplitN(pin.Name, ":", 2)[0]
-		installed, err := e.run(ctx, "/usr/bin/dpkg-query", "--show", "--showformat=${Version}", baseName)
-		if err != nil || strings.TrimSpace(string(installed)) != pin.Version {
+		installed, err := e.installedPackageVersion(ctx, baseName)
+		if err != nil || installed != pin.Version {
 			return result, errors.New("package state does not match the authorized operation; keep node fenced")
 		}
 		result.Packages[pin.Name] = pin.Version
@@ -746,21 +765,26 @@ func (e *Engine) replaceVerifiedIntent(path string, final durableActionMarker) e
 	if err != nil {
 		return errors.New("host action marker encoding failed")
 	}
-	tmp := path + ".final"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW|syscall.O_SYNC, 0600)
+	directory := filepath.Dir(path)
+	f, err := os.CreateTemp(directory, "."+final.OperationID+".final-*")
 	if err != nil {
 		return errors.New("host final action marker staging failed")
 	}
-	if err := checkOwnerMode(f, e.ownerID(), 0600); err != nil {
+	tmp := f.Name()
+	renamed := false
+	defer func() {
 		_ = f.Close()
+		if !renamed {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := checkOwnerMode(f, e.ownerID(), 0600); err != nil {
 		return errors.New("host final action marker staging permissions are unsafe")
 	}
 	if _, err := f.Write(encoded); err != nil {
-		_ = f.Close()
 		return errors.New("host final action marker write failed; keep node fenced")
 	}
 	if err := f.Sync(); err != nil {
-		_ = f.Close()
 		return errors.New("host final action marker flush failed; keep node fenced")
 	}
 	if err := f.Close(); err != nil {
@@ -768,6 +792,16 @@ func (e *Engine) replaceVerifiedIntent(path string, final durableActionMarker) e
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		return errors.New("host final action marker atomic replacement failed; keep node fenced")
+	}
+	renamed = true
+	dir, err := os.Open(directory)
+	if err != nil {
+		return errors.New("host action marker directory could not be opened after replacement; keep node fenced")
+	}
+	err = dir.Sync()
+	_ = dir.Close()
+	if err != nil {
+		return errors.New("host action marker directory flush failed after replacement; keep node fenced")
 	}
 	return nil
 }
@@ -972,7 +1006,7 @@ func RunCLI(args []string, configPath string, stdin io.Reader, stdout, stderr io
 	}
 	engine := Engine{Config: cfg, ContextRunner: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		cmd := exec.CommandContext(ctx, name, args...)
-		cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C"}
+		cmd.Env = hostCommandEnvironment()
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		cmd.WaitDelay = 6 * time.Second
 		cmd.Cancel = func() error {
@@ -1011,4 +1045,8 @@ func RunCLI(args []string, configPath string, stdin io.Reader, stdout, stderr io
 		return 1
 	}
 	return 0
+}
+
+func hostCommandEnvironment() []string {
+	return []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C", "DEBIAN_FRONTEND=noninteractive"}
 }

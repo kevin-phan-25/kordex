@@ -24,6 +24,7 @@
           - kordex_policy.playbookCatalogId == 'kordex.os-upgrade.debian.restricted.v1'
           - kordex_policy.actionMarkerVersion == 1
           - kordex_request.phase in ['preflight', 'apply', 'inspect']
+          - ansible_facts.user_uid != 0
         fail_msg: restricted execution accepts only Debian 13 offline package plans without reboot
 
     - name: Read exact Debian point release
@@ -89,13 +90,15 @@
         argv:
           - dpkg-query
           - --show
-          - --showformat=${Version}
+          - --showformat=${db:Status-Status}\t${Version}
           - --
           - "{{ item.name }}"
       loop: "{{ kordex_policy.packages }}"
       register: kordex_baseline_queries
       changed_when: false
       failed_when: kordex_baseline_queries.rc not in [0, 1]
+      args:
+        expand_argument_vars: false
       when: kordex_request.phase == 'preflight'
 
     - name: Inspect the package artifact directory without following links
@@ -116,7 +119,9 @@
       ansible.builtin.assert:
         that:
           - item.rc == 0
-          - item.stdout | trim is match('^([0-9]+:)?[0-9][A-Za-z0-9.+:~_-]{0,127}$')
+          - item.stdout.split() | length == 2
+          - item.stdout.split()[0] == 'installed'
+          - item.stdout.split()[1] is match('^([0-9]+:)?[0-9][A-Za-z0-9.+:~_-]{0,127}$')
         fail_msg: restricted host execution upgrades installed packages only
       loop: "{{ kordex_baseline_queries.results | default([]) }}"
       when: kordex_request.phase == 'preflight'
@@ -176,7 +181,7 @@
         argv:
           - dpkg
           - --compare-versions
-          - "{{ kordex_baseline_queries.results[item.0].stdout | trim }}"
+          - "{{ kordex_baseline_queries.results[item.0].stdout.split()[1] }}"
           - lt
           - "{{ item.1.version }}"
       loop: "{{ range(0, kordex_policy.packages | length) | zip(kordex_policy.packages) | list }}"
@@ -193,7 +198,7 @@
 
     - name: Build read-only baseline package map
       ansible.builtin.set_fact:
-        kordex_baseline_packages: "{{ kordex_baseline_packages | default({}) | combine({item.item.name: item.stdout | trim}) }}"
+        kordex_baseline_packages: "{{ kordex_baseline_packages | default({}) | combine({item.item.name: item.stdout.split()[1]}) }}"
       loop: "{{ kordex_baseline_queries.results | default([]) }}"
       when: kordex_request.phase == 'preflight'
 
