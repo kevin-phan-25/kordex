@@ -89,3 +89,4 @@ generate:
 envtest:
 	@test -n "$$KUBEBUILDER_ASSETS" || (echo 'Set KUBEBUILDER_ASSETS using setup-envtest'; exit 1)
 	KORDEX_REQUIRE_ENVTEST=true go test -count=1 ./operator/internal/controller
+	KORDEX_REQUIRE_ENVTEST=true go test -v -count=1 ./operator/internal/admission

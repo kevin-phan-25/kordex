@@ -52,6 +52,9 @@ import (
 func TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed(t *testing.T) {
 	assets := os.Getenv("KUBEBUILDER_ASSETS")
 	if assets == "" {
+		if os.Getenv("KORDEX_REQUIRE_ENVTEST") == "true" {
+			t.Fatal("KUBEBUILDER_ASSETS is required when KORDEX_REQUIRE_ENVTEST=true")
+		}
 		t.Skip("KUBEBUILDER_ASSETS is required for the Kubernetes API-server admission test")
 	}
 	temp := t.TempDir()
