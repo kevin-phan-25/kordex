@@ -1,0 +1,4 @@
+# Install root-owned as /etc/sudoers.d/kordex-host-executor, mode 0440.
+# The account receives no shell, package-manager, interpreter, or Ansible sudo.
+Defaults:kordex-maintenance !setenv
+kordex-maintenance ALL=(root) NOPASSWD: /usr/local/libexec/kordex-host-executor ""

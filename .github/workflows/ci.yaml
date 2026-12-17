@@ -66,7 +66,7 @@ jobs:
           python3 -m unittest scripts.test_kyverno_image_policy -v
           bash scripts/test-kyverno-image-policy.sh
           python3 -m unittest discover -s tests/infrastructure -v
-          python3 -m py_compile integrations/ansible-ee/upgrade.py scripts/test_ansible_ee_runtime_container.py scripts/assemble_m3_release_evidence.py scripts/build-offline-package-artifacts.py scripts/install-offline-package-artifacts.py scripts/test_offline_package_artifacts.py scripts/m3_artifact_preflight.py scripts/m3_artifact_review.py scripts/m3_supply_chain_verify.py scripts/verify-private-registry.py scripts/self_managed_lab.py scripts/validate_image_sbom.py scripts/test_validate_image_sbom.py scripts/create_image_sbom_manifest.py scripts/test_create_image_sbom_manifest.py scripts/verify_container_base_lock.py scripts/test_container_base_lock.py scripts/prepare_offline_supporting_image.py scripts/test_prepare_offline_supporting_image.py scripts/test_release_image_workflow.py scripts/build_community_local_candidate.py scripts/init_community_local_candidate_signer.py scripts/test_community_rc_release.py scripts/community_rc_release.py scripts/test_kyverno_image_policy.py scripts/test_egress_networkpolicy.py scripts/test_agent_relay_chart.py scripts/snapshot_offline_bundle.py scripts/test_offline_bundle_snapshot.py tests/infrastructure/test_self_managed_lab.py tests/infrastructure/test_m3_artifact_preflight.py tests/infrastructure/test_m3_artifact_review.py tests/infrastructure/test_m3_supply_chain_verify.py tests/infrastructure/test_release_image_evidence.py
+          python3 -m py_compile integrations/ansible-ee/upgrade.py scripts/prepare_ansible_ee_runtime_test_packages.py scripts/test_ansible_ee_runtime_container.py scripts/assemble_m3_release_evidence.py scripts/build-offline-package-artifacts.py scripts/install-offline-package-artifacts.py scripts/test_offline_package_artifacts.py scripts/m3_artifact_preflight.py scripts/m3_artifact_review.py scripts/m3_supply_chain_verify.py scripts/verify-private-registry.py scripts/self_managed_lab.py scripts/validate_image_sbom.py scripts/test_validate_image_sbom.py scripts/create_image_sbom_manifest.py scripts/test_create_image_sbom_manifest.py scripts/verify_container_base_lock.py scripts/test_container_base_lock.py scripts/prepare_offline_supporting_image.py scripts/test_prepare_offline_supporting_image.py scripts/test_release_image_workflow.py scripts/build_community_local_candidate.py scripts/init_community_local_candidate_signer.py scripts/test_community_rc_release.py scripts/community_rc_release.py scripts/test_kyverno_image_policy.py scripts/test_egress_networkpolicy.py scripts/snapshot_offline_bundle.py scripts/test_offline_bundle_snapshot.py tests/infrastructure/test_self_managed_lab.py tests/infrastructure/test_m3_artifact_preflight.py tests/infrastructure/test_m3_artifact_review.py tests/infrastructure/test_m3_supply_chain_verify.py tests/infrastructure/test_release_image_evidence.py
           python3 scripts/test_agent_relay_chart.py
           python3 -m py_compile tests/integration/debian_upgrade_smoke.py tests/integration/self_managed_upgrade_smoke.py tests/integration/test_self_managed_upgrade_smoke.py tests/integration/record_host_upgrade_fault.py scripts/verify-host-upgrade-qualification.py
           ansible-playbook --syntax-check -i 'localhost,' integrations/ansible-ee/upgrade-debian.yml
@@ -103,7 +103,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: mirror.gcr.io/library/postgres@sha256:b1a82bbd00d3a590fa07ae000cf6043af30b41589fe4d1bfc758239d5ea610d7
+        image: mirror.gcr.io/library/postgres@sha256:af0fdbc877fc571fd90e131fc083cd84b6ab35e2123a34192592c016cffb8428
         env:
           POSTGRES_DB: kordex_test
           POSTGRES_HOST_AUTH_METHOD: trust
@@ -174,7 +174,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: mirror.gcr.io/library/postgres@sha256:b1a82bbd00d3a590fa07ae000cf6043af30b41589fe4d1bfc758239d5ea610d7
+        image: mirror.gcr.io/library/postgres@sha256:af0fdbc877fc571fd90e131fc083cd84b6ab35e2123a34192592c016cffb8428
         env:
           POSTGRES_DB: kordex_trust_state_test
           POSTGRES_USER: postgres
@@ -185,7 +185,7 @@ jobs:
           --health-cmd "pg_isready -U postgres -d kordex_trust_state_test"
           --health-interval 3s --health-timeout 3s --health-retries 20
       recovery-postgres:
-        image: mirror.gcr.io/library/postgres@sha256:b1a82bbd00d3a590fa07ae000cf6043af30b41589fe4d1bfc758239d5ea610d7
+        image: mirror.gcr.io/library/postgres@sha256:af0fdbc877fc571fd90e131fc083cd84b6ab35e2123a34192592c016cffb8428
         env:
           POSTGRES_DB: kordex_recovery_test
           POSTGRES_USER: postgres
@@ -196,7 +196,7 @@ jobs:
           --health-cmd "pg_isready -U postgres -d kordex_recovery_test"
           --health-interval 3s --health-timeout 3s --health-retries 20
       witness-postgres:
-        image: mirror.gcr.io/library/postgres@sha256:b1a82bbd00d3a590fa07ae000cf6043af30b41589fe4d1bfc758239d5ea610d7
+        image: mirror.gcr.io/library/postgres@sha256:af0fdbc877fc571fd90e131fc083cd84b6ab35e2123a34192592c016cffb8428
         env:
           POSTGRES_DB: kordex_witness_test
           POSTGRES_USER: postgres
@@ -309,6 +309,9 @@ jobs:
             postgres) file=integrations/postgres/Containerfile; context=integrations/postgres ;;
           esac
           docker buildx build --load "${build_args[@]}" -f "$file" -t kordex:ci "$context"
+      - name: Prepare verified Debian package pair for EE preflight
+        if: matrix.component == 'ansible-ee'
+        run: python3 scripts/prepare_ansible_ee_runtime_test_packages.py --output-dir "$RUNNER_TEMP/kordex-ee-packages"
       - name: Verify Ansible EE as UID 1000 with passwd injection disabled and isolated SSH
         if: matrix.component == 'ansible-ee'
         run: |
@@ -317,7 +320,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y podman
           podman load -i /tmp/kordex-ansible-ee-ci.tar
-          python3 scripts/test_ansible_ee_runtime_container.py --image kordex:ci
+          package_dir="$RUNNER_TEMP/kordex-ee-packages"
+          python3 scripts/test_ansible_ee_runtime_container.py --image kordex:ci \
+            --baseline-package "$package_dir/dbus-session-bus-common_1.16.2-2_all.deb" \
+            --target-package "$package_dir/dbus-session-bus-common_1.16.6-0+deb13u1_all.deb" \
+            --package-name dbus-session-bus-common \
+            --baseline-version 1.16.2-2 --target-version 1.16.6-0+deb13u1 \
+            --target-sha256 4c4226e33b3b1b9270fe7ee9493d4f5673bf2c6c484e9527417302ad52ee6a88
       - name: Scan runtime image
         uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
         with:
@@ -432,8 +441,8 @@ jobs:
           base_image="$KORDEX_POSTGRES_BASE"
           [[ "${{ matrix.component }}" == postgres ]] || base_image="$KORDEX_ANSIBLE_EE_BASE"
           case "${{ matrix.component }}" in
-            postgres) [[ "$base_image" == 'docker.io/library/postgres@sha256:b1a82bbd00d3a590fa07ae000cf6043af30b41589fe4d1bfc758239d5ea610d7' ]] ;;
-            ansible-ee) [[ "$base_image" == 'docker.io/library/python@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89' ]] ;;
+            postgres) [[ "$base_image" == 'docker.io/library/postgres@sha256:af0fdbc877fc571fd90e131fc083cd84b6ab35e2123a34192592c016cffb8428' ]] ;;
+            ansible-ee) [[ "$base_image" == 'docker.io/library/python@sha256:f7fe79c2ed17558835aaeeaa1a5236a14834ce5341bd1ef89d93646b9feaa7b3' ]] ;;
           esac
           [[ "$(docker image inspect "$image" --format '{{ index .Config.Labels "org.opencontainers.image.base.name" }}')" == "$base_image" ]]
           before_config_digest="$(docker image inspect "$image" --format '{{.Id}}')"
@@ -474,6 +483,9 @@ jobs:
       - name: Verify PostgreSQL initialization, authentication and persistence as UID 999
         if: matrix.component == 'postgres'
         run: python3 scripts/test_postgres_runtime_image.py --image kordex:postgres-evaluation --platform "${{ matrix.platform }}"
+      - name: Prepare verified Debian package pair for EE preflight
+        if: matrix.component == 'ansible-ee'
+        run: python3 scripts/prepare_ansible_ee_runtime_test_packages.py --output-dir "$RUNNER_TEMP/kordex-ee-packages"
       - name: Verify Ansible EE identity and isolated remote execution
         if: matrix.component == 'ansible-ee'
         run: |
@@ -483,7 +495,14 @@ jobs:
           sudo apt-get install -y podman
           podman load -i /tmp/kordex-ansible-ee-evaluation.tar
           test "$(podman image inspect kordex:ansible-ee-evaluation --format '{{.Os}}/{{.Architecture}}')" = "${{ matrix.platform }}"
-          python3 scripts/test_ansible_ee_runtime_container.py --image kordex:ansible-ee-evaluation --arch "${{ matrix.platform == 'linux/arm64' && 'arm64' || 'amd64' }}"
+          package_dir="$RUNNER_TEMP/kordex-ee-packages"
+          python3 scripts/test_ansible_ee_runtime_container.py --image kordex:ansible-ee-evaluation \
+            --arch "${{ matrix.platform == 'linux/arm64' && 'arm64' || 'amd64' }}" \
+            --baseline-package "$package_dir/dbus-session-bus-common_1.16.2-2_all.deb" \
+            --target-package "$package_dir/dbus-session-bus-common_1.16.6-0+deb13u1_all.deb" \
+            --package-name dbus-session-bus-common \
+            --baseline-version 1.16.2-2 --target-version 1.16.6-0+deb13u1 \
+            --target-sha256 4c4226e33b3b1b9270fe7ee9493d4f5673bf2c6c484e9527417302ad52ee6a88
       - name: Scan exact runtime image for HIGH and CRITICAL vulnerabilities
         uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
         with:
@@ -619,6 +638,8 @@ jobs:
         run: bash scripts/test-agent-inventory-rbac.sh
       - name: Require immutable images in production Helm profiles
         run: bash scripts/test-helm-production-image-pin.sh
+      - name: Verify optional SUC image, namespace, and least-privilege RBAC contract
+        run: python3 scripts/test_suc_helm_rbac.py -v
 
       - run: >-
           helm lint deployments/helm/kordex-dashboard
@@ -806,7 +827,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: mirror.gcr.io/library/postgres@sha256:b1a82bbd00d3a590fa07ae000cf6043af30b41589fe4d1bfc758239d5ea610d7
+        image: mirror.gcr.io/library/postgres@sha256:af0fdbc877fc571fd90e131fc083cd84b6ab35e2123a34192592c016cffb8428
         env:
           POSTGRES_DB: kordex_kind
           POSTGRES_HOST_AUTH_METHOD: trust

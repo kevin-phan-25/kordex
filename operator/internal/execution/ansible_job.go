@@ -2,6 +2,7 @@ package execution
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -29,21 +30,22 @@ import (
 )
 
 const (
-	EEPhasePreflight   = "preflight"
-	EEPhaseApply       = "apply"
-	EEPhaseReboot      = "reboot"
-	EEPhaseInspect     = "inspect"
-	eeJobLabel         = "operations.kordex.local/ee-job"
-	eeOperationLabel   = "operations.kordex.local/operation-id"
-	eePhaseLabel       = "operations.kordex.local/ee-phase"
-	eeDigestAnnotation = "operations.kordex.local/plan-digest"
-	eeTrustAnnotation  = "operations.kordex.local/recovery-trust-digest"
-	eeTargetAnnotation = "operations.kordex.local/target-address"
-	eeReceiptPrefix    = "KORDEX_EE_RECEIPT="
-	eeErrorPrefix      = "KORDEX_EE_ERROR="
-	eeDiagnosticPrefix = "KORDEX_EE_DIAGNOSTIC="
-	eeDiagnosticTTL    = int32(60 * 60)
-	eeDiagnosticLimit  = 4 << 10
+	EEPhasePreflight          = "preflight"
+	EEPhaseApply              = "apply"
+	EEPhaseReboot             = "reboot"
+	EEPhaseInspect            = "inspect"
+	eeJobLabel                = "operations.kordex.local/ee-job"
+	eeOperationLabel          = "operations.kordex.local/operation-id"
+	eePhaseLabel              = "operations.kordex.local/ee-phase"
+	eeDigestAnnotation        = "operations.kordex.local/plan-digest"
+	eeAuthorizationAnnotation = "operations.kordex.local/authorization-digest"
+	eeTrustAnnotation         = "operations.kordex.local/recovery-trust-digest"
+	eeTargetAnnotation        = "operations.kordex.local/target-address"
+	eeReceiptPrefix           = "KORDEX_EE_RECEIPT="
+	eeErrorPrefix             = "KORDEX_EE_ERROR="
+	eeDiagnosticPrefix        = "KORDEX_EE_DIAGNOSTIC="
+	eeDiagnosticTTL           = int32(60 * 60)
+	eeDiagnosticLimit         = 4 << 10
 )
 
 var (
@@ -63,6 +65,7 @@ var executionEnvironmentDigest = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]*[a-z0-
 type AnsibleJobExecutor struct {
 	Client    kubernetes.Interface
 	Namespace string
+	Now       func() time.Time
 	// LedgerNamespace holds immutable action receipts independently of the
 	// NodeMaintenance object lifecycle. Receipt records intentionally have no
 	// owner reference so deleting an acknowledged operation cannot erase the
@@ -74,6 +77,11 @@ type AnsibleJobExecutor struct {
 	KnownHostsConfigMap          string
 	ImagePullSecrets             []string
 	AllowedExecutionEnvironments []string
+	// AuthorizationKeys is the already configured Hub trust set. The command
+	// is transported unchanged to the EE so a restricted host helper verifies
+	// the same signed authorization used by the Operator.
+	AuthorizationKeys          map[string]ed25519.PublicKey
+	RequireSignedAuthorization bool
 	// DiagnosticOutput opts into bounded, secret-redacted preflight Ansible
 	// output for controlled lab troubleshooting. It is off by default.
 	DiagnosticOutput bool
@@ -83,6 +91,8 @@ type AnsibleJobRequest struct {
 	OperationID         string
 	OwnerName           string
 	OwnerUID            types.UID
+	ClusterID           string
+	ClusterUID          string
 	NodeName            string
 	NodeUID             string
 	Address             string
@@ -92,6 +102,7 @@ type AnsibleJobRequest struct {
 	Phase               string
 	RebootAuthorized    bool
 	Policy              protocol.UpgradePolicy
+	Command             protocol.MaintenanceCommand
 	RecoveryAttempt     int32
 	RecoveryTrustDigest string
 	RecoveryRetryToken  string
@@ -167,12 +178,15 @@ type ExecutionFailureDiagnostic struct {
 }
 
 type eeRequestFile struct {
-	OperationID      string                 `json:"operationId"`
-	Phase            string                 `json:"phase"`
-	PlanDigest       string                 `json:"planDigest"`
-	RebootAuthorized bool                   `json:"rebootAuthorized,omitempty"`
-	Node             eeNode                 `json:"node"`
-	Policy           protocol.UpgradePolicy `json:"policy"`
+	OperationID      string                      `json:"operationId"`
+	ClusterID        string                      `json:"clusterId"`
+	ClusterUID       string                      `json:"clusterUid"`
+	Phase            string                      `json:"phase"`
+	PlanDigest       string                      `json:"planDigest"`
+	RebootAuthorized bool                        `json:"rebootAuthorized,omitempty"`
+	Node             eeNode                      `json:"node"`
+	Policy           protocol.UpgradePolicy      `json:"policy"`
+	Command          protocol.MaintenanceCommand `json:"command"`
 }
 
 type eeNode struct {
@@ -189,6 +203,9 @@ func (e *AnsibleJobExecutor) Validate() error {
 	}
 	if len(e.AllowedExecutionEnvironments) == 0 {
 		return errors.New("Ansible EE executor requires an operator-configured execution environment digest allowlist")
+	}
+	if e.RequireSignedAuthorization && len(e.AuthorizationKeys) == 0 {
+		return errors.New("signed host execution requires the Operator Hub verification keys")
 	}
 	allowed := make(map[string]struct{}, len(e.AllowedExecutionEnvironments))
 	for _, image := range e.AllowedExecutionEnvironments {
@@ -290,11 +307,14 @@ func (e *AnsibleJobExecutor) Ensure(ctx context.Context, request AnsibleJobReque
 	}
 	requestData, err := json.Marshal(eeRequestFile{
 		OperationID:      request.OperationID,
+		ClusterID:        request.ClusterID,
+		ClusterUID:       request.ClusterUID,
 		Phase:            request.Phase,
 		PlanDigest:       request.PlanDigest,
 		RebootAuthorized: request.RebootAuthorized,
 		Node:             eeNode{Name: request.NodeName, UID: request.NodeUID, Address: canonicalIP(request.Address), MachineID: request.MachineID, BootID: request.BootID},
 		Policy:           request.Policy,
+		Command:          request.Command,
 	})
 	if err != nil {
 		return "", fmt.Errorf("encode Ansible EE request: %w", err)
@@ -322,6 +342,9 @@ func (e *AnsibleJobExecutor) Ensure(ctx context.Context, request AnsibleJobReque
 			return "", identityErr
 		}
 		return actual.Name, nil
+	}
+	if err := e.requireFreshAuthorization(request); err != nil {
+		return "", err
 	}
 	job := e.job(request, jobName)
 	actual, err := e.Client.BatchV1().Jobs(e.Namespace).Create(ctx, job, metav1.CreateOptions{})
@@ -408,6 +431,9 @@ func (e *AnsibleJobExecutor) Start(ctx context.Context, request AnsibleJobReques
 	if job.Spec.Suspend == nil || !*job.Spec.Suspend {
 		return nil
 	}
+	if err := e.requireFreshAuthorization(request); err != nil {
+		return err
+	}
 	job.Spec.Suspend = boolptr(false)
 	_, err = e.Client.BatchV1().Jobs(e.Namespace).Update(ctx, job, metav1.UpdateOptions{})
 	if apierrors.IsConflict(err) {
@@ -420,6 +446,9 @@ func (e *AnsibleJobExecutor) Start(ctx context.Context, request AnsibleJobReques
 		}
 		if job.Spec.Suspend == nil || !*job.Spec.Suspend {
 			return nil
+		}
+		if err := e.requireFreshAuthorization(request); err != nil {
+			return err
 		}
 		job.Spec.Suspend = boolptr(false)
 		_, err = e.Client.BatchV1().Jobs(e.Namespace).Update(ctx, job, metav1.UpdateOptions{})
@@ -923,6 +952,16 @@ func (e *AnsibleJobExecutor) validateRequest(request AnsibleJobRequest) error {
 	if err := validateEERequest(request); err != nil {
 		return err
 	}
+	if e.RequireSignedAuthorization {
+		permit, err := protocol.DecodeMaintenance(request.Command, e.AuthorizationKeys)
+		if err != nil || permit.Action != protocol.UpgradePackages ||
+			permit.CampaignID == "" || permit.CampaignPlanGeneration < 1 || permit.Attempt < 1 ||
+			permit.ClusterID != request.ClusterID || permit.ClusterUID != request.ClusterUID ||
+			permit.OperationID != request.OperationID || permit.NodeName != request.NodeName ||
+			permit.NodeUID != request.NodeUID || permit.PlanDigest != request.PlanDigest {
+			return errors.New("Ansible EE request lacks a fresh campaign-bound signed host authorization")
+		}
+	}
 	jobName := eeJobNameForRequest(request)
 	for _, resourceName := range []string{jobName, eeRequestName(jobName), eeReceiptName(jobName), eeFailureDiagnosticName(jobName), eeCancellationName(jobName), eeNetworkPolicyName(jobName), recoveryKnownHostsSnapshotName(jobName), upgradeReceiptNameForRequest(request)} {
 		if !validKubernetesResourceName(resourceName) {
@@ -944,6 +983,27 @@ func (e *AnsibleJobExecutor) validateRequest(request AnsibleJobRequest) error {
 	return errors.New("Ansible EE execution environment is not in the operator allowlist")
 }
 
+func (e *AnsibleJobExecutor) now() time.Time {
+	if e.Now != nil {
+		return e.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+// requireFreshAuthorization is called only at transitions that can initiate
+// execution. Existing Jobs and receipts remain observable after expiry so the
+// operator can reconcile an in-flight or interrupted operation.
+func (e *AnsibleJobExecutor) requireFreshAuthorization(request AnsibleJobRequest) error {
+	if !e.RequireSignedAuthorization {
+		return nil
+	}
+	permit, err := protocol.DecodeMaintenance(request.Command, e.AuthorizationKeys)
+	if err != nil || !permit.Fresh(e.now()) {
+		return errors.New("Ansible EE execution authorization is expired or invalid for a new execution transition")
+	}
+	return nil
+}
+
 func (e *AnsibleJobExecutor) ensureRequestConfigMap(ctx context.Context, request AnsibleJobRequest, jobName string, data []byte) (bool, error) {
 	immutable := true
 	controller := true
@@ -953,7 +1013,7 @@ func (e *AnsibleJobExecutor) ensureRequestConfigMap(ctx context.Context, request
 			Namespace:   e.Namespace,
 			Name:        eeRequestName(jobName),
 			Labels:      eeLabels(request),
-			Annotations: map[string]string{eeDigestAnnotation: request.PlanDigest},
+			Annotations: map[string]string{eeDigestAnnotation: request.PlanDigest, eeAuthorizationAnnotation: request.Command.Digest()},
 			OwnerReferences: []metav1.OwnerReference{{
 				APIVersion: protocol.OperationGroup + "/" + protocol.OperationVersion,
 				Kind:       "NodeMaintenance", Name: request.OwnerName, UID: request.OwnerUID,
@@ -971,7 +1031,7 @@ func (e *AnsibleJobExecutor) ensureRequestConfigMap(ctx context.Context, request
 	if getErr != nil {
 		return false, fmt.Errorf("create or resolve immutable Ansible EE request: %w", err)
 	}
-	if actual.Immutable == nil || !*actual.Immutable || actual.Data["request.json"] != string(data) || actual.Annotations[eeDigestAnnotation] != request.PlanDigest || !hasOwnerUID(actual.OwnerReferences, request.OwnerUID) {
+	if actual.Immutable == nil || !*actual.Immutable || actual.Data["request.json"] != string(data) || actual.Annotations[eeDigestAnnotation] != request.PlanDigest || actual.Annotations[eeAuthorizationAnnotation] != request.Command.Digest() || !hasOwnerUID(actual.OwnerReferences, request.OwnerUID) {
 		return false, ErrExecutionIdentity
 	}
 	return false, nil
@@ -998,7 +1058,7 @@ func (e *AnsibleJobExecutor) job(request AnsibleJobRequest, name string) *batchv
 	}
 	labelsForJob := eeLabels(request)
 	labelsForJob[eeJobLabel] = name
-	annotations := map[string]string{eeDigestAnnotation: request.PlanDigest}
+	annotations := map[string]string{eeDigestAnnotation: request.PlanDigest, eeAuthorizationAnnotation: request.Command.Digest()}
 	knownHostsName := e.KnownHostsConfigMap
 	if request.RecoveryTrustDigest != "" {
 		annotations[eeTrustAnnotation] = request.RecoveryTrustDigest
@@ -1446,7 +1506,7 @@ func (e *AnsibleJobExecutor) verifyEEJobIdentity(job *batchv1.Job, request Ansib
 	if job == nil {
 		return ErrExecutionIdentity
 	}
-	if job.Name != eeJobNameForRequest(request) || job.Labels[eeOperationLabel] != request.OperationID || job.Labels[eePhaseLabel] != request.Phase || job.Annotations[eeDigestAnnotation] != request.PlanDigest || job.Annotations[eeTrustAnnotation] != request.RecoveryTrustDigest || request.RecoveryTrustDigest != "" && job.Annotations["operations.kordex.local/recovery-attempt"] != fmt.Sprint(request.RecoveryAttempt) || !hasOwnerUID(job.OwnerReferences, request.OwnerUID) {
+	if job.Name != eeJobNameForRequest(request) || job.Labels[eeOperationLabel] != request.OperationID || job.Labels[eePhaseLabel] != request.Phase || job.Annotations[eeDigestAnnotation] != request.PlanDigest || job.Annotations[eeAuthorizationAnnotation] != request.Command.Digest() || job.Annotations[eeTrustAnnotation] != request.RecoveryTrustDigest || request.RecoveryTrustDigest != "" && job.Annotations["operations.kordex.local/recovery-attempt"] != fmt.Sprint(request.RecoveryAttempt) || !hasOwnerUID(job.OwnerReferences, request.OwnerUID) {
 		return ErrExecutionIdentity
 	}
 	expected := e.job(request, job.Name)
@@ -1695,6 +1755,11 @@ func validKubernetesResourceName(value string) bool {
 
 func validSSHUser(value string) bool {
 	if len(value) == 0 || len(value) > 32 {
+		return false
+	}
+	// Host upgrades must connect as a dedicated account and elevate only for
+	// the fixed, signed Kordex playbook. Direct root SSH bypasses that boundary.
+	if strings.EqualFold(value, "root") {
 		return false
 	}
 	for _, r := range value {

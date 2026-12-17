@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -70,6 +71,26 @@ func TestValidNodeDetailsBoundsKubernetesInventory(t *testing.T) {
 		t.Fatal("unknown taint effect accepted")
 	}
 }
+func TestValidNodeLabelsPreservesLargeCompleteSelectorEvidence(t *testing.T) {
+	labels := make(map[string]string, 414)
+	for i := 0; i < 414; i++ {
+		labels[fmt.Sprintf("node.labels.example.com/key-%03d", i)] = strings.Repeat("v", 15)
+	}
+	if !ValidNodeLabels(labels) {
+		t.Fatalf("valid complete node labels rejected: count=%d", len(labels))
+	}
+	for len(labels) <= MaxNodeLabels {
+		labels[fmt.Sprintf("node.labels.example.com/extra-%03d", len(labels))] = "v"
+	}
+	if ValidNodeLabels(labels) {
+		t.Fatalf("node labels above count bound accepted: count=%d", len(labels))
+	}
+	tooLarge := map[string]string{"node.labels.example.com/large": strings.Repeat("v", MaxNodeLabelBytes)}
+	if ValidNodeLabels(tooLarge) {
+		t.Fatal("node labels above byte bound accepted")
+	}
+}
+
 func TestUUIDValidation(t *testing.T) {
 	for _, s := range []string{"00000000-0000-0000-0000-00000000--00", "00000000000000000000000000000000", "gggggggg-0000-0000-0000-000000000000", ""} {
 		if ValidUUID(s) {
@@ -83,9 +104,18 @@ func TestUUIDValidation(t *testing.T) {
 
 func TestMaintenancePolicyCatalogValidation(t *testing.T) {
 	now := time.Now().UTC()
-	catalog := MaintenancePolicyCatalog{ObservedAt: now, Items: []MaintenancePolicyCatalogEntry{{Policy: PolicyReference{Name: "worker-maintenance", UID: "policy-uid", Generation: 2}, NodeSelector: metav1.LabelSelector{MatchLabels: map[string]string{"pool": "worker"}}}}}
+	disabled := false
+	catalog := MaintenancePolicyCatalog{ObservedAt: now, MaintenanceDeliveryEnabled: &disabled, Items: []MaintenancePolicyCatalogEntry{{Policy: PolicyReference{Name: "worker-maintenance", UID: "policy-uid", Generation: 2}, NodeSelector: metav1.LabelSelector{MatchLabels: map[string]string{"pool": "worker"}}}}}
 	if err := catalog.Validate(now); err != nil {
 		t.Fatalf("valid catalog rejected: %v", err)
+	}
+	encoded, err := json.Marshal(catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded MaintenancePolicyCatalog
+	if err = json.Unmarshal(encoded, &decoded); err != nil || decoded.MaintenanceDeliveryEnabled == nil || *decoded.MaintenanceDeliveryEnabled {
+		t.Fatalf("explicit disabled state was not preserved: %s (%v)", encoded, err)
 	}
 	if MaintenancePolicyAllows(catalog.Items[0].AllowedActions, ValidateOnly) {
 		t.Fatal("catalog without an explicit action list authorized a legacy policy")

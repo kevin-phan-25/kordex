@@ -29,31 +29,35 @@ type FleetPodFilter struct {
 }
 
 type FleetPodObservation struct {
-	ClusterID   string     `json:"clusterId"`
-	ClusterName string     `json:"clusterName"`
-	SiteID      string     `json:"siteId"`
-	SiteName    string     `json:"siteName"`
-	FleetID     string     `json:"fleetId"`
-	FleetName   string     `json:"fleetName"`
-	Provider    string     `json:"provider"`
-	ObservedAt  *time.Time `json:"observedAt"`
-	Fresh       bool       `json:"fresh"`
-	Connected   bool       `json:"connected"`
-	State       string     `json:"state"`
-	Complete    bool       `json:"complete"`
+	ClusterID          string                               `json:"clusterId"`
+	ClusterName        string                               `json:"clusterName"`
+	SiteID             string                               `json:"siteId"`
+	SiteName           string                               `json:"siteName"`
+	FleetID            string                               `json:"fleetId"`
+	FleetName          string                               `json:"fleetName"`
+	Provider           string                               `json:"provider"`
+	ObservedAt         *time.Time                           `json:"observedAt"`
+	Fresh              bool                                 `json:"fresh"`
+	Connected          bool                                 `json:"connected"`
+	State              string                               `json:"state"`
+	Complete           bool                                 `json:"complete"`
+	WorkloadController *protocol.WorkloadControllerEvidence `json:"workloadController,omitempty"`
 	protocol.PodObservation
 }
 
 type FleetWorkloadSummary struct {
-	ObservedPods       int `json:"observedPods"`
-	HealthyPods        int `json:"healthyPods"`
-	UnhealthyPods      int `json:"unhealthyPods"`
-	PendingPods        int `json:"pendingPods"`
-	CriticalIssues     int `json:"criticalIssues"`
-	WarningIssues      int `json:"warningIssues"`
-	UnknownPods        int `json:"unknownPods"`
-	StaleClusters      int `json:"staleClusters"`
-	IncompleteClusters int `json:"incompleteClusters"`
+	ObservedPods                   int `json:"observedPods"`
+	HealthyPods                    int `json:"healthyPods"`
+	UnhealthyPods                  int `json:"unhealthyPods"`
+	PendingPods                    int `json:"pendingPods"`
+	CriticalIssues                 int `json:"criticalIssues"`
+	WarningIssues                  int `json:"warningIssues"`
+	AffectedPods                   int `json:"affectedPods"`
+	AffectedWorkloads              int `json:"affectedWorkloads"`
+	WorkloadIdentityIncompletePods int `json:"workloadIdentityIncompletePods"`
+	UnknownPods                    int `json:"unknownPods"`
+	StaleClusters                  int `json:"staleClusters"`
+	IncompleteClusters             int `json:"incompleteClusters"`
 }
 
 type FleetWorkloadPage struct {
@@ -105,13 +109,30 @@ func (s *Store) FleetWorkloadPods(ctx context.Context, org string, filter FleetP
 	if err := s.Pool.QueryRow(ctx, query, args...).Scan(&result.Total); err != nil {
 		return result, err
 	}
-	query = `SELECT p.cluster_id::text,c.name,c.site_id::text,s.name,c.fleet_id::text,f.name,c.provider,
+	query = `WITH page AS MATERIALIZED (
+	 SELECT p.* ` + fleetPodBase + fleetPodFilterSQL + ` ORDER BY c.name,p.namespace,p.pod_name,p.pod_uid LIMIT $15 OFFSET $16
+	)
+	SELECT p.cluster_id::text,c.name,c.site_id::text,s.name,c.fleet_id::text,f.name,c.provider,
  c.workload_inventory_observed_at,
  coalesce(c.workload_inventory_observed_at>now()-interval '90 seconds',false),
  coalesce(c.last_heartbeat_at>now()-interval '90 seconds' AND a.revoked_at IS NULL AND a.expires_at>now(),false),
  coalesce(c.workload_inventory->>'state','Unknown'),
- coalesce((c.workload_inventory->>'podObservationsComplete')::boolean,false),p.pod
- ` + fleetPodBase + fleetPodFilterSQL + ` ORDER BY c.name,p.namespace,p.pod_name,p.pod_uid LIMIT $15 OFFSET $16`
+ coalesce((c.workload_inventory->>'podObservationsComplete')::boolean,false),p.pod,controller.evidence
+	 FROM page p
+	 JOIN clusters c ON c.id=p.cluster_id AND c.organization_id=p.organization_id
+	 LEFT JOIN agent_identities a ON a.cluster_id=c.id
+	 JOIN sites s ON s.id=c.site_id AND s.organization_id=c.organization_id
+	 JOIN fleets f ON f.id=c.fleet_id AND f.organization_id=c.organization_id
+	 LEFT JOIN LATERAL (
+  SELECT item AS evidence
+  FROM jsonb_array_elements(coalesce(c.workload_inventory->'workloads','[]'::jsonb)) AS workload(item)
+  WHERE nullif(p.pod->>'ownerUid','') IS NOT NULL
+    AND item->>'uid'=p.pod->>'ownerUid'
+    AND item->>'kind'=p.pod->>'ownerKind'
+    AND item->>'namespace'=p.namespace
+    AND item->>'name'=p.pod->>'ownerName'
+  LIMIT 1
+	 ) controller ON true ORDER BY c.name,p.namespace,p.pod_name,p.pod_uid`
 	args = append(args, filter.Limit, filter.Offset)
 	rows, err := s.Pool.Query(ctx, query, args...)
 	if err != nil {
@@ -119,14 +140,20 @@ func (s *Store) FleetWorkloadPods(ctx context.Context, org string, filter FleetP
 	}
 	for rows.Next() {
 		var item FleetPodObservation
-		var pod []byte
-		if err = rows.Scan(&item.ClusterID, &item.ClusterName, &item.SiteID, &item.SiteName, &item.FleetID, &item.FleetName, &item.Provider, &item.ObservedAt, &item.Fresh, &item.Connected, &item.State, &item.Complete, &pod); err != nil {
+		var pod, controller []byte
+		if err = rows.Scan(&item.ClusterID, &item.ClusterName, &item.SiteID, &item.SiteName, &item.FleetID, &item.FleetName, &item.Provider, &item.ObservedAt, &item.Fresh, &item.Connected, &item.State, &item.Complete, &pod, &controller); err != nil {
 			rows.Close()
 			return result, err
 		}
 		if err = json.Unmarshal(pod, &item.PodObservation); err != nil {
 			rows.Close()
 			return result, err
+		}
+		if len(controller) > 0 {
+			if err = json.Unmarshal(controller, &item.WorkloadController); err != nil {
+				rows.Close()
+				return result, err
+			}
 		}
 		result.Items = append(result.Items, item)
 	}
@@ -177,9 +204,12 @@ func (s *Store) FleetWorkloadPods(ctx context.Context, org string, filter FleetP
  count(*) FILTER (WHERE connected AND fresh AND complete AND inventory_state='Observed' AND phase='Pending'),
  count(*) FILTER (WHERE NOT connected OR NOT fresh OR NOT complete OR inventory_state<>'Observed'),
  count(*) FILTER (WHERE connected AND fresh AND complete AND inventory_state='Observed' AND has_active_critical_issue),
- count(*) FILTER (WHERE connected AND fresh AND complete AND inventory_state='Observed' AND has_active_warning_issue)
+ count(*) FILTER (WHERE connected AND fresh AND complete AND inventory_state='Observed' AND has_active_warning_issue),
+	count(*) FILTER (WHERE connected AND fresh AND complete AND inventory_state='Observed' AND cardinality(active_issue_codes)>0),
+	count(DISTINCT (cluster_id,namespace,coalesce(nullif(pod->>'ownerKind',''),'Pod'),coalesce(nullif(pod->>'ownerUid',''),'name:'||nullif(pod->>'ownerName',''),'pod:'||pod_uid))) FILTER (WHERE connected AND fresh AND complete AND inventory_state='Observed' AND cardinality(active_issue_codes)>0),
+	count(*) FILTER (WHERE connected AND fresh AND complete AND inventory_state='Observed' AND cardinality(active_issue_codes)>0 AND nullif(pod->>'ownerUid','') IS NULL AND nullif(pod->>'ownerName','') IS NOT NULL AND coalesce(pod->>'ownerKind','') NOT IN ('','Pod','Standalone'))
  FROM scoped`
-	if err = s.Pool.QueryRow(ctx, summaryQuery, countArgs...).Scan(&result.Summary.ObservedPods, &result.Summary.HealthyPods, &result.Summary.UnhealthyPods, &result.Summary.PendingPods, &result.Summary.UnknownPods, &result.Summary.CriticalIssues, &result.Summary.WarningIssues); err != nil {
+	if err = s.Pool.QueryRow(ctx, summaryQuery, countArgs...).Scan(&result.Summary.ObservedPods, &result.Summary.HealthyPods, &result.Summary.UnhealthyPods, &result.Summary.PendingPods, &result.Summary.UnknownPods, &result.Summary.CriticalIssues, &result.Summary.WarningIssues, &result.Summary.AffectedPods, &result.Summary.AffectedWorkloads, &result.Summary.WorkloadIdentityIncompletePods); err != nil {
 		return result, err
 	}
 	clusterQuery := `SELECT count(*) FILTER (WHERE workload_inventory_observed_at IS NULL OR workload_inventory_observed_at<=now()-interval '90 seconds' OR NOT coalesce(c.last_heartbeat_at>now()-interval '90 seconds' AND a.revoked_at IS NULL AND a.expires_at>now(),false)),

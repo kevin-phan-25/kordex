@@ -13,6 +13,7 @@ func TestClusterWorkloadInventoryResourceVersionsAreBoundedAndKnown(t *testing.T
 		State:      "Observed",
 		ResourceVersions: map[string]string{
 			"pods": "1234",
+			"jobs": "1234",
 		},
 		StorageSystems: ClusterStorageSystems{
 			RookCeph: StorageSystemEvidence{System: "rook-ceph", State: "NotInstalled"},
@@ -20,7 +21,7 @@ func TestClusterWorkloadInventoryResourceVersionsAreBoundedAndKnown(t *testing.T
 		},
 	}
 	if err := base.Validate(now); err != nil {
-		t.Fatalf("valid per-resource snapshot rejected: %v", err)
+		t.Fatalf("valid pod and Job snapshot rejected: %v", err)
 	}
 
 	invalid := base
@@ -42,6 +43,16 @@ func TestClusterWorkloadInventoryResourceVersionsAreBoundedAndKnown(t *testing.T
 	invalid.ResourceVersions = map[string]string{"nodes": "0"}
 	if err := invalid.Validate(now); err == nil {
 		t.Fatal("any-version resource marker accepted as a consistent snapshot")
+	}
+	invalid = base
+	for _, key := range []string{"nodes", "deployments", "replicaSets", "statefulSets", "daemonSets", "podDisruptionBudgets", "persistentVolumes", "persistentVolumeClaims", "rookCephClusters", "longhornVolumes", "longhornNodes", "events"} {
+		invalid.ResourceVersions[key] = "1234"
+	}
+	if len(invalid.ResourceVersions) != MaxWorkloadInventoryResourceVersions {
+		t.Fatalf("test fixture does not cover the resource-version bound: got %d want %d", len(invalid.ResourceVersions), MaxWorkloadInventoryResourceVersions)
+	}
+	if err := invalid.Validate(now); err != nil {
+		t.Fatalf("all supported resource versions including Jobs rejected: %v", err)
 	}
 }
 

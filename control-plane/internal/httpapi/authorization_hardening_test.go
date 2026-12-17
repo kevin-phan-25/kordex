@@ -351,6 +351,41 @@ func TestLifecycleInventoryValidationCannotGrantUnsupportedCapabilities(t *testi
 	}
 }
 
+func TestReportValidationReasonUsesOnlyFixedSchemaCategories(t *testing.T) {
+	now := time.Now().UTC()
+	report := protocol.Report{
+		ClusterUID: "cluster", Version: 1, ObservedAt: now, KubernetesVersion: "v1.37.0",
+		Nodes: []protocol.Node{{Name: "worker", UID: "node", Labels: map[string]string{"invalid label": "private-value"}}},
+	}
+	if got := reportValidationReason(report, now); got != "node_labels" {
+		t.Fatalf("report validation reason = %q, want node_labels", got)
+	}
+	if strings.Contains(reportValidationReason(report, now), "private-value") {
+		t.Fatal("report validation reason reflected inventory data")
+	}
+	if reportValidationReason(protocol.Report{ClusterUID: "cluster", Version: 1, ObservedAt: now, KubernetesVersion: "v1.37.0", Nodes: []protocol.Node{}}, now) != "" {
+		t.Fatal("valid report received an invalid schema reason")
+	}
+}
+
+func TestWorkloadValidationReasonIsSpecificAndDoesNotReflectInventory(t *testing.T) {
+	now := time.Now().UTC()
+	report := protocol.Report{
+		ClusterUID: "cluster", Version: 1, ObservedAt: now, KubernetesVersion: "v1.37.0", Nodes: []protocol.Node{},
+		WorkloadInventory: &protocol.ClusterWorkloadInventory{
+			State: "Observed", ObservedAt: now,
+			PodObservations: []protocol.PodObservation{{Name: "private-inventory-value"}},
+		},
+	}
+	got := reportValidationReason(report, now)
+	if got != "workload_inventory_pods" {
+		t.Fatalf("report validation reason = %q, want workload_inventory_pods", got)
+	}
+	if strings.Contains(got, "private-inventory-value") {
+		t.Fatal("report validation reason reflected customer inventory data")
+	}
+}
+
 func TestClusterCapabilityReportValidationRejectsInventedSupport(t *testing.T) {
 	now := time.Now().UTC()
 	observed := protocol.CapabilityObservation{State: "Observed", Source: "test-source", Values: []string{"cilium"}}

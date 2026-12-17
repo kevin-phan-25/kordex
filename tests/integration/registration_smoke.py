@@ -15,6 +15,8 @@ import time
 import urllib.error
 import urllib.request
 
+from registration_smoke_diagnostics import summarize_agent_readiness, summarize_cluster_registration
+
 base = 'http://127.0.0.1:58082'
 admin = secrets.token_hex(32)
 control_env = dict(os.environ, DATABASE_URL=os.environ['KORDEX_TEST_DATABASE_URL'],
@@ -35,11 +37,12 @@ def call(method, path, value=None):
     with urllib.request.urlopen(request, timeout=5) as response:
         return json.load(response)
 
-def wait_for(check, processes, seconds=90):
+def wait_for(check, processes, seconds=90, diagnostics=None):
     deadline = time.monotonic()+seconds
     while time.monotonic() < deadline:
         if any(p.poll() is not None for p in processes):
-            raise RuntimeError('test process exited unexpectedly')
+            details = diagnostics() if diagnostics else {}
+            raise RuntimeError(f'test process exited unexpectedly; safe diagnostics={details!r}')
         try:
             result = check()
             if result:
@@ -47,7 +50,8 @@ def wait_for(check, processes, seconds=90):
         except (OSError, urllib.error.URLError):
             pass
         time.sleep(0.5)
-    raise RuntimeError('timed out waiting for registration/inventory')
+    details = diagnostics() if diagnostics else {}
+    raise RuntimeError(f'timed out waiting for registration/inventory; safe diagnostics={details!r}')
 
 def stop(process):
     if process is not None and process.poll() is None:
@@ -73,9 +77,10 @@ try:
         token_file = Path(directory)/'enrollment'
         token_file.write_text(enrollment['token'])
         token_file.chmod(0o600)
+        health_address = local_listener_address()
         agent_env = dict(os.environ, KORDEX_CONTROL_PLANE_URL=base,
                         KORDEX_CLUSTER_ID=cluster['id'], KORDEX_LOCAL_DEVELOPMENT='true',
-                        KORDEX_HEALTH_ADDR=local_listener_address(),
+                        KORDEX_HEALTH_ADDR=health_address,
                         KORDEX_ENROLLMENT_TOKEN_FILE=str(token_file),
                         KORDEX_STATE_FILE=str(Path(directory)/'identity.json'))
         def start_agent():
@@ -84,14 +89,34 @@ try:
         def inventory_after(version):
             current = next(c for c in call('GET', root+'/clusters')['items'] if c['id']==cluster['id'])
             return current if current['snapshotVersion'] > version else None
+        def safe_diagnostics():
+            result = {}
+            try:
+                current = next(c for c in call('GET', root+'/clusters')['items'] if c['id']==cluster['id'])
+                result['cluster'] = summarize_cluster_registration(current)
+            except Exception:
+                result['cluster'] = {'available': False}
+            try:
+                request = urllib.request.Request('http://'+health_address+'/readyz', method='GET')
+                with urllib.request.urlopen(request, timeout=2) as response:
+                    result['agent'] = summarize_agent_readiness(json.load(response))
+            except urllib.error.HTTPError as response:
+                try:
+                    result['agent'] = summarize_agent_readiness(json.loads(response.read()))
+                except (ValueError, OSError):
+                    result['agent'] = {'available': False}
+            except Exception:
+                result['agent'] = {'available': False}
+            result['processExitCodes'] = [process.poll() for process in (control, agent)]
+            return result
         agent = start_agent()
-        first = wait_for(lambda: inventory_after(0), [control, agent])
+        first = wait_for(lambda: inventory_after(0), [control, agent], diagnostics=safe_diagnostics)
         nodes = call('GET', root+'/clusters/'+cluster['id']+'/nodes')['items']
         assert nodes and first['connected'], 'missing real Kubernetes inventory'
         stop(agent)
         agent_env['KORDEX_ENROLLMENT_TOKEN_FILE'] = ''
         agent = start_agent()
-        second = wait_for(lambda: inventory_after(first['snapshotVersion']), [control, agent])
+        second = wait_for(lambda: inventory_after(first['snapshotVersion']), [control, agent], diagnostics=safe_diagnostics)
         assert second['clusterUid'] == first['clusterUid'], 'identity changed on restart'
         call('POST', root+'/clusters/'+cluster['id']+'/revoke')
         stop(agent)

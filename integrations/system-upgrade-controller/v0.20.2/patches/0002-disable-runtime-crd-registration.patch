@@ -1,0 +1,15 @@
+diff --git a/pkg/upgrade/controller.go b/pkg/upgrade/controller.go
+index 2dc5b7b..d00c08f 100644
+--- a/pkg/upgrade/controller.go
++++ b/pkg/upgrade/controller.go
+@@ -180,6 +180,10 @@ func (ctl *Controller) Start(ctx context.Context, threads int) error {
+ }
+ 
+ func (ctl *Controller) registerCRD(ctx context.Context) error {
++	// Kordex installs the pinned Plan CRD out of band with its administrator-
++	// controlled Helm release. The runtime controller must not mutate CRDs.
++	return nil
++
+ 	crds, err := crds.List()
+ 	if err != nil {
+ 		return err

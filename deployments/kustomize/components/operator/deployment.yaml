@@ -97,6 +97,11 @@ spec:
                 configMapKeyRef:
                   name: kordex-operator-settings
                   key: k3sJobControllerPrincipal
+            - name: KORDEX_SUC_TTL_AFTER_FINISHED_CONTROLLER_PRINCIPAL
+              valueFrom:
+                configMapKeyRef:
+                  name: kordex-operator-settings
+                  key: k3sTTLAfterFinishedControllerPrincipal
             - name: KORDEX_ADMISSION_CERT_DIR
               value: /var/run/kordex-admission/tls
             - name: KORDEX_UPGRADE_SSH_USER

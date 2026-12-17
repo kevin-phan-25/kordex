@@ -1,5 +1,68 @@
 # Production upgrade requirements and delivery plan
 
+Ansible EE scanner attribution correction — 2026-12-17 (partial UPG-08/UPG-24):
+the owner-approved Python 3.14.11 Alpine 3.25 base was copied by digest and
+scanned with Trivy 0.69.3. The `CVE-2025-47273` finding for
+`pkg:pypi/setuptools@70.3.0` comes from pip's `pip/_vendor/vendor.txt`
+inventory string. Layer inspection found only pip's reduced
+`pip/_vendor/pkg_resources` payload and no affected
+`setuptools/package_index.py`. The initial attempt to add setuptools 84.2.1
+was unnecessary and did not clear the vendored metadata finding. That extra
+runtime dependency was removed; a narrowly scoped OpenVEX statement now marks
+only the exact 70.3.0 PURL not affected because vulnerable code is absent.
+Trivy 0.69.3 scanning the pinned base with the repository VEX returned zero
+HIGH/CRITICAL findings. Exact-source hosted image scans on the resulting
+candidate are still required; no scan suppression or severity-gate change was
+made.
+
+Hosted CI run `50107617408` on exact source
+`6357cb62e9221e95951724ca6efb5c687749953a` confirmed both EE image builds and
+runtime preflight reached the scanner, which still reported only the
+pip-vendored metadata finding. The Kind registration test safely classified
+the rejected report as `workload_inventory`; the API response now maps
+protocol validation errors to bounded subcategories (pods, events, metrics,
+resource versions, storage, node safety, or fixed fallback) so the next
+disposable run can identify the failing evidence class without returning
+report contents. These CI failures remain open pending the next exact-source
+run.
+
+The earlier Ansible EE preflight run `50103168310` on exact source
+`816790384b724ec3561eab94d556d8606f6217df` confirmed the pinned package
+fixtures and runtime checks execute once required versions and digest are
+supplied. Its initial setuptools attribution is superseded by the OCI-layer
+investigation above.
+
+The same run classified the Kind registration failure as `invalid_report`.
+The API now adds a fixed schema-category reason without reflecting inventory
+values; the Agent maps only known categories into readiness and never exposes
+response text. Agent and control-plane Go suites, six redaction/diagnostic
+tests, 18 release workflow contract tests, `make contract`, and an isolated
+hashed setuptools wheel install passed locally. The actual invalid-report
+category awaits the next disposable Kind run; registration remains
+unqualified.
+
+Bounded Agent cycle-failure diagnostics and CI runtime-fixture correction —
+2026-12-17 (partial UPG-04/UPG-14): Agent readiness now reports only a
+closed-set cycle stage (for example, inventory collection or report upload)
+when a cycle fails; raw errors and credential-bearing details remain excluded.
+The registration smoke diagnostic allowlist exposes those stages safely.
+Agent tests passed with `go test ./... -count=1`; four diagnostic tests passed,
+including synthetic-secret omission. The exact PR #74 CI failure was the EE
+runtime test being invoked without its required Debian package fixtures and
+version/digest arguments. CI now fetches the two previously verified package
+artifacts over HTTPS, checks exact sizes and SHA-256 values, and supplies all
+required arguments in both component and multi-architecture evaluations. A
+local fetch reproduced both expected package hashes and sizes; the workflow
+YAML and Python syntax checks pass. Hosted runs `50103168310` and
+`50103181091` on source
+`816790384b724ec3561eab94d556d8606f6217df` executed the package/runtime checks
+and safe Agent stage diagnostics. The runtime test passed through its
+HIGH/CRITICAL scan, which then failed on the base-image setuptools finding;
+the Kind run identified report upload as the failed stage. Later source
+`8ab31823a13648d1f334537e4daa878225f058b8` narrowed the Kind response to
+`invalid_report`; both issues remain open pending the next exact-source run.
+No runtime maintenance qualification changes.
+
 Agent identity lifecycle observability and renewal controls — 2026-12-16
 (partial UPG-04/UPG-05/UPG-09/UPG-14/UPG-18): the Agent source now accepts a
 bounded configurable proactive Ed25519 identity renewal window, persists
@@ -303,6 +366,67 @@ lifecycle qualification. A single-node SQLite control-plane cluster with no
 worker cannot qualify K3s maintenance; no native K3s mutation, workload-bearing
 worker upgrade, application availability measurement, or host recovery was
 performed. K3s mutation remains unsupported and disabled by default.
+
+SUC controller reconciliation probe — 2026-12-17 (partial
+UPG-01/UPG-04/UPG-05/UPG-06/UPG-14/UPG-24): source commit
+`7cff416a094eb2506adf96dd342db37be2fdfe6` normalizes K3s `+k3sN` versions to
+SUC's `-k3sN` `status.latestVersion` form before computing the Job version
+label. The API lifecycle and Operator suites passed, including Kubernetes
+1.37.0 envtest that rejects an SUC controller template whose safety settings
+come from unverified `envFrom` data. In a disposable rootless-Podman Kind
+cluster running Kubernetes 1.37.0, the pinned Kordex-patched SUC v0.20.2
+controller (manifest digest
+`sha256:c7100271ca0ea5b48dc13b716c91732016487bf7af5756eaf3984317f0649037`)
+started Ready; its Plan CRD established, SUC RBAC objects were installed, and
+the Kordex admission webhook was active. The installed upstream SUC role still
+grants cluster-wide Node updates and Pod eviction/deletion; reducing those
+permissions for Kordex's no-drain Plans remains open. An unowned Plan was
+denied. SUC resolved a synthetic operation-bound Plan and attempted its native
+Job; the current
+admission path passed the Job-label/profile checks and rejected the request
+because the synthetic signed permit had expired. No Job or upgrade Pod was
+persisted. This confirms controller reconciliation and fail-closed expiry
+behavior, not an authorized Job start: the fixture was not a Hub campaign and
+had no distinct human approver. The target was synthetic and tainted against
+scheduling; no K3s or host mutation occurred. The temporary Operator image was
+an unreviewed development overlay, not an accepted or release artifact.
+
+The disposable SUC manifest used inline controller settings and a test-only
+scheduler affinity adjustment; it is not a supported customer installation
+manifest. Live K3s upgrade, positive Job/Pod start, operation-status completion,
+recovery, cancellation, and signed execution receipt remain unqualified.
+SUC remains an adapter under the Kordex admission and safety boundary; no
+autonomous Plan or GCP resource was enabled. Evidence is recorded in the
+owner-only execution store. The existing 2026-12-04 admission evidence above
+is preserved and was not rerun.
+
+SUC node-mutation admission regression — 2026-12-17 (partial UPG-01/UPG-04):
+source commit `c5965865c3006e3e41eb9135df9deab653ea9a0e` adds fail-closed
+node-difference checks and the digest-pinned optional v0.20.2 installation
+profile. On the changed source, `TestSafeSUCControllerTemplateRejectsAmbiguousSecuritySettings`
+and `TestK3sPrivilegedPodClassificationFailsClosed` passed. The first attempt
+without `KUBEBUILDER_ASSETS` correctly skipped the API-server test; rerunning
+`TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed` with the already
+installed envtest 1.37.0 binaries and `KORDEX_REQUIRE_ENVTEST=true` passed
+against a real disposable kube-apiserver/etcd, rejecting SUC attempts to
+modify the Kordex reservation label, annotations, taints, and pod CIDR. The
+local Kind runtime is unavailable because rootless containerd is not running.
+This verifies the admission regression slice only: no SUC controller, Plan,
+Job, or Pod was deployed, and no signed campaign, positive execution, upgrade,
+recovery, or audit receipt was qualified. The executor remains disabled by
+default; no release status changes.
+
+SUC chart permission contract — 2026-12-17 (partial UPG-01/UPG-04/UPG-06/UPG-24):
+`scripts/test_suc_helm_rbac.py` renders the optional v0.20.2 chart and checks
+that the default profile creates no controller or RBAC, while the enabled
+profile requires a digest, dedicated namespace, one replica, and the exact
+reviewed namespaced and cluster-scoped permission rules. It rejects invalid
+digests, an alternate namespace, and multiple replicas. The check is wired into
+the Helm CI job. This is a rendered-manifest regression test, not a live
+Kubernetes authorization test or SUC execution qualification. The enabled
+profile still depends on the fail-closed Kordex Node admission boundary to
+constrain SUC's cluster-scoped Node update; no upgrade capability is enabled
+by this evidence and no acceptance requirement is closed.
 
 GCP API-server admission follow-up — 2026-12-04 (partial
 UPG-01/UPG-04/UPG-14/UPG-24): a server-side dry-run against the actual managed
@@ -1939,6 +2063,15 @@ protocol and HTTP/OpenAPI tests, dashboard typecheck/lint/tests also passed.
 This remains agent-observed advisory inventory; the local operator still
 rechecks live state, and no lifecycle qualification or scale claim follows.
 
+Complete large node-label inventory — 2026-12-13 (partial UPG-14): the agent
+and control plane now accept complete node label sets up to 512 entries and
+24 KiB per node, while preserving the 4 MiB signed-report cap. The collector
+continues to reject over-bound sets instead of truncating labels used by node
+selectors. Protocol-boundary and collector regressions cover a 414-label,
+approximately 20 KiB node. This enables bounded inventory for the observed
+remote cluster; it is not evidence of upgrade execution or lifecycle
+qualification.
+
 Tenant membership safety increment — 2026-11-19 (UPG-16, UPG-18): organization
 membership role changes now serialize on the organization's limits row, and
 the store rejects demotion of the last administrator. The authenticated API
@@ -2242,3 +2375,59 @@ chart evidence exists for the correction. Protected CI, successor-candidate
 artifact verification, a live Helm upgrade/rollback, Lease preservation, and
 RC9 recovery qualification remain pending. RC9 remains unchanged and no
 Community acceptance case is complete because of this source change alone.
+
+Restricted host authorization transport increment — 2026-12-14 (partial
+UPG-01/UPG-04/UPG-05/UPG-09/UPG-12/UPG-18): the Operator now supplies its
+existing Hub verification-key set to the opt-in Ansible executor. Before
+creating or observing an EE Job, the executor verifies that the original Hub
+signature is fresh and campaign-bound, and that its cluster, operation, node,
+action, and plan digest match the requested execution. The immutable EE request
+contains that unchanged signed command and cluster identity; both the request
+ConfigMap and Job are bound to the command digest. This is a transport and
+binding integration increment, not host-executor qualification: the restricted
+helper is not yet invoked by the Ansible playbook, secure package staging and
+helper installation are not yet integrated, the existing general playbooks
+still use Ansible privilege escalation, and no end-to-end KORDEX campaign was
+executed. Host execution must remain disabled until those gaps, independent
+review, and isolated VM recovery qualification are complete. Focused Operator
+execution, controller, and helper tests are recorded in the December 14
+execution evidence; no production or GCP image was rebuilt or deployed.
+
+Restricted helper cancellation increment — 2026-12-14 (partial UPG-04/UPG-09):
+the Debian helper now applies the signed policy execution timeout to package
+queries and mutation, handles termination by signaling the package-manager
+process group, persists the highest accepted fencing generation in its
+root-owned journal across process restart, records stale-fencing decisions,
+records interrupted installs, and consumes operation IDs so rejected or
+interrupted requests cannot be replayed. Focused tests verify fencing survives
+an Engine restart and cancellation during the package-install boundary is
+durably audited with replay rejection. A source-built helper was exercised through the exact no-argument
+sudo rule in an isolated Debian 13 container with networking disabled: the
+verified package moved from `1.16.2-2` to `1.16.6-0+deb13u1`; direct shell,
+direct `dpkg`, helper arguments, and replay were rejected. This used a
+test-signed helper request, not a Hub campaign: independent approval, Operator
+safety checks, Ansible invocation, integrated receipt, and VM recovery were
+not exercised. The helper is not yet invoked by the Ansible playbook, and the
+broad-become playbooks are unchanged. Host execution remains disabled pending
+the restricted playbook, secure artifact staging and installation path,
+independent review, and VM recovery qualification. Evidence:
+`/home/cyanide/.local/state/kordex/execution/gcp-runtime-window-20261214/evidence/host-executor-exact-source-runtime-20261214.json`.
+
+Multi-architecture image build-input rollover remediation — 2026-12-17
+(partial UPG-19/UPG-25; source-tested, image build and review pending): integrated develop CI run
+50026101958 failed image jobs after Alpine 3.24 package artifacts pinned by
+the runtime locks returned HTTP 404 from the upstream mirror. The ARM64
+BusyBox 1.37 lock also failed the configured HIGH/CRITICAL scan. The source
+candidate moves the Node, PostgreSQL and Python build bases to digest-pinned
+Alpine 3.25 manifests and refreshes amd64/arm64 package locks from the Alpine
+3.25 repository. Runtime checks now compare every installed package with its
+architecture-specific lock, including packages whose release revision differs
+between architectures. The package-fetcher test, release-workflow and base-lock
+tests pass (25 tests total); all 36 locked APK archive checksums match the
+downloaded bytes, and the three upstream image tags resolve to the recorded
+manifest digests on both amd64 and arm64. This does not establish APK signature
+acceptance in a built image, vulnerability-scan clearance, reproducible image
+builds, or release provenance. The protected CI base-image variables still
+require the approved digest update before hosted evaluation; no image was
+built, published, or deployed from this remediation. Independent delta review
+and exact-source CI remain required.

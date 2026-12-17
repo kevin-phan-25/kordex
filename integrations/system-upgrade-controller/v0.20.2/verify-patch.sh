@@ -17,9 +17,12 @@ if [ -n "$(git -C "$source_dir" status --porcelain)" ]; then
 	printf '%s\n' 'SUC source checkout must be clean before applying the compatibility patch.' >&2
 	exit 1
 fi
-patch_file="$here/patches/0001-kubernetes-label-safe-version.patch"
-git -C "$source_dir" apply --check "$patch_file"
-git -C "$source_dir" apply "$patch_file"
+for patch_file in \
+	"$here/patches/0001-kubernetes-label-safe-version.patch" \
+	"$here/patches/0002-disable-runtime-crd-registration.patch"; do
+	git -C "$source_dir" apply --check "$patch_file"
+	git -C "$source_dir" apply "$patch_file"
+done
 (
 	cd "$source_dir"
 	(cd pkg/apis && go test ./upgrade.cattle.io)

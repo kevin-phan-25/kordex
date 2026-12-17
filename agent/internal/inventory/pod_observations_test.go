@@ -44,6 +44,107 @@ func TestPodObservationCapturesContainerStateAndHistoricalOOM(t *testing.T) {
 	}
 }
 
+func TestPodObservationPreservesControllerChainAndWorkloadUID(t *testing.T) {
+	controller := true
+	pod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			UID: "pod-uid", Namespace: "system", Name: "master-old-abc",
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "master-old", UID: "rs-uid", Controller: &controller}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodFailed, Reason: "Evicted"},
+	}
+	owners := map[string]podOwnerIdentity{"system/master-old": {APIVersion: "apps/v1", Kind: "Deployment", Name: "master", UID: "deployment-uid"}}
+	got, complete := observePod(&pod, owners, time.Now().UTC())
+	if !complete {
+		t.Fatal("owner evidence unexpectedly incomplete")
+	}
+	if got.OwnerKind != "Deployment" || got.OwnerName != "master" || got.OwnerUID != "deployment-uid" || got.Reason != "Evicted" {
+		t.Fatalf("canonical workload identity or failure reason missing: %+v", got)
+	}
+	if len(got.OwnerChain) != 2 || got.OwnerChain[0].Kind != "ReplicaSet" || got.OwnerChain[0].UID != "rs-uid" || got.OwnerChain[1].Kind != "Deployment" || got.OwnerChain[1].UID != "deployment-uid" {
+		t.Fatalf("controller ownership chain was not preserved: %+v", got.OwnerChain)
+	}
+}
+
+func TestCompletedCronJobFailureIsRetainedAsHistoricalEvidence(t *testing.T) {
+	controller := true
+	pod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "failed-pod", Namespace: "batch", Name: "backup-123", OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: "backup-123", UID: "job-uid", Controller: &controller}}},
+		Status:     corev1.PodStatus{Phase: corev1.PodFailed, Reason: "Evicted"},
+	}
+	jobs := map[string]podOwnerIdentity{"batch/backup-123": {APIVersion: "batch/v1", Kind: "CronJob", Name: "backup", UID: "cronjob-uid", WorkloadState: "Complete"}}
+	got, complete := observePodWithJobs(&pod, nil, jobs, time.Now().UTC())
+	if !complete {
+		t.Fatal("owner evidence unexpectedly incomplete")
+	}
+	if got.OwnerKind != "CronJob" || got.OwnerName != "backup" || got.OwnerUID != "cronjob-uid" || got.OwnerWorkloadState != "Complete" || got.Reason != "Evicted" {
+		t.Fatalf("completed job owner evidence missing: %+v", got)
+	}
+	if len(got.OwnerChain) != 2 || got.OwnerChain[0].Kind != "Job" || got.OwnerChain[0].UID != "job-uid" || got.OwnerChain[1].Kind != "CronJob" || got.OwnerChain[1].UID != "cronjob-uid" {
+		t.Fatalf("Job to CronJob chain was not preserved: %+v", got.OwnerChain)
+	}
+	if !hasPodIssue(got.Issues, "Failed", "Active") {
+		t.Fatalf("failed pod evidence missing before Job status reconciliation: %+v", got.Issues)
+	}
+	observations := []protocol.PodObservation{got}
+	markCompletedJobPodIssues(observations)
+	got = observations[0]
+	if !hasPodIssue(got.Issues, "Failed", "Historical") {
+		t.Fatalf("completed Job pod failure was not retained as historical: %+v", got.Issues)
+	}
+}
+
+func TestFailedJobDoesNotBecomeHistorical(t *testing.T) {
+	controller := true
+	pod := corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "failed-pod", Namespace: "batch", Name: "job-123", OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: "job-123", UID: "job-uid", Controller: &controller}}}, Status: corev1.PodStatus{Phase: corev1.PodFailed}}
+	jobs := map[string]podOwnerIdentity{"batch/job-123": {APIVersion: "batch/v1", Kind: "Job", Name: "job-123", UID: "job-uid", WorkloadState: "Failed"}}
+	got, _ := observePodWithJobs(&pod, nil, jobs, time.Now().UTC())
+	markCompletedJobPodIssues([]protocol.PodObservation{got})
+	if !hasPodIssue(got.Issues, "Failed", "Active") {
+		t.Fatalf("failed Job evidence was incorrectly downgraded: %+v", got.Issues)
+	}
+}
+
+func TestFailedPodBecomesHistoricalOnlyWhenExactControllerHasRecovered(t *testing.T) {
+	pod := protocol.PodObservation{
+		UID: "old-evicted-pod", Namespace: "system", Name: "nfd-old", Phase: string(corev1.PodFailed),
+		Reason: "Evicted", OwnerKind: "Deployment", OwnerName: "nfd", OwnerUID: "deployment-uid",
+		Issues: []protocol.PodIssueEvidence{{Code: "Failed", Severity: "Critical", State: "Active"}, {Code: "Evicted", Severity: "Critical", State: "Active"}},
+	}
+	healthy := protocol.WorkloadControllerEvidence{Kind: "Deployment", Namespace: "system", Name: "nfd", UID: "deployment-uid", Replicas: 1, AvailableReplicas: 1, Healthy: true}
+	clonePod := func() protocol.PodObservation {
+		clone := pod
+		clone.Issues = append([]protocol.PodIssueEvidence(nil), pod.Issues...)
+		return clone
+	}
+
+	recovered := []protocol.PodObservation{clonePod()}
+	markRecoveredControllerPodIssues(recovered, []protocol.WorkloadControllerEvidence{healthy})
+	for _, issue := range recovered[0].Issues {
+		if issue.State != "Historical" {
+			t.Fatalf("failed pod issue remained active despite recovered exact controller: %+v", recovered[0])
+		}
+	}
+	if recovered[0].UID != pod.UID || recovered[0].Reason != "Evicted" {
+		t.Fatalf("historical pod evidence was discarded: %+v", recovered[0])
+	}
+
+	for name, workload := range map[string]protocol.WorkloadControllerEvidence{
+		"degraded":        {Kind: "Deployment", Namespace: "system", UID: "deployment-uid", Replicas: 1, AvailableReplicas: 0, Healthy: false},
+		"wrong UID":       {Kind: "Deployment", Namespace: "system", UID: "other-deployment", Replicas: 1, AvailableReplicas: 1, Healthy: true},
+		"wrong namespace": {Kind: "Deployment", Namespace: "other", UID: "deployment-uid", Replicas: 1, AvailableReplicas: 1, Healthy: true},
+		"wrong kind":      {Kind: "StatefulSet", Namespace: "system", UID: "deployment-uid", Replicas: 1, AvailableReplicas: 1, Healthy: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stillActive := []protocol.PodObservation{clonePod()}
+			markRecoveredControllerPodIssues(stillActive, []protocol.WorkloadControllerEvidence{workload})
+			if stillActive[0].Issues[0].State != "Active" {
+				t.Fatalf("issue was downgraded without exact healthy controller evidence: %+v", stillActive[0])
+			}
+		})
+	}
+}
+
 func TestPodObservationClassifiesCrashLoopSchedulingAndImages(t *testing.T) {
 	crashLoop := corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{UID: "uid-crash", Namespace: "apps", Name: "crash"},

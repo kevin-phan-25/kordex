@@ -67,6 +67,49 @@ func TestHealthDiagnosticsRedactCycleErrorsAndRecoverReadiness(t *testing.T) {
 	}
 }
 
+type classifiedCycleError struct {
+	code string
+	err  string
+}
+
+func (e classifiedCycleError) Error() string       { return e.err }
+func (e classifiedCycleError) FailureCode() string { return e.code }
+
+func TestReadinessExposesOnlyAllowlistedCycleStage(t *testing.T) {
+	state := New(time.Minute)
+	state.SetLeader(true)
+	state.RecordCycle(classifiedCycleError{code: "inventory_report_upload", err: "response contains synthetic-private-token"})
+	snapshot := state.SnapshotAt(time.Now().UTC())
+	if snapshot.LastFailureCode != "inventory_report_upload" {
+		t.Fatalf("safe cycle stage was not recorded: %+v", snapshot)
+	}
+	response := httptest.NewRecorder()
+	state.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if strings.Contains(response.Body.String(), "synthetic-private-token") || strings.Contains(response.Body.String(), "response contains") {
+		t.Fatalf("readiness leaked raw cycle error: %s", response.Body.String())
+	}
+	state.RecordCycle(classifiedCycleError{code: "synthetic-token-value", err: "failure"})
+	if got := state.SnapshotAt(time.Now().UTC()).LastFailureCode; got != "CycleFailed" {
+		t.Fatalf("unrecognized cycle stage was exposed: %q", got)
+	}
+}
+
+func TestReadinessAllowsBoundedReportFailureClass(t *testing.T) {
+	state := New(time.Minute)
+	state.RecordCycle(classifiedCycleError{code: "inventory_report_invalid", err: "server response with synthetic-token"})
+	if got := state.SnapshotAt(time.Now().UTC()).LastFailureCode; got != "inventory_report_invalid" {
+		t.Fatalf("bounded report failure class not recorded: %q", got)
+	}
+}
+
+func TestReadinessAllowsWorkloadReportFailureCategory(t *testing.T) {
+	state := New(time.Minute)
+	state.RecordCycle(classifiedCycleError{code: "inventory_report_invalid_workload_inventory_pods", err: "server response with synthetic-token"})
+	if got := state.SnapshotAt(time.Now().UTC()).LastFailureCode; got != "inventory_report_invalid_workload_inventory_pods" {
+		t.Fatalf("bounded workload report failure class not recorded: %q", got)
+	}
+}
+
 func TestIdentityLifecycleReadinessReportsExpiryAndRenewalFailureWithoutSecrets(t *testing.T) {
 	state := New(time.Minute)
 	now := time.Now().UTC()

@@ -2,6 +2,8 @@ package execution
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -27,6 +29,170 @@ import (
 
 	"kordex.local/api/protocol"
 )
+
+func TestRestrictedHostAuthorizationBindsCampaignClusterNodeAndPlan(t *testing.T) {
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	policy := protocol.UpgradePolicy{
+		SchemaVersion: 2, ID: "debian13-dbus", OSFamily: "debian", OSID: "debian", OSMajor: "13", OSPointRelease: "13.8",
+		ArtifactMode: "OfflineArtifacts", ExecutionBackend: "ansible-ee", ActionMarkerVersion: 1,
+		PlaybookCatalogID: protocol.DebianRestrictedCatalogID, ExecutionEnvironment: "registry.example/kordex/ee@sha256:" + strings.Repeat("a", 64),
+		PlaybookDigest: strings.Repeat("b", 64), CollectionsDigest: strings.Repeat("c", 64),
+		Packages: []protocol.PackagePin{{Name: "dbus-session-bus-common", Version: "1.16.6-0+deb13u1", ArtifactSHA256: strings.Repeat("d", 64)}},
+		Channel:  "stable", Reboot: protocol.RebootNever, ExecutionTimeout: time.Minute, RebootTimeout: time.Minute,
+		VerificationTimeout: time.Minute, MaxAttempts: 1,
+	}
+	planDigest, err := policy.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	permit := protocol.MaintenancePermit{
+		OrganizationID: "11111111-1111-4111-8111-111111111111", ClusterID: "22222222-2222-4222-8222-222222222222", ClusterUID: "cluster-uid",
+		FencingGeneration: 7,
+		MaintenanceRequest: protocol.MaintenanceRequest{
+			OperationID: "2e15e264-6bc4-4574-8e13-11a135b90e58", NodeName: "worker-01", NodeUID: "00c85ae4-f827-42c8-b43b-b1b0085b1781",
+			Policy: protocol.PolicyReference{Name: "debian13", UID: "policy-uid", Generation: 3}, Action: protocol.UpgradePackages, PlanDigest: planDigest,
+		},
+		CampaignID: "33333333-3333-4333-8333-333333333333", CampaignStage: 1, CampaignPlanGeneration: 2,
+		SnapshotDigest: strings.Repeat("e", 64), Attempt: 1, IssuedAt: now, NotBefore: now, ExpiresAt: now.Add(10 * time.Minute),
+	}
+	command, err := protocol.SignMaintenance(permit, privateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := AnsibleJobRequest{
+		OperationID: permit.OperationID, OwnerName: "op-" + permit.OperationID, OwnerUID: types.UID("owner-uid"),
+		ClusterID: permit.ClusterID, ClusterUID: permit.ClusterUID, NodeName: permit.NodeName, NodeUID: permit.NodeUID,
+		Address: "10.0.0.8", PlanDigest: planDigest, Phase: EEPhasePreflight, Policy: policy, Command: command,
+	}
+	executor := &AnsibleJobExecutor{
+		Client: newExecutionFakeClient(), Namespace: "kordex-system", ServiceAccount: "kordex-upgrade-runner", SSHUser: "kordex-maintenance",
+		SSHCredentialSecret: "kordex-ssh", KnownHostsConfigMap: "kordex-known-hosts",
+		AllowedExecutionEnvironments: []string{policy.ExecutionEnvironment},
+		AuthorizationKeys:            map[string]ed25519.PublicKey{protocol.KeyID(publicKey): publicKey}, RequireSignedAuthorization: true,
+	}
+	if err := executor.validateRequest(request); err != nil {
+		t.Fatalf("valid signed campaign request rejected: %v", err)
+	}
+	encoded, err := json.Marshal(eeRequestFile{OperationID: request.OperationID, ClusterID: request.ClusterID, ClusterUID: request.ClusterUID, Command: request.Command, Policy: request.Policy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var transported eeRequestFile
+	if err := json.Unmarshal(encoded, &transported); err != nil || transported.Command != command || transported.ClusterID != permit.ClusterID || transported.ClusterUID != permit.ClusterUID {
+		t.Fatal("original signed command and cluster identity were not preserved in the EE request")
+	}
+	job := executor.job(request, eeJobNameForRequest(request))
+	if job.Annotations[eeAuthorizationAnnotation] != command.Digest() {
+		t.Fatal("Ansible Job is not bound to the signed authorization digest")
+	}
+	for name, mutate := range map[string]func(*AnsibleJobRequest){
+		"cluster":   func(r *AnsibleJobRequest) { r.ClusterID = "44444444-4444-4444-8444-444444444444" },
+		"node":      func(r *AnsibleJobRequest) { r.NodeUID = "another-node" },
+		"operation": func(r *AnsibleJobRequest) { r.OperationID = "44444444-4444-4444-8444-444444444444" },
+		"plan":      func(r *AnsibleJobRequest) { r.PlanDigest = strings.Repeat("f", 64) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := request
+			mutate(&changed)
+			if err := executor.validateRequest(changed); err == nil {
+				t.Fatal("authorization reused for a different target or operation")
+			}
+		})
+	}
+	wrongCluster := permit
+	wrongCluster.ClusterID = "44444444-4444-4444-8444-444444444444"
+	wrongCommand, err := protocol.SignMaintenance(wrongCluster, privateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := request
+	changed.Command = wrongCommand
+	if err := executor.validateRequest(changed); err == nil {
+		t.Fatal("signed authorization for another cluster was accepted")
+	}
+}
+
+func TestExpiredAuthorizationAllowsObservationButCannotStartNewExecution(t *testing.T) {
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	policy := protocol.UpgradePolicy{
+		SchemaVersion: 2, ID: "debian13-dbus", OSFamily: "debian", OSID: "debian", OSMajor: "13", OSPointRelease: "13.8",
+		ArtifactMode: "OfflineArtifacts", ExecutionBackend: "ansible-ee", ActionMarkerVersion: 1,
+		PlaybookCatalogID: protocol.DebianRestrictedCatalogID, ExecutionEnvironment: "registry.example/kordex/ee@sha256:" + strings.Repeat("a", 64),
+		PlaybookDigest: strings.Repeat("b", 64), CollectionsDigest: strings.Repeat("c", 64),
+		Packages: []protocol.PackagePin{{Name: "dbus-session-bus-common", Version: "1.16.6-0+deb13u1", ArtifactSHA256: strings.Repeat("d", 64)}},
+		Channel:  "stable", Reboot: protocol.RebootNever, ExecutionTimeout: time.Minute, RebootTimeout: time.Minute, VerificationTimeout: time.Minute, MaxAttempts: 1,
+	}
+	planDigest, err := policy.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	permit := protocol.MaintenancePermit{
+		OrganizationID: "11111111-1111-4111-8111-111111111111", ClusterID: "22222222-2222-4222-8222-222222222222", ClusterUID: "cluster-uid",
+		FencingGeneration:  7,
+		MaintenanceRequest: protocol.MaintenanceRequest{OperationID: "2e15e264-6bc4-4574-8e13-11a135b90e58", NodeName: "worker-01", NodeUID: "00c85ae4-f827-42c8-b43b-b1b0085b1781", Policy: protocol.PolicyReference{Name: "debian13", UID: "policy-uid", Generation: 3}, Action: protocol.UpgradePackages, PlanDigest: planDigest},
+		CampaignID:         "33333333-3333-4333-8333-333333333333", CampaignStage: 1, CampaignPlanGeneration: 2, SnapshotDigest: strings.Repeat("e", 64), Attempt: 1,
+		IssuedAt: now, NotBefore: now, ExpiresAt: now.Add(time.Minute),
+	}
+	command, err := protocol.SignMaintenance(permit, privateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := AnsibleJobRequest{
+		OperationID: permit.OperationID, OwnerName: "op-" + permit.OperationID, OwnerUID: types.UID("owner-uid"),
+		ClusterID: permit.ClusterID, ClusterUID: permit.ClusterUID, NodeName: permit.NodeName, NodeUID: permit.NodeUID,
+		Address: "10.0.0.8", PlanDigest: planDigest, Phase: EEPhasePreflight, Policy: policy, Command: command,
+	}
+	client := newExecutionFakeClient()
+	executor := &AnsibleJobExecutor{
+		Client: client, Namespace: "kordex-system", ServiceAccount: "kordex-upgrade-runner", SSHUser: "kordex-maintenance",
+		SSHCredentialSecret: "kordex-ssh", KnownHostsConfigMap: "kordex-known-hosts", AllowedExecutionEnvironments: []string{policy.ExecutionEnvironment},
+		AuthorizationKeys: map[string]ed25519.PublicKey{protocol.KeyID(publicKey): publicKey}, RequireSignedAuthorization: true,
+		Now: func() time.Time { return now },
+	}
+	name, err := executor.Ensure(context.Background(), request)
+	if err != nil {
+		t.Fatalf("create the authorized suspended job: %v", err)
+	}
+	if err := executor.Start(context.Background(), request, name); err != nil {
+		t.Fatalf("start while signed authorization is current: %v", err)
+	}
+	now = permit.ExpiresAt.Add(time.Second)
+	if err := executor.Start(context.Background(), request, name); err != nil {
+		t.Fatalf("observe already-started execution after expiry: %v", err)
+	}
+	if _, err := executor.Observe(context.Background(), request, name); err != nil {
+		t.Fatalf("reconcile existing job after authorization expiry: %v", err)
+	}
+
+	newPermit := permit
+	newPermit.OperationID = "44444444-4444-4444-8444-444444444444"
+	newPermit.IssuedAt, newPermit.NotBefore, newPermit.ExpiresAt = now.Add(-2*time.Minute), now.Add(-2*time.Minute), now.Add(-time.Minute)
+	expiredCommand, err := protocol.SignMaintenance(newPermit, privateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiredRequest := request
+	expiredRequest.OperationID = newPermit.OperationID
+	expiredRequest.OwnerName = "op-" + newPermit.OperationID
+	expiredRequest.Command = expiredCommand
+	expiredClient := newExecutionFakeClient()
+	expiredExecutor := *executor
+	expiredExecutor.Client = expiredClient
+	if _, err := expiredExecutor.Ensure(context.Background(), expiredRequest); err == nil {
+		t.Fatal("expired authorization created a new execution Job")
+	}
+	if _, err := expiredClient.BatchV1().Jobs("kordex-system").Get(context.Background(), eeJobNameForRequest(expiredRequest), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expired authorization left a runnable Job: %v", err)
+	}
+}
 
 // newExecutionFakeClient models only the Job fields defaulted by the
 // kube-apiserver. TestEnvtestJobDefaultsAndGeneratedLabels verifies this test
@@ -201,6 +367,16 @@ func TestExecutorJobCannotScheduleOnMaintenanceTarget(t *testing.T) {
 	tampered.Spec.Template.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms[0].MatchFields[0].Values[0] = "some-other-node"
 	if err := executor.verifyEEJobIdentity(tampered, request); !errors.Is(err, ErrExecutionIdentity) {
 		t.Fatalf("tampered target exclusion was not rejected as an identity failure: %v", err)
+	}
+}
+
+func TestValidSSHUserRejectsRootAccount(t *testing.T) {
+	for _, user := range []string{"", "root", "ROOT", "Root", "kordex", "kordex-host"} {
+		got := validSSHUser(user)
+		want := user != "" && !strings.EqualFold(user, "root")
+		if got != want {
+			t.Errorf("validSSHUser(%q) = %t, want %t", user, got, want)
+		}
 	}
 }
 

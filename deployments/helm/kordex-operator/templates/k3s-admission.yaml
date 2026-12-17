@@ -45,7 +45,7 @@ webhooks:
     rules:
       - apiGroups: ["batch"]
         apiVersions: ["v1"]
-        operations: ["CREATE", "UPDATE"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
         resources: ["jobs"]
         scope: Namespaced
   - name: pods.k3s-admission.kordex.io
@@ -70,4 +70,26 @@ webhooks:
         operations: ["CREATE", "UPDATE"]
         resources: ["pods", "pods/ephemeralcontainers"]
         scope: Namespaced
+  - name: nodes.k3s-admission.kordex.io
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Fail
+    matchPolicy: Exact
+    timeoutSeconds: 5
+    clientConfig:
+      service:
+        namespace: {{ .Release.Namespace }}
+        name: {{ include "kordex-operator.name" . }}-admission
+        path: /validate-k3s-execution
+        port: 443
+      caBundle: {{ .Values.k3sAdmission.caBundle | b64enc | quote }}
+    matchConditions:
+      - name: pinned-suc-controller-only
+        expression: {{ printf "request.userInfo.username == \"system:serviceaccount:%s:system-upgrade\"" .Values.k3sAdmission.sucNamespace | quote }}
+    rules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["nodes", "nodes/status"]
+        scope: Cluster
 {{- end }}

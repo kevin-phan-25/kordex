@@ -15,7 +15,7 @@ const (
 	MaxWorkloadInventoryPVCs                = 512
 	MaxWorkloadInventoryNodePods            = 256
 	MaxWorkloadInventoryBlockers            = 128
-	MaxWorkloadInventoryResourceVersions    = 13
+	MaxWorkloadInventoryResourceVersions    = 14
 	MaxWorkloadInventoryStorageItems        = 256
 	MaxWorkloadInventoryPodObservations     = 2000
 	MaxWorkloadInventoryPodContainers       = 8192
@@ -59,21 +59,35 @@ type ClusterWorkloadInventory struct {
 // Kubernetes API. It intentionally excludes Secrets, env values, volume data,
 // and logs. It is inventory, never a substitute for local live safety checks.
 type PodObservation struct {
-	UID           string                 `json:"uid"`
-	Namespace     string                 `json:"namespace"`
-	Name          string                 `json:"name"`
-	OwnerKind     string                 `json:"ownerKind,omitempty"`
-	OwnerName     string                 `json:"ownerName,omitempty"`
-	NodeName      string                 `json:"nodeName,omitempty"`
-	Phase         string                 `json:"phase"`
-	Ready         bool                   `json:"ready"`
-	CreatedAt     *time.Time             `json:"createdAt,omitempty"`
-	DeletionAt    *time.Time             `json:"deletionAt,omitempty"`
-	QoSClass      string                 `json:"qosClass,omitempty"`
-	PriorityClass string                 `json:"priorityClass,omitempty"`
-	Conditions    []PodConditionEvidence `json:"conditions,omitempty"`
-	Containers    []PodContainerEvidence `json:"containers"`
-	Issues        []PodIssueEvidence     `json:"issues"`
+	UID                string                 `json:"uid"`
+	Namespace          string                 `json:"namespace"`
+	Name               string                 `json:"name"`
+	OwnerKind          string                 `json:"ownerKind,omitempty"`
+	OwnerName          string                 `json:"ownerName,omitempty"`
+	OwnerUID           string                 `json:"ownerUid,omitempty"`
+	OwnerChain         []PodOwnerReference    `json:"ownerChain,omitempty"`
+	OwnerWorkloadState string                 `json:"ownerWorkloadState,omitempty"`
+	NodeName           string                 `json:"nodeName,omitempty"`
+	Phase              string                 `json:"phase"`
+	Reason             string                 `json:"reason,omitempty"`
+	Ready              bool                   `json:"ready"`
+	CreatedAt          *time.Time             `json:"createdAt,omitempty"`
+	DeletionAt         *time.Time             `json:"deletionAt,omitempty"`
+	QoSClass           string                 `json:"qosClass,omitempty"`
+	PriorityClass      string                 `json:"priorityClass,omitempty"`
+	Conditions         []PodConditionEvidence `json:"conditions,omitempty"`
+	Containers         []PodContainerEvidence `json:"containers"`
+	Issues             []PodIssueEvidence     `json:"issues"`
+}
+
+// PodOwnerReference preserves the observed Kubernetes controller chain. The
+// final reference is the canonical workload identity when known; an
+// unresolved intermediate owner is retained rather than guessed.
+type PodOwnerReference struct {
+	APIVersion string `json:"apiVersion"`
+	Kind       string `json:"kind"`
+	Name       string `json:"name"`
+	UID        string `json:"uid"`
 }
 
 type PodConditionEvidence struct {
@@ -174,6 +188,7 @@ type WorkloadControllerEvidence struct {
 	Kind                     string   `json:"kind"` // Deployment | StatefulSet | DaemonSet
 	Namespace                string   `json:"namespace"`
 	Name                     string   `json:"name"`
+	UID                      string   `json:"uid,omitempty"`
 	Replicas                 int32    `json:"replicas"`
 	ReadyReplicas            int32    `json:"readyReplicas"`
 	AvailableReplicas        int32    `json:"availableReplicas"`
@@ -343,13 +358,19 @@ func (w ClusterWorkloadInventory) Validate(now time.Time) error {
 	metricBytes := 0
 	for _, pod := range w.PodObservations {
 		if !validEvidenceText(pod.UID, 128) || !validEvidenceText(pod.Namespace, 253) || !validEvidenceText(pod.Name, 253) ||
-			!validOptionalEvidenceText(pod.OwnerKind, 128) || !validOptionalEvidenceText(pod.OwnerName, 253) ||
+			!validOptionalEvidenceText(pod.OwnerKind, 128) || !validOptionalEvidenceText(pod.OwnerName, 253) || !validOptionalEvidenceText(pod.OwnerUID, 128) ||
+			!validOptionalEvidenceText(pod.Reason, 128) || !slices.Contains([]string{"", "Active", "Complete", "Failed", "Unknown"}, pod.OwnerWorkloadState) || len(pod.OwnerChain) > 4 ||
 			!validOptionalEvidenceText(pod.NodeName, 253) || !slices.Contains([]string{"", "Pending", "Running", "Succeeded", "Failed", "Unknown"}, pod.Phase) ||
 			!slices.Contains([]string{"", "Guaranteed", "Burstable", "BestEffort"}, pod.QoSClass) ||
 			len(pod.Containers) > MaxPodContainerEvidence || len(pod.Issues) > MaxPodIssueEvidence || len(pod.Conditions) > 32 {
 			return fmt.Errorf("invalid pod observation")
 		}
 		containerCount += len(pod.Containers)
+		for _, owner := range pod.OwnerChain {
+			if !validEvidenceText(owner.APIVersion, 128) || !validEvidenceText(owner.Kind, 128) || !validEvidenceText(owner.Name, 253) || !validEvidenceText(owner.UID, 128) {
+				return fmt.Errorf("invalid pod owner reference evidence")
+			}
+		}
 		for _, container := range pod.Containers {
 			if !validEvidenceText(container.Name, 253) || !slices.Contains([]string{"init", "container", "ephemeral"}, container.Kind) ||
 				!validOptionalEvidenceText(container.Image, 1024) || !validOptionalEvidenceText(container.ImageID, 2048) ||
@@ -405,7 +426,7 @@ func (w ClusterWorkloadInventory) Validate(now time.Time) error {
 	}
 	snapshotVersion := ""
 	for resource, version := range w.ResourceVersions {
-		if !slices.Contains([]string{"nodes", "pods", "deployments", "replicaSets", "statefulSets", "daemonSets", "podDisruptionBudgets", "persistentVolumes", "persistentVolumeClaims", "rookCephClusters", "longhornVolumes", "longhornNodes", "events"}, resource) || version == "0" || !validEvidenceText(version, 128) {
+		if !slices.Contains([]string{"nodes", "pods", "deployments", "replicaSets", "jobs", "statefulSets", "daemonSets", "podDisruptionBudgets", "persistentVolumes", "persistentVolumeClaims", "rookCephClusters", "longhornVolumes", "longhornNodes", "events"}, resource) || version == "0" || !validEvidenceText(version, 128) {
 			return fmt.Errorf("invalid workload inventory resource version")
 		}
 		if snapshotVersion == "" {

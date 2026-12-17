@@ -2,9 +2,44 @@
 
 The EE contains two fixed host-upgrade catalogs: Debian/Ubuntu (`kordex.os-upgrade.debian.v2`) and RPM-family DNF (`kordex.os-upgrade.rhel.v1`). The DNF catalog accepts the listed RHEL-compatible distributions and Amazon Linux 2023; Amazon Linux 2 and AL2027 Preview are rejected. Amazon Linux 2023 uses the provider-neutral SSH/DNF path and needs no AWS API access. This support is not production-qualified until its own disposable EKS/VM recovery drills pass. Every accepted host policy must use `actionMarkerVersion: 1`; markerless legacy plans and EE builds are rejected. Policy schema v1 uses the host's configured package repositories. Schema v2 selects `artifactMode: OfflineArtifacts`, requires a SHA-256 for every `.deb`/`.rpm`, verifies the root-owned file at `/var/cache/kordex/artifacts/<sha256>.deb` or `.rpm` during preflight, verifies embedded package identity/version, and invokes the package manager with repository/download access disabled. Package dependencies must also be listed and staged; the operation fails before cordon if an artifact is absent or mismatched. Stage artifacts on each worker before creating the operation. The root-owned host journal binds apply/reboot intent and verified outcomes to the operation, plan, node, machine, and boot identities. It is an execution artifact, not a general Ansible interface: the operator passes a bounded JSON plan, target IP, machine/node identity, and a signed plan digest. The image contains both fixed playbooks and one entrypoint; callers cannot provide playbook text, inventory, tags, or command arguments.
 
+## Restricted Debian host profile (development candidate)
+
+The separate `kordex.os-upgrade.debian.restricted.v1` catalog accepts only
+offline Debian 13 `UpgradePackages` plans with `Reboot: Never`. It runs a
+dedicated playbook with no Ansible `become`; one task invokes
+`sudo -n /usr/local/libexec/kordex-host-executor` with no arguments and sends
+the original Hub-signed command and policy over standard input. The helper
+checks the signed campaign, exact operation/cluster/node/policy/plan/fencing
+identity, root-provisioned exact package-version-artifact pins, package
+metadata, and SHA-256 before calling fixed `dpkg` commands. It stores a durable
+replay journal and serializes host operations. Its read-only `inspect` phase
+can verify an interrupted package result and finalize a verified action marker
+without retrying installation.
+
+This profile is not enabled by default and has not completed independent
+review, supported host installation/configuration, end-to-end KORDEX campaign,
+or VM recovery qualification. Keep `KORDEX_ENABLE_HOST_UPGRADES=false`. The
+sudo rule narrows the allowed command but does not make a package safe: Debian
+maintainer scripts execute as root. An administrator must approve and stage
+packages only after validating signed Debian repository metadata; update the
+root-owned exact package/version/digest allowlist explicitly. Existing broader
+Debian and RHEL catalogs still use their documented Ansible privilege model
+and do not inherit this restricted profile's guarantees.
+
 ## Build an EE image
 
-The candidate runtime uses `docker.io/library/python@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89` as its immutable base, then installs only the locked `ansible-core`, PyYAML and their Python dependencies. Pip is restricted to hash-locked wheels with `--only-binary=:all:`; release builds cannot fall back to source distributions. The OpenSSH client and security-relevant Alpine package updates are installed from per-architecture SHA-256 locks; build-time APK index refreshes are not used. The final image contains fixed `/etc/passwd` and `/etc/group` entries for `kordex` UID/GID 1000 and runs as UID/GID 1000:1000. Its sanitized Ansible environment sets `LANG` and `LC_ALL` to the image-verified `C.UTF-8`. The operator Job supplies writable `HOME`, `ANSIBLE_HOME`, and `ANSIBLE_LOCAL_TEMP` paths on its bounded work volume, and retains read-only root and restricted egress controls. `python3 scripts/test_ansible_ee_runtime_container.py --image <built-image>` exercises the image with Podman `--passwd=false`, read-only root, and an isolated key-authenticated SSH fixture. This candidate still requires independent review, hosted AMD64/ARM64 build verification, and build-authority approval before release use.
+The reviewed multi-architecture build contract uses `docker.io/library/python@sha256:f7fe79c2ed17558835aaeeaa1a5236a14834ce5341bd1ef89d93646b9feaa7b3`, resolving to the official Python 3.14.11 Alpine 3.25 image index for `linux/amd64` and `linux/arm64`. Set `KORDEX_ANSIBLE_EE_BASE` to this digest only after owner approval; hosted runtime-image evaluation requires this exact pin. The candidate installs hash-locked `ansible-core`, PyYAML and dependencies. Trivy reports setuptools 70.3.0 because pip's `vendor.txt` names its reduced bundled `pkg_resources` component; the image does not contain the affected `setuptools/package_index.py` implementation. A narrowly scoped OpenVEX statement covers only that exact metadata-derived PURL and CVE. The HIGH/CRITICAL scanner remains enabled for other packages and vulnerabilities. Pip is restricted to hash-locked wheels with `--only-binary=:all:`; release builds cannot fall back to source distributions. The OpenSSH client and security-relevant Alpine 3.25 package updates are installed from per-architecture SHA-256 locks, without build-time APK index refreshes, and the package lock verifies exact installed versions per architecture. The final image contains fixed `/etc/passwd` and `/etc/group` entries for `kordex` UID/GID 1000 and runs as UID/GID 1000:1000. Its sanitized Ansible environment sets `LANG` and `LC_ALL` to the image-verified `C.UTF-8`. The operator Job supplies writable `HOME`, `ANSIBLE_HOME`, and `ANSIBLE_LOCAL_TEMP` paths on its bounded work volume, and retains read-only root and restricted egress controls. The runtime test uses a disposable Debian 13 SSH fixture and a locally verified package pair:
+
+```sh
+python3 scripts/test_ansible_ee_runtime_container.py \
+  --image <built-image> --arch amd64 \
+  --baseline-package <baseline.deb> --target-package <target.deb> \
+  --package-name dbus-session-bus-common \
+  --baseline-version 1.16.2-2 --target-version 1.16.6-0+deb13u1 \
+  --target-sha256 <verified-target-sha256>
+```
+
+This checks non-root SSH, host-key pinning, EE catalog validation, Podman `--passwd=false`, read-only root and restricted preflight. The disposable container stops at its systemd/cgroup readiness gate; it does not install the package and is not a host upgrade, signed KORDEX campaign, or VM recovery qualification. The candidate still requires independent review, hosted AMD64/ARM64 build verification, Trivy/SBOM/VEX gates, and build-authority approval before release use.
 
 The build verifies and embeds the base image reference, Ansible runtime version, Python requirements lock, playbook digests, and collections-lock digest in image metadata and the fixed catalog. At runtime, the entrypoint rechecks the catalog files and installed Ansible version. Do not use a mutable base tag or treat a local image scan as release provenance.
 

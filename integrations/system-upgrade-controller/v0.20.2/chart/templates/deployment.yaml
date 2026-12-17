@@ -1,0 +1,74 @@
+{{- if .Values.enabled }}
+{{- if ne .Release.Namespace "system-upgrade" }}
+{{- fail "the Kordex SUC adapter must be installed in the dedicated system-upgrade namespace" }}
+{{- end }}
+{{- if not (regexMatch "^sha256:[a-f0-9]{64}$" .Values.image.digest) }}
+{{- fail "enabled SUC requires an immutable image.digest (sha256:<64 lowercase hex>)" }}
+{{- end }}
+{{- if ne (int .Values.replicaCount) 1 }}
+{{- fail "the supported SUC profile requires exactly one replica with leader election disabled" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: system-upgrade-controller
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: system-upgrade-controller
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: system-upgrade-controller
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: system-upgrade-controller
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        upgrade.cattle.io/controller: system-upgrade-controller
+    spec:
+      serviceAccountName: system-upgrade
+      automountServiceAccountToken: true
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: system-upgrade-controller
+          image: {{ printf "%s@%s" .Values.image.repository .Values.image.digest | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --name={{ .Values.controller.name }}
+            - --namespace={{ .Release.Namespace }}
+            - --threads={{ .Values.controller.threads }}
+          env:
+            - name: SYSTEM_UPGRADE_CONTROLLER_LEADER_ELECT
+              value: "false"
+            - name: SYSTEM_UPGRADE_JOB_BACKOFF_LIMIT
+              value: "0"
+            - name: SYSTEM_UPGRADE_JOB_PRIVILEGED
+              value: "true"
+            - name: SYSTEM_UPGRADE_JOB_IMAGE_PULL_POLICY
+              value: IfNotPresent
+            - name: ALLOW_USER_DEFINED_SECURITY_CONTEXT
+              value: "false"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+{{- end }}

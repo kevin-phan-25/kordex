@@ -159,8 +159,9 @@ func run(logger *slog.Logger) error {
 	if webhookEnabled {
 		boundary := &k3sadmission.K3sBoundary{Reader: mgr.GetAPIReader(), Kube: kube, Dynamic: dynamicClient, Keys: keys,
 			ClusterID: cluster, OperationNamespace: namespace, SUCNamespace: os.Getenv("KORDEX_SUC_NAMESPACE"),
-			OperatorServiceAccount: operatorServiceAccount,
-			JobControllerPrincipal: envOrDefault("KORDEX_SUC_JOB_CONTROLLER_PRINCIPAL", k3sadmission.K3sJobControllerUser)}
+			OperatorServiceAccount:              operatorServiceAccount,
+			JobControllerPrincipal:              envOrDefault("KORDEX_SUC_JOB_CONTROLLER_PRINCIPAL", k3sadmission.K3sJobControllerUser),
+			TTLAfterFinishedControllerPrincipal: envOrDefault("KORDEX_SUC_TTL_AFTER_FINISHED_CONTROLLER_PRINCIPAL", k3sadmission.K3sTTLAfterFinishedControllerUser)}
 		mgr.GetWebhookServer().Register("/validate-k3s-execution", &controlleradmission.Webhook{Handler: boundary})
 	}
 	leaseBoundary := &k3sadmission.RegistrationLeaseBoundary{Reader: mgr.GetAPIReader(), Keys: keys, ManagedClusterID: cluster, RegistrationID: registrationID, Namespace: namespace,
@@ -168,7 +169,7 @@ func run(logger *slog.Logger) error {
 	mgr.GetWebhookServer().Register(k3sadmission.RegistrationLeaseWebhookPath, &controlleradmission.Webhook{Handler: leaseBoundary})
 	leaseProtection := &k3sadmission.RegistrationLeaseProtection{Kube: kube, Namespace: namespace, ServiceName: admissionServiceName,
 		CAFile: certDir + "/ca.crt", CertFile: certDir + "/tls.crt"}
-	upgrader, err := configuredUpgradeExecutor(kube, namespace)
+	upgrader, err := configuredUpgradeExecutor(kube, namespace, keys)
 	if err != nil {
 		return err
 	}
@@ -346,7 +347,7 @@ func configuredGKENodePoolExecutor() (*gke.Client, error) {
 	}
 }
 
-func configuredUpgradeExecutor(kube kubernetes.Interface, namespace string) (*execution.AnsibleJobExecutor, error) {
+func configuredUpgradeExecutor(kube kubernetes.Interface, namespace string, keys map[string]ed25519.PublicKey) (*execution.AnsibleJobExecutor, error) {
 	switch os.Getenv("KORDEX_ENABLE_HOST_UPGRADES") {
 	case "", "false":
 		return nil, nil
@@ -368,6 +369,8 @@ func configuredUpgradeExecutor(kube kubernetes.Interface, namespace string) (*ex
 		KnownHostsConfigMap:          os.Getenv("KORDEX_UPGRADE_KNOWN_HOSTS"),
 		AllowedExecutionEnvironments: configuredCSV(os.Getenv("KORDEX_UPGRADE_EE_ALLOWLIST")),
 		ImagePullSecrets:             configuredCSV(os.Getenv("KORDEX_UPGRADE_IMAGE_PULL_SECRETS")),
+		AuthorizationKeys:            keys,
+		RequireSignedAuthorization:   true,
 		DiagnosticOutput:             diagnosticOutput == "true",
 	}
 	if err := executor.Validate(); err != nil {

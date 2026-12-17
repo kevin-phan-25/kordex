@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -42,6 +43,30 @@ func TestInventoryIncludesRecoverySignals(t *testing.T) {
 	node := report.Nodes[0]
 	if node.OSID != "ubuntu" || node.OSVersion != "24.04.5" || node.OperatingSystem != "linux" || node.ProviderID != "gce://project/zone/node1" || node.InternalIP != "10.0.0.1" || node.ExternalIP != "34.1.2.3" || node.CreatedAt.IsZero() || node.Capacity["pods"] != "110" || node.Allocatable["cpu"] != "3900m" || len(node.Taints) != 1 || len(node.Conditions) != 1 || node.Lifecycle.Kubernetes.NodePool != "ubuntu-pool" {
 		t.Fatalf("detailed node inventory incomplete: %+v", node)
+	}
+}
+
+func TestCollectorPreservesLargeCompleteNodeLabelSet(t *testing.T) {
+	labels := make(map[string]string, 414)
+	for i := 0; i < 414; i++ {
+		labels[fmt.Sprintf("node.labels.example.com/key-%03d", i)] = strings.Repeat("v", 15)
+	}
+	kube := fake.NewClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}},
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker-1", UID: "worker-uid", Labels: labels}},
+	)
+	addNodeResourceVersionReactor(t, kube, "100")
+	report, err := (Collector{Client: kube}).Collect(context.Background())
+	if err != nil {
+		t.Fatalf("collector rejected complete node labels: %v", err)
+	}
+	if len(report.Nodes) != 1 || len(report.Nodes[0].Labels) != len(labels) {
+		t.Fatalf("collector did not preserve the complete label set: got %d want %d", len(report.Nodes[0].Labels), len(labels))
+	}
+	for key, value := range labels {
+		if report.Nodes[0].Labels[key] != value {
+			t.Fatalf("collector changed label %q", key)
+		}
 	}
 }
 
@@ -254,12 +279,28 @@ func TestInventoryRelaysFreshOperatorCapabilities(t *testing.T) {
 	kube := fake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}}, lease)
 	addNodeResourceVersionReactor(t, kube, "100")
 	policies := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{MaintenancePoliciesGVR: "MaintenancePolicyList"})
-	report, err := (Collector{Client: kube, OperatorLease: kube.CoordinationV1().Leases("kordex-system"), PolicyReader: policies.Resource(MaintenancePoliciesGVR).Namespace("kordex-system")}).Collect(context.Background())
+	maintenanceDisabled := false
+	report, err := (Collector{Client: kube, OperatorLease: kube.CoordinationV1().Leases("kordex-system"), PolicyReader: policies.Resource(MaintenancePoliciesGVR).Namespace("kordex-system"), MaintenanceDeliveryEnabled: &maintenanceDisabled}).Collect(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if report.PolicyCatalog == nil || report.PolicyCatalog.Capabilities == nil || !report.PolicyCatalog.Capabilities.NodeMaintenance || !report.PolicyCatalog.Capabilities.HostUpgrades || report.PolicyCatalog.Capabilities.GKENodePoolUpgrade || !report.PolicyCatalog.Capabilities.K3sUpgrade {
+	if report.PolicyCatalog == nil || report.PolicyCatalog.ObservedAt.IsZero() || report.PolicyCatalog.Items == nil || len(report.PolicyCatalog.Items) != 0 || report.PolicyCatalog.MaintenanceDeliveryEnabled == nil || *report.PolicyCatalog.MaintenanceDeliveryEnabled || report.PolicyCatalog.Capabilities == nil || !report.PolicyCatalog.Capabilities.NodeMaintenance || !report.PolicyCatalog.Capabilities.HostUpgrades || report.PolicyCatalog.Capabilities.GKENodePoolUpgrade || !report.PolicyCatalog.Capabilities.K3sUpgrade {
 		t.Fatalf("fresh operator capabilities were not relayed: %+v", report.PolicyCatalog)
+	}
+}
+
+func TestPolicyCatalogReportsEnabledMaintenanceDelivery(t *testing.T) {
+	maintenanceEnabled := true
+	policies := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{MaintenancePoliciesGVR: "MaintenancePolicyList"})
+	catalog, err := (Collector{
+		PolicyReader:               policies.Resource(MaintenancePoliciesGVR).Namespace("kordex-system"),
+		MaintenanceDeliveryEnabled: &maintenanceEnabled,
+	}).collectPolicyCatalog(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if catalog.MaintenanceDeliveryEnabled == nil || !*catalog.MaintenanceDeliveryEnabled {
+		t.Fatalf("enabled maintenance delivery was not reported: %+v", catalog)
 	}
 }
 

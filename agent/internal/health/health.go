@@ -2,6 +2,7 @@ package health
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"sync"
 	"time"
@@ -90,6 +91,34 @@ func (s *State) RecordCycle(err error) {
 	s.lastFailedSync = &now
 	s.consecutiveFailures++
 	s.lastFailureCode = "CycleFailed"
+	var failure interface{ FailureCode() string }
+	if errors.As(err, &failure) && knownFailureCode(failure.FailureCode()) {
+		s.lastFailureCode = failure.FailureCode()
+	}
+}
+
+func knownFailureCode(value string) bool {
+	switch value {
+	case "agent_state_load", "cluster_identity_read", "local_identity_validation",
+		"identity_state_write", "hub_identity_read", "registration_recovery",
+		"initial_enrollment", "identity_contract_validation", "identity_renewal",
+		"maintenance_sync", "inventory_collection", "inventory_checkpoint_write",
+		"inventory_report_upload", "inventory_report_invalid", "inventory_report_stale",
+		"inventory_report_too_large", "inventory_report_unauthorized", "inventory_report_rate_limited",
+		"inventory_report_server_error", "inventory_report_rejected",
+		"inventory_report_invalid_report_header", "inventory_report_invalid_policy_catalog",
+		"inventory_report_invalid_cluster_capabilities", "inventory_report_invalid_workload_inventory",
+		"inventory_report_invalid_workload_inventory_events", "inventory_report_invalid_workload_inventory_pods",
+		"inventory_report_invalid_workload_inventory_metrics", "inventory_report_invalid_workload_inventory_resource_versions",
+		"inventory_report_invalid_workload_inventory_storage", "inventory_report_invalid_workload_inventory_node_safety",
+		"inventory_report_invalid_workload_inventory_header", "inventory_report_invalid_workload_inventory_other",
+		"inventory_report_invalid_node_labels", "inventory_report_invalid_node_details",
+		"inventory_report_invalid_node_lifecycle", "inventory_report_invalid_node_identity",
+		"inventory_report_invalid_node_metadata", "inventory_report_invalid_node_metric_usage":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *State) SnapshotAt(now time.Time) Snapshot {

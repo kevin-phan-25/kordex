@@ -18,9 +18,16 @@ import yaml
 
 CATALOG_PATH = Path("/usr/share/kordex/catalog.json")
 PLAYBOOK_PATH = Path("/usr/share/kordex/upgrade-debian.yml")
+RESTRICTED_DEBIAN_PLAYBOOK_PATH = Path("/usr/share/kordex/upgrade-debian-restricted.yml")
 RHEL_PLAYBOOK_PATH = Path("/usr/share/kordex/upgrade-rhel.yml")
 PLAYBOOK_PATHS = {
     "kordex.os-upgrade.debian.v2": "debian",
+    "kordex.os-upgrade.debian.restricted.v1": "debian",
+    "kordex.os-upgrade.rhel.v1": "rhel",
+}
+PLAYBOOK_FILE_KEYS = {
+    "kordex.os-upgrade.debian.v2": "debian",
+    "kordex.os-upgrade.debian.restricted.v1": "debian-restricted",
     "kordex.os-upgrade.rhel.v1": "rhel",
 }
 SUPPORTED_OS_RELEASES = {
@@ -73,6 +80,12 @@ JWT_VALUE = re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-
 def fail(message: str) -> None:
     print("KORDEX_EE_ERROR=" + message, flush=True)
     raise SystemExit(1)
+
+
+def validate_ssh_user(value: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", value) or value.casefold() == "root":
+        fail("SSHUserUnavailable")
+    return value
 
 
 def redacted_ansible_failure_output(output: str) -> str:
@@ -343,6 +356,18 @@ def read_request(path: Path) -> dict:
     expected_family = catalog_spec
     if policy.get("osFamily") != expected_family:
         fail("CatalogMismatch")
+    if catalog_id == "kordex.os-upgrade.debian.restricted.v1" and (
+            policy.get("schemaVersion") != 2 or policy.get("osId") != "debian"
+            or policy.get("osMajor") != "13" or policy.get("reboot") != "Never"
+            or request["phase"] == "reboot"):
+        fail("RestrictedDebianProfileMismatch")
+    if catalog_id == "kordex.os-upgrade.debian.restricted.v1":
+        command = request.get("command")
+        if (not isinstance(command, dict) or not isinstance(command.get("authorization"), str)
+                or not 1 <= len(command["authorization"]) <= 8192
+                or not isinstance(command.get("signature"), str)
+                or not re.fullmatch(r"[A-Za-z0-9+/=]{80,100}", command["signature"])):
+            fail("SignedCommandRequired")
     identity = (policy.get("osId"), policy.get("osMajor"), policy.get("osMinor", ""))
     if any(not isinstance(value, str) for value in identity) or not supported_os_release(identity, expected_family):
         fail("UnsupportedOSIdentity")
@@ -432,10 +457,21 @@ def validate_catalog(policy: dict) -> Path:
     expected_family = PLAYBOOK_PATHS.get(policy.get("playbookCatalogId"))
     if expected_family is None or expected_family != policy.get("osFamily"):
         fail("CatalogPolicyMismatch")
+    if policy.get("playbookCatalogId") == "kordex.os-upgrade.debian.restricted.v1" and (
+            policy.get("schemaVersion") != 2 or policy.get("osId") != "debian"
+            or policy.get("osMajor") != "13" or policy.get("reboot") != "Never"):
+        fail("RestrictedDebianProfileMismatch")
     identity = (policy.get("osId"), policy.get("osMajor"), policy.get("osMinor", ""))
     if any(not isinstance(value, str) for value in identity) or not supported_os_release(identity, expected_family):
         fail("UnsupportedOSIdentity")
-    playbook_path = PLAYBOOK_PATH if expected_family == "debian" else RHEL_PLAYBOOK_PATH
+    playbook_key = PLAYBOOK_FILE_KEYS.get(policy.get("playbookCatalogId"))
+    if playbook_key is None:
+        fail("CatalogMismatch")
+    playbook_path = {
+        "debian": PLAYBOOK_PATH,
+        "debian-restricted": RESTRICTED_DEBIAN_PLAYBOOK_PATH,
+        "rhel": RHEL_PLAYBOOK_PATH,
+    }[playbook_key]
     playbook_digest = hashlib.sha256(playbook_path.read_bytes()).hexdigest()
     collections_digest = hashlib.sha256(COLLECTIONS_LOCK_PATH.read_bytes()).hexdigest()
     base_image = catalog.get("baseImage")
@@ -473,8 +509,7 @@ def run(request_path: Path, result_path: Path) -> None:
     policy = request["policy"]
     playbook_path = validate_catalog(policy)
     ssh_user = os.environ.get("KORDEX_ANSIBLE_USER", "")
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", ssh_user):
-        fail("SSHUserUnavailable")
+    ssh_user = validate_ssh_user(ssh_user)
     if not KEY_SOURCE.is_file() or not KNOWN_HOSTS.is_file() or KNOWN_HOSTS.stat().st_size == 0:
         fail("SSHTrustMaterialUnavailable")
 

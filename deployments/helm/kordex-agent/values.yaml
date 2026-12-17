@@ -47,6 +47,8 @@ resources:
     memory: 256Mi
 
 # Opt-in only after operator CRDs/trust are installed in the same namespace.
+# Enables signed command delivery and scoped NodeMaintenance writes. The Agent
+# retains read-only policy/capability visibility when this remains false.
 maintenance:
   enabled: false
 

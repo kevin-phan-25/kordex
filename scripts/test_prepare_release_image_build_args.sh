@@ -51,6 +51,7 @@ GITHUB_OUTPUT="$TMP/ee" KORDEX_ANSIBLE_EE_BASE="$BASE" bash "$SCRIPT" ansible-ee
 grep -Fxq "KORDEX_EE_BASE=$BASE" "$TMP/ee"
 grep -Fxq "KORDEX_ACTION_MARKER_VERSION=1" "$TMP/ee"
 grep -Fxq "KORDEX_DEBIAN_PLAYBOOK_SHA256=$(sha256sum "$ROOT/integrations/ansible-ee/upgrade-debian.yml" | awk '{print $1}')" "$TMP/ee"
+grep -Fxq "KORDEX_DEBIAN_RESTRICTED_PLAYBOOK_SHA256=$(sha256sum "$ROOT/integrations/ansible-ee/upgrade-debian-restricted.yml" | awk '{print $1}')" "$TMP/ee"
 grep -Fxq "KORDEX_RHEL_PLAYBOOK_SHA256=$(sha256sum "$ROOT/integrations/ansible-ee/upgrade-rhel.yml" | awk '{print $1}')" "$TMP/ee"
 grep -Fxq "KORDEX_REQUIREMENTS_SHA256=$(sha256sum "$ROOT/integrations/ansible-ee/requirements.lock" | awk '{print $1}')" "$TMP/ee"
 

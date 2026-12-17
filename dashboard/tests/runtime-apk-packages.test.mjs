@@ -11,16 +11,12 @@ const packageNames = ["busybox", "busybox-binsh", "ssl_client", "libcrypto3", "l
 
 test("runtime APK lock pins the fixed package set for both release architectures", () => {
   assert.equal(lock.schemaVersion, 1);
-  assert.equal(lock.repository, "https://dl-cdn.alpinelinux.org/alpine/v3.24/main");
+  assert.equal(lock.repository, "https://dl-cdn.alpinelinux.org/alpine/v3.25/main");
   for (const architecture of ["x64", "arm64"]) {
     assert.deepEqual(lock.architectures[architecture].map((pkg) => pkg.name), packageNames);
-    assert.deepEqual(lock.architectures[architecture].map((pkg) => pkg.version), [
-      "1.37.0-r32",
-      "1.37.0-r32",
-      "1.37.0-r32",
-      "3.5.10-r0",
-      "3.5.10-r0",
-    ]);
+    assert.deepEqual(lock.architectures[architecture].map((pkg) => pkg.version), architecture === "x64"
+      ? ["1.38.0-r10", "1.38.0-r10", "1.38.0-r10", "3.5.10-r0", "3.5.10-r0"]
+      : ["1.38.0-r9", "1.38.0-r9", "1.38.0-r9", "3.5.10-r0", "3.5.10-r0"]);
     for (const pkg of lock.architectures[architecture]) assert.match(pkg.sha256, /^[a-f0-9]{64}$/);
   }
 });
@@ -31,7 +27,7 @@ test("fetches only the selected architecture and verifies bytes before writing",
   const testLock = {
     schemaVersion: 1,
     repository: lock.repository,
-    architectures: { x64: [{ name: "busybox", version: "1.37.0-r32", sha256: digest }] },
+    architectures: { x64: [{ name: "busybox", version: "1.38.0-r10", sha256: digest }] },
   };
   const directory = await mkdtemp(path.join(os.tmpdir(), "kordex-apk-test-"));
   try {
@@ -40,8 +36,9 @@ test("fetches only the selected architecture and verifies bytes before writing",
       requestedUrl = url;
       return new Response(bytes);
     });
-    assert.equal(requestedUrl, `${lock.repository}/x86_64/busybox-1.37.0-r32.apk`);
-    assert.deepEqual(await readFile(path.join(directory, "busybox-1.37.0-r32.apk")), bytes);
+    assert.equal(requestedUrl, `${lock.repository}/x86_64/busybox-1.38.0-r10.apk`);
+    assert.deepEqual(await readFile(path.join(directory, "busybox-1.38.0-r10.apk")), bytes);
+    assert.equal(await readFile(path.join(directory, "installed-package-lock.tsv"), "utf8"), "busybox 1.38.0-r10\n");
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -53,13 +50,13 @@ test("rejects package content that does not match the lock hash", async () => {
     const testLock = {
       schemaVersion: 1,
       repository: lock.repository,
-      architectures: { arm64: [{ name: "busybox", version: "1.37.0-r32", sha256: "0".repeat(64) }] },
+      architectures: { arm64: [{ name: "busybox", version: "1.38.0-r9", sha256: "0".repeat(64) }] },
     };
     await assert.rejects(
       fetchRuntimeApks(testLock, "arm64", directory, async () => new Response("tampered")),
       /SHA-256 mismatch/,
     );
-    await assert.rejects(readFile(path.join(directory, "busybox-1.37.0-r32.apk")), { code: "ENOENT" });
+    await assert.rejects(readFile(path.join(directory, "busybox-1.38.0-r9.apk")), { code: "ENOENT" });
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

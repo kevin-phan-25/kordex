@@ -24,6 +24,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import resource
 import shutil
 import stat
@@ -310,7 +311,13 @@ def check_preflight_section(
     return findings
 
 
-def check_cluster_readonly(namespace: str, offline: bool) -> List[DoctorFinding]:
+def check_cluster_readonly(
+    namespace: str,
+    offline: bool,
+    kubeconfig: Optional[Path],
+    context: Optional[str],
+    expected_cluster_uid: Optional[str],
+) -> List[DoctorFinding]:
     findings: List[DoctorFinding] = []
     if offline:
         findings.append(
@@ -320,6 +327,24 @@ def check_cluster_readonly(namespace: str, offline: bool) -> List[DoctorFinding]
                 "INCOMPLETE",
                 "--cluster was requested with --offline; live Kubernetes API inspection could not run",
                 remediation="Omit --offline to run read-only live cluster inspection",
+            )
+        )
+        return findings
+    if (
+        kubeconfig is None
+        or not kubeconfig.is_absolute()
+        or not kubeconfig.is_file()
+        or not os.access(kubeconfig, os.R_OK)
+        or not context
+        or not expected_cluster_uid
+    ):
+        findings.append(
+            DoctorFinding(
+                "cluster.target",
+                "cluster",
+                "INCOMPLETE",
+                "An explicit readable absolute kubeconfig, context, and expected Kubernetes cluster UID are required",
+                remediation="Pass --kubeconfig, --context, and --expected-cluster-uid for the intended cluster",
             )
         )
         return findings
@@ -335,8 +360,42 @@ def check_cluster_readonly(namespace: str, offline: bool) -> List[DoctorFinding]
         )
         return findings
 
+    target = ["kubectl", "--kubeconfig", str(kubeconfig), "--context", context]
+    identity = subprocess.run(
+        target + ["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if identity.returncode != 0:
+        findings.append(
+            DoctorFinding(
+                "cluster.identity",
+                "cluster",
+                "ERROR",
+                "Could not verify the selected Kubernetes cluster identity",
+                detail=_redact(identity.stderr.strip()),
+                remediation="Verify the explicit kubeconfig and context and retry before using cluster-specific instructions",
+            )
+        )
+        return findings
+    actual_cluster_uid = identity.stdout.strip()
+    if actual_cluster_uid != expected_cluster_uid:
+        findings.append(
+            DoctorFinding(
+                "cluster.identity",
+                "cluster",
+                "ERROR",
+                "Selected Kubernetes cluster UID does not match the expected target",
+                detail=f"Expected {expected_cluster_uid}; actual {actual_cluster_uid or '<empty>'}",
+                remediation="Select the kubeconfig/context belonging to the intended cluster; no namespace inspection was run",
+            )
+        )
+        return findings
+
     proc = subprocess.run(
-        ["kubectl", "get", "pods,leases,networkpolicies", "-n", namespace, "-o", "name"],
+        target + ["get", "pods,leases,networkpolicies", "-n", namespace, "-o", "name"],
         capture_output=True,
         text=True,
         timeout=10,
@@ -363,6 +422,7 @@ def check_cluster_readonly(namespace: str, offline: bool) -> List[DoctorFinding]
                 f"Read-only metadata check succeeded in namespace {namespace} ({len(names)} resources observed; zero Secret values read)",
             )
         )
+        findings.extend(check_cluster_metrics_coverage(target))
     return findings
 
 
@@ -459,6 +519,124 @@ def check_agent_identity_state(state_path: Path, now: Optional[datetime.datetime
         findings.append(DoctorFinding("agent.identity.expiry", "cluster", "PASS", "Agent management identity is valid and outside its renewal window", detail=f"expiresAt={expires.isoformat()}; remainingSeconds={remaining}; renewalWindowSeconds={window_seconds}"))
     return findings
 
+def check_cluster_metrics_coverage(target: Sequence[str]) -> List[DoctorFinding]:
+    """Report resource-metrics coverage without treating it as cluster connectivity."""
+    try:
+        nodes_proc = subprocess.run(
+            list(target) + ["get", "nodes", "-o", "json"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return [
+            DoctorFinding(
+                "cluster.metrics.nodes",
+                "cluster",
+                "INCOMPLETE",
+                "Timed out while enumerating nodes for resource-metrics coverage",
+                remediation="Verify Kubernetes API responsiveness and the explicitly selected read-only context",
+            )
+        ]
+    except OSError:
+        return [
+            DoctorFinding(
+                "cluster.metrics.nodes",
+                "cluster",
+                "INCOMPLETE",
+                "Could not start kubectl node enumeration for resource-metrics coverage",
+                remediation="Verify kubectl installation and the explicitly selected read-only context",
+            )
+        ]
+    if nodes_proc.returncode != 0:
+        return [
+            DoctorFinding(
+                "cluster.metrics.nodes",
+                "cluster",
+                "INCOMPLETE",
+                "Could not enumerate nodes to assess resource-metrics coverage",
+                detail=_redact(nodes_proc.stderr.strip())[:400],
+                remediation="Verify read-only node-list permission for the explicitly selected cluster",
+            )
+        ]
+    try:
+        node_items = json.loads(nodes_proc.stdout).get("items", [])
+        node_names = {
+            item.get("metadata", {}).get("name")
+            for item in node_items
+            if isinstance(item, dict) and isinstance(item.get("metadata", {}).get("name"), str)
+        }
+    except (json.JSONDecodeError, AttributeError, TypeError):
+        node_names = set()
+    if not node_names:
+        return [
+            DoctorFinding(
+                "cluster.metrics.nodes",
+                "cluster",
+                "INCOMPLETE",
+                "The selected cluster returned no readable node inventory for metrics coverage",
+                remediation="Verify the selected context and read-only node-list permission",
+            )
+        ]
+
+    try:
+        metrics_proc = subprocess.run(
+            list(target) + ["top", "nodes", "--no-headers"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return [
+            DoctorFinding(
+                "cluster.metrics.api",
+                "cluster",
+                "WARN",
+                "Resource Metrics API query timed out or could not start; this does not by itself indicate cluster disconnection",
+                remediation="Check metrics-server readiness and authorization, then verify its kubelet target address, TCP 10250 reachability, certificate trust, and the node firewall/CNI path without disabling TLS verification",
+            )
+        ]
+    if metrics_proc.returncode != 0:
+        return [
+            DoctorFinding(
+                "cluster.metrics.api",
+                "cluster",
+                "WARN",
+                "Resource Metrics API is unavailable; this does not by itself indicate cluster disconnection",
+                detail=_redact(metrics_proc.stderr.strip())[:400],
+                remediation="Check metrics-server readiness and authorization, then verify its kubelet target address, TCP 10250 reachability, certificate trust, and the node firewall/CNI path without disabling TLS verification",
+            )
+        ]
+
+    sampled_names = {line.split()[0] for line in metrics_proc.stdout.splitlines() if line.split()}
+    missing = sorted(node_names - sampled_names)
+    if missing:
+        safe_names = [name if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", name) else "<redacted>" for name in missing[:20]]
+        remaining = len(missing) - len(safe_names)
+        detail = "No current resource-metrics sample for: " + ", ".join(safe_names)
+        if remaining:
+            detail += f"; and {remaining} additional node(s)"
+        return [
+            DoctorFinding(
+                "cluster.metrics.coverage",
+                "cluster",
+                "WARN",
+                f"Resource metrics are missing for {len(missing)} of {len(node_names)} nodes",
+                detail=detail,
+                remediation="Check metrics-server target selection, kubelet reachability on TCP 10250, certificate trust, and the node firewall/CNI path; keep TLS verification enabled",
+            )
+        ]
+    return [
+        DoctorFinding(
+            "cluster.metrics.coverage",
+            "cluster",
+            "PASS",
+            f"Resource metrics are available for all {len(node_names)} nodes",
+        )
+    ]
+
 
 def write_sanitized_bundle(bundle_dir: Path, report: Dict[str, Any]) -> None:
     """Write a sanitized, checksummed support bundle into a brand-new 0700 directory.
@@ -501,6 +679,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--postgres-endpoint", default=None, help="Live PostgreSQL host:port (skipped under --offline)")
     p.add_argument("--namespace", default="kordex-system", help="Kubernetes namespace for --cluster")
     p.add_argument("--agent-identity-state", type=Path, default=None, help="Read non-secret lifecycle metadata from a protected Agent state file")
+    p.add_argument("--kubeconfig", type=Path, default=None, help="Explicit kubeconfig for --cluster")
+    p.add_argument("--context", default=None, help="Explicit Kubernetes context for --cluster")
+    p.add_argument("--expected-cluster-uid", default=None, help="Expected kube-system namespace UID for --cluster")
     p.add_argument("--cert", dest="certs", action="append", type=Path, default=[], help="PEM cert to inspect under --security")
     p.add_argument("--bundle-dir", type=Path, default=None, help="Fresh directory path for sanitized 0700 support bundle")
     return p
@@ -529,7 +710,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
         )
     if args.cluster:
-        findings.extend(check_cluster_readonly(args.namespace, args.offline))
+        findings.extend(
+            check_cluster_readonly(
+                args.namespace,
+                args.offline,
+                args.kubeconfig,
+                args.context,
+                args.expected_cluster_uid,
+            )
+        )
     if args.agent_identity_state is not None:
         findings.extend(check_agent_identity_state(args.agent_identity_state))
 

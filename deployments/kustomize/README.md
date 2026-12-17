@@ -314,10 +314,12 @@ the replacement registration UUID and retain the original permanent value in
 `agent-settings.patch.yaml`
 and add `../../components/agent-maintenance` to the overlay's `components` list
 in your private deployment copy. Do this only after reviewing the operator,
-local trust keys, and scoped agent RBAC. The opt-in component grants maintenance
-policy read, NodeMaintenance create/patch, and capability Lease read permissions.
-The recovery-ledger read permission remains separate. Upgrade execution remains
-independently disabled by the operator settings. Apply the updated overlay, then
+local trust keys, and scoped agent RBAC. The base Agent role grants only read
+access to maintenance policy and Operator capability evidence so readiness is
+visible while maintenance is disabled. The opt-in component adds only
+NodeMaintenance create/patch permissions; it grants no policy mutation or
+node/eviction access. The recovery-ledger read permission remains separate.
+Upgrade execution remains independently disabled by the operator settings. Apply the updated overlay, then
 restart the agent so it reloads the ConfigMap-backed environment setting:
 
 ```sh
@@ -526,6 +528,13 @@ dedicated SUC namespace. Keep the native executor disabled until its topology,
 recovery, and real-host qualification requirements have passed. The current
 K3s execution limitations are tracked in
 [`production-upgrade-requirements.md`](../../docs/production-upgrade-requirements.md).
+Configure `k3sJobControllerPrincipal` and
+`k3sTTLAfterFinishedControllerPrincipal` in the operator settings to match the
+cluster's controller-manager identities. With per-controller ServiceAccount
+credentials enabled, the TTL controller has its own identity; otherwise both
+settings may use `system:kube-controller-manager`. TTL cleanup is denied until
+Kordex records durable workload recovery and remains bound to the exact
+operation Job UID.
 # Read-only agent onboarding
 
 `overlays/observe` installs only the Kordex inventory agent with read-only

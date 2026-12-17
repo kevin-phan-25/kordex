@@ -17,6 +17,7 @@ fi
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
 DEBIAN_PLAYBOOK_DIGEST="$(sha256sum "${SCRIPT_DIR}/upgrade-debian.yml" | awk '{print $1}')"
+RESTRICTED_DEBIAN_PLAYBOOK_DIGEST="$(sha256sum "${SCRIPT_DIR}/upgrade-debian-restricted.yml" | awk '{print $1}')"
 RHEL_PLAYBOOK_DIGEST="$(sha256sum "${SCRIPT_DIR}/upgrade-rhel.yml" | awk '{print $1}')"
 COLLECTIONS_DIGEST="$(sha256sum "${SCRIPT_DIR}/collections.lock" | awk '{print $1}')"
 REQUIREMENTS_DIGEST="$(sha256sum "${SCRIPT_DIR}/requirements.lock" | awk '{print $1}')"
@@ -32,11 +33,12 @@ podman build \
   --manifest "${KORDEX_ANSIBLE_EE_TAG}" \
   --build-arg "KORDEX_EE_BASE=${KORDEX_ANSIBLE_EE_BASE}" \
   --build-arg "KORDEX_DEBIAN_PLAYBOOK_SHA256=${DEBIAN_PLAYBOOK_DIGEST}" \
+  --build-arg "KORDEX_DEBIAN_RESTRICTED_PLAYBOOK_SHA256=${RESTRICTED_DEBIAN_PLAYBOOK_DIGEST}" \
   --build-arg "KORDEX_RHEL_PLAYBOOK_SHA256=${RHEL_PLAYBOOK_DIGEST}" \
   --build-arg "KORDEX_COLLECTIONS_SHA256=${COLLECTIONS_DIGEST}" \
   --build-arg "KORDEX_REQUIREMENTS_SHA256=${REQUIREMENTS_DIGEST}" \
   --build-arg "KORDEX_ACTION_MARKER_VERSION=${KORDEX_ACTION_MARKER_VERSION}" \
   "${SCRIPT_DIR}"
 
-printf 'debianPlaybookDigest=%s\nrhelPlaybookDigest=%s\ncollectionsDigest=%s\nrequirementsDigest=%s\n' \
-  "${DEBIAN_PLAYBOOK_DIGEST}" "${RHEL_PLAYBOOK_DIGEST}" "${COLLECTIONS_DIGEST}" "${REQUIREMENTS_DIGEST}"
+printf 'debianPlaybookDigest=%s\nrestrictedDebianPlaybookDigest=%s\nrhelPlaybookDigest=%s\ncollectionsDigest=%s\nrequirementsDigest=%s\n' \
+  "${DEBIAN_PLAYBOOK_DIGEST}" "${RESTRICTED_DEBIAN_PLAYBOOK_DIGEST}" "${RHEL_PLAYBOOK_DIGEST}" "${COLLECTIONS_DIGEST}" "${REQUIREMENTS_DIGEST}"

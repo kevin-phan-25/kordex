@@ -30,11 +30,13 @@ import (
 	"kordex.local/api/lifecycle"
 	operations "kordex.local/api/operations/v1alpha1"
 	"kordex.local/api/protocol"
+	"kordex.local/operator/internal/execution"
 )
 
 const (
-	K3sOperationAnnotation = "kordex.io/operation-id"
-	K3sJobControllerUser   = "system:kube-controller-manager"
+	K3sOperationAnnotation            = "kordex.io/operation-id"
+	K3sJobControllerUser              = "system:kube-controller-manager"
+	K3sTTLAfterFinishedControllerUser = "system:serviceaccount:kube-system:ttl-after-finished-controller"
 )
 
 var sucPlanGVR = schema.GroupVersionResource{Group: "upgrade.cattle.io", Version: "v1", Resource: "plans"}
@@ -44,19 +46,27 @@ var sucPlanGVR = schema.GroupVersionResource{Group: "upgrade.cattle.io", Version
 // The execution capability remains unavailable unless a separately configured
 // Kordex controller advances the durable checkpoint before unpausing a Job.
 type K3sBoundary struct {
-	Reader                 client.Reader
-	Kube                   kubernetes.Interface
-	Dynamic                dynamic.Interface
-	Keys                   map[string]ed25519.PublicKey
-	ClusterID              string
-	OperationNamespace     string
-	SUCNamespace           string
-	OperatorServiceAccount string
-	JobControllerPrincipal string
-	Now                    func() time.Time
+	Reader                              client.Reader
+	Kube                                kubernetes.Interface
+	Dynamic                             dynamic.Interface
+	Keys                                map[string]ed25519.PublicKey
+	ClusterID                           string
+	OperationNamespace                  string
+	SUCNamespace                        string
+	OperatorServiceAccount              string
+	JobControllerPrincipal              string
+	TTLAfterFinishedControllerPrincipal string
+	Now                                 func() time.Time
 }
 
 func (b *K3sBoundary) Handle(ctx context.Context, req admission.Request) admission.Response {
+	// SUC's upstream controller updates a target Node after its native Job
+	// completes, recording the Plan hash. It also receives broad Node update
+	// permission from upstream RBAC. Fence that write here to the exact signed
+	// operation and the one label SUC is expected to add.
+	if req.Kind.Group == "" && req.Kind.Kind == "Node" {
+		return b.handleSUCNode(ctx, req)
+	}
 	if req.Namespace != b.SUCNamespace || b.SUCNamespace == "" {
 		return admission.Allowed("outside the dedicated K3s SUC namespace")
 	}
@@ -70,6 +80,90 @@ func (b *K3sBoundary) Handle(ctx context.Context, req admission.Request) admissi
 	default:
 		return admission.Allowed("resource is outside the K3s execution boundary")
 	}
+}
+
+func (b *K3sBoundary) handleSUCNode(ctx context.Context, req admission.Request) admission.Response {
+	if b.SUCNamespace == "" || req.UserInfo.Username != "system:serviceaccount:"+b.SUCNamespace+":system-upgrade" {
+		return admission.Allowed("Node request is outside the SUC service-account boundary")
+	}
+	if req.Operation != admissionv1.Update || req.SubResource != "" {
+		return admission.Denied("SUC may only record the completed operation's Plan hash on its target Node")
+	}
+	var before, after corev1.Node
+	if err := json.Unmarshal(req.OldObject.Raw, &before); err != nil {
+		return admission.Denied("malformed previous Node")
+	}
+	if err := json.Unmarshal(req.Object.Raw, &after); err != nil {
+		return admission.Denied("malformed updated Node")
+	}
+	operationID := before.Labels[lifecycle.K3sUpgradeOperationLabel]
+	if operationID == "" || after.Labels[lifecycle.K3sUpgradeOperationLabel] != operationID || after.Name != before.Name || after.UID != before.UID {
+		return admission.Denied("SUC Node update is not bound to the reserved Node identity")
+	}
+	state, err := b.loadOperation(ctx, operationID)
+	if err != nil {
+		return denyOrError(err)
+	}
+	checkpoint := state.checkpoint
+	if state.permit.NodeName != before.Name || checkpoint.PlanName == "" || checkpoint.JobName == "" || checkpoint.JobUID == "" {
+		return admission.Denied("SUC Node update has no matching durable operation checkpoint")
+	}
+	if checkpoint.Phase != protocol.K3sCheckpointExecuting && checkpoint.Phase != protocol.K3sCheckpointNodeReconnecting && checkpoint.Phase != protocol.K3sCheckpointVerifying && checkpoint.Phase != protocol.K3sCheckpointWorkloadRecovery && checkpoint.Phase != protocol.K3sCheckpointOutcomeUnknown && checkpoint.Phase != protocol.K3sCheckpointRecoveryRequired {
+		return admission.Denied("SUC Node update is outside a checkpointed native execution")
+	}
+	state, planSpec, plan, latestHash, target, err := b.operationForPlan(ctx, b.SUCNamespace, checkpoint.PlanName, operationID)
+	if err != nil {
+		return denyOrError(err)
+	}
+	if target.Name != before.Name || target.UID != before.UID || before.Annotations[execution.OwnerAnnotation] != string(state.maintenance.UID) || !before.Spec.Unschedulable {
+		return admission.Denied("SUC Node update target is not held by the operation's local safety fence")
+	}
+	latestVersion, found, err := unstructured.NestedString(plan.Object, "status", "latestVersion")
+	if err != nil || !found || latestVersion != lifecycle.SUCStatusVersion(state.permit.K3sTransition.TargetVersion) {
+		return admission.Denied("SUC Plan has not resolved the operation's exact target version")
+	}
+	job, err := b.Kube.BatchV1().Jobs(b.SUCNamespace).Get(ctx, checkpoint.JobName, metav1.GetOptions{})
+	if err != nil {
+		return denyOrError(fmt.Errorf("read completed SUC Job for Node update: %w", err))
+	}
+	if string(job.UID) != checkpoint.JobUID || job.Labels[lifecycle.SUCLabelPlan] != planSpec.Metadata.Name || job.Labels[lifecycle.SUCLabelNode] != before.Name || job.Annotations[K3sOperationAnnotation] != operationID {
+		return admission.Denied("SUC Job identity differs from the durable operation checkpoint")
+	}
+	if err := lifecycle.ValidateK3sSUCJob(planSpec, latestHash, state.policy.Spec.K3sUpgrade.SUCControllerName, target, job, true, checkpoint.JobUID); err != nil {
+		return admission.Denied("SUC Job no longer matches its authorized execution profile")
+	}
+	completed := false
+	for _, condition := range job.Status.Conditions {
+		if condition.Type == batchv1.JobComplete && condition.Status == corev1.ConditionTrue {
+			completed = true
+			break
+		}
+	}
+	if job.Status.Succeeded < 1 || !completed {
+		return admission.Denied("SUC may record a Plan hash only after its exact operation Job completes")
+	}
+	if err := b.verifyController(ctx, state.policy.Spec.K3sUpgrade); err != nil {
+		return denyOrError(err)
+	}
+	planHashLabel := lifecycle.SUCPlanLabelPrefix + planSpec.Metadata.Name
+	if value := after.Labels[planHashLabel]; value != latestHash {
+		return admission.Denied("SUC Node update does not record the live Plan hash")
+	}
+	beforeCopy, afterCopy := before.DeepCopy(), after.DeepCopy()
+	delete(beforeCopy.Labels, planHashLabel)
+	delete(afterCopy.Labels, planHashLabel)
+	if len(beforeCopy.Labels) == 0 {
+		beforeCopy.Labels = nil
+	}
+	if len(afterCopy.Labels) == 0 {
+		afterCopy.Labels = nil
+	}
+	beforeCopy.ResourceVersion, afterCopy.ResourceVersion = "", ""
+	beforeCopy.ManagedFields, afterCopy.ManagedFields = nil, nil
+	if !reflect.DeepEqual(beforeCopy, afterCopy) {
+		return admission.Denied("SUC Node update may change only the authorized Plan-hash label")
+	}
+	return admission.Allowed("SUC recorded the completed operation's Plan hash on its fenced target Node")
 }
 
 func (b *K3sBoundary) handlePlan(ctx context.Context, req admission.Request) admission.Response {
@@ -151,6 +245,13 @@ func (b *K3sBoundary) handlePlan(ctx context.Context, req admission.Request) adm
 			if err := comparePlanObject(plan, expected); err != nil {
 				return admission.Denied(err.Error())
 			}
+			latestVersion, found, err := unstructured.NestedString(plan.Object, "status", "latestVersion")
+			if err != nil || !found || latestVersion != lifecycle.SUCStatusVersion(state.permit.K3sTransition.TargetVersion) {
+				return admission.Denied("SUC Plan status must report the exact normalized target version bound to the operation")
+			}
+			if err := b.verifyController(ctx, state.policy.Spec.K3sUpgrade); err != nil {
+				return denyOrError(err)
+			}
 			return admission.Allowed("SUC status update preserves the immutable operation-bound Plan")
 		}
 		return admission.Denied("SUC Plan execution resources are immutable; SUC status updates use the status subresource")
@@ -186,18 +287,12 @@ func (b *K3sBoundary) handleJob(ctx context.Context, req admission.Request) admi
 			return denyOrError(classifyErr)
 		}
 		controlled = controlled || oldControlled
-		if !controlled && k3sPrivilegedPod(oldJob.Spec.Template.Spec) {
-			return admission.Denied("unowned privileged SUC Job updates are blocked by the Kordex execution namespace boundary")
-		}
 	}
 	if err != nil {
 		return denyOrError(err)
 	}
 	if !controlled {
-		if k3sPrivilegedPod(job.Spec.Template.Spec) {
-			return admission.Denied("unowned privileged SUC Jobs are blocked by the Kordex execution namespace boundary")
-		}
-		return admission.Allowed("Job is outside a Kordex-controlled SUC operation")
+		return admission.Denied("every Job in the dedicated SUC namespace must be bound to a live Kordex operation")
 	}
 	state, expected, plan, latestHash, node, err := b.operationForPlan(ctx, job.Namespace, job.Labels[lifecycle.SUCLabelPlan], job.Annotations[K3sOperationAnnotation])
 	if err != nil {
@@ -242,7 +337,74 @@ func (b *K3sBoundary) handleJob(ctx context.Context, req admission.Request) admi
 		if state.checkpoint.Phase != protocol.K3sCheckpointPlanSubmitted || state.checkpoint.PlanUID == "" || string(plan.GetUID()) != state.checkpoint.PlanUID || state.checkpoint.JobUID != "" {
 			return admission.Denied("SUC Job creation requires the exact durably observed Plan and no previous Job")
 		}
-	} else if req.Operation != admissionv1.Update {
+	} else if req.Operation == admissionv1.Update {
+		var previous batchv1.Job
+		if err := json.Unmarshal(req.OldObject.Raw, &previous); err != nil {
+			return admission.Denied("malformed previous controlled SUC Job")
+		}
+		if string(job.UID) == "" || string(job.UID) != state.checkpoint.JobUID {
+			return admission.Denied("SUC Job update is not bound to the durable Job identity")
+		}
+		controller := b.sucControllerPrincipal(ctx, state)
+		operator := "system:serviceaccount:" + b.OperationNamespace + ":" + b.OperatorServiceAccount
+		if req.UserInfo.Username == operator && job.Spec.Suspend != nil && *job.Spec.Suspend && (state.checkpoint.Phase == protocol.K3sCheckpointOutcomeUnknown || state.checkpoint.Phase == protocol.K3sCheckpointRecoveryRequired || state.checkpoint.Phase == protocol.K3sCheckpointManualIntervention) {
+			// A still-running native Job may be suspended after its normal signed
+			// start window closes, but only by the local Operator after durable
+			// uncertainty/recovery state is recorded. This is a containment action,
+			// not permission to start or mutate the approved execution.
+			previousSpec := previous.Spec.DeepCopy()
+			requestedSpec := job.Spec.DeepCopy()
+			previousSpec.Suspend, requestedSpec.Suspend = nil, nil
+			if previous.Spec.Suspend != nil && *previous.Spec.Suspend || !reflect.DeepEqual(previousSpec, requestedSpec) || !reflect.DeepEqual(previous.Labels, job.Labels) || !reflect.DeepEqual(previous.Annotations, job.Annotations) {
+				return admission.Denied("post-expiry containment may only suspend the exact operation Job")
+			}
+			if err := lifecycle.ValidateK3sSUCJob(expected, latestHash, state.policy.Spec.K3sUpgrade.SUCControllerName, node, &previous, previous.Spec.Parallelism != nil && *previous.Spec.Parallelism == 1, state.checkpoint.JobUID); err != nil {
+				return admission.Denied("cannot suspend a Job outside its authorized execution profile")
+			}
+			if err := b.verifyReservation(ctx, state); err != nil {
+				return denyOrError(err)
+			}
+			return admission.Allowed("local Operator suspended the exact operation Job during recovery containment")
+		}
+		if req.UserInfo.Username != controller {
+			return admission.Denied("only the pinned SUC controller may update an operation-bound Job")
+		}
+		if !allowStart {
+			if previous.Spec.Parallelism == nil || *previous.Spec.Parallelism != 0 || job.Spec.Parallelism == nil || *job.Spec.Parallelism != 0 || !reflect.DeepEqual(previous.Spec, job.Spec) || !reflect.DeepEqual(previous.Labels, job.Labels) || !reflect.DeepEqual(previous.Annotations, job.Annotations) {
+				return admission.Denied("paused SUC Job updates may not change execution parameters")
+			}
+			if state.checkpoint.Phase != protocol.K3sCheckpointJobAdmitted && state.checkpoint.Phase != protocol.K3sCheckpointExecuting && state.checkpoint.Phase != protocol.K3sCheckpointOutcomeUnknown && state.checkpoint.Phase != protocol.K3sCheckpointRecoveryRequired {
+				return admission.Denied("paused SUC Job update is outside its durable operation lifecycle")
+			}
+		}
+	} else if req.Operation == admissionv1.Delete {
+		operator := "system:serviceaccount:" + b.OperationNamespace + ":" + b.OperatorServiceAccount
+		controller := b.sucControllerPrincipal(ctx, state)
+		terminal := false
+		for _, condition := range job.Status.Conditions {
+			if condition.Status == corev1.ConditionTrue && (condition.Type == batchv1.JobComplete || condition.Type == batchv1.JobFailed) {
+				terminal = true
+				break
+			}
+		}
+		recovered := state.checkpoint.WorkloadsRecovered && (state.checkpoint.Phase == protocol.K3sCheckpointWorkloadRecovery || state.checkpoint.Phase == protocol.K3sCheckpointCompleted)
+		jobController := b.JobControllerPrincipal
+		principalAllowed := isSUCJobCleanupPrincipalAllowed(req.UserInfo.Username, operator, controller, jobController, b.TTLAfterFinishedControllerPrincipal)
+		if state.checkpoint.JobUID == "" || string(job.UID) != state.checkpoint.JobUID || !terminal || job.Status.Active != 0 {
+			return admission.Denied("Job cleanup requires a terminal exact-UID operation Job and durable workload recovery")
+		}
+		if !recovered {
+			if !operatorMayDeleteFencedK3sJob(req.UserInfo.Username, operator, state.checkpoint, &job, node, state.permit.OperationID, state.maintenance.UID) {
+				return admission.Denied("Job cleanup before workload recovery is limited to the local Operator while the exact node remains fenced")
+			}
+		} else if !principalAllowed {
+			return admission.Denied("Job cleanup after recovery requires the owning Operator or configured SUC cleanup controller")
+		}
+		if err := lifecycle.ValidateK3sSUCJob(expected, latestHash, state.policy.Spec.K3sUpgrade.SUCControllerName, node, &job, job.Spec.Parallelism != nil && *job.Spec.Parallelism == 1, state.checkpoint.JobUID); err != nil {
+			return admission.Denied("cleanup target no longer matches the operation-bound Job")
+		}
+		return admission.Allowed("local Operator is cleaning up a verified operation Job")
+	} else {
 		return admission.Denied("unsupported SUC Job admission operation")
 	}
 	if req.Operation == admissionv1.Create && (job.Spec.Parallelism == nil || *job.Spec.Parallelism != 0 || job.Spec.BackoffLimit == nil || *job.Spec.BackoffLimit != 0) {
@@ -273,6 +435,26 @@ func (b *K3sBoundary) handleJob(ctx context.Context, req admission.Request) admi
 	return admission.Allowed("SUC Job matches the operation-bound execution profile")
 }
 
+func isSUCJobCleanupPrincipalAllowed(principal, operator, sucController, jobController, ttlAfterFinishedController string) bool {
+	return principal == operator || principal == sucController ||
+		(jobController != "" && principal == jobController) ||
+		(ttlAfterFinishedController != "" && principal == ttlAfterFinishedController)
+}
+
+func operatorMayDeleteFencedK3sJob(principal, operator string, checkpoint protocol.K3sUpgradeCheckpoint, job *batchv1.Job, node *corev1.Node, operationID string, maintenanceUID types.UID) bool {
+	if principal != operator || job == nil || node == nil || !checkpoint.MutationMayHaveStarted || checkpoint.JobUID == "" || string(job.UID) != checkpoint.JobUID || job.Status.Active != 0 ||
+		(checkpoint.Phase != protocol.K3sCheckpointRecoveryRequired && checkpoint.Phase != protocol.K3sCheckpointManualIntervention) ||
+		!node.Spec.Unschedulable || node.Annotations[execution.OwnerAnnotation] != string(maintenanceUID) || node.Labels[lifecycle.K3sUpgradeOperationLabel] != operationID {
+		return false
+	}
+	for _, condition := range job.Status.Conditions {
+		if condition.Status == corev1.ConditionTrue && (condition.Type == batchv1.JobComplete || condition.Type == batchv1.JobFailed) {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *K3sBoundary) handlePod(ctx context.Context, req admission.Request) admission.Response {
 	var pod corev1.Pod
 	if err := json.Unmarshal(req.Object.Raw, &pod); err != nil {
@@ -295,10 +477,7 @@ func (b *K3sBoundary) handlePod(ctx context.Context, req admission.Request) admi
 		if controller {
 			return admission.Allowed("Pod matches the pinned SUC controller Deployment template")
 		}
-		if k3sPrivilegedPod(pod.Spec) {
-			return admission.Denied("unowned privileged Pod is blocked by the Kordex execution namespace boundary")
-		}
-		return admission.Allowed("Pod is not a Kordex-controlled SUC execution Pod")
+		return admission.Denied("every Pod in the dedicated SUC namespace must belong to the verified controller or a live Kordex Job")
 	}
 	var job batchv1.Job
 	if err := b.Reader.Get(ctx, types.NamespacedName{Namespace: pod.Namespace, Name: jobName}, &job); err != nil {
@@ -312,10 +491,7 @@ func (b *K3sBoundary) handlePod(ctx context.Context, req admission.Request) admi
 		return denyOrError(err)
 	}
 	if !controlled {
-		if k3sPrivilegedPod(job.Spec.Template.Spec) || k3sPrivilegedPod(pod.Spec) {
-			return admission.Denied("privileged Pod without an operation-bound Kordex Job is blocked")
-		}
-		return admission.Allowed("Pod belongs to a SUC Job outside Kordex control")
+		return admission.Denied("SUC execution Pod must belong to a live Kordex operation Job")
 	}
 	if b.JobControllerPrincipal == "" || req.UserInfo.Username != b.JobControllerPrincipal {
 		return admission.Denied("only the configured Kubernetes Job controller identity may create an SUC execution Pod")
@@ -468,8 +644,24 @@ func safeSUCControllerTemplate(template *corev1.PodTemplateSpec) bool {
 		return false
 	}
 	container := template.Spec.Containers[0]
-	if container.Name != "system-upgrade-controller" || !strings.Contains(container.Image, "@sha256:") {
+	// SUC controller policy is verified from the Pod template below. Reject
+	// envFrom because values loaded from a ConfigMap or Secret can override the
+	// inline safety settings without being represented in the pinned policy.
+	if container.Name != "system-upgrade-controller" || len(container.EnvFrom) != 0 || !strings.Contains(container.Image, "@sha256:") {
 		return false
+	}
+	for _, env := range container.Env {
+		if strings.HasPrefix(env.Name, "SYSTEM_UPGRADE_JOB_") || strings.HasPrefix(env.Name, "ALLOW_") {
+			if env.ValueFrom != nil {
+				return false
+			}
+		}
+		if env.Name == "ALLOW_USER_DEFINED_SECURITY_CONTEXT" && (env.ValueFrom != nil || env.Value != "false") {
+			return false
+		}
+		if env.Name == "SYSTEM_UPGRADE_CONTROLLER_LEADER_ELECT" && (env.ValueFrom != nil || env.Value != "false") {
+			return false
+		}
 	}
 	imageDigest := container.Image[strings.LastIndex(container.Image, "@sha256:")+len("@sha256:"):]
 	if len(imageDigest) != 64 {
@@ -754,6 +946,9 @@ func (b *K3sBoundary) verifyController(ctx context.Context, policy *protocol.K3s
 	if string(deployment.UID) != policy.SUCControllerUID || deployment.Spec.Replicas == nil || *deployment.Spec.Replicas != 1 || deployment.Status.ObservedGeneration < deployment.Generation || deployment.Status.AvailableReplicas != 1 || len(deployment.Spec.Template.Spec.Containers) != 1 {
 		return errors.New("live SUC controller identity, topology, or readiness is not the pinned single controller")
 	}
+	if !safeSUCControllerTemplate(&deployment.Spec.Template) {
+		return errors.New("live SUC controller template violates the approved execution profile")
+	}
 	controller := deployment.Spec.Template.Spec.Containers[0]
 	if !strings.HasSuffix(controller.Image, "@"+policy.SUCControllerImageDigest) {
 		return errors.New("live SUC controller image digest differs from the approved policy")
@@ -767,8 +962,8 @@ func (b *K3sBoundary) verifyController(ctx context.Context, policy *protocol.K3s
 		case "SYSTEM_UPGRADE_JOB_PRIVILEGED":
 			privileged = env.Value
 		case "ALLOW_USER_DEFINED_SECURITY_CONTEXT":
-			if env.Value == "true" {
-				return errors.New("SUC controller permits user-defined security contexts")
+			if env.ValueFrom != nil || env.Value != "false" {
+				return errors.New("SUC controller must omit or explicitly disable user-defined security contexts")
 			}
 		}
 	}
@@ -872,17 +1067,27 @@ func k3sPrivilegedPod(spec corev1.PodSpec) bool {
 			return true
 		}
 	}
+	if spec.SecurityContext == nil || spec.SecurityContext.RunAsNonRoot == nil || !*spec.SecurityContext.RunAsNonRoot || spec.SecurityContext.RunAsUser != nil && *spec.SecurityContext.RunAsUser == 0 {
+		return true
+	}
 	for _, containers := range [][]corev1.Container{spec.InitContainers, spec.Containers} {
 		for _, container := range containers {
-			if container.SecurityContext != nil && (container.SecurityContext.Privileged != nil && *container.SecurityContext.Privileged || container.SecurityContext.AllowPrivilegeEscalation != nil && *container.SecurityContext.AllowPrivilegeEscalation) {
+			if k3sPrivilegedContainer(container.SecurityContext) {
 				return true
 			}
 		}
 	}
 	for _, container := range spec.EphemeralContainers {
-		if container.SecurityContext != nil && (container.SecurityContext.Privileged != nil && *container.SecurityContext.Privileged || container.SecurityContext.AllowPrivilegeEscalation != nil && *container.SecurityContext.AllowPrivilegeEscalation) {
+		if k3sPrivilegedContainer(container.SecurityContext) {
 			return true
 		}
+	}
+	return false
+}
+
+func k3sPrivilegedContainer(sc *corev1.SecurityContext) bool {
+	if sc == nil || sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation || sc.RunAsNonRoot == nil || !*sc.RunAsNonRoot || sc.RunAsUser != nil && *sc.RunAsUser == 0 || sc.Privileged != nil && *sc.Privileged || sc.Capabilities != nil && len(sc.Capabilities.Add) != 0 || sc.ProcMount != nil && *sc.ProcMount != corev1.DefaultProcMount {
+		return true
 	}
 	return false
 }
