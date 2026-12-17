@@ -4712,7 +4712,14 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Error"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "$ref": "#/components/schemas/CampaignStartRejection"
+                    }
+                  ]
                 }
               }
             }
@@ -4752,7 +4759,14 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Error"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "$ref": "#/components/schemas/CampaignStartRejection"
+                    }
+                  ]
                 }
               }
             }
@@ -7793,6 +7807,10 @@
                     },
                     "fresh": {
                       "type": "boolean"
+                    },
+                    "maintenanceDeliveryEnabled": {
+                      "type": "boolean",
+                      "description": "Agent configuration controlling command delivery. When false, read-only inventory and policy discovery may still be active. Omitted by agent versions that do not report this setting."
                     },
                     "operatorCapabilities": {
                       "type": "object",
@@ -12324,6 +12342,29 @@
         "properties": {
           "error": {
             "type": "string"
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "report_header",
+              "policy_catalog",
+              "cluster_capabilities",
+              "workload_inventory",
+              "workload_inventory_events",
+              "workload_inventory_pods",
+              "workload_inventory_metrics",
+              "workload_inventory_resource_versions",
+              "workload_inventory_storage",
+              "workload_inventory_node_safety",
+              "workload_inventory_header",
+              "workload_inventory_other",
+              "node_labels",
+              "node_details",
+              "node_lifecycle",
+              "node_identity",
+              "node_metadata",
+              "node_metric_usage"
+            ]
           }
         },
         "required": [
@@ -16308,6 +16349,10 @@
               "type": "string"
             },
             "nullable": true
+          },
+          "uid": {
+            "type": "string",
+            "maxLength": 128
           }
         },
         "additionalProperties": false,
@@ -16804,6 +16849,30 @@
               "$ref": "#/components/schemas/PodIssueEvidence"
             },
             "maxItems": 16
+          },
+          "ownerUid": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "ownerChain": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PodOwnerReference"
+            },
+            "maxItems": 4
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "ownerWorkloadState": {
+            "type": "string",
+            "enum": [
+              "Active",
+              "Complete",
+              "Failed",
+              "Unknown"
+            ]
           }
         },
         "additionalProperties": false,
@@ -17200,6 +17269,9 @@
           },
           "connected": {
             "type": "boolean"
+          },
+          "workloadController": {
+            "$ref": "#/components/schemas/WorkloadControllerEvidence"
           }
         },
         "additionalProperties": false,
@@ -17262,6 +17334,18 @@
           "incompleteClusters": {
             "type": "integer",
             "minimum": 0
+          },
+          "affectedPods": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "affectedWorkloads": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "workloadIdentityIncompletePods": {
+            "type": "integer",
+            "minimum": 0
           }
         },
         "additionalProperties": false,
@@ -17274,7 +17358,10 @@
           "warningIssues",
           "unknownPods",
           "staleClusters",
-          "incompleteClusters"
+          "incompleteClusters",
+          "affectedPods",
+          "affectedWorkloads",
+          "workloadIdentityIncompletePods"
         ]
       },
       "FleetWorkloadPage": {
@@ -18731,6 +18818,108 @@
             "minimum": 0
           }
         }
+      },
+      "CampaignSafetyFinding": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "clusterId": {
+            "type": "string"
+          },
+          "clusterName": {
+            "type": "string"
+          },
+          "nodeName": {
+            "type": "string"
+          },
+          "explanation": {
+            "type": "string"
+          },
+          "remediation": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "explanation",
+          "remediation"
+        ],
+        "additionalProperties": false
+      },
+      "CampaignStartRejection": {
+        "type": "object",
+        "description": "Error body for a campaign start refused by Hub safety evaluation. The error value is unchanged from earlier releases; the other fields are additive.",
+        "properties": {
+          "error": {
+            "type": "string",
+            "enum": [
+              "invalid_campaign",
+              "stale_report"
+            ]
+          },
+          "decision": {
+            "type": "string",
+            "enum": [
+              "Rejected"
+            ]
+          },
+          "reasons": {
+            "type": "array",
+            "maxItems": 20,
+            "items": {
+              "$ref": "#/components/schemas/CampaignSafetyFinding"
+            }
+          },
+          "omittedReasons": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "auditRecorded": {
+            "type": "boolean"
+          },
+          "requestId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "error",
+          "decision",
+          "reasons",
+          "omittedReasons",
+          "auditRecorded",
+          "requestId"
+        ],
+        "additionalProperties": false
+      },
+      "PodOwnerReference": {
+        "type": "object",
+        "properties": {
+          "apiVersion": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "kind": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 253
+          },
+          "uid": {
+            "type": "string",
+            "maxLength": 128
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "apiVersion",
+          "kind",
+          "name",
+          "uid"
+        ]
       },
       "ReadinessStatus": {
         "type": "string",

@@ -70,7 +70,11 @@ func applyBackOffEventIssues(pods []protocol.PodObservation, events []protocol.K
 	}
 }
 
-func collectPodObservations(pods []corev1.Pod, rsToDeploy map[string]string, now time.Time) ([]protocol.PodObservation, bool) {
+func collectPodObservations(pods []corev1.Pod, rsToDeploy map[string]podOwnerIdentity, now time.Time) ([]protocol.PodObservation, bool) {
+	return collectPodObservationsWithJobs(pods, rsToDeploy, nil, now)
+}
+
+func collectPodObservationsWithJobs(pods []corev1.Pod, rsToDeploy, jobOwners map[string]podOwnerIdentity, now time.Time) ([]protocol.PodObservation, bool) {
 	ordered := append([]corev1.Pod(nil), pods...)
 	sort.Slice(ordered, func(i, j int) bool {
 		if ordered[i].Namespace != ordered[j].Namespace {
@@ -87,7 +91,7 @@ func collectPodObservations(pods []corev1.Pod, rsToDeploy map[string]string, now
 	complete := true
 	for i := range ordered {
 		pod := &ordered[i]
-		observation, podComplete := observePod(pod, rsToDeploy, now)
+		observation, podComplete := observePodWithJobs(pod, rsToDeploy, jobOwners, now)
 		if !podComplete {
 			complete = false
 		}
@@ -107,23 +111,31 @@ func collectPodObservations(pods []corev1.Pod, rsToDeploy map[string]string, now
 	return out, complete
 }
 
-func observePod(pod *corev1.Pod, rsToDeploy map[string]string, now time.Time) (protocol.PodObservation, bool) {
-	ownerKind, ownerName := resolvePodOwner(pod, rsToDeploy)
+func observePod(pod *corev1.Pod, rsToDeploy map[string]podOwnerIdentity, now time.Time) (protocol.PodObservation, bool) {
+	return observePodWithJobs(pod, rsToDeploy, nil, now)
+}
+
+func observePodWithJobs(pod *corev1.Pod, rsToDeploy, jobOwners map[string]podOwnerIdentity, now time.Time) (protocol.PodObservation, bool) {
+	ownerKind, ownerName, ownerUID, ownerChain, ownerWorkloadState := resolvePodOwnerWithJobs(pod, rsToDeploy, jobOwners)
 	result := protocol.PodObservation{
-		UID:           string(pod.UID),
-		Namespace:     pod.Namespace,
-		Name:          pod.Name,
-		OwnerKind:     ownerKind,
-		OwnerName:     ownerName,
-		NodeName:      pod.Spec.NodeName,
-		Phase:         string(pod.Status.Phase),
-		Ready:         isPodReady(pod),
-		QoSClass:      string(pod.Status.QOSClass),
-		PriorityClass: pod.Spec.PriorityClassName,
-		Conditions:    make([]protocol.PodConditionEvidence, 0, len(pod.Status.Conditions)),
-		Containers:    []protocol.PodContainerEvidence{},
-		Issues:        []protocol.PodIssueEvidence{},
-		Overhead:      resourceQuantities(pod.Spec.Overhead),
+		UID:                string(pod.UID),
+		Namespace:          pod.Namespace,
+		Name:               pod.Name,
+		OwnerKind:          ownerKind,
+		OwnerName:          ownerName,
+		OwnerUID:           ownerUID,
+		OwnerChain:         ownerChain,
+		OwnerWorkloadState: ownerWorkloadState,
+		NodeName:           pod.Spec.NodeName,
+		Phase:              string(pod.Status.Phase),
+		Reason:             pod.Status.Reason,
+		Ready:              isPodReady(pod),
+		QoSClass:           string(pod.Status.QOSClass),
+		PriorityClass:      pod.Spec.PriorityClassName,
+		Conditions:         make([]protocol.PodConditionEvidence, 0, len(pod.Status.Conditions)),
+		Containers:         []protocol.PodContainerEvidence{},
+		Issues:             []protocol.PodIssueEvidence{},
+		Overhead:           resourceQuantities(pod.Spec.Overhead),
 	}
 	if !pod.CreationTimestamp.IsZero() {
 		createdAt := pod.CreationTimestamp.Time.UTC()

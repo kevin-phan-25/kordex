@@ -23,6 +23,7 @@ case "$component" in
     validate_digest_reference "${KORDEX_ANSIBLE_EE_BASE:-}" KORDEX_ANSIBLE_EE_BASE
     printf 'KORDEX_EE_BASE=%s\n' "$KORDEX_ANSIBLE_EE_BASE" > "$args_file"
     printf 'KORDEX_DEBIAN_PLAYBOOK_SHA256=%s\n' "$(sha256sum integrations/ansible-ee/upgrade-debian.yml | awk '{print $1}')" >> "$args_file"
+    printf 'KORDEX_DEBIAN_RESTRICTED_PLAYBOOK_SHA256=%s\n' "$(sha256sum integrations/ansible-ee/upgrade-debian-restricted.yml | awk '{print $1}')" >> "$args_file"
     printf 'KORDEX_RHEL_PLAYBOOK_SHA256=%s\n' "$(sha256sum integrations/ansible-ee/upgrade-rhel.yml | awk '{print $1}')" >> "$args_file"
     printf 'KORDEX_COLLECTIONS_SHA256=%s\n' \
       "$(sha256sum integrations/ansible-ee/collections.lock | awk '{print $1}')" >> "$args_file"

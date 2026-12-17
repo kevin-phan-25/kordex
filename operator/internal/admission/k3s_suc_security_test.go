@@ -3,9 +3,15 @@ package admission
 import (
 	"testing"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
+
+	"kordex.local/api/lifecycle"
+	"kordex.local/api/protocol"
+	"kordex.local/operator/internal/execution"
 )
 
 func safeSUCTemplateFixture() corev1.PodTemplateSpec {
@@ -70,6 +76,37 @@ func TestSafeSUCControllerTemplateRejectsAmbiguousSecuritySettings(t *testing.T)
 	}
 }
 
+func TestSUCJobCleanupPrincipalsAreExplicit(t *testing.T) {
+	operator := "system:serviceaccount:kordex-system:kordex-operator"
+	suc := "system:serviceaccount:system-upgrade:system-upgrade"
+	jobController := "system:serviceaccount:kube-system:job-controller"
+	ttlController := K3sTTLAfterFinishedControllerUser
+	cases := []struct {
+		name          string
+		principal     string
+		configuredTTL bool
+		want          bool
+	}{
+		{name: "operator", principal: operator, want: true},
+		{name: "SUC controller", principal: suc, want: true},
+		{name: "configured Job controller", principal: jobController, want: true},
+		{name: "configured TTL after finished controller", principal: ttlController, configuredTTL: true, want: true},
+		{name: "unrelated service account", principal: "system:serviceaccount:kube-system:other", want: false},
+		{name: "unconfigured TTL controller", principal: ttlController, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			configuredTTL := ""
+			if tc.configuredTTL {
+				configuredTTL = ttlController
+			}
+			if got := isSUCJobCleanupPrincipalAllowed(tc.principal, operator, suc, jobController, configuredTTL); got != tc.want {
+				t.Fatalf("cleanup principal allowed = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestK3sPrivilegedPodClassificationFailsClosed(t *testing.T) {
 	if !k3sPrivilegedPod(corev1.PodSpec{}) {
 		t.Fatal("empty/default PodSpec was not treated as unsafe")
@@ -103,6 +140,63 @@ func TestK3sPrivilegedPodClassificationFailsClosed(t *testing.T) {
 			tc.mutate(&candidate)
 			if !k3sPrivilegedPod(candidate) {
 				t.Fatal("unsafe PodSpec was treated as unprivileged")
+			}
+		})
+	}
+}
+
+func TestOperatorMayDeleteTerminalK3sJobOnlyWhenExactNodeRemainsFenced(t *testing.T) {
+	const (
+		operator       = "system:serviceaccount:kordex-system:kordex-operator"
+		operationID    = "123e4567-e89b-42d3-a456-426614174000"
+		jobUID         = "88888888-8888-4888-8888-888888888888"
+		maintenanceUID = "99999999-9999-4999-8999-999999999999"
+	)
+	checkpoint := protocol.K3sUpgradeCheckpoint{Phase: protocol.K3sCheckpointRecoveryRequired, MutationMayHaveStarted: true, JobUID: jobUID}
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{UID: types.UID(jobUID)}, Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}}}
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{lifecycle.K3sUpgradeOperationLabel: operationID}, Annotations: map[string]string{execution.OwnerAnnotation: maintenanceUID}}, Spec: corev1.NodeSpec{Unschedulable: true}}
+	if !operatorMayDeleteFencedK3sJob(operator, operator, checkpoint, job, node, operationID, types.UID(maintenanceUID)) {
+		t.Fatal("local Operator could not remove a terminal failed Job while its exact node remained fenced")
+	}
+	tests := []struct {
+		name      string
+		principal string
+		mutate    func(*protocol.K3sUpgradeCheckpoint, *batchv1.Job, *corev1.Node)
+	}{
+		{name: "non-operator", principal: "system:serviceaccount:system-upgrade:system-upgrade"},
+		{name: "wrong job uid", mutate: func(_ *protocol.K3sUpgradeCheckpoint, j *batchv1.Job, _ *corev1.Node) {
+			j.UID = "77777777-7777-4777-8777-777777777777"
+		}},
+		{name: "active pod", mutate: func(_ *protocol.K3sUpgradeCheckpoint, j *batchv1.Job, _ *corev1.Node) { j.Status.Active = 1 }},
+		{name: "nonterminal job", mutate: func(_ *protocol.K3sUpgradeCheckpoint, j *batchv1.Job, _ *corev1.Node) { j.Status.Conditions = nil }},
+		{name: "node uncordoned", mutate: func(_ *protocol.K3sUpgradeCheckpoint, _ *batchv1.Job, n *corev1.Node) { n.Spec.Unschedulable = false }},
+		{name: "foreign fence owner", mutate: func(_ *protocol.K3sUpgradeCheckpoint, _ *batchv1.Job, n *corev1.Node) {
+			n.Annotations[execution.OwnerAnnotation] = "other-maintenance"
+		}},
+		{name: "reservation changed", mutate: func(_ *protocol.K3sUpgradeCheckpoint, _ *batchv1.Job, n *corev1.Node) {
+			n.Labels[lifecycle.K3sUpgradeOperationLabel] = "other-operation"
+		}},
+		{name: "not recovery state", mutate: func(c *protocol.K3sUpgradeCheckpoint, _ *batchv1.Job, _ *corev1.Node) {
+			c.Phase = protocol.K3sCheckpointExecuting
+		}},
+		{name: "mutation not started", mutate: func(c *protocol.K3sUpgradeCheckpoint, _ *batchv1.Job, _ *corev1.Node) {
+			c.MutationMayHaveStarted = false
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			candidateCheckpoint := checkpoint
+			candidateJob := job.DeepCopy()
+			candidateNode := node.DeepCopy()
+			principal := tc.principal
+			if principal == "" {
+				principal = operator
+			}
+			if tc.mutate != nil {
+				tc.mutate(&candidateCheckpoint, candidateJob, candidateNode)
+			}
+			if operatorMayDeleteFencedK3sJob(principal, operator, candidateCheckpoint, candidateJob, candidateNode, operationID, types.UID(maintenanceUID)) {
+				t.Fatal("unsafe terminal Job deletion was allowed")
 			}
 		})
 	}

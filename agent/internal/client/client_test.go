@@ -228,6 +228,28 @@ func TestCloudflareAccessCredentialsOnlyReachExactAgentRoutes(t *testing.T) {
 	}
 }
 
+func TestAgentReportErrorCapturesOnlyBoundedReasonField(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"invalid_report","reason":"node_labels","detail":"synthetic-private-token"}`))
+	}))
+	defer server.Close()
+	c, err := New(server.URL, "80bd80f9-f097-4474-86f4-b80986fd5423", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.HTTP = server.Client()
+	err = c.Call(context.Background(), http.MethodPost, "/v1/agent/report", map[string]string{"sample": "value"}, nil, nil)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != "invalid_report" || apiErr.Reason != "node_labels" || apiErr.Status != http.StatusBadRequest {
+		t.Fatalf("bounded report error was not parsed: %#v", apiErr)
+	}
+	if strings.Contains(err.Error(), "synthetic-private-token") {
+		t.Fatal("API error exposed response detail")
+	}
+}
+
 func TestDirectAPIModeSendsNoCloudflareHeaders(t *testing.T) {
 	called := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

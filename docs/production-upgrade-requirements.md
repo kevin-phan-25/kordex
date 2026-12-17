@@ -1,5 +1,68 @@
 # Production upgrade requirements and delivery plan
 
+Ansible EE scanner attribution correction — 2026-12-17 (partial UPG-08/UPG-24):
+the owner-approved Python 3.14.11 Alpine 3.25 base was copied by digest and
+scanned with Trivy 0.69.3. The `CVE-2025-47273` finding for
+`pkg:pypi/setuptools@70.3.0` comes from pip's `pip/_vendor/vendor.txt`
+inventory string. Layer inspection found only pip's reduced
+`pip/_vendor/pkg_resources` payload and no affected
+`setuptools/package_index.py`. The initial attempt to add setuptools 84.2.1
+was unnecessary and did not clear the vendored metadata finding. That extra
+runtime dependency was removed; a narrowly scoped OpenVEX statement now marks
+only the exact 70.3.0 PURL not affected because vulnerable code is absent.
+Trivy 0.69.3 scanning the pinned base with the repository VEX returned zero
+HIGH/CRITICAL findings. Exact-source hosted image scans on the resulting
+candidate are still required; no scan suppression or severity-gate change was
+made.
+
+Hosted CI run `50107617408` on exact source
+`6357cb62e9221e95951724ca6efb5c687749953a` confirmed both EE image builds and
+runtime preflight reached the scanner, which still reported only the
+pip-vendored metadata finding. The Kind registration test safely classified
+the rejected report as `workload_inventory`; the API response now maps
+protocol validation errors to bounded subcategories (pods, events, metrics,
+resource versions, storage, node safety, or fixed fallback) so the next
+disposable run can identify the failing evidence class without returning
+report contents. These CI failures remain open pending the next exact-source
+run.
+
+The earlier Ansible EE preflight run `50103168310` on exact source
+`816790384b724ec3561eab94d556d8606f6217df` confirmed the pinned package
+fixtures and runtime checks execute once required versions and digest are
+supplied. Its initial setuptools attribution is superseded by the OCI-layer
+investigation above.
+
+The same run classified the Kind registration failure as `invalid_report`.
+The API now adds a fixed schema-category reason without reflecting inventory
+values; the Agent maps only known categories into readiness and never exposes
+response text. Agent and control-plane Go suites, six redaction/diagnostic
+tests, 18 release workflow contract tests, `make contract`, and an isolated
+hashed setuptools wheel install passed locally. The actual invalid-report
+category awaits the next disposable Kind run; registration remains
+unqualified.
+
+Bounded Agent cycle-failure diagnostics and CI runtime-fixture correction —
+2026-12-17 (partial UPG-04/UPG-14): Agent readiness now reports only a
+closed-set cycle stage (for example, inventory collection or report upload)
+when a cycle fails; raw errors and credential-bearing details remain excluded.
+The registration smoke diagnostic allowlist exposes those stages safely.
+Agent tests passed with `go test ./... -count=1`; four diagnostic tests passed,
+including synthetic-secret omission. The exact PR #74 CI failure was the EE
+runtime test being invoked without its required Debian package fixtures and
+version/digest arguments. CI now fetches the two previously verified package
+artifacts over HTTPS, checks exact sizes and SHA-256 values, and supplies all
+required arguments in both component and multi-architecture evaluations. A
+local fetch reproduced both expected package hashes and sizes; the workflow
+YAML and Python syntax checks pass. Hosted runs `50103168310` and
+`50103181091` on source
+`816790384b724ec3561eab94d556d8606f6217df` executed the package/runtime checks
+and safe Agent stage diagnostics. The runtime test passed through its
+HIGH/CRITICAL scan, which then failed on the base-image setuptools finding;
+the Kind run identified report upload as the failed stage. Later source
+`8ab31823a13648d1f334537e4daa878225f058b8` narrowed the Kind response to
+`invalid_report`; both issues remain open pending the next exact-source run.
+No runtime maintenance qualification changes.
+
 Agent identity lifecycle observability and renewal controls — 2026-12-16
 (partial UPG-04/UPG-05/UPG-09/UPG-14/UPG-18): the Agent source now accepts a
 bounded configurable proactive Ed25519 identity renewal window, persists
@@ -2312,6 +2375,43 @@ chart evidence exists for the correction. Protected CI, successor-candidate
 artifact verification, a live Helm upgrade/rollback, Lease preservation, and
 RC9 recovery qualification remain pending. RC9 remains unchanged and no
 Community acceptance case is complete because of this source change alone.
+
+Restricted host authorization transport increment — 2026-12-14 (partial
+UPG-01/UPG-04/UPG-05/UPG-09/UPG-12/UPG-18): the Operator now supplies its
+existing Hub verification-key set to the opt-in Ansible executor. Before
+creating or observing an EE Job, the executor verifies that the original Hub
+signature is fresh and campaign-bound, and that its cluster, operation, node,
+action, and plan digest match the requested execution. The immutable EE request
+contains that unchanged signed command and cluster identity; both the request
+ConfigMap and Job are bound to the command digest. This is a transport and
+binding integration increment, not host-executor qualification: the restricted
+helper is not yet invoked by the Ansible playbook, secure package staging and
+helper installation are not yet integrated, the existing general playbooks
+still use Ansible privilege escalation, and no end-to-end KORDEX campaign was
+executed. Host execution must remain disabled until those gaps, independent
+review, and isolated VM recovery qualification are complete. Focused Operator
+execution, controller, and helper tests are recorded in the December 14
+execution evidence; no production or GCP image was rebuilt or deployed.
+
+Restricted helper cancellation increment — 2026-12-14 (partial UPG-04/UPG-09):
+the Debian helper now applies the signed policy execution timeout to package
+queries and mutation, handles termination by signaling the package-manager
+process group, persists the highest accepted fencing generation in its
+root-owned journal across process restart, records stale-fencing decisions,
+records interrupted installs, and consumes operation IDs so rejected or
+interrupted requests cannot be replayed. Focused tests verify fencing survives
+an Engine restart and cancellation during the package-install boundary is
+durably audited with replay rejection. A source-built helper was exercised through the exact no-argument
+sudo rule in an isolated Debian 13 container with networking disabled: the
+verified package moved from `1.16.2-2` to `1.16.6-0+deb13u1`; direct shell,
+direct `dpkg`, helper arguments, and replay were rejected. This used a
+test-signed helper request, not a Hub campaign: independent approval, Operator
+safety checks, Ansible invocation, integrated receipt, and VM recovery were
+not exercised. The helper is not yet invoked by the Ansible playbook, and the
+broad-become playbooks are unchanged. Host execution remains disabled pending
+the restricted playbook, secure artifact staging and installation path,
+independent review, and VM recovery qualification. Evidence:
+`/home/cyanide/.local/state/kordex/execution/gcp-runtime-window-20261214/evidence/host-executor-exact-source-runtime-20261214.json`.
 
 Multi-architecture image build-input rollover remediation — 2026-12-17
 (partial UPG-19/UPG-25; source-tested, image build and review pending): integrated develop CI run

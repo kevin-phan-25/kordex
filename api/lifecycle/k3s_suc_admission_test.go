@@ -88,6 +88,9 @@ func TestSUCVersionLabelValueIsKubernetesSafeAndStable(t *testing.T) {
 			t.Fatalf("SUC version label contains invalid character %q", char)
 		}
 	}
+	if got := SUCStatusVersion(version); got != "v1.36.7-k3s1" {
+		t.Fatalf("SUC status version normalization = %q, want v1.36.7-k3s1", got)
+	}
 }
 
 func TestValidateK3sSUCJobEnforcesNativeExecutionBoundary(t *testing.T) {

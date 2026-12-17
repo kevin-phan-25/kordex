@@ -20,3 +20,4 @@ data:
   k3sExecutorEnabled: "false"
   k3sSUCNamespace: system-upgrade
   k3sJobControllerPrincipal: system:kube-controller-manager
+  k3sTTLAfterFinishedControllerPrincipal: system:serviceaccount:kube-system:ttl-after-finished-controller

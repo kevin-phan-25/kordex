@@ -52,6 +52,9 @@ import (
 func TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed(t *testing.T) {
 	assets := os.Getenv("KUBEBUILDER_ASSETS")
 	if assets == "" {
+		if os.Getenv("KORDEX_REQUIRE_ENVTEST") == "true" {
+			t.Fatal("KUBEBUILDER_ASSETS is required when KORDEX_REQUIRE_ENVTEST=true")
+		}
 		t.Skip("KUBEBUILDER_ASSETS is required for the Kubernetes API-server admission test")
 	}
 	temp := t.TempDir()
@@ -97,7 +100,7 @@ func TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	boundary := &K3sBoundary{Reader: boundaryClient, Kube: adminKube, Dynamic: adminDynamic, OperationNamespace: "kordex-system", SUCNamespace: "system-upgrade", OperatorServiceAccount: "kordex-operator", JobControllerPrincipal: "system:serviceaccount:kube-system:job-controller"}
+	boundary := &K3sBoundary{Reader: boundaryClient, Kube: adminKube, Dynamic: adminDynamic, OperationNamespace: "kordex-system", SUCNamespace: "system-upgrade", OperatorServiceAccount: "kordex-operator", JobControllerPrincipal: "system:serviceaccount:kube-system:job-controller", TTLAfterFinishedControllerPrincipal: K3sTTLAfterFinishedControllerUser}
 	server.Register("/validate-k3s-execution", &controlleradmission.Webhook{Handler: boundary})
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -283,6 +286,12 @@ func TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed(t *testing.T) {
 	}
 	latestHash := strings.Repeat("a", 48)
 	createdPlan.Object["status"] = map[string]any{"latestHash": latestHash, "latestVersion": expectedPlan.Spec.Version}
+	if _, err := sucDynamic.Resource(sucPlanGVR).Namespace(expectedPlan.Metadata.Namespace).UpdateStatus(ctx, createdPlan.DeepCopy(), metav1.UpdateOptions{}); err == nil || !apierrors.IsForbidden(err) {
+		t.Fatalf("SUC status with the non-normalized K3s target was admitted: %v", err)
+	}
+	if err := unstructured.SetNestedField(createdPlan.Object, lifecycle.SUCStatusVersion(expectedPlan.Spec.Version), "status", "latestVersion"); err != nil {
+		t.Fatal(err)
+	}
 	createdPlan, err = sucDynamic.Resource(sucPlanGVR).Namespace(expectedPlan.Metadata.Namespace).UpdateStatus(ctx, createdPlan, metav1.UpdateOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -322,7 +331,7 @@ func TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed(t *testing.T) {
 	if err := boundaryClient.Status().Update(ctx, &pinnedController); err != nil {
 		t.Fatal(err)
 	}
-	if err := unstructured.SetNestedField(createdPlan.Object, expectedPlan.Spec.Version, "status", "latestVersion"); err != nil {
+	if err := unstructured.SetNestedField(createdPlan.Object, lifecycle.SUCStatusVersion(expectedPlan.Spec.Version), "status", "latestVersion"); err != nil {
 		t.Fatal(err)
 	}
 	if err := unstructured.SetNestedStringSlice(createdPlan.Object, []string{"worker-1-host"}, "status", "applying"); err != nil {
@@ -472,6 +481,17 @@ func TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed(t *testing.T) {
 	if _, err := adminKube.BatchV1().Jobs("system-upgrade").UpdateStatus(ctx, completedJob, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
+	ttlControllerConfig, err := admissionTestServiceAccountConfig(ctx, cfg, adminKube, boundaryClient, "kube-system", "ttl-after-finished-controller", "system-upgrade", "kordex-suc-ttl-controller", "batch", []string{"jobs"}, "delete")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ttlControllerKube, err := kubernetes.NewForConfig(ttlControllerConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ttlControllerKube.BatchV1().Jobs("system-upgrade").Delete(ctx, liveJob.Name, metav1.DeleteOptions{}); err == nil || !apierrors.IsForbidden(err) {
+		t.Fatalf("TTL-after-finished controller deleted the terminal Job before durable workload recovery: %v", err)
+	}
 	var fencedNode *corev1.Node
 	fencedNode, err = adminKube.CoreV1().Nodes().Get(ctx, "worker-1", metav1.GetOptions{})
 	if err != nil {
@@ -549,7 +569,7 @@ func TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed(t *testing.T) {
 	if _, err := adminKube.CoreV1().Pods("system-upgrade").Create(ctx, pod, metav1.CreateOptions{}); err == nil || !apierrors.IsForbidden(err) {
 		t.Fatalf("API server admitted a matching Pod submitted by an unauthorized principal: %v", err)
 	}
-	jobControllerConfig, err := admissionTestServiceAccountConfig(ctx, cfg, adminKube, boundaryClient, "kube-system", "job-controller", "system-upgrade", "kordex-suc-job-controller", "create")
+	jobControllerConfig, err := admissionTestServiceAccountConfig(ctx, cfg, adminKube, boundaryClient, "kube-system", "job-controller", "system-upgrade", "kordex-suc-job-controller", "", []string{"pods"}, "create")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -581,8 +601,12 @@ func TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed(t *testing.T) {
 	if err := boundaryClient.Status().Update(ctx, &maintenance); err != nil {
 		t.Fatal(err)
 	}
-	if err := sucKube.BatchV1().Jobs("system-upgrade").Delete(ctx, liveJob.Name, metav1.DeleteOptions{}); err != nil {
-		t.Fatalf("pinned SUC controller could not perform native TTL cleanup after durable workload recovery: %v", err)
+	// Kubernetes TTL cleanup must remain safe after the authorization expires:
+	// recovery is durable, the exact Job is terminal, and admission still binds
+	// deletion to its persisted UID.
+	boundary.Now = func() time.Time { return time.Now().Add(24 * time.Hour) }
+	if err := ttlControllerKube.BatchV1().Jobs("system-upgrade").Delete(ctx, liveJob.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("configured TTL-after-finished controller could not clean the exact Job after durable workload recovery: %v", err)
 	}
 	if err := adminDynamic.Resource(sucPlanGVR).Namespace(expectedPlan.Metadata.Namespace).Delete(ctx, expectedPlan.Metadata.Name, metav1.DeleteOptions{}); err == nil || !apierrors.IsForbidden(err) {
 		t.Fatalf("API server allowed an unauthorized identity to delete the operation-bound Plan: %v", err)
@@ -832,11 +856,11 @@ func newAdmissionTestClient(cfg *rest.Config) (client.Client, error) {
 	return client.New(cfg, client.Options{Scheme: scheme})
 }
 
-func admissionTestServiceAccountConfig(ctx context.Context, cfg *rest.Config, kube kubernetes.Interface, c client.Client, saNamespace, saName, targetNamespace, roleName, verb string) (*rest.Config, error) {
+func admissionTestServiceAccountConfig(ctx context.Context, cfg *rest.Config, kube kubernetes.Interface, c client.Client, saNamespace, saName, targetNamespace, roleName, apiGroup string, resources []string, verb string) (*rest.Config, error) {
 	if err := c.Create(ctx, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Namespace: saNamespace, Name: saName}}); err != nil {
 		return nil, err
 	}
-	role := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: targetNamespace, Name: roleName}, Rules: []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{verb}}}}
+	role := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: targetNamespace, Name: roleName}, Rules: []rbacv1.PolicyRule{{APIGroups: []string{apiGroup}, Resources: resources, Verbs: []string{verb}}}}
 	if err := c.Create(ctx, role); err != nil {
 		return nil, err
 	}

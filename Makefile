@@ -12,6 +12,9 @@ build:
 	go build -trimpath -o bin/kordex-security-audit-export ./control-plane/cmd/kordex-security-audit-export
 test:
 	go test ./api/... ./control-plane/... ./agent/... ./operator/... ./integrations/...
+	integrations/host-executor/test-install-host-executor.sh
+	python3 -m unittest scripts.test_authentication_contract -v
+	python3 -m unittest scripts.test_policy_catalog_readonly -v
 	python3 -m unittest scripts.test_offline_bundle_snapshot -v
 	bash scripts/test-push-offline-bundle.sh
 	bash scripts/test-offline-bundle-integrity.sh
@@ -36,6 +39,8 @@ fmt:
 	gofmt -w api control-plane agent operator integrations
 contract:
 	python3 scripts/check-openapi.py
+	python3 scripts/check_authentication_contract.py
+	python3 -m unittest scripts.test_authentication_contract -v
 	go test ./control-plane/internal/httpapi -run Contract
 
 .PHONY: generate envtest simulate
@@ -84,3 +89,4 @@ generate:
 envtest:
 	@test -n "$$KUBEBUILDER_ASSETS" || (echo 'Set KUBEBUILDER_ASSETS using setup-envtest'; exit 1)
 	KORDEX_REQUIRE_ENVTEST=true go test -count=1 ./operator/internal/controller
+	KORDEX_REQUIRE_ENVTEST=true go test -v -count=1 ./operator/internal/admission

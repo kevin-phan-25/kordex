@@ -629,12 +629,19 @@ sys.stdout.write(yaml.safe_dump_all(objects, sort_keys=False))
             for action in ('get', 'list'):
                 allowed = agent_can(action, 'maintenancepolicies.operations.kordex.local',
                                     kubeconfig=kubeconfig)
-                if allowed != maintenance_enabled:
+                # Policy and capability reads power read-only inventory and
+                # readiness in both profiles. The opt-in gates only the
+                # NodeMaintenance mutation verbs above.
+                if not allowed:
                     raise RuntimeError(label+' MaintenancePolicy '+action+
                                        ' authorization mismatch: allowed='+str(allowed))
+            for action in ('create', 'patch', 'update', 'delete'):
+                if agent_can(action, 'maintenancepolicies.operations.kordex.local',
+                             kubeconfig=kubeconfig):
+                    raise RuntimeError(label+' unexpectedly has MaintenancePolicy '+action)
             capability_get = agent_can('get', 'leases.coordination.k8s.io',
                                        'kordex-operator-capabilities', kubeconfig=kubeconfig)
-            if capability_get != maintenance_enabled:
+            if not capability_get:
                 raise RuntimeError(label+' operator-capabilities Lease authorization mismatch')
             if not agent_can('get', 'leases.coordination.k8s.io',
                              'kordex-maintenance-cluster-slot', kubeconfig=kubeconfig,
@@ -743,14 +750,17 @@ sys.stdout.write(yaml.safe_dump_all(objects, sort_keys=False))
             if observe_can(action, 'registrationrecoveries.operations.kordex.local'):
                 raise RuntimeError('Kustomize observe profile unexpectedly has recovery record '+action+' permission')
         for action in ('get', 'list'):
+            if not observe_can(action, 'maintenancepolicies.operations.kordex.local'):
+                raise RuntimeError('Kustomize observe profile cannot read maintenance policy evidence')
+        for action in ('create', 'patch', 'update', 'delete'):
             if observe_can(action, 'maintenancepolicies.operations.kordex.local'):
-                raise RuntimeError('Kustomize observe profile unexpectedly has maintenance policy access')
+                raise RuntimeError('Kustomize observe profile unexpectedly has MaintenancePolicy '+action)
         if (not observe_can('get', 'leases.coordination.k8s.io', 'kordex-hub-connection')
                 or not observe_can('update', 'leases.coordination.k8s.io', 'kordex-hub-connection')
-                or observe_can('get', 'leases.coordination.k8s.io', 'kordex-operator-capabilities')
+                or not observe_can('get', 'leases.coordination.k8s.io', 'kordex-operator-capabilities')
                 or agent_can('get', 'leases.coordination.k8s.io', 'kordex-maintenance-cluster-slot',
                              kubeconfig=observe_config, resource_namespace='kordex-operations-ledger')):
-            raise RuntimeError('Kustomize observe profile Lease permissions do not match the least-privilege contract')
+            raise RuntimeError('Kustomize observe profile Lease permissions do not match the read-only observation contract')
         if observe_can('get', 'leases.coordination.k8s.io', 'kordex-maintenance-cluster-slot',
                        resource_namespace='kordex-operations-ledger'):
             raise RuntimeError('inventory-only observe profile unexpectedly has recovery-ledger access')

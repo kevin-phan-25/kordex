@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -17,6 +19,8 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
+
+	"kordex.local/api/protocol"
 )
 
 func TestCollectInventoryPagesFollowsContinuationInOneSnapshot(t *testing.T) {
@@ -180,8 +184,11 @@ func TestWorkloadInventoryPaginationAndFailedContinuationAreExplicit(t *testing.
 				if inventory.State != "Observed" {
 					t.Fatalf("complete multi-page inventory state=%q reason=%q resourceVersions=%+v storage=%+v", inventory.State, inventory.ReasonCode, inventory.ResourceVersions, inventory.StorageSystems)
 				}
-				if inventory.ResourceVersions["pods"] != "42" || inventory.ResourceVersions["nodes"] != "42" || len(inventory.ResourceVersions) != 12 {
+				if inventory.ResourceVersions["pods"] != "42" || inventory.ResourceVersions["nodes"] != "42" || inventory.ResourceVersions["jobs"] != "42" || len(inventory.ResourceVersions) < protocol.MaxWorkloadInventoryResourceVersions-1 || len(inventory.ResourceVersions) > protocol.MaxWorkloadInventoryResourceVersions {
 					t.Fatalf("complete per-resource snapshot versions missing: %+v", inventory.ResourceVersions)
+				}
+				if err := inventory.Validate(time.Now().UTC()); err != nil {
+					t.Fatalf("collected inventory failed protocol validation: %v", err)
 				}
 				if !inventory.PodObservationsComplete || len(inventory.PodObservations) != 2 || inventory.PodObservations[1].UID != "pod-uid-2" {
 					t.Fatalf("complete pod status observations missing: %+v", inventory.PodObservations)
@@ -291,6 +298,8 @@ func listResponseForResource(resource string) (runtime.Object, bool, error) {
 		return &appsv1.DeploymentList{ListMeta: meta}, true, nil
 	case "replicasets":
 		return &appsv1.ReplicaSetList{ListMeta: meta}, true, nil
+	case "jobs":
+		return &batchv1.JobList{ListMeta: meta}, true, nil
 	case "statefulsets":
 		return &appsv1.StatefulSetList{ListMeta: meta}, true, nil
 	case "daemonsets":

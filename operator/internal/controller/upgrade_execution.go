@@ -746,12 +746,15 @@ func upgradeJobRequest(m *operations.NodeMaintenance, permit protocol.Maintenanc
 		OperationID: permit.OperationID,
 		OwnerName:   m.Name,
 		OwnerUID:    m.UID,
+		ClusterID:   permit.ClusterID,
+		ClusterUID:  permit.ClusterUID,
 		NodeName:    permit.NodeName,
 		NodeUID:     permit.NodeUID,
 		Address:     address,
 		PlanDigest:  permit.PlanDigest,
 		Phase:       phase,
 		Policy:      policy,
+		Command:     m.Spec.Command(),
 	}
 	if phase == execution.EEPhaseReboot {
 		checkpoint := m.Status.UpgradeCheckpoint

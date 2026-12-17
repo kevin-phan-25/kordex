@@ -139,9 +139,10 @@ func validEvidenceText(value string, limit int) bool {
 }
 
 type MaintenancePolicyCatalog struct {
-	ObservedAt   time.Time                       `json:"observedAt"`
-	Capabilities *OperatorCapabilities           `json:"operatorCapabilities,omitempty"`
-	Items        []MaintenancePolicyCatalogEntry `json:"items"`
+	ObservedAt                 time.Time                       `json:"observedAt"`
+	MaintenanceDeliveryEnabled *bool                           `json:"maintenanceDeliveryEnabled,omitempty"`
+	Capabilities               *OperatorCapabilities           `json:"operatorCapabilities,omitempty"`
+	Items                      []MaintenancePolicyCatalogEntry `json:"items"`
 }
 
 // OperatorCapabilities is an agent-relayed, short-lived report from the local

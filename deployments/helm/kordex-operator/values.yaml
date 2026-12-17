@@ -52,6 +52,10 @@ k3sAdmission:
   enabled: false
   sucNamespace: system-upgrade
   jobControllerPrincipal: system:kube-controller-manager
+  # When kube-controller-manager uses per-controller ServiceAccounts, this is
+  # the identity used by its TTL-after-finished controller. Otherwise the
+  # shared kube-controller-manager identity above performs TTL cleanup.
+  ttlAfterFinishedControllerPrincipal: system:serviceaccount:kube-system:ttl-after-finished-controller
   tlsSecretName: kordex-operator-admission
   caBundle: ""
   # Restrict webhook Service ingress to the Kubernetes API server's source

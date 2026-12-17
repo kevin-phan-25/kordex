@@ -34,8 +34,9 @@ import (
 )
 
 const (
-	K3sOperationAnnotation = "kordex.io/operation-id"
-	K3sJobControllerUser   = "system:kube-controller-manager"
+	K3sOperationAnnotation            = "kordex.io/operation-id"
+	K3sJobControllerUser              = "system:kube-controller-manager"
+	K3sTTLAfterFinishedControllerUser = "system:serviceaccount:kube-system:ttl-after-finished-controller"
 )
 
 var sucPlanGVR = schema.GroupVersionResource{Group: "upgrade.cattle.io", Version: "v1", Resource: "plans"}
@@ -45,16 +46,17 @@ var sucPlanGVR = schema.GroupVersionResource{Group: "upgrade.cattle.io", Version
 // The execution capability remains unavailable unless a separately configured
 // Kordex controller advances the durable checkpoint before unpausing a Job.
 type K3sBoundary struct {
-	Reader                 client.Reader
-	Kube                   kubernetes.Interface
-	Dynamic                dynamic.Interface
-	Keys                   map[string]ed25519.PublicKey
-	ClusterID              string
-	OperationNamespace     string
-	SUCNamespace           string
-	OperatorServiceAccount string
-	JobControllerPrincipal string
-	Now                    func() time.Time
+	Reader                              client.Reader
+	Kube                                kubernetes.Interface
+	Dynamic                             dynamic.Interface
+	Keys                                map[string]ed25519.PublicKey
+	ClusterID                           string
+	OperationNamespace                  string
+	SUCNamespace                        string
+	OperatorServiceAccount              string
+	JobControllerPrincipal              string
+	TTLAfterFinishedControllerPrincipal string
+	Now                                 func() time.Time
 }
 
 func (b *K3sBoundary) Handle(ctx context.Context, req admission.Request) admission.Response {
@@ -117,7 +119,7 @@ func (b *K3sBoundary) handleSUCNode(ctx context.Context, req admission.Request) 
 		return admission.Denied("SUC Node update target is not held by the operation's local safety fence")
 	}
 	latestVersion, found, err := unstructured.NestedString(plan.Object, "status", "latestVersion")
-	if err != nil || !found || latestVersion != state.permit.K3sTransition.TargetVersion {
+	if err != nil || !found || latestVersion != lifecycle.SUCStatusVersion(state.permit.K3sTransition.TargetVersion) {
 		return admission.Denied("SUC Plan has not resolved the operation's exact target version")
 	}
 	job, err := b.Kube.BatchV1().Jobs(b.SUCNamespace).Get(ctx, checkpoint.JobName, metav1.GetOptions{})
@@ -242,6 +244,10 @@ func (b *K3sBoundary) handlePlan(ctx context.Context, req admission.Request) adm
 			}
 			if err := comparePlanObject(plan, expected); err != nil {
 				return admission.Denied(err.Error())
+			}
+			latestVersion, found, err := unstructured.NestedString(plan.Object, "status", "latestVersion")
+			if err != nil || !found || latestVersion != lifecycle.SUCStatusVersion(state.permit.K3sTransition.TargetVersion) {
+				return admission.Denied("SUC Plan status must report the exact normalized target version bound to the operation")
 			}
 			if err := b.verifyController(ctx, state.policy.Spec.K3sUpgrade); err != nil {
 				return denyOrError(err)
@@ -374,8 +380,25 @@ func (b *K3sBoundary) handleJob(ctx context.Context, req admission.Request) admi
 	} else if req.Operation == admissionv1.Delete {
 		operator := "system:serviceaccount:" + b.OperationNamespace + ":" + b.OperatorServiceAccount
 		controller := b.sucControllerPrincipal(ctx, state)
-		if (req.UserInfo.Username != operator && req.UserInfo.Username != controller) || state.checkpoint.JobUID == "" || string(job.UID) != state.checkpoint.JobUID || state.checkpoint.Phase != protocol.K3sCheckpointWorkloadRecovery || !state.checkpoint.WorkloadsRecovered {
-			return admission.Denied("Job cleanup requires the local Operator or pinned SUC controller after verified workload recovery for the exact Job UID")
+		terminal := false
+		for _, condition := range job.Status.Conditions {
+			if condition.Status == corev1.ConditionTrue && (condition.Type == batchv1.JobComplete || condition.Type == batchv1.JobFailed) {
+				terminal = true
+				break
+			}
+		}
+		recovered := state.checkpoint.WorkloadsRecovered && (state.checkpoint.Phase == protocol.K3sCheckpointWorkloadRecovery || state.checkpoint.Phase == protocol.K3sCheckpointCompleted)
+		jobController := b.JobControllerPrincipal
+		principalAllowed := isSUCJobCleanupPrincipalAllowed(req.UserInfo.Username, operator, controller, jobController, b.TTLAfterFinishedControllerPrincipal)
+		if state.checkpoint.JobUID == "" || string(job.UID) != state.checkpoint.JobUID || !terminal || job.Status.Active != 0 {
+			return admission.Denied("Job cleanup requires a terminal exact-UID operation Job and durable workload recovery")
+		}
+		if !recovered {
+			if !operatorMayDeleteFencedK3sJob(req.UserInfo.Username, operator, state.checkpoint, &job, node, state.permit.OperationID, state.maintenance.UID) {
+				return admission.Denied("Job cleanup before workload recovery is limited to the local Operator while the exact node remains fenced")
+			}
+		} else if !principalAllowed {
+			return admission.Denied("Job cleanup after recovery requires the owning Operator or configured SUC cleanup controller")
 		}
 		if err := lifecycle.ValidateK3sSUCJob(expected, latestHash, state.policy.Spec.K3sUpgrade.SUCControllerName, node, &job, job.Spec.Parallelism != nil && *job.Spec.Parallelism == 1, state.checkpoint.JobUID); err != nil {
 			return admission.Denied("cleanup target no longer matches the operation-bound Job")
@@ -410,6 +433,26 @@ func (b *K3sBoundary) handleJob(ctx context.Context, req admission.Request) admi
 		return denyOrError(err)
 	}
 	return admission.Allowed("SUC Job matches the operation-bound execution profile")
+}
+
+func isSUCJobCleanupPrincipalAllowed(principal, operator, sucController, jobController, ttlAfterFinishedController string) bool {
+	return principal == operator || principal == sucController ||
+		(jobController != "" && principal == jobController) ||
+		(ttlAfterFinishedController != "" && principal == ttlAfterFinishedController)
+}
+
+func operatorMayDeleteFencedK3sJob(principal, operator string, checkpoint protocol.K3sUpgradeCheckpoint, job *batchv1.Job, node *corev1.Node, operationID string, maintenanceUID types.UID) bool {
+	if principal != operator || job == nil || node == nil || !checkpoint.MutationMayHaveStarted || checkpoint.JobUID == "" || string(job.UID) != checkpoint.JobUID || job.Status.Active != 0 ||
+		(checkpoint.Phase != protocol.K3sCheckpointRecoveryRequired && checkpoint.Phase != protocol.K3sCheckpointManualIntervention) ||
+		!node.Spec.Unschedulable || node.Annotations[execution.OwnerAnnotation] != string(maintenanceUID) || node.Labels[lifecycle.K3sUpgradeOperationLabel] != operationID {
+		return false
+	}
+	for _, condition := range job.Status.Conditions {
+		if condition.Status == corev1.ConditionTrue && (condition.Type == batchv1.JobComplete || condition.Type == batchv1.JobFailed) {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *K3sBoundary) handlePod(ctx context.Context, req admission.Request) admission.Response {

@@ -1,13 +1,35 @@
 ---
 - name: Kordex Red Hat family upgrade
   hosts: kordex_target
-  gather_facts: true
+  # Establish that SSH authenticated an unprivileged service account before
+  # any become-enabled host inspection or mutation task can run.
+  gather_facts: false
   become: true
   vars:
     kordex_request: "{{ lookup('file', '/etc/kordex/request.json') | from_json }}"
     kordex_policy: "{{ kordex_request.policy }}"
     kordex_reboot_timeout_seconds: "{{ (kordex_policy.rebootTimeout | int) // 1000000000 }}"
   tasks:
+    - name: Read SSH login UID before privilege escalation
+      ansible.builtin.command:
+        argv: [id, -u]
+      become: false
+      register: kordex_ssh_login_uid
+      changed_when: false
+
+    - name: Require a non-root SSH service identity
+      ansible.builtin.assert:
+        that:
+          - kordex_ssh_login_uid.rc == 0
+          - kordex_ssh_login_uid.stdout | trim is match('^[1-9][0-9]*$')
+        fail_msg: host execution requires SSH as a non-root service identity
+      become: false
+
+    - name: Gather minimum host facts as the SSH service identity
+      ansible.builtin.setup:
+        gather_subset: [min]
+      become: false
+
     - name: Check requested operating system identity
       ansible.builtin.assert:
         that:

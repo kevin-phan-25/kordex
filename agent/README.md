@@ -1,6 +1,6 @@
 # Outbound inventory agent
 
-The Go agent enrolls a cluster, authenticates with persisted Ed25519 identity, rotates keys, sends heartbeats and reports Kubernetes node/OS inventory. With KORDEX_ENABLE_MAINTENANCE=true, it also delivers signed permits to the operator CRD inbox and renews a short-lived hub-connection Lease only after durable synchronization. It has no node/eviction, host maintenance or shell-execution permission.
+The Go agent enrolls a cluster, authenticates with persisted Ed25519 identity, rotates keys, sends heartbeats and reports Kubernetes node/OS inventory. It reports read-only MaintenancePolicy and Operator capability observations even when maintenance is disabled, so readiness remains visible without enabling execution. The signed policy-catalog report includes `maintenanceDeliveryEnabled`; older agent versions omit it, so the Hub displays that state as unreported. With KORDEX_ENABLE_MAINTENANCE=true, it also delivers signed permits to the operator CRD inbox and renews a short-lived hub-connection Lease only after durable synchronization. It has no node/eviction, host maintenance or shell-execution permission.
 
 Build from the repository root:
 
