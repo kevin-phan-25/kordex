@@ -88,7 +88,7 @@ type RegistrationRetirementRepository interface {
 }
 
 func (s *Server) registerFleetRoutes(mux *http.ServeMux) {
-	for _, route := range []string{"GET /v1/organizations/{organizationID}/fleets", "POST /v1/organizations/{organizationID}/fleets", "GET /v1/organizations/{organizationID}/clusters", "POST /v1/organizations/{organizationID}/clusters", "GET /v1/organizations/{organizationID}/maintenance-readiness", "GET /v1/organizations/{organizationID}/workloads/pods", "GET /v1/organizations/{organizationID}/workloads/events", "GET /v1/organizations/{organizationID}/workloads/incidents", "POST /v1/organizations/{organizationID}/workloads/log-requests", "GET /v1/organizations/{organizationID}/workloads/log-requests/{requestID}", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/revoke", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/nodes", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-policies", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-readiness", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads/pods", "GET /v1/organizations/{organizationID}/memberships", "PUT /v1/organizations/{organizationID}/memberships"} {
+	for _, route := range []string{"GET /v1/organizations/{organizationID}/fleets", "POST /v1/organizations/{organizationID}/fleets", "GET /v1/organizations/{organizationID}/clusters", "POST /v1/organizations/{organizationID}/clusters", "GET /v1/organizations/{organizationID}/maintenance-readiness", "POST /v1/organizations/{organizationID}/maintenance-plans/dry-run", "GET /v1/organizations/{organizationID}/workloads/pods", "GET /v1/organizations/{organizationID}/workloads/events", "GET /v1/organizations/{organizationID}/workloads/incidents", "POST /v1/organizations/{organizationID}/workloads/log-requests", "GET /v1/organizations/{organizationID}/workloads/log-requests/{requestID}", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/revoke", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/nodes", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-policies", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-readiness", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads/pods", "GET /v1/organizations/{organizationID}/memberships", "PUT /v1/organizations/{organizationID}/memberships"} {
 		mux.Handle(route, s.auth(http.HandlerFunc(s.fleetAdmin)))
 	}
 	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries", s.auth(http.HandlerFunc(s.registrationRecoveryAdmin)))
@@ -370,6 +370,8 @@ func (s *Server) fleetAdmin(w http.ResponseWriter, r *http.Request) {
 		write(w, 200, catalog)
 	case "GET /v1/organizations/{organizationID}/maintenance-readiness":
 		s.handleFleetMaintenanceReadiness(w, r, repo, org)
+	case "POST /v1/organizations/{organizationID}/maintenance-plans/dry-run":
+		s.handleMaintenancePlanDryRun(w, r, repo, org)
 	case "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-readiness":
 		s.handleMaintenanceReadiness(w, r, repo, org, cluster)
 	case "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads":
@@ -601,6 +603,89 @@ func (s *Server) handleFleetMaintenanceReadiness(w http.ResponseWriter, r *http.
 	}
 	summary := protocol.AssessFleetMaintenanceReadiness(org, inputs, op, now)
 	write(w, 200, summary)
+}
+
+func (s *Server) handleMaintenancePlanDryRun(w http.ResponseWriter, r *http.Request, repo FleetRepository, org string) {
+	var req protocol.MaintenancePlanRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	for _, cid := range req.ClusterIDs {
+		if !validID(cid) {
+			problem(w, 400, "invalid_cluster_id")
+			return
+		}
+	}
+	if err := req.Validate(); err != nil {
+		problem(w, 400, "invalid_maintenance_plan_request")
+		return
+	}
+	clusters, err := repo.ListClusters(r.Context(), org, 500, 0)
+	if err != nil {
+		s.failure(w, r, err)
+		return
+	}
+	wlRepo, hasWL := s.repo.(WorkloadInventoryRepository)
+	now := time.Now().UTC()
+	inputs := make([]protocol.ReadinessAssessmentInput, 0, len(clusters))
+	for _, c := range clusters {
+		nodes, err := repo.ListNodes(r.Context(), org, c.ID, 500, 0)
+		if err != nil {
+			s.failure(w, r, err)
+			return
+		}
+		catalogSnap, err := repo.MaintenancePolicyCatalog(r.Context(), org, c.ID)
+		if err != nil {
+			s.failure(w, r, err)
+			return
+		}
+		var catalog *protocol.MaintenancePolicyCatalog
+		if catalogSnap.ObservedAt != nil || len(catalogSnap.Items) > 0 || catalogSnap.Capabilities != nil {
+			catalog = &protocol.MaintenancePolicyCatalog{
+				Items:        catalogSnap.Items,
+				Capabilities: catalogSnap.Capabilities,
+			}
+			if catalogSnap.ObservedAt != nil {
+				catalog.ObservedAt = *catalogSnap.ObservedAt
+			}
+		}
+		var wlInv *protocol.ClusterWorkloadInventory
+		var wlObs *time.Time
+		wlFresh := false
+		if hasWL {
+			wlSnap, err := wlRepo.ClusterWorkloadInventory(r.Context(), org, c.ID)
+			if err != nil {
+				s.failure(w, r, err)
+				return
+			}
+			wlInv = wlSnap.Inventory
+			wlObs = wlSnap.ObservedAt
+			wlFresh = wlSnap.Fresh
+		}
+		invFresh := c.ObservedAt != nil && now.Sub(*c.ObservedAt) <= 90*time.Second
+		inputs = append(inputs, protocol.ReadinessAssessmentInput{
+			ClusterID:                  c.ID,
+			ClusterName:                c.Name,
+			Connected:                  c.Connected,
+			RegistrationLifecycleState: c.RegistrationLifecycleState,
+			LastHeartbeatAt:            c.LastHeartbeatAt,
+			InventoryObservedAt:        c.ObservedAt,
+			InventoryFresh:             invFresh,
+			Nodes:                      nodes,
+			WorkloadInventory:          wlInv,
+			WorkloadInventoryObserved:  wlObs,
+			WorkloadInventoryFresh:     wlFresh,
+			PolicyCatalog:              catalog,
+			PolicyCatalogObserved:      catalogSnap.ObservedAt,
+			PolicyCatalogFresh:         catalogSnap.Fresh,
+		})
+	}
+	plan, err := protocol.PlanFleetMaintenance(org, inputs, req, now)
+	if err != nil {
+		problem(w, 400, "invalid_maintenance_plan_request")
+		return
+	}
+	write(w, 200, plan)
 }
 
 func fleetIssueIncidentFilter(w http.ResponseWriter, r *http.Request) (store.FleetIssueIncidentFilter, bool) {

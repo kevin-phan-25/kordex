@@ -67,6 +67,9 @@ type ReadinessFinding struct {
 
 // ApplicationContractSignal distinguishes application presence from verified
 // health and contract satisfaction without mutating application topology.
+// Canonical 7-state ContractStatus values:
+// NotDetected | DetectedHealthUnverified | HealthVerified | ContractAvailable |
+// ContractSatisfied | Unsupported | Unknown.
 type ApplicationContractSignal struct {
 	Adapter                   string     `json:"adapter"` // local-pv | rook-ceph | longhorn | mongodb | postgresql | statefulset | host-network | kubevirt | gpu-hardware
 	State                     string     `json:"state"`   // Observed | NotDetected | Unknown
@@ -82,6 +85,70 @@ type ApplicationContractSignal struct {
 	AffectedResources         []string   `json:"affectedResources"`
 	Summary                   string     `json:"summary"`
 	HumanInterventionRequired bool       `json:"humanInterventionRequired"`
+}
+
+// Validate enforces strict consistency across the 7 canonical application
+// contract states so contradictory combinations cannot claim verified health
+// or satisfied contracts.
+func (s ApplicationContractSignal) Validate() error {
+	validStatuses := []string{"NotDetected", "DetectedHealthUnverified", "HealthVerified", "ContractAvailable", "ContractSatisfied", "Unsupported", "Unknown"}
+	if !slices.Contains(validStatuses, s.ContractStatus) {
+		return fmt.Errorf("invalid application contract status %q", s.ContractStatus)
+	}
+	if s.HealthVerified && (!s.Detected || !s.HealthObservable) {
+		return fmt.Errorf("adapter %s cannot claim healthVerified without detected and observable health", s.Adapter)
+	}
+	if s.ContractSatisfied && (!s.ContractAvailable || !s.HealthVerified) {
+		return fmt.Errorf("adapter %s cannot claim contractSatisfied without available contract and verified health", s.Adapter)
+	}
+	if s.ContractStatus == "ContractSatisfied" && !s.ContractSatisfied {
+		return fmt.Errorf("adapter %s ContractStatus=ContractSatisfied requires contractSatisfied=true", s.Adapter)
+	}
+	if s.ContractStatus == "HealthVerified" && !s.HealthVerified {
+		return fmt.Errorf("adapter %s ContractStatus=HealthVerified requires healthVerified=true", s.Adapter)
+	}
+	if s.ContractStatus == "NotDetected" && s.Detected {
+		return fmt.Errorf("adapter %s ContractStatus=NotDetected contradicts detected=true", s.Adapter)
+	}
+	return nil
+}
+
+// Validate checks internal reconciliation of node counts and application signals.
+func (r MaintenanceReadinessReport) Validate() error {
+	if !r.AdvisoryOnly {
+		return fmt.Errorf("maintenance readiness report must be advisoryOnly")
+	}
+	for _, sig := range r.ApplicationSignals {
+		if err := sig.Validate(); err != nil {
+			return err
+		}
+	}
+	for _, op := range r.Operations {
+		sum := op.EligibleNodes + op.ConditionalNodes + op.BlockedNodes + op.UnknownNodes + op.UnsupportedNodes
+		if sum != len(op.Nodes) {
+			return fmt.Errorf("operation %s node counts (%d) do not reconcile with nodes slice (%d)", op.Operation, sum, len(op.Nodes))
+		}
+	}
+	return nil
+}
+
+// Validate checks fleet totals reconcile exactly with per-cluster summaries.
+func (f FleetMaintenanceReadinessSummary) Validate() error {
+	if !f.AdvisoryOnly {
+		return fmt.Errorf("fleet readiness summary must be advisoryOnly")
+	}
+	var totalNodes, eligible, conditional, blocked, unknown int
+	for _, c := range f.Clusters {
+		totalNodes += c.TotalNodes
+		eligible += c.EligibleNodes
+		conditional += c.ConditionalNodes
+		blocked += c.BlockedNodes
+		unknown += c.UnknownNodes
+	}
+	if f.TotalClusters != len(f.Clusters) || f.TotalNodes != totalNodes || f.EligibleNodes != eligible || f.ConditionalNodes != conditional || f.BlockedNodes != blocked || f.UnknownNodes != unknown {
+		return fmt.Errorf("fleet readiness summary totals do not reconcile with per-cluster breakdown")
+	}
+	return nil
 }
 
 // NodeOperationReadiness evaluates one node for one specific operation.

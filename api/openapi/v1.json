@@ -12239,6 +12239,54 @@
           }
         }
       }
+    },
+    "/v1/organizations/{organizationID}/maintenance-plans/dry-run": {
+      "post": {
+        "summary": "Generate an advisory, read-only maintenance wave plan (dry-run only)",
+        "description": "Produces deterministic canary, control-plane, and failure-domain-aware worker maintenance waves with explicit deferred/excluded node reasons. Does not create operations, cordon nodes, evict workloads, or grant execution authorization.",
+        "parameters": [
+          {
+            "name": "organizationID",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MaintenancePlanRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Advisory dry-run maintenance wave plan",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdvisoryMaintenancePlan"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid maintenance plan request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -19128,6 +19176,136 @@
             "type": "array",
             "items": {
               "type": "object"
+            }
+          }
+        }
+      },
+      "MaintenancePlanRequest": {
+        "type": "object",
+        "properties": {
+          "operation": {
+            "$ref": "#/components/schemas/ReadinessOperation"
+          },
+          "clusterIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "maxConcurrentPerCluster": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10
+          },
+          "maxNodesPerWave": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50
+          },
+          "canaryCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 3
+          },
+          "failureDomainLabel": {
+            "type": "string"
+          },
+          "measuredNodeMinutesMin": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "measuredNodeMinutesMax": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "AdvisoryMaintenancePlan": {
+        "type": "object",
+        "required": [
+          "schemaVersion",
+          "organizationId",
+          "generatedAt",
+          "operation",
+          "advisoryOnly",
+          "authorizationGranted",
+          "localOperatorVetoRetained",
+          "reassessmentRequiredBeforeExecution",
+          "notice",
+          "totalCandidateNodes",
+          "plannedNodes",
+          "deferredCount",
+          "excludedCount",
+          "waves",
+          "deferredNodes",
+          "excludedNodes",
+          "recoveryPrerequisites"
+        ],
+        "properties": {
+          "schemaVersion": {
+            "type": "integer"
+          },
+          "organizationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "generatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "operation": {
+            "$ref": "#/components/schemas/ReadinessOperation"
+          },
+          "advisoryOnly": {
+            "type": "boolean"
+          },
+          "authorizationGranted": {
+            "type": "boolean"
+          },
+          "localOperatorVetoRetained": {
+            "type": "boolean"
+          },
+          "reassessmentRequiredBeforeExecution": {
+            "type": "boolean"
+          },
+          "notice": {
+            "type": "string"
+          },
+          "totalCandidateNodes": {
+            "type": "integer"
+          },
+          "plannedNodes": {
+            "type": "integer"
+          },
+          "deferredCount": {
+            "type": "integer"
+          },
+          "excludedCount": {
+            "type": "integer"
+          },
+          "waves": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "deferredNodes": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "excludedNodes": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "recoveryPrerequisites": {
+            "type": "array",
+            "items": {
+              "type": "string"
             }
           }
         }

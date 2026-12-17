@@ -1,0 +1,380 @@
+package protocol
+
+import (
+	"fmt"
+	"slices"
+	"sort"
+	"time"
+)
+
+// MaintenancePlanRequest specifies parameters for an advisory, read-only
+// dry-run maintenance wave recommendation.
+type MaintenancePlanRequest struct {
+	Operation               ReadinessOperation `json:"operation"`
+	ClusterIDs              []string           `json:"clusterIds,omitempty"`
+	MaxConcurrentPerCluster int                `json:"maxConcurrentPerCluster,omitempty"`
+	MaxNodesPerWave         int                `json:"maxNodesPerWave,omitempty"`
+	CanaryCount             int                `json:"canaryCount,omitempty"`
+	FailureDomainLabel      string             `json:"failureDomainLabel,omitempty"`
+	MeasuredNodeMinutesMin  int                `json:"measuredNodeMinutesMin,omitempty"`
+	MeasuredNodeMinutesMax  int                `json:"measuredNodeMinutesMax,omitempty"`
+}
+
+// Validate normalizes and bounds dry-run planning parameters.
+func (r *MaintenancePlanRequest) Validate() error {
+	if r.Operation == "" {
+		r.Operation = OperationDrainAndVerify
+	}
+	if !slices.Contains(SupportedReadinessOperations, r.Operation) {
+		return fmt.Errorf("unsupported planning operation %q", r.Operation)
+	}
+	if r.MaxConcurrentPerCluster == 0 {
+		r.MaxConcurrentPerCluster = 1
+	}
+	if r.MaxConcurrentPerCluster < 1 || r.MaxConcurrentPerCluster > 10 {
+		return fmt.Errorf("maxConcurrentPerCluster must be between 1 and 10")
+	}
+	if r.MaxNodesPerWave == 0 {
+		r.MaxNodesPerWave = 5
+	}
+	if r.MaxNodesPerWave < 1 || r.MaxNodesPerWave > 50 {
+		return fmt.Errorf("maxNodesPerWave must be between 1 and 50")
+	}
+	if r.CanaryCount == 0 {
+		r.CanaryCount = 1
+	}
+	if r.CanaryCount < 0 || r.CanaryCount > 3 {
+		return fmt.Errorf("canaryCount must be between 0 and 3")
+	}
+	if r.FailureDomainLabel == "" {
+		r.FailureDomainLabel = "topology.kubernetes.io/zone"
+	}
+	if r.MeasuredNodeMinutesMin < 0 || r.MeasuredNodeMinutesMax < 0 || (r.MeasuredNodeMinutesMax > 0 && r.MeasuredNodeMinutesMin > r.MeasuredNodeMinutesMax) {
+		return fmt.Errorf("invalid measured duration range")
+	}
+	return nil
+}
+
+// PlannedNodeTarget represents one advisory node target inside a wave.
+type PlannedNodeTarget struct {
+	ClusterID              string          `json:"clusterId"`
+	ClusterName            string          `json:"clusterName,omitempty"`
+	NodeName               string          `json:"nodeName"`
+	NodeUID                string          `json:"nodeUid"`
+	ControlPlane           bool            `json:"controlPlane"`
+	FailureDomain          string          `json:"failureDomain"`
+	TechnicalReadiness     ReadinessStatus `json:"technicalReadiness"`
+	ExecutionAuthorization string          `json:"executionAuthorization"`
+	ReassessmentRequired   bool            `json:"reassessmentRequired"`
+}
+
+// PlannedWave groups advisory targets with explicit concurrency and safety constraints.
+type PlannedWave struct {
+	WaveNumber              int                 `json:"waveNumber"`
+	Kind                    string              `json:"kind"` // control-plane | canary | worker
+	MaxConcurrentPerCluster int                 `json:"maxConcurrentPerCluster"`
+	FailureDomains          []string            `json:"failureDomains"`
+	EstimatedMinMinutes     int                 `json:"estimatedMinMinutes"`
+	EstimatedMaxMinutes     int                 `json:"estimatedMaxMinutes"`
+	DurationEstimateSource  string              `json:"durationEstimateSource"` // MeasuredHistoricalEvidence | DefaultHeuristicUncertain
+	Constraints             []string            `json:"constraints"`
+	Targets                 []PlannedNodeTarget `json:"targets"`
+}
+
+// ExcludedNodePlan explains why a node was deferred or excluded from waves.
+type ExcludedNodePlan struct {
+	ClusterID   string          `json:"clusterId"`
+	ClusterName string          `json:"clusterName,omitempty"`
+	NodeName    string          `json:"nodeName"`
+	NodeUID     string          `json:"nodeUid"`
+	Disposition string          `json:"disposition"` // Deferred | Excluded
+	Status      ReadinessStatus `json:"status"`
+	ReasonCodes []string        `json:"reasonCodes"`
+	Remediation []string        `json:"remediation"`
+}
+
+// AdvisoryMaintenancePlan is a deterministic, dry-run recommendation. It never
+// grants execution permission, never mutates clusters, and never overrides the
+// local Operator's live safety veto.
+type AdvisoryMaintenancePlan struct {
+	SchemaVersion                       int                `json:"schemaVersion"`
+	OrganizationID                      string             `json:"organizationId"`
+	GeneratedAt                         time.Time          `json:"generatedAt"`
+	Operation                           ReadinessOperation `json:"operation"`
+	AdvisoryOnly                        bool               `json:"advisoryOnly"`
+	AuthorizationGranted                bool               `json:"authorizationGranted"`
+	LocalOperatorVetoRetained           bool               `json:"localOperatorVetoRetained"`
+	ReassessmentRequiredBeforeExecution bool               `json:"reassessmentRequiredBeforeExecution"`
+	Notice                              string             `json:"notice"`
+	TotalCandidateNodes                 int                `json:"totalCandidateNodes"`
+	PlannedNodes                        int                `json:"plannedNodes"`
+	DeferredCount                       int                `json:"deferredCount"`
+	ExcludedCount                       int                `json:"excludedCount"`
+	Waves                               []PlannedWave      `json:"waves"`
+	DeferredNodes                       []ExcludedNodePlan `json:"deferredNodes"`
+	ExcludedNodes                       []ExcludedNodePlan `json:"excludedNodes"`
+	RecoveryPrerequisites               []string           `json:"recoveryPrerequisites"`
+}
+
+// PlanFleetMaintenance deterministically builds canary, control-plane (for
+// server-first K3s upgrades), and failure-domain-aware worker maintenance waves
+// while enforcing cumulative disruption bounds and explicit exclusions.
+func PlanFleetMaintenance(orgID string, inputs []ReadinessAssessmentInput, req MaintenancePlanRequest, now time.Time) (AdvisoryMaintenancePlan, error) {
+	if err := req.Validate(); err != nil {
+		return AdvisoryMaintenancePlan{}, err
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+
+	clusterFilter := map[string]bool{}
+	for _, cid := range req.ClusterIDs {
+		clusterFilter[cid] = true
+	}
+
+	plan := AdvisoryMaintenancePlan{
+		SchemaVersion:                       1,
+		OrganizationID:                      orgID,
+		GeneratedAt:                         now,
+		Operation:                           req.Operation,
+		AdvisoryOnly:                        true,
+		AuthorizationGranted:                false,
+		LocalOperatorVetoRetained:           true,
+		ReassessmentRequiredBeforeExecution: true,
+		Notice:                              "Advisory dry-run plan only: wave membership does not authorize simultaneous execution. Each operation requires explicit approval, fresh reassessment, and local Operator safety validation.",
+		Waves:                               []PlannedWave{},
+		DeferredNodes:                       []ExcludedNodePlan{},
+		ExcludedNodes:                       []ExcludedNodePlan{},
+		RecoveryPrerequisites: []string{
+			"Verify fresh cluster inventory and Agent identity validity before each wave.",
+			"Confirm datastore/etcd snapshot exists before any control-plane or Kubernetes upgrade wave.",
+			"Confirm workload and PDB health recover between waves before advancing.",
+		},
+	}
+
+	sortedInputs := make([]ReadinessAssessmentInput, 0, len(inputs))
+	for _, in := range inputs {
+		if len(clusterFilter) > 0 && !clusterFilter[in.ClusterID] {
+			continue
+		}
+		sortedInputs = append(sortedInputs, in)
+	}
+	sort.Slice(sortedInputs, func(i, j int) bool {
+		if sortedInputs[i].ClusterName != sortedInputs[j].ClusterName {
+			return sortedInputs[i].ClusterName < sortedInputs[j].ClusterName
+		}
+		return sortedInputs[i].ClusterID < sortedInputs[j].ClusterID
+	})
+
+	var cpTargets []PlannedNodeTarget
+	var workerTargets []PlannedNodeTarget
+	readyWorkersByCluster := map[string]int{}
+
+	for _, in := range sortedInputs {
+		in.OperationsFilter = []ReadinessOperation{req.Operation}
+		report := AssessMaintenanceReadiness(in, now)
+		opRes := report.Operations[0]
+
+		nodeByName := map[string]Node{}
+		for _, n := range in.Nodes {
+			nodeByName[n.Name] = n
+			if !n.ControlPlane && n.Ready && !n.Unschedulable {
+				readyWorkersByCluster[in.ClusterID]++
+			}
+		}
+
+		for _, nr := range opRes.Nodes {
+			plan.TotalCandidateNodes++
+			rawNode := nodeByName[nr.NodeName]
+			fd := rawNode.Zone
+			if fd == "" && rawNode.Labels != nil {
+				fd = rawNode.Labels[req.FailureDomainLabel]
+			}
+			if fd == "" {
+				fd = "unknown-zone"
+			}
+
+			// Collect reason codes and remediations
+			reasons := []string{}
+			remediations := []string{}
+			seenR, seenRem := map[string]bool{}, map[string]bool{}
+			for _, f := range append(append([]ReadinessFinding{}, opRes.ClusterFindings...), nr.Findings...) {
+				if f.ReasonCode != "" && !seenR[f.ReasonCode] {
+					seenR[f.ReasonCode] = true
+					reasons = append(reasons, f.ReasonCode)
+				}
+				if f.Remediation != "" && !seenRem[f.Remediation] {
+					seenRem[f.Remediation] = true
+					remediations = append(remediations, f.Remediation)
+				}
+			}
+
+			// Only technically eligible nodes may enter advisory waves.
+			// Conditional nodes are Deferred; Blocked/Unknown/Unsupported are Excluded.
+			if nr.TechnicalReadiness == ReadinessEligible {
+				target := PlannedNodeTarget{
+					ClusterID:              in.ClusterID,
+					ClusterName:            in.ClusterName,
+					NodeName:               nr.NodeName,
+					NodeUID:                nr.NodeUID,
+					ControlPlane:           nr.ControlPlane,
+					FailureDomain:          fd,
+					TechnicalReadiness:     nr.TechnicalReadiness,
+					ExecutionAuthorization: opRes.ExecutionAuthorization,
+					ReassessmentRequired:   true,
+				}
+				if nr.ControlPlane {
+					cpTargets = append(cpTargets, target)
+				} else {
+					workerTargets = append(workerTargets, target)
+				}
+			} else if nr.TechnicalReadiness == ReadinessConditional {
+				plan.DeferredNodes = append(plan.DeferredNodes, ExcludedNodePlan{
+					ClusterID:   in.ClusterID,
+					ClusterName: in.ClusterName,
+					NodeName:    nr.NodeName,
+					NodeUID:     nr.NodeUID,
+					Disposition: "Deferred",
+					Status:      nr.TechnicalReadiness,
+					ReasonCodes: reasons,
+					Remediation: remediations,
+				})
+			} else {
+				plan.ExcludedNodes = append(plan.ExcludedNodes, ExcludedNodePlan{
+					ClusterID:   in.ClusterID,
+					ClusterName: in.ClusterName,
+					NodeName:    nr.NodeName,
+					NodeUID:     nr.NodeUID,
+					Disposition: "Excluded",
+					Status:      nr.TechnicalReadiness,
+					ReasonCodes: reasons,
+					Remediation: remediations,
+				})
+			}
+		}
+	}
+
+	minPerNode, maxPerNode, durSource := 5, 15, "DefaultHeuristicUncertain"
+	if req.MeasuredNodeMinutesMin > 0 && req.MeasuredNodeMinutesMax > 0 {
+		minPerNode, maxPerNode, durSource = req.MeasuredNodeMinutesMin, req.MeasuredNodeMinutesMax, "MeasuredHistoricalEvidence"
+	}
+
+	waveNum := 0
+	// 1. Server-first control-plane wave for UpgradeK3s (strict concurrency=1)
+	if len(cpTargets) > 0 {
+		waveNum++
+		plan.Waves = append(plan.Waves, PlannedWave{
+			WaveNumber:              waveNum,
+			Kind:                    "control-plane",
+			MaxConcurrentPerCluster: 1,
+			FailureDomains:          uniqueFailureDomains(cpTargets),
+			EstimatedMinMinutes:     len(cpTargets) * minPerNode,
+			EstimatedMaxMinutes:     len(cpTargets) * maxPerNode,
+			DurationEstimateSource:  durSource,
+			Constraints: []string{
+				"Server-first ordering: complete and verify control-plane API/quorum health before any worker wave.",
+				"Strict single-server concurrency (max 1 control-plane node at a time).",
+			},
+			Targets: cpTargets,
+		})
+	}
+
+	// 2. Canary wave (first N eligible workers, maxConcurrentPerCluster=1)
+	if len(workerTargets) > 0 && req.CanaryCount > 0 {
+		n := min(req.CanaryCount, len(workerTargets))
+		canary := workerTargets[:n]
+		workerTargets = workerTargets[n:]
+		waveNum++
+		plan.Waves = append(plan.Waves, PlannedWave{
+			WaveNumber:              waveNum,
+			Kind:                    "canary",
+			MaxConcurrentPerCluster: 1,
+			FailureDomains:          uniqueFailureDomains(canary),
+			EstimatedMinMinutes:     len(canary) * minPerNode,
+			EstimatedMaxMinutes:     len(canary) * maxPerNode,
+			DurationEstimateSource:  durSource,
+			Constraints: []string{
+				"Canary wave: verify node readiness, workload recovery, and zero PDB/audit regressions before advancing.",
+				"Cumulative disruption guard: at least one ready spare worker must remain schedulable per cluster.",
+			},
+			Targets: canary,
+		})
+	}
+
+	// 3. Remaining worker waves respecting cumulative disruption per cluster & failure-domain spread
+	remaining := append([]PlannedNodeTarget(nil), workerTargets...)
+	for len(remaining) > 0 {
+		waveTargets := []PlannedNodeTarget{}
+		nextRemaining := []PlannedNodeTarget{}
+		clusterWaveCount := map[string]int{}
+		clusterZoneUsed := map[string]map[string]bool{}
+
+		for _, t := range remaining {
+			// Cumulative disruption cap: never exceed MaxConcurrentPerCluster OR leave <1 spare worker
+			maxClusterSafe := req.MaxConcurrentPerCluster
+			if spareBound := readyWorkersByCluster[t.ClusterID] - 1; spareBound < maxClusterSafe {
+				maxClusterSafe = max(1, spareBound)
+			}
+			if len(waveTargets) >= req.MaxNodesPerWave || clusterWaveCount[t.ClusterID] >= maxClusterSafe {
+				nextRemaining = append(nextRemaining, t)
+				continue
+			}
+			// Prefer spreading across distinct failure domains within the same cluster wave
+			if clusterZoneUsed[t.ClusterID] == nil {
+				clusterZoneUsed[t.ClusterID] = map[string]bool{}
+			}
+			if clusterWaveCount[t.ClusterID] > 0 && clusterZoneUsed[t.ClusterID][t.FailureDomain] && t.FailureDomain != "unknown-zone" {
+				nextRemaining = append(nextRemaining, t)
+				continue
+			}
+			waveTargets = append(waveTargets, t)
+			clusterWaveCount[t.ClusterID]++
+			clusterZoneUsed[t.ClusterID][t.FailureDomain] = true
+		}
+
+		// Guarantee forward progress if all remaining nodes share one zone
+		if len(waveTargets) == 0 && len(nextRemaining) > 0 {
+			waveTargets = append(waveTargets, nextRemaining[0])
+			nextRemaining = nextRemaining[1:]
+		}
+
+		waveNum++
+		plan.Waves = append(plan.Waves, PlannedWave{
+			WaveNumber:              waveNum,
+			Kind:                    "worker",
+			MaxConcurrentPerCluster: req.MaxConcurrentPerCluster,
+			FailureDomains:          uniqueFailureDomains(waveTargets),
+			EstimatedMinMinutes:     len(waveTargets) * minPerNode,
+			EstimatedMaxMinutes:     len(waveTargets) * maxPerNode,
+			DurationEstimateSource:  durSource,
+			Constraints: []string{
+				"Reassess cluster readiness and PDB budgets before executing each node in this wave.",
+				"Cumulative disruption guard preserves spare worker capacity and spreads across failure domains.",
+			},
+			Targets: waveTargets,
+		})
+		remaining = nextRemaining
+	}
+
+	for _, w := range plan.Waves {
+		plan.PlannedNodes += len(w.Targets)
+	}
+	plan.DeferredCount = len(plan.DeferredNodes)
+	plan.ExcludedCount = len(plan.ExcludedNodes)
+	return plan, nil
+}
+
+func uniqueFailureDomains(targets []PlannedNodeTarget) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, t := range targets {
+		if !seen[t.FailureDomain] {
+			seen[t.FailureDomain] = true
+			out = append(out, t.FailureDomain)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
