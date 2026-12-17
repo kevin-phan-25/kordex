@@ -103,7 +103,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: mirror.gcr.io/library/postgres@sha256:b1a82bbd00d3a590fa07ae000cf6043af30b41589fe4d1bfc758239d5ea610d7
+        image: mirror.gcr.io/library/postgres@sha256:af0fdbc877fc571fd90e131fc083cd84b6ab35e2123a34192592c016cffb8428
         env:
           POSTGRES_DB: kordex_test
           POSTGRES_HOST_AUTH_METHOD: trust
@@ -174,7 +174,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: mirror.gcr.io/library/postgres@sha256:b1a82bbd00d3a590fa07ae000cf6043af30b41589fe4d1bfc758239d5ea610d7
+        image: mirror.gcr.io/library/postgres@sha256:af0fdbc877fc571fd90e131fc083cd84b6ab35e2123a34192592c016cffb8428
         env:
           POSTGRES_DB: kordex_trust_state_test
           POSTGRES_USER: postgres
@@ -185,7 +185,7 @@ jobs:
           --health-cmd "pg_isready -U postgres -d kordex_trust_state_test"
           --health-interval 3s --health-timeout 3s --health-retries 20
       recovery-postgres:
-        image: mirror.gcr.io/library/postgres@sha256:b1a82bbd00d3a590fa07ae000cf6043af30b41589fe4d1bfc758239d5ea610d7
+        image: mirror.gcr.io/library/postgres@sha256:af0fdbc877fc571fd90e131fc083cd84b6ab35e2123a34192592c016cffb8428
         env:
           POSTGRES_DB: kordex_recovery_test
           POSTGRES_USER: postgres
@@ -196,7 +196,7 @@ jobs:
           --health-cmd "pg_isready -U postgres -d kordex_recovery_test"
           --health-interval 3s --health-timeout 3s --health-retries 20
       witness-postgres:
-        image: mirror.gcr.io/library/postgres@sha256:b1a82bbd00d3a590fa07ae000cf6043af30b41589fe4d1bfc758239d5ea610d7
+        image: mirror.gcr.io/library/postgres@sha256:af0fdbc877fc571fd90e131fc083cd84b6ab35e2123a34192592c016cffb8428
         env:
           POSTGRES_DB: kordex_witness_test
           POSTGRES_USER: postgres
@@ -432,8 +432,8 @@ jobs:
           base_image="$KORDEX_POSTGRES_BASE"
           [[ "${{ matrix.component }}" == postgres ]] || base_image="$KORDEX_ANSIBLE_EE_BASE"
           case "${{ matrix.component }}" in
-            postgres) [[ "$base_image" == 'docker.io/library/postgres@sha256:b1a82bbd00d3a590fa07ae000cf6043af30b41589fe4d1bfc758239d5ea610d7' ]] ;;
-            ansible-ee) [[ "$base_image" == 'docker.io/library/python@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89' ]] ;;
+            postgres) [[ "$base_image" == 'docker.io/library/postgres@sha256:af0fdbc877fc571fd90e131fc083cd84b6ab35e2123a34192592c016cffb8428' ]] ;;
+            ansible-ee) [[ "$base_image" == 'docker.io/library/python@sha256:f7fe79c2ed17558835aaeeaa1a5236a14834ce5341bd1ef89d93646b9feaa7b3' ]] ;;
           esac
           [[ "$(docker image inspect "$image" --format '{{ index .Config.Labels "org.opencontainers.image.base.name" }}')" == "$base_image" ]]
           before_config_digest="$(docker image inspect "$image" --format '{{.Id}}')"
@@ -806,7 +806,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: mirror.gcr.io/library/postgres@sha256:b1a82bbd00d3a590fa07ae000cf6043af30b41589fe4d1bfc758239d5ea610d7
+        image: mirror.gcr.io/library/postgres@sha256:af0fdbc877fc571fd90e131fc083cd84b6ab35e2123a34192592c016cffb8428
         env:
           POSTGRES_DB: kordex_kind
           POSTGRES_HOST_AUTH_METHOD: trust

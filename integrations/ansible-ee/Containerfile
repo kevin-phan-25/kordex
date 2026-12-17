@@ -28,21 +28,19 @@ RUN set -eux; \
     cp "/usr/share/kordex/apk-packages-${target_arch}.lock" /tmp/kordex-apks/lock.tsv; \
     while read -r name version digest; do \
       file="${name}-${version}.apk"; \
-      wget -q -O "/tmp/kordex-apks/${file}" "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/${alpine_arch}/${file}"; \
+      wget -q -O "/tmp/kordex-apks/${file}" "https://dl-cdn.alpinelinux.org/alpine/v3.25/main/${alpine_arch}/${file}"; \
       printf '%s  %s\n' "${digest}" "/tmp/kordex-apks/${file}" | sha256sum -c -; \
     done < /tmp/kordex-apks/lock.tsv; \
     apk add --no-network --no-cache --upgrade /tmp/kordex-apks/*.apk; \
     python3 -m pip install --disable-pip-version-check --no-cache-dir --no-compile --only-binary=:all: --require-hashes -r /usr/share/kordex/requirements.lock; \
-    test "$(apk list --installed busybox | cut -d' ' -f1)" = "busybox-1.37.0-r32"; \
-    test "$(apk list --installed krb5-libs | cut -d' ' -f1)" = "krb5-libs-1.22.4-r0"; \
-    test "$(apk list --installed libcrypto3 | cut -d' ' -f1)" = "libcrypto3-3.5.10-r0"; \
-    test "$(apk list --installed libssl3 | cut -d' ' -f1)" = "libssl3-3.5.10-r0"; \
-    test "$(apk list --installed sqlite-libs | cut -d' ' -f1)" = "sqlite-libs-3.54.1-r0"; \
+    while read -r name version digest; do \
+      test "$(apk list --installed "${name}" | cut -d' ' -f1)" = "${name}-${version}"; \
+    done < /tmp/kordex-apks/lock.tsv; \
     ! command -v sqlite3; \
-    test "$(apk list --installed openssh-client-default | cut -d' ' -f1)" = "openssh-client-default-10.3_p1-r2"; \
+    test "$(apk list --installed openssh-client-default | cut -d' ' -f1)" = "openssh-client-default-10.6_p2-r0"; \
     python3 -c 'import locale, ssl; assert locale.setlocale(locale.LC_ALL, "C.UTF-8"); assert locale.getpreferredencoding(False).upper() == "UTF-8"; ssl.create_default_context()'; \
     env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 LC_ALL=C.UTF-8 HOME=/tmp ansible-playbook --version | grep -F 'ansible-playbook [core 2.21.7]'; \
-    ssh -V 2>&1 | grep -F 'OpenSSH_10.3p1'; \
+    ssh -V 2>&1 | grep -F 'OpenSSH_10.6p2'; \
     rm -rf /tmp/kordex-apks
 
 COPY upgrade.py /usr/local/bin/kordex-upgrade

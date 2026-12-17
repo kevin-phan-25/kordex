@@ -2284,3 +2284,22 @@ chart evidence exists for the correction. Protected CI, successor-candidate
 artifact verification, a live Helm upgrade/rollback, Lease preservation, and
 RC9 recovery qualification remain pending. RC9 remains unchanged and no
 Community acceptance case is complete because of this source change alone.
+
+Multi-architecture image build-input rollover remediation — 2026-12-17
+(partial UPG-19/UPG-25; source-tested, image build and review pending): integrated develop CI run
+50026101958 failed image jobs after Alpine 3.24 package artifacts pinned by
+the runtime locks returned HTTP 404 from the upstream mirror. The ARM64
+BusyBox 1.37 lock also failed the configured HIGH/CRITICAL scan. The source
+candidate moves the Node, PostgreSQL and Python build bases to digest-pinned
+Alpine 3.25 manifests and refreshes amd64/arm64 package locks from the Alpine
+3.25 repository. Runtime checks now compare every installed package with its
+architecture-specific lock, including packages whose release revision differs
+between architectures. The package-fetcher test, release-workflow and base-lock
+tests pass (25 tests total); all 36 locked APK archive checksums match the
+downloaded bytes, and the three upstream image tags resolve to the recorded
+manifest digests on both amd64 and arm64. This does not establish APK signature
+acceptance in a built image, vulnerability-scan clearance, reproducible image
+builds, or release provenance. The protected CI base-image variables still
+require the approved digest update before hosted evaluation; no image was
+built, published, or deployed from this remediation. Independent delta review
+and exact-source CI remain required.

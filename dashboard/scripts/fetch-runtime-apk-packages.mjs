@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const repository = "https://dl-cdn.alpinelinux.org/alpine/v3.24/main";
+const repository = "https://dl-cdn.alpinelinux.org/alpine/v3.25/main";
 const alpineArchitecture = { x64: "x86_64", arm64: "aarch64" };
 
 export async function fetchRuntimeApks(lock, nodeArchitecture, outputDirectory, fetcher = fetch) {
@@ -26,6 +26,11 @@ export async function fetchRuntimeApks(lock, nodeArchitecture, outputDirectory, 
     await writeFile(resolve(outputDirectory, filename), bytes, { flag: "wx" });
     console.log(`${filename} sha256:${actual}`);
   }
+  await writeFile(
+    resolve(outputDirectory, "installed-package-lock.tsv"),
+    packages.map(({ name, version }) => `${name} ${version}`).join("\n") + "\n",
+    { flag: "wx" },
+  );
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

@@ -1,59 +1,59 @@
 {
   "schemaVersion": 1,
-  "repository": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main",
+  "repository": "https://dl-cdn.alpinelinux.org/alpine/v3.25/main",
   "architectures": {
     "x64": [
       {
         "name": "busybox",
-        "version": "1.37.0-r32",
-        "sha256": "5aa726009dd00e4b0f07cc78b8ed7310c02dd628e2cc093cd8d2af577538b88b"
+        "version": "1.38.0-r10",
+        "sha256": "eaf3ec35aed92b50fc0bf697a48106cec855502dd8907f1e1ba07a4c0e1f4cf1"
       },
       {
         "name": "busybox-binsh",
-        "version": "1.37.0-r32",
-        "sha256": "d07c503fd58968b3246c37a03084f053e58aaa81e7317a89983e603e93c30b8b"
+        "version": "1.38.0-r10",
+        "sha256": "318c149ef2a5595a7c84a2ee7f0757d1f1845bd129fc875de795fad867ee8529"
       },
       {
         "name": "ssl_client",
-        "version": "1.37.0-r32",
-        "sha256": "4e3079af6bfb7ff406283fca446100744543defdbae4baa61b1787028e4d7739"
+        "version": "1.38.0-r10",
+        "sha256": "c6abb0d7667fe97bc2fad9be05356e66d82a9667f397c90d94f1cacc14d51201"
       },
       {
         "name": "libcrypto3",
         "version": "3.5.10-r0",
-        "sha256": "4d83ddbbfb98473a7a203abcef0388a1ded210d9e08d9605cc3efb1f5904c817"
+        "sha256": "9c3030ec11ed1e93de79ed2075e2621d3f40595581df91fe75935d70b68a7b1a"
       },
       {
         "name": "libssl3",
         "version": "3.5.10-r0",
-        "sha256": "f854b75592662f5cf4057386deda2af70b88cf24c688ab516c45bb08039534a4"
+        "sha256": "6a470f7a398d115425f2e0393408f5e13e6eba2eebb11091f488e51c91e5d5da"
       }
     ],
     "arm64": [
       {
         "name": "busybox",
-        "version": "1.37.0-r32",
-        "sha256": "eaeb4010d202044699cf0d58dcf4359bc05091d30cc32f1697daa984a7ec1d00"
+        "version": "1.38.0-r9",
+        "sha256": "9ec4c152b81251fa39f8897a0c58843e5ba822447ace4413c23222be92e50c0b"
       },
       {
         "name": "busybox-binsh",
-        "version": "1.37.0-r32",
-        "sha256": "532756e34e7416f67a49a95823a37930657edb122b59c43f4c30488558ad52c5"
+        "version": "1.38.0-r9",
+        "sha256": "6bd0c2c1416bde9743e767ee9c453ca68aa3ecbb501931f95ff4eff73e05620d"
       },
       {
         "name": "ssl_client",
-        "version": "1.37.0-r32",
-        "sha256": "35ae2327d35ec12592ee3e46718dbcb42cac665ec16a1b0b430c331cd4628a97"
+        "version": "1.38.0-r9",
+        "sha256": "ee6b193efe41d79828f122f7b38f76743ddce378d726296bb01b413c3933662d"
       },
       {
         "name": "libcrypto3",
         "version": "3.5.10-r0",
-        "sha256": "98038bb712e8e3e9c89e892760c509c4ae2f48a8052d5a5d10973b69c0379ee2"
+        "sha256": "9f0041b9f4cebf0399316e305523bf36cc68db124c4ccfec9de989c7bf39b4ae"
       },
       {
         "name": "libssl3",
         "version": "3.5.10-r0",
-        "sha256": "48f49e5943321632c10d331fe6b27e4e5340df1573f5ee3a42fbe37b63311dc4"
+        "sha256": "599e7da3c161853553e3c8ab372b8517afdf3465dd1331684b61a34207e74570"
       }
     ]
   }

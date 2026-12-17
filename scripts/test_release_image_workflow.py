@@ -98,7 +98,7 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         integration = self.workflow.split("  trust-state-postgres-integration:\n", maxsplit=1)[1]
         integration = integration.split("\n  container:\n", maxsplit=1)[0]
         self.assertIn("name: Trust-state PostgreSQL integration (required)", integration)
-        self.assertIn("image: mirror.gcr.io/library/postgres@sha256:b1a82bbd00d3a590fa07ae000cf6043af30b41589fe4d1bfc758239d5ea610d7", integration)
+        self.assertIn("image: mirror.gcr.io/library/postgres@sha256:af0fdbc877fc571fd90e131fc083cd84b6ab35e2123a34192592c016cffb8428", integration)
         self.assertIn("KORDEX_TEST_DATABASE_URL:", integration)
         self.assertIn("go test -C control-plane -json -race -count=1", integration)
         self.assertIn('required = "TestPostgresEndToEndProtocolV2"', integration)
@@ -205,7 +205,7 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
     def test_github_container_pull_paths_use_the_digest_pinned_public_cache(self) -> None:
         workflow = self.workflow
         self.assertIn("image: mirror.gcr.io/library/registry@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373", workflow)
-        self.assertGreaterEqual(workflow.count("image: mirror.gcr.io/library/postgres@sha256:b1a82bbd00d3a590fa07ae000cf6043af30b41589fe4d1bfc758239d5ea610d7"), 4)
+        self.assertGreaterEqual(workflow.count("image: mirror.gcr.io/library/postgres@sha256:af0fdbc877fc571fd90e131fc083cd84b6ab35e2123a34192592c016cffb8428"), 4)
         self.assertIn("mirror.gcr.io/kindest/node@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5", workflow)
         self.assertEqual(workflow.count('mirrors = ["mirror.gcr.io"]'), 3)
         self.assertNotIn("image: postgres:17-alpine", workflow)
@@ -226,16 +226,21 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         self.assertIn("apk-packages-amd64.lock", containerfile)
         self.assertIn("apk-packages-arm64.lock", containerfile)
         self.assertIn("apk add --no-network", containerfile)
-        self.assertIn('sqlite-libs-3.54.1-r0', containerfile)
+        self.assertIn('done < /tmp/kordex-apks/lock.tsv;', containerfile)
+        self.assertIn('https://dl-cdn.alpinelinux.org/alpine/v3.25/main/', containerfile)
         self.assertIn("USER 1000:1000", containerfile)
 
     def test_ansible_runtime_locks_pin_fixed_sqlite_for_both_architectures(self) -> None:
+        expected_versions = {"amd64": "3.54.1-r1", "arm64": "3.54.1-r0"}
         for architecture in ("amd64", "arm64"):
             lock = (ROOT / f"integrations/ansible-ee/apk-packages-{architecture}.lock").read_text(
                 encoding="utf-8")
             sqlite_lines = [line for line in lock.splitlines() if line.startswith("sqlite-libs ")]
             self.assertEqual(len(sqlite_lines), 1, architecture)
-            self.assertRegex(sqlite_lines[0], r"^sqlite-libs 3\.54\.1-r0 [a-f0-9]{64}$")
+            self.assertRegex(
+                sqlite_lines[0],
+                rf"^sqlite-libs {re.escape(expected_versions[architecture])} [a-f0-9]{{64}}$",
+            )
 
     def test_supporting_trust_state_release_evidence_is_separate_from_six_image_package(self) -> None:
         component_source = (ROOT / "scripts/assemble_m3_release_evidence.py").read_text()
