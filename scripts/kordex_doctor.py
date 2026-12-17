@@ -722,7 +722,7 @@ def check_recovery_readiness(
         )
         invalid_input = isinstance(exc, ValueError)
         local_prerequisite_error = isinstance(exc, OSError) and not isinstance(
-            exc, (urllib.error.URLError, TimeoutError, http.client.HTTPException)
+            exc, (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException)
         )
         status = "ERROR" if (
             isinstance(exc, urllib.error.HTTPError)

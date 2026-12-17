@@ -277,6 +277,11 @@ class TestKordexDoctor(unittest.TestCase):
                     "synthetic unavailable Hub",
                 ),
                 (
+                    ConnectionResetError("synthetic response-body reset"),
+                    "INCOMPLETE",
+                    "synthetic response-body reset",
+                ),
+                (
                     doctor.http.client.RemoteDisconnected("synthetic truncated HTTP response"),
                     "INCOMPLETE",
                     "synthetic truncated HTTP response",
@@ -291,11 +296,11 @@ class TestKordexDoctor(unittest.TestCase):
                         "11111111-1111-4111-8111-111111111111",
                         "22222222-2222-4222-8222-222222222222", None, None, 168,
                     )
-                finding = next(f for f in findings if f.check_id == "recovery.hub-prerequisites")
-                self.assertEqual(finding.status, expected_status)
-                rendered = json.dumps(finding.__dict__)
-                self.assertNotIn(token, rendered)
-                self.assertNotIn(secret_text, rendered)
+                    finding = next(f for f in findings if f.check_id == "recovery.hub-prerequisites")
+                    self.assertEqual(finding.status, expected_status)
+                    rendered = json.dumps(finding.__dict__)
+                    self.assertNotIn(token, rendered)
+                    self.assertNotIn(secret_text, rendered)
 
     def test_missing_token_file_is_a_configuration_error_without_path_or_contents(self) -> None:
         with tempfile.TemporaryDirectory() as td:
