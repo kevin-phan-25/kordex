@@ -1,5 +1,13 @@
 # Local Keycloak OIDC
 
+The versioned authentication contract is
+[`deployments/authentication-contract.json`](../deployments/authentication-contract.json).
+CI validates its bundled realm, Compose profile, Helm inputs, Kustomize inputs,
+generic OIDC wiring, and explicit organization-membership policy. The bundled
+`master` administrative realm and `kordex` application realm are defaults for
+this local Keycloak profile only; customer-managed OIDC may use a provider's
+own issuer and realm without changing KORDEX source.
+
 This opt-in local stack uses Keycloak for dashboard authentication and a
 separate OIDC-only API listener. The existing bootstrap API remains on port
 8080 for local setup administration. The OIDC API is on port 8081. Setup never

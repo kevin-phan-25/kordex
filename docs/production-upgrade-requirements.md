@@ -2242,3 +2242,40 @@ chart evidence exists for the correction. Protected CI, successor-candidate
 artifact verification, a live Helm upgrade/rollback, Lease preservation, and
 RC9 recovery qualification remain pending. RC9 remains unchanged and no
 Community acceptance case is complete because of this source change alone.
+
+Restricted host authorization transport increment — 2026-12-14 (partial
+UPG-01/UPG-04/UPG-05/UPG-09/UPG-12/UPG-18): the Operator now supplies its
+existing Hub verification-key set to the opt-in Ansible executor. Before
+creating or observing an EE Job, the executor verifies that the original Hub
+signature is fresh and campaign-bound, and that its cluster, operation, node,
+action, and plan digest match the requested execution. The immutable EE request
+contains that unchanged signed command and cluster identity; both the request
+ConfigMap and Job are bound to the command digest. This is a transport and
+binding integration increment, not host-executor qualification: the restricted
+helper is not yet invoked by the Ansible playbook, secure package staging and
+helper installation are not yet integrated, the existing general playbooks
+still use Ansible privilege escalation, and no end-to-end KORDEX campaign was
+executed. Host execution must remain disabled until those gaps, independent
+review, and isolated VM recovery qualification are complete. Focused Operator
+execution, controller, and helper tests are recorded in the December 14
+execution evidence; no production or GCP image was rebuilt or deployed.
+
+Restricted helper cancellation increment — 2026-12-14 (partial UPG-04/UPG-09):
+the Debian helper now applies the signed policy execution timeout to package
+queries and mutation, handles termination by signaling the package-manager
+process group, persists the highest accepted fencing generation in its
+root-owned journal across process restart, records stale-fencing decisions,
+records interrupted installs, and consumes operation IDs so rejected or
+interrupted requests cannot be replayed. Focused tests verify fencing survives
+an Engine restart and cancellation during the package-install boundary is
+durably audited with replay rejection. A source-built helper was exercised through the exact no-argument
+sudo rule in an isolated Debian 13 container with networking disabled: the
+verified package moved from `1.16.2-2` to `1.16.6-0+deb13u1`; direct shell,
+direct `dpkg`, helper arguments, and replay were rejected. This used a
+test-signed helper request, not a Hub campaign: independent approval, Operator
+safety checks, Ansible invocation, integrated receipt, and VM recovery were
+not exercised. The helper is not yet invoked by the Ansible playbook, and the
+broad-become playbooks are unchanged. Host execution remains disabled pending
+the restricted playbook, secure artifact staging and installation path,
+independent review, and VM recovery qualification. Evidence:
+`/home/cyanide/.local/state/kordex/execution/gcp-runtime-window-20261214/evidence/host-executor-exact-source-runtime-20261214.json`.

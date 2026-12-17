@@ -5,9 +5,10 @@ import {Status} from '../../components/status'
 import {HelpTip} from '../../components/help-tip'
 import {api} from '../../lib/api'
 import {publicBrand,publicEdition,requireSession} from '../../lib/auth'
-import type {Campaign,Cluster,FleetWorkloadPage,InventoryNode,Page,Summary} from '../../lib/types'
+import type {Campaign,Cluster,FleetEventPage,FleetWorkloadPage,InventoryNode,Page,Summary} from '../../lib/types'
 import {relative,shortID} from '../../lib/format'
 import {nodeOperationalState} from '../../lib/node-health'
+import {aggregateWorkloadIssues,correlateMemoryPressureEvents} from '../../lib/workload-aggregation'
 
 export const dynamic='force-dynamic'
 export const metadata={title:'Fleet overview'}
@@ -21,12 +22,13 @@ const terminal=['Succeeded','Failed','Cancelled','CompletedWithFailures']
 
 export default async function Overview(){
   const session=await requireSession()
-  const [summaryLoad,campaignLoad,clusterLoad,nodeLoad,workloadLoad]=await Promise.all([
+  const [summaryLoad,campaignLoad,clusterLoad,nodeLoad,workloadLoad,eventLoad]=await Promise.all([
     load<Summary>(session,'/summary'),
     load<Page<Campaign>>(session,'/campaigns?limit=6'),
     load<Page<Cluster>>(session,'/dashboard/clusters?limit=5'),
     load<Page<InventoryNode>>(session,'/nodes?limit=5'),
-    load<FleetWorkloadPage>(session,'/workloads/pods?limit=1&offset=0&issueState=Active'),
+    load<FleetWorkloadPage>(session,'/workloads/pods?limit=100&offset=0&issueState=Active'),
+    load<FleetEventPage>(session,'/workloads/events?limit=100&offset=0'),
   ])
   const summary=summaryLoad.value
   const campaigns=campaignLoad.value??{items:[],limit:6,offset:0}
@@ -34,18 +36,20 @@ export default async function Overview(){
   const nodes=nodeLoad.value??{items:[],limit:5,offset:0}
   const activeCampaigns=campaigns.items.filter(c=>!terminal.includes(c.phase))
   const workload=workloadLoad.value?.summary
+  const workloadGroups=aggregateWorkloadIssues(workloadLoad.value?.items??[])
+  const workloadEvents=eventLoad.value?.items??[]
   const workloadComplete=Boolean(workload&&workload.staleClusters===0&&workload.incompleteClusters===0)
   const metrics=[
     ['Clusters',summary?.clusters??'—',summary?`${summary.disconnectedClusters} disconnected or stale`:'Summary unavailable',Server,'orange','/fleet?tab=clusters'],
     ['Nodes ready',summary?`${summary.healthyNodes} / ${summary.nodes}`:'—',summary?`${summary.degradedNodes} under pressure · ${summary.unhealthyNodes} not Ready · ${summary.unknownNodes} unknown`:'Summary unavailable',Boxes,'teal','/fleet?tab=nodes'],
-    ['Pod issues',workloadComplete?workload!.criticalIssues+workload!.warningIssues:'Unknown',workload?`${workload.criticalIssues} critical · ${workload.warningIssues} warning · ${workload.unknownPods} unknown${workloadComplete?'':' · coverage incomplete'}`:'Workload observations unavailable',HardDrive,'red','/workloads?issueState=Active'],
+    ['Affected workloads',workloadComplete?(workload?.affectedWorkloads??0):'Unknown',workload?`${workload.affectedPods??workload.unhealthyPods} issue-bearing pods · ${workload.workloadIdentityIncompletePods??0} missing owner UID${workloadComplete?'':' · coverage incomplete'}`:'Workload observations unavailable',HardDrive,'red','/workloads?issueState=Active'],
     ['Active maintenance',summary?.activeCampaigns??'—','Campaigns across the organization',Workflow,'orange','/campaigns'],
   ] as const
 
   return <Shell brand={publicBrand()} edition={publicEdition()} identity={{name:session.name,email:session.email,role:session.role,subject:session.sub}} organization={session.organizationID} organizationName={session.organizationName}>
     <div className="eyebrow">FLEET OPERATIONS / OVERVIEW</div>
     <div className="page-title-row"><div><h1 className="page-title">Fleet overview</h1><p className="page-subtitle">See what is connected, what needs attention, and what maintenance is underway.</p></div><div style={{display:'flex',alignItems:'center',gap:10}}><span className="secondary-cell">Updated {summary?relative(summary.observedAt):'—'}</span><Link className="button" href="/connect-cluster"><Plus size={14}/>Connect cluster</Link><Link className="button primary" href="/campaigns/new"><Workflow size={14}/>Plan maintenance</Link></div></div>
-    {(summaryLoad.failed||campaignLoad.failed||clusterLoad.failed||nodeLoad.failed||workloadLoad.failed)&&<div className="banner warning"><AlertTriangle size={16}/><span>Some dashboard data could not be loaded. The affected sections are marked unavailable; empty results are not treated as zero inventory.</span></div>}
+    {(summaryLoad.failed||campaignLoad.failed||clusterLoad.failed||nodeLoad.failed||workloadLoad.failed||eventLoad.failed)&&<div className="banner warning"><AlertTriangle size={16}/><span>Some dashboard data could not be loaded. The affected sections are marked unavailable; empty results are not treated as zero inventory.</span></div>}
     {summary&&(summary.disconnectedClusters>0||summary.blockedOperations>0||summary.retainedReservations>0)&&<div className="banner warning"><AlertTriangle size={16}/><span>{summary.disconnectedClusters>0&&`${summary.disconnectedClusters} clusters have stale agent or inventory evidence. `}{summary.blockedOperations>0&&`${summary.blockedOperations} operations are blocked and need review. `}{summary.retainedReservations>0&&`${summary.retainedReservations} reservations remain held until terminal status is verified.`}</span></div>}
 
     <div className="metrics-grid overview-metrics">{metrics.map(([label,value,foot,Icon,tone,href])=><Link className="card metric" key={label} href={href} aria-label={`${label}: ${typeof value==='number'?value.toLocaleString():value}. ${foot}`}><div className="metric-top"><span>{label}</span><span className={`metric-icon ${tone}`}><Icon size={15}/></span></div><div className="metric-value">{typeof value==='number'?value.toLocaleString():value}</div><div className="metric-foot">{foot}</div></Link>)}</div>
@@ -54,14 +58,33 @@ export default async function Overview(){
       {summaryLoad.failed?<div className="empty"><strong>Attention summary unavailable</strong>Refresh the page or check system health.</div>:<>
         {summary&&summary.disconnectedClusters>0&&<Link className="attention-item" href="/fleet?tab=clusters"><span className="attention-icon warning"><AlertTriangle size={15}/></span><span><strong>{summary.disconnectedClusters} cluster{summary.disconnectedClusters===1?'':'s'} disconnected or stale</strong><small>Review agent connection and last report time.</small></span><ArrowRight size={15}/></Link>}
         {summary&&summary.degradedNodes+summary.unhealthyNodes+summary.unknownNodes>0&&<Link className="attention-item" href="/fleet?tab=nodes"><span className="attention-icon warning"><Server size={15}/></span><span><strong>{summary.degradedNodes+summary.unhealthyNodes+summary.unknownNodes} node{summary.degradedNodes+summary.unhealthyNodes+summary.unknownNodes===1?'':'s'} under pressure, not Ready, or unknown</strong><small>Pressure is based on Kubernetes node conditions; utilization remains a separate telemetry signal.</small></span><ArrowRight size={15}/></Link>}
-        {workload&&workload.criticalIssues+workload.warningIssues>0&&<Link className="attention-item" href="/workloads?issueState=Active"><span className="attention-icon danger"><AlertTriangle size={15}/></span><span><strong>{workload.criticalIssues+workload.warningIssues} active pod issue{workload.criticalIssues+workload.warningIssues===1?'':'s'}</strong><small>{workload.criticalIssues} critical · {workload.warningIssues} warning. Open Workloads for observed evidence.</small></span><ArrowRight size={15}/></Link>}
+        {workload&&(workload.affectedPods??workload.unhealthyPods)>0&&<Link className="attention-item" href="/workloads?issueState=Active"><span className="attention-icon danger"><AlertTriangle size={15}/></span><span><strong>{workload.affectedWorkloads??'Unknown'} affected workload{workload.affectedWorkloads===1?'':'s'} · {workload.affectedPods??workload.unhealthyPods} issue-bearing pod{(workload.affectedPods??workload.unhealthyPods)===1?'':'s'}</strong><small>Counts use unique pod records and canonical workload identities; issue categories may overlap. Open Workloads for the individual evidence.</small></span><ArrowRight size={15}/></Link>}
         {workload&&!workloadComplete&&<Link className="attention-item" href="/workloads?health=Unknown&issueState=All"><span className="attention-icon warning"><ShieldAlert size={15}/></span><span><strong>Workload coverage is incomplete</strong><small>{workload.staleClusters} stale · {workload.incompleteClusters} incomplete clusters. Unknown observations are not healthy.</small></span><ArrowRight size={15}/></Link>}
         {summary&&summary.blockedOperations>0&&<Link className="attention-item" href="/recovery?phase=Blocked"><span className="attention-icon danger"><ShieldAlert size={15}/></span><span><strong>{summary.blockedOperations} operation{summary.blockedOperations===1?'':'s'} blocked</strong><small>Open the operation to read its safety reason.</small></span><ArrowRight size={15}/></Link>}
         {summary&&summary.failedOperations>0&&<Link className="attention-item" href="/recovery?phase=Failed"><span className="attention-icon warning"><AlertTriangle size={15}/></span><span><strong>{summary.failedOperations} operation{summary.failedOperations===1?'':'s'} failed</strong><small>Review the operation result and recovery status.</small></span><ArrowRight size={15}/></Link>}
-        {summary&&summary.disconnectedClusters===0&&summary.degradedNodes===0&&summary.unhealthyNodes===0&&summary.unknownNodes===0&&summary.blockedOperations===0&&summary.failedOperations===0&&(!workload||workload.criticalIssues+workload.warningIssues===0)&&workloadComplete&&<div className="empty"><strong>No cluster, node, workload, or operation issues were observed</strong>Counts reflect current complete observations. <Link className="table-link" href="/workloads">View workloads</Link></div>}
+        {summary&&summary.disconnectedClusters===0&&summary.degradedNodes===0&&summary.unhealthyNodes===0&&summary.unknownNodes===0&&summary.blockedOperations===0&&summary.failedOperations===0&&(!workload||(workload.affectedPods??workload.unhealthyPods)===0)&&workloadComplete&&<div className="empty"><strong>No cluster, node, workload, or operation issues were observed</strong>Counts reflect current complete observations. <Link className="table-link" href="/workloads">View workloads</Link></div>}
         {workloadLoad.failed&&<div className="empty"><strong>Workload status unavailable</strong>Reconnect workload observation and retry; no issue count is assumed.</div>}
       </>}
     </div></section>
+
+    <section className="card workload-section" aria-labelledby="workload-summary-title"><div className="card-head"><div><h2 id="workload-summary-title" className="card-title">Workload issues by owner</h2><div className="card-description">Grouped by cluster, namespace, controller kind, and Kubernetes UID where available. Pod evidence remains available below each group.</div></div><Link className="table-link" href="/workloads?issueState=Active">Detailed workloads <ArrowRight size={12}/></Link></div>
+      {workloadLoad.failed?<div className="empty"><strong>Workload grouping unavailable</strong>Inventory could not be loaded; no groups are assumed.</div>:workloadGroups.length===0?<div className="empty"><strong>No issue-bearing pods in the current page</strong>{workload&&!workloadComplete?'Some cluster observations are stale or incomplete.':'The summary is based on fresh workload observations.'}</div>:<div className="card-body">
+        {workloadGroups.slice(0,6).map(group=>{
+          const correlated=correlateMemoryPressureEvents(group,workloadEvents)
+          const controller=group.controller
+          const impactLabel=group.impact==='Available'&&controller?`Controller available · ${controller.availableReplicas}/${controller.replicas} replicas`:group.impact==='Unavailable'&&controller?`Controller unavailable · 0/${controller.replicas} available`:group.impact==='Degraded'&&controller?`Controller degraded · ${controller.availableReplicas}/${controller.replicas} available`:group.impact==='ScaledToZero'?'Controller scaled to zero':group.impact==='Completed'?'Owning Job completed · pod failures retained as history':group.impact==='NoControllerEvidence'?'No supported controller health evidence':'Current impact unknown'
+          return <details className="event" key={group.id} style={{display:'block',padding:'12px 0',borderBottom:'1px solid var(--border)'}}>
+            <summary style={{cursor:'pointer',listStyle:'none'}}><span className="event-title"><Status value={group.fresh&&group.impact==='Available'?'Healthy':group.fresh&&group.impact==='Unavailable'?'Critical':group.fresh&&group.impact==='Degraded'?'Warning':'Unknown'}/> {group.kind}/{group.name} · {group.podCount} affected pod{group.podCount===1?'':'s'}</span><span className="event-meta">{group.clusterName} / {group.namespace} · {impactLabel} · {group.severity} issue records{!group.identityComplete?' · owner UID unavailable':''}</span></summary>
+            <div style={{padding:'10px 0 0 24px'}}><div className="event-meta">Issue classifications: {group.issueCodes.join(', ')||'none'}{group.nodes.length?` · Nodes: ${group.nodes.join(', ')}`:''}</div>
+              {correlated.length>0&&<div className="banner warning" style={{marginTop:8}}><span>Correlated same-node observations only; causality is unconfirmed. {correlated.slice(0,4).map(item=>`${item.reason} on ${item.nodeName} (Kubernetes event repeat count ${item.count}, not a pod eviction count)`).join('; ')}.</span></div>}
+              {eventLoad.failed&&<div className="event-meta">Kubernetes event correlation unavailable; no absence of events is inferred.</div>}
+              <ul style={{margin:'8px 0 0',paddingLeft:18}}>{group.pods.map(pod=><li key={`${pod.clusterId}/${pod.uid}`}><Link className="table-link" href={`/workloads/pods/${encodeURIComponent(pod.uid)}?clusterId=${encodeURIComponent(pod.clusterId)}&namespace=${encodeURIComponent(pod.namespace)}&name=${encodeURIComponent(pod.name)}`}>{pod.name}</Link> · {pod.nodeName||'unscheduled'} · {pod.phase}{pod.reason?` / ${pod.reason}`:''} · {pod.issues.filter(issue=>issue.state==='Active').map(issue=>issue.code).join(', ')}</li>)}</ul>
+            </div>
+          </details>
+        })}
+        {(workloadLoad.value?.total??0)>100&&<div className="form-note">Showing the first 100 issue-bearing pod records for group detail; fleet-wide affected pod and workload totals above are server-side counts.</div>}
+      </div>}
+    </section>
 
     <div className="grid-two">
       <section className="card"><div className="card-head"><div><h2 className="card-title">Fleet health</h2><div className="card-description">Node readiness using current agent evidence</div></div><Link className="table-link" href="/fleet">View nodes <ArrowRight size={12}/></Link></div><div className="card-body">

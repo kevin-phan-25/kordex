@@ -537,6 +537,20 @@ func (s *Server) sites(w http.ResponseWriter, r *http.Request) {
 	write(w, 201, item)
 }
 func (s *Server) failure(w http.ResponseWriter, r *http.Request, err error) {
+	var rejection *store.CampaignRejection
+	if errors.As(err, &rejection) {
+		// Same status and error code as before; structured safety details are additive.
+		status, code := 400, "invalid_campaign"
+		if !errors.Is(err, store.ErrInvalid) && errors.Is(err, store.ErrStale) {
+			status, code = 409, "stale_report"
+		}
+		requestID, _ := r.Context().Value(requestKey{}).(string)
+		write(w, status, map[string]any{
+			"error": code, "decision": "Rejected", "reasons": rejection.Findings,
+			"omittedReasons": rejection.Omitted, "auditRecorded": rejection.AuditRecorded, "requestId": requestID,
+		})
+		return
+	}
 	if errors.Is(err, store.ErrInvalid) {
 		if strings.Contains(r.Pattern, "/workloads/log-requests") {
 			problem(w, 400, "invalid_pod_log_request")

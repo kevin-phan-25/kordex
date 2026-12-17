@@ -28,9 +28,14 @@ network, requiring a public IP, or requiring Cloudflare or a built-in VPN.
 1. **Register the remote cluster** in the Hub dashboard (`/settings/admin`) under its distinct Site and Fleet.
 2. **Generate the site-isolated onboarding bundle** (pass `--known-cluster-id` for existing clusters to enforce zero identity reuse):
    ```bash
+   KUBECONFIG=/secure/path/to/remote.kubeconfig
+   KUBE_CONTEXT=remote-context
+   TARGET_KUBE_UID="$(kubectl --kubeconfig "$KUBECONFIG" --context "$KUBE_CONTEXT" get namespace kube-system -o jsonpath='{.metadata.uid}')"
    ./scripts/kordex-remote-onboard \
      --output-dir ./site-remote-01 \
      --cluster-id <NEW_CLUSTER_UUID> \
+     --kube-context "$KUBE_CONTEXT" \
+     --expected-kubernetes-cluster-uid "$TARGET_KUBE_UID" \
      --cluster-name remote-ha-01 \
      --site-name remote-dc-01 \
      --environment production \
@@ -41,10 +46,15 @@ network, requiring a public IP, or requiring Cloudflare or a built-in VPN.
      --control-plane-nodes 3 \
      --worker-nodes 4
    ```
+   The generated bootstrap requires `KORDEX_KUBECONFIG` and
+   `KORDEX_KUBE_CONTEXT`, verifies the explicit context and `kube-system`
+   namespace UID against the bundle, then checks existing `kordex-system`
+   registration/Lease ownership before mutation. A context or identity mismatch,
+   or an inability to read existing ownership, stops before cluster changes.
    For disconnected sites without registry reachability, add `--offline-oci-dir /path/to/oci-tars`.
 3. **Establish the customer-provided private network path** to the Hub relay endpoint.
 4. **Run the packaged preflight** (`kordex-install-preflight live --registry-url ...`) to verify DNS, TLS, and CA trust. The tool is shipped in the customer tooling bundle; it does not require a source checkout.
-5. **Prepare private mTLS inputs** from the customer's PKI: a relay CA bundle, a client certificate bound to this cluster identity, and its private key. Keep these files outside the onboarding bundle and protect them with customer-approved permissions. The generated bootstrap script requires readable paths in `KORDEX_CA_BUNDLE`, `KORDEX_CLIENT_TLS_CERT`, and `KORDEX_CLIENT_TLS_KEY` before it makes any cluster changes or prompts for the one-time enrollment token.
+5. **Prepare private mTLS inputs** from the customer's PKI: a relay CA bundle, a client certificate bound to this cluster identity, and its private key. Keep these files outside the onboarding bundle and protect them with customer-approved permissions. Set `KORDEX_KUBECONFIG` and `KORDEX_KUBE_CONTEXT` to the exact target recorded in the bundle. The generated bootstrap script also requires readable paths in `KORDEX_CA_BUNDLE`, `KORDEX_CLIENT_TLS_CERT`, and `KORDEX_CLIENT_TLS_KEY` before it makes any cluster changes or prompts for the one-time enrollment token.
 6. **Provision the Agent and Operator prerequisites.** Set the operator chart's `registrationRecoveryAdmission.enabled=true`; provision its admission TLS Secret and the Hub public-key ConfigMap through the documented operator installation procedure. The generated `operator-helm-values.yaml` enables this admission path but does not contain private signing keys or admission credentials. Provision the private registry `imagePullSecret` in `kordex-system` when the registry requires authentication. Then install the Agent with `agent-helm-values.yaml` and the Operator with `operator-helm-values.yaml`. The generated `kustomization.yaml` only builds the agent settings ConfigMap; it is not a complete Agent/Operator installer.
 7. **Verify inventory in the Dashboard** (`/fleet`, `/fleet/clusters/<id>`): confirm site, control-plane vs worker nodes, health, and CNI/CSI hints.
 8. **Review maintenance readiness** before creating any campaign.

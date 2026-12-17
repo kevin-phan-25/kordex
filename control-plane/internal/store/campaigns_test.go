@@ -13,6 +13,7 @@ import (
 	"io"
 	"kordex.local/control-plane/internal/httpapi"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -2643,5 +2644,190 @@ func TestCampaignPreviewReportsPerClusterMissingInventoryAndBlocksStart(t *testi
 	}
 	if _, err = l.db.StartCampaign(l.ctx, l.org, campaignRecord.ID, campaignRecord.Revision, "creator", store.NewID()); !errors.Is(err, store.ErrStale) {
 		t.Fatalf("campaign start error = %v, want stale inventory", err)
+	}
+}
+
+func TestRejectedCampaignStartReturnsActionableReasonsAndAuditsDecision(t *testing.T) {
+	l := newCampaignLab(t, 2)
+	missingInventoryCluster := l.clusters[0]
+	report := protocol.Report{ClusterUID: "kube-" + missingInventoryCluster, Version: 2, ObservedAt: time.Now(), KubernetesVersion: "v1.37.0"}
+	if err := l.db.AcceptReport(l.ctx, missingInventoryCluster, l.keys[0], store.NewID(), report); err != nil {
+		t.Fatal(err)
+	}
+	campaignRecord, err := l.db.CreateCampaign(l.ctx, l.org, store.NewID(), l.spec, "creator", store.NewID())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const apiToken = "test-campaign-rejection-token-at-least-32-characters"
+	handler := httpapi.New(l.db, apiToken, "Kordex", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	path := "/v1/organizations/" + l.org + "/campaigns/" + campaignRecord.ID + "/start"
+	start := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(fmt.Sprintf(`{"revision":%d}`, campaignRecord.Revision)))
+		req.Header.Set("Authorization", "Bearer "+apiToken)
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		return w
+	}
+
+	response := start()
+	if response.Code != http.StatusConflict {
+		t.Fatalf("blocked campaign start status=%d body=%s, want 409", response.Code, response.Body.String())
+	}
+	var body struct {
+		Error          string                `json:"error"`
+		Decision       string                `json:"decision"`
+		Reasons        []store.SafetyFinding `json:"reasons"`
+		OmittedReasons int                   `json:"omittedReasons"`
+		AuditRecorded  bool                  `json:"auditRecorded"`
+		RequestID      string                `json:"requestId"`
+	}
+	if err = json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode structured rejection: %v body=%s", err, response.Body.String())
+	}
+	if body.Error != "stale_report" || body.Decision != "Rejected" || !body.AuditRecorded || len(body.RequestID) != 36 {
+		t.Fatalf("incomplete rejection response: %+v", body)
+	}
+	if len(body.Reasons) != 1 || body.Reasons[0].Code != "NoNodesReported" || body.Reasons[0].ClusterID != missingInventoryCluster || body.Reasons[0].Explanation == "" || body.Reasons[0].Remediation == "" {
+		t.Fatalf("rejection reasons are not actionable and preview-consistent: %+v", body.Reasons)
+	}
+
+	rows, err := l.db.Pool.Query(l.ctx, `SELECT metadata::text FROM audit_events WHERE organization_id=$1 AND action='campaign.start_rejected' AND resource_id=$2 AND actor='bootstrap-admin' ORDER BY id`, l.org, campaignRecord.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var auditCount int
+	var metadataRaw string
+	for rows.Next() {
+		auditCount++
+		if err = rows.Scan(&metadataRaw); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		t.Fatal(err)
+	}
+	rows.Close()
+	if auditCount != 1 {
+		t.Fatalf("rejected-start audit count=%d, want one", auditCount)
+	}
+	var chained bool
+	if err = l.db.Pool.QueryRow(l.ctx, `SELECT event_hash IS NOT NULL FROM audit_events WHERE organization_id=$1 AND action='campaign.start_rejected' AND resource_id=$2 AND actor='bootstrap-admin'`, l.org, campaignRecord.ID).Scan(&chained); err != nil || !chained {
+		t.Fatalf("rejected-start audit was not chained: chained=%t err=%v", chained, err)
+	}
+	var metadata map[string]any
+	if err = json.Unmarshal([]byte(metadataRaw), &metadata); err != nil {
+		t.Fatalf("decode audit metadata: %v", err)
+	}
+	if metadata["decision"] != "Rejected" || metadata["started"] != false || metadata["executed"] != false || metadata["campaignPhase"] != "Draft" || metadata["requestedAction"] != string(l.spec.Action) || metadata["campaignRevision"] != float64(campaignRecord.Revision) {
+		t.Fatalf("audit does not describe the rejected draft revision: %s", metadataRaw)
+	}
+	if metadata["correlationId"] != body.RequestID {
+		t.Fatalf("audit correlation does not match response request ID: response=%q metadata=%s", body.RequestID, metadataRaw)
+	}
+	if _, ok := metadata["reasons"].([]any); !ok {
+		t.Fatalf("audit reasons missing or malformed: %s", metadataRaw)
+	}
+	var phase string
+	var targetCount, operationCount int
+	if err = l.db.Pool.QueryRow(l.ctx, `SELECT phase FROM campaigns WHERE organization_id=$1 AND id=$2`, l.org, campaignRecord.ID).Scan(&phase); err != nil {
+		t.Fatal(err)
+	}
+	if err = l.db.Pool.QueryRow(l.ctx, `SELECT count(*) FROM campaign_targets WHERE organization_id=$1 AND campaign_id=$2`, l.org, campaignRecord.ID).Scan(&targetCount); err != nil {
+		t.Fatal(err)
+	}
+	if err = l.db.Pool.QueryRow(l.ctx, `SELECT count(*) FROM node_operations WHERE organization_id=$1 AND campaign_id=$2`, l.org, campaignRecord.ID).Scan(&operationCount); err != nil {
+		t.Fatal(err)
+	}
+	if phase != "Draft" || targetCount != 0 || operationCount != 0 {
+		t.Fatalf("rejected start changed execution state: phase=%s targets=%d operations=%d", phase, targetCount, operationCount)
+	}
+
+	// An identical retry within the bounded audit window remains denied but
+	// does not append duplicate audit noise.
+	retry := start()
+	if retry.Code != http.StatusConflict || !strings.Contains(retry.Body.String(), `"auditRecorded":true`) {
+		t.Fatalf("rejected retry did not remain denied and auditable: %d %s", retry.Code, retry.Body.String())
+	}
+	if err = l.db.Pool.QueryRow(l.ctx, `SELECT count(*) FROM audit_events WHERE organization_id=$1 AND action='campaign.start_rejected' AND resource_id=$2 AND actor='bootstrap-admin'`, l.org, campaignRecord.ID).Scan(&auditCount); err != nil || auditCount != 1 {
+		t.Fatalf("duplicate rejected-start audit count=%d err=%v, want one", auditCount, err)
+	}
+}
+
+func TestDisconnectedCampaignStartIsDeniedAndAudited(t *testing.T) {
+	l := newCampaignLab(t, 1)
+	clusterID := l.clusters[0]
+	if _, err := l.db.Pool.Exec(l.ctx, `UPDATE clusters SET last_heartbeat_at=now()-interval '3 minutes',observed_at=now()-interval '3 minutes' WHERE id=$1`, clusterID); err != nil {
+		t.Fatal(err)
+	}
+	campaignRecord, err := l.db.CreateCampaign(l.ctx, l.org, store.NewID(), l.spec, "creator", store.NewID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const apiToken = "test-disconnected-campaign-token-at-least-32-characters"
+	handler := httpapi.New(l.db, apiToken, "Kordex", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	path := "/v1/organizations/" + l.org + "/campaigns/" + campaignRecord.ID + "/start"
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(fmt.Sprintf(`{"revision":%d}`, campaignRecord.Revision)))
+	req.Header.Set("Authorization", "Bearer "+apiToken)
+	req.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, req)
+	if response.Code != http.StatusConflict {
+		t.Fatalf("disconnected campaign start status=%d body=%s, want 409", response.Code, response.Body.String())
+	}
+	var body struct {
+		Error         string                `json:"error"`
+		Decision      string                `json:"decision"`
+		Reasons       []store.SafetyFinding `json:"reasons"`
+		AuditRecorded bool                  `json:"auditRecorded"`
+	}
+	if err = json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode disconnected rejection: %v body=%s", err, response.Body.String())
+	}
+	if body.Error != "stale_report" || body.Decision != "Rejected" || !body.AuditRecorded {
+		t.Fatalf("disconnected start was not clearly denied/audited: %+v", body)
+	}
+	var found bool
+	for _, reason := range body.Reasons {
+		if reason.Code == "ClusterInventoryStale" && reason.ClusterID == clusterID && reason.Explanation != "" && reason.Remediation != "" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("disconnected start did not explain stale cluster evidence: %+v", body.Reasons)
+	}
+	var metadataRaw string
+	if err = l.db.Pool.QueryRow(l.ctx, `SELECT metadata::text FROM audit_events WHERE organization_id=$1 AND action='campaign.start_rejected' AND resource_id=$2`, l.org, campaignRecord.ID).Scan(&metadataRaw); err != nil {
+		t.Fatalf("rejected disconnected decision missing from audit: %v", err)
+	}
+	var metadata struct {
+		Started  bool `json:"started"`
+		Executed bool `json:"executed"`
+		Evidence struct {
+			StaleClusterIDs []string `json:"inventoryStaleClusterIds"`
+		} `json:"evidence"`
+	}
+	if err = json.Unmarshal([]byte(metadataRaw), &metadata); err != nil {
+		t.Fatalf("decode disconnected audit: %v", err)
+	}
+	if metadata.Started || metadata.Executed || len(metadata.Evidence.StaleClusterIDs) != 1 || metadata.Evidence.StaleClusterIDs[0] != clusterID {
+		t.Fatalf("disconnected audit does not prove fail-closed decision: %s", metadataRaw)
+	}
+	var phase string
+	var targetCount, operationCount int
+	if err = l.db.Pool.QueryRow(l.ctx, `SELECT phase FROM campaigns WHERE organization_id=$1 AND id=$2`, l.org, campaignRecord.ID).Scan(&phase); err != nil {
+		t.Fatal(err)
+	}
+	if err = l.db.Pool.QueryRow(l.ctx, `SELECT count(*) FROM campaign_targets WHERE organization_id=$1 AND campaign_id=$2`, l.org, campaignRecord.ID).Scan(&targetCount); err != nil {
+		t.Fatal(err)
+	}
+	if err = l.db.Pool.QueryRow(l.ctx, `SELECT count(*) FROM node_operations WHERE organization_id=$1 AND campaign_id=$2`, l.org, campaignRecord.ID).Scan(&operationCount); err != nil {
+		t.Fatal(err)
+	}
+	if phase != "Draft" || targetCount != 0 || operationCount != 0 {
+		t.Fatalf("disconnected rejection changed execution state: phase=%s targets=%d operations=%d", phase, targetCount, operationCount)
 	}
 }

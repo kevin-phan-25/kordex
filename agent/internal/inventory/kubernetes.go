@@ -29,13 +29,14 @@ import (
 var MaintenancePoliciesGVR = schema.GroupVersionResource{Group: protocol.OperationGroup, Version: protocol.OperationVersion, Resource: "maintenancepolicies"}
 
 type Collector struct {
-	Client        kubernetes.Interface
-	Dynamic       dynamic.Interface
-	Metadata      metadataclient.Interface
-	Namespace     string
-	PolicyReader  dynamic.ResourceInterface
-	OperatorLease coordinationclient.LeaseInterface
-	Logger        *slog.Logger
+	Client                     kubernetes.Interface
+	Dynamic                    dynamic.Interface
+	Metadata                   metadataclient.Interface
+	Namespace                  string
+	PolicyReader               dynamic.ResourceInterface
+	OperatorLease              coordinationclient.LeaseInterface
+	MaintenanceDeliveryEnabled *bool
+	Logger                     *slog.Logger
 }
 
 func (c Collector) ClusterUID(ctx context.Context) (string, error) {
@@ -413,7 +414,7 @@ func sortedSet(values map[string]struct{}) []string {
 }
 
 func (c Collector) collectPolicyCatalog(ctx context.Context) (*protocol.MaintenancePolicyCatalog, error) {
-	catalog := &protocol.MaintenancePolicyCatalog{ObservedAt: time.Now().UTC(), Items: []protocol.MaintenancePolicyCatalogEntry{}}
+	catalog := &protocol.MaintenancePolicyCatalog{ObservedAt: time.Now().UTC(), MaintenanceDeliveryEnabled: c.MaintenanceDeliveryEnabled, Items: []protocol.MaintenancePolicyCatalogEntry{}}
 	continuation := ""
 	for {
 		list, err := c.PolicyReader.List(ctx, metav1.ListOptions{Limit: protocol.MaxPolicyCatalogItems + 1, Continue: continuation})
