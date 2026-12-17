@@ -71,6 +71,7 @@ type PodObservation struct {
 	DeletionAt    *time.Time             `json:"deletionAt,omitempty"`
 	QoSClass      string                 `json:"qosClass,omitempty"`
 	PriorityClass string                 `json:"priorityClass,omitempty"`
+	Overhead      map[string]string      `json:"overhead,omitempty"`
 	Conditions    []PodConditionEvidence `json:"conditions,omitempty"`
 	Containers    []PodContainerEvidence `json:"containers"`
 	Issues        []PodIssueEvidence     `json:"issues"`
@@ -86,6 +87,7 @@ type PodConditionEvidence struct {
 type PodContainerEvidence struct {
 	Name                  string            `json:"name"`
 	Kind                  string            `json:"kind"` // init | container | ephemeral
+	RestartPolicy         string            `json:"restartPolicy,omitempty"` // Always for Kubernetes native sidecars (KEP-753)
 	Image                 string            `json:"image,omitempty"`
 	ImageID               string            `json:"imageId,omitempty"`
 	Ready                 bool              `json:"ready"`

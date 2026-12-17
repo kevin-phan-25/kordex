@@ -123,6 +123,7 @@ func observePod(pod *corev1.Pod, rsToDeploy map[string]string, now time.Time) (p
 		Conditions:    make([]protocol.PodConditionEvidence, 0, len(pod.Status.Conditions)),
 		Containers:    []protocol.PodContainerEvidence{},
 		Issues:        []protocol.PodIssueEvidence{},
+		Overhead:      resourceQuantities(pod.Spec.Overhead),
 	}
 	if !pod.CreationTimestamp.IsZero() {
 		createdAt := pod.CreationTimestamp.Time.UTC()
@@ -199,6 +200,9 @@ func observeContainer(kind string, status corev1.ContainerStatus, spec corev1.Co
 		Name: status.Name, Kind: kind, Image: spec.Image, ImageID: status.ImageID,
 		Ready: status.Ready, RestartCount: status.RestartCount, State: "Unknown",
 		Requests: resourceQuantities(spec.Resources.Requests), Limits: resourceQuantities(spec.Resources.Limits),
+	}
+	if spec.RestartPolicy != nil {
+		result.RestartPolicy = string(*spec.RestartPolicy)
 	}
 	switch {
 	case status.State.Waiting != nil:

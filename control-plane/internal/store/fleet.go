@@ -899,3 +899,224 @@ func (s *Store) OrganizationsForSubject(ctx context.Context, subject string, lim
 	}
 	return items, rows.Err()
 }
+
+var (
+	ErrFleetReadinessLimitExceeded = errors.New("fleet readiness cluster limit exceeded")
+	ErrClusterNodeLimitExceeded    = errors.New("cluster readiness node limit exceeded")
+)
+
+// ReadinessClusterSnapshot is a single-snapshot consistent view of one cluster's
+// metadata, present nodes, policy catalog, workload inventory, and active
+// maintenance reservations loaded inside one REPEATABLE READ transaction.
+type ReadinessClusterSnapshot struct {
+	Cluster           Cluster
+	Nodes             []protocol.Node
+	PolicyCatalog     PolicyCatalogSnapshot
+	WorkloadInventory WorkloadInventorySnapshot
+	ReservedNodeUIDs  []string
+}
+
+// ReadinessFleetSnapshot loads one or all clusters for an organization inside a
+// single PostgreSQL REPEATABLE READ READ ONLY transaction using deterministic
+// keyset pagination (no OFFSET drift) and authoritative active operation_reservations.
+func (s *Store) ReadinessFleetSnapshot(ctx context.Context, org, clusterFilter string, maxClusters, maxNodesPerCluster int) ([]ReadinessClusterSnapshot, error) {
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	const pageSize = 500
+	now := time.Now().UTC()
+	out := []ReadinessClusterSnapshot{}
+	cursor := ""
+
+	for {
+		var rows pgx.Rows
+		if clusterFilter != "" {
+			rows, err = tx.Query(ctx, `SELECT c.id,c.organization_id,c.fleet_id,c.site_id,c.name,c.provider,c.cluster_uid,c.kubernetes_version,c.snapshot_version,c.observed_at,c.last_heartbeat_at,c.registration_retired_at,c.registration_abandoned_at,
+ CASE
+   WHEN c.registration_retired_at IS NOT NULL THEN 'Retired'
+   WHEN c.registration_abandoned_at IS NOT NULL THEN 'Abandoned'
+   WHEN EXISTS(SELECT 1 FROM registration_recoveries rr WHERE rr.cluster_id=c.id AND rr.state IN ('PendingApproval','Authorized')) THEN 'Recovering'
+   WHEN a.cluster_id IS NOT NULL AND a.revoked_at IS NULL THEN 'Active'
+   WHEN a.cluster_id IS NOT NULL AND a.revoked_at IS NOT NULL THEN 'Revoked'
+   ELSE 'NeverEnrolled'
+ END,
+ c.created_at,
+ CASE
+   WHEN a.cluster_id IS NULL THEN 'NotEnrolled'
+   WHEN a.revoked_at IS NOT NULL THEN 'Revoked'
+   WHEN a.expires_at IS NULL THEN 'Unknown'
+   WHEN a.expires_at <= now() THEN 'Expired'
+   ELSE 'Valid'
+ END,
+ a.expires_at,
+ coalesce(c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL AND c.last_heartbeat_at > now()-interval '90 seconds' AND a.revoked_at IS NULL AND a.expires_at > now(),false),
+ c.maintenance_policy_catalog,c.maintenance_policy_catalog_observed_at,
+ coalesce(c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL AND c.maintenance_policy_catalog_observed_at>now()-interval '90 seconds',false),
+ c.workload_inventory,c.workload_inventory_observed_at,
+ coalesce(c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL AND c.workload_inventory_observed_at>now()-interval '90 seconds',false)
+ FROM clusters c LEFT JOIN agent_identities a ON a.cluster_id=c.id
+ WHERE c.organization_id=$1 AND c.id=$2`, org, clusterFilter)
+		} else {
+			rows, err = tx.Query(ctx, `SELECT c.id,c.organization_id,c.fleet_id,c.site_id,c.name,c.provider,c.cluster_uid,c.kubernetes_version,c.snapshot_version,c.observed_at,c.last_heartbeat_at,c.registration_retired_at,c.registration_abandoned_at,
+ CASE
+   WHEN c.registration_retired_at IS NOT NULL THEN 'Retired'
+   WHEN c.registration_abandoned_at IS NOT NULL THEN 'Abandoned'
+   WHEN EXISTS(SELECT 1 FROM registration_recoveries rr WHERE rr.cluster_id=c.id AND rr.state IN ('PendingApproval','Authorized')) THEN 'Recovering'
+   WHEN a.cluster_id IS NOT NULL AND a.revoked_at IS NULL THEN 'Active'
+   WHEN a.cluster_id IS NOT NULL AND a.revoked_at IS NOT NULL THEN 'Revoked'
+   ELSE 'NeverEnrolled'
+ END,
+ c.created_at,
+ CASE
+   WHEN a.cluster_id IS NULL THEN 'NotEnrolled'
+   WHEN a.revoked_at IS NOT NULL THEN 'Revoked'
+   WHEN a.expires_at IS NULL THEN 'Unknown'
+   WHEN a.expires_at <= now() THEN 'Expired'
+   ELSE 'Valid'
+ END,
+ a.expires_at,
+ coalesce(c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL AND c.last_heartbeat_at > now()-interval '90 seconds' AND a.revoked_at IS NULL AND a.expires_at > now(),false),
+ c.maintenance_policy_catalog,c.maintenance_policy_catalog_observed_at,
+ coalesce(c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL AND c.maintenance_policy_catalog_observed_at>now()-interval '90 seconds',false),
+ c.workload_inventory,c.workload_inventory_observed_at,
+ coalesce(c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL AND c.workload_inventory_observed_at>now()-interval '90 seconds',false)
+ FROM clusters c LEFT JOIN agent_identities a ON a.cluster_id=c.id
+ WHERE c.organization_id=$1 AND ($2='' OR c.id::text > $2)
+ ORDER BY c.id::text ASC LIMIT $3`, org, cursor, pageSize)
+		}
+		if err != nil {
+			return nil, err
+		}
+		pageCount := 0
+		for rows.Next() {
+			pageCount++
+			if maxClusters > 0 && len(out) >= maxClusters {
+				rows.Close()
+				return nil, ErrFleetReadinessLimitExceeded
+			}
+			var snap ReadinessClusterSnapshot
+			var agentExp sql.NullTime
+			var catData, wlData []byte
+			snap.PolicyCatalog.Items = []protocol.MaintenancePolicyCatalogEntry{}
+			if err = rows.Scan(
+				&snap.Cluster.ID, &snap.Cluster.OrganizationID, &snap.Cluster.FleetID, &snap.Cluster.SiteID,
+				&snap.Cluster.Name, &snap.Cluster.Provider, &snap.Cluster.ClusterUID, &snap.Cluster.KubernetesVersion,
+				&snap.Cluster.SnapshotVersion, &snap.Cluster.ObservedAt, &snap.Cluster.LastHeartbeatAt,
+				&snap.Cluster.RegistrationRetiredAt, &snap.Cluster.RegistrationAbandonedAt, &snap.Cluster.RegistrationLifecycleState,
+				&snap.Cluster.CreatedAt, &snap.Cluster.AgentIdentityStatus, &agentExp, &snap.Cluster.Connected,
+				&catData, &snap.PolicyCatalog.ObservedAt, &snap.PolicyCatalog.Fresh,
+				&wlData, &snap.WorkloadInventory.ObservedAt, &snap.WorkloadInventory.Fresh,
+			); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if agentExp.Valid {
+				exp := agentExp.Time.UTC()
+				snap.Cluster.AgentIdentityExpiresAt = &exp
+			}
+			if len(catData) > 0 {
+				var cat protocol.MaintenancePolicyCatalog
+				if err = json.Unmarshal(catData, &cat); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				snap.PolicyCatalog.Items = cat.Items
+				if snap.PolicyCatalog.Items == nil {
+					snap.PolicyCatalog.Items = []protocol.MaintenancePolicyCatalogEntry{}
+				}
+				if cat.Capabilities != nil && cat.Capabilities.Fresh(now) {
+					snap.PolicyCatalog.Capabilities = cat.Capabilities
+				}
+			}
+			if len(wlData) > 0 {
+				var inv protocol.ClusterWorkloadInventory
+				if err = json.Unmarshal(wlData, &inv); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				snap.WorkloadInventory.Inventory = &inv
+			}
+			cursor = snap.Cluster.ID
+			out = append(out, snap)
+		}
+		if err = rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+		if clusterFilter != "" || pageCount < pageSize {
+			break
+		}
+	}
+
+	// Within the SAME REPEATABLE READ snapshot, load present nodes (keyset pagination)
+	// and authoritative active operation_reservations for each cluster.
+	for i := range out {
+		cid := out[i].Cluster.ID
+		nodeCursor := ""
+		nodes := []protocol.Node{}
+		for {
+			nRows, err := tx.Query(ctx, `SELECT uid,inventory FROM nodes WHERE cluster_id=$1 AND present AND ($2='' OR uid > $2) ORDER BY uid ASC LIMIT $3`, cid, nodeCursor, pageSize)
+			if err != nil {
+				return nil, err
+			}
+			nCount := 0
+			for nRows.Next() {
+				nCount++
+				if maxNodesPerCluster > 0 && len(nodes) >= maxNodesPerCluster {
+					nRows.Close()
+					return nil, ErrClusterNodeLimitExceeded
+				}
+				var uid string
+				var data []byte
+				if err = nRows.Scan(&uid, &data); err != nil {
+					nRows.Close()
+					return nil, err
+				}
+				var node protocol.Node
+				if err = json.Unmarshal(data, &node); err != nil {
+					nRows.Close()
+					return nil, err
+				}
+				nodeCursor = uid
+				nodes = append(nodes, node)
+			}
+			if err = nRows.Err(); err != nil {
+				nRows.Close()
+				return nil, err
+			}
+			nRows.Close()
+			if nCount < pageSize {
+				break
+			}
+		}
+		out[i].Nodes = nodes
+
+		rRows, err := tx.Query(ctx, `SELECT DISTINCT node_uid FROM operation_reservations WHERE organization_id=$1 AND cluster_id=$2 AND released_at IS NULL ORDER BY node_uid ASC`, org, cid)
+		if err != nil {
+			return nil, err
+		}
+		reserved := []string{}
+		for rRows.Next() {
+			var nuid string
+			if err = rRows.Scan(&nuid); err != nil {
+				rRows.Close()
+				return nil, err
+			}
+			if nuid != "" {
+				reserved = append(reserved, nuid)
+			}
+		}
+		if err = rRows.Err(); err != nil {
+			rRows.Close()
+			return nil, err
+		}
+		rRows.Close()
+		out[i].ReservedNodeUIDs = reserved
+	}
+
+	return out, tx.Commit(ctx)
+}

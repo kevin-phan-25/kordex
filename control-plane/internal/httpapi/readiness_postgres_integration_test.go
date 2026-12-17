@@ -667,6 +667,124 @@ func TestFleetEnumerationDynamicClusterNodeChurnAndStaleTransitions(t *testing.T
 	t.Logf("DYNAMIC_CHURN_AND_STALE_PASS totalClusters=%d totalNodes=%d", finalSummary.TotalClusters, finalSummary.TotalNodes)
 }
 
+// TestActiveOperationReservationBlocksReadinessAndPlannerInPostgres verifies R5:
+// an active row in PostgreSQL operation_reservations (released_at IS NULL) is
+// loaded inside ReadinessFleetSnapshot, blocks the reserved node in GET
+// /maintenance-readiness, and excludes it from POST /maintenance-plans/dry-run.
+func TestActiveOperationReservationBlocksReadinessAndPlannerInPostgres(t *testing.T) {
+	dsn := os.Getenv("KORDEX_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("KORDEX_TEST_DATABASE_URL not set; skipping active reservation integration test")
+	}
+	ctx := context.Background()
+	db, err := store.Open(ctx, dsn)
+	if err != nil {
+		t.Fatalf("open test postgres: %v", err)
+	}
+	defer db.Close()
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("migrate test postgres: %v", err)
+	}
+
+	org, _ := db.CreateOrganization(ctx, "resv-org-"+store.NewID()[:8], "bootstrap-admin", store.NewID())
+	viewerTok := "token-resv-viewer-000000000000000000000"
+	_ = db.SetMembership(ctx, org.ID, "resv-viewer@example.com", "viewer", "bootstrap-admin", store.NewID())
+	fleet, _ := db.CreateFleet(ctx, org.ID, "resv-fleet", "bootstrap-admin", store.NewID())
+	site, _ := db.CreateSite(ctx, org.ID, "us-east", "us-east-1", "bootstrap-admin", store.NewID())
+	cl, _ := db.CreateCluster(ctx, store.Cluster{
+		OrganizationID: org.ID, FleetID: fleet.ID, SiteID: site.ID, Name: "resv-cluster", Provider: "self-managed",
+	}, "bootstrap-admin", store.NewID())
+
+	tok, _ := db.IssueEnrollment(ctx, org.ID, cl.ID, "bootstrap-admin", store.NewID())
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	clUID := store.NewID()
+	enr := protocol.Enrollment{ClusterID: cl.ID, ClusterUID: clUID, Token: tok.Token, PublicKey: protocol.EncodeKey(pub)}
+	enr.Proof = protocol.Proof(priv, protocol.EnrollmentMessage(enr))
+	id, err := db.EnrollAgent(ctx, enr, store.NewID())
+	if err != nil {
+		t.Fatalf("enroll: %v", err)
+	}
+
+	w1UID, w2UID, w3UID := store.NewID(), store.NewID(), store.NewID()
+	now := time.Now().UTC()
+	if err := db.AcceptReport(ctx, cl.ID, id.KeyID, store.NewID(), protocol.Report{
+		ClusterUID: clUID, Version: 1, ObservedAt: now, KubernetesVersion: "v1.31.4",
+		Nodes: []protocol.Node{
+			{Name: "w1", UID: w1UID, Ready: true, Zone: "z1", Allocatable: map[string]string{"cpu": "4", "memory": "8Gi"}},
+			{Name: "w2", UID: w2UID, Ready: true, Zone: "z2", Allocatable: map[string]string{"cpu": "4", "memory": "8Gi"}},
+			{Name: "w3", UID: w3UID, Ready: true, Zone: "z3", Allocatable: map[string]string{"cpu": "4", "memory": "8Gi"}},
+		},
+		WorkloadInventory: &protocol.ClusterWorkloadInventory{
+			ObservedAt: now, State: "Observed", PodObservationsComplete: true,
+			StorageSystems: protocol.ClusterStorageSystems{
+				RookCeph: protocol.StorageSystemEvidence{System: "rook-ceph", State: "NotInstalled", Source: "api", Summary: "Not installed", Resources: []string{}, Pods: []string{}},
+				Longhorn: protocol.StorageSystemEvidence{System: "longhorn", State: "NotInstalled", Source: "api", Summary: "Not installed", Resources: []string{}, Pods: []string{}},
+			},
+			Workloads: []protocol.WorkloadControllerEvidence{}, PodDisruptionBudgets: []protocol.PDBEvidence{},
+			PersistentVolumes: []protocol.PersistentVolumeEvidence{}, PersistentVolumeClaims: []protocol.PersistentVolumeClaimEvidence{},
+			Nodes: []protocol.NodeSafetyEvidence{},
+		},
+	}); err != nil {
+		t.Fatalf("accept report: %v", err)
+	}
+
+	// Insert an authoritative active operation_reservations row for w2
+	opID := store.NewID()
+	if _, err := db.Pool.Exec(ctx, `INSERT INTO node_operations(id,organization_id,cluster_id,request,command,phase,expires_at) VALUES ($1,$2,$3,'{}'::jsonb,'{}'::jsonb,'Running',now()+interval '10 minutes')`, opID, org.ID, cl.ID); err != nil {
+		t.Fatalf("insert node_operation: %v", err)
+	}
+	if _, err := db.Pool.Exec(ctx, `INSERT INTO operation_reservations(operation_id,organization_id,fleet_id,site_id,zone_id,cluster_id,node_uid) VALUES ($1,$2,$3,$4,'z2',$5,$6)`, opID, org.ID, fleet.ID, site.ID, cl.ID, w2UID); err != nil {
+		t.Fatalf("insert operation_reservation: %v", err)
+	}
+
+	srv := NewWithOptions(db, "unused-static-token-000000000000000000", "Kordex", slog.New(slog.NewJSONHandler(io.Discard, nil)), Options{
+		Verifier: subjectByTokenVerifier{viewerTok: "resv-viewer@example.com"},
+	})
+
+	// 1. Cluster readiness must report w2 Blocked with NodeReservedByActiveMaintenance
+	req := httptest.NewRequest(http.MethodGet, "/v1/organizations/"+org.ID+"/clusters/"+cl.ID+"/maintenance-readiness?operation=DrainAndVerify", nil)
+	req.Header.Set("Authorization", "Bearer "+viewerTok)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("readiness HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+	var report protocol.MaintenanceReadinessReport
+	_ = json.Unmarshal(rec.Body.Bytes(), &report)
+	foundReserved := false
+	for _, nr := range report.Operations[0].Nodes {
+		if nr.NodeName == "w2" {
+			if nr.TechnicalReadiness != protocol.ReadinessBlocked {
+				t.Fatalf("expected reserved node w2 Blocked, got %s", nr.TechnicalReadiness)
+			}
+			for _, f := range nr.Findings {
+				if f.ReasonCode == "NodeReservedByActiveMaintenance" {
+					foundReserved = true
+				}
+			}
+		}
+	}
+	if !foundReserved {
+		t.Fatalf("expected NodeReservedByActiveMaintenance finding on w2, got %+v", report.Operations[0].Nodes)
+	}
+
+	// 2. Dry-run planner must exclude w2 (only w1 and w3 planned)
+	planReq := httptest.NewRequest(http.MethodPost, "/v1/organizations/"+org.ID+"/maintenance-plans/dry-run", bytes.NewBufferString(`{"operation":"DrainAndVerify","canaryCount":1}`))
+	planReq.Header.Set("Authorization", "Bearer "+viewerTok)
+	planReq.Header.Set("Content-Type", "application/json")
+	planRec := httptest.NewRecorder()
+	srv.ServeHTTP(planRec, planReq)
+	if planRec.Code != http.StatusOK {
+		t.Fatalf("dry-run plan HTTP %d: %s", planRec.Code, planRec.Body.String())
+	}
+	var plan protocol.AdvisoryMaintenancePlan
+	_ = json.Unmarshal(planRec.Body.Bytes(), &plan)
+	if plan.PlannedNodes != 2 || plan.ExcludedCount != 1 {
+		t.Fatalf("expected planned=2 excluded=1 with w2 reserved, got planned=%d excluded=%d", plan.PlannedNodes, plan.ExcludedCount)
+	}
+	t.Logf("ACTIVE_RESERVATION_PG_INTEGRATION_PASS planned=%d excluded=%d", plan.PlannedNodes, plan.ExcludedCount)
+}
+
 type subjectByTokenVerifier map[string]string
 
 func (v subjectByTokenVerifier) Verify(_ context.Context, raw string) (string, error) {

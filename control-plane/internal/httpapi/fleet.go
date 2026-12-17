@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"slices"
@@ -563,6 +564,80 @@ func (s *Server) buildReadinessInput(ctx context.Context, repo FleetRepository, 
 	}, nil
 }
 
+type readinessSnapshotProvider interface {
+	ReadinessFleetSnapshot(ctx context.Context, org, clusterFilter string, maxClusters, maxNodesPerCluster int) ([]store.ReadinessClusterSnapshot, error)
+}
+
+func snapshotToReadinessInput(snap store.ReadinessClusterSnapshot, now time.Time) protocol.ReadinessAssessmentInput {
+	var catalog *protocol.MaintenancePolicyCatalog
+	if snap.PolicyCatalog.ObservedAt != nil || len(snap.PolicyCatalog.Items) > 0 || snap.PolicyCatalog.Capabilities != nil {
+		catalog = &protocol.MaintenancePolicyCatalog{
+			Items:        snap.PolicyCatalog.Items,
+			Capabilities: snap.PolicyCatalog.Capabilities,
+		}
+		if snap.PolicyCatalog.ObservedAt != nil {
+			catalog.ObservedAt = *snap.PolicyCatalog.ObservedAt
+		}
+	}
+	c := snap.Cluster
+	invFresh := c.ObservedAt != nil && now.Sub(*c.ObservedAt) <= 90*time.Second
+	return protocol.ReadinessAssessmentInput{
+		ClusterID:                  c.ID,
+		ClusterName:                c.Name,
+		Connected:                  c.Connected,
+		RegistrationLifecycleState: c.RegistrationLifecycleState,
+		AgentIdentityStatus:        c.AgentIdentityStatus,
+		AgentIdentityExpiresAt:     c.AgentIdentityExpiresAt,
+		LastHeartbeatAt:            c.LastHeartbeatAt,
+		InventoryObservedAt:        c.ObservedAt,
+		InventoryFresh:             invFresh,
+		Nodes:                      snap.Nodes,
+		WorkloadInventory:          snap.WorkloadInventory.Inventory,
+		WorkloadInventoryObserved:  snap.WorkloadInventory.ObservedAt,
+		WorkloadInventoryFresh:     snap.WorkloadInventory.Fresh,
+		PolicyCatalog:              catalog,
+		PolicyCatalogObserved:      snap.PolicyCatalog.ObservedAt,
+		PolicyCatalogFresh:         snap.PolicyCatalog.Fresh,
+		ReservedNodes:              snap.ReservedNodeUIDs,
+	}
+}
+
+func (s *Server) loadReadinessInputs(ctx context.Context, repo FleetRepository, org, clusterFilter string, now time.Time) ([]protocol.ReadinessAssessmentInput, error) {
+	if snapRepo, ok := repo.(readinessSnapshotProvider); ok {
+		snaps, err := snapRepo.ReadinessFleetSnapshot(ctx, org, clusterFilter, maxReadinessClusters, protocol.MaxNodes)
+		if err != nil {
+			if errors.Is(err, store.ErrFleetReadinessLimitExceeded) {
+				return nil, &readinessLimitError{code: "fleet_size_limit_exceeded"}
+			}
+			if errors.Is(err, store.ErrClusterNodeLimitExceeded) {
+				return nil, &readinessLimitError{code: "cluster_node_limit_exceeded"}
+			}
+			return nil, err
+		}
+		inputs := make([]protocol.ReadinessAssessmentInput, 0, len(snaps))
+		for _, snap := range snaps {
+			inputs = append(inputs, snapshotToReadinessInput(snap, now))
+		}
+		return inputs, nil
+	}
+	clusters, err := listAllClusters(ctx, repo, org)
+	if err != nil {
+		return nil, err
+	}
+	inputs := make([]protocol.ReadinessAssessmentInput, 0, len(clusters))
+	for _, c := range clusters {
+		if clusterFilter != "" && c.ID != clusterFilter {
+			continue
+		}
+		in, err := s.buildReadinessInput(ctx, repo, org, c, now)
+		if err != nil {
+			return nil, err
+		}
+		inputs = append(inputs, in)
+	}
+	return inputs, nil
+}
+
 func (s *Server) handleMaintenanceReadiness(w http.ResponseWriter, r *http.Request, repo FleetRepository, org, cluster string) {
 	var opsFilter []protocol.ReadinessOperation
 	for key, values := range r.URL.Query() {
@@ -577,7 +652,8 @@ func (s *Server) handleMaintenanceReadiness(w http.ResponseWriter, r *http.Reque
 		}
 		opsFilter = []protocol.ReadinessOperation{op}
 	}
-	clusters, err := listAllClusters(r.Context(), repo, org)
+	now := time.Now().UTC()
+	inputs, err := s.loadReadinessInputs(r.Context(), repo, org, cluster, now)
 	if err != nil {
 		if lim, ok := err.(*readinessLimitError); ok {
 			problem(w, 413, lim.code)
@@ -586,27 +662,11 @@ func (s *Server) handleMaintenanceReadiness(w http.ResponseWriter, r *http.Reque
 		s.failure(w, r, err)
 		return
 	}
-	var target *store.Cluster
-	for i := range clusters {
-		if clusters[i].ID == cluster {
-			target = &clusters[i]
-			break
-		}
-	}
-	if target == nil {
+	if len(inputs) == 0 {
 		problem(w, 404, "not_found")
 		return
 	}
-	now := time.Now().UTC()
-	input, err := s.buildReadinessInput(r.Context(), repo, org, *target, now)
-	if err != nil {
-		if lim, ok := err.(*readinessLimitError); ok {
-			problem(w, 413, lim.code)
-			return
-		}
-		s.failure(w, r, err)
-		return
-	}
+	input := inputs[0]
 	input.OperationsFilter = opsFilter
 	report := protocol.AssessMaintenanceReadiness(input, now)
 	if err := report.Validate(); err != nil {
@@ -630,7 +690,8 @@ func (s *Server) handleFleetMaintenanceReadiness(w http.ResponseWriter, r *http.
 		}
 		op = parsed
 	}
-	clusters, err := listAllClusters(r.Context(), repo, org)
+	now := time.Now().UTC()
+	inputs, err := s.loadReadinessInputs(r.Context(), repo, org, "", now)
 	if err != nil {
 		if lim, ok := err.(*readinessLimitError); ok {
 			problem(w, 413, lim.code)
@@ -638,20 +699,6 @@ func (s *Server) handleFleetMaintenanceReadiness(w http.ResponseWriter, r *http.
 		}
 		s.failure(w, r, err)
 		return
-	}
-	now := time.Now().UTC()
-	inputs := make([]protocol.ReadinessAssessmentInput, 0, len(clusters))
-	for _, c := range clusters {
-		input, err := s.buildReadinessInput(r.Context(), repo, org, c, now)
-		if err != nil {
-			if lim, ok := err.(*readinessLimitError); ok {
-				problem(w, 413, lim.code)
-				return
-			}
-			s.failure(w, r, err)
-			return
-		}
-		inputs = append(inputs, input)
 	}
 	summary := protocol.AssessFleetMaintenanceReadiness(org, inputs, op, now)
 	if err := summary.Validate(); err != nil {
@@ -678,7 +725,8 @@ func (s *Server) handleMaintenancePlanDryRun(w http.ResponseWriter, r *http.Requ
 		problem(w, 400, "invalid_maintenance_plan_request")
 		return
 	}
-	clusters, err := listAllClusters(r.Context(), repo, org)
+	now := time.Now().UTC()
+	allInputs, err := s.loadReadinessInputs(r.Context(), repo, org, "", now)
 	if err != nil {
 		if lim, ok := err.(*readinessLimitError); ok {
 			problem(w, 413, lim.code)
@@ -687,22 +735,12 @@ func (s *Server) handleMaintenancePlanDryRun(w http.ResponseWriter, r *http.Requ
 		s.failure(w, r, err)
 		return
 	}
-	now := time.Now().UTC()
-	inputs := make([]protocol.ReadinessAssessmentInput, 0, len(clusters))
-	for _, c := range clusters {
-		if len(clusterFilter) > 0 && !clusterFilter[c.ID] {
+	inputs := make([]protocol.ReadinessAssessmentInput, 0, len(allInputs))
+	for _, in := range allInputs {
+		if len(clusterFilter) > 0 && !clusterFilter[in.ClusterID] {
 			continue
 		}
-		input, err := s.buildReadinessInput(r.Context(), repo, org, c, now)
-		if err != nil {
-			if lim, ok := err.(*readinessLimitError); ok {
-				problem(w, 413, lim.code)
-				return
-			}
-			s.failure(w, r, err)
-			return
-		}
-		inputs = append(inputs, input)
+		inputs = append(inputs, in)
 	}
 	plan, err := protocol.PlanFleetMaintenance(org, inputs, req, now)
 	if err != nil {
