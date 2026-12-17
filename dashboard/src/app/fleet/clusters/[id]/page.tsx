@@ -9,8 +9,9 @@ import {api} from '../../../../lib/api'
 import {publicBrand,publicEdition,requireSession} from '../../../../lib/auth'
 import {date,shortID} from '../../../../lib/format'
 import {formatLabelSelector} from '../../../../lib/safety-visibility'
+import {activeApplicationSignals,topActionableBlockers} from '../../../../lib/maintenance-readiness-view'
 import {maintenanceCatalogMessage,maintenanceCatalogState,maintenanceDeliveryLabel} from '../../../../lib/maintenance-readiness'
-import type {Cluster,FleetEventPage,FleetWorkloadPage,InventoryNode,Page,PolicyCatalog,WorkloadInventorySnapshot} from '../../../../lib/types'
+import type {Cluster,FleetEventPage,FleetWorkloadPage,InventoryNode,MaintenanceReadinessReport,Page,PolicyCatalog,WorkloadInventorySnapshot} from '../../../../lib/types'
 
 export const dynamic='force-dynamic'
 export const metadata={title:'Cluster detail'}
@@ -38,19 +39,22 @@ export default async function ClusterDetailPage({params}:{params:Promise<{id:str
   let fleetWorkloads:FleetWorkloadPage|undefined
   let podEvents:FleetEventPage|undefined
   let eventsUnavailable=false
+  let readinessReport:MaintenanceReadinessReport|undefined
   if(cluster){
-    const [nodeResult,policyResult,workloadResult,podResult,eventResult]=await Promise.allSettled([
+    const [nodeResult,policyResult,workloadResult,podResult,eventResult,readinessResult]=await Promise.allSettled([
       api<Page<InventoryNode>>(session,`/nodes?clusterId=${encodeURIComponent(id)}&limit=500`),
       api<PolicyCatalog>(session,`/clusters/${encodeURIComponent(id)}/maintenance-policies`),
       api<WorkloadInventorySnapshot>(session,`/clusters/${encodeURIComponent(id)}/workloads`),
       api<FleetWorkloadPage>(session,`/workloads/pods?clusterId=${encodeURIComponent(id)}&limit=1&offset=0&issueState=Active`),
       api<FleetEventPage>(session,`/workloads/events?clusterId=${encodeURIComponent(id)}&limit=10&offset=0`),
+      api<MaintenanceReadinessReport>(session,`/clusters/${encodeURIComponent(id)}/maintenance-readiness`),
     ])
     if(nodeResult.status==='fulfilled')nodes=nodeResult.value.items;else nodesUnavailable=true
     if(policyResult.status==='fulfilled')policyCatalog=policyResult.value;else policyCatalogUnavailable=true
     if(workloadResult.status==='fulfilled')workloadSnapshot=workloadResult.value;else workloadsUnavailable=true
     if(podResult.status==='fulfilled')fleetWorkloads=podResult.value
     if(eventResult.status==='fulfilled')podEvents=eventResult.value;else eventsUnavailable=true
+    if(readinessResult.status==='fulfilled')readinessReport=readinessResult.value
   }
   const nodeCount=nodes.filter(item=>item.present).length
   const readyCount=nodes.filter(item=>item.present&&item.fresh&&item.node.ready).length
@@ -100,6 +104,31 @@ export default async function ClusterDetailPage({params}:{params:Promise<{id:str
         </div>
         {maintenanceMessage&&<div className="banner warning" role="status">{maintenanceMessage} No policy identity can be entered manually.</div>}
         {maintenanceState==='synchronized'&&deliveryLabel==='Disabled'&&<div className="banner warning" role="status">Maintenance command delivery is intentionally disabled by this agent’s configuration. Policy discovery remains read-only; enabling execution requires an explicit deployment configuration change.</div>}
+        {readinessReport&&<div style={{marginTop:16}}>
+          <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:8,flexWrap:'wrap',marginBottom:8}}>
+            <div><h3 className="card-title">Operation-specific maintenance readiness (advisory)</h3><div className="secondary-cell">{readinessReport.notice}</div></div>
+            <Status value={readinessReport.overallStatus}/>
+          </div>
+          <div className="table-wrap"><table>
+            <thead><tr><th>Operation</th><th>Technical readiness</th><th>Execution status</th><th>Support</th><th>Execution config</th><th>Authorization</th><th>Approval</th><th>Eligible</th><th>Conditional</th><th>Blocked</th><th>Unknown</th><th>Unsupported</th></tr></thead>
+            <tbody>{readinessReport.operations.map(op=><tr key={op.operation}>
+              <td className="primary-cell">{op.operation}</td>
+              <td><Status value={op.technicalReadiness}/></td>
+              <td><Status value={op.status}/></td>
+              <td>{op.executionSupport}</td>
+              <td>{op.executionConfiguration}</td>
+              <td>{op.executionAuthorization}</td>
+              <td>{op.approvalRequirement}</td>
+              <td>{op.eligibleNodes}</td>
+              <td>{op.conditionalNodes}</td>
+              <td>{op.blockedNodes}</td>
+              <td>{op.unknownNodes}</td>
+              <td>{op.unsupportedNodes}</td>
+            </tr>)}</tbody>
+          </table></div>
+          {topActionableBlockers(readinessReport).length>0&&<div style={{marginTop:12}}><h4 className="card-title">Actionable blockers and conditions</h4>{topActionableBlockers(readinessReport).map((f,idx)=><div className="event" key={`${f.reasonCode}-${idx}`}><span className="event-marker"/><div><div className="event-title"><Status value={f.impact}/> <span className="monospace">{f.reasonCode}</span> · {f.category}</div><div className="event-meta">{f.explanation}</div><div className="secondary-cell">Remediation: {f.remediation} · Source: {f.evidenceSource} ({f.evidenceFreshness}){f.humanInterventionRequired?' · Human action required':''}</div></div></div>)}</div>}
+          {activeApplicationSignals(readinessReport).length>0&&<div style={{marginTop:12}}><h4 className="card-title">Application-aware signals (read-only)</h4><div className="detail-stats">{activeApplicationSignals(readinessReport).map(sig=><div key={sig.adapter}><div className="detail-stat-label">{sig.adapter}</div><div className="detail-stat-value"><Status value={sig.health==='NotApplicable'?sig.state:sig.health}/></div><div className="secondary-cell">{sig.summary}</div></div>)}</div></div>}
+        </div>}
         <div className="grid-two" style={{marginTop:12}}><div><h3 className="card-title">Discovered policies (read-only local authority)</h3>{policyCatalog?.items.map(item=><div className="event" key={item.policy.uid}><span className="event-marker"/><div><div className="event-title">{item.policy.name}{item.suspended?' · suspended':''} <span className="monospace">UID {shortID(item.policy.uid)} · gen {item.policy.generation}</span></div><div className="event-meta">Actions: {item.allowedActions?.length?item.allowedActions.join(', '):'None (deny all)'}{item.upgrade?` · ${item.upgrade.osFamily} host plan (${shortID(item.upgradePlanDigest??'')})`:''}{item.providerUpgrade?` · provider upgrade plan (${shortID(item.providerPlanDigest??'')})`:''}</div><div className="secondary-cell monospace">nodeSelector: {formatLabelSelector(item.nodeSelector)}</div><div className="secondary-cell monospace">protectedNodeSelector: {item.protectedNodeSelector?formatLabelSelector(item.protectedNodeSelector):'None configured'}</div></div></div>)}{maintenanceState==='synchronized'&&policyCatalog?.items.length===0&&<div className="empty">No MaintenancePolicy resources are configured.</div>}{maintenanceState!=='synchronized'&&policyCatalog?.items.length===0&&<div className="empty">No current policy observation is available.</div>}{maintenanceState==='stale'&&policyCatalog?.items.length!==0&&<div className="form-note">Policies shown below are last-known data, not current authorization.</div>}<div className="form-note" style={{marginTop:8}}>MaintenancePolicy resources are cluster-local authorization ceilings and cannot be mutated directly from the hub. Safe hub-driven policy mutation requires an explicit opt-in, independently approved, signed PolicyChangeProposal validated by kordex-operator.</div></div><div><h3 className="card-title">Supported operations and plans</h3><div className="form-note">Operations: {supportedOperations.length?supportedOperations.join(', '):'None reported'}</div><div className="form-note" style={{marginTop:8}}>Signed host plans: {hostPlans.length} · provider plans: {providerPlans.length}</div>{(hostPlans.length>0||providerPlans.length>0)&&<div className="form-note">Upgrade capability is revalidated by the agent and local operator at execution time.</div>}<div style={{display:'flex',gap:8,flexWrap:'wrap',marginTop:12}}><Link className="button primary" href={`/campaigns/new?clusterId=${encodeURIComponent(id)}`}>Plan maintenance</Link>{session.role==='administrator'&&<Link className="button" href="/settings/admin?tab=policies">Policy &amp; exclusion audit</Link>}</div></div></div></div>
       </section>
       <section id="workloads" className="card workload-section"><div className="card-head"><div><h2 className="card-title">Workload health <HelpTip label="Workload health help">Counts reflect the selected cluster’s bounded pod observations. Unknown includes stale, disconnected, incomplete, or unrecognized reports and is not counted as healthy.</HelpTip></h2><div className="card-description">Current pod observations and last reported disruption and storage evidence.</div></div><Link className="button" href={`/workloads?clusterId=${encodeURIComponent(id)}`}>Open cluster workloads</Link></div><div className="card-body">{!fleetWorkloads?<div className="empty"><strong>Workload observations unavailable</strong>The authorized fleet query failed; no workload count is assumed.</div>:<div className="detail-stats">{[['Observed pods',fleetWorkloads.summary.observedPods],['Healthy',fleetWorkloads.summary.healthyPods],['Unhealthy',fleetWorkloads.summary.unhealthyPods],['Pending',fleetWorkloads.summary.pendingPods],['Unknown',fleetWorkloads.summary.unknownPods]].map(([label,count])=><div key={label}><div className="detail-stat-label">{label}</div><div className="detail-stat-value">{count}</div></div>)}</div>}{((fleetWorkloads?.summary.staleClusters??0)>0||(fleetWorkloads?.summary.incompleteClusters??0)>0)&&<div className="banner warning">Workload observations are stale or incomplete. These counts do not confirm current cluster health.</div>}</div></section>

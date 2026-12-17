@@ -286,3 +286,76 @@ func testObservePod(pod *corev1.Pod) protocol.PodObservation {
 	observation, _ := observePod(pod, nil, time.Now().UTC())
 	return observation
 }
+
+func TestObservePodPreservesNativeSidecarRestartPolicyAndOverhead(t *testing.T) {
+	always := corev1.ContainerRestartPolicyAlways
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "uid-sidecar", Namespace: "apps", Name: "mesh-app"},
+		Spec: corev1.PodSpec{
+			NodeName: "worker-1",
+			Overhead: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("250m"),
+				corev1.ResourceMemory: resource.MustParse("128Mi"),
+			},
+			InitContainers: []corev1.Container{
+				{
+					Name:          "istio-proxy",
+					Image:         "example/proxy:1",
+					RestartPolicy: &always,
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("500m"),
+							corev1.ResourceMemory: resource.MustParse("256Mi"),
+						},
+					},
+				},
+			},
+			Containers: []corev1.Container{
+				{
+					Name:  "app",
+					Image: "example/app:1",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("1000m"),
+							corev1.ResourceMemory: resource.MustParse("512Mi"),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	obs := testObservePod(pod)
+	if obs.Overhead["cpu"] != "250m" || obs.Overhead["memory"] != "128Mi" {
+		t.Fatalf("expected pod overhead preserved, got %+v", obs.Overhead)
+	}
+	if len(obs.Containers) != 2 || obs.Containers[0].Kind != "init" || obs.Containers[0].RestartPolicy != "Always" {
+		t.Fatalf("expected native sidecar restartPolicy=Always preserved on init container, got %+v", obs.Containers)
+	}
+	// Verify end-to-end Agent -> Protocol readiness accounting:
+	// 500m sidecar + 1000m app + 250m overhead = 1750m CPU > 1500m peer => Blocked!
+	now := time.Now().UTC()
+	report := protocol.AssessMaintenanceReadiness(protocol.ReadinessAssessmentInput{
+		ClusterID: "11111111-1111-4111-8111-111111111111", ClusterName: "sidecar-e2e",
+		Connected: true, RegistrationLifecycleState: "Active",
+		InventoryObservedAt: &now, InventoryFresh: true,
+		WorkloadInventoryObserved: &now, WorkloadInventoryFresh: true,
+		PolicyCatalogObserved: &now, PolicyCatalogFresh: true,
+		OperationsFilter: []protocol.ReadinessOperation{protocol.OperationDrainAndVerify},
+		Nodes: []protocol.Node{
+			{Name: "worker-1", UID: "u1", Ready: true, Allocatable: map[string]string{"cpu": "4000m", "memory": "8Gi"}},
+			{Name: "worker-2", UID: "u2", Ready: true, Allocatable: map[string]string{"cpu": "1500m", "memory": "8Gi"}},
+		},
+		WorkloadInventory: &protocol.ClusterWorkloadInventory{
+			ObservedAt: now, State: "Observed", PodObservationsComplete: true,
+			PodObservations: []protocol.PodObservation{obs},
+			StorageSystems: protocol.ClusterStorageSystems{
+				RookCeph: protocol.StorageSystemEvidence{System: "rook-ceph", State: "NotInstalled"},
+				Longhorn: protocol.StorageSystemEvidence{System: "longhorn", State: "NotInstalled"},
+			},
+		},
+	}, now)
+	if report.Operations[0].Nodes[0].TechnicalReadiness != protocol.ReadinessBlocked {
+		t.Fatalf("expected worker-1 Blocked because live sidecar+app+overhead (1750m) exceeds peer (1500m), got %s", report.Operations[0].Nodes[0].TechnicalReadiness)
+	}
+}
