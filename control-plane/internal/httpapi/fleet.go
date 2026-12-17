@@ -88,7 +88,7 @@ type RegistrationRetirementRepository interface {
 }
 
 func (s *Server) registerFleetRoutes(mux *http.ServeMux) {
-	for _, route := range []string{"GET /v1/organizations/{organizationID}/fleets", "POST /v1/organizations/{organizationID}/fleets", "GET /v1/organizations/{organizationID}/clusters", "POST /v1/organizations/{organizationID}/clusters", "GET /v1/organizations/{organizationID}/workloads/pods", "GET /v1/organizations/{organizationID}/workloads/events", "GET /v1/organizations/{organizationID}/workloads/incidents", "POST /v1/organizations/{organizationID}/workloads/log-requests", "GET /v1/organizations/{organizationID}/workloads/log-requests/{requestID}", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/revoke", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/nodes", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-policies", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads/pods", "GET /v1/organizations/{organizationID}/memberships", "PUT /v1/organizations/{organizationID}/memberships"} {
+	for _, route := range []string{"GET /v1/organizations/{organizationID}/fleets", "POST /v1/organizations/{organizationID}/fleets", "GET /v1/organizations/{organizationID}/clusters", "POST /v1/organizations/{organizationID}/clusters", "GET /v1/organizations/{organizationID}/workloads/pods", "GET /v1/organizations/{organizationID}/workloads/events", "GET /v1/organizations/{organizationID}/workloads/incidents", "POST /v1/organizations/{organizationID}/workloads/log-requests", "GET /v1/organizations/{organizationID}/workloads/log-requests/{requestID}", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/revoke", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/nodes", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-policies", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-readiness", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads/pods", "GET /v1/organizations/{organizationID}/memberships", "PUT /v1/organizations/{organizationID}/memberships"} {
 		mux.Handle(route, s.auth(http.HandlerFunc(s.fleetAdmin)))
 	}
 	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries", s.auth(http.HandlerFunc(s.registrationRecoveryAdmin)))
@@ -368,6 +368,8 @@ func (s *Server) fleetAdmin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		write(w, 200, catalog)
+	case "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-readiness":
+		s.handleMaintenanceReadiness(w, r, repo, org, cluster)
 	case "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads":
 		wlRepo, ok := s.repo.(WorkloadInventoryRepository)
 		if !ok {
@@ -434,6 +436,91 @@ func (s *Server) fleetAdmin(w http.ResponseWriter, r *http.Request) {
 			"items": pageItems, "limit": limit, "offset": offset,
 		})
 	}
+}
+
+func (s *Server) handleMaintenanceReadiness(w http.ResponseWriter, r *http.Request, repo FleetRepository, org, cluster string) {
+	var opsFilter []protocol.ReadinessOperation
+	for key, values := range r.URL.Query() {
+		if key != "operation" || len(values) != 1 {
+			problem(w, 400, "invalid_readiness_query")
+			return
+		}
+		op, ok := protocol.ParseReadinessOperation(values[0])
+		if !ok {
+			problem(w, 400, "invalid_readiness_operation")
+			return
+		}
+		opsFilter = []protocol.ReadinessOperation{op}
+	}
+	clusters, err := repo.ListClusters(r.Context(), org, 500, 0)
+	if err != nil {
+		s.failure(w, r, err)
+		return
+	}
+	var target *store.Cluster
+	for i := range clusters {
+		if clusters[i].ID == cluster {
+			target = &clusters[i]
+			break
+		}
+	}
+	if target == nil {
+		problem(w, 404, "not_found")
+		return
+	}
+	nodes, err := repo.ListNodes(r.Context(), org, cluster, 500, 0)
+	if err != nil {
+		s.failure(w, r, err)
+		return
+	}
+	catalogSnap, err := repo.MaintenancePolicyCatalog(r.Context(), org, cluster)
+	if err != nil {
+		s.failure(w, r, err)
+		return
+	}
+	var catalog *protocol.MaintenancePolicyCatalog
+	if catalogSnap.ObservedAt != nil || len(catalogSnap.Items) > 0 || catalogSnap.Capabilities != nil {
+		catalog = &protocol.MaintenancePolicyCatalog{
+			Items:        catalogSnap.Items,
+			Capabilities: catalogSnap.Capabilities,
+		}
+		if catalogSnap.ObservedAt != nil {
+			catalog.ObservedAt = *catalogSnap.ObservedAt
+		}
+	}
+	var wlInv *protocol.ClusterWorkloadInventory
+	var wlObs *time.Time
+	wlFresh := false
+	if wlRepo, ok := s.repo.(WorkloadInventoryRepository); ok {
+		wlSnap, err := wlRepo.ClusterWorkloadInventory(r.Context(), org, cluster)
+		if err != nil {
+			s.failure(w, r, err)
+			return
+		}
+		wlInv = wlSnap.Inventory
+		wlObs = wlSnap.ObservedAt
+		wlFresh = wlSnap.Fresh
+	}
+	now := time.Now().UTC()
+	invFresh := target.ObservedAt != nil && now.Sub(*target.ObservedAt) <= 90*time.Second
+	report := protocol.AssessMaintenanceReadiness(protocol.ReadinessAssessmentInput{
+		ClusterID:                  target.ID,
+		ClusterName:                target.Name,
+		Connected:                  target.Connected,
+		RegistrationLifecycleState: target.RegistrationLifecycleState,
+		LastHeartbeatAt:            target.LastHeartbeatAt,
+		InventoryObservedAt:        target.ObservedAt,
+		InventoryFresh:             invFresh,
+		Nodes:                      nodes,
+		WorkloadInventory:          wlInv,
+		WorkloadInventoryObserved:  wlObs,
+		WorkloadInventoryFresh:     wlFresh,
+		PolicyCatalog:              catalog,
+		PolicyCatalogObserved:      catalogSnap.ObservedAt,
+		PolicyCatalogFresh:         catalogSnap.Fresh,
+		OperationsFilter:           opsFilter,
+	}, now)
+	write(w, 200, report)
 }
 
 func fleetIssueIncidentFilter(w http.ResponseWriter, r *http.Request) (store.FleetIssueIncidentFilter, bool) {
