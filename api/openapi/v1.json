@@ -12142,8 +12142,17 @@
     },
     "/v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-readiness": {
       "get": {
+        "operationId": "getClusterMaintenanceReadiness",
         "summary": "Assess operation-specific maintenance readiness for a cluster (read-only advisory)",
         "description": "Evaluates technical readiness, execution capability, policy authorization, and read-only application-aware signals without requiring maintenance mode. Advisory only; local Operator retains final execution veto.",
+        "security": [
+          {
+            "bootstrapBearer": []
+          },
+          {
+            "oidcBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "organizationID",
@@ -12210,8 +12219,17 @@
     },
     "/v1/organizations/{organizationID}/maintenance-readiness": {
       "get": {
+        "operationId": "getFleetMaintenanceReadiness",
         "summary": "Assess fleet-wide maintenance readiness summary for an organization (read-only advisory)",
         "description": "Aggregates cluster and node maintenance readiness for a single selected operation (default DrainAndVerify) while preserving freshness, disconnected clusters, top blockers, and advisory boundaries.",
+        "security": [
+          {
+            "bootstrapBearer": []
+          },
+          {
+            "oidcBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "organizationID",
@@ -12266,8 +12284,17 @@
     },
     "/v1/organizations/{organizationID}/maintenance-plans/dry-run": {
       "post": {
+        "operationId": "dryRunMaintenancePlan",
         "summary": "Generate an advisory, read-only maintenance wave plan (dry-run only)",
         "description": "Produces deterministic canary, control-plane, and failure-domain-aware worker maintenance waves with explicit deferred/excluded node reasons. Does not create operations, cordon nodes, evict workloads, or grant execution authorization.",
+        "security": [
+          {
+            "bootstrapBearer": []
+          },
+          {
+            "oidcBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "organizationID",
