@@ -566,6 +566,16 @@ func TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	cleanupRole := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: "system-upgrade", Name: "kordex-suc-job-controller-cleanup"}, Rules: []rbacv1.PolicyRule{{APIGroups: []string{"batch"}, Resources: []string{"jobs"}, Verbs: []string{"delete"}}}}
+	if err := boundaryClient.Create(ctx, cleanupRole); err != nil {
+		t.Fatal(err)
+	}
+	if err := boundaryClient.Create(ctx, &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: cleanupRole.Namespace, Name: cleanupRole.Name}, RoleRef: rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "Role", Name: cleanupRole.Name}, Subjects: []rbacv1.Subject{{Kind: "ServiceAccount", Name: "job-controller", Namespace: "kube-system"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := jobControllerKube.BatchV1().Jobs("system-upgrade").Delete(ctx, liveJob.Name, metav1.DeleteOptions{}); err == nil || !apierrors.IsForbidden(err) {
+		t.Fatalf("Kubernetes Job controller deleted a terminal SUC Job before durable workload recovery: %v", err)
+	}
 	if _, err := jobControllerKube.CoreV1().Pods("system-upgrade").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("valid authorized SUC Pod was rejected by API-server admission: %v", err)
 	}
@@ -594,8 +604,8 @@ func TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed(t *testing.T) {
 	// recovery is durable, the exact Job is terminal, and admission still binds
 	// deletion to its persisted UID.
 	boundary.Now = func() time.Time { return time.Now().Add(24 * time.Hour) }
-	if err := sucKube.BatchV1().Jobs("system-upgrade").Delete(ctx, liveJob.Name, metav1.DeleteOptions{}); err != nil {
-		t.Fatalf("pinned SUC controller could not perform native TTL cleanup after durable workload recovery: %v", err)
+	if err := jobControllerKube.BatchV1().Jobs("system-upgrade").Delete(ctx, liveJob.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("configured Kubernetes Job controller could not perform native TTL cleanup after durable workload recovery: %v", err)
 	}
 	if err := adminDynamic.Resource(sucPlanGVR).Namespace(expectedPlan.Metadata.Namespace).Delete(ctx, expectedPlan.Metadata.Name, metav1.DeleteOptions{}); err == nil || !apierrors.IsForbidden(err) {
 		t.Fatalf("API server allowed an unauthorized identity to delete the operation-bound Plan: %v", err)

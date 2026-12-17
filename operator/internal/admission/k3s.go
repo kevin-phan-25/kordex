@@ -243,6 +243,10 @@ func (b *K3sBoundary) handlePlan(ctx context.Context, req admission.Request) adm
 			if err := comparePlanObject(plan, expected); err != nil {
 				return admission.Denied(err.Error())
 			}
+			latestVersion, found, err := unstructured.NestedString(plan.Object, "status", "latestVersion")
+			if err != nil || !found || latestVersion != lifecycle.SUCStatusVersion(state.permit.K3sTransition.TargetVersion) {
+				return admission.Denied("SUC Plan status must report the exact normalized target version bound to the operation")
+			}
 			if err := b.verifyController(ctx, state.policy.Spec.K3sUpgrade); err != nil {
 				return denyOrError(err)
 			}
@@ -382,8 +386,17 @@ func (b *K3sBoundary) handleJob(ctx context.Context, req admission.Request) admi
 			}
 		}
 		recovered := state.checkpoint.WorkloadsRecovered && (state.checkpoint.Phase == protocol.K3sCheckpointWorkloadRecovery || state.checkpoint.Phase == protocol.K3sCheckpointCompleted)
-		if (req.UserInfo.Username != operator && req.UserInfo.Username != controller) || state.checkpoint.JobUID == "" || string(job.UID) != state.checkpoint.JobUID || !terminal || !recovered {
+		jobController := b.JobControllerPrincipal
+		principalAllowed := req.UserInfo.Username == operator || req.UserInfo.Username == controller || (jobController != "" && req.UserInfo.Username == jobController)
+		if state.checkpoint.JobUID == "" || string(job.UID) != state.checkpoint.JobUID || !terminal || job.Status.Active != 0 {
 			return admission.Denied("Job cleanup requires a terminal exact-UID operation Job and durable workload recovery")
+		}
+		if !recovered {
+			if !operatorMayDeleteFencedK3sJob(req.UserInfo.Username, operator, state.checkpoint, &job, node, state.permit.OperationID, state.maintenance.UID) {
+				return admission.Denied("Job cleanup before workload recovery is limited to the local Operator while the exact node remains fenced")
+			}
+		} else if !principalAllowed {
+			return admission.Denied("Job cleanup after recovery requires the owning Operator or configured SUC cleanup controller")
 		}
 		if err := lifecycle.ValidateK3sSUCJob(expected, latestHash, state.policy.Spec.K3sUpgrade.SUCControllerName, node, &job, job.Spec.Parallelism != nil && *job.Spec.Parallelism == 1, state.checkpoint.JobUID); err != nil {
 			return admission.Denied("cleanup target no longer matches the operation-bound Job")
@@ -418,6 +431,20 @@ func (b *K3sBoundary) handleJob(ctx context.Context, req admission.Request) admi
 		return denyOrError(err)
 	}
 	return admission.Allowed("SUC Job matches the operation-bound execution profile")
+}
+
+func operatorMayDeleteFencedK3sJob(principal, operator string, checkpoint protocol.K3sUpgradeCheckpoint, job *batchv1.Job, node *corev1.Node, operationID string, maintenanceUID types.UID) bool {
+	if principal != operator || job == nil || node == nil || !checkpoint.MutationMayHaveStarted || checkpoint.JobUID == "" || string(job.UID) != checkpoint.JobUID || job.Status.Active != 0 ||
+		(checkpoint.Phase != protocol.K3sCheckpointRecoveryRequired && checkpoint.Phase != protocol.K3sCheckpointManualIntervention) ||
+		!node.Spec.Unschedulable || node.Annotations[execution.OwnerAnnotation] != string(maintenanceUID) || node.Labels[lifecycle.K3sUpgradeOperationLabel] != operationID {
+		return false
+	}
+	for _, condition := range job.Status.Conditions {
+		if condition.Status == corev1.ConditionTrue && (condition.Type == batchv1.JobComplete || condition.Type == batchv1.JobFailed) {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *K3sBoundary) handlePod(ctx context.Context, req admission.Request) admission.Response {
