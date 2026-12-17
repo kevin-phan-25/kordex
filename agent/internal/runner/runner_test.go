@@ -10,7 +10,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -26,6 +28,200 @@ func (collector) ClusterUID(context.Context) (string, error) { return "kube-syst
 func (collector) Collect(context.Context) (protocol.Report, error) {
 	return protocol.Report{ClusterUID: "kube-system-uid", ObservedAt: time.Now(), KubernetesVersion: "v1.35.0", Nodes: []protocol.Node{}}, nil
 }
+
+type identityStatusObserver struct {
+	expiresAt, rotatedAt, failedAt *time.Time
+	failureCode                    string
+	window                         time.Duration
+}
+
+func (*identityStatusObserver) RecordCycle(error) {}
+func (o *identityStatusObserver) RecordIdentityLifecycle(expiresAt, rotatedAt, failedAt *time.Time, failureCode string, window time.Duration) {
+	o.expiresAt, o.rotatedAt, o.failedAt, o.failureCode, o.window = expiresAt, rotatedAt, failedAt, failureCode, window
+}
+
+func TestConfiguredRenewalWindowRotatesBeforeDefaultThresholdAndPersistsStatus(t *testing.T) {
+	const clusterID = "80bd80f9-f097-4474-86f4-b80986fd5423"
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rotations atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		switch r.URL.Path {
+		case "/v1/agent/identity":
+			if !protocol.Verify(r, public, body, time.Now()) {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(protocol.Identity{ClusterID: clusterID, RegistrationID: clusterID, KeyID: protocol.KeyID(public), ExpiresAt: time.Now().Add(13 * time.Hour)})
+		case "/v1/agent/rotate":
+			if !protocol.Verify(r, public, body, time.Now()) {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			var request protocol.Rotation
+			if json.Unmarshal(body, &request) != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			next, decodeErr := protocol.DecodeKey(request.PublicKey)
+			if decodeErr != nil || !protocol.VerifyProof(next, protocol.RotationMessage(clusterID, protocol.KeyID(public), request.PublicKey), request.Proof) {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			rotations.Add(1)
+			_ = json.NewEncoder(w).Encode(protocol.Identity{ClusterID: clusterID, RegistrationID: clusterID, KeyID: protocol.KeyID(next), ExpiresAt: time.Now().Add(24 * time.Hour)})
+		case "/v1/agent/report":
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	remote, err := client.New(server.URL, clusterID, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote.HTTP = server.Client()
+	store := state.FileStore{Path: filepath.Join(t.TempDir(), "identity.json")}
+	initial := state.State{ClusterID: clusterID, ClusterUID: "kube-system-uid", PrivateKey: private}
+	if err = store.Save(context.Background(), &initial); err != nil {
+		t.Fatal(err)
+	}
+	observer := &identityStatusObserver{}
+	worker := Runner{Client: remote, Store: store, Collector: collector{}, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)), Observer: observer, RenewalWindow: 18 * time.Hour}
+	if err = worker.Step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if rotations.Load() != 1 {
+		t.Fatalf("configured 18-hour renewal window did not rotate a 13-hour identity: rotations=%d", rotations.Load())
+	}
+	saved, err := store.Load(context.Background())
+	if err != nil || saved.IdentityExpiresAt == nil || saved.IdentityLastRotatedAt == nil || saved.IdentityLastRenewalFailureAt != nil || saved.IdentityLastRenewalFailureCode != "" {
+		t.Fatalf("renewal status not persisted cleanly: state=%+v err=%v", saved, err)
+	}
+	if observer.expiresAt == nil || observer.rotatedAt == nil || observer.failedAt != nil || observer.window != 18*time.Hour {
+		t.Fatalf("readiness observer missed identity renewal status: %+v", observer)
+	}
+}
+
+func TestRenewalFailureIsPersistedWithoutRawErrorAndSurvivesRestart(t *testing.T) {
+	const clusterID = "80bd80f9-f097-4474-86f4-b80986fd5423"
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.URL.Path == "/v1/agent/identity" {
+			if !protocol.Verify(r, public, body, time.Now()) {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(protocol.Identity{ClusterID: clusterID, RegistrationID: clusterID, KeyID: protocol.KeyID(public), ExpiresAt: time.Now().Add(2 * time.Hour)})
+			return
+		}
+		if r.URL.Path == "/v1/agent/rotate" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"upstream_unavailable"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+	remote, err := client.New(server.URL, clusterID, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote.HTTP = server.Client()
+	store := state.FileStore{Path: filepath.Join(t.TempDir(), "identity.json")}
+	initial := state.State{ClusterID: clusterID, ClusterUID: "kube-system-uid", PrivateKey: private}
+	if err = store.Save(context.Background(), &initial); err != nil {
+		t.Fatal(err)
+	}
+	worker := Runner{Client: remote, Store: store, Collector: collector{}, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)), RenewalWindow: 18 * time.Hour}
+	if err = worker.Step(context.Background()); err == nil {
+		t.Fatal("renewal unexpectedly succeeded during Hub outage")
+	}
+	saved, err := store.Load(context.Background())
+	if err != nil || saved.IdentityLastRenewalFailureCode != "hub_unavailable" || saved.IdentityLastRenewalFailureAt == nil || len(saved.PendingKey) == 0 {
+		t.Fatalf("renewal outage state was not safely persisted: state=%+v err=%v", saved, err)
+	}
+	data, err := os.ReadFile(store.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "upstream_unavailable") || strings.Contains(string(data), "management API status") {
+		t.Fatal("raw Hub error was persisted in Agent identity state")
+	}
+	restarted, err := (state.FileStore{Path: store.Path}).Load(context.Background())
+	if err != nil || restarted.IdentityLastRenewalFailureCode != "hub_unavailable" || restarted.IdentityLastRenewalFailureAt == nil {
+		t.Fatalf("renewal failure did not survive restart: state=%+v err=%v", restarted, err)
+	}
+}
+
+func TestExpiredIdentityFailsClosedAndPersistsRecoveryGuidanceCode(t *testing.T) {
+	const clusterID = "80bd80f9-f097-4474-86f4-b80986fd5423"
+	_, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var nonIdentityCalls atomic.Int32
+	var enrollmentCalls atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/agent/identity" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/v1/agent/enroll" {
+			enrollmentCalls.Add(1)
+		}
+		nonIdentityCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	remote, err := client.New(server.URL, clusterID, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote.HTTP = server.Client()
+	store := state.FileStore{Path: filepath.Join(t.TempDir(), "identity.json")}
+	expires := time.Now().Add(-time.Hour).UTC()
+	initial := state.State{ClusterID: clusterID, ClusterUID: "kube-system-uid", PrivateKey: private, IdentityExpiresAt: &expires, IdentityRenewalWindowSeconds: int64((12 * time.Hour).Seconds())}
+	if err = store.Save(context.Background(), &initial); err != nil {
+		t.Fatal(err)
+	}
+	worker := Runner{Client: remote, Store: store, Collector: collector{}, EnrollmentToken: "still-mounted-bootstrap-token", Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))}
+	if err = worker.Step(context.Background()); err == nil {
+		t.Fatal("expired Agent identity was accepted")
+	}
+	saved, loadErr := store.Load(context.Background())
+	if loadErr != nil || saved.IdentityLastRenewalFailureCode != "identity_expired" || saved.IdentityLastRenewalFailureAt == nil {
+		t.Fatalf("expired identity recovery status was not persisted: state=%+v err=%v", saved, loadErr)
+	}
+	if nonIdentityCalls.Load() != 0 {
+		t.Fatal("expired identity reached inventory or maintenance routes")
+	}
+	if enrollmentCalls.Load() != 0 {
+		t.Fatal("expired identity fell back to bootstrap enrollment instead of authorized recovery")
+	}
+}
+
+func TestParseRenewalWindowBounds(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  time.Duration
+		bad   bool
+	}{{"", protocol.KeyRotationInterval, false}, {"18h", 18 * time.Hour, false}, {"30s", 0, true}, {"24h", 0, true}, {"not-a-duration", 0, true}} {
+		got, err := ParseRenewalWindow(tc.value)
+		if (err != nil) != tc.bad || (!tc.bad && got != tc.want) {
+			t.Errorf("ParseRenewalWindow(%q) = %s, %v; want %s, bad=%v", tc.value, got, err, tc.want, tc.bad)
+		}
+	}
+}
+
 func TestLostRotationResponseAndRestart(t *testing.T) {
 	var public ed25519.PublicKey
 	var lastVersion int64
@@ -116,6 +312,9 @@ func TestLostRotationResponseAndRestart(t *testing.T) {
 	saved, err = durable.Load(context.Background())
 	if err != nil || len(saved.PendingKey) != 0 || saved.Version != 2 || lastVersion != 2 {
 		t.Fatal("rotation/restart state did not recover")
+	}
+	if saved.IdentityExpiresAt == nil || saved.IdentityLastRotatedAt == nil || saved.IdentityLastRenewalFailureAt != nil || saved.IdentityLastRenewalFailureCode != "" {
+		t.Fatalf("recovered pending rotation lifecycle was not persisted: state=%+v", saved)
 	}
 }
 
@@ -342,7 +541,7 @@ func TestLostEnrollmentResponseRecoversPersistedKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	saved, err := durable.Load(context.Background())
-	if err != nil || saved.Version != 1 {
+	if err != nil || saved.Version != 1 || saved.EnrollmentPending {
 		t.Fatal("enrollment response recovery failed")
 	}
 }
@@ -452,11 +651,18 @@ func TestRetryBackoffAndJitterStayBounded(t *testing.T) {
 	}
 	minimum := jitteredRetryDelay(maximumRetryBackoff, 0)
 	maximum := jitteredRetryDelay(maximumRetryBackoff, 255)
-	if minimum != maximumRetryBackoff || maximum <= minimum || maximum > maximumRetryBackoff+maximumRetryBackoff/4 {
+	if minimum != maximumRetryBackoff*3/4 || maximum != maximumRetryBackoff {
 		t.Fatalf("jitter bounds are invalid: min=%s max=%s", minimum, maximum)
 	}
-	if got := jitteredRetryDelay(time.Duration(1<<63-1), 255); got > maximumRetryBackoff+maximumRetryBackoff/4 {
+	if got := jitteredRetryDelay(time.Duration(1<<63-1), 255); got > maximumRetryBackoff {
 		t.Fatalf("unbounded input produced excessive retry delay: %s", got)
+	}
+	for _, base := range []time.Duration{time.Second, 30 * time.Second, 2 * time.Minute, maximumRetryBackoff} {
+		for _, entropy := range []byte{0, 127, 255} {
+			if got := jitteredRetryDelay(base, entropy); got <= 0 || got > maximumRetryBackoff {
+				t.Errorf("jitteredRetryDelay(%s,%d)=%s is outside (0,%s]", base, entropy, got, maximumRetryBackoff)
+			}
+		}
 	}
 }
 

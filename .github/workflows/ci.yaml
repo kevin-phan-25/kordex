@@ -84,7 +84,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       registry:
-        image: registry:2
+        image: mirror.gcr.io/library/registry@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
         ports:
           - 5000:5000
     steps:
@@ -103,7 +103,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:17-alpine
+        image: mirror.gcr.io/library/postgres@sha256:b1a82bbd00d3a590fa07ae000cf6043af30b41589fe4d1bfc758239d5ea610d7
         env:
           POSTGRES_DB: kordex_test
           POSTGRES_HOST_AUTH_METHOD: trust
@@ -174,7 +174,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:17-alpine
+        image: mirror.gcr.io/library/postgres@sha256:b1a82bbd00d3a590fa07ae000cf6043af30b41589fe4d1bfc758239d5ea610d7
         env:
           POSTGRES_DB: kordex_trust_state_test
           POSTGRES_USER: postgres
@@ -185,7 +185,7 @@ jobs:
           --health-cmd "pg_isready -U postgres -d kordex_trust_state_test"
           --health-interval 3s --health-timeout 3s --health-retries 20
       recovery-postgres:
-        image: postgres:17-alpine
+        image: mirror.gcr.io/library/postgres@sha256:b1a82bbd00d3a590fa07ae000cf6043af30b41589fe4d1bfc758239d5ea610d7
         env:
           POSTGRES_DB: kordex_recovery_test
           POSTGRES_USER: postgres
@@ -196,7 +196,7 @@ jobs:
           --health-cmd "pg_isready -U postgres -d kordex_recovery_test"
           --health-interval 3s --health-timeout 3s --health-retries 20
       witness-postgres:
-        image: postgres:17-alpine
+        image: mirror.gcr.io/library/postgres@sha256:b1a82bbd00d3a590fa07ae000cf6043af30b41589fe4d1bfc758239d5ea610d7
         env:
           POSTGRES_DB: kordex_witness_test
           POSTGRES_USER: postgres
@@ -277,6 +277,13 @@ jobs:
         component: [control-plane, agent, operator, dashboard, ansible-ee, postgres, agent-relay, trust-state, replay-registry]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: |
+            image=mirror.gcr.io/moby/buildkit@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
       - name: Prepare pinned component build materials
         id: component-build-args
         env:
@@ -301,7 +308,7 @@ jobs:
             ansible-ee) file=integrations/ansible-ee/Containerfile; context=integrations/ansible-ee ;;
             postgres) file=integrations/postgres/Containerfile; context=integrations/postgres ;;
           esac
-          docker build "${build_args[@]}" -f "$file" -t kordex:ci "$context"
+          docker buildx build --load "${build_args[@]}" -f "$file" -t kordex:ci "$context"
       - name: Verify Ansible EE as UID 1000 with passwd injection disabled and isolated SSH
         if: matrix.component == 'ansible-ee'
         run: |
@@ -318,6 +325,7 @@ jobs:
           format: table
           exit-code: '1'
           severity: HIGH,CRITICAL
+          trivy-config: ${{ matrix.component == 'ansible-ee' && 'integrations/ansible-ee/trivy.yaml' || '' }}
       - name: Generate CycloneDX SBOM for runtime image
         uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
         with:
@@ -378,9 +386,15 @@ jobs:
         if: matrix.platform == 'linux/arm64'
         uses: docker/setup-qemu-action@06116385d9baf250c9f4dcb4858b16962ea869c3 # v4.1.0
         with:
-          image: docker.io/tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          image: mirror.gcr.io/tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
           platforms: arm64
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: |
+            image=mirror.gcr.io/moby/buildkit@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
       - name: Prepare exact pinned component build materials
         id: component-build-args
         env:
@@ -418,7 +432,7 @@ jobs:
           base_image="$KORDEX_POSTGRES_BASE"
           [[ "${{ matrix.component }}" == postgres ]] || base_image="$KORDEX_ANSIBLE_EE_BASE"
           case "${{ matrix.component }}" in
-            postgres) [[ "$base_image" == 'docker.io/library/postgres@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73' ]] ;;
+            postgres) [[ "$base_image" == 'docker.io/library/postgres@sha256:b1a82bbd00d3a590fa07ae000cf6043af30b41589fe4d1bfc758239d5ea610d7' ]] ;;
             ansible-ee) [[ "$base_image" == 'docker.io/library/python@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89' ]] ;;
           esac
           [[ "$(docker image inspect "$image" --format '{{ index .Config.Labels "org.opencontainers.image.base.name" }}')" == "$base_image" ]]
@@ -477,6 +491,7 @@ jobs:
           format: table
           exit-code: '1'
           severity: HIGH,CRITICAL
+          trivy-config: ${{ matrix.component == 'ansible-ee' && 'integrations/ansible-ee/trivy.yaml' || '' }}
       - name: Generate CycloneDX SBOM for the evaluated platform image
         uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
         with:
@@ -791,7 +806,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:17-alpine
+        image: mirror.gcr.io/library/postgres@sha256:b1a82bbd00d3a590fa07ae000cf6043af30b41589fe4d1bfc758239d5ea610d7
         env:
           POSTGRES_DB: kordex_kind
           POSTGRES_HOST_AUTH_METHOD: trust
@@ -820,8 +835,8 @@ jobs:
           curl -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64 -o /tmp/kordex-kind
           echo 'aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  /tmp/kordex-kind' | sha256sum -c -
           chmod +x /tmp/kordex-kind
-          /tmp/kordex-kind create cluster --name kordex-registration --config tests/kind/maintenance.yaml --wait 90s --image kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
-          docker build -f operator/Dockerfile -t localhost/kordex/operator:ci .
+          /tmp/kordex-kind create cluster --name kordex-registration --config tests/kind/maintenance.yaml --wait 90s --image mirror.gcr.io/kindest/node@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+          docker buildx build --load -f operator/Dockerfile -t localhost/kordex/operator:ci .
           /tmp/kordex-kind load docker-image localhost/kordex/operator:ci --name kordex-registration
       - name: Real agent registration and restart
         env:
@@ -905,10 +920,16 @@ jobs:
       - name: Install QEMU for ARM64 image builds
         uses: docker/setup-qemu-action@06116385d9baf250c9f4dcb4858b16962ea869c3 # v4.1.0
         with:
-          image: docker.io/tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          image: mirror.gcr.io/tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
           platforms: arm64
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: |
+            image=mirror.gcr.io/moby/buildkit@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
       - name: Prepare pinned component build materials
         id: component-build-args
         env:
@@ -955,6 +976,7 @@ jobs:
           format: table
           exit-code: '1'
           severity: HIGH,CRITICAL
+          trivy-config: ${{ matrix.component == 'ansible-ee' && 'integrations/ansible-ee/trivy.yaml' || '' }}
       - name: Generate CycloneDX SBOM for exact candidate digest
         uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
         with:

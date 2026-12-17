@@ -28,6 +28,67 @@ def _run(argv: list[str]) -> tuple[int, str]:
 
 
 class TestKordexDoctor(unittest.TestCase):
+    def test_agent_identity_expiry_is_actionable_and_never_echoes_key_material(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_file = Path(td) / "state.json"
+            state_file.write_text(
+                json.dumps(
+                    {
+                        "privateKey": "PRIVATE_KEY_CANARY_DO_NOT_PRINT",
+                        "identityExpiresAt": "2026-12-16T12:00:00Z",
+                        "identityRenewalWindowSeconds": 43200,
+                        "identityLastRotatedAt": "2026-12-15T12:00:00Z",
+                        "identityLastRenewalFailureAt": "2026-12-16T11:00:00Z",
+                        "identityLastRenewalFailureCode": "identity_expired",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            state_file.chmod(0o600)
+            now = doctor.datetime.datetime(2026, 12, 16, 13, 0, tzinfo=doctor.datetime.timezone.utc)
+            findings = doctor.check_agent_identity_state(state_file, now=now)
+            payload = json.dumps([doctor.asdict(item) for item in findings])
+            self.assertIn("expired", payload)
+            self.assertIn("two-person registration recovery", payload)
+            self.assertNotIn("PRIVATE_KEY_CANARY_DO_NOT_PRINT", payload)
+            self.assertTrue(any(item.check_id == "agent.identity.recovery" and item.status == "INCOMPLETE" for item in findings))
+
+    def test_agent_identity_state_rejects_unsafe_permissions_and_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_file = root / "state.json"
+            state_file.write_text("{}", encoding="utf-8")
+            state_file.chmod(0o644)
+            unsafe = doctor.check_agent_identity_state(state_file)
+            self.assertEqual(unsafe[0].status, "ERROR")
+            safe_file = root / "private.json"
+            safe_file.write_text("{}", encoding="utf-8")
+            safe_file.chmod(0o600)
+            link = root / "link.json"
+            link.symlink_to(safe_file)
+            linked = doctor.check_agent_identity_state(link)
+            self.assertEqual(linked[0].status, "ERROR")
+
+    def test_agent_identity_clock_alignment_warning_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_file = Path(td) / "state.json"
+            state_file.write_text(
+                json.dumps(
+                    {
+                        "identityExpiresAt": "2026-12-17T02:00:00Z",
+                        "identityRenewalWindowSeconds": 43200,
+                        "identityLastRotatedAt": "2026-12-16T12:00:00Z",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            state_file.chmod(0o600)
+            now = doctor.datetime.datetime(2026, 12, 16, 13, 0, tzinfo=doctor.datetime.timezone.utc)
+            findings = doctor.check_agent_identity_state(state_file, now=now)
+            clock = next(item for item in findings if item.check_id == "agent.identity.clock")
+            self.assertEqual(clock.status, "WARN")
+            self.assertIn("time synchronization", clock.remediation)
+
     def test_offline_security_json_output_and_fresh_sanitized_bundle(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             bundle = Path(td) / "support-bundle"
