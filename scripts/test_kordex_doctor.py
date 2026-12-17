@@ -260,11 +260,29 @@ class TestKordexDoctor(unittest.TestCase):
             token_file.chmod(0o600)
             wrapped_tls = doctor.urllib.error.URLError(doctor.ssl.SSLCertVerificationError("synthetic certificate failure"))
             cases = [
-                (wrapped_tls, "ERROR"),
-                (ValueError("synthetic invalid HTTPS origin"), "ERROR"),
-                (doctor.urllib.error.URLError(ConnectionRefusedError("synthetic unavailable Hub")), "INCOMPLETE"),
+                (wrapped_tls, "ERROR", "synthetic certificate failure"),
+                (
+                    doctor.ssl.SSLError("synthetic direct TLS failure"),
+                    "ERROR",
+                    "synthetic direct TLS failure",
+                ),
+                (
+                    ValueError("synthetic invalid HTTPS origin"),
+                    "ERROR",
+                    "synthetic invalid HTTPS origin",
+                ),
+                (
+                    doctor.urllib.error.URLError(ConnectionRefusedError("synthetic unavailable Hub")),
+                    "INCOMPLETE",
+                    "synthetic unavailable Hub",
+                ),
+                (
+                    doctor.http.client.RemoteDisconnected("synthetic truncated HTTP response"),
+                    "INCOMPLETE",
+                    "synthetic truncated HTTP response",
+                ),
             ]
-            for failure, expected_status in cases:
+            for failure, expected_status, secret_text in cases:
                 with self.subTest(expected_status=expected_status), patch.object(
                     doctor, "_recovery_api_get", side_effect=failure
                 ):
@@ -277,7 +295,19 @@ class TestKordexDoctor(unittest.TestCase):
                 self.assertEqual(finding.status, expected_status)
                 rendered = json.dumps(finding.__dict__)
                 self.assertNotIn(token, rendered)
-                self.assertNotIn("synthetic certificate failure", rendered)
+                self.assertNotIn(secret_text, rendered)
+
+    def test_missing_token_file_is_a_configuration_error_without_path_or_contents(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            token_file = Path(td) / "missing-token-file"
+            findings = doctor.check_recovery_readiness(
+                "https://hub.example", token_file,
+                "11111111-1111-4111-8111-111111111111",
+                "22222222-2222-4222-8222-222222222222", None, None, 168,
+            )
+        finding = next(f for f in findings if f.check_id == "recovery.hub-prerequisites")
+        self.assertEqual(finding.status, "ERROR")
+        self.assertNotIn(str(token_file), json.dumps(finding.__dict__))
 
     def test_certificate_dates_force_c_locale(self) -> None:
         with tempfile.TemporaryDirectory() as td:

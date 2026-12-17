@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import hashlib
+import http.client
 import json
 import os
 import pwd
@@ -709,14 +710,26 @@ def check_recovery_readiness(
             DoctorFinding("recovery.renewal-telemetry", "recovery", "INCOMPLETE", "Proactive renewal status is not exposed by the read-only recovery APIs", remediation="Check Agent renewal telemetry through the supported operational status view; do not infer renewal success from certificate validity alone."),
             DoctorFinding("recovery.enrollment-token", "recovery", "INCOMPLETE", "Enrollment-token state cannot be queried by the supported read-only API", remediation="An authorized organization administrator or operator can invoke the cancellation endpoint; its result covers unused tokens only and does not establish whether a token was previously consumed."),
         ])
-    except (OSError, UnicodeError, ValueError, urllib.error.URLError, urllib.error.HTTPError, TimeoutError, json.JSONDecodeError) as exc:
+    except (
+        OSError, UnicodeError, ValueError, urllib.error.URLError,
+        urllib.error.HTTPError, TimeoutError, json.JSONDecodeError,
+        http.client.HTTPException,
+    ) as exc:
         # Deliberately omit exception text: HTTP errors and parsing context may carry
         # request or response data. Only disclose the failure class.
         tls_verification_error = isinstance(exc, ssl.SSLError) or (
             isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, ssl.SSLError)
         )
         invalid_input = isinstance(exc, ValueError)
-        status = "ERROR" if isinstance(exc, urllib.error.HTTPError) or tls_verification_error or invalid_input else "INCOMPLETE"
+        local_prerequisite_error = isinstance(exc, OSError) and not isinstance(
+            exc, (urllib.error.URLError, TimeoutError, http.client.HTTPException)
+        )
+        status = "ERROR" if (
+            isinstance(exc, urllib.error.HTTPError)
+            or tls_verification_error
+            or invalid_input
+            or local_prerequisite_error
+        ) else "INCOMPLETE"
         findings.append(DoctorFinding(
             "recovery.hub-prerequisites", "recovery", status,
             "Could not verify Hub recovery prerequisites using the supported read-only API",
