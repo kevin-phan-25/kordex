@@ -516,6 +516,31 @@ func TestK3sBoundaryIsInvokedByKubernetesAPIServerAndFailsClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*corev1.Node)
+	}{
+		{name: "Kordex reservation label", mutate: func(n *corev1.Node) {
+			n.Labels[lifecycle.K3sUpgradeOperationLabel] = "123e4567-e89b-42d3-a456-426614174099"
+		}},
+		{name: "annotation", mutate: func(n *corev1.Node) { n.Annotations["test.invalid/metadata"] = "denied" }},
+		{name: "taint", mutate: func(n *corev1.Node) {
+			n.Spec.Taints = append(n.Spec.Taints, corev1.Taint{Key: "test.invalid/maintenance", Value: "denied", Effect: corev1.TaintEffectNoSchedule})
+		}},
+		{name: "pod CIDR", mutate: func(n *corev1.Node) { n.Spec.PodCIDR = "192.0.2.0/24" }},
+	} {
+		t.Run("SUC node update cannot change "+tc.name, func(t *testing.T) {
+			candidate, err := sucKube.CoreV1().Nodes().Get(ctx, "worker-1", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			candidate.Labels[lifecycle.SUCPlanLabelPrefix+expectedPlan.Metadata.Name] = latestHash
+			tc.mutate(candidate)
+			if _, err := sucKube.CoreV1().Nodes().Update(ctx, candidate, metav1.UpdateOptions{}); err == nil || !apierrors.IsForbidden(err) {
+				t.Fatalf("SUC changed protected Node %s: %v", tc.name, err)
+			}
+		})
+	}
 	fencedNode.Labels[lifecycle.SUCPlanLabelPrefix+expectedPlan.Metadata.Name] = latestHash
 	if _, err := sucKube.CoreV1().Nodes().Update(ctx, fencedNode, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("SUC could not record the completed authorized Plan hash on its fenced target: %v", err)
