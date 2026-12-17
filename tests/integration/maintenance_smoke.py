@@ -629,12 +629,15 @@ sys.stdout.write(yaml.safe_dump_all(objects, sort_keys=False))
             for action in ('get', 'list'):
                 allowed = agent_can(action, 'maintenancepolicies.operations.kordex.local',
                                     kubeconfig=kubeconfig)
-                if allowed != maintenance_enabled:
+                # Policy and capability reads power read-only inventory and
+                # readiness in both profiles. The opt-in gates only the
+                # NodeMaintenance mutation verbs above.
+                if not allowed:
                     raise RuntimeError(label+' MaintenancePolicy '+action+
                                        ' authorization mismatch: allowed='+str(allowed))
             capability_get = agent_can('get', 'leases.coordination.k8s.io',
                                        'kordex-operator-capabilities', kubeconfig=kubeconfig)
-            if capability_get != maintenance_enabled:
+            if not capability_get:
                 raise RuntimeError(label+' operator-capabilities Lease authorization mismatch')
             if not agent_can('get', 'leases.coordination.k8s.io',
                              'kordex-maintenance-cluster-slot', kubeconfig=kubeconfig,
