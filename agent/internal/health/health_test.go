@@ -102,6 +102,14 @@ func TestReadinessAllowsBoundedReportFailureClass(t *testing.T) {
 	}
 }
 
+func TestReadinessAllowsWorkloadReportFailureCategory(t *testing.T) {
+	state := New(time.Minute)
+	state.RecordCycle(classifiedCycleError{code: "inventory_report_invalid_workload_inventory_pods", err: "server response with synthetic-token"})
+	if got := state.SnapshotAt(time.Now().UTC()).LastFailureCode; got != "inventory_report_invalid_workload_inventory_pods" {
+		t.Fatalf("bounded workload report failure class not recorded: %q", got)
+	}
+}
+
 func TestIdentityLifecycleReadinessReportsExpiryAndRenewalFailureWithoutSecrets(t *testing.T) {
 	state := New(time.Minute)
 	now := time.Now().UTC()

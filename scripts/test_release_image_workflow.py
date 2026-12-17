@@ -222,8 +222,8 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         containerfile = (ROOT / "integrations/ansible-ee/Containerfile").read_text(encoding="utf-8")
         requirements = (ROOT / "integrations/ansible-ee/requirements.lock").read_text(encoding="utf-8")
         self.assertIn("ansible-core==2.21.7", requirements)
-        self.assertIn("setuptools==84.2.1", requirements)
-        self.assertIn("ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2", requirements)
+        self.assertNotIn("setuptools==84.2.1", requirements)
+        self.assertNotIn("import setuptools; assert", containerfile)
         self.assertIn("--require-hashes", containerfile)
         self.assertIn("apk-packages-amd64.lock", containerfile)
         self.assertIn("apk-packages-arm64.lock", containerfile)
@@ -231,6 +231,18 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         self.assertIn('done < /tmp/kordex-apks/lock.tsv;', containerfile)
         self.assertIn('https://dl-cdn.alpinelinux.org/alpine/v3.25/main/', containerfile)
         self.assertIn("USER 1000:1000", containerfile)
+
+    def test_ansible_ee_vex_is_limited_to_the_pip_vendor_metadata_finding(self) -> None:
+        vex = json.loads((ROOT / "integrations/ansible-ee/ansible-ee.openvex.json").read_text(encoding="utf-8"))
+        statement = next(
+            item for item in vex["statements"]
+            if item["vulnerability"]["name"] == "CVE-2025-47273"
+        )
+        self.assertEqual(statement["products"], [{"@id": "pkg:pypi/setuptools@70.3.0"}])
+        self.assertEqual(statement["status"], "not_affected")
+        self.assertEqual(statement["justification"], "vulnerable_code_not_present")
+        self.assertIn("setuptools/package_index.py", statement["impact_statement"])
+        self.assertNotIn("pkg:pypi/setuptools@84.2.1", json.dumps(statement))
 
     def test_ansible_runtime_locks_pin_fixed_sqlite_for_both_architectures(self) -> None:
         expected_versions = {"amd64": "3.54.1-r1", "arm64": "3.54.1-r0"}

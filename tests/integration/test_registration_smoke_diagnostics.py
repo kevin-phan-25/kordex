@@ -61,6 +61,16 @@ class RegistrationSmokeDiagnosticsTests(unittest.TestCase):
         self.assertEqual(summarized["lastFailureCode"], "inventory_report_invalid")
         self.assertNotIn("synthetic-private-token", repr(summarized))
 
+    def test_safe_workload_rejection_category_is_reported(self):
+        summarized = summarize_agent_readiness({
+            "ready": False,
+            "leader": True,
+            "consecutiveFailures": 2,
+            "lastFailureCode": "inventory_report_invalid_workload_inventory_pods",
+            "identityStatus": "valid",
+        })
+        self.assertEqual(summarized["lastFailureCode"], "inventory_report_invalid_workload_inventory_pods")
+
     def test_fixed_report_schema_category_is_reported(self):
         summarized = summarize_agent_readiness({
             "ready": False,

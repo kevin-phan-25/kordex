@@ -33,6 +33,7 @@ func TestSafeStepFailureCodeClassifiesReportRejectionsWithoutReflectingServerTex
 	}{
 		{name: "invalid report", stage: "inventory_report_upload", err: &client.APIError{Status: http.StatusBadRequest, Code: "invalid_report"}, want: "inventory_report_invalid"},
 		{name: "invalid report category", stage: "inventory_report_upload", err: &client.APIError{Status: http.StatusBadRequest, Code: "invalid_report", Reason: "node_labels"}, want: "inventory_report_invalid_node_labels"},
+		{name: "workload inventory category", stage: "inventory_report_upload", err: &client.APIError{Status: http.StatusBadRequest, Code: "invalid_report", Reason: "workload_inventory_pods"}, want: "inventory_report_invalid_workload_inventory_pods"},
 		{name: "untrusted report category", stage: "inventory_report_upload", err: &client.APIError{Status: http.StatusBadRequest, Code: "invalid_report", Reason: "synthetic-private-value"}, want: "inventory_report_invalid"},
 		{name: "stale report", stage: "inventory_report_upload", err: &client.APIError{Status: http.StatusConflict, Code: "stale_report"}, want: "inventory_report_stale"},
 		{name: "unknown code", stage: "inventory_report_upload", err: &client.APIError{Status: http.StatusBadRequest, Code: "synthetic-private-value"}, want: "inventory_report_rejected"},

@@ -1,16 +1,36 @@
 # Production upgrade requirements and delivery plan
 
-Ansible EE CI preflight and vulnerability remediation — 2026-12-17 (partial
-UPG-08/UPG-24): hosted run `50103168310` on exact source
+Ansible EE scanner attribution correction — 2026-12-17 (partial UPG-08/UPG-24):
+the owner-approved Python 3.14.11 Alpine 3.25 base was copied by digest and
+scanned with Trivy 0.69.3. The `CVE-2025-47273` finding for
+`pkg:pypi/setuptools@70.3.0` comes from pip's `pip/_vendor/vendor.txt`
+inventory string. Layer inspection found only pip's reduced
+`pip/_vendor/pkg_resources` payload and no affected
+`setuptools/package_index.py`. The initial attempt to add setuptools 84.2.1
+was unnecessary and did not clear the vendored metadata finding. That extra
+runtime dependency was removed; a narrowly scoped OpenVEX statement now marks
+only the exact 70.3.0 PURL not affected because vulnerable code is absent.
+Trivy 0.69.3 scanning the pinned base with the repository VEX returned zero
+HIGH/CRITICAL findings. Exact-source hosted image scans on the resulting
+candidate are still required; no scan suppression or severity-gate change was
+made.
+
+Hosted CI run `50107617408` on exact source
+`6357cb62e9221e95951724ca6efb5c687749953a` confirmed both EE image builds and
+runtime preflight reached the scanner, which still reported only the
+pip-vendored metadata finding. The Kind registration test safely classified
+the rejected report as `workload_inventory`; the API response now maps
+protocol validation errors to bounded subcategories (pods, events, metrics,
+resource versions, storage, node safety, or fixed fallback) so the next
+disposable run can identify the failing evidence class without returning
+report contents. These CI failures remain open pending the next exact-source
+run.
+
+The earlier Ansible EE preflight run `50103168310` on exact source
 `816790384b724ec3561eab94d556d8606f6217df` confirmed the pinned package
-fixtures and Ansible EE runtime checks execute after required versions and
-digest are supplied. The remaining EE scan failure is `CVE-2025-47273` in
-setuptools 70.3.0 inherited from the approved Python base image; both
-architectures report the same HIGH finding, fixed upstream in 78.1.1. The EE
-lock now pins verified PyPI wheel `setuptools==84.2.1` by SHA-256, and the
-image build asserts that installed version. The wheel hash and Python metadata
-were verified locally. Release scan gates remain enabled; the source fix
-awaits exact-source hosted CI.
+fixtures and runtime checks execute once required versions and digest are
+supplied. Its initial setuptools attribution is superseded by the OCI-layer
+investigation above.
 
 The same run classified the Kind registration failure as `invalid_report`.
 The API now adds a fixed schema-category reason without reflecting inventory

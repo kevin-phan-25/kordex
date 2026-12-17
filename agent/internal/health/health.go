@@ -108,6 +108,10 @@ func knownFailureCode(value string) bool {
 		"inventory_report_server_error", "inventory_report_rejected",
 		"inventory_report_invalid_report_header", "inventory_report_invalid_policy_catalog",
 		"inventory_report_invalid_cluster_capabilities", "inventory_report_invalid_workload_inventory",
+		"inventory_report_invalid_workload_inventory_events", "inventory_report_invalid_workload_inventory_pods",
+		"inventory_report_invalid_workload_inventory_metrics", "inventory_report_invalid_workload_inventory_resource_versions",
+		"inventory_report_invalid_workload_inventory_storage", "inventory_report_invalid_workload_inventory_node_safety",
+		"inventory_report_invalid_workload_inventory_header", "inventory_report_invalid_workload_inventory_other",
 		"inventory_report_invalid_node_labels", "inventory_report_invalid_node_details",
 		"inventory_report_invalid_node_lifecycle", "inventory_report_invalid_node_identity",
 		"inventory_report_invalid_node_metadata", "inventory_report_invalid_node_metric_usage":

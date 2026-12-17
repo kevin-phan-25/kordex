@@ -883,8 +883,10 @@ func reportValidationReason(v protocol.Report, now time.Time) string {
 	if v.ClusterCapabilities != nil && v.ClusterCapabilities.Validate(now) != nil {
 		return "cluster_capabilities"
 	}
-	if v.WorkloadInventory != nil && v.WorkloadInventory.Validate(now) != nil {
-		return "workload_inventory"
+	if v.WorkloadInventory != nil {
+		if err := v.WorkloadInventory.Validate(now); err != nil {
+			return workloadInventoryValidationReason(err)
+		}
 	}
 	uids := map[string]bool{}
 	names := map[string]bool{}
@@ -920,4 +922,29 @@ func reportValidationReason(v protocol.Report, now time.Time) string {
 		return "node_metric_usage"
 	}
 	return ""
+}
+
+// Workload inventory validation errors are fixed protocol messages. Map them
+// to a closed set of diagnostic categories; never return an error or report
+// field that could contain customer-controlled inventory data.
+func workloadInventoryValidationReason(err error) string {
+	message := err.Error()
+	switch {
+	case strings.Contains(message, "event"):
+		return "workload_inventory_events"
+	case strings.Contains(message, "pod"):
+		return "workload_inventory_pods"
+	case strings.Contains(message, "metric"):
+		return "workload_inventory_metrics"
+	case strings.Contains(message, "resource version"):
+		return "workload_inventory_resource_versions"
+	case strings.Contains(message, "storage"):
+		return "workload_inventory_storage"
+	case strings.Contains(message, "node"):
+		return "workload_inventory_node_safety"
+	case strings.Contains(message, "workload inventory"):
+		return "workload_inventory_header"
+	default:
+		return "workload_inventory_other"
+	}
 }
