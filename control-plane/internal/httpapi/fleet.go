@@ -842,8 +842,12 @@ func (s *Server) agent(w http.ResponseWriter, r *http.Request) {
 	// Inventory has its own larger bound; decode() intentionally caps administrative bodies at 16 KiB.
 	d := json.NewDecoder(bytes.NewReader(body))
 	d.DisallowUnknownFields()
-	if r.Header.Get("Content-Type") != "application/json" || d.Decode(&report) != nil || d.Decode(new(any)) != io.EOF || !validReport(report, time.Now()) {
+	if r.Header.Get("Content-Type") != "application/json" || d.Decode(&report) != nil || d.Decode(new(any)) != io.EOF {
 		problem(w, 400, "invalid_report")
+		return
+	}
+	if reason := reportValidationReason(report, time.Now()); reason != "" {
+		write(w, http.StatusBadRequest, map[string]string{"error": "invalid_report", "reason": reason})
 		return
 	}
 	if err = repo.AcceptReport(r.Context(), cluster, key.KeyID, nonce, report); err != nil {
@@ -864,30 +868,39 @@ func validText(s string, max int) bool {
 	return true
 }
 func validReport(v protocol.Report, now time.Time) bool {
+	return reportValidationReason(v, now) == ""
+}
+
+// reportValidationReason returns only a stable schema category. It never
+// reflects inventory values, which can contain customer-controlled metadata.
+func reportValidationReason(v protocol.Report, now time.Time) string {
 	if !validText(v.ClusterUID, 128) || v.Version < 1 || v.ObservedAt.Before(now.Add(-protocol.ClockSkew)) || v.ObservedAt.After(now.Add(protocol.ClockSkew)) || !validText(v.KubernetesVersion, 128) || v.Nodes == nil || len(v.Nodes) > protocol.MaxNodes {
-		return false
+		return "report_header"
 	}
 	if v.PolicyCatalog != nil && v.PolicyCatalog.Validate(now) != nil {
-		return false
+		return "policy_catalog"
 	}
 	if v.ClusterCapabilities != nil && v.ClusterCapabilities.Validate(now) != nil {
-		return false
+		return "cluster_capabilities"
 	}
 	if v.WorkloadInventory != nil && v.WorkloadInventory.Validate(now) != nil {
-		return false
+		return "workload_inventory"
 	}
 	uids := map[string]bool{}
 	names := map[string]bool{}
 	metricBytes := 0
 	for _, node := range v.Nodes {
-		if !protocol.ValidNodeLabels(node.Labels) || !protocol.ValidNodeDetails(node, now) {
-			return false
+		if !protocol.ValidNodeLabels(node.Labels) {
+			return "node_labels"
+		}
+		if !protocol.ValidNodeDetails(node, now) {
+			return "node_details"
 		}
 		if node.Lifecycle != nil && node.Lifecycle.Validate() != nil {
-			return false
+			return "node_lifecycle"
 		}
 		if !validText(node.UID, 128) || !validText(node.Name, 253) || uids[node.UID] || names[node.Name] {
-			return false
+			return "node_identity"
 		}
 		uids[node.UID] = true
 		names[node.Name] = true
@@ -899,12 +912,12 @@ func validReport(v protocol.Report, now time.Time) bool {
 			limit int
 		}{{node.OSImage, 256}, {node.KernelVersion, 256}, {node.KubeletVersion, 256}, {node.Architecture, 256}, {node.ContainerRuntime, 256}, {node.Zone, 256}, {node.ProviderID, 512}} {
 			if len(field.value) > field.limit || (!validText(field.value, field.limit) && field.value != "") {
-				return false
+				return "node_metadata"
 			}
 		}
 	}
 	if metricBytes > protocol.MaxWorkloadInventoryMetricUsageBytes {
-		return false
+		return "node_metric_usage"
 	}
-	return true
+	return ""
 }

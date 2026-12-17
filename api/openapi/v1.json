@@ -12167,6 +12167,21 @@
         "properties": {
           "error": {
             "type": "string"
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "report_header",
+              "policy_catalog",
+              "cluster_capabilities",
+              "workload_inventory",
+              "node_labels",
+              "node_details",
+              "node_lifecycle",
+              "node_identity",
+              "node_metadata",
+              "node_metric_usage"
+            ]
           }
         },
         "required": [

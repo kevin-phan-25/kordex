@@ -10,6 +10,11 @@ FAILURE_CODES = {
     "inventory_checkpoint_write", "inventory_report_upload", "inventory_report_invalid",
     "inventory_report_stale", "inventory_report_too_large", "inventory_report_unauthorized",
     "inventory_report_rate_limited", "inventory_report_server_error", "inventory_report_rejected",
+    "inventory_report_invalid_report_header", "inventory_report_invalid_policy_catalog",
+    "inventory_report_invalid_cluster_capabilities", "inventory_report_invalid_workload_inventory",
+    "inventory_report_invalid_node_labels", "inventory_report_invalid_node_details",
+    "inventory_report_invalid_node_lifecycle", "inventory_report_invalid_node_identity",
+    "inventory_report_invalid_node_metadata", "inventory_report_invalid_node_metric_usage",
 }
 
 

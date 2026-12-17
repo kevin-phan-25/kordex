@@ -61,6 +61,16 @@ class RegistrationSmokeDiagnosticsTests(unittest.TestCase):
         self.assertEqual(summarized["lastFailureCode"], "inventory_report_invalid")
         self.assertNotIn("synthetic-private-token", repr(summarized))
 
+    def test_fixed_report_schema_category_is_reported(self):
+        summarized = summarize_agent_readiness({
+            "ready": False,
+            "leader": True,
+            "consecutiveFailures": 2,
+            "lastFailureCode": "inventory_report_invalid_node_labels",
+            "identityStatus": "valid",
+        })
+        self.assertEqual(summarized["lastFailureCode"], "inventory_report_invalid_node_labels")
+
     def test_cluster_summary_exposes_only_connectivity_and_snapshot_version(self):
         summarized = summarize_cluster_registration({
             "connected": True,

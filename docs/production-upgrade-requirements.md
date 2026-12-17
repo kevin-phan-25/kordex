@@ -12,12 +12,13 @@ image build asserts that installed version. The wheel hash and Python metadata
 were verified locally. Release scan gates remain enabled; the source fix
 awaits exact-source hosted CI.
 
-The same run classified the Kind registration failure as report upload. Agent
-readiness now classifies only allowlisted report responses (invalid, stale,
-oversized, unauthorized, rate-limited, server-error, or other rejected) and
-never reflects response text. Agent Go tests, five redaction/diagnostic tests,
-and 18 release workflow contract tests passed locally. The actual report
-rejection class awaits the next disposable Kind run; registration remains
+The same run classified the Kind registration failure as `invalid_report`.
+The API now adds a fixed schema-category reason without reflecting inventory
+values; the Agent maps only known categories into readiness and never exposes
+response text. Agent and control-plane Go suites, six redaction/diagnostic
+tests, 18 release workflow contract tests, `make contract`, and an isolated
+hashed setuptools wheel install passed locally. The actual invalid-report
+category awaits the next disposable Kind run; registration remains
 unqualified.
 
 Bounded Agent cycle-failure diagnostics and CI runtime-fixture correction —
@@ -32,9 +33,14 @@ version/digest arguments. CI now fetches the two previously verified package
 artifacts over HTTPS, checks exact sizes and SHA-256 values, and supplies all
 required arguments in both component and multi-architecture evaluations. A
 local fetch reproduced both expected package hashes and sizes; the workflow
-YAML and Python syntax checks pass. These changes have not yet run in hosted
-CI, and the new Agent stage signal is intended to identify the Kind smoke
-failure boundary on the next CI run; neither issue is closed by source tests.
+YAML and Python syntax checks pass. Hosted runs `50103168310` and
+`50103181091` on source
+`816790384b724ec3561eab94d556d8606f6217df` executed the package/runtime checks
+and safe Agent stage diagnostics. The runtime test passed through its
+HIGH/CRITICAL scan, which then failed on the base-image setuptools finding;
+the Kind run identified report upload as the failed stage. Later source
+`8ab31823a13648d1f334537e4daa878225f058b8` narrowed the Kind response to
+`invalid_report`; both issues remain open pending the next exact-source run.
 No runtime maintenance qualification changes.
 
 Agent identity lifecycle observability and renewal controls — 2026-12-16

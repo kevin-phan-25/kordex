@@ -118,6 +118,13 @@ func safeStepFailureCode(stage string, err error) string {
 	if !errors.As(err, &apiErr) {
 		return stage
 	}
+	if apiErr.Code == "invalid_report" {
+		switch apiErr.Reason {
+		case "report_header", "policy_catalog", "cluster_capabilities", "workload_inventory",
+			"node_labels", "node_details", "node_lifecycle", "node_identity", "node_metadata", "node_metric_usage":
+			return "inventory_report_invalid_" + apiErr.Reason
+		}
+	}
 	switch apiErr.Code {
 	case "invalid_report":
 		return "inventory_report_invalid"
