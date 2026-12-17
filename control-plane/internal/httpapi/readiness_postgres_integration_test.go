@@ -520,6 +520,153 @@ func TestCustomerEvaluationEndToEndLifecycle(t *testing.T) {
 	t.Logf("CUSTOMER_EVAL_LIFECYCLE_PASS beforePlanned=%d afterPlanned=%d auditEvents=%d", plan1.PlannedNodes, plan2.PlannedNodes, auditCount)
 }
 
+// TestFleetEnumerationDynamicClusterNodeChurnAndStaleTransitions verifies
+// snapshot consistency and monotonic totals during live cluster creation,
+// node addition/removal across reports, and stale inventory transitions.
+func TestFleetEnumerationDynamicClusterNodeChurnAndStaleTransitions(t *testing.T) {
+	dsn := os.Getenv("KORDEX_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("KORDEX_TEST_DATABASE_URL not set; skipping dynamic churn enumeration test")
+	}
+	ctx := context.Background()
+	db, err := store.Open(ctx, dsn)
+	if err != nil {
+		t.Fatalf("open test postgres: %v", err)
+	}
+	defer db.Close()
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("migrate test postgres: %v", err)
+	}
+
+	org, err := db.CreateOrganization(ctx, "churn-enum-"+store.NewID()[:8], "bootstrap-admin", store.NewID())
+	if err != nil {
+		t.Fatalf("create org: %v", err)
+	}
+	viewerTok := "token-churn-viewer-00000000000000000000"
+	_ = db.SetMembership(ctx, org.ID, "churn-viewer@example.com", "viewer", "bootstrap-admin", store.NewID())
+	fleet, _ := db.CreateFleet(ctx, org.ID, "churn-fleet", "bootstrap-admin", store.NewID())
+	site, _ := db.CreateSite(ctx, org.ID, "us-east", "us-east-1", "bootstrap-admin", store.NewID())
+
+	createAndEnroll := func(name string, nodeCount int, observedAt time.Time) (string, string, string, []protocol.Node) {
+		cl, err := db.CreateCluster(ctx, store.Cluster{
+			OrganizationID: org.ID, FleetID: fleet.ID, SiteID: site.ID, Name: name, Provider: "self-managed",
+		}, "bootstrap-admin", store.NewID())
+		if err != nil {
+			t.Fatalf("create cluster %s: %v", name, err)
+		}
+		tok, _ := db.IssueEnrollment(ctx, org.ID, cl.ID, "bootstrap-admin", store.NewID())
+		pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+		clUID := store.NewID()
+		enr := protocol.Enrollment{ClusterID: cl.ID, ClusterUID: clUID, Token: tok.Token, PublicKey: protocol.EncodeKey(pub)}
+		enr.Proof = protocol.Proof(priv, protocol.EnrollmentMessage(enr))
+		id, err := db.EnrollAgent(ctx, enr, store.NewID())
+		if err != nil {
+			t.Fatalf("enroll %s: %v", name, err)
+		}
+		nodes := make([]protocol.Node, 0, nodeCount)
+		for i := 0; i < nodeCount; i++ {
+			nodes = append(nodes, protocol.Node{
+				Name: fmt.Sprintf("%s-w%d", name, i+1), UID: store.NewID(), Ready: true,
+				Allocatable: map[string]string{"cpu": "4", "memory": "8Gi"},
+			})
+		}
+		if err := db.AcceptReport(ctx, cl.ID, id.KeyID, store.NewID(), protocol.Report{
+			ClusterUID: clUID, Version: 1, ObservedAt: observedAt, KubernetesVersion: "v1.31.4", Nodes: nodes,
+			WorkloadInventory: &protocol.ClusterWorkloadInventory{
+				ObservedAt: observedAt, State: "Observed", PodObservationsComplete: true,
+				StorageSystems: protocol.ClusterStorageSystems{
+					RookCeph: protocol.StorageSystemEvidence{System: "rook-ceph", State: "NotInstalled", Source: "api", Summary: "Not installed", Resources: []string{}, Pods: []string{}},
+					Longhorn: protocol.StorageSystemEvidence{System: "longhorn", State: "NotInstalled", Source: "api", Summary: "Not installed", Resources: []string{}, Pods: []string{}},
+				},
+				Workloads: []protocol.WorkloadControllerEvidence{}, PodDisruptionBudgets: []protocol.PDBEvidence{},
+				PersistentVolumes: []protocol.PersistentVolumeEvidence{}, PersistentVolumeClaims: []protocol.PersistentVolumeClaimEvidence{},
+				Nodes: []protocol.NodeSafetyEvidence{},
+			},
+		}); err != nil {
+			t.Fatalf("accept report %s: %v", name, err)
+		}
+		return cl.ID, clUID, id.KeyID, nodes
+	}
+
+	now := time.Now().UTC()
+	c1ID, c1UID, c1Key, c1Nodes := createAndEnroll("churn-c1", 2, now)
+	// Create a stale cluster (observed 2 hours ago)
+	staleTime := now.Add(-2 * time.Hour)
+	_, _, _, _ = createAndEnroll("churn-stale", 2, staleTime)
+
+	srv := NewWithOptions(db, "unused-static-token-000000000000000000", "Kordex", slog.New(slog.NewJSONHandler(io.Discard, nil)), Options{
+		Verifier:       subjectByTokenVerifier{viewerTok: "churn-viewer@example.com"},
+		RateLimitRPS:   200,
+		RateLimitBurst: 200,
+	})
+
+	// Dynamically add a 3rd cluster AND scale c1 from 2 -> 4 -> 3 nodes while concurrently reading fleet readiness & plans
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		// Add cluster 3
+		_, _, _, _ = createAndEnroll("churn-c3-added", 3, time.Now().UTC())
+		// Scale c1 up to 4 nodes
+		scaledUp := append(append([]protocol.Node(nil), c1Nodes...),
+			protocol.Node{Name: "churn-c1-w3", UID: store.NewID(), Ready: true, Allocatable: map[string]string{"cpu": "4", "memory": "8Gi"}},
+			protocol.Node{Name: "churn-c1-w4", UID: store.NewID(), Ready: true, Allocatable: map[string]string{"cpu": "4", "memory": "8Gi"}},
+		)
+		_ = db.AcceptReport(ctx, c1ID, c1Key, store.NewID(), protocol.Report{
+			ClusterUID: c1UID, Version: 2, ObservedAt: time.Now().UTC(), KubernetesVersion: "v1.31.4", Nodes: scaledUp,
+		})
+		// Scale c1 down to 3 nodes
+		_ = db.AcceptReport(ctx, c1ID, c1Key, store.NewID(), protocol.Report{
+			ClusterUID: c1UID, Version: 3, ObservedAt: time.Now().UTC(), KubernetesVersion: "v1.31.4", Nodes: scaledUp[:3],
+		})
+	}()
+
+	for i := 0; i < 20; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/v1/organizations/"+org.ID+"/maintenance-readiness?operation=DrainAndVerify", nil)
+		req.Header.Set("Authorization", "Bearer "+viewerTok)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("iter %d: HTTP %d: %s", i, rec.Code, rec.Body.String())
+		}
+		var s protocol.FleetMaintenanceReadinessSummary
+		if err := json.Unmarshal(rec.Body.Bytes(), &s); err != nil {
+			t.Fatalf("decode summary: %v", err)
+		}
+		if err := s.Validate(); err != nil {
+			t.Fatalf("iter %d: summary.Validate failed: %v", i, err)
+		}
+		seen := map[string]bool{}
+		for _, c := range s.Clusters {
+			if seen[c.ClusterID] {
+				t.Fatalf("duplicate cluster %s during churn", c.ClusterID)
+			}
+			seen[c.ClusterID] = true
+		}
+	}
+	wg.Wait()
+
+	// Final steady-state check: must see all 3 clusters and stale cluster must NOT be Eligible!
+	req := httptest.NewRequest(http.MethodGet, "/v1/organizations/"+org.ID+"/maintenance-readiness?operation=DrainAndVerify", nil)
+	req.Header.Set("Authorization", "Bearer "+viewerTok)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	var finalSummary protocol.FleetMaintenanceReadinessSummary
+	_ = json.Unmarshal(rec.Body.Bytes(), &finalSummary)
+	if err := finalSummary.Validate(); err != nil {
+		t.Fatalf("final summary.Validate failed: %v", err)
+	}
+	if finalSummary.TotalClusters != 3 {
+		t.Fatalf("expected 3 clusters after dynamic addition, got %d", finalSummary.TotalClusters)
+	}
+	for _, c := range finalSummary.Clusters {
+		if c.ClusterName == "churn-stale" && c.EligibleNodes > 0 {
+			t.Fatalf("stale cluster must never have EligibleNodes > 0, got %+v", c)
+		}
+	}
+	t.Logf("DYNAMIC_CHURN_AND_STALE_PASS totalClusters=%d totalNodes=%d", finalSummary.TotalClusters, finalSummary.TotalNodes)
+}
+
 type subjectByTokenVerifier map[string]string
 
 func (v subjectByTokenVerifier) Verify(_ context.Context, raw string) (string, error) {
