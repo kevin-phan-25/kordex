@@ -282,9 +282,12 @@ come from unverified `envFrom` data. In a disposable rootless-Podman Kind
 cluster running Kubernetes 1.37.0, the pinned Kordex-patched SUC v0.20.2
 controller (manifest digest
 `sha256:c7100271ca0ea5b48dc13b716c91732016487bf7af5756eaf3984317f0649037`)
-started Ready; its Plan CRD established, scoped RBAC was installed, and the
-Kordex admission webhook was active. An unowned Plan was denied. SUC resolved
-a synthetic operation-bound Plan and attempted its native Job; the current
+started Ready; its Plan CRD established, SUC RBAC objects were installed, and
+the Kordex admission webhook was active. The installed upstream SUC role still
+grants cluster-wide Node updates and Pod eviction/deletion; reducing those
+permissions for Kordex's no-drain Plans remains open. An unowned Plan was
+denied. SUC resolved a synthetic operation-bound Plan and attempted its native
+Job; the current
 admission path passed the Job-label/profile checks and rejected the request
 because the synthetic signed permit had expired. No Job or upgrade Pod was
 persisted. This confirms controller reconciliation and fail-closed expiry
