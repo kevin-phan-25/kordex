@@ -1794,6 +1794,7 @@ func effectivePodRequests(pod PodObservation) (int64, int64, bool) {
 //   - initPeak[r] = max over init containers i of (runningSidecars[r] + init[i][r])
 //   - steadyState[r] = sum(regular[r]) + sum(allSidecars[r])
 //   - effective[r] = max(steadyState[r], initPeak[r]) + overhead[r]
+//
 // covering CPU, memory, ephemeral-storage, hugepages-*, GPU, and extended resources,
 // failing closed (invalid=true) on any unparseable or negative quantity.
 func effectivePodResourceRequests(pod PodObservation) (int64, int64, map[string]int64, bool) {
