@@ -395,3 +395,77 @@ func TestApplicationContractSignalAllSevenCanonicalStates(t *testing.T) {
 		}
 	}
 }
+
+func TestFragmentedCapacityNativeSidecarsExtendedResourcesAndReservations(t *testing.T) {
+	now := time.Date(2026, 12, 17, 11, 0, 0, 0, time.UTC)
+
+	// 1. Fragmented capacity: w1 has one 3000m pod; w2 and w3 each have 2000m free (aggregate 4000m > 3000m),
+	//    but NO single peer can fit a 3000m pod => MUST be Blocked (FragmentedReplacementCapacity)!
+	rFrag := AssessMaintenanceReadiness(ReadinessAssessmentInput{
+		ClusterID: "11111111-1111-4111-8111-111111111111", ClusterName: "frag",
+		Connected: true, RegistrationLifecycleState: "Active",
+		InventoryObservedAt: &now, InventoryFresh: true,
+		WorkloadInventoryObserved: &now, WorkloadInventoryFresh: true,
+		PolicyCatalogObserved: &now, PolicyCatalogFresh: true,
+		OperationsFilter: []ReadinessOperation{OperationDrainAndVerify},
+		Nodes: []Node{
+			{Name: "w1", UID: "u1", Ready: true, Allocatable: map[string]string{"cpu": "4000m", "memory": "8Gi"}},
+			{Name: "w2", UID: "u2", Ready: true, Allocatable: map[string]string{"cpu": "4000m", "memory": "8Gi"}},
+			{Name: "w3", UID: "u3", Ready: true, Allocatable: map[string]string{"cpu": "4000m", "memory": "8Gi"}},
+		},
+		WorkloadInventory: &ClusterWorkloadInventory{
+			ObservedAt: now, State: "Observed", PodObservationsComplete: true,
+			PodObservations: []PodObservation{
+				{Namespace: "app", Name: "big-pod", NodeName: "w1", Containers: []PodContainerEvidence{{Name: "c", Kind: "container", Requests: map[string]string{"cpu": "3000m", "memory": "1Gi"}}}},
+				{Namespace: "app", Name: "p2", NodeName: "w2", Containers: []PodContainerEvidence{{Name: "c", Kind: "container", Requests: map[string]string{"cpu": "2000m", "memory": "1Gi"}}}},
+				{Namespace: "app", Name: "p3", NodeName: "w3", Containers: []PodContainerEvidence{{Name: "c", Kind: "container", Requests: map[string]string{"cpu": "2000m", "memory": "1Gi"}}}},
+			},
+			StorageSystems: ClusterStorageSystems{
+				RookCeph: StorageSystemEvidence{System: "rook-ceph", State: "NotInstalled"},
+				Longhorn: StorageSystemEvidence{System: "longhorn", State: "NotInstalled"},
+			},
+		},
+	}, now)
+	if rFrag.Operations[0].Nodes[0].TechnicalReadiness != ReadinessBlocked {
+		t.Fatalf("expected w1 Blocked due to fragmented peer capacity, got %s", rFrag.Operations[0].Nodes[0].TechnicalReadiness)
+	}
+
+	// 2. Native sidecar (restartable-init) + conventional init + extended GPU/hugepages/ephemeral-storage:
+	//    sidecar 1500m + regular 1000m = 2500m > peer 2000m free => Blocked!
+	cpu, mem, other, invalid := effectivePodResourceRequests(PodObservation{
+		Namespace: "app", Name: "sidecar-pod", NodeName: "w1",
+		Containers: []PodContainerEvidence{
+			{Name: "envoy", Kind: "restartable-init", Requests: map[string]string{"cpu": "1500m", "memory": "512Mi", "ephemeral-storage": "2Gi"}},
+			{Name: "init-db", Kind: "init", Requests: map[string]string{"cpu": "500m", "memory": "256Mi"}},
+			{Name: "app", Kind: "container", Requests: map[string]string{"cpu": "1000m", "memory": "1Gi", "nvidia.com/gpu": "1", "hugepages-2Mi": "1Gi"}},
+		},
+	})
+	if invalid || cpu != 2500 || mem != (1536<<20) || other["nvidia.com/gpu"] != 1 || other["ephemeral-storage"] != (2<<30) || other["hugepages-2Mi"] != (1<<30) {
+		t.Fatalf("unexpected effectivePodResourceRequests: cpu=%d mem=%d other=%v invalid=%v", cpu, mem, other, invalid)
+	}
+
+	// 3. Existing maintenance reservation excludes w2 from replacement pool AND blocks w2 itself!
+	rRes := AssessMaintenanceReadiness(ReadinessAssessmentInput{
+		ClusterID: "11111111-1111-4111-8111-111111111111", ClusterName: "reserved",
+		Connected: true, RegistrationLifecycleState: "Active",
+		InventoryObservedAt: &now, InventoryFresh: true,
+		WorkloadInventoryObserved: &now, WorkloadInventoryFresh: true,
+		PolicyCatalogObserved: &now, PolicyCatalogFresh: true,
+		ReservedNodes:    []string{"w2"},
+		OperationsFilter: []ReadinessOperation{OperationDrainAndVerify},
+		Nodes: []Node{
+			{Name: "w1", UID: "u1", Ready: true},
+			{Name: "w2", UID: "u2", Ready: true},
+		},
+		WorkloadInventory: &ClusterWorkloadInventory{
+			ObservedAt: now, State: "Observed", PodObservationsComplete: true,
+			StorageSystems: ClusterStorageSystems{
+				RookCeph: StorageSystemEvidence{System: "rook-ceph", State: "NotInstalled"},
+				Longhorn: StorageSystemEvidence{System: "longhorn", State: "NotInstalled"},
+			},
+		},
+	}, now)
+	if rRes.Operations[0].Nodes[0].TechnicalReadiness != ReadinessBlocked || rRes.Operations[0].Nodes[1].TechnicalReadiness != ReadinessBlocked {
+		t.Fatalf("expected both w1 (no unreserved spare) and w2 (reserved) Blocked, got w1=%s w2=%s", rRes.Operations[0].Nodes[0].TechnicalReadiness, rRes.Operations[0].Nodes[1].TechnicalReadiness)
+	}
+}
