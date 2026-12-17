@@ -242,6 +242,19 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
                 rf"^sqlite-libs {re.escape(expected_versions[architecture])} [a-f0-9]{{64}}$",
             )
 
+    def test_ansible_runtime_locks_pin_krb5_transitive_libraries_for_both_architectures(self) -> None:
+        for architecture in ("amd64", "arm64"):
+            lock = (ROOT / f"integrations/ansible-ee/apk-packages-{architecture}.lock").read_text(
+                encoding="utf-8")
+            for package, version in (
+                ("krb5-conf", "1.0-r2"), ("keyutils-libs", "1.6.3-r4"),
+                ("libcom_err", "1.47.4-r0"), ("libverto", "0.3.2-r2"),
+            ):
+                with self.subTest(architecture=architecture, package=package):
+                    matches = [line for line in lock.splitlines() if line.startswith(package + " ")]
+                    self.assertEqual(len(matches), 1)
+                    self.assertRegex(matches[0], rf"^{re.escape(package)} {re.escape(version)} [a-f0-9]{{64}}$")
+
     def test_supporting_trust_state_release_evidence_is_separate_from_six_image_package(self) -> None:
         component_source = (ROOT / "scripts/assemble_m3_release_evidence.py").read_text()
         self.assertIn('SUPPORTING_COMPONENTS = ("trust-state", "replay-registry")', component_source)
