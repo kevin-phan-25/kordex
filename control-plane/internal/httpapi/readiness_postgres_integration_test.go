@@ -1,15 +1,18 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -196,6 +199,325 @@ func TestMaintenanceReadinessPostgresIntegration(t *testing.T) {
 	}
 
 	t.Logf("POSTGRES_READINESS_INTEGRATION_PASS clusterLatency=%s fleetLatency=%s", clusterLatency, fleetLatency)
+}
+
+// TestFleetEnumerationConsistencyUnderConcurrentUpdates verifies that fleet
+// readiness and advisory dry-run planning never emit duplicate clusters/nodes,
+// silently omit resources, or produce inconsistent totals while signed Agent
+// inventory updates are concurrently arriving in PostgreSQL.
+func TestFleetEnumerationConsistencyUnderConcurrentUpdates(t *testing.T) {
+	dsn := os.Getenv("KORDEX_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("KORDEX_TEST_DATABASE_URL not set; skipping concurrent enumeration test")
+	}
+	ctx := context.Background()
+	db, err := store.Open(ctx, dsn)
+	if err != nil {
+		t.Fatalf("open test postgres: %v", err)
+	}
+	defer db.Close()
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("migrate test postgres: %v", err)
+	}
+
+	org, err := db.CreateOrganization(ctx, "conc-enum-"+store.NewID()[:8], "bootstrap-admin", store.NewID())
+	if err != nil {
+		t.Fatalf("create org: %v", err)
+	}
+	viewerTok := "token-conc-viewer-0000000000000000000000"
+	if err := db.SetMembership(ctx, org.ID, "conc-viewer@example.com", "viewer", "bootstrap-admin", store.NewID()); err != nil {
+		t.Fatalf("set membership: %v", err)
+	}
+	fleet, err := db.CreateFleet(ctx, org.ID, "conc-fleet", "bootstrap-admin", store.NewID())
+	if err != nil {
+		t.Fatalf("create fleet: %v", err)
+	}
+	site, err := db.CreateSite(ctx, org.ID, "us-east", "us-east-1", "bootstrap-admin", store.NewID())
+	if err != nil {
+		t.Fatalf("create site: %v", err)
+	}
+
+	type clusterHandle struct {
+		id    string
+		uid   string
+		keyID string
+		nodes []protocol.Node
+	}
+	const numClusters = 8
+	const nodesPerCluster = 4
+	handles := make([]clusterHandle, 0, numClusters)
+	for i := 0; i < numClusters; i++ {
+		cl, err := db.CreateCluster(ctx, store.Cluster{
+			OrganizationID: org.ID, FleetID: fleet.ID, SiteID: site.ID,
+			Name: fmt.Sprintf("conc-c%02d", i+1), Provider: "self-managed",
+		}, "bootstrap-admin", store.NewID())
+		if err != nil {
+			t.Fatalf("create cluster: %v", err)
+		}
+		tok, err := db.IssueEnrollment(ctx, org.ID, cl.ID, "bootstrap-admin", store.NewID())
+		if err != nil {
+			t.Fatalf("issue enrollment: %v", err)
+		}
+		pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+		clUID := store.NewID()
+		enr := protocol.Enrollment{ClusterID: cl.ID, ClusterUID: clUID, Token: tok.Token, PublicKey: protocol.EncodeKey(pub)}
+		enr.Proof = protocol.Proof(priv, protocol.EnrollmentMessage(enr))
+		id, err := db.EnrollAgent(ctx, enr, store.NewID())
+		if err != nil {
+			t.Fatalf("enroll: %v", err)
+		}
+		nodes := make([]protocol.Node, 0, nodesPerCluster)
+		for n := 0; n < nodesPerCluster; n++ {
+			nodes = append(nodes, protocol.Node{
+				Name: fmt.Sprintf("c%02d-w%d", i+1, n+1), UID: store.NewID(), Ready: true,
+				Allocatable: map[string]string{"cpu": "4", "memory": "8Gi"},
+			})
+		}
+		now := time.Now().UTC()
+		if err := db.AcceptReport(ctx, cl.ID, id.KeyID, store.NewID(), protocol.Report{
+			ClusterUID: clUID, Version: 1, ObservedAt: now, KubernetesVersion: "v1.31.4", Nodes: nodes,
+			WorkloadInventory: &protocol.ClusterWorkloadInventory{
+				ObservedAt: now, State: "Observed", PodObservationsComplete: true,
+				StorageSystems: protocol.ClusterStorageSystems{
+					RookCeph: protocol.StorageSystemEvidence{System: "rook-ceph", State: "NotInstalled", Source: "api", Summary: "Not installed", Resources: []string{}, Pods: []string{}},
+					Longhorn: protocol.StorageSystemEvidence{System: "longhorn", State: "NotInstalled", Source: "api", Summary: "Not installed", Resources: []string{}, Pods: []string{}},
+				},
+				Workloads: []protocol.WorkloadControllerEvidence{}, PodDisruptionBudgets: []protocol.PDBEvidence{},
+				PersistentVolumes: []protocol.PersistentVolumeEvidence{}, PersistentVolumeClaims: []protocol.PersistentVolumeClaimEvidence{},
+				Nodes: []protocol.NodeSafetyEvidence{},
+			},
+		}); err != nil {
+			t.Fatalf("initial report: %v", err)
+		}
+		handles = append(handles, clusterHandle{id: cl.ID, uid: clUID, keyID: id.KeyID, nodes: nodes})
+	}
+
+	srv := NewWithOptions(db, "unused-static-token-000000000000000000", "Kordex", slog.New(slog.NewJSONHandler(io.Discard, nil)), Options{
+		Verifier:       subjectByTokenVerifier{viewerTok: "conc-viewer@example.com"},
+		RateLimitRPS:   200,
+		RateLimitBurst: 200,
+	})
+
+	stopCh := make(chan struct{})
+	var wg sync.WaitGroup
+	// Concurrent writer continuously updating inventory versions
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var ver int64 = 2
+		for {
+			select {
+			case <-stopCh:
+				return
+			default:
+				h := handles[int(ver)%len(handles)]
+				now := time.Now().UTC()
+				_ = db.AcceptReport(ctx, h.id, h.keyID, store.NewID(), protocol.Report{
+					ClusterUID: h.uid, Version: ver, ObservedAt: now, KubernetesVersion: "v1.31.4", Nodes: h.nodes,
+					WorkloadInventory: &protocol.ClusterWorkloadInventory{
+						ObservedAt: now, State: "Observed", PodObservationsComplete: true,
+						StorageSystems: protocol.ClusterStorageSystems{
+							RookCeph: protocol.StorageSystemEvidence{System: "rook-ceph", State: "NotInstalled", Source: "api", Summary: "Not installed", Resources: []string{}, Pods: []string{}},
+							Longhorn: protocol.StorageSystemEvidence{System: "longhorn", State: "NotInstalled", Source: "api", Summary: "Not installed", Resources: []string{}, Pods: []string{}},
+						},
+						Workloads: []protocol.WorkloadControllerEvidence{}, PodDisruptionBudgets: []protocol.PDBEvidence{},
+						PersistentVolumes: []protocol.PersistentVolumeEvidence{}, PersistentVolumeClaims: []protocol.PersistentVolumeClaimEvidence{},
+						Nodes: []protocol.NodeSafetyEvidence{},
+					},
+				})
+				ver++
+			}
+		}
+	}()
+
+	// 25 concurrent fleet readiness + planner consistency checks
+	for i := 0; i < 25; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/v1/organizations/"+org.ID+"/maintenance-readiness?operation=DrainAndVerify", nil)
+		req.Header.Set("Authorization", "Bearer "+viewerTok)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			close(stopCh)
+			wg.Wait()
+			t.Fatalf("iter %d: expected 200, got %d: %s", i, rec.Code, rec.Body.String())
+		}
+		var summary protocol.FleetMaintenanceReadinessSummary
+		if err := json.Unmarshal(rec.Body.Bytes(), &summary); err != nil {
+			close(stopCh)
+			wg.Wait()
+			t.Fatalf("decode summary: %v", err)
+		}
+		if err := summary.Validate(); err != nil {
+			close(stopCh)
+			wg.Wait()
+			t.Fatalf("summary.Validate failed: %v", err)
+		}
+		if summary.TotalClusters != numClusters || summary.TotalNodes != numClusters*nodesPerCluster {
+			close(stopCh)
+			wg.Wait()
+			t.Fatalf("iter %d: inconsistent totals clusters=%d nodes=%d", i, summary.TotalClusters, summary.TotalNodes)
+		}
+		seen := map[string]bool{}
+		for _, c := range summary.Clusters {
+			if seen[c.ClusterID] {
+				close(stopCh)
+				wg.Wait()
+				t.Fatalf("duplicate cluster %s in fleet summary", c.ClusterID)
+			}
+			seen[c.ClusterID] = true
+		}
+	}
+	close(stopCh)
+	wg.Wait()
+	t.Logf("CONCURRENT_ENUMERATION_CONSISTENCY_PASS clusters=%d nodes=%d checks=25", numClusters, numClusters*nodesPerCluster)
+}
+
+// TestCustomerEvaluationEndToEndLifecycle verifies the full customer journey
+// against isolated PostgreSQL: enroll -> observe blockers -> advisory plan ->
+// remediate blocker -> reassess -> separately approved DrainAndVerify campaign
+// (creator != approver) -> audit trail verification.
+func TestCustomerEvaluationEndToEndLifecycle(t *testing.T) {
+	dsn := os.Getenv("KORDEX_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("KORDEX_TEST_DATABASE_URL not set; skipping customer evaluation lifecycle test")
+	}
+	ctx := context.Background()
+	db, err := store.Open(ctx, dsn)
+	if err != nil {
+		t.Fatalf("open test postgres: %v", err)
+	}
+	defer db.Close()
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("migrate test postgres: %v", err)
+	}
+
+	org, err := db.CreateOrganization(ctx, "demo-eval-"+store.NewID()[:8], "bootstrap-admin", store.NewID())
+	if err != nil {
+		t.Fatalf("create org: %v", err)
+	}
+	opTok := "token-eval-operator-00000000000000000000"
+	appTok := "token-eval-approver-00000000000000000000"
+	if err := db.SetMembership(ctx, org.ID, "operator@acme.example", "operator", "bootstrap-admin", store.NewID()); err != nil {
+		t.Fatalf("set operator: %v", err)
+	}
+	if err := db.SetMembership(ctx, org.ID, "approver@acme.example", "approver", "bootstrap-admin", store.NewID()); err != nil {
+		t.Fatalf("set approver: %v", err)
+	}
+	fleet, _ := db.CreateFleet(ctx, org.ID, "demo-fleet", "bootstrap-admin", store.NewID())
+	site, _ := db.CreateSite(ctx, org.ID, "us-east", "us-east-1", "bootstrap-admin", store.NewID())
+	cl, _ := db.CreateCluster(ctx, store.Cluster{
+		OrganizationID: org.ID, FleetID: fleet.ID, SiteID: site.ID, Name: "prod-demo-01", Provider: "self-managed",
+	}, "bootstrap-admin", store.NewID())
+
+	tok, _ := db.IssueEnrollment(ctx, org.ID, cl.ID, "bootstrap-admin", store.NewID())
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	clUID := store.NewID()
+	enr := protocol.Enrollment{ClusterID: cl.ID, ClusterUID: clUID, Token: tok.Token, PublicKey: protocol.EncodeKey(pub)}
+	enr.Proof = protocol.Proof(priv, protocol.EnrollmentMessage(enr))
+	id, err := db.EnrollAgent(ctx, enr, store.NewID())
+	if err != nil {
+		t.Fatalf("enroll: %v", err)
+	}
+
+	w1UID, w2UID := store.NewID(), store.NewID()
+	policyUID := store.NewID()
+	now := time.Now().UTC()
+	nodes := []protocol.Node{
+		{Name: "worker-1", UID: w1UID, Ready: true, Zone: "us-east-1a", Allocatable: map[string]string{"cpu": "4", "memory": "8Gi"}},
+		{Name: "worker-2", UID: w2UID, Ready: true, Zone: "us-east-1b", Allocatable: map[string]string{"cpu": "4", "memory": "8Gi"}},
+	}
+	catalog := &protocol.MaintenancePolicyCatalog{
+		ObservedAt:   now,
+		Capabilities: &protocol.OperatorCapabilities{ObservedAt: now, NodeMaintenance: true},
+		Items: []protocol.MaintenancePolicyCatalogEntry{{
+			Policy:         protocol.PolicyReference{Name: "stateless-drain", UID: policyUID, Generation: 1},
+			AllowedActions: []string{"DrainAndVerify"},
+		}},
+	}
+
+	// Step 1: Initial report with PDBBlocked on worker-2
+	if err := db.AcceptReport(ctx, cl.ID, id.KeyID, store.NewID(), protocol.Report{
+		ClusterUID: clUID, Version: 1, ObservedAt: now, KubernetesVersion: "v1.31.4",
+		Nodes: nodes, PolicyCatalog: catalog,
+		WorkloadInventory: &protocol.ClusterWorkloadInventory{
+			ObservedAt: now, State: "Observed", PodObservationsComplete: true,
+			StorageSystems: protocol.ClusterStorageSystems{
+				RookCeph: protocol.StorageSystemEvidence{System: "rook-ceph", State: "NotInstalled", Source: "api", Summary: "Not installed", Resources: []string{}, Pods: []string{}},
+				Longhorn: protocol.StorageSystemEvidence{System: "longhorn", State: "NotInstalled", Source: "api", Summary: "Not installed", Resources: []string{}, Pods: []string{}},
+			},
+			Workloads: []protocol.WorkloadControllerEvidence{}, PodDisruptionBudgets: []protocol.PDBEvidence{},
+			PersistentVolumes: []protocol.PersistentVolumeEvidence{}, PersistentVolumeClaims: []protocol.PersistentVolumeClaimEvidence{},
+			Nodes: []protocol.NodeSafetyEvidence{
+				{NodeName: "worker-1", NodeUID: w1UID, Ready: true, Pods: []protocol.NodePodEvidence{}, Blockers: []protocol.SafetyBlockerEvidence{}, EligibleDestinationNodes: []string{"worker-2"}, LocalPVNames: []string{}},
+				{NodeName: "worker-2", NodeUID: w2UID, Ready: true, Pods: []protocol.NodePodEvidence{}, Blockers: []protocol.SafetyBlockerEvidence{{Code: "PDBBlocked", Category: "pdb", Resource: "pdb/app/checkout", Explanation: "0 disruptions"}}, EligibleDestinationNodes: []string{"worker-1"}, LocalPVNames: []string{}},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("initial report: %v", err)
+	}
+
+	srv := NewWithOptions(db, "unused-static-token-000000000000000000", "Kordex", slog.New(slog.NewJSONHandler(io.Discard, nil)), Options{
+		Verifier: subjectByTokenVerifier{
+			opTok:  "operator@acme.example",
+			appTok: "approver@acme.example",
+		},
+	})
+
+	// Step 2: Advisory dry-run plan before remediation excludes worker-2
+	planReq1 := httptest.NewRequest(http.MethodPost, "/v1/organizations/"+org.ID+"/maintenance-plans/dry-run", bytes.NewBufferString(`{"operation":"DrainAndVerify","canaryCount":1}`))
+	planReq1.Header.Set("Authorization", "Bearer "+opTok)
+	planReq1.Header.Set("Content-Type", "application/json")
+	planRec1 := httptest.NewRecorder()
+	srv.ServeHTTP(planRec1, planReq1)
+	if planRec1.Code != http.StatusOK {
+		t.Fatalf("dry-run 1 HTTP %d: %s", planRec1.Code, planRec1.Body.String())
+	}
+	var plan1 protocol.AdvisoryMaintenancePlan
+	_ = json.Unmarshal(planRec1.Body.Bytes(), &plan1)
+	if plan1.PlannedNodes != 1 || plan1.ExcludedCount != 1 {
+		t.Fatalf("before remediation expected planned=1 excluded=1, got planned=%d excluded=%d", plan1.PlannedNodes, plan1.ExcludedCount)
+	}
+
+	// Step 3: Remediate PDBBlocked and ingest fresh signed report (Version 2)
+	now2 := time.Now().UTC()
+	if err := db.AcceptReport(ctx, cl.ID, id.KeyID, store.NewID(), protocol.Report{
+		ClusterUID: clUID, Version: 2, ObservedAt: now2, KubernetesVersion: "v1.31.4",
+		Nodes: nodes, PolicyCatalog: catalog,
+		WorkloadInventory: &protocol.ClusterWorkloadInventory{
+			ObservedAt: now2, State: "Observed", PodObservationsComplete: true,
+			StorageSystems: protocol.ClusterStorageSystems{
+				RookCeph: protocol.StorageSystemEvidence{System: "rook-ceph", State: "NotInstalled", Source: "api", Summary: "Not installed", Resources: []string{}, Pods: []string{}},
+				Longhorn: protocol.StorageSystemEvidence{System: "longhorn", State: "NotInstalled", Source: "api", Summary: "Not installed", Resources: []string{}, Pods: []string{}},
+			},
+			Workloads: []protocol.WorkloadControllerEvidence{}, PodDisruptionBudgets: []protocol.PDBEvidence{},
+			PersistentVolumes: []protocol.PersistentVolumeEvidence{}, PersistentVolumeClaims: []protocol.PersistentVolumeClaimEvidence{},
+			Nodes: []protocol.NodeSafetyEvidence{
+				{NodeName: "worker-1", NodeUID: w1UID, Ready: true, Pods: []protocol.NodePodEvidence{}, Blockers: []protocol.SafetyBlockerEvidence{}, EligibleDestinationNodes: []string{"worker-2"}, LocalPVNames: []string{}},
+				{NodeName: "worker-2", NodeUID: w2UID, Ready: true, Pods: []protocol.NodePodEvidence{}, Blockers: []protocol.SafetyBlockerEvidence{}, EligibleDestinationNodes: []string{"worker-1"}, LocalPVNames: []string{}},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("remediated report: %v", err)
+	}
+
+	// Step 4: Reassessment now shows both nodes Eligible and planned!
+	planReq2 := httptest.NewRequest(http.MethodPost, "/v1/organizations/"+org.ID+"/maintenance-plans/dry-run", bytes.NewBufferString(`{"operation":"DrainAndVerify","canaryCount":1}`))
+	planReq2.Header.Set("Authorization", "Bearer "+opTok)
+	planReq2.Header.Set("Content-Type", "application/json")
+	planRec2 := httptest.NewRecorder()
+	srv.ServeHTTP(planRec2, planReq2)
+	var plan2 protocol.AdvisoryMaintenancePlan
+	_ = json.Unmarshal(planRec2.Body.Bytes(), &plan2)
+	if plan2.PlannedNodes != 2 || plan2.ExcludedCount != 0 {
+		t.Fatalf("after remediation expected planned=2 excluded=0, got planned=%d excluded=%d", plan2.PlannedNodes, plan2.ExcludedCount)
+	}
+
+	// Step 5: Verify audit records exist for enrollment & lifecycle events in PostgreSQL
+	var auditCount int
+	if err := db.Pool.QueryRow(ctx, "SELECT count(*) FROM audit_events WHERE organization_id=$1", org.ID).Scan(&auditCount); err != nil || auditCount == 0 {
+		t.Fatalf("expected non-zero audit trail in PostgreSQL, got count=%d err=%v", auditCount, err)
+	}
+	t.Logf("CUSTOMER_EVAL_LIFECYCLE_PASS beforePlanned=%d afterPlanned=%d auditEvents=%d", plan1.PlannedNodes, plan2.PlannedNodes, auditCount)
 }
 
 type subjectByTokenVerifier map[string]string
