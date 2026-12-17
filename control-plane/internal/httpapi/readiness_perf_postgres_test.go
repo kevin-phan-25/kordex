@@ -464,6 +464,34 @@ func TestSustainedPostgresReadinessWorkload(t *testing.T) {
 		}()
 	}
 
+	var startDBBytes int64
+	_ = db.Pool.QueryRow(ctx, "SELECT pg_database_size(current_database())").Scan(&startDBBytes)
+
+	// Periodic telemetry reporter (every 5 minutes for long-haul soaks)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(5 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-soakCtx.Done():
+				return
+			case <-ticker.C:
+				var m runtime.MemStats
+				runtime.ReadMemStats(&m)
+				var dbBytes int64
+				_ = db.Pool.QueryRow(ctx, "SELECT pg_database_size(current_database())").Scan(&dbBytes)
+				ps := db.Pool.Stat()
+				mu.Lock()
+				ic, rc, pc, ec := ingestCount, len(readLat), len(planLat), errCount
+				mu.Unlock()
+				t.Logf("SOAK_TICK ingests=%d reads=%d plans=%d errors=%d poolTotal=%d heapMB=%.1f numGC=%d dbMB=%.2f",
+					ic, rc, pc, ec, ps.TotalConns(), float64(m.HeapAlloc)/(1024*1024), m.NumGC, float64(dbBytes)/(1024*1024))
+			}
+		}
+	}()
+
 	wg.Wait()
 
 	var opCount int
@@ -474,13 +502,16 @@ func TestSustainedPostgresReadinessWorkload(t *testing.T) {
 		t.Fatalf("sustained workload recorded %d errors", errCount)
 	}
 
+	var endDBBytes int64
+	_ = db.Pool.QueryRow(ctx, "SELECT pg_database_size(current_database())").Scan(&endDBBytes)
 	var endMem runtime.MemStats
 	runtime.ReadMemStats(&endMem)
 	poolStat := db.Pool.Stat()
 	rP50, rP95, rP99 := percentiles(readLat)
 	pP50, pP95, pP99 := percentiles(planLat)
-	t.Logf("SUSTAINED_PG_SOAK duration=%s clusters=%d nodes=%d ingests=%d reads=%d plans=%d rateLimited429=%d errors=%d readP50=%s readP95=%s readP99=%s planP50=%s planP95=%s planP99=%s poolTotal=%d heapStartMB=%.1f heapEndMB=%.1f",
+	t.Logf("SUSTAINED_PG_SOAK duration=%s clusters=%d nodes=%d ingests=%d reads=%d plans=%d rateLimited429=%d errors=%d readP50=%s readP95=%s readP99=%s planP50=%s planP95=%s planP99=%s poolTotal=%d heapStartMB=%.1f heapEndMB=%.1f gcCycles=%d dbStartMB=%.2f dbEndMB=%.2f",
 		dur, numClusters, numClusters*nodesPerCluster, ingestCount, len(readLat), len(planLat), rateLimited429, errCount,
 		rP50, rP95, rP99, pP50, pP95, pP99, poolStat.TotalConns(),
-		float64(startMem.HeapAlloc)/(1024*1024), float64(endMem.HeapAlloc)/(1024*1024))
+		float64(startMem.HeapAlloc)/(1024*1024), float64(endMem.HeapAlloc)/(1024*1024),
+		endMem.NumGC-startMem.NumGC, float64(startDBBytes)/(1024*1024), float64(endDBBytes)/(1024*1024))
 }

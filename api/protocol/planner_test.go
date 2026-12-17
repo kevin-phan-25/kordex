@@ -147,6 +147,9 @@ func TestK3sDistributionEvidenceMatrix(t *testing.T) {
 		wantCode       string
 	}{
 		{"verified-k3s", "k3s", "v1.31.4+k3s1", true, ReadinessEligible, ""},
+		{"verified-k3s-prerelease-rc", "k3s", "v1.37.4-rc3+k3s1", true, ReadinessEligible, ""},
+		{"malformed-k3s-empty-prerelease", "k3s", "v1.37.4-+k3s1", true, ReadinessUnknown, "MalformedK3sVersionEvidence"},
+		{"malformed-k3s-zero-build", "k3s", "v1.37.4+k3s0", true, ReadinessUnknown, "MalformedK3sVersionEvidence"},
 		{"missing-distribution", "", "v1.31.4+k3s1", true, ReadinessUnknown, "K3sDistributionEvidenceMissing"},
 		{"stale-distribution", "k3s", "v1.31.4+k3s1", false, ReadinessUnknown, "NodeInventoryStaleOrMissing"},
 		{"generic-kubernetes", "kubernetes", "v1.31.4", true, ReadinessUnsupported, "NonK3sDistribution"},
@@ -154,6 +157,8 @@ func TestK3sDistributionEvidenceMatrix(t *testing.T) {
 		{"managed-gke", "gke", "v1.31.4-gke.100", true, ReadinessUnsupported, "NonK3sDistribution"},
 		{"contradictory-k3s-without-suffix", "k3s", "v1.31.4", true, ReadinessUnknown, "K3sVersionContradictsDistribution"},
 		{"contradictory-nonk3s-with-k3s-suffix", "rke2", "v1.31.4+k3s1", true, ReadinessUnsupported, "K3sVersionContradictsDistribution"},
+		{"malformed-k3s-garbage-prefix", "k3s", "vgarbage+k3s1", true, ReadinessUnknown, "MalformedK3sVersionEvidence"},
+		{"malformed-k3s-missing-build-num", "k3s", "v1.31.4+k3s", true, ReadinessUnknown, "MalformedK3sVersionEvidence"},
 	}
 
 	for _, tc := range cases {
@@ -467,5 +472,182 @@ func TestFragmentedCapacityNativeSidecarsExtendedResourcesAndReservations(t *tes
 	}, now)
 	if rRes.Operations[0].Nodes[0].TechnicalReadiness != ReadinessBlocked || rRes.Operations[0].Nodes[1].TechnicalReadiness != ReadinessBlocked {
 		t.Fatalf("expected both w1 (no unreserved spare) and w2 (reserved) Blocked, got w1=%s w2=%s", rRes.Operations[0].Nodes[0].TechnicalReadiness, rRes.Operations[0].Nodes[1].TechnicalReadiness)
+	}
+}
+
+func TestCodexReviewR1R2R6MultiPodPackingDaemonSetPeerOverheadInvalidPeerAndGPUWave(t *testing.T) {
+	now := time.Date(2026, 12, 17, 11, 0, 0, 0, time.UTC)
+
+	// R2: Three 6-CPU pods on w1, two peers w2/w3 each with 10 CPU free.
+	// Aggregate demand (18) < aggregate free (20) and each pod (6) < 10, yet NO feasible assignment exists!
+	rPack := AssessMaintenanceReadiness(ReadinessAssessmentInput{
+		ClusterID: "11111111-1111-4111-8111-111111111111", ClusterName: "pack",
+		Connected: true, RegistrationLifecycleState: "Active",
+		InventoryObservedAt: &now, InventoryFresh: true,
+		WorkloadInventoryObserved: &now, WorkloadInventoryFresh: true,
+		PolicyCatalogObserved: &now, PolicyCatalogFresh: true,
+		OperationsFilter: []ReadinessOperation{OperationDrainAndVerify},
+		Nodes: []Node{
+			{Name: "w1", UID: "u1", Ready: true, Allocatable: map[string]string{"cpu": "20", "memory": "32Gi"}},
+			{Name: "w2", UID: "u2", Ready: true, Allocatable: map[string]string{"cpu": "10", "memory": "32Gi"}},
+			{Name: "w3", UID: "u3", Ready: true, Allocatable: map[string]string{"cpu": "10", "memory": "32Gi"}},
+		},
+		WorkloadInventory: &ClusterWorkloadInventory{
+			ObservedAt: now, State: "Observed", PodObservationsComplete: true,
+			PodObservations: []PodObservation{
+				{Namespace: "app", Name: "p1", NodeName: "w1", Containers: []PodContainerEvidence{{Name: "c", Kind: "container", Requests: map[string]string{"cpu": "6", "memory": "1Gi"}}}},
+				{Namespace: "app", Name: "p2", NodeName: "w1", Containers: []PodContainerEvidence{{Name: "c", Kind: "container", Requests: map[string]string{"cpu": "6", "memory": "1Gi"}}}},
+				{Namespace: "app", Name: "p3", NodeName: "w1", Containers: []PodContainerEvidence{{Name: "c", Kind: "container", Requests: map[string]string{"cpu": "6", "memory": "1Gi"}}}},
+			},
+			StorageSystems: ClusterStorageSystems{
+				RookCeph: StorageSystemEvidence{System: "rook-ceph", State: "NotInstalled"},
+				Longhorn: StorageSystemEvidence{System: "longhorn", State: "NotInstalled"},
+			},
+		},
+	}, now)
+	if rPack.Operations[0].Nodes[0].TechnicalReadiness != ReadinessBlocked {
+		t.Fatalf("R2: expected w1 Blocked for 3x6-CPU pods onto 2x10-CPU peers, got %s", rPack.Operations[0].Nodes[0].TechnicalReadiness)
+	}
+
+	// R1 (DaemonSet peer occupancy + cross-node invalid peer propagation):
+	// w2 has 4000m allocatable, 3000m occupied by a DaemonSet -> only 1000m free -> cannot host w1's 2000m pod!
+	rDS := AssessMaintenanceReadiness(ReadinessAssessmentInput{
+		ClusterID: "11111111-1111-4111-8111-111111111111", ClusterName: "ds-occ",
+		Connected: true, RegistrationLifecycleState: "Active",
+		InventoryObservedAt: &now, InventoryFresh: true,
+		WorkloadInventoryObserved: &now, WorkloadInventoryFresh: true,
+		PolicyCatalogObserved: &now, PolicyCatalogFresh: true,
+		OperationsFilter: []ReadinessOperation{OperationDrainAndVerify},
+		Nodes: []Node{
+			{Name: "w1", UID: "u1", Ready: true, Allocatable: map[string]string{"cpu": "4000m", "memory": "8Gi"}},
+			{Name: "w2", UID: "u2", Ready: true, Allocatable: map[string]string{"cpu": "4000m", "memory": "8Gi"}},
+		},
+		WorkloadInventory: &ClusterWorkloadInventory{
+			ObservedAt: now, State: "Observed", PodObservationsComplete: true,
+			PodObservations: []PodObservation{
+				{Namespace: "app", Name: "web", NodeName: "w1", OwnerKind: "ReplicaSet", Containers: []PodContainerEvidence{{Name: "c", Kind: "container", Requests: map[string]string{"cpu": "2000m"}}}},
+				{Namespace: "kube-system", Name: "agent-ds", NodeName: "w2", OwnerKind: "DaemonSet", Containers: []PodContainerEvidence{{Name: "c", Kind: "container", Requests: map[string]string{"cpu": "3000m"}}}},
+			},
+			StorageSystems: ClusterStorageSystems{
+				RookCeph: StorageSystemEvidence{System: "rook-ceph", State: "NotInstalled"},
+				Longhorn: StorageSystemEvidence{System: "longhorn", State: "NotInstalled"},
+			},
+		},
+	}, now)
+	if rDS.Operations[0].Nodes[0].TechnicalReadiness != ReadinessBlocked {
+		t.Fatalf("R1: expected w1 Blocked because peer w2 DaemonSet leaves only 1000m free, got %s", rDS.Operations[0].Nodes[0].TechnicalReadiness)
+	}
+
+	// R1 (Cross-node invalid peer quantity): invalid quantity on peer w2 makes w1 Unknown!
+	rInvPeer := AssessMaintenanceReadiness(ReadinessAssessmentInput{
+		ClusterID: "11111111-1111-4111-8111-111111111111", ClusterName: "inv-peer",
+		Connected: true, RegistrationLifecycleState: "Active",
+		InventoryObservedAt: &now, InventoryFresh: true,
+		WorkloadInventoryObserved: &now, WorkloadInventoryFresh: true,
+		PolicyCatalogObserved: &now, PolicyCatalogFresh: true,
+		OperationsFilter: []ReadinessOperation{OperationDrainAndVerify},
+		Nodes: []Node{
+			{Name: "w1", UID: "u1", Ready: true, Allocatable: map[string]string{"cpu": "4000m", "memory": "8Gi"}},
+			{Name: "w2", UID: "u2", Ready: true, Allocatable: map[string]string{"cpu": "4000m", "memory": "8Gi"}},
+		},
+		WorkloadInventory: &ClusterWorkloadInventory{
+			ObservedAt: now, State: "Observed", PodObservationsComplete: true,
+			PodObservations: []PodObservation{
+				{Namespace: "app", Name: "web", NodeName: "w1", Containers: []PodContainerEvidence{{Name: "c", Kind: "container", Requests: map[string]string{"cpu": "500m"}}}},
+				{Namespace: "app", Name: "bad-peer-pod", NodeName: "w2", Containers: []PodContainerEvidence{{Name: "c", Kind: "container", Requests: map[string]string{"cpu": "corrupt"}}}},
+			},
+			StorageSystems: ClusterStorageSystems{
+				RookCeph: StorageSystemEvidence{System: "rook-ceph", State: "NotInstalled"},
+				Longhorn: StorageSystemEvidence{System: "longhorn", State: "NotInstalled"},
+			},
+		},
+	}, now)
+	if rInvPeer.Operations[0].Nodes[0].TechnicalReadiness != ReadinessUnknown {
+		t.Fatalf("R1: expected w1 Unknown due to invalid resource quantity on peer w2, got %s", rInvPeer.Operations[0].Nodes[0].TechnicalReadiness)
+	}
+
+	// R6: Two individually eligible GPU workers (w1, w2 each using 1 GPU) + 1 spare GPU peer (w3 with 1 free GPU)
+	// MUST be split into separate waves (max 1 GPU worker per wave)!
+	gpuPlan, err := PlanFleetMaintenance("org-1", []ReadinessAssessmentInput{{
+		ClusterID: "11111111-1111-4111-8111-111111111111", ClusterName: "gpu-wave",
+		Connected: true, RegistrationLifecycleState: "Active",
+		InventoryObservedAt: &now, InventoryFresh: true,
+		WorkloadInventoryObserved: &now, WorkloadInventoryFresh: true,
+		PolicyCatalogObserved: &now, PolicyCatalogFresh: true,
+		Nodes: []Node{
+			{Name: "g1", UID: "u1", Ready: true, Zone: "z1", Capacity: map[string]string{"nvidia.com/gpu": "1"}, Allocatable: map[string]string{"cpu": "8", "memory": "32Gi", "nvidia.com/gpu": "1"}},
+			{Name: "g2", UID: "u2", Ready: true, Zone: "z2", Capacity: map[string]string{"nvidia.com/gpu": "1"}, Allocatable: map[string]string{"cpu": "8", "memory": "32Gi", "nvidia.com/gpu": "1"}},
+			{Name: "g3", UID: "u3", Ready: true, Zone: "z3", Capacity: map[string]string{"nvidia.com/gpu": "1"}, Allocatable: map[string]string{"cpu": "8", "memory": "32Gi", "nvidia.com/gpu": "1"}},
+		},
+		WorkloadInventory: &ClusterWorkloadInventory{
+			ObservedAt: now, State: "Observed", PodObservationsComplete: true,
+			PodObservations: []PodObservation{
+				{Namespace: "ml", Name: "train-1", NodeName: "g1", Containers: []PodContainerEvidence{{Name: "c", Kind: "container", Requests: map[string]string{"cpu": "1", "nvidia.com/gpu": "1"}}}},
+				{Namespace: "ml", Name: "train-2", NodeName: "g2", Containers: []PodContainerEvidence{{Name: "c", Kind: "container", Requests: map[string]string{"cpu": "1", "nvidia.com/gpu": "1"}}}},
+			},
+			StorageSystems: ClusterStorageSystems{
+				RookCeph: StorageSystemEvidence{System: "rook-ceph", State: "NotInstalled"},
+				Longhorn: StorageSystemEvidence{System: "longhorn", State: "NotInstalled"},
+			},
+		},
+	}}, MaintenancePlanRequest{Operation: OperationDrainAndVerify, MaxConcurrentPerCluster: 2, CanaryCount: 0}, now)
+	if err != nil {
+		t.Fatalf("R6 gpuPlan failed: %v", err)
+	}
+	for _, w := range gpuPlan.Waves {
+		if len(w.Targets) > 1 {
+			// Check whether both g1 and g2 (GPU-consuming nodes) landed in the same wave
+			gpuActive := 0
+			for _, tgt := range w.Targets {
+				if tgt.NodeName == "g1" || tgt.NodeName == "g2" {
+					gpuActive++
+				}
+			}
+			if gpuActive > 1 {
+				t.Fatalf("R6: expected g1 and g2 split across waves due to shared 1-GPU spare pool, got wave %+v", w)
+			}
+		}
+	}
+
+	// R5+R6: 4 workers (w1 free spare, w2 actively reserved, w3 & w4 each using 1 GPU / 4 CPU).
+	// Canary wave takes w1 (1 node); remaining worker wave considers w3 and w4 concurrently
+	// with MaxConcurrentPerCluster=2. Because w2 is actively reserved, it MUST NOT contribute
+	// its free CPU/GPU to peer capacity — so w3 and w4 (needing 2 GPUs / 8 CPU together)
+	// exceed w1's remaining 1 GPU / 4 CPU and MUST be split into separate waves!
+	resvPlan, err := PlanFleetMaintenance("org-1", []ReadinessAssessmentInput{{
+		ClusterID: "11111111-1111-4111-8111-111111111111", ClusterName: "resv-wave",
+		Connected: true, RegistrationLifecycleState: "Active",
+		InventoryObservedAt: &now, InventoryFresh: true,
+		WorkloadInventoryObserved: &now, WorkloadInventoryFresh: true,
+		PolicyCatalogObserved: &now, PolicyCatalogFresh: true,
+		ReservedNodes: []string{"u2"},
+		Nodes: []Node{
+			{Name: "w1", UID: "u1", Ready: true, Zone: "z1", Capacity: map[string]string{"nvidia.com/gpu": "1"}, Allocatable: map[string]string{"cpu": "4", "memory": "16Gi", "nvidia.com/gpu": "1"}},
+			{Name: "w2", UID: "u2", Ready: true, Zone: "z2", Capacity: map[string]string{"nvidia.com/gpu": "1"}, Allocatable: map[string]string{"cpu": "4", "memory": "16Gi", "nvidia.com/gpu": "1"}},
+			{Name: "w3", UID: "u3", Ready: true, Zone: "z3", Capacity: map[string]string{"nvidia.com/gpu": "1"}, Allocatable: map[string]string{"cpu": "4", "memory": "16Gi", "nvidia.com/gpu": "1"}},
+			{Name: "w4", UID: "u4", Ready: true, Zone: "z4", Capacity: map[string]string{"nvidia.com/gpu": "1"}, Allocatable: map[string]string{"cpu": "4", "memory": "16Gi", "nvidia.com/gpu": "1"}},
+		},
+		WorkloadInventory: &ClusterWorkloadInventory{
+			ObservedAt: now, State: "Observed", PodObservationsComplete: true,
+			PodObservations: []PodObservation{
+				{Namespace: "ml", Name: "job-w3", NodeName: "w3", Containers: []PodContainerEvidence{{Name: "c", Kind: "container", Requests: map[string]string{"cpu": "3", "nvidia.com/gpu": "1"}}}},
+				{Namespace: "ml", Name: "job-w4", NodeName: "w4", Containers: []PodContainerEvidence{{Name: "c", Kind: "container", Requests: map[string]string{"cpu": "3", "nvidia.com/gpu": "1"}}}},
+			},
+			StorageSystems: ClusterStorageSystems{
+				RookCeph: StorageSystemEvidence{System: "rook-ceph", State: "NotInstalled"},
+				Longhorn: StorageSystemEvidence{System: "longhorn", State: "NotInstalled"},
+			},
+		},
+	}}, MaintenancePlanRequest{Operation: OperationDrainAndVerify, MaxConcurrentPerCluster: 2, CanaryCount: 1}, now)
+	if err != nil {
+		t.Fatalf("R5 resvPlan failed: %v", err)
+	}
+	if resvPlan.PlannedNodes != 3 || resvPlan.ExcludedCount != 1 {
+		t.Fatalf("R5: expected planned=3 excluded=1, got planned=%d excluded=%d", resvPlan.PlannedNodes, resvPlan.ExcludedCount)
+	}
+	for _, w := range resvPlan.Waves {
+		if len(w.Targets) > 1 {
+			t.Fatalf("R5: reserved node w2 must not contribute free CPU/GPU to justify concurrent wave of 2 workers, got wave %+v", w)
+		}
 	}
 }

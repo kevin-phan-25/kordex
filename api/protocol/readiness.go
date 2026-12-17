@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -9,6 +10,8 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/resource"
 )
+
+var strictK3sVersionPattern = regexp.MustCompile(`^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-(rc|alpha|beta)\.?[0-9]+)?\+k3s[1-9]\d*$`)
 
 // ReadinessStatus classifies maintenance readiness without ever promoting
 // unknown or unqualified states into Eligible.
@@ -775,6 +778,9 @@ func assessOperation(in ReadinessAssessmentInput, op ReadinessOperation, appSign
 			reservedNodeSet[rn] = true
 		}
 	}
+	isReserved := func(n Node) bool {
+		return reservedNodeSet[n.Name] || (n.UID != "" && reservedNodeSet[n.UID])
+	}
 	readyControlPlanes := 0
 	totalControlPlanes := 0
 	readySchedulableWorkers := 0
@@ -792,7 +798,7 @@ func assessOperation(in ReadinessAssessmentInput, op ReadinessOperation, appSign
 			if n.Ready {
 				readyControlPlanes++
 			}
-		} else if n.Ready && !n.Unschedulable && !reservedNodeSet[n.Name] {
+		} else if n.Ready && !n.Unschedulable && !isReserved(n) {
 			readySchedulableWorkers++
 			for resourceName := range nodeGPUResources(n) {
 				gpuPeers[resourceName]++
@@ -815,12 +821,14 @@ func assessOperation(in ReadinessAssessmentInput, op ReadinessOperation, appSign
 		}
 	}
 
-	// Sum effective Kubernetes Pod requests per node (regular + native sidecars vs init + native sidecars)
-	// and track total allocated requests across ready schedulable unreserved workers so peer free
-	// capacity accounts for already-running workloads and individual Pod bin-packing feasibility.
-	nodeReqCPU := map[string]int64{}
-	nodeReqMem := map[string]int64{}
-	nodeReqOther := map[string]map[string]int64{}
+	// Track BOTH:
+	// - nodeDrainReq* (non-DaemonSet pods that must be evacuated & rescheduled)
+	// - nodeOccupied* (ALL pods including DaemonSets that continue consuming capacity on peers)
+	nodeDrainReqCPU := map[string]int64{}
+	nodeDrainReqMem := map[string]int64{}
+	nodeOccupiedCPU := map[string]int64{}
+	nodeOccupiedMem := map[string]int64{}
+	nodeOccupiedOther := map[string]map[string]int64{}
 	type podReqEntry struct {
 		ref   string
 		cpu   int64
@@ -828,10 +836,10 @@ func assessOperation(in ReadinessAssessmentInput, op ReadinessOperation, appSign
 		other map[string]int64
 	}
 	podsByNodeReqs := map[string][]podReqEntry{}
-	var totalWorkerReqCPU, totalWorkerReqMem int64
+	var totalWorkerOccupiedCPU, totalWorkerOccupiedMem int64
 	readyWorkerSet := map[string]bool{}
 	for _, n := range in.Nodes {
-		if !n.ControlPlane && n.Ready && !n.Unschedulable && !reservedNodeSet[n.Name] {
+		if !n.ControlPlane && n.Ready && !n.Unschedulable && !isReserved(n) {
 			readyWorkerSet[n.Name] = true
 		}
 	}
@@ -855,51 +863,66 @@ func assessOperation(in ReadinessAssessmentInput, op ReadinessOperation, appSign
 			techClusterFindings = append(techClusterFindings, f)
 		}
 		for _, pod := range in.WorkloadInventory.PodObservations {
-			if pod.NodeName == "" || pod.OwnerKind == "DaemonSet" {
+			if pod.NodeName == "" {
 				continue
 			}
 			cpuMilli, memBytes, otherReq, invalid := effectivePodResourceRequests(pod)
 			if invalid {
 				invalidResourceNodes[pod.NodeName] = true
 			}
-			nodeReqCPU[pod.NodeName] += cpuMilli
-			nodeReqMem[pod.NodeName] += memBytes
+			// ALL pods (including DaemonSets) consume capacity on their host/peer node.
+			nodeOccupiedCPU[pod.NodeName] += cpuMilli
+			nodeOccupiedMem[pod.NodeName] += memBytes
 			if len(otherReq) > 0 {
-				if nodeReqOther[pod.NodeName] == nil {
-					nodeReqOther[pod.NodeName] = map[string]int64{}
+				if nodeOccupiedOther[pod.NodeName] == nil {
+					nodeOccupiedOther[pod.NodeName] = map[string]int64{}
 				}
 				for k, v := range otherReq {
-					nodeReqOther[pod.NodeName][k] += v
+					nodeOccupiedOther[pod.NodeName][k] += v
 				}
 			}
+			if readyWorkerSet[pod.NodeName] {
+				totalWorkerOccupiedCPU += cpuMilli
+				totalWorkerOccupiedMem += memBytes
+			}
+			// Only non-DaemonSet pods are displaced and require peer replacement capacity.
+			if pod.OwnerKind == "DaemonSet" {
+				continue
+			}
+			nodeDrainReqCPU[pod.NodeName] += cpuMilli
+			nodeDrainReqMem[pod.NodeName] += memBytes
 			podsByNodeReqs[pod.NodeName] = append(podsByNodeReqs[pod.NodeName], podReqEntry{
 				ref:   fmt.Sprintf("pod/%s/%s", pod.Namespace, pod.Name),
 				cpu:   cpuMilli,
 				mem:   memBytes,
 				other: otherReq,
 			})
-			if readyWorkerSet[pod.NodeName] {
-				totalWorkerReqCPU += cpuMilli
-				totalWorkerReqMem += memBytes
-			}
 		}
 	}
 
-	// Precompute per-worker free capacity for single-pod bin-packing feasibility checks.
+	// Precompute per-worker free capacity (allocatable minus ALL occupied pods including DaemonSets)
+	// and track whether any peer worker has invalid resource evidence.
 	workerFreeCPU := map[string]int64{}
 	workerFreeMem := map[string]int64{}
 	workerFreeOther := map[string]map[string]int64{}
+	readyWorkerNames := make([]string, 0, len(readyWorkerSet))
+	invalidPeerCount := 0
 	for name := range readyWorkerSet {
-		workerFreeCPU[name] = max(int64(0), nodeAllocCPU[name]-nodeReqCPU[name])
-		workerFreeMem[name] = max(int64(0), nodeAllocMem[name]-nodeReqMem[name])
+		readyWorkerNames = append(readyWorkerNames, name)
+		if invalidResourceNodes[name] {
+			invalidPeerCount++
+		}
+		workerFreeCPU[name] = max(int64(0), nodeAllocCPU[name]-nodeOccupiedCPU[name])
+		workerFreeMem[name] = max(int64(0), nodeAllocMem[name]-nodeOccupiedMem[name])
 		if len(nodeAllocOther[name]) > 0 {
 			m := map[string]int64{}
 			for k, alloc := range nodeAllocOther[name] {
-				m[k] = max(int64(0), alloc-nodeReqOther[name][k])
+				m[k] = max(int64(0), alloc-nodeOccupiedOther[name][k])
 			}
 			workerFreeOther[name] = m
 		}
 	}
+	sort.Strings(readyWorkerNames)
 
 	nodeSafetyByName := map[string]NodeSafetyEvidence{}
 	if in.WorkloadInventory != nil {
@@ -916,40 +939,85 @@ func assessOperation(in ReadinessAssessmentInput, op ReadinessOperation, appSign
 	for _, node := range sortedNodes {
 		peerAllocCPU := totalWorkerAllocCPU - nodeAllocCPU[node.Name]
 		peerAllocMem := totalWorkerAllocMem - nodeAllocMem[node.Name]
-		peerReqCPU := totalWorkerReqCPU - nodeReqCPU[node.Name]
-		peerReqMem := totalWorkerReqMem - nodeReqMem[node.Name]
-		peerFreeCPU := peerAllocCPU - peerReqCPU
-		peerFreeMem := peerAllocMem - peerReqMem
+		peerOccupiedCPU := totalWorkerOccupiedCPU - nodeOccupiedCPU[node.Name]
+		peerOccupiedMem := totalWorkerOccupiedMem - nodeOccupiedMem[node.Name]
+		peerFreeCPU := peerAllocCPU - peerOccupiedCPU
+		peerFreeMem := peerAllocMem - peerOccupiedMem
 
-		// Check single-pod placement feasibility across individual peers (catches fragmented capacity
-		// and extended/GPU/hugepages/ephemeral-storage deficits that aggregate CPU/memory would miss).
+		// Propagate invalid resource evidence from ANY peer worker whose free capacity
+		// is relied upon for placement (fail closed -> Unknown).
+		hasInvalidPeer := invalidPeerCount > 0
+		if invalidPeerCount == 1 && invalidResourceNodes[node.Name] {
+			hasInvalidPeer = false
+		}
+		nodeOrPeerInvalid := invalidResourceNodes[node.Name] || (hasInvalidPeer && len(podsByNodeReqs[node.Name]) > 0)
+
+		// Deterministic bounded First-Fit Decreasing (FFD) whole-workload placement simulation:
+		// reserves peer capacity as each displaced pod is assigned, catching multi-pod packing
+		// infeasibility (e.g., three 6-CPU pods onto two 10-CPU-free peers) across CPU, memory,
+		// and extended/GPU/hugepages/ephemeral-storage resources.
 		var unplaceablePodRef string
 		if !node.ControlPlane && (peerAllocCPU > 0 || peerAllocMem > 0) && len(podsByNodeReqs[node.Name]) > 0 {
-			for _, pr := range podsByNodeReqs[node.Name] {
+			remCPU := make(map[string]int64, len(readyWorkerNames))
+			remMem := make(map[string]int64, len(readyWorkerNames))
+			remOther := make(map[string]map[string]int64, len(readyWorkerNames))
+			for _, peerName := range readyWorkerNames {
+				if peerName == node.Name {
+					continue
+				}
+				remCPU[peerName] = workerFreeCPU[peerName]
+				remMem[peerName] = workerFreeMem[peerName]
+				if len(workerFreeOther[peerName]) > 0 {
+					cp := make(map[string]int64, len(workerFreeOther[peerName]))
+					for k, v := range workerFreeOther[peerName] {
+						cp[k] = v
+					}
+					remOther[peerName] = cp
+				}
+			}
+			displaced := append([]podReqEntry(nil), podsByNodeReqs[node.Name]...)
+			sort.Slice(displaced, func(i, j int) bool {
+				if (len(displaced[i].other) > 0) != (len(displaced[j].other) > 0) {
+					return len(displaced[i].other) > 0
+				}
+				if displaced[i].cpu != displaced[j].cpu {
+					return displaced[i].cpu > displaced[j].cpu
+				}
+				if displaced[i].mem != displaced[j].mem {
+					return displaced[i].mem > displaced[j].mem
+				}
+				return displaced[i].ref < displaced[j].ref
+			})
+			for _, pr := range displaced {
 				if pr.cpu == 0 && pr.mem == 0 && len(pr.other) == 0 {
 					continue
 				}
-				fitsSomePeer := false
-				for peerName := range readyWorkerSet {
+				placed := false
+				for _, peerName := range readyWorkerNames {
 					if peerName == node.Name {
 						continue
 					}
-					if workerFreeCPU[peerName] < pr.cpu || workerFreeMem[peerName] < pr.mem {
+					if remCPU[peerName] < pr.cpu || remMem[peerName] < pr.mem {
 						continue
 					}
 					otherOK := true
 					for resName, need := range pr.other {
-						if workerFreeOther[peerName][resName] < need {
+						if remOther[peerName][resName] < need {
 							otherOK = false
 							break
 						}
 					}
 					if otherOK {
-						fitsSomePeer = true
+						remCPU[peerName] -= pr.cpu
+						remMem[peerName] -= pr.mem
+						for resName, need := range pr.other {
+							remOther[peerName][resName] -= need
+						}
+						placed = true
 						break
 					}
 				}
-				if !fitsSomePeer {
+				if !placed {
 					unplaceablePodRef = pr.ref
 					break
 				}
@@ -960,8 +1028,8 @@ func assessOperation(in ReadinessAssessmentInput, op ReadinessOperation, appSign
 			in, node, op, nodeSafetyByName[node.Name],
 			totalControlPlanes, readyControlPlanes, readySchedulableWorkers,
 			gpuPeers, archPeers, instanceTypePeers,
-			nodeReqCPU[node.Name], nodeReqMem[node.Name], peerAllocCPU, peerAllocMem, peerFreeCPU, peerFreeMem,
-			invalidResourceNodes[node.Name], reservedNodeSet[node.Name], unplaceablePodRef,
+			nodeDrainReqCPU[node.Name], nodeDrainReqMem[node.Name], peerAllocCPU, peerAllocMem, peerFreeCPU, peerFreeMem,
+			nodeOrPeerInvalid, isReserved(node), unplaceablePodRef,
 			res.ClusterFindings, techClusterFindings,
 		)
 		res.Nodes = append(res.Nodes, nodeRes)
@@ -1356,18 +1424,23 @@ func assessNodeForOperation(
 				HumanInterventionRequired: true,
 				AutoReassessable:          true,
 			})
-		case kv == "" || !strings.HasPrefix(kv, "v") || !kvHasK3s:
+		case kv == "" || !strictK3sVersionPattern.MatchString(kv):
+			code := "K3sVersionContradictsDistribution"
+			expl := fmt.Sprintf("Node %s reports K3s distribution but kubeletVersion %q is missing or not a valid semantic K3s version (expected vMAJOR.MINOR.PATCH+k3sN).", node.Name, kv)
+			if kvHasK3s {
+				code = "MalformedK3sVersionEvidence"
+			}
 			out.Findings = append(out.Findings, ReadinessFinding{
-				ReasonCode:                "K3sVersionContradictsDistribution",
+				ReasonCode:                code,
 				Category:                  "capability",
 				Severity:                  "Critical",
 				Impact:                    string(ReadinessUnknown),
-				Explanation:               fmt.Sprintf("Node %s reports K3s distribution but kubeletVersion %q is missing or not a valid K3s version.", node.Name, kv),
+				Explanation:               expl,
 				AffectedResources:         []string{nodeRef},
 				EvidenceSource:            "node.lifecycle",
 				EvidenceFreshness:         nodeFresh,
 				ObservedAt:                in.InventoryObservedAt,
-				Remediation:               "Verify kubelet version and K3s distribution metadata before planning a K3s upgrade.",
+				Remediation:               "Verify kubelet semantic version and K3s distribution metadata before planning a K3s upgrade.",
 				HumanInterventionRequired: true,
 				AutoReassessable:          true,
 			})
@@ -1714,26 +1787,26 @@ func effectivePodRequests(pod PodObservation) (int64, int64, bool) {
 	return cpu, mem, invalid
 }
 
-// effectivePodResourceRequests computes Kubernetes Pod effective requests across
-// regular containers, conventional init containers, and restartable init containers
-// (native sidecars per KEP-753):
-//   effective[r] = max(sum(regular[r]) + sum(sidecar[r]), max(init[r]) + sum(sidecar[r]))
+// effectivePodResourceRequests computes Kubernetes Pod effective requests using
+// KEP-753 ordered init/sidecar accounting plus Pod spec.overhead:
+//   - Init containers execute in order; restartable init containers (RestartPolicy=="Always"
+//     or legacy Kind=="sidecar"|"restartable-init") remain running once started.
+//   - initPeak[r] = max over init containers i of (runningSidecars[r] + init[i][r])
+//   - steadyState[r] = sum(regular[r]) + sum(allSidecars[r])
+//   - effective[r] = max(steadyState[r], initPeak[r]) + overhead[r]
 // covering CPU, memory, ephemeral-storage, hugepages-*, GPU, and extended resources,
 // failing closed (invalid=true) on any unparseable or negative quantity.
 func effectivePodResourceRequests(pod PodObservation) (int64, int64, map[string]int64, bool) {
 	var regCPU, regMem int64
-	var sidecarCPU, sidecarMem int64
-	var initMaxCPU, initMaxMem int64
-	var regOther, sidecarOther, initMaxOther map[string]int64
+	var runSidecarCPU, runSidecarMem int64
+	var initPeakCPU, initPeakMem int64
+	var regOther, runSidecarOther, initPeakOther map[string]int64
 	invalid := false
-	for _, c := range pod.Containers {
-		isRegular := c.Kind == "container"
-		isInit := c.Kind == "init"
-		isSidecar := c.Kind == "sidecar" || c.Kind == "restartable-init"
-		if !isRegular && !isInit && !isSidecar {
-			continue
-		}
-		for resName, raw := range c.Requests {
+
+	parseContainerReqs := func(reqs map[string]string) (int64, int64, map[string]int64) {
+		var cCPU, cMem int64
+		var cOther map[string]int64
+		for resName, raw := range reqs {
 			if raw == "" {
 				continue
 			}
@@ -1744,65 +1817,109 @@ func effectivePodResourceRequests(pod PodObservation) (int64, int64, map[string]
 			}
 			switch resName {
 			case "cpu":
-				v := q.MilliValue()
-				if isRegular {
-					regCPU += v
-				} else if isSidecar {
-					sidecarCPU += v
-				} else if v > initMaxCPU {
-					initMaxCPU = v
-				}
+				cCPU = q.MilliValue()
 			case "memory":
-				v := q.Value()
-				if isRegular {
-					regMem += v
-				} else if isSidecar {
-					sidecarMem += v
-				} else if v > initMaxMem {
-					initMaxMem = v
-				}
+				cMem = q.Value()
 			default:
-				v := q.Value()
-				if isRegular {
-					if regOther == nil {
-						regOther = map[string]int64{}
-					}
-					regOther[resName] += v
-				} else if isSidecar {
-					if sidecarOther == nil {
-						sidecarOther = map[string]int64{}
-					}
-					sidecarOther[resName] += v
-				} else {
-					if initMaxOther == nil {
-						initMaxOther = map[string]int64{}
-					}
-					if v > initMaxOther[resName] {
-						initMaxOther[resName] = v
-					}
+				if cOther == nil {
+					cOther = map[string]int64{}
+				}
+				cOther[resName] = q.Value()
+			}
+		}
+		return cCPU, cMem, cOther
+	}
+
+	// Pass 1: ordered init containers & native sidecars (KEP-753)
+	for _, c := range pod.Containers {
+		isSidecar := c.Kind == "sidecar" || c.Kind == "restartable-init" || (c.Kind == "init" && strings.EqualFold(c.RestartPolicy, "Always"))
+		isConventionalInit := c.Kind == "init" && !isSidecar
+		if !isSidecar && !isConventionalInit {
+			continue
+		}
+		cCPU, cMem, cOther := parseContainerReqs(c.Requests)
+		if isSidecar {
+			runSidecarCPU += cCPU
+			runSidecarMem += cMem
+			if runSidecarCPU > initPeakCPU {
+				initPeakCPU = runSidecarCPU
+			}
+			if runSidecarMem > initPeakMem {
+				initPeakMem = runSidecarMem
+			}
+			for k, v := range cOther {
+				if runSidecarOther == nil {
+					runSidecarOther = map[string]int64{}
+				}
+				runSidecarOther[k] += v
+				if initPeakOther == nil {
+					initPeakOther = map[string]int64{}
+				}
+				if runSidecarOther[k] > initPeakOther[k] {
+					initPeakOther[k] = runSidecarOther[k]
+				}
+			}
+		} else {
+			if runSidecarCPU+cCPU > initPeakCPU {
+				initPeakCPU = runSidecarCPU + cCPU
+			}
+			if runSidecarMem+cMem > initPeakMem {
+				initPeakMem = runSidecarMem + cMem
+			}
+			for k, v := range cOther {
+				if initPeakOther == nil {
+					initPeakOther = map[string]int64{}
+				}
+				if runSidecarOther[k]+v > initPeakOther[k] {
+					initPeakOther[k] = runSidecarOther[k] + v
 				}
 			}
 		}
 	}
+
+	// Pass 2: regular containers
+	for _, c := range pod.Containers {
+		if c.Kind != "container" {
+			continue
+		}
+		cCPU, cMem, cOther := parseContainerReqs(c.Requests)
+		regCPU += cCPU
+		regMem += cMem
+		for k, v := range cOther {
+			if regOther == nil {
+				regOther = map[string]int64{}
+			}
+			regOther[k] += v
+		}
+	}
+
+	// Pass 3: Pod spec.overhead (RuntimeClass overhead)
+	ovCPU, ovMem, ovOther := parseContainerReqs(pod.Overhead)
+
+	effCPU := max(regCPU+runSidecarCPU, initPeakCPU) + ovCPU
+	effMem := max(regMem+runSidecarMem, initPeakMem) + ovMem
+
 	var other map[string]int64
-	if len(regOther) > 0 || len(sidecarOther) > 0 || len(initMaxOther) > 0 {
+	if len(regOther) > 0 || len(runSidecarOther) > 0 || len(initPeakOther) > 0 || len(ovOther) > 0 {
 		other = map[string]int64{}
 		keys := map[string]bool{}
 		for k := range regOther {
 			keys[k] = true
 		}
-		for k := range sidecarOther {
+		for k := range runSidecarOther {
 			keys[k] = true
 		}
-		for k := range initMaxOther {
+		for k := range initPeakOther {
+			keys[k] = true
+		}
+		for k := range ovOther {
 			keys[k] = true
 		}
 		for k := range keys {
-			sc := sidecarOther[k]
-			other[k] = max(regOther[k]+sc, initMaxOther[k]+sc)
+			other[k] = max(regOther[k]+runSidecarOther[k], initPeakOther[k]) + ovOther[k]
 		}
 	}
-	return max(regCPU+sidecarCPU, initMaxCPU+sidecarCPU), max(regMem+sidecarMem, initMaxMem+sidecarMem), other, invalid
+	return effCPU, effMem, other, invalid
 }
 
 func hasPlacementConstrainedPod(pods []NodePodEvidence) bool {

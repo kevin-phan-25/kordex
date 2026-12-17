@@ -172,15 +172,18 @@ func PlanFleetMaintenance(orgID string, inputs []ReadinessAssessmentInput, req M
 	var workerTargets []PlannedNodeTarget
 	readyWorkersByCluster := map[string]int{}
 	type nodeCapacity struct {
-		reqCPU   int64
-		reqMem   int64
-		freeCPU  int64
-		freeMem  int64
-		hasAlloc bool
+		reqCPU    int64
+		reqMem    int64
+		reqOther  map[string]int64
+		freeCPU   int64
+		freeMem   int64
+		freeOther map[string]int64
+		hasAlloc  bool
 	}
 	clusterNodeCap := map[string]map[string]nodeCapacity{}
 	clusterTotalFreeCPU := map[string]int64{}
 	clusterTotalFreeMem := map[string]int64{}
+	clusterTotalFreeOther := map[string]map[string]int64{}
 	clusterAllocKnown := map[string]bool{}
 
 	for _, in := range sortedInputs {
@@ -195,28 +198,73 @@ func PlanFleetMaintenance(orgID string, inputs []ReadinessAssessmentInput, req M
 			}
 		}
 
+		reservedSet := map[string]bool{}
+		for _, rn := range in.ReservedNodes {
+			if rn != "" {
+				reservedSet[rn] = true
+			}
+		}
+		isReserved := func(n Node) bool {
+			return reservedSet[n.Name] || (n.UID != "" && reservedSet[n.UID])
+		}
+
 		nodeByName := map[string]Node{}
 		clusterNodeCap[in.ClusterID] = map[string]nodeCapacity{}
+		clusterTotalFreeOther[in.ClusterID] = map[string]int64{}
 		for _, n := range in.Nodes {
 			nodeByName[n.Name] = n
-			if !n.ControlPlane && n.Ready && !n.Unschedulable {
+			if !n.ControlPlane && n.Ready && !n.Unschedulable && !isReserved(n) {
 				readyWorkersByCluster[in.ClusterID]++
-				var reqCPU, reqMem int64
+				var drainCPU, drainMem, occCPU, occMem int64
+				var drainOther, occOther map[string]int64
 				for _, p := range podsByNode[n.Name] {
-					c, m, _ := effectivePodRequests(p)
-					reqCPU += c
-					reqMem += m
+					c, m, o, _ := effectivePodResourceRequests(p)
+					occCPU += c
+					occMem += m
+					if len(o) > 0 {
+						if occOther == nil {
+							occOther = map[string]int64{}
+						}
+						for k, v := range o {
+							occOther[k] += v
+						}
+					}
+					if p.OwnerKind != "DaemonSet" {
+						drainCPU += c
+						drainMem += m
+						if len(o) > 0 {
+							if drainOther == nil {
+								drainOther = map[string]int64{}
+							}
+							for k, v := range o {
+								drainOther[k] += v
+							}
+						}
+					}
 				}
-				allocCPU, allocMem, invalidAlloc := parseNodeAllocatable(n)
-				hasAlloc := !invalidAlloc && (allocCPU > 0 || allocMem > 0)
-				freeCPU := max(int64(0), allocCPU-reqCPU)
-				freeMem := max(int64(0), allocMem-reqMem)
+				allocCPU, allocMem, allocOther, invalidAlloc := parseNodeAllocatableAll(n)
+				hasAlloc := !invalidAlloc && (allocCPU > 0 || allocMem > 0 || len(allocOther) > 0)
+				freeCPU := max(int64(0), allocCPU-occCPU)
+				freeMem := max(int64(0), allocMem-occMem)
+				var freeOther map[string]int64
+				if len(allocOther) > 0 {
+					freeOther = map[string]int64{}
+					for k, a := range allocOther {
+						f := max(int64(0), a-occOther[k])
+						freeOther[k] = f
+						if hasAlloc {
+							clusterTotalFreeOther[in.ClusterID][k] += f
+						}
+					}
+				}
 				clusterNodeCap[in.ClusterID][n.Name] = nodeCapacity{
-					reqCPU:   reqCPU,
-					reqMem:   reqMem,
-					freeCPU:  freeCPU,
-					freeMem:  freeMem,
-					hasAlloc: hasAlloc,
+					reqCPU:    drainCPU,
+					reqMem:    drainMem,
+					reqOther:  drainOther,
+					freeCPU:   freeCPU,
+					freeMem:   freeMem,
+					freeOther: freeOther,
+					hasAlloc:  hasAlloc,
 				}
 				if hasAlloc {
 					clusterAllocKnown[in.ClusterID] = true
@@ -355,6 +403,8 @@ func PlanFleetMaintenance(orgID string, inputs []ReadinessAssessmentInput, req M
 		clusterWaveDrainMem := map[string]int64{}
 		clusterWaveLostFreeCPU := map[string]int64{}
 		clusterWaveLostFreeMem := map[string]int64{}
+		clusterWaveDrainOther := map[string]map[string]int64{}
+		clusterWaveLostFreeOther := map[string]map[string]int64{}
 
 		for _, t := range remaining {
 			// Cumulative disruption cap: never exceed MaxConcurrentPerCluster OR leave <1 spare worker
@@ -375,7 +425,8 @@ func PlanFleetMaintenance(orgID string, inputs []ReadinessAssessmentInput, req M
 				continue
 			}
 			// Cumulative capacity guard: multiple individually eligible nodes must not
-			// collectively exceed the remaining peer free CPU or memory in the same wave.
+			// collectively exceed the remaining peer free CPU, memory, or extended/GPU/storage
+			// resources in the same wave.
 			nc := clusterNodeCap[t.ClusterID][t.NodeName]
 			if clusterWaveCount[t.ClusterID] > 0 && clusterAllocKnown[t.ClusterID] {
 				combinedDrainCPU := clusterWaveDrainCPU[t.ClusterID] + nc.reqCPU
@@ -383,6 +434,26 @@ func PlanFleetMaintenance(orgID string, inputs []ReadinessAssessmentInput, req M
 				remFreeCPU := clusterTotalFreeCPU[t.ClusterID] - clusterWaveLostFreeCPU[t.ClusterID] - nc.freeCPU
 				remFreeMem := clusterTotalFreeMem[t.ClusterID] - clusterWaveLostFreeMem[t.ClusterID] - nc.freeMem
 				if combinedDrainCPU > remFreeCPU || combinedDrainMem > remFreeMem {
+					nextRemaining = append(nextRemaining, t)
+					continue
+				}
+				otherKeys := map[string]bool{}
+				for k := range clusterWaveDrainOther[t.ClusterID] {
+					otherKeys[k] = true
+				}
+				for k := range nc.reqOther {
+					otherKeys[k] = true
+				}
+				otherExceeded := false
+				for k := range otherKeys {
+					combinedOther := clusterWaveDrainOther[t.ClusterID][k] + nc.reqOther[k]
+					remFreeOther := clusterTotalFreeOther[t.ClusterID][k] - clusterWaveLostFreeOther[t.ClusterID][k] - nc.freeOther[k]
+					if combinedOther > remFreeOther {
+						otherExceeded = true
+						break
+					}
+				}
+				if otherExceeded {
 					nextRemaining = append(nextRemaining, t)
 					continue
 				}
@@ -394,6 +465,22 @@ func PlanFleetMaintenance(orgID string, inputs []ReadinessAssessmentInput, req M
 			clusterWaveDrainMem[t.ClusterID] += nc.reqMem
 			clusterWaveLostFreeCPU[t.ClusterID] += nc.freeCPU
 			clusterWaveLostFreeMem[t.ClusterID] += nc.freeMem
+			if len(nc.reqOther) > 0 {
+				if clusterWaveDrainOther[t.ClusterID] == nil {
+					clusterWaveDrainOther[t.ClusterID] = map[string]int64{}
+				}
+				for k, v := range nc.reqOther {
+					clusterWaveDrainOther[t.ClusterID][k] += v
+				}
+			}
+			if len(nc.freeOther) > 0 {
+				if clusterWaveLostFreeOther[t.ClusterID] == nil {
+					clusterWaveLostFreeOther[t.ClusterID] = map[string]int64{}
+				}
+				for k, v := range nc.freeOther {
+					clusterWaveLostFreeOther[t.ClusterID][k] += v
+				}
+			}
 		}
 
 		// Guarantee forward progress if all remaining nodes share one zone
