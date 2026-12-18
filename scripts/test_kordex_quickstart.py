@@ -448,6 +448,33 @@ class TestKordexQuickstart(unittest.TestCase):
             with self.assertRaises(ValueError):
                 qs.bind_running_images_to_manifest(runtime, art_manifest, runtime_image_identities=rt_ids, artifact_dir=base, public_key_path=pub)
 
+    def test_collect_live_runtime_identities_kind_import_fallback_verifies_repo_digest(self) -> None:
+        import_id = "docker.io/library/import-2026-12-18@sha256:" + "a" * 64
+        img = "localhost/kordex-control-plane:dev-058cbe72"
+        crictl_ok = json.dumps({
+            "status": {"id": "sha256:" + "b" * 64, "repoDigests": [import_id]},
+            "info": {"imageSpec": {"rootfs": {"diff_ids": ["sha256:" + "1" * 64]}, "config": {"Labels": {"org.opencontainers.image.revision": "058cbe72"}}}},
+        })
+
+        def fake_runner(cmd: list[str]) -> str:
+            if cmd[-1] == import_id:
+                raise RuntimeError("no such image")
+            return crictl_ok
+
+        res = qs.collect_live_runtime_identities("kind-eval-hub", [{"image": img, "imageID": import_id}], runner_fn=fake_runner)
+        self.assertEqual(res[import_id]["imageConfigDigest"], "sha256:" + "b" * 64)
+
+        crictl_mismatch = json.dumps({
+            "status": {"id": "sha256:" + "b" * 64, "repoDigests": ["docker.io/library/import-2026-12-18@sha256:" + "f" * 64]},
+            "info": {"imageSpec": {"rootfs": {"diff_ids": ["sha256:" + "1" * 64]}, "config": {"Labels": {}}}},
+        })
+        with self.assertRaises(RuntimeError):
+            qs.collect_live_runtime_identities(
+                "kind-eval-hub",
+                [{"image": img, "imageID": import_id}],
+                runner_fn=lambda cmd: (_ for _ in ()).throw(RuntimeError("no such image")) if cmd[-1] == import_id else crictl_mismatch,
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

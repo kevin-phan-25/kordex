@@ -767,8 +767,19 @@ def collect_live_runtime_identities(
         if "kordex" not in img.lower() or not iid or iid in seen:
             continue
         seen.add(iid)
-        raw = runner_fn([runtime_bin, "exec", node_container, "crictl", "inspecti", "--output", "json", iid])
-        collected[iid] = parse_crictl_inspecti_output(raw)
+        # Kind containerd records pod imageID as docker.io/library/import-YYYY-MM-DD@sha256:...,
+        # which crictl inspecti resolves via the image ref while exposing iid in status.repoDigests.
+        try:
+            raw = runner_fn([runtime_bin, "exec", node_container, "crictl", "inspecti", "--output", "json", iid])
+            parsed = parse_crictl_inspecti_output(raw)
+        except RuntimeError:
+            raw = runner_fn([runtime_bin, "exec", node_container, "crictl", "inspecti", "--output", "json", img])
+            parsed = parse_crictl_inspecti_output(raw)
+            repo_digests = parsed.get("repoDigests", [])
+            norm_iid = iid.removeprefix("docker-pullable://")
+            if norm_iid not in repo_digests and iid not in repo_digests:
+                raise RuntimeError(f"Runtime image {img} repoDigests do not contain running Pod imageID {iid}")
+        collected[iid] = parsed
     return collected
 
 
