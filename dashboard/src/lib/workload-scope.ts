@@ -1,4 +1,4 @@
-import type { FleetWorkloadPod, FleetWorkloadSummary } from './types'
+import type { FleetPodObservation, FleetWorkloadSummary } from './types'
 
 export type WorkloadIssueScope = 'Active' | 'All' | 'Historical'
 
@@ -11,13 +11,13 @@ export interface WorkloadScopePresentation {
   matchingBadgeLabel: string
 }
 
-export function isFreshActivePodObservation(pod: Pick<FleetWorkloadPod, 'connected' | 'fresh' | 'complete' | 'state'>): boolean {
+export function isFreshActivePodObservation(pod: Pick<FleetPodObservation, 'connected' | 'fresh' | 'complete' | 'state'>): boolean {
   return Boolean(pod.connected && pod.fresh && pod.complete && pod.state === 'Observed')
 }
 
 export function summarizeWorkloadScope(input: {
   summary?: FleetWorkloadSummary
-  rows: ReadonlyArray<Pick<FleetWorkloadPod, 'connected' | 'fresh' | 'complete' | 'state'>>
+  rows: ReadonlyArray<Pick<FleetPodObservation, 'connected' | 'fresh' | 'complete' | 'state'>>
   issueState: WorkloadIssueScope
   total: number
 }): WorkloadScopePresentation {
