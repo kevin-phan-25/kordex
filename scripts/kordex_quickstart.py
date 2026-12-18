@@ -28,6 +28,7 @@ import ssl
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -568,6 +569,209 @@ def collect_pod_image_ids(kc: List[str], namespace: str, runner_fn: Any = _run) 
     return out
 
 
+def _sha256_file(path: Path) -> str:
+    """Compute SHA-256 of a regular non-symlink file in bounded chunks."""
+    if path.is_symlink() or not path.is_file():
+        raise PermissionError(f"Refusing non-regular or symlinked artifact file: {path}")
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_cosign_bundle_signature(target_path: Path, bundle_path: Path, public_key_path: Path) -> Dict[str, Any]:
+    """Independently verify a Sigstore v0.3 Cosign blob bundle against a public key using openssl."""
+    for p in (target_path, bundle_path, public_key_path):
+        if p.is_symlink() or not p.is_file():
+            raise PermissionError(f"Refusing non-regular or symlinked signature verification input: {p}")
+    bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+    media_type = str(bundle.get("mediaType", ""))
+    if media_type != "application/vnd.dev.sigstore.bundle.v0.3+json":
+        raise ValueError(f"Unsupported Cosign bundle mediaType: {media_type}")
+    msg_sig = bundle.get("messageSignature", {})
+    if not isinstance(msg_sig, dict):
+        raise ValueError("Cosign bundle missing messageSignature")
+    expected_digest = base64.b64decode(str(msg_sig.get("messageDigest", {}).get("digest", "")))
+    actual_digest_hex = _sha256_file(target_path)
+    if bytes.fromhex(actual_digest_hex) != expected_digest:
+        raise ValueError("Target file SHA-256 does not match Cosign bundle messageDigest")
+    sig_bytes = base64.b64decode(str(msg_sig.get("signature", "")))
+    if not sig_bytes:
+        raise ValueError("Cosign bundle signature is empty")
+    with tempfile.NamedTemporaryFile(prefix="kordex-sig-", suffix=".bin", delete=True) as sf:
+        sf.write(sig_bytes)
+        sf.flush()
+        proc = subprocess.run(
+            ["openssl", "dgst", "-sha256", "-verify", str(public_key_path), "-signature", sf.name, str(target_path)],
+            capture_output=True, text=True, timeout=30,
+        )
+    if proc.returncode != 0 or "verified ok" not in (proc.stdout or "").lower():
+        raise ValueError(f"Cryptographic signature verification failed for {target_path.name}")
+    return {
+        "verified": True,
+        "targetSha256": actual_digest_hex,
+        "bundleSha256": _sha256_file(bundle_path),
+        "publicKeySha256": _sha256_file(public_key_path),
+        "mediaType": media_type,
+    }
+
+
+def verify_oci_archive_contents(oci_archive_path: Path) -> Dict[str, Any]:
+    """Independently hash and verify an OCI archive tar (index.json -> manifest -> config -> layer blobs)."""
+    archive_sha256 = _sha256_file(oci_archive_path)
+    with tarfile.open(oci_archive_path, mode="r:*") as tf:
+        members: Dict[str, tarfile.TarInfo] = {}
+        for m in tf.getmembers():
+            norm = m.name.lstrip("./")
+            if ".." in Path(norm).parts or m.issym() or m.islnk():
+                raise ValueError(f"Unsafe member in OCI archive {oci_archive_path.name}: {m.name}")
+            if m.isfile():
+                members[norm] = m
+
+        def _read_member(name: str) -> bytes:
+            info = members.get(name)
+            if info is None:
+                raise ValueError(f"Missing required OCI archive member: {name}")
+            fh = tf.extractfile(info)
+            if fh is None:
+                raise ValueError(f"Unable to read OCI archive member: {name}")
+            return fh.read()
+
+        index = json.loads(_read_member("index.json").decode("utf-8"))
+        manifests = index.get("manifests", [])
+        if not manifests:
+            raise ValueError(f"OCI archive {oci_archive_path.name} index.json has no manifests")
+        manifest_digest = _normalize_sha256_digest(str(manifests[0].get("digest", "")))
+        if not manifest_digest.startswith("sha256:"):
+            raise ValueError(f"Invalid manifest digest in OCI archive: {manifest_digest}")
+        manifest_hex = manifest_digest.split(":", 1)[1]
+        manifest_bytes = _read_member(f"blobs/sha256/{manifest_hex}")
+        if hashlib.sha256(manifest_bytes).hexdigest() != manifest_hex:
+            raise ValueError(f"OCI manifest blob hash mismatch in {oci_archive_path.name}")
+        manifest_obj = json.loads(manifest_bytes.decode("utf-8"))
+
+        config_digest = _normalize_sha256_digest(str(manifest_obj.get("config", {}).get("digest", "")))
+        if not config_digest.startswith("sha256:"):
+            raise ValueError(f"Invalid config digest in OCI archive: {config_digest}")
+        config_hex = config_digest.split(":", 1)[1]
+        config_bytes = _read_member(f"blobs/sha256/{config_hex}")
+        if hashlib.sha256(config_bytes).hexdigest() != config_hex:
+            raise ValueError(f"OCI config blob hash mismatch in {oci_archive_path.name}")
+        config_obj = json.loads(config_bytes.decode("utf-8"))
+
+        layers = manifest_obj.get("layers", [])
+        if not layers:
+            raise ValueError(f"OCI manifest in {oci_archive_path.name} has no layers")
+        for layer in layers:
+            ldig = _normalize_sha256_digest(str(layer.get("digest", "")))
+            if not ldig.startswith("sha256:"):
+                raise ValueError(f"Invalid layer digest in OCI archive: {ldig}")
+            lhex = ldig.split(":", 1)[1]
+            info = members.get(f"blobs/sha256/{lhex}")
+            if info is None:
+                raise ValueError(f"Missing OCI layer blob blobs/sha256/{lhex}")
+            fh = tf.extractfile(info)
+            if fh is None:
+                raise ValueError(f"Unable to read OCI layer blob blobs/sha256/{lhex}")
+            lh = hashlib.sha256()
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                lh.update(chunk)
+            if lh.hexdigest() != lhex:
+                raise ValueError(f"OCI layer blob hash mismatch for {ldig}")
+
+        diff_ids = [str(d).strip().lower() for d in config_obj.get("rootfs", {}).get("diff_ids", []) if str(d).strip()]
+        labels = config_obj.get("config", {}).get("Labels") or {}
+        source_revision = str(labels.get("org.opencontainers.image.revision", "")).strip()
+        return {
+            "archivePath": str(oci_archive_path),
+            "archiveSha256": archive_sha256,
+            "ociManifestDigest": manifest_digest,
+            "imageConfigDigest": config_digest,
+            "layerDiffIDs": diff_ids,
+            "layerCount": len(layers),
+            "sourceRevision": source_revision,
+        }
+
+
+def verify_signed_oci_artifact_bundle(
+    artifact_dir: Path,
+    *,
+    public_key_path: Path,
+    component_tags: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Verify SHA256SUMS Cosign bundle signature, archive hashes, and OCI archive blob contents."""
+    sums_path = artifact_dir / "SHA256SUMS"
+    bundle_path = artifact_dir / "SHA256SUMS.cosign.bundle.json"
+    sig_info = verify_cosign_bundle_signature(sums_path, bundle_path, public_key_path)
+
+    expected_sums: Dict[str, str] = {}
+    for line in sums_path.read_text(encoding="utf-8").splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2:
+            expected_sums[parts[1].lstrip("*")] = parts[0].lower()
+
+    comp_map = component_tags or {
+        "control-plane": "kordex-control-plane.oci",
+        "agent": "kordex-agent.oci",
+        "dashboard": "kordex-dashboard.oci",
+        "operator": "kordex-operator.oci",
+    }
+    verified_archives: Dict[str, Dict[str, Any]] = {}
+    for comp, filename in comp_map.items():
+        archive_path = artifact_dir / filename
+        if not archive_path.exists():
+            continue
+        if filename not in expected_sums:
+            raise ValueError(f"OCI archive {filename} is not listed in signed SHA256SUMS")
+        verified = verify_oci_archive_contents(archive_path)
+        if verified["archiveSha256"].lower() != expected_sums[filename]:
+            raise ValueError(f"SHA256SUMS mismatch for {filename}")
+        verified["component"] = comp
+        verified_archives[comp] = verified
+
+    if not verified_archives:
+        raise ValueError(f"No signed OCI archives were found in {artifact_dir}")
+    return {
+        "signatureVerified": True,
+        "signature": sig_info,
+        "verifiedArchives": verified_archives,
+    }
+
+
+def collect_live_runtime_identities(
+    kube_context: str,
+    image_ids: Sequence[Dict[str, str]],
+    *,
+    runner_fn: Any = _run,
+) -> Dict[str, Dict[str, Any]]:
+    """Collect actual crictl inspecti OCI config/layer identities from a live Kind node runtime."""
+    if not kube_context.startswith("kind-"):
+        return {}
+    cluster = kube_context[len("kind-"):]
+    if not re.fullmatch(r"[a-z0-9-]+", cluster):
+        raise ValueError(f"Refusing unsafe Kind cluster name: {cluster}")
+    node_container = f"{cluster}-control-plane"
+    runtime_bin = "podman" if shutil.which("podman") else "docker"
+    collected: Dict[str, Dict[str, Any]] = {}
+    seen: set[str] = set()
+    for item in image_ids:
+        img = item.get("image", "")
+        iid = item.get("imageID", "")
+        if "kordex" not in img.lower() or not iid or iid in seen:
+            continue
+        seen.add(iid)
+        raw = runner_fn([runtime_bin, "exec", node_container, "crictl", "inspecti", "--output", "json", iid])
+        collected[iid] = parse_crictl_inspecti_output(raw)
+    return collected
+
+
 def parse_crictl_inspecti_output(raw: str) -> Dict[str, Any]:
     """Extract verified OCI config digest, rootfs layer diffIDs, and source revision from crictl inspecti JSON."""
     payload = json.loads(raw)
@@ -615,19 +819,35 @@ def bind_running_images_to_manifest(
     manifest_path: Optional[Path],
     *,
     runtime_image_identities: Optional[Dict[str, Dict[str, Any]]] = None,
+    artifact_dir: Optional[Path] = None,
+    public_key_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Compare live Kubernetes image IDs with a protected local OCI artifact manifest.
 
     Supports:
-    1. Direct OCI manifest/config digest match on pod.status.containerStatuses[].imageID.
-    2. Verified runtime identity relationship (e.g., Kind containerd import digest mapped
-       via crictl inspecti to exact OCI imageConfigDigest, ordered layerDiffIDs, and
+    1. Independent cryptographic signature + SHA256SUMS + OCI archive blob verification
+       when artifact_dir and public_key_path are supplied (never trusts self-asserted JSON booleans).
+    2. Direct OCI manifest/config digest match on pod.status.containerStatuses[].imageID.
+    3. Verified runtime identity relationship (e.g., Kind containerd import digest mapped
+       via live crictl inspecti to exact OCI imageConfigDigest, ordered layerDiffIDs, and
        org.opencontainers.image.revision). Mismatches are never suppressed.
     """
     if manifest_path is None:
-        return {"matched": False, "reason": "No artifact manifest was supplied", "matches": []}
+        return {"matched": False, "signatureVerified": False, "ociArchiveContentsVerified": False, "reason": "No artifact manifest was supplied", "matches": []}
     raw = read_owner_private_file(manifest_path, maximum_bytes=2 * 1024 * 1024)
     manifest = json.loads(raw.decode("utf-8"))
+
+    verified_bundle: Optional[Dict[str, Any]] = None
+    signature_verified = False
+    oci_contents_verified = False
+    archive_mismatches: List[Dict[str, str]] = []
+    if artifact_dir is not None or public_key_path is not None:
+        if artifact_dir is None or public_key_path is None:
+            raise ValueError("Both --artifact-dir and --artifact-pubkey are required for independent archive/signature verification")
+        verified_bundle = verify_signed_oci_artifact_bundle(artifact_dir, public_key_path=public_key_path)
+        signature_verified = bool(verified_bundle.get("signatureVerified", False))
+        oci_contents_verified = True
+
     by_tag = {entry.get("tag", ""): entry for entry in manifest.get("artifacts", []) if entry.get("tag")}
     digest_pattern = re.compile(r"sha256:[0-9a-f]{64}")
     matches: List[Dict[str, Any]] = []
@@ -642,17 +862,45 @@ def bind_running_images_to_manifest(
             if "kordex" in image.lower():
                 unmatched_kordex.append(image)
             continue
+        comp = str(entry.get("component", "")).strip()
         expected_manifest = _normalize_sha256_digest(str(entry.get("ociManifestDigest", "")))
         expected_config = _normalize_sha256_digest(str(entry.get("imageConfigDigest", "")))
-        expected_direct = {d for d in (expected_manifest, expected_config) if d}
+        exp_diffs = [str(d).strip().lower() for d in entry.get("layerDiffIDs", []) if str(d).strip()]
+        exp_rev = str(entry.get("sourceRevision", "")).strip()
+
+        # If signed OCI archive bundle was independently verified, override/cross-check against actual hashed OCI blobs!
+        if verified_bundle is not None:
+            arch = verified_bundle["verifiedArchives"].get(comp)
+            if arch is None:
+                archive_mismatches.append({"component": comp, "image": image, "reason": f"signed OCI archive for component '{comp}' not found"})
+                continue
+            # Config digest, layer diffIDs, and sourceRevision MUST match the independently hashed OCI archive!
+            if expected_config and arch["imageConfigDigest"] != expected_config:
+                archive_mismatches.append({"component": comp, "image": image, "reason": "manifest imageConfigDigest does not match independently hashed OCI archive config"})
+                continue
+            if exp_diffs and arch["layerDiffIDs"] != exp_diffs:
+                archive_mismatches.append({"component": comp, "image": image, "reason": "manifest layerDiffIDs do not match independently hashed OCI archive config"})
+                continue
+            if exp_rev and arch["sourceRevision"] != exp_rev:
+                archive_mismatches.append({"component": comp, "image": image, "reason": "manifest sourceRevision does not match independently hashed OCI archive config"})
+                continue
+            # Use the independently hashed archive values as ground truth
+            expected_config = arch["imageConfigDigest"]
+            exp_diffs = arch["layerDiffIDs"]
+            exp_rev = arch["sourceRevision"]
+            expected_direct = {d for d in (expected_manifest, arch["ociManifestDigest"], expected_config) if d}
+        else:
+            expected_direct = {d for d in (expected_manifest, expected_config) if d}
+
         actual = set(digest_pattern.findall(image_id.lower()))
         if image_id and actual.intersection(expected_direct):
             matches.append({
                 "image": image,
                 "imageID": image_id,
                 "bindingMode": "direct-oci-digest",
-                "component": entry.get("component", ""),
+                "component": comp,
                 "sourceCommit": manifest.get("sourceCommit", ""),
+                "ociArchiveVerified": verified_bundle is not None,
             })
             continue
         # Check verified runtime identity relationship (e.g., containerd crictl inspecti for imported archive)
@@ -660,9 +908,7 @@ def bind_running_images_to_manifest(
         if isinstance(rt_record, dict) and expected_config:
             rt_cfg = _normalize_sha256_digest(str(rt_record.get("imageConfigDigest", "")))
             rt_diffs = [str(d).strip().lower() for d in rt_record.get("layerDiffIDs", []) if str(d).strip()]
-            exp_diffs = [str(d).strip().lower() for d in entry.get("layerDiffIDs", []) if str(d).strip()]
             rt_rev = str(rt_record.get("sourceRevision", "")).strip()
-            exp_rev = str(entry.get("sourceRevision", "")).strip()
             cfg_ok = bool(rt_cfg) and rt_cfg == expected_config
             diffs_ok = (not exp_diffs) or (rt_diffs == exp_diffs)
             rev_ok = (not exp_rev) or (rt_rev == exp_rev)
@@ -674,8 +920,9 @@ def bind_running_images_to_manifest(
                     "verifiedConfigDigest": rt_cfg,
                     "layerCount": len(rt_diffs),
                     "sourceRevision": rt_rev,
-                    "component": entry.get("component", ""),
+                    "component": comp,
                     "sourceCommit": manifest.get("sourceCommit", ""),
+                    "ociArchiveVerified": verified_bundle is not None,
                 })
                 continue
             reasons = []
@@ -689,13 +936,16 @@ def bind_running_images_to_manifest(
             continue
         digest_mismatches.append({"image": image, "imageID": image_id, "reason": "imageID digest does not match manifest and no verified runtime identity record matched"})
     return {
-        "matched": bool(matches) and not unmatched_kordex and not digest_mismatches,
+        "matched": bool(matches) and not unmatched_kordex and not digest_mismatches and not archive_mismatches,
         "manifestSha256": hashlib.sha256(raw).hexdigest(),
         "sourceCommit": manifest.get("sourceCommit", ""),
-        "manifestSigned": bool(manifest.get("qualification", {}).get("signed", False)),
+        "manifestDeclaredSigned": bool(manifest.get("qualification", {}).get("signed", False)),
+        "signatureVerified": signature_verified,
+        "ociArchiveContentsVerified": oci_contents_verified and not archive_mismatches,
         "matches": matches,
         "unmatchedKordexImages": sorted(set(unmatched_kordex)),
         "digestMismatches": digest_mismatches,
+        "archiveMismatches": archive_mismatches,
     }
 
 
@@ -1189,8 +1439,17 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
 
     pod_images = collect_pod_image_ids(kc, ns)
     artifact_manifest = getattr(args, "artifact_manifest", None)
+    artifact_dir = getattr(args, "artifact_dir", None)
+    artifact_pubkey = getattr(args, "artifact_pubkey", None)
     runtime_ids = _load_runtime_image_identities(getattr(args, "runtime_identities_file", None))
-    artifact_binding = bind_running_images_to_manifest(pod_images, artifact_manifest, runtime_image_identities=runtime_ids)
+    if runtime_ids is None and artifact_manifest is not None and args.kube_context.startswith("kind-"):
+        runtime_ids = collect_live_runtime_identities(args.kube_context, pod_images)
+    artifact_binding = bind_running_images_to_manifest(
+        pod_images, artifact_manifest,
+        runtime_image_identities=runtime_ids,
+        artifact_dir=artifact_dir,
+        public_key_path=artifact_pubkey,
+    )
     meta = {
         "namespace": ns, "releaseName": rel, "hubIp": hub_ip, "hubClusterUid": target_cluster_uid,
         "hubKubeconfig": str(args.kubeconfig) if args.kubeconfig else "", "hubContext": args.kube_context,
@@ -1198,6 +1457,8 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
         "caCert": str(pki["ca_crt"]), "orgId": org_id, "siteId": site_id, "fleetId": fleet_id,
         "healthz": hz, "readyz": rz, "runningPodImageIDs": pod_images,
         "artifactManifest": str(artifact_manifest) if artifact_manifest else "",
+        "artifactDir": str(artifact_dir) if artifact_dir else "",
+        "artifactPubkey": str(artifact_pubkey) if artifact_pubkey else "",
         "runtimeArtifactBinding": artifact_binding,
         "postgresPersistentVolumeClaim": "kordex-postgres-data",
         "auditedBootstrapJob": bootstrap_job_name if not existing_org_items else prior_meta.get("auditedBootstrapJob", ""),
@@ -1322,8 +1583,17 @@ def execute_connect(args: argparse.Namespace) -> Dict[str, Any]:
         raise RuntimeError(f"Cluster {cname} ({cluster_id}) did not report fresh inventory within 90s")
     agent_images = collect_pod_image_ids(spoke_kc, "kordex-system")
     artifact_manifest = getattr(args, "artifact_manifest", None) or (Path(meta["artifactManifest"]) if meta.get("artifactManifest") else None)
+    artifact_dir = getattr(args, "artifact_dir", None) or (Path(meta["artifactDir"]) if meta.get("artifactDir") else None)
+    artifact_pubkey = getattr(args, "artifact_pubkey", None) or (Path(meta["artifactPubkey"]) if meta.get("artifactPubkey") else None)
     runtime_ids = _load_runtime_image_identities(getattr(args, "runtime_identities_file", None))
-    artifact_binding = bind_running_images_to_manifest(agent_images, artifact_manifest, runtime_image_identities=runtime_ids)
+    if runtime_ids is None and artifact_manifest is not None and args.spoke_context.startswith("kind-"):
+        runtime_ids = collect_live_runtime_identities(args.spoke_context, agent_images)
+    artifact_binding = bind_running_images_to_manifest(
+        agent_images, artifact_manifest,
+        runtime_image_identities=runtime_ids,
+        artifact_dir=artifact_dir,
+        public_key_path=artifact_pubkey,
+    )
     return {
         "clusterName": cname, "clusterId": cluster_id, "spokeClusterUid": spoke_uid,
         "profile": args.profile, "connected": True, "nodesReported": nodes_count,
@@ -1357,8 +1627,18 @@ def execute_status(args: argparse.Namespace) -> Dict[str, Any]:
         pf_edge.wait(timeout=5)
     pod_images = collect_pod_image_ids(hub_kc, ns)
     artifact_manifest = getattr(args, "artifact_manifest", None) or (Path(meta["artifactManifest"]) if meta.get("artifactManifest") else None)
+    artifact_dir = getattr(args, "artifact_dir", None) or (Path(meta["artifactDir"]) if meta.get("artifactDir") else None)
+    artifact_pubkey = getattr(args, "artifact_pubkey", None) or (Path(meta["artifactPubkey"]) if meta.get("artifactPubkey") else None)
     runtime_ids = _load_runtime_image_identities(getattr(args, "runtime_identities_file", None))
-    artifact_binding = bind_running_images_to_manifest(pod_images, artifact_manifest, runtime_image_identities=runtime_ids)
+    hub_ctx = str(meta.get("hubContext", ""))
+    if runtime_ids is None and artifact_manifest is not None and hub_ctx.startswith("kind-"):
+        runtime_ids = collect_live_runtime_identities(hub_ctx, pod_images)
+    artifact_binding = bind_running_images_to_manifest(
+        pod_images, artifact_manifest,
+        runtime_image_identities=runtime_ids,
+        artifact_dir=artifact_dir,
+        public_key_path=artifact_pubkey,
+    )
     return {"dashboardUrl": meta["dashboardUrl"], "apiUrl": meta["apiUrl"], "healthz": hz, "readyz": rz, "clusters": clusters, "runningPodImageIDs": pod_images, "runtimeArtifactBinding": artifact_binding}
 
 
@@ -1428,6 +1708,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_up.add_argument("--dash-image-tag", default="develop-0333a96282fd")
     p_up.add_argument("--state-dir", type=Path, default=Path.home() / ".local/state/kordex/quickstart")
     p_up.add_argument("--artifact-manifest", type=Path, default=None, help="Protected OCI artifact manifest for digest-binding live Pod image IDs")
+    p_up.add_argument("--artifact-dir", type=Path, default=None, help="Directory containing signed SHA256SUMS, SHA256SUMS.cosign.bundle.json, and .oci archives")
+    p_up.add_argument("--artifact-pubkey", type=Path, default=None, help="Public key PEM for independent Cosign bundle signature verification")
     p_up.add_argument("--runtime-identities-file", type=Path, default=None, help="Optional protected JSON mapping imported Pod imageIDs to crictl inspecti OCI config/layer identities")
     p_up.add_argument("--dry-run", action="store_true")
 
@@ -1443,12 +1725,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_conn.add_argument("--agent-image-tag", default="dev-058cbe72")
     p_conn.add_argument("--state-dir", type=Path, default=Path.home() / ".local/state/kordex/quickstart")
     p_conn.add_argument("--artifact-manifest", type=Path, default=None, help="Protected OCI artifact manifest for digest-binding live Agent image IDs")
+    p_conn.add_argument("--artifact-dir", type=Path, default=None, help="Directory containing signed SHA256SUMS, SHA256SUMS.cosign.bundle.json, and .oci archives")
+    p_conn.add_argument("--artifact-pubkey", type=Path, default=None, help="Public key PEM for independent Cosign bundle signature verification")
     p_conn.add_argument("--runtime-identities-file", type=Path, default=None, help="Optional protected JSON mapping imported Agent imageIDs to crictl inspecti OCI config/layer identities")
     p_conn.add_argument("--dry-run", action="store_true")
 
     p_st = sub.add_parser("status", help="Check Quickstart Hub and enrolled clusters status")
     p_st.add_argument("--state-dir", type=Path, default=Path.home() / ".local/state/kordex/quickstart")
     p_st.add_argument("--artifact-manifest", type=Path, default=None, help="Protected OCI artifact manifest to verify live Pod image IDs")
+    p_st.add_argument("--artifact-dir", type=Path, default=None, help="Directory containing signed SHA256SUMS, SHA256SUMS.cosign.bundle.json, and .oci archives")
+    p_st.add_argument("--artifact-pubkey", type=Path, default=None, help="Public key PEM for independent Cosign bundle signature verification")
     p_st.add_argument("--runtime-identities-file", type=Path, default=None, help="Optional protected JSON mapping imported Pod imageIDs to crictl inspecti OCI config/layer identities")
 
     p_down = sub.add_parser("down", help="Safely uninstall KORDEX Quickstart (preserves CRDs)")
