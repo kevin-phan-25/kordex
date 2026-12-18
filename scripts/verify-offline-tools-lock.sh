@@ -59,6 +59,10 @@ while IFS=$'\t' read -r name version architecture binary_digest artifact_digest 
       [[ "$artifact_url" == "https://dl.k8s.io/release/${version}/bin/linux/${arch}/kubectl" ]] || { echo "kubectl artifact URL does not match the official pinned release path" >&2; exit 1; }
       [[ "$verification" == cosign-keyless && "$signer" == 'krel-staging@k8s-releng-prod.iam.gserviceaccount.com|https://accounts.google.com' ]] || { echo "kubectl provenance must name the Kubernetes Release Engineering signing identity and issuer" >&2; exit 1; }
       ;;
+    cosign)
+      [[ "$artifact_url" == "https://github.com/sigstore/cosign/releases/download/${version}/cosign-${architecture}" ]] || { echo "Cosign artifact URL does not match the official pinned release path" >&2; exit 1; }
+      [[ "$verification" == cosign-kms && "$signer" == 'f4cea466e5e887a45da5031757fa1d32655d83420639dc1758749b744179f126' ]] || { echo "Cosign provenance must name the independently pinned upstream KMS release key" >&2; exit 1; }
+      ;;
     skopeo)
       python3 "$SCRIPT_DIR/m3_skopeo_tool.py" verify-lock-row \
         "$version" "$architecture" "$binary_digest" "$artifact_digest" \
@@ -73,14 +77,14 @@ while IFS=$'\t' read -r name version architecture binary_digest artifact_digest 
   seen[$key]=1
   count=$((count + 1))
 done < "$LOCK"
-[[ "$count" -eq 4 || "$count" -eq 6 ]] || { echo "tool provenance lock must contain four Helm/kubectl rows and, when included, two pinned Skopeo rows" >&2; exit 1; }
+[[ "$count" -eq 6 || "$count" -eq 8 ]] || { echo "tool provenance lock must contain Helm, kubectl, and Cosign for both architectures, plus optional pinned Skopeo rows" >&2; exit 1; }
 for architecture in linux-amd64 linux-arm64; do
-  for name in helm kubectl; do
+  for name in helm kubectl cosign; do
     [[ -n "${seen[$name/$architecture]:-}" ]] || { echo "tool provenance lock is missing $name/$architecture" >&2; exit 1; }
   done
 done
 if [[ -n "${seen[skopeo/linux-amd64]:-}" || -n "${seen[skopeo/linux-arm64]:-}" ]]; then
-  [[ -n "${seen[skopeo/linux-amd64]:-}" && -n "${seen[skopeo/linux-arm64]:-}" && "$count" -eq 6 ]] || {
+  [[ -n "${seen[skopeo/linux-amd64]:-}" && -n "${seen[skopeo/linux-arm64]:-}" && "$count" -eq 8 ]] || {
     echo "Skopeo provenance must include both architecture-specific Rocky RPM rows" >&2
     exit 1
   }

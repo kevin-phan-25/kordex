@@ -252,14 +252,26 @@ class TestKordexQuickstart(unittest.TestCase):
                 qs.read_protected_token_file(tok_link)
 
     def test_collect_pod_image_ids_and_contract_invariants(self) -> None:
-        sample = {"items": [{"metadata": {"name": "kordex-api-1"}, "spec": {"nodeName": "eval-worker"}, "status": {"containerStatuses": [{"name": "api", "image": "localhost/kordex-control-plane:dev-058cbe72", "imageID": "sha256:208f8359"}]}}]}
-        ids = qs.collect_pod_image_ids(["kubectl"], "kordex-qs", runner_fn=lambda _: json.dumps(sample))
+        sample = {"items": [{"metadata": {"name": "kordex-api-1", "uid": "pod-uid"}, "spec": {"nodeName": "eval-worker"}, "status": {"containerStatuses": [{"name": "api", "containerID": "containerd://" + "a" * 64, "image": "localhost/kordex-control-plane:dev-058cbe72", "imageID": "sha256:208f8359"}]}}]}
+        def run_kubectl(cmd: list[str]) -> str:
+            if "namespace" in cmd:
+                return json.dumps({"metadata": {"uid": "cluster-uid"}})
+            if "get" in cmd and "nodes" in cmd:
+                return json.dumps({"items": [{"metadata": {"name": "eval-worker", "uid": "node-uid"}, "status": {"nodeInfo": {"architecture": "amd64"}}}]})
+            return json.dumps(sample)
+        ids = qs.collect_pod_image_ids(["kubectl"], "kordex-qs", run_kubectl, expected_cluster_uid="cluster-uid")
         self.assertEqual(len(ids), 1)
         self.assertEqual(ids[0]["imageID"], "sha256:208f8359")
         self.assertEqual(ids[0]["nodeName"], "eval-worker")
+        self.assertEqual(ids[0]["clusterUID"], "cluster-uid")
+        self.assertEqual(ids[0]["podUID"], "pod-uid")
+        self.assertEqual(ids[0]["nodeUID"], "node-uid")
+        self.assertEqual(ids[0]["containerID"], "containerd://" + "a" * 64)
         sample["items"][0]["status"]["initContainerStatuses"] = [{"name": "migrate", "image": "cp", "imageID": "sha256:init"}]
-        ids = qs.collect_pod_image_ids(["kubectl"], "kordex-qs", runner_fn=lambda _: json.dumps(sample))
+        ids = qs.collect_pod_image_ids(["kubectl"], "kordex-qs", run_kubectl, expected_cluster_uid="cluster-uid")
         self.assertEqual({item["containerType"] for item in ids}, {"container", "initContainer"})
+        with self.assertRaises(RuntimeError):
+            qs.collect_pod_image_ids(["kubectl"], "kordex-qs", run_kubectl, expected_cluster_uid="other-cluster")
 
     def test_running_image_ids_must_match_protected_artifact_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -275,16 +287,12 @@ class TestKordexQuickstart(unittest.TestCase):
             }
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             os.chmod(manifest_path, 0o600)
-            runtime = [{"image": "localhost/kordex-dashboard:test", "nodeName": "n1", "imageID": "docker-pullable://localhost/kordex-dashboard@sha256:" + "a" * 64}]
-            result = qs.bind_running_images_to_manifest(runtime, manifest_path)
-            self.assertTrue(result["matched"])
-            self.assertFalse(result["signatureVerified"])
-            self.assertFalse(result["ociArchiveContentsVerified"])
-            self.assertEqual(result["verifiedSourceCommit"], "")
-            runtime[0]["imageID"] = "sha256:" + "c" * 64
-            mismatch = qs.bind_running_images_to_manifest(runtime, manifest_path)
-            self.assertFalse(mismatch["matched"])
-            self.assertEqual(len(mismatch["digestMismatches"]), 1)
+            with self.assertRaises(ValueError):
+                qs.bind_running_images_to_manifest(
+                    manifest_path, kubectl_command=["kubectl", "--context", "kind-test"],
+                    namespace="kordex-system", kube_context="kind-test", expected_cluster_uid="cluster-uid",
+                    required_components=("dashboard",),
+                )
 
         src = Path(qs.__file__).read_text(encoding="utf-8")
         self.assertIn("PersistentVolumeClaim", src)
@@ -292,10 +300,12 @@ class TestKordexQuickstart(unittest.TestCase):
         self.assertIn('"directAccessGrantsEnabled": False', src)
         self.assertNotIn('"grant_type": "password"', src)
         self.assertNotIn("--runtime-identities-file", src)
+        self.assertNotIn("runtime_image_identities", src)
 
     def test_cosign_skopeo_verification_and_adversarial_regressions(self) -> None:
         import hashlib
         import subprocess
+        from unittest.mock import patch
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -305,187 +315,318 @@ class TestKordexQuickstart(unittest.TestCase):
             trust_dir.mkdir(mode=0o700)
             trusted_pub = trust_dir / "release.pub"
             trusted_pub.write_text("-----BEGIN PUBLIC KEY-----\nTEST\n-----END PUBLIC KEY-----\n", encoding="utf-8")
-            in_bundle_pub = cand_dir / "untrusted-inline.pub"
-            in_bundle_pub.write_text("-----BEGIN PUBLIC KEY-----\nINLINE\n-----END PUBLIC KEY-----\n", encoding="utf-8")
+            inline_pub = cand_dir / "untrusted-inline.pub"
+            inline_pub.write_text("-----BEGIN PUBLIC KEY-----\nINLINE\n-----END PUBLIC KEY-----\n", encoding="utf-8")
             fake_cosign = trust_dir / "cosign"
-            fake_cosign.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_cosign.write_text("#!/bin/sh\necho 'GitVersion: v3.1.4'\n", encoding="utf-8")
             os.chmod(fake_cosign, 0o700)
+            fake_skopeo = trust_dir / "skopeo"
+            fake_skopeo.write_text("#!/bin/sh\necho 'skopeo version 1.24.0'\n", encoding="utf-8")
+            os.chmod(fake_skopeo, 0o700)
+            pins = {
+                "cosignVersion": "v3.1.4", "cosignSha256": qs._sha256_file(fake_cosign),
+                "skopeoVersion": "1.24.0", "skopeoSha256": qs._sha256_file(fake_skopeo),
+                "skopeoPath": str(fake_skopeo),
+            }
 
-            oci_path = cand_dir / "kordex-control-plane.oci"
-            oci_path.write_bytes(b"deterministic-oci-archive-bytes")
-            archive_sha = hashlib.sha256(oci_path.read_bytes()).hexdigest()
-
-            config_hex = "b" * 64
+            archive = cand_dir / "kordex-control-plane.oci"
+            archive_bytes = b"deterministic-oci-archive-bytes"
+            archive.write_bytes(archive_bytes)
+            archive_sha = hashlib.sha256(archive_bytes).hexdigest()
+            config_digest = "sha256:" + "b" * 64
             layer_diff = "sha256:" + "1" * 64
-            raw_manifest = json.dumps({"schemaVersion": 2, "config": {"digest": f"sha256:{config_hex}"}}).encode("utf-8")
+            raw_manifest = json.dumps({"schemaVersion": 2, "config": {"digest": config_digest}}).encode()
             manifest_digest = "sha256:" + hashlib.sha256(raw_manifest).hexdigest()
+            revision = "058cbe720bb2bdd1d5cc0526556c4967ae387f69"
             cfg_json = json.dumps({
-                "rootfs": {"diff_ids": [layer_diff]},
-                "config": {"Labels": {"org.opencontainers.image.revision": "058cbe720bb2bdd1d5cc0526556c4967ae387f69"}},
+                "os": "linux", "architecture": "amd64", "rootfs": {"diff_ids": [layer_diff]},
+                "config": {"Labels": {"org.opencontainers.image.revision": revision}},
             })
-
-            inv_path = cand_dir / "release-inventory.json"
-            bundle_path = cand_dir / "release-inventory.json.cosign.bundle.json"
-            bundle_path.write_text('{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json"}', encoding="utf-8")
-            base_inv = {
-                "sourceCommit": "058cbe720bb2bdd1d5cc0526556c4967ae387f69",
+            inventory = {
+                "sourceCommit": revision,
                 "artifacts": [{
-                    "component": "control-plane",
-                    "tag": "localhost/kordex-control-plane:dev-058cbe72",
-                    "archiveFile": "kordex-control-plane.oci",
-                    "archiveSha256": archive_sha,
-                    "ociManifestDigest": manifest_digest,
-                    "imageConfigDigest": f"sha256:{config_hex}",
-                    "layerDiffIDs": [layer_diff],
-                    "sourceRevision": "058cbe720bb2bdd1d5cc0526556c4967ae387f69",
+                    "component": "control-plane", "tag": "localhost/kordex-control-plane:dev-058cbe72",
+                    "archiveFile": archive.name, "archiveSha256": archive_sha,
+                    "ociManifestDigest": manifest_digest, "imageConfigDigest": config_digest,
+                    "layerDiffIDs": [layer_diff], "sourceRevision": revision, "platform": "linux/amd64",
                 }],
             }
-            inv_path.write_text(json.dumps(base_inv), encoding="utf-8")
-            os.chmod(inv_path, 0o600)
+            inventory_path = cand_dir / "release-inventory.json"
+            inventory_path.write_text(json.dumps(inventory), encoding="utf-8")
+            os.chmod(inventory_path, 0o600)
+            signed_payload_sha = hashlib.sha256(inventory_path.read_bytes()).hexdigest()
+            bundle = cand_dir / "release-inventory.json.cosign.bundle.json"
+            bundle.write_text('{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json"}', encoding="utf-8")
 
-            imported_id = "docker.io/library/import-2026-12-18@sha256:" + "9" * 64
-            runtime_pods = [{"pod": "kordex-api-1", "nodeName": "eval-worker", "image": "localhost/kordex-control-plane:dev-058cbe72", "imageID": imported_id}]
-            rt_identities = {("eval-worker", imported_id): {"imageConfigDigest": f"sha256:{config_hex}", "layerDiffIDs": [layer_diff], "sourceRevision": "058cbe720bb2bdd1d5cc0526556c4967ae387f69"}}
+            image_ref = "docker.io/library/kordex@sha256:" + "9" * 64
+            container_id = "c" * 64
+            pod = {
+                "pod": "kordex-api-1", "podUID": "pod-123", "podNamespace": "kordex-system", "clusterUID": "cluster-456",
+                "nodeUID": "node-789", "nodeArchitecture": "amd64", "containerID": "containerd://" + container_id,
+                "nodeName": "eval-worker", "container": "api", "containerState": "running", "phase": "Running",
+                "image": inventory["artifacts"][0]["tag"], "imageID": image_ref,
+            }
+            rt_key = ("eval-worker", "pod-123", container_id, image_ref)
+            runtime_record = {
+                "clusterUID": "cluster-456", "nodeName": "eval-worker", "nodeUID": "node-789", "nodeArchitecture": "amd64",
+                "podUID": "pod-123", "containerID": container_id, "containerName": "api", "runtimeImageRef": image_ref,
+                "runtimeProvider": "podman", "runtimeExecutable": "/usr/bin/podman",
+                "imageConfigDigest": config_digest, "layerDiffIDs": [layer_diff], "sourceRevision": revision,
+            }
+            staged_seen: list[Path] = []
 
-            def make_runner(*, cosign_ok: bool = True, raw_out: bytes = raw_manifest, cfg_out: str = cfg_json):
-                def _runner(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess:
-                    if cmd[0] == str(fake_cosign):
-                        return subprocess.CompletedProcess(cmd, 0 if cosign_ok else 1, "Verified OK\n" if cosign_ok else "", "" if cosign_ok else "signature mismatch")
-                    if cmd[:3] == ["skopeo", "inspect", "--raw"]:
-                        return subprocess.CompletedProcess(cmd, 0, raw_out, b"")
-                    if cmd[:3] == ["skopeo", "inspect", "--config"]:
-                        return subprocess.CompletedProcess(cmd, 0, cfg_out, "")
-                    raise AssertionError(f"Unexpected tool call: {cmd}")
-                return _runner
+            def make_runner(*, signature_ok: bool = True, raw: bytes = raw_manifest, config: str = cfg_json):
+                def run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess:
+                    actual = cmd[cmd.index("--") + 1:] if cmd and cmd[0] == "/usr/bin/unshare" else cmd
+                    if actual[0] == str(fake_cosign):
+                        self.assertEqual(actual[1], "verify-blob")
+                        self.assertIn("--insecure-ignore-tlog=true", actual)
+                        self.assertNotIn("--offline=true", actual)
+                        self.assertEqual(actual[actual.index("--key") + 1], str(trusted_pub))
+                        self.assertEqual(actual[actual.index("--bundle") + 1], str(bundle))
+                        valid = signature_ok and hashlib.sha256(Path(actual[-1]).read_bytes()).hexdigest() == signed_payload_sha
+                        return subprocess.CompletedProcess(cmd, 0 if valid else 1, "", "" if valid else "signature mismatch")
+                    if actual[0] == str(fake_skopeo) and actual[1] == "copy":
+                        self.assertIn("--preserve-digests", actual)
+                        source_ref = next(arg for arg in actual if arg.startswith("oci-archive:"))
+                        staged = Path(source_ref.split(":", 1)[1])
+                        self.assertNotEqual(staged, archive)
+                        self.assertEqual(staged.read_bytes(), archive.read_bytes())
+                        self.assertEqual(staged.stat().st_mode & 0o777, 0o400)
+                        staged_seen.append(staged)
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    if actual[0] == str(fake_skopeo) and actual[1:3] == ["inspect", "--raw"]:
+                        return subprocess.CompletedProcess(cmd, 0, raw, "")
+                    if actual[0] == str(fake_skopeo) and actual[1:3] == ["inspect", "--config"]:
+                        return subprocess.CompletedProcess(cmd, 0, config, "")
+                    raise AssertionError(f"Unexpected verification tool call: {cmd}")
+                return run
 
-            # 1. Valid Cosign + skopeo + exact-node runtime identity -> PASS
-            ok = qs.bind_running_images_to_manifest(
-                runtime_pods, inv_path,
-                runtime_image_identities=rt_identities,
-                artifact_dir=cand_dir, public_key_path=trusted_pub,
-                cosign_bin=fake_cosign, tool_runner_fn=make_runner(),
-            )
-            self.assertTrue(ok["matched"])
-            self.assertTrue(ok["signatureVerified"])
-            self.assertTrue(ok["ociArchiveContentsVerified"])
-            self.assertEqual(ok["verifiedSourceCommit"], "058cbe720bb2bdd1d5cc0526556c4967ae387f69")
+            def bind(*, runner=None, runtime=None, pod_images=None, required_components=("control-plane",)):
+                with patch.object(qs, "_verification_tool_lock", return_value=pins), \
+                     patch.object(qs, "collect_live_runtime_identities", return_value={
+                         "podImageIDs": [pod] if pod_images is None else pod_images,
+                         "identities": runtime if runtime is not None else {rt_key: runtime_record},
+                     }):
+                    return qs.bind_running_images_to_manifest(
+                        inventory_path, kubectl_command=["kubectl", "--context", "kind-eval-hub"],
+                        namespace="kordex-system", kube_context="kind-eval-hub", expected_cluster_uid="cluster-456",
+                        required_components=required_components,
+                        artifact_dir=cand_dir, public_key_path=trusted_pub, cosign_bin=fake_cosign,
+                        tool_runner_fn=runner or make_runner(),
+                    )
 
-            # 2. Trusted signing key inside candidate directory -> REJECTED
-            with self.assertRaises(PermissionError):
-                qs.bind_running_images_to_manifest(
-                    runtime_pods, inv_path, runtime_image_identities=rt_identities,
-                    artifact_dir=cand_dir, public_key_path=in_bundle_pub,
-                    cosign_bin=fake_cosign, tool_runner_fn=make_runner(),
-                )
-
-            # 3. Untrusted / invalid Cosign signature -> REJECTED
+            # Valid signature and image content are bound to the exact Pod UID, node UID and CRI container ID.
+            verified = bind()
+            self.assertTrue(verified["matched"])
+            self.assertTrue(verified["signatureVerified"])
+            self.assertTrue(verified["ociArchiveContentsVerified"])
+            self.assertEqual(verified["verifiedSourceCommit"], revision)
+            self.assertEqual(verified["matches"][0]["podUID"], "pod-123")
+            self.assertEqual(verified["matches"][0]["nodeUID"], "node-789")
+            self.assertEqual(verified["matches"][0]["containerID"], container_id)
+            self.assertEqual(verified["matches"][0]["containerName"], "api")
+            self.assertEqual(verified["matches"][0]["runtimeProvider"], "podman")
+            self.assertTrue(staged_seen)
+            self.assertFalse(staged_seen[-1].exists(), "staged archive must be removed after verification")
+            no_pods = bind(pod_images=[])
+            self.assertFalse(no_pods["matched"])
+            self.assertEqual(no_pods["missingRequiredComponents"], ["control-plane"])
+            completed_bootstrap = dict(pod, pod="kordex-bootstrap-abc", podUID="bootstrap-uid",
+                                       podOwnerKind="Job", phase="Succeeded", containerState="terminated",
+                                       containerExitCode=0)
+            with_completed_job = bind(pod_images=[pod, completed_bootstrap])
+            self.assertTrue(with_completed_job["matched"])
             with self.assertRaises(ValueError):
+                qs._validate_signed_inventory({**inventory, "artifacts": [{**inventory["artifacts"][0], "archiveFile": "../escape.oci"}]})
+            arm_entry = {**inventory["artifacts"][0], "tag": "localhost/kordex-control-plane:arm64",
+                         "archiveFile": "kordex-control-plane-arm64.oci", "platform": "linux/arm64"}
+            qs._validate_signed_inventory({**inventory, "artifacts": [inventory["artifacts"][0], arm_entry]})
+            with self.assertRaises(ValueError):
+                qs._validate_signed_inventory({**inventory, "artifacts": [inventory["artifacts"][0], inventory["artifacts"][0]]})
+            with self.assertRaisesRegex(ValueError, "missing required runtime components"):
+                with patch.object(qs, "_verification_tool_lock", return_value=pins):
+                    qs.bind_running_images_to_manifest(
+                        inventory_path, kubectl_command=["kubectl", "--context", "kind-eval-hub"],
+                        namespace="kordex-system", kube_context="kind-eval-hub", expected_cluster_uid="cluster-456",
+                        required_components=("agent",), artifact_dir=cand_dir, public_key_path=trusted_pub,
+                        cosign_bin=fake_cosign, tool_runner_fn=make_runner(),
+                    )
+            # A multi-platform index must be resolved to exactly the signed target platform.
+            multi_index = json.dumps({"schemaVersion": 2, "manifests": [
+                {"digest": manifest_digest, "platform": {"os": "linux", "architecture": "amd64"}},
+                {"digest": "sha256:" + "e" * 64, "platform": {"os": "linux", "architecture": "arm64"}},
+            ]}).encode()
+            mismatch = bind(runner=make_runner(raw=multi_index))
+            self.assertFalse(mismatch["matched"])
+            self.assertIn("exactly one platform manifest", mismatch["archiveMismatches"][0]["reason"])
+            wrong_arch_config = json.dumps({"os": "linux", "architecture": "arm64", "rootfs": {"diff_ids": [layer_diff]},
+                "config": {"Labels": {"org.opencontainers.image.revision": revision}}})
+            mismatch = bind(runner=make_runner(config=wrong_arch_config))
+            self.assertFalse(mismatch["matched"])
+            self.assertIn("platform mismatch", mismatch["archiveMismatches"][0]["reason"])
+
+            # Candidate-supplied trust key and invalid Cosign signature fail closed.
+            with self.assertRaises(PermissionError):
+                with patch.object(qs, "_verification_tool_lock", return_value=pins):
+                    qs.bind_running_images_to_manifest(
+                        inventory_path, kubectl_command=["kubectl", "--context", "kind-eval-hub"],
+                        namespace="kordex-system", kube_context="kind-eval-hub", expected_cluster_uid="cluster-456",
+                        required_components=("control-plane",),
+                        artifact_dir=cand_dir, public_key_path=inline_pub, cosign_bin=fake_cosign,
+                        tool_runner_fn=make_runner(),
+                    )
+            with self.assertRaises(ValueError):
+                bind(runner=make_runner(signature_ok=False))
+            bad_tool_pins = dict(pins, cosignSha256="0" * 64)
+            with patch.object(qs, "_verification_tool_lock", return_value=bad_tool_pins):
+                with self.assertRaises(PermissionError):
+                    qs.verify_cosign_signed_inventory(inventory_path, bundle, trusted_pub, artifact_dir=cand_dir, cosign_bin=fake_cosign)
+
+            # A forged source revision changes the signed inventory bytes and is rejected by Cosign.
+            inventory_path.write_text(json.dumps({**inventory, "artifacts": [{**inventory["artifacts"][0], "sourceRevision": "f" * 40}]}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                bind()
+            inventory_path.write_text(json.dumps(inventory), encoding="utf-8")
+
+            # Substituted OCI manifest, wrong-node CRI identity and tampered archive all fail closed.
+            substituted = json.dumps({"schemaVersion": 2, "config": {"digest": "sha256:" + "f" * 64}}).encode()
+            mismatch = bind(runner=make_runner(raw=substituted))
+            self.assertFalse(mismatch["matched"])
+            self.assertIn("OCI manifest digest mismatch", mismatch["archiveMismatches"][0]["reason"])
+            wrong_node = {("eval-control-plane", "pod-123", container_id, image_ref): runtime_record}
+            mismatch = bind(runtime=wrong_node)
+            self.assertFalse(mismatch["matched"])
+            self.assertEqual(len(mismatch["digestMismatches"]), 1)
+            archive.write_bytes(b"tampered-oci-archive-bytes")
+            mismatch = bind()
+            self.assertFalse(mismatch["matched"])
+            self.assertIn("Archive SHA-256 mismatch", mismatch["archiveMismatches"][0]["reason"])
+            with self.assertRaises(TypeError):
                 qs.bind_running_images_to_manifest(
-                    runtime_pods, inv_path, runtime_image_identities=rt_identities,
-                    artifact_dir=cand_dir, public_key_path=trusted_pub,
-                    cosign_bin=fake_cosign, tool_runner_fn=make_runner(cosign_ok=False),
+                    [pod], inventory_path, kubectl_command=["kubectl"], namespace="kordex-system",
+                    kube_context="kind-eval-hub", expected_cluster_uid="cluster-456",
+                    runtime_image_identities={rt_key: runtime_record},  # type: ignore[call-arg]
                 )
 
-            # 4. Forged source revision (OCI config label != signed inventory) -> REJECTED
-            forged_cfg = json.dumps({"rootfs": {"diff_ids": [layer_diff]}, "config": {"Labels": {"org.opencontainers.image.revision": "deadbeef"}}})
-            res_forged_rev = qs.bind_running_images_to_manifest(
-                runtime_pods, inv_path, runtime_image_identities=rt_identities,
-                artifact_dir=cand_dir, public_key_path=trusted_pub,
-                cosign_bin=fake_cosign, tool_runner_fn=make_runner(cfg_out=forged_cfg),
-            )
-            self.assertFalse(res_forged_rev["matched"])
-            self.assertIn("sourceRevision mismatch", res_forged_rev["archiveMismatches"][0]["reason"])
-
-            # 5. Substituted manifest digest -> REJECTED
-            sub_raw = json.dumps({"schemaVersion": 2, "config": {"digest": "sha256:" + "f" * 64}}).encode("utf-8")
-            res_sub = qs.bind_running_images_to_manifest(
-                runtime_pods, inv_path, runtime_image_identities=rt_identities,
-                artifact_dir=cand_dir, public_key_path=trusted_pub,
-                cosign_bin=fake_cosign, tool_runner_fn=make_runner(raw_out=sub_raw),
-            )
-            self.assertFalse(res_sub["matched"])
-            self.assertIn("OCI manifest digest mismatch", res_sub["archiveMismatches"][0]["reason"])
-
-            # 6. Wrong-node runtime lookup (identities collected only for control-plane, Pod is on eval-worker) -> REJECTED
-            wrong_node_rt = {("eval-control-plane", imported_id): rt_identities[("eval-worker", imported_id)]}
-            res_wrong_node = qs.bind_running_images_to_manifest(
-                runtime_pods, inv_path, runtime_image_identities=wrong_node_rt,
-                artifact_dir=cand_dir, public_key_path=trusted_pub,
-                cosign_bin=fake_cosign, tool_runner_fn=make_runner(),
-            )
-            self.assertFalse(res_wrong_node["matched"])
-            self.assertEqual(len(res_wrong_node["digestMismatches"]), 1)
-
-            # 7. Tampered archive bytes -> REJECTED
-            oci_path.write_bytes(b"tampered-oci-archive-bytes")
-            res_tampered = qs.bind_running_images_to_manifest(
-                runtime_pods, inv_path, runtime_image_identities=rt_identities,
-                artifact_dir=cand_dir, public_key_path=trusted_pub,
-                cosign_bin=fake_cosign, tool_runner_fn=make_runner(),
-            )
-            self.assertFalse(res_tampered["matched"])
-            self.assertIn("Archive SHA-256 mismatch", res_tampered["archiveMismatches"][0]["reason"])
-
-    def test_collect_live_runtime_identities_uses_pod_node_name_and_active_runtime(self) -> None:
+    def test_collect_live_runtime_identities_binds_cluster_pod_node_and_container(self) -> None:
         import subprocess
+        from unittest.mock import patch
 
-        import_id = "docker.io/library/import-2026-12-18@sha256:" + "a" * 64
-        img = "localhost/kordex-control-plane:dev-058cbe72"
-        crictl_ok = json.dumps({
-            "status": {"id": "sha256:" + "b" * 64, "repoDigests": [import_id]},
-            "info": {"imageSpec": {"rootfs": {"diff_ids": ["sha256:" + "1" * 64]}, "config": {"Labels": {"org.opencontainers.image.revision": "058cbe72"}}}},
+        image_ref = "docker.io/library/import@sha256:" + "a" * 64
+        container_id = "c" * 64
+        config_id = "sha256:" + "b" * 64
+        crictl_image = json.dumps({
+            "status": {"id": config_id, "repoDigests": [image_ref]},
+            "info": {"imageSpec": {"rootfs": {"diff_ids": ["sha256:" + "1" * 64]},
+                "config": {"Labels": {"org.opencontainers.image.revision": "058cbe720bb2bdd1d5cc0526556c4967ae387f69"}}}},
         })
-        seen_cmds: list[list[str]] = []
+        crictl_container = json.dumps({"status": {
+            "id": container_id, "imageRef": image_ref, "metadata": {"name": "api"},
+            "labels": {
+                "io.kubernetes.pod.name": "kordex-api-1", "io.kubernetes.pod.namespace": "kordex-system",
+                "io.kubernetes.pod.uid": "pod-uid", "io.kubernetes.container.name": "api",
+            },
+        }})
+        item = {
+            "pod": "kordex-api-1", "podUID": "pod-uid", "podNamespace": "kordex-system", "clusterUID": "cluster-uid", "nodeUID": "node-uid", "nodeArchitecture": "amd64",
+            "nodeName": "eval-worker", "containerID": "containerd://" + container_id,
+            "container": "api", "containerState": "running", "phase": "Running",
+            "image": "localhost/kordex-control-plane:dev", "imageID": image_ref,
+        }
+        seen: list[list[str]] = []
+        cluster_label = {"value": "eval-hub"}
 
-        def fake_probe(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess:
-            ok = cmd[0] == "podman" and cmd[-1] == "eval-worker"
-            return subprocess.CompletedProcess(cmd, 0 if ok else 1, "", "")
+        def fake_probe(cmd: list[str], **kw: object) -> subprocess.CompletedProcess:
+            self.assertNotIn("CONTAINER_HOST", kw.get("env", {}))
+            self.assertNotIn("DOCKER_HOST", kw.get("env", {}))
+            self.assertNotIn("DOCKER_CONTEXT", kw.get("env", {}))
+            if cmd[0] == "/usr/bin/podman" and cmd[1:4] == ["--remote=false", "container", "inspect"]:
+                if cmd[-1] != "eval-worker":
+                    return subprocess.CompletedProcess(cmd, 1, "", "missing")
+                labels = {"io.x-k8s.kind.cluster": cluster_label["value"], "io.x-k8s.kind.role": "worker"}
+                return subprocess.CompletedProcess(cmd, 0, json.dumps([{"Name": "/eval-worker", "Config": {"Labels": labels}}]), "")
+            return subprocess.CompletedProcess(cmd, 1, "", "")
 
         def fake_runner(cmd: list[str]) -> str:
-            seen_cmds.append(cmd)
-            if cmd[-1] == import_id:
-                raise RuntimeError("no such image")
-            return crictl_ok
+            seen.append(cmd)
+            if len(cmd) >= 2 and cmd[-2] == "inspect" and "inspecti" not in cmd:
+                return crictl_container
+            if "inspecti" in cmd:
+                self.assertEqual(cmd[-1], image_ref)
+                return crictl_image
+            raise AssertionError(cmd)
 
-        res = qs.collect_live_runtime_identities(
-            "kind-eval-hub",
-            [{"pod": "kordex-api-1", "nodeName": "eval-worker", "image": img, "imageID": import_id}],
-            runner_fn=fake_runner,
-            probe_fn=fake_probe,
-        )
-        self.assertEqual(res[("eval-worker", import_id)]["imageConfigDigest"], "sha256:" + "b" * 64)
-        self.assertTrue(all(cmd[2] == "eval-worker" for cmd in seen_cmds))
+        def trusted_runtime(name: str) -> str | None:
+            return "/usr/bin/podman" if name == "podman" else None
 
-        # Missing nodeName must fail closed (never silently fall back to control-plane)
-        with self.assertRaises(RuntimeError):
-            qs.collect_live_runtime_identities(
-                "kind-eval-hub",
-                [{"pod": "kordex-api-1", "nodeName": "", "image": img, "imageID": import_id}],
-                runner_fn=fake_runner,
-                probe_fn=fake_probe,
+        with patch.object(qs, "collect_pod_image_ids", return_value=[item]) as pod_collector, \
+             patch.object(qs, "_trusted_local_runtime_binary", side_effect=trusted_runtime), \
+             patch.object(qs, "_docker_local_socket", return_value=None), \
+             patch.dict(os.environ, {
+                 "CONTAINER_HOST": "ssh://attacker.invalid/run/podman/podman.sock",
+                 "DOCKER_HOST": "tcp://attacker.invalid:2375",
+                 "DOCKER_CONTEXT": "attacker",
+                 "KIND_EXPERIMENTAL_PROVIDER": "docker",
+             }, clear=False):
+            evidence = qs.collect_live_runtime_identities(
+                "kind-eval-hub", ["kubectl", "--context", "kind-eval-hub"], "kordex-system", "cluster-uid",
+                runner_fn=fake_runner, probe_fn=fake_probe,
             )
-
-        # Wrong node container missing from runtime must fail closed
-        with self.assertRaises(RuntimeError):
-            qs.collect_live_runtime_identities(
-                "kind-eval-hub",
-                [{"pod": "kordex-api-1", "nodeName": "missing-worker", "image": img, "imageID": import_id}],
-                runner_fn=fake_runner,
-                probe_fn=fake_probe,
+            identities = evidence["identities"]
+            self.assertEqual(evidence["podImageIDs"], [item])
+            pod_collector.assert_called_once_with(
+                ["kubectl", "--context", "kind-eval-hub"], "kordex-system", expected_cluster_uid="cluster-uid",
             )
+            record = identities[("eval-worker", "pod-uid", container_id, image_ref)]
+            self.assertEqual(record["imageConfigDigest"], config_id)
+            self.assertEqual(record["nodeUID"], "node-uid")
+            self.assertEqual(record["podUID"], "pod-uid")
+            self.assertEqual(record["containerID"], container_id)
+            self.assertEqual(record["containerName"], "api")
+            self.assertEqual(record["runtimeProvider"], "podman")
+            self.assertIn(["/usr/bin/podman", "--remote=false", "exec", "eval-worker", "crictl", "inspect", container_id], seen)
 
-        # Mismatched repoDigests on node must fail closed
-        crictl_mismatch = json.dumps({
-            "status": {"id": "sha256:" + "b" * 64, "repoDigests": ["docker.io/library/import-2026-12-18@sha256:" + "f" * 64]},
-            "info": {"imageSpec": {"rootfs": {"diff_ids": ["sha256:" + "1" * 64]}, "config": {"Labels": {}}}},
-        })
-        with self.assertRaises(RuntimeError):
-            qs.collect_live_runtime_identities(
-                "kind-eval-hub",
-                [{"pod": "kordex-api-1", "nodeName": "eval-worker", "image": img, "imageID": import_id}],
-                runner_fn=lambda cmd: (_ for _ in ()).throw(RuntimeError("no such image")) if cmd[-1] == import_id else crictl_mismatch,
-                probe_fn=fake_probe,
-            )
+            # Runtime labels must name the same Kind cluster as the selected Kubernetes context.
+            cluster_label["value"] = "other-cluster"
+            with self.assertRaises(RuntimeError):
+                qs.collect_live_runtime_identities("kind-eval-hub", ["kubectl"], "kordex-system", "cluster-uid", runner_fn=fake_runner, probe_fn=fake_probe)
+            cluster_label["value"] = "eval-hub"
+
+            with self.assertRaisesRegex(RuntimeError, "explicit kubectl context"):
+                qs.collect_live_runtime_identities("kind-eval-hub", ["kubectl", "--context", "kind-other"], "kordex-system", "cluster-uid", runner_fn=fake_runner, probe_fn=fake_probe)
+
+            with self.assertRaises(RuntimeError):
+                qs.collect_live_runtime_identities("kind-eval-hub", ["kubectl"], "kordex-system", "wrong-cluster-uid", runner_fn=fake_runner, probe_fn=fake_probe)
+
+            wrong_container = dict(item, containerID="containerd://" + "d" * 64)
+            with self.assertRaises(RuntimeError):
+                with patch.object(qs, "collect_pod_image_ids", return_value=[wrong_container]):
+                    qs.collect_live_runtime_identities("kind-eval-hub", ["kubectl"], "kordex-system", "cluster-uid", runner_fn=fake_runner, probe_fn=fake_probe)
+
+            wrong_node = dict(item, nodeName="eval-control-plane")
+            with self.assertRaises(RuntimeError):
+                with patch.object(qs, "collect_pod_image_ids", return_value=[wrong_node]):
+                    qs.collect_live_runtime_identities("kind-eval-hub", ["kubectl"], "kordex-system", "cluster-uid", runner_fn=fake_runner, probe_fn=fake_probe)
+
+            wrong_image = json.dumps({"status": {"id": container_id, "imageRef": "registry.invalid/image@sha256:" + "f" * 64}})
+            with self.assertRaises(RuntimeError):
+                qs.collect_live_runtime_identities(
+                    "kind-eval-hub", ["kubectl"], "kordex-system", "cluster-uid",
+                    runner_fn=lambda cmd: wrong_image if cmd[-2:] == ["inspect", container_id] else fake_runner(cmd),
+                    probe_fn=fake_probe,
+                )
+
+            wrong_name = json.dumps({"status": {
+                "id": container_id, "imageRef": image_ref, "metadata": {"name": "different-container"},
+                "labels": crictl_container and json.loads(crictl_container)["status"]["labels"],
+            }})
+            with self.assertRaisesRegex(RuntimeError, "CRI container name"):
+                qs.collect_live_runtime_identities(
+                    "kind-eval-hub", ["kubectl", "--context", "kind-eval-hub"], "kordex-system", "cluster-uid",
+                    runner_fn=lambda cmd: wrong_name if cmd[-2:] == ["inspect", container_id] else fake_runner(cmd),
+                    probe_fn=fake_probe,
+                )
 
 
 if __name__ == "__main__":

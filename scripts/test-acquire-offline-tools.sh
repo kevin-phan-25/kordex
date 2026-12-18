@@ -3,8 +3,36 @@ set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "$0")/.." && pwd)"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-mkdir -p "$TMP/bin" "$TMP/store" "$TMP/gnupg"
+mkdir -p "$TMP/bin" "$TMP/store" "$TMP/gnupg" "$TMP/repo/scripts"
 chmod 0700 "$TMP/gnupg"
+cp "$ROOT/scripts/acquire-offline-tools.sh" "$ROOT/scripts/verify-offline-tools-lock.sh" "$TMP/repo/scripts/"
+cat > "$TMP/cosign-fixture" <<'EOF_COSIGN_FIXTURE'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$1" == verify-blob && "${KORDEX_FAKE_COSIGN_FAIL:-}" != 1 ]]
+if [[ "$*" == *'--key '* ]]; then
+  [[ "${KORDEX_FAKE_COSIGN_KMS_FAIL:-}" != 1 ]]
+  [[ "$*" == *'--bundle '* && "$*" == *cosign-*.kms.sigstore.json* ]]
+else
+  [[ "${KORDEX_FAKE_COSIGN_KEYLESS_FAIL:-}" != 1 ]]
+  [[ "$*" == *'--certificate-identity krel-staging@k8s-releng-prod.iam.gserviceaccount.com'* ]]
+  [[ "$*" == *'--certificate-oidc-issuer https://accounts.google.com'* ]]
+fi
+EOF_COSIGN_FIXTURE
+chmod 0755 "$TMP/cosign-fixture"
+printf 'fixture cosign release public key\n' > "$TMP/cosign-release.pub"
+COSIGN_FIXTURE_SHA="$(sha256sum "$TMP/cosign-fixture" | awk '{print $1}')"
+COSIGN_TEST_KEY_SHA="$(sha256sum "$TMP/cosign-release.pub" | awk '{print $1}')"
+python3 - "$ROOT/scripts/community-local-build-tools.json" "$TMP/repo/scripts/community-local-build-tools.json" "$COSIGN_FIXTURE_SHA" "$COSIGN_TEST_KEY_SHA" <<'PY'
+import json, pathlib, sys
+source, target, digest, key_digest = sys.argv[1:]
+data = json.loads(pathlib.Path(source).read_text(encoding="utf-8"))
+data["cosignBootstrapSha256"] = digest
+data["quickstartVerifier"]["cosignReleaseKeySha256"] = key_digest
+for arch in ("linux-amd64", "linux-arm64"):
+    data["quickstartVerifier"]["cosign"][arch]["sha256"] = digest
+pathlib.Path(target).write_text(json.dumps(data), encoding="utf-8")
+PY
 
 cat > "$TMP/bin/curl" <<'EOF_CURL'
 #!/usr/bin/env bash
@@ -48,6 +76,12 @@ case "$url" in
     ;;
   https://dl.k8s.io/release/*/bin/linux/*/kubectl.sig) printf 'fixture signature\n' > "$out" ;;
   https://dl.k8s.io/release/*/bin/linux/*/kubectl.cert) printf 'fixture certificate\n' > "$out" ;;
+  https://github.com/sigstore/cosign/releases/download/*/cosign-linux-amd64|https://github.com/sigstore/cosign/releases/download/*/cosign-linux-arm64)
+    cp "$KORDEX_COSIGN_FIXTURE" "$out" ;;
+  https://github.com/sigstore/cosign/releases/download/*/cosign-linux-amd64-kms.sigstore.json|https://github.com/sigstore/cosign/releases/download/*/cosign-linux-arm64-kms.sigstore.json)
+    printf 'fixture KMS bundle\n' > "$out" ;;
+  https://raw.githubusercontent.com/sigstore/cosign/*/release/release-cosign.pub)
+    cp "$KORDEX_COSIGN_PUBLIC_KEY" "$out" ;;
   https://raw.githubusercontent.com/helm/helm/*/LICENSE) printf 'Helm license fixture\n' > "$out" ;;
   https://raw.githubusercontent.com/kubernetes/kubernetes/*/LICENSE) printf 'Kubernetes license fixture\n' > "$out" ;;
   *) echo "unexpected acquisition URL: $url" >&2; exit 1 ;;
@@ -61,14 +95,9 @@ fingerprint="${KORDEX_FAKE_GPG_FINGERPRINT:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 signing_subkey="${KORDEX_FAKE_GPG_SUBKEY:-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB}"
 printf '[GNUPG:] VALIDSIG %s 20261117 0 0 4 0 1 8 00 %s\n' "$signing_subkey" "$fingerprint"
 EOF_GPG
-cat > "$TMP/bin/cosign" <<'EOF_COSIGN'
-#!/usr/bin/env bash
-set -euo pipefail
-[[ "$1" == verify-blob && "${KORDEX_FAKE_COSIGN_FAIL:-}" != 1 ]]
-[[ "$*" == *'--certificate-identity krel-staging@k8s-releng-prod.iam.gserviceaccount.com'* ]]
-[[ "$*" == *'--certificate-oidc-issuer https://accounts.google.com'* ]]
-EOF_COSIGN
+cp "$TMP/cosign-fixture" "$TMP/bin/cosign"
 chmod +x "$TMP/bin/curl" "$TMP/bin/gpg" "$TMP/bin/cosign"
+export KORDEX_COSIGN_FIXTURE="$TMP/cosign-fixture" KORDEX_COSIGN_PUBLIC_KEY="$TMP/cosign-release.pub"
 openssl genpkey -algorithm ED25519 -out "$TMP/acquisition-private.pem"
 openssl pkey -in "$TMP/acquisition-private.pem" -pubout -out "$TMP/acquisition-public.pem"
 printf '%s\n' 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' > "$TMP/helm-signers.txt"
@@ -76,13 +105,27 @@ printf '%s\n' 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' > "$TMP/helm-signers.tx
 PATH="$TMP/bin:$PATH" GNUPGHOME="$TMP/gnupg" KORDEX_FAKE_CURL_STORE="$TMP/store" \
   KORDEX_OFFLINE_TOOLS_HELM_SIGNERS_FILE="$TMP/helm-signers.txt" \
   KORDEX_TOOLS_LOCK_PRIVATE_KEY="$TMP/acquisition-private.pem" KORDEX_TOOLS_LOCK_PUBLIC_KEY="$TMP/acquisition-public.pem" \
-  "$ROOT/scripts/acquire-offline-tools.sh" v3.16.4 1.31.3 "$TMP/acquired"
-[[ "$(wc -l < "$TMP/acquired/offline-tools.tsv")" -eq 4 ]]
+  "$TMP/repo/scripts/acquire-offline-tools.sh" v3.16.4 1.31.3 "$TMP/acquired"
+[[ "$(wc -l < "$TMP/acquired/offline-tools.tsv")" -eq 6 ]]
 for row in $'helm\tv3.16.4\tlinux-amd64' $'helm\tv3.16.4\tlinux-arm64' $'kubectl\tv1.31.3\tlinux-amd64' $'kubectl\tv1.31.3\tlinux-arm64'; do
   grep -Fq "$row" "$TMP/acquired/offline-tools.tsv"
 done
+for row in $'cosign\tv3.1.4\tlinux-amd64' $'cosign\tv3.1.4\tlinux-arm64'; do
+  grep -Fq "$row" "$TMP/acquired/offline-tools.tsv"
+done
+cmp -s "$TMP/cosign-fixture" "$TMP/acquired/linux-amd64/cosign"
+cmp -s "$TMP/cosign-fixture" "$TMP/acquired/linux-arm64/cosign"
 "$ROOT/scripts/verify-offline-tools-lock.sh" "$TMP/acquired/offline-tools.tsv" \
   "$TMP/acquired/offline-tools.tsv.sig" "$TMP/acquisition-public.pem" "$TMP/helm-signers.txt" >/dev/null
+
+if PATH="$TMP/bin:$PATH" GNUPGHOME="$TMP/gnupg" KORDEX_FAKE_CURL_STORE="$TMP/store" \
+  KORDEX_FAKE_COSIGN_KMS_FAIL=1 KORDEX_OFFLINE_TOOLS_HELM_SIGNERS_FILE="$TMP/helm-signers.txt" \
+  KORDEX_TOOLS_LOCK_PRIVATE_KEY="$TMP/acquisition-private.pem" KORDEX_TOOLS_LOCK_PUBLIC_KEY="$TMP/acquisition-public.pem" \
+  "$TMP/repo/scripts/acquire-offline-tools.sh" v3.16.4 1.31.3 "$TMP/rejected-cosign-signature" >/dev/null 2>&1; then
+  echo 'Cosign release binary with an untrusted KMS signature was accepted' >&2
+  exit 1
+fi
+[[ ! -e "$TMP/rejected-cosign-signature" ]]
 
 # The optional M3 rows are checked against the committed architecture-specific
 # RPM pin by the real signed-lock verifier. Synthetic rows exercise only the
@@ -106,6 +149,10 @@ rows = [
     "\thttps://dl.k8s.io/release/v1.31.3/bin/linux/arm64/kubectl\tcosign-keyless\t" +
     "krel-staging@k8s-releng-prod.iam.gserviceaccount.com|https://accounts.google.com",
 ]
+for architecture in ("linux-amd64", "linux-arm64"):
+    rows.append("\t".join(("cosign", "v3.1.4", architecture, "3" * 64, "4" * 64,
+                           f"https://github.com/sigstore/cosign/releases/download/v3.1.4/cosign-{architecture}",
+                           "cosign-kms", "f4cea466e5e887a45da5031757fa1d32655d83420639dc1758749b744179f126")))
 for architecture in ("linux-amd64", "linux-arm64"):
     result = subprocess.run([sys.executable, str(root / "scripts/m3_skopeo_tool.py"),
                              "lock-row", "--architecture", architecture],
@@ -131,7 +178,7 @@ fi
 if PATH="$TMP/bin:$PATH" GNUPGHOME="$TMP/gnupg" KORDEX_FAKE_CURL_STORE="$TMP/store" KORDEX_FAKE_GPG_FAIL=1 \
   KORDEX_OFFLINE_TOOLS_HELM_SIGNERS_FILE="$TMP/helm-signers.txt" KORDEX_TOOLS_LOCK_PRIVATE_KEY="$TMP/acquisition-private.pem" \
   KORDEX_TOOLS_LOCK_PUBLIC_KEY="$TMP/acquisition-public.pem" \
-  "$ROOT/scripts/acquire-offline-tools.sh" v3.16.4 1.31.3 "$TMP/rejected-gpg" >/dev/null 2>&1; then
+  "$TMP/repo/scripts/acquire-offline-tools.sh" v3.16.4 1.31.3 "$TMP/rejected-gpg" >/dev/null 2>&1; then
   echo 'unverified Helm artifact was accepted' >&2; exit 1
 fi
 [[ ! -e "$TMP/rejected-gpg" ]]
@@ -139,14 +186,14 @@ if PATH="$TMP/bin:$PATH" GNUPGHOME="$TMP/gnupg" KORDEX_FAKE_CURL_STORE="$TMP/sto
   KORDEX_FAKE_GPG_FINGERPRINT=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB \
   KORDEX_OFFLINE_TOOLS_HELM_SIGNERS_FILE="$TMP/helm-signers.txt" KORDEX_TOOLS_LOCK_PRIVATE_KEY="$TMP/acquisition-private.pem" \
   KORDEX_TOOLS_LOCK_PUBLIC_KEY="$TMP/acquisition-public.pem" \
-  "$ROOT/scripts/acquire-offline-tools.sh" v3.16.4 1.31.3 "$TMP/rejected-unapproved-key" >/dev/null 2>&1; then
+  "$TMP/repo/scripts/acquire-offline-tools.sh" v3.16.4 1.31.3 "$TMP/rejected-unapproved-key" >/dev/null 2>&1; then
   echo 'Helm signature from an unapproved key was accepted' >&2; exit 1
 fi
 [[ ! -e "$TMP/rejected-unapproved-key" ]]
 if PATH="$TMP/bin:$PATH" GNUPGHOME="$TMP/gnupg" KORDEX_FAKE_CURL_STORE="$TMP/store" KORDEX_FAKE_BAD_HELM_SHA=1 \
   KORDEX_OFFLINE_TOOLS_HELM_SIGNERS_FILE="$TMP/helm-signers.txt" KORDEX_TOOLS_LOCK_PRIVATE_KEY="$TMP/acquisition-private.pem" \
   KORDEX_TOOLS_LOCK_PUBLIC_KEY="$TMP/acquisition-public.pem" \
-  "$ROOT/scripts/acquire-offline-tools.sh" v3.16.4 1.31.3 "$TMP/rejected-helm-checksum" >/dev/null 2>&1; then
+  "$TMP/repo/scripts/acquire-offline-tools.sh" v3.16.4 1.31.3 "$TMP/rejected-helm-checksum" >/dev/null 2>&1; then
   echo 'Helm artifact with a mismatched upstream checksum was accepted' >&2; exit 1
 fi
 [[ ! -e "$TMP/rejected-helm-checksum" ]]
