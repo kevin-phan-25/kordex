@@ -59,16 +59,36 @@ export function buildSafeRecoveryCliTemplate(
     return null
   }
   if (mode === 'verify') {
-    return `./scripts/kordex-recover-cluster verify-spoke --kube-context <spoke-context> --namespace kordex-system`
+    return [
+      './scripts/kordex-recover-cluster verify-live \\',
+      '  --kubeconfig <spoke.kubeconfig> \\',
+      `  --cluster-id ${clusterId}`,
+    ].join('\n')
   }
   return [
-    './scripts/kordex-recover-cluster rotate-key \\',
-    '  --hub-url https://<hub-api-host>:32444 \\',
+    '# 1. Administrator — initiate gen-2 recovery key rotation:',
+    './scripts/kordex-recover-cluster initiate-rotation \\',
+    '  --api-url https://<hub-api-host>:32444 \\',
     '  --ca-cert <hub-ca.crt> \\',
     `  --org-id ${organizationId} \\`,
     `  --cluster-id ${clusterId} \\`,
-    '  --admin-token-file <admin-token-0600> \\',
-    '  --approver-token-file <distinct-approver-token-0600>',
+    '  --request-file <rotation-request.json> \\',
+    '  --request-id <request-id> \\',
+    '  --token-file <admin-token-0600>',
+    '',
+    '# 2. Independent human approver — approve rotation (distinct identity):',
+    './scripts/kordex-recover-cluster approve-rotation \\',
+    '  --api-url https://<hub-api-host>:32444 \\',
+    '  --ca-cert <hub-ca.crt> \\',
+    `  --org-id ${organizationId} \\`,
+    `  --cluster-id ${clusterId} \\`,
+    '  --rotation-id <rotation-id> \\',
+    '  --token-file <approver-token-0600>',
+    '',
+    '# 3. Administrator -> Independent approver — initiate-recovery / approve-recovery, then verify-live:',
+    './scripts/kordex-recover-cluster verify-live \\',
+    '  --kubeconfig <spoke.kubeconfig> \\',
+    `  --cluster-id ${clusterId}`,
   ].join('\n')
 }
 

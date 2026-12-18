@@ -46,8 +46,12 @@ test('expired Agent identity requires two-person guided recovery and prohibits r
   assert.equal(guidance.prohibitReEnrollment, true)
   assert.ok(guidance.steps.some(step => step.actor === 'administrator'))
   assert.ok(guidance.steps.some(step => step.actor === 'independent-approver'))
-  assert.ok(guidance.safeCliTemplate?.includes('./scripts/kordex-recover-cluster rotate-key'))
-  assert.ok(guidance.safeCliTemplate?.includes('--approver-token-file <distinct-approver-token-0600>'))
+  assert.ok(guidance.safeCliTemplate?.includes('./scripts/kordex-recover-cluster initiate-rotation'))
+  assert.ok(guidance.safeCliTemplate?.includes('./scripts/kordex-recover-cluster approve-rotation'))
+  assert.ok(guidance.safeCliTemplate?.includes('--api-url https://<hub-api-host>:32444'))
+  assert.ok(guidance.safeCliTemplate?.includes('--token-file <admin-token-0600>'))
+  assert.ok(guidance.safeCliTemplate?.includes('--token-file <approver-token-0600>'))
+  assert.ok(!guidance.safeCliTemplate?.includes('--admin-token-file'))
 })
 
 test('valid identity expiring within 7 days triggers proactive renewal guidance', () => {
@@ -77,7 +81,8 @@ test('disconnected cluster with valid non-expired identity directs connectivity 
   )
   assert.equal(guidance.category, 'Disconnected')
   assert.equal(guidance.requiresIndependentApprover, false)
-  assert.ok(guidance.safeCliTemplate?.includes('verify-spoke'))
+  assert.ok(guidance.safeCliTemplate?.includes('./scripts/kordex-recover-cluster verify-live'))
+  assert.ok(guidance.safeCliTemplate?.includes('--kubeconfig <spoke.kubeconfig>'))
 })
 
 test('revoked identity requires two-person approval and fresh recovery key', () => {
