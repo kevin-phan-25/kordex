@@ -232,6 +232,20 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         self.assertIn('https://dl-cdn.alpinelinux.org/alpine/v3.25/main/', containerfile)
         self.assertIn("USER 1000:1000", containerfile)
 
+    def test_x86_64_busybox_runtime_locks_include_the_security_fixed_release(self) -> None:
+        for path in (
+            ROOT / "integrations/ansible-ee/apk-packages-amd64.lock",
+            ROOT / "integrations/postgres/apk-packages-amd64.lock",
+        ):
+            entries = {
+                fields[0]: fields[1]
+                for line in path.read_text(encoding="utf-8").splitlines()
+                if (fields := line.split())
+            }
+            with self.subTest(path=path):
+                for package in ("busybox", "busybox-binsh", "ssl_client"):
+                    self.assertEqual(entries[package], "1.38.0-r13")
+
     def test_ansible_ee_vex_is_limited_to_the_pip_vendor_metadata_finding(self) -> None:
         vex = json.loads((ROOT / "integrations/ansible-ee/ansible-ee.openvex.json").read_text(encoding="utf-8"))
         statement = next(

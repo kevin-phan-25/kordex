@@ -6,6 +6,7 @@ import (
 	"errors"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -558,7 +559,7 @@ type UpgradePolicy struct {
 	OSPointRelease string `json:"osPointRelease,omitempty"`
 	// +kubebuilder:validation:Enum=ansible-ee
 	ExecutionBackend string `json:"executionBackend"`
-	// +kubebuilder:validation:Enum=kordex.os-upgrade.debian.v2;kordex.os-upgrade.debian.restricted.v1;kordex.os-upgrade.rhel.v1
+	// +kubebuilder:validation:Enum=kordex.os-upgrade.debian.v2;kordex.os-upgrade.debian.restricted.v1;kordex.os-upgrade.debian.restricted-kernel.v1;kordex.os-upgrade.rhel.v1
 	PlaybookCatalogID    string `json:"playbookCatalogId"`
 	ExecutionEnvironment string `json:"executionEnvironment"`
 	PlaybookDigest       string `json:"playbookDigest"`
@@ -720,6 +721,7 @@ var imageDigestRef = regexp.MustCompile(`^[A-Za-z0-9.-]+(?::[0-9]+)?/[A-Za-z0-9.
 var sha256Digest = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
 const DebianRestrictedCatalogID = "kordex.os-upgrade.debian.restricted.v1"
+const DebianRestrictedKernelCatalogID = "kordex.os-upgrade.debian.restricted-kernel.v1"
 
 func ValidKernelVersion(version string) bool { return kernelVersionToken.MatchString(version) }
 
@@ -759,9 +761,12 @@ func (p UpgradePolicy) Validate() error {
 	if !imageDigestRef.MatchString(p.ExecutionEnvironment) || !sha256Digest.MatchString(p.PlaybookDigest) || !sha256Digest.MatchString(p.CollectionsDigest) {
 		return errors.New("execution environment, playbook and collection digests must be pinned")
 	}
-	debianCatalogValid := p.OSFamily == "debian" && (p.PlaybookCatalogID == "kordex.os-upgrade.debian.v2" || p.PlaybookCatalogID == DebianRestrictedCatalogID)
+	debianCatalogValid := p.OSFamily == "debian" && (p.PlaybookCatalogID == "kordex.os-upgrade.debian.v2" || p.PlaybookCatalogID == DebianRestrictedCatalogID || p.PlaybookCatalogID == DebianRestrictedKernelCatalogID)
 	if p.PlaybookCatalogID == DebianRestrictedCatalogID && (p.OSID != "debian" || p.OSMajor != "13" || p.SchemaVersion != 2 || p.Reboot != RebootNever) {
 		return errors.New("restricted Debian execution supports only offline Debian 13 package operations without reboot")
+	}
+	if p.PlaybookCatalogID == DebianRestrictedKernelCatalogID && (p.OSID != "debian" || p.OSMajor != "13" || p.SchemaVersion != 2 || p.ArtifactMode != "OfflineArtifacts" || p.Reboot != RebootRequired || p.ExpectedKernelVersion == "") {
+		return errors.New("restricted Debian kernel execution requires offline Debian 13 artifacts, a required reboot, and an exact expected kernel")
 	}
 	if !debianCatalogValid && !(p.OSFamily == "rhel" && p.PlaybookCatalogID == "kordex.os-upgrade.rhel.v1") {
 		return errors.New("playbook catalog does not match operating system family")
@@ -806,6 +811,9 @@ func (p UpgradePolicy) Validate() error {
 	}
 	if hasKernelPackage != (p.ExpectedKernelVersion != "") || p.ExpectedKernelVersion != "" && !kernelVersionToken.MatchString(p.ExpectedKernelVersion) {
 		return errors.New("kernel package plans require one exact expected running kernel version")
+	}
+	if p.PlaybookCatalogID == DebianRestrictedKernelCatalogID && (!hasKernelPackage || !slices.ContainsFunc(p.Packages, func(item PackagePin) bool { return item.Name == "linux-image-"+p.ExpectedKernelVersion })) {
+		return errors.New("restricted Debian kernel plans must pin the exact linux-image package matching the expected kernel release")
 	}
 	return nil
 }

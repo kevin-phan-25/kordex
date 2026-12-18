@@ -177,6 +177,8 @@ def main() -> int:
                         help="SHA-256 of the staged local package artifact; required per package in OfflineArtifacts mode")
     parser.add_argument("--reboot", choices=("Never", "IfNeeded", "Required"), default="Never")
     parser.add_argument("--expected-kernel-version", default="")
+    parser.add_argument("--restricted-debian-kernel", action="store_true",
+                        help="select the non-root helper profile with explicitly authorized kernel reboot")
     parser.add_argument("--execution-timeout-seconds", type=int, default=3600)
     parser.add_argument("--reboot-timeout-seconds", type=int, default=1800)
     parser.add_argument("--verification-timeout-seconds", type=int, default=1800)
@@ -223,10 +225,17 @@ def main() -> int:
         fail("OfflineArtifacts requires exactly one --artifact-sha256 for every --package")
     packages = parse_packages(args.package, args.family, args.reboot, args.expected_kernel_version,
                               args.artifact_mode, artifact_digests)
+    if args.restricted_debian_kernel:
+        if (args.family != "debian" or args.os_id != "debian" or args.os_major != "13"
+                or args.artifact_mode != "OfflineArtifacts" or args.reboot != "Required"
+                or not args.expected_kernel_version
+                or "linux-image-" + args.expected_kernel_version not in {item["name"] for item in packages}):
+            fail("restricted Debian kernel profile requires Debian 13 offline artifacts, the exact linux-image package, expected kernel, and Required reboot")
     images = verify_inputs(bundle, lock)
 
-    catalog = "kordex.os-upgrade.debian.v2" if args.family == "debian" else "kordex.os-upgrade.rhel.v1"
-    playbook_file = "upgrade-debian.yml" if args.family == "debian" else "upgrade-rhel.yml"
+    catalog = ("kordex.os-upgrade.debian.restricted-kernel.v1" if args.restricted_debian_kernel
+               else "kordex.os-upgrade.debian.v2" if args.family == "debian" else "kordex.os-upgrade.rhel.v1")
+    playbook_file = "upgrade-debian-restricted.yml" if args.restricted_debian_kernel else "upgrade-debian.yml" if args.family == "debian" else "upgrade-rhel.yml"
     playbook_path = bundle / "ansible-ee" / playbook_file
     collections_path = bundle / "ansible-ee" / "collections.lock"
     if not playbook_path.is_file() or not collections_path.is_file():
