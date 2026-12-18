@@ -578,12 +578,24 @@ def collect_pod_image_ids(
             ("ephemeralContainer", status.get("ephemeralContainerStatuses", [])),
         ):
             for cs in statuses:
+                pod_labels = metadata.get("labels", {}) or {}
+                selected_labels = {
+                    key: str(pod_labels[key])[:256]
+                    for key in (
+                        "app.kubernetes.io/name", "app.kubernetes.io/instance",
+                        "app.kubernetes.io/part-of", "app.kubernetes.io/component",
+                        "app.kubernetes.io/managed-by", "kordex.io/component",
+                        "kordex.io/managed-by",
+                    )
+                    if isinstance(pod_labels.get(key), str)
+                }
                 out.append({
                     "pod": pname,
                     "podUID": pod_uid,
                     "podNamespace": namespace,
                     "podOwnerKind": str(owner.get("kind", "")),
                     "podOwnerName": str(owner.get("name", "")),
+                    "podLabels": selected_labels,
                     "clusterUID": cluster_uid,
                     "nodeName": node_name,
                     "nodeUID": node_index.get(node_name, {}).get("uid", ""),
@@ -657,6 +669,8 @@ def _verification_tool_lock(*candidate_dirs: Path) -> Dict[str, Any]:
     skopeo_arch = {"x86_64": "linux-amd64", "aarch64": "linux-arm64"}.get(machine, "")
     cosign_pin = cosign_pins.get(skopeo_arch)
     skopeo_pin = skopeo.get("profiles", {}).get(skopeo_arch)
+    kubectl_version = str(build.get("kubectl", ""))
+    kubectl_sha256 = str(build.get("kubectlSha256", "")).lower()
     if not isinstance(cosign_pin, dict) or not isinstance(skopeo_pin, dict):
         raise RuntimeError(f"Pinned Quickstart artifact-verification tools are unavailable for {machine}")
     return {
@@ -665,6 +679,11 @@ def _verification_tool_lock(*candidate_dirs: Path) -> Dict[str, Any]:
         "skopeoVersion": str(skopeo_pin.get("version", "")),
         "skopeoSha256": str(skopeo_pin.get("binarySha256", "")).lower(),
         "skopeoPath": str((root / "bin" / "tools" / "skopeo") if (root / "bin" / "tools" / "skopeo").is_file() else skopeo_pin.get("binaryPath", "/usr/bin/skopeo")),
+        "kubectlVersion": kubectl_version,
+        "kubectlSha256": kubectl_sha256,
+        "kubectlPath": str((root / "bin" / "tools" / skopeo_arch / "kubectl")
+                            if (root / "bin" / "tools" / skopeo_arch / "kubectl").is_file()
+                            else os.environ.get("KORDEX_KUBECTL_BIN", "/usr/bin/kubectl")),
     }
 
 
@@ -722,6 +741,47 @@ def _ensure_independent_signing_key(public_key_path: Path, *candidate_dirs: Path
         raise PermissionError(f"Trusted signing key {public_key_path} must be provisioned outside candidate directory {candidate_dir}")
 
 
+def _stage_candidate_file(source: Path, destination: Path, *, maximum_bytes: int) -> Tuple[int, str]:
+    """Copy one candidate file without following links into a verifier-owned directory."""
+    if source.parent.is_symlink() or not source.parent.is_dir():
+        raise PermissionError(f"Candidate input directory is not a regular directory: {source.parent}")
+    source_dir = source.parent.resolve(strict=True)
+    dir_fd = os.open(source_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    source_fd = -1
+    try:
+        before = os.stat(source.name, dir_fd=dir_fd, follow_symlinks=False)
+        if not stat.S_ISREG(before.st_mode) or before.st_size < 0 or before.st_size > maximum_bytes:
+            raise PermissionError(f"Candidate input is not a bounded regular file: {source.name}")
+        source_fd = os.open(source.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
+        opened = os.fstat(source_fd)
+        if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+            raise PermissionError(f"Candidate input changed while opening: {source.name}")
+        digest = hashlib.sha256()
+        total = 0
+        with os.fdopen(source_fd, "rb", closefd=False) as reader, destination.open("xb") as writer:
+            os.chmod(destination, 0o600)
+            while True:
+                chunk = reader.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > maximum_bytes:
+                    raise ValueError(f"Candidate input exceeds size limit: {source.name}")
+                digest.update(chunk)
+                writer.write(chunk)
+            writer.flush()
+            os.fsync(writer.fileno())
+        after = os.fstat(source_fd)
+        if (after.st_dev, after.st_ino, after.st_size) != (opened.st_dev, opened.st_ino, total):
+            raise PermissionError(f"Candidate input changed while staging: {source.name}")
+        destination.chmod(0o400)
+        return total, digest.hexdigest()
+    finally:
+        if source_fd >= 0:
+            os.close(source_fd)
+        os.close(dir_fd)
+
+
 def verify_cosign_signed_inventory(
     inventory_path: Path,
     bundle_path: Path,
@@ -730,36 +790,45 @@ def verify_cosign_signed_inventory(
     artifact_dir: Path,
     cosign_bin: Optional[Path] = None,
     runner_fn: Any = subprocess.run,
-) -> Dict[str, Any]:
+) -> Tuple[Dict[str, Any], str]:
     """Verify an authoritative release inventory JSON using upstream cosign verify-blob (offline/air-gapped)."""
     _ensure_independent_signing_key(public_key_path, artifact_dir, inventory_path.parent, bundle_path.parent)
     for p in (inventory_path, bundle_path):
         if p.is_symlink() or not p.is_file():
             raise PermissionError(f"Refusing non-regular or symlinked inventory input: {p}")
-    pins = _verification_tool_lock(artifact_dir, inventory_path.parent)
+    pins = _verification_tool_lock(artifact_dir, inventory_path.parent, bundle_path.parent)
     cosign = _verify_pinned_executable(
         Path(_resolve_cosign_binary(cosign_bin)), pins["cosignSha256"], ["version"],
         rf"GitVersion:\s*{re.escape(pins['cosignVersion'])}(?:\s|$)",
-        candidate_dirs=(artifact_dir, inventory_path.parent),
+        candidate_dirs=(artifact_dir, inventory_path.parent, bundle_path.parent),
     )
-    cmd = [
-        cosign, "verify-blob",
-        "--key", str(public_key_path),
-        "--bundle", str(bundle_path),
-        "--insecure-ignore-tlog=true",
-        str(inventory_path),
-    ]
-    proc = runner_fn(
-        cmd, capture_output=True, text=True, timeout=30,
-        env={"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "LC_ALL": "C", "NO_PROXY": "*", "no_proxy": "*"},
-        stdin=subprocess.DEVNULL,
-    )
-    if proc.returncode != 0:
-        raise ValueError(f"Cosign signature verification failed for {inventory_path.name}")
-    raw = read_owner_private_file(inventory_path, maximum_bytes=2 * 1024 * 1024)
-    manifest = json.loads(raw.decode("utf-8"))
-    _validate_signed_inventory(manifest)
-    return manifest
+    with tempfile.TemporaryDirectory(prefix="kordex-inventory-verify-") as temp:
+        tempdir = Path(temp)
+        tempdir.chmod(0o700)
+        staged_inventory = tempdir / "release-inventory.json"
+        staged_bundle = tempdir / "release-inventory.cosign.bundle.json"
+        _, inventory_sha256 = _stage_candidate_file(inventory_path, staged_inventory, maximum_bytes=2 * 1024 * 1024)
+        _stage_candidate_file(bundle_path, staged_bundle, maximum_bytes=16 * 1024 * 1024)
+        cmd = [
+            cosign, "verify-blob",
+            "--key", str(public_key_path),
+            "--bundle", str(staged_bundle),
+            "--insecure-ignore-tlog=true",
+            str(staged_inventory),
+        ]
+        proc = runner_fn(
+            cmd, capture_output=True, text=True, timeout=30,
+            env={"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "LC_ALL": "C", "NO_PROXY": "*", "no_proxy": "*"},
+            stdin=subprocess.DEVNULL,
+        )
+        if proc.returncode != 0:
+            raise ValueError(f"Cosign signature verification failed for {inventory_path.name}")
+        raw = read_owner_private_file(staged_inventory, maximum_bytes=2 * 1024 * 1024)
+        if hashlib.sha256(raw).hexdigest() != inventory_sha256:
+            raise ValueError("Staged release inventory changed after signature verification")
+        manifest = json.loads(raw.decode("utf-8"))
+        _validate_signed_inventory(manifest)
+        return manifest, inventory_sha256
 
 
 def _validate_signed_inventory(manifest: Dict[str, Any]) -> None:
@@ -860,36 +929,43 @@ def verify_oci_archive_with_skopeo(
         staged.chmod(0o400)
         layout = tempdir / "layout"
         dest_ref = f"oci:{layout}:verified"
+        source_ref = f"oci-archive:{staged}"
+        raw_proc = runner_fn(_rootless_oci_tool_command([skopeo, "inspect", "--raw", source_ref]), capture_output=True, timeout=30,
+                             env={"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "LC_ALL": "C"},
+                             stdin=subprocess.DEVNULL)
+        if raw_proc.returncode != 0:
+            raise ValueError(f"Skopeo could not inspect the staged OCI archive for {archive_path.name}")
+        raw_manifest_bytes = raw_proc.stdout if isinstance(raw_proc.stdout, bytes) else str(raw_proc.stdout).encode("utf-8")
+        manifest_obj = json.loads(raw_manifest_bytes.decode("utf-8"))
+        if "manifests" in manifest_obj or "config" not in manifest_obj:
+            raise ValueError(f"OCI archive must contain one unambiguous single-image manifest: {archive_path.name}")
+        source_manifest_digest = f"sha256:{hashlib.sha256(raw_manifest_bytes).hexdigest()}"
+        if source_manifest_digest != expected_manifest:
+            raise ValueError(f"OCI manifest digest mismatch for {archive_path.name}: expected {expected_manifest}, got {source_manifest_digest}")
+
         copy_proc = runner_fn(_rootless_oci_tool_command([
             skopeo, "copy", "--preserve-digests", "--override-os", platform_os,
-            "--override-arch", platform_arch, f"oci-archive:{staged}", dest_ref,
+            "--override-arch", platform_arch, source_ref, dest_ref,
         ]), capture_output=True, text=True, timeout=120,
            env={"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "LC_ALL": "C", "NO_PROXY": "*", "no_proxy": "*"},
            stdin=subprocess.DEVNULL)
         if copy_proc.returncode != 0:
             detail = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", str(copy_proc.stderr or "")).strip()[:300]
             suffix = f": {detail}" if detail else ""
-            raise ValueError(f"Skopeo could not verify and copy the staged OCI graph for {archive_path.name}{suffix}")
-        raw_proc = runner_fn(_rootless_oci_tool_command([skopeo, "inspect", "--raw", dest_ref]), capture_output=True, timeout=30,
-                             env={"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "LC_ALL": "C"},
-                             stdin=subprocess.DEVNULL)
-        if raw_proc.returncode != 0:
+            raise ValueError(f"Skopeo could not copy the staged OCI graph for {archive_path.name}{suffix}")
+        copied_proc = runner_fn(_rootless_oci_tool_command([skopeo, "inspect", "--raw", dest_ref]), capture_output=True, timeout=30,
+                                env={"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "LC_ALL": "C"},
+                                stdin=subprocess.DEVNULL)
+        if copied_proc.returncode != 0:
             raise ValueError(f"Skopeo could not inspect the staged OCI layout for {archive_path.name}")
-        raw_manifest_bytes = raw_proc.stdout if isinstance(raw_proc.stdout, bytes) else str(raw_proc.stdout).encode("utf-8")
-        manifest_obj = json.loads(raw_manifest_bytes.decode("utf-8"))
-        if "manifests" in manifest_obj:
-            manifests = manifest_obj.get("manifests", [])
-            if len(manifests) != 1:
-                raise ValueError(f"OCI archive must contain exactly one platform manifest: {archive_path.name}")
-            descriptor_platform = manifests[0].get("platform", {})
-            if (descriptor_platform.get("os") != platform_os
-                    or descriptor_platform.get("architecture") != platform_arch):
-                raise ValueError(f"OCI archive platform mismatch for {archive_path.name}")
-            raise ValueError(f"OCI archive index was not resolved to one manifest for {archive_path.name}")
-        actual_manifest_digest = f"sha256:{hashlib.sha256(raw_manifest_bytes).hexdigest()}"
-        if actual_manifest_digest != expected_manifest:
-            raise ValueError(f"OCI manifest digest mismatch for {archive_path.name}: expected {expected_manifest}, got {actual_manifest_digest}")
-        actual_config_digest = _normalize_sha256_digest(str(manifest_obj.get("config", {}).get("digest", "")))
+        copied_bytes = copied_proc.stdout if isinstance(copied_proc.stdout, bytes) else str(copied_proc.stdout).encode("utf-8")
+        copied_manifest = json.loads(copied_bytes.decode("utf-8"))
+        if "manifests" in copied_manifest or "config" not in copied_manifest:
+            raise ValueError(f"Skopeo produced an ambiguous OCI image layout for {archive_path.name}")
+        actual_manifest_digest = f"sha256:{hashlib.sha256(copied_bytes).hexdigest()}"
+        if actual_manifest_digest != source_manifest_digest:
+            raise ValueError(f"Skopeo changed OCI manifest content for {archive_path.name}")
+        actual_config_digest = _normalize_sha256_digest(str(copied_manifest.get("config", {}).get("digest", "")))
         if actual_config_digest != expected_config:
             raise ValueError(f"OCI config digest mismatch for {archive_path.name}: expected {expected_config}, got {actual_config_digest}")
 
@@ -1031,9 +1107,41 @@ def _require_explicit_kube_context(kubectl_command: Sequence[str], expected_cont
         raise RuntimeError("Runtime verification requires one explicit kubectl context matching the selected Kind context")
 
 
+def _verified_kubectl_command(
+    kubectl_command: Sequence[str], *, expected_context: str, candidate_dirs: Sequence[Path] = (),
+) -> List[str]:
+    """Validate the externally pinned kubectl and execute that exact binary for API proof."""
+    _require_explicit_kube_context(kubectl_command, expected_context)
+    if not kubectl_command or Path(str(kubectl_command[0])).name != "kubectl":
+        raise RuntimeError("Runtime verification requires the pinned kubectl executable")
+    pins = _verification_tool_lock(*candidate_dirs)
+    executable = _verify_pinned_executable(
+        Path(pins["kubectlPath"]), pins["kubectlSha256"], ["version", "--client", "--output=yaml"],
+        rf"gitVersion:\s*{re.escape(pins['kubectlVersion'])}(?:\s|$)",
+        candidate_dirs=candidate_dirs,
+    )
+    return [executable, *[str(argument) for argument in kubectl_command[1:]]]
+
+
 def _is_completed_job_container(item: Dict[str, Any]) -> bool:
-    """Completed one-shot Jobs are not active runtime identities; running Jobs still are."""
-    return item.get("podOwnerKind") == "Job" and item.get("phase") in ("Succeeded", "Failed")
+    """Only a Job container that actually terminated successfully is inactive."""
+    return (
+        item.get("podOwnerKind") == "Job"
+        and item.get("phase") == "Succeeded"
+        and item.get("containerState") == "terminated"
+        and str(item.get("containerExitCode", "")) == "0"
+    )
+
+
+def _is_kordex_workload(item: Dict[str, Any], expected_images: Sequence[str]) -> bool:
+    """Identify KORDEX Pods by signed image reference or bounded Kubernetes metadata."""
+    if str(item.get("image", "")) in expected_images:
+        return True
+    metadata_values = [
+        str(item.get("pod", "")), str(item.get("podOwnerName", "")),
+        *(str(value) for value in (item.get("podLabels", {}) or {}).values()),
+    ]
+    return any("kordex" in value.lower() for value in metadata_values)
 
 
 def _is_verifiable_container_state(item: Dict[str, Any]) -> bool:
@@ -1054,11 +1162,12 @@ def collect_live_runtime_identities(
     namespace: str,
     expected_cluster_uid: str,
     *,
+    expected_images: Sequence[str] = (),
     runner_fn: Any = _run_local_runtime,
     probe_fn: Any = subprocess.run,
 ) -> Dict[str, Any]:
     """Query Kubernetes and local CRI directly; no supplied Pod identity records are authoritative."""
-    _require_explicit_kube_context(kubectl_command, kube_context)
+    verified_kubectl = _verified_kubectl_command(kubectl_command, expected_context=kube_context)
     if not kube_context.startswith("kind-"):
         raise RuntimeError("Live runtime identity verification currently requires a supported Kind node runtime")
     cluster = kube_context[len("kind-"):]
@@ -1067,10 +1176,17 @@ def collect_live_runtime_identities(
     if not expected_cluster_uid:
         raise RuntimeError("Expected Kubernetes cluster UID is required for runtime identity verification")
     image_ids = collect_pod_image_ids(
-        kubectl_command, namespace, expected_cluster_uid=expected_cluster_uid,
+        verified_kubectl, namespace, expected_cluster_uid=expected_cluster_uid,
     )
-    kordex_items = [item for item in image_ids if "kordex" in item.get("image", "").lower()
-                    and not _is_completed_job_container(item)]
+    kordex_pods = {
+        (str(item.get("podNamespace", "")), str(item.get("podUID", "")))
+        for item in image_ids if _is_kordex_workload(item, expected_images)
+    }
+    kordex_items = [
+        item for item in image_ids
+        if (str(item.get("podNamespace", "")), str(item.get("podUID", ""))) in kordex_pods
+        and not _is_completed_job_container(item)
+    ]
     if not kordex_items:
         return {"podImageIDs": image_ids, "identities": {}}
     cluster_uids = {str(item.get("clusterUID", "")) for item in kordex_items}
@@ -1080,7 +1196,6 @@ def collect_live_runtime_identities(
     runtime_by_node: Dict[str, Tuple[str, List[str]]] = {}
     seen: set[Tuple[str, str, str, str, str]] = set()
     for item in kordex_items:
-        img = item.get("image", "")
         iid = item.get("imageID", "")
         node_name = str(item.get("nodeName", "")).strip()
         if not iid:
@@ -1213,12 +1328,11 @@ def bind_running_images_to_manifest(
     archive_mismatches: List[Dict[str, str]] = []
     verified_archives: Dict[Tuple[str, str], Dict[str, Any]] = {}
     bundle_path = manifest_path.with_name(f"{manifest_path.name}.cosign.bundle.json")
-    manifest = verify_cosign_signed_inventory(
+    manifest, inventory_sha256 = verify_cosign_signed_inventory(
         manifest_path, bundle_path, public_key_path,
         artifact_dir=artifact_dir, cosign_bin=cosign_bin, runner_fn=tool_runner_fn,
     )
     signature_verified = True
-    raw = read_owner_private_file(manifest_path, maximum_bytes=2 * 1024 * 1024)
 
     by_tag = {entry.get("tag", ""): entry for entry in manifest.get("artifacts", []) if entry.get("tag")}
     inventory_components = {str(entry.get("component", "")) for entry in manifest.get("artifacts", [])}
@@ -1231,11 +1345,19 @@ def bind_running_images_to_manifest(
     matched_components: set[str] = set()
     runtime_evidence = collect_live_runtime_identities(
         kube_context, kubectl_command, namespace, expected_cluster_uid,
+        expected_images=tuple(by_tag),
     )
     image_ids = runtime_evidence["podImageIDs"]
     rt_map = runtime_evidence["identities"]
+    kordex_pod_keys = {
+        (str(item.get("podNamespace", "")), str(item.get("podUID", "")))
+        for item in image_ids if _is_kordex_workload(item, tuple(by_tag))
+    }
 
     for running in image_ids:
+        pod_key = (str(running.get("podNamespace", "")), str(running.get("podUID", "")))
+        if pod_key not in kordex_pod_keys:
+            continue
         image = running.get("image", "")
         image_id = running.get("imageID", "")
         node_name = str(running.get("nodeName", "")).strip()
@@ -1243,8 +1365,7 @@ def bind_running_images_to_manifest(
             continue
         entry = by_tag.get(image)
         if entry is None:
-            if "kordex" in image.lower():
-                unmatched_kordex.append(image)
+            unmatched_kordex.append(image or f"{running.get('podNamespace', '')}/{running.get('pod', '')}:{running.get('container', '')}")
             continue
         if not _is_verifiable_container_state(running):
             digest_mismatches.append({"image": image, "imageID": image_id, "nodeName": node_name,
@@ -1326,7 +1447,7 @@ def bind_running_images_to_manifest(
     missing_required_components = sorted(required_component_set - matched_components)
     return {
         "matched": bool(matches) and not unmatched_kordex and not digest_mismatches and not archive_mismatches and not missing_required_components,
-        "inventorySha256": hashlib.sha256(raw).hexdigest(),
+        "inventorySha256": inventory_sha256,
         "verifiedSourceCommit": str(manifest.get("sourceCommit", "")),
         "signatureVerified": signature_verified,
         "ociArchiveContentsVerified": bool(verified_archives) and not archive_mismatches,
@@ -1827,7 +1948,6 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
         pf_edge.terminate()
         pf_edge.wait(timeout=5)
 
-    pod_images = collect_pod_image_ids(kc, ns, expected_cluster_uid=target_cluster_uid)
     artifact_manifest = getattr(args, "artifact_manifest", None)
     artifact_dir = getattr(args, "artifact_dir", None)
     artifact_pubkey = getattr(args, "artifact_pubkey", None)
@@ -1841,6 +1961,9 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
         artifact_dir=artifact_dir,
         public_key_path=artifact_pubkey,
     )
+    pod_images = artifact_binding.get("podImageIDs")
+    if not isinstance(pod_images, list):
+        pod_images = collect_pod_image_ids(kc, ns, expected_cluster_uid=target_cluster_uid)
     meta = {
         "namespace": ns, "releaseName": rel, "hubIp": hub_ip, "hubClusterUid": target_cluster_uid,
         "hubKubeconfig": str(args.kubeconfig) if args.kubeconfig else "", "hubContext": args.kube_context,
@@ -1972,7 +2095,6 @@ def execute_connect(args: argparse.Namespace) -> Dict[str, Any]:
 
     if not connected:
         raise RuntimeError(f"Cluster {cname} ({cluster_id}) did not report fresh inventory within 90s")
-    agent_images = collect_pod_image_ids(spoke_kc, "kordex-system", expected_cluster_uid=spoke_uid)
     artifact_manifest = getattr(args, "artifact_manifest", None) or (Path(meta["artifactManifest"]) if meta.get("artifactManifest") else None)
     artifact_dir = getattr(args, "artifact_dir", None) or (Path(meta["artifactDir"]) if meta.get("artifactDir") else None)
     artifact_pubkey = getattr(args, "artifact_pubkey", None) or (Path(meta["artifactPubkey"]) if meta.get("artifactPubkey") else None)
@@ -1986,6 +2108,9 @@ def execute_connect(args: argparse.Namespace) -> Dict[str, Any]:
         artifact_dir=artifact_dir,
         public_key_path=artifact_pubkey,
     )
+    agent_images = artifact_binding.get("podImageIDs")
+    if not isinstance(agent_images, list):
+        agent_images = collect_pod_image_ids(spoke_kc, "kordex-system", expected_cluster_uid=spoke_uid)
     return {
         "clusterName": cname, "clusterId": cluster_id, "spokeClusterUid": spoke_uid,
         "profile": args.profile, "connected": True, "nodesReported": nodes_count,
@@ -2017,7 +2142,6 @@ def execute_status(args: argparse.Namespace) -> Dict[str, Any]:
         pf_edge.terminate()
         pf_kc.wait(timeout=5)
         pf_edge.wait(timeout=5)
-    pod_images = collect_pod_image_ids(hub_kc, ns, expected_cluster_uid=str(meta.get("hubClusterUid", "")))
     artifact_manifest = getattr(args, "artifact_manifest", None) or (Path(meta["artifactManifest"]) if meta.get("artifactManifest") else None)
     artifact_dir = getattr(args, "artifact_dir", None) or (Path(meta["artifactDir"]) if meta.get("artifactDir") else None)
     artifact_pubkey = getattr(args, "artifact_pubkey", None) or (Path(meta["artifactPubkey"]) if meta.get("artifactPubkey") else None)
@@ -2032,6 +2156,9 @@ def execute_status(args: argparse.Namespace) -> Dict[str, Any]:
         artifact_dir=artifact_dir,
         public_key_path=artifact_pubkey,
     )
+    pod_images = artifact_binding.get("podImageIDs")
+    if not isinstance(pod_images, list):
+        pod_images = collect_pod_image_ids(hub_kc, ns, expected_cluster_uid=str(meta.get("hubClusterUid", "")))
     return {"dashboardUrl": meta["dashboardUrl"], "apiUrl": meta["apiUrl"], "healthz": hz, "readyz": rz, "clusters": clusters, "runningPodImageIDs": pod_images, "runtimeArtifactBinding": artifact_binding}
 
 

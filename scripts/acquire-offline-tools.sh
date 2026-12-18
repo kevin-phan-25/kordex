@@ -55,23 +55,25 @@ download() {
   curl -fsSL --retry 3 --retry-delay 2 --output "$2" "$1"
 }
 
-# Use the repository-pinned bootstrap Cosign to verify every downloaded Cosign
-# release binary and kubectl certificate. Do not trust an arbitrary PATH cosign.
-COSIGN_BOOTSTRAP_VERSION="$(python3 - "$ROOT/scripts/community-local-build-tools.json" <<'PY'
+# Use a digest-pinned Cosign binary for this host architecture to verify every
+# downloaded Cosign release binary and kubectl certificate. Do not trust PATH.
+case "$(uname -m)" in
+  x86_64) host_cosign_arch=linux-amd64 ;;
+  aarch64|arm64) host_cosign_arch=linux-arm64 ;;
+  *) echo "unsupported host architecture for offline-tool acquisition" >&2; exit 2 ;;
+esac
+read -r COSIGN_BOOTSTRAP_VERSION COSIGN_BOOTSTRAP_SHA256 < <(python3 - "$ROOT/scripts/community-local-build-tools.json" "$host_cosign_arch" <<'PY'
 import json, sys
-print(json.load(open(sys.argv[1], encoding="utf-8"))["cosignBootstrap"])
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+pin = data["quickstartVerifier"]["cosign"][sys.argv[2]]
+print(pin["version"], pin["sha256"])
 PY
-)"
-COSIGN_BOOTSTRAP_SHA256="$(python3 - "$ROOT/scripts/community-local-build-tools.json" <<'PY'
-import json, sys
-print(json.load(open(sys.argv[1], encoding="utf-8"))["cosignBootstrapSha256"])
-PY
-)"
+)
 [[ "$COSIGN_BOOTSTRAP_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$COSIGN_BOOTSTRAP_SHA256" =~ ^[a-f0-9]{64}$ ]] || {
   echo "pinned Cosign bootstrap identity is malformed" >&2; exit 2;
 }
 COSIGN_BOOTSTRAP="$tmp/cosign-bootstrap"
-download "https://github.com/sigstore/cosign/releases/download/${COSIGN_BOOTSTRAP_VERSION}/cosign-linux-amd64" "$COSIGN_BOOTSTRAP"
+download "https://github.com/sigstore/cosign/releases/download/${COSIGN_BOOTSTRAP_VERSION}/cosign-${host_cosign_arch}" "$COSIGN_BOOTSTRAP"
 [[ "$(sha256sum "$COSIGN_BOOTSTRAP" | awk '{print $1}')" == "$COSIGN_BOOTSTRAP_SHA256" ]] || {
   echo "Cosign bootstrap binary SHA-256 mismatch" >&2; exit 1;
 }
@@ -221,7 +223,7 @@ PY
   chmod 0555 "$cosign_binary"
   printf 'cosign\t%s\t%s\t%s\t%s\t%s\tcosign-kms\t%s\n' \
     "$COSIGN_VERSION" "$architecture" "$actual_digest" "$actual_digest" "$cosign_url" \
-    "f4cea466e5e887a45da5031757fa1d32655d83420639dc1758749b744179f126" >> "$tmp/offline-tools.tsv"
+    "$COSIGN_RELEASE_KEY_SHA256" >> "$tmp/offline-tools.tsv"
 done
 
 # Skopeo is an optional addition for M3 operator bundles. When supplied, both

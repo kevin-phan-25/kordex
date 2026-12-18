@@ -23,6 +23,9 @@ chmod 0755 "$TMP/cosign-fixture"
 printf 'fixture cosign release public key\n' > "$TMP/cosign-release.pub"
 COSIGN_FIXTURE_SHA="$(sha256sum "$TMP/cosign-fixture" | awk '{print $1}')"
 COSIGN_TEST_KEY_SHA="$(sha256sum "$TMP/cosign-release.pub" | awk '{print $1}')"
+# The copied verifier's fixed upstream signer is replaced only in this isolated
+# fixture so its synthetic release key can exercise the same generated-lock path.
+sed -i "s/f4cea466e5e887a45da5031757fa1d32655d83420639dc1758749b744179f126/$COSIGN_TEST_KEY_SHA/" "$TMP/repo/scripts/verify-offline-tools-lock.sh"
 python3 - "$ROOT/scripts/community-local-build-tools.json" "$TMP/repo/scripts/community-local-build-tools.json" "$COSIGN_FIXTURE_SHA" "$COSIGN_TEST_KEY_SHA" <<'PY'
 import json, pathlib, sys
 source, target, digest, key_digest = sys.argv[1:]
@@ -46,6 +49,7 @@ while (($#)); do
   shift
 done
 [[ -n "$out" && -n "$url" ]]
+if [[ "$url" == *"/cosign-"* ]]; then printf '%s\n' "$url" >> "$KORDEX_FAKE_COSIGN_URL_LOG"; fi
 mkdir -p "$(dirname "$out")"
 case "$url" in
   https://get.helm.sh/helm-*-linux-*.tar.gz)
@@ -98,6 +102,7 @@ EOF_GPG
 cp "$TMP/cosign-fixture" "$TMP/bin/cosign"
 chmod +x "$TMP/bin/curl" "$TMP/bin/gpg" "$TMP/bin/cosign"
 export KORDEX_COSIGN_FIXTURE="$TMP/cosign-fixture" KORDEX_COSIGN_PUBLIC_KEY="$TMP/cosign-release.pub"
+export KORDEX_FAKE_COSIGN_URL_LOG="$TMP/store/cosign-urls.log"
 openssl genpkey -algorithm ED25519 -out "$TMP/acquisition-private.pem"
 openssl pkey -in "$TMP/acquisition-private.pem" -pubout -out "$TMP/acquisition-public.pem"
 printf '%s\n' 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' > "$TMP/helm-signers.txt"
@@ -115,7 +120,7 @@ for row in $'cosign\tv3.1.4\tlinux-amd64' $'cosign\tv3.1.4\tlinux-arm64'; do
 done
 cmp -s "$TMP/cosign-fixture" "$TMP/acquired/linux-amd64/cosign"
 cmp -s "$TMP/cosign-fixture" "$TMP/acquired/linux-arm64/cosign"
-"$ROOT/scripts/verify-offline-tools-lock.sh" "$TMP/acquired/offline-tools.tsv" \
+"$TMP/repo/scripts/verify-offline-tools-lock.sh" "$TMP/acquired/offline-tools.tsv" \
   "$TMP/acquired/offline-tools.tsv.sig" "$TMP/acquisition-public.pem" "$TMP/helm-signers.txt" >/dev/null
 
 if PATH="$TMP/bin:$PATH" GNUPGHOME="$TMP/gnupg" KORDEX_FAKE_CURL_STORE="$TMP/store" \
@@ -126,6 +131,22 @@ if PATH="$TMP/bin:$PATH" GNUPGHOME="$TMP/gnupg" KORDEX_FAKE_CURL_STORE="$TMP/sto
   exit 1
 fi
 [[ ! -e "$TMP/rejected-cosign-signature" ]]
+
+# Acquisition on ARM64 must bootstrap with the ARM64 Cosign binary, not the
+# previously hard-coded amd64 executable.
+mkdir -p "$TMP/arm-bin"
+cat > "$TMP/arm-bin/uname" <<'EOF_UNAME'
+#!/usr/bin/env bash
+[[ "$1" == -m ]] || exit 2
+printf 'aarch64\n'
+EOF_UNAME
+chmod 0755 "$TMP/arm-bin/uname"
+: > "$KORDEX_FAKE_COSIGN_URL_LOG"
+PATH="$TMP/arm-bin:$TMP/bin:$PATH" GNUPGHOME="$TMP/gnupg" KORDEX_FAKE_CURL_STORE="$TMP/store" \
+  KORDEX_OFFLINE_TOOLS_HELM_SIGNERS_FILE="$TMP/helm-signers.txt" \
+  KORDEX_TOOLS_LOCK_PRIVATE_KEY="$TMP/acquisition-private.pem" KORDEX_TOOLS_LOCK_PUBLIC_KEY="$TMP/acquisition-public.pem" \
+  "$TMP/repo/scripts/acquire-offline-tools.sh" v3.16.4 1.31.3 "$TMP/arm-acquired" >/dev/null
+[[ "$(head -n 1 "$KORDEX_FAKE_COSIGN_URL_LOG")" == *"/v3.1.4/cosign-linux-arm64" ]]
 
 # The optional M3 rows are checked against the committed architecture-specific
 # RPM pin by the real signed-lock verifier. Synthetic rows exercise only the

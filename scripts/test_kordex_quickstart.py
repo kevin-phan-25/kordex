@@ -252,7 +252,7 @@ class TestKordexQuickstart(unittest.TestCase):
                 qs.read_protected_token_file(tok_link)
 
     def test_collect_pod_image_ids_and_contract_invariants(self) -> None:
-        sample = {"items": [{"metadata": {"name": "kordex-api-1", "uid": "pod-uid"}, "spec": {"nodeName": "eval-worker"}, "status": {"containerStatuses": [{"name": "api", "containerID": "containerd://" + "a" * 64, "image": "localhost/kordex-control-plane:dev-058cbe72", "imageID": "sha256:208f8359"}]}}]}
+        sample = {"items": [{"metadata": {"name": "kordex-api-1", "uid": "pod-uid", "labels": {"app.kubernetes.io/name": "kordex-api", "unrelated": "do-not-copy"}}, "spec": {"nodeName": "eval-worker"}, "status": {"containerStatuses": [{"name": "api", "containerID": "containerd://" + "a" * 64, "image": "localhost/kordex-control-plane:dev-058cbe72", "imageID": "sha256:208f8359"}]}}]}
         def run_kubectl(cmd: list[str]) -> str:
             if "namespace" in cmd:
                 return json.dumps({"metadata": {"uid": "cluster-uid"}})
@@ -267,6 +267,7 @@ class TestKordexQuickstart(unittest.TestCase):
         self.assertEqual(ids[0]["podUID"], "pod-uid")
         self.assertEqual(ids[0]["nodeUID"], "node-uid")
         self.assertEqual(ids[0]["containerID"], "containerd://" + "a" * 64)
+        self.assertEqual(ids[0]["podLabels"], {"app.kubernetes.io/name": "kordex-api"})
         sample["items"][0]["status"]["initContainerStatuses"] = [{"name": "migrate", "image": "cp", "imageID": "sha256:init"}]
         ids = qs.collect_pod_image_ids(["kubectl"], "kordex-qs", run_kubectl, expected_cluster_uid="cluster-uid")
         self.assertEqual({item["containerType"] for item in ids}, {"container", "initContainer"})
@@ -323,10 +324,15 @@ class TestKordexQuickstart(unittest.TestCase):
             fake_skopeo = trust_dir / "skopeo"
             fake_skopeo.write_text("#!/bin/sh\necho 'skopeo version 1.24.0'\n", encoding="utf-8")
             os.chmod(fake_skopeo, 0o700)
+            fake_kubectl = trust_dir / "kubectl"
+            fake_kubectl.write_text("#!/bin/sh\nprintf 'clientVersion:\\n  gitVersion: v1.36.4\\n'\n", encoding="utf-8")
+            os.chmod(fake_kubectl, 0o700)
             pins = {
                 "cosignVersion": "v3.1.4", "cosignSha256": qs._sha256_file(fake_cosign),
                 "skopeoVersion": "1.24.0", "skopeoSha256": qs._sha256_file(fake_skopeo),
                 "skopeoPath": str(fake_skopeo),
+                "kubectlVersion": "v1.36.4", "kubectlSha256": qs._sha256_file(fake_kubectl),
+                "kubectlPath": str(fake_kubectl),
             }
 
             archive = cand_dir / "kordex-control-plane.oci"
@@ -374,19 +380,32 @@ class TestKordexQuickstart(unittest.TestCase):
                 "imageConfigDigest": config_digest, "layerDiffIDs": [layer_diff], "sourceRevision": revision,
             }
             staged_seen: list[Path] = []
+            skopeo_calls: list[list[str]] = []
+            mutate_candidate_during_cosign = {"enabled": False}
 
-            def make_runner(*, signature_ok: bool = True, raw: bytes = raw_manifest, config: str = cfg_json):
-                def run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess:
+            def make_runner(*, signature_ok: bool = True, raw: bytes = raw_manifest,
+                            copied_raw: bytes | None = None, config: str = cfg_json):
+                def run(cmd: list[str], **kw: object) -> subprocess.CompletedProcess:
                     actual = cmd[cmd.index("--") + 1:] if cmd and cmd[0] == "/usr/bin/unshare" else cmd
                     if actual[0] == str(fake_cosign):
                         self.assertEqual(actual[1], "verify-blob")
                         self.assertIn("--insecure-ignore-tlog=true", actual)
                         self.assertNotIn("--offline=true", actual)
                         self.assertEqual(actual[actual.index("--key") + 1], str(trusted_pub))
-                        self.assertEqual(actual[actual.index("--bundle") + 1], str(bundle))
+                        staged_bundle = Path(actual[actual.index("--bundle") + 1])
+                        staged_inventory = Path(actual[-1])
+                        self.assertNotEqual(staged_bundle, bundle)
+                        self.assertNotEqual(staged_inventory, inventory_path)
+                        self.assertEqual(staged_bundle.stat().st_mode & 0o777, 0o400)
+                        self.assertEqual(staged_inventory.stat().st_mode & 0o777, 0o400)
+                        self.assertNotIn("tcp://", str(kw.get("env", {})))
                         valid = signature_ok and hashlib.sha256(Path(actual[-1]).read_bytes()).hexdigest() == signed_payload_sha
+                        if mutate_candidate_during_cosign["enabled"]:
+                            inventory_path.write_text('{"sourceCommit":"' + "f" * 40 + '","artifacts":[]}', encoding="utf-8")
+                            bundle.write_text('{"tampered":true}', encoding="utf-8")
                         return subprocess.CompletedProcess(cmd, 0 if valid else 1, "", "" if valid else "signature mismatch")
                     if actual[0] == str(fake_skopeo) and actual[1] == "copy":
+                        skopeo_calls.append(actual)
                         self.assertIn("--preserve-digests", actual)
                         source_ref = next(arg for arg in actual if arg.startswith("oci-archive:"))
                         staged = Path(source_ref.split(":", 1)[1])
@@ -396,7 +415,9 @@ class TestKordexQuickstart(unittest.TestCase):
                         staged_seen.append(staged)
                         return subprocess.CompletedProcess(cmd, 0, "", "")
                     if actual[0] == str(fake_skopeo) and actual[1:3] == ["inspect", "--raw"]:
-                        return subprocess.CompletedProcess(cmd, 0, raw, "")
+                        skopeo_calls.append(actual)
+                        inspected_raw = raw if actual[-1].startswith("oci-archive:") or copied_raw is None else copied_raw
+                        return subprocess.CompletedProcess(cmd, 0, inspected_raw, "")
                     if actual[0] == str(fake_skopeo) and actual[1:3] == ["inspect", "--config"]:
                         return subprocess.CompletedProcess(cmd, 0, config, "")
                     raise AssertionError(f"Unexpected verification tool call: {cmd}")
@@ -429,6 +450,9 @@ class TestKordexQuickstart(unittest.TestCase):
             self.assertEqual(verified["matches"][0]["runtimeProvider"], "podman")
             self.assertTrue(staged_seen)
             self.assertFalse(staged_seen[-1].exists(), "staged archive must be removed after verification")
+            self.assertLess(skopeo_calls.index(next(call for call in skopeo_calls if call[1:3] == ["inspect", "--raw"])),
+                            skopeo_calls.index(next(call for call in skopeo_calls if call[1] == "copy")),
+                            "source archive manifest is inspected before Skopeo platform resolution")
             no_pods = bind(pod_images=[])
             self.assertFalse(no_pods["matched"])
             self.assertEqual(no_pods["missingRequiredComponents"], ["control-plane"])
@@ -437,6 +461,16 @@ class TestKordexQuickstart(unittest.TestCase):
                                        containerExitCode=0)
             with_completed_job = bind(pod_images=[pod, completed_bootstrap])
             self.assertTrue(with_completed_job["matched"])
+            failed_job = dict(pod, pod="kordex-bootstrap-failed", podUID="failed-job-uid",
+                              podOwnerKind="Job", phase="Failed", containerState="terminated", containerExitCode=1)
+            with_failed_job = bind(pod_images=[pod, failed_job])
+            self.assertFalse(with_failed_job["matched"])
+            self.assertTrue(any("not an active Pod container" in item["reason"] for item in with_failed_job["digestMismatches"]))
+            unknown_sidecar = dict(pod, image="docker.io/library/busybox:latest", container="sidecar",
+                                   containerID="containerd://" + "d" * 64)
+            with_unknown_sidecar = bind(pod_images=[pod, unknown_sidecar])
+            self.assertFalse(with_unknown_sidecar["matched"])
+            self.assertIn("docker.io/library/busybox:latest", with_unknown_sidecar["unmatchedKordexImages"])
             with self.assertRaises(ValueError):
                 qs._validate_signed_inventory({**inventory, "artifacts": [{**inventory["artifacts"][0], "archiveFile": "../escape.oci"}]})
             arm_entry = {**inventory["artifacts"][0], "tag": "localhost/kordex-control-plane:arm64",
@@ -452,19 +486,28 @@ class TestKordexQuickstart(unittest.TestCase):
                         required_components=("agent",), artifact_dir=cand_dir, public_key_path=trusted_pub,
                         cosign_bin=fake_cosign, tool_runner_fn=make_runner(),
                     )
-            # A multi-platform index must be resolved to exactly the signed target platform.
+            # Ambiguous index archives are rejected before Skopeo can select a platform.
             multi_index = json.dumps({"schemaVersion": 2, "manifests": [
                 {"digest": manifest_digest, "platform": {"os": "linux", "architecture": "amd64"}},
                 {"digest": "sha256:" + "e" * 64, "platform": {"os": "linux", "architecture": "arm64"}},
             ]}).encode()
             mismatch = bind(runner=make_runner(raw=multi_index))
             self.assertFalse(mismatch["matched"])
-            self.assertIn("exactly one platform manifest", mismatch["archiveMismatches"][0]["reason"])
+            self.assertIn("unambiguous single-image manifest", mismatch["archiveMismatches"][0]["reason"])
+            substituted_copy = json.dumps({"schemaVersion": 2, "config": {"digest": "sha256:" + "e" * 64}}).encode()
+            mismatch = bind(runner=make_runner(copied_raw=substituted_copy))
+            self.assertFalse(mismatch["matched"])
+            self.assertIn("Skopeo changed OCI manifest content", mismatch["archiveMismatches"][0]["reason"])
             wrong_arch_config = json.dumps({"os": "linux", "architecture": "arm64", "rootfs": {"diff_ids": [layer_diff]},
                 "config": {"Labels": {"org.opencontainers.image.revision": revision}}})
             mismatch = bind(runner=make_runner(config=wrong_arch_config))
             self.assertFalse(mismatch["matched"])
             self.assertIn("platform mismatch", mismatch["archiveMismatches"][0]["reason"])
+            wrong_revision_config = json.dumps({"os": "linux", "architecture": "amd64", "rootfs": {"diff_ids": [layer_diff]},
+                "config": {"Labels": {"org.opencontainers.image.revision": "f" * 40}}})
+            mismatch = bind(runner=make_runner(config=wrong_revision_config))
+            self.assertFalse(mismatch["matched"])
+            self.assertIn("sourceRevision mismatch", mismatch["archiveMismatches"][0]["reason"])
 
             # Candidate-supplied trust key and invalid Cosign signature fail closed.
             with self.assertRaises(PermissionError):
@@ -478,16 +521,35 @@ class TestKordexQuickstart(unittest.TestCase):
                     )
             with self.assertRaises(ValueError):
                 bind(runner=make_runner(signature_ok=False))
+            key_link = cand_dir / "linked-trust.pub"
+            key_link.symlink_to(trusted_pub)
+            with self.assertRaisesRegex(PermissionError, "symlinked trusted signing key"):
+                qs.verify_cosign_signed_inventory(inventory_path, bundle, key_link, artifact_dir=cand_dir,
+                                                   cosign_bin=fake_cosign, runner_fn=make_runner())
             bad_tool_pins = dict(pins, cosignSha256="0" * 64)
             with patch.object(qs, "_verification_tool_lock", return_value=bad_tool_pins):
                 with self.assertRaises(PermissionError):
                     qs.verify_cosign_signed_inventory(inventory_path, bundle, trusted_pub, artifact_dir=cand_dir, cosign_bin=fake_cosign)
+            bad_skopeo_pins = dict(pins, skopeoSha256="0" * 64)
+            with patch.object(qs, "_verification_tool_lock", return_value=bad_skopeo_pins):
+                with self.assertRaisesRegex(PermissionError, "digest mismatch"):
+                    qs.verify_oci_archive_with_skopeo(archive, inventory["artifacts"][0], runner_fn=make_runner(), skopeo_bin=fake_skopeo)
 
             # A forged source revision changes the signed inventory bytes and is rejected by Cosign.
             inventory_path.write_text(json.dumps({**inventory, "artifacts": [{**inventory["artifacts"][0], "sourceRevision": "f" * 40}]}), encoding="utf-8")
             with self.assertRaises(ValueError):
                 bind()
             inventory_path.write_text(json.dumps(inventory), encoding="utf-8")
+
+            # The exact inventory that Cosign verified is parsed even if source paths change concurrently.
+            mutate_candidate_during_cosign["enabled"] = True
+            staged_result = bind()
+            mutate_candidate_during_cosign["enabled"] = False
+            self.assertTrue(staged_result["matched"])
+            self.assertEqual(staged_result["verifiedSourceCommit"], revision)
+            self.assertEqual(staged_result["inventorySha256"], signed_payload_sha)
+            inventory_path.write_text(json.dumps(inventory), encoding="utf-8")
+            bundle.write_text('{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json"}', encoding="utf-8")
 
             # Substituted OCI manifest, wrong-node CRI identity and tampered archive all fail closed.
             substituted = json.dumps({"schemaVersion": 2, "config": {"digest": "sha256:" + "f" * 64}}).encode()
@@ -502,6 +564,13 @@ class TestKordexQuickstart(unittest.TestCase):
             mismatch = bind()
             self.assertFalse(mismatch["matched"])
             self.assertIn("Archive SHA-256 mismatch", mismatch["archiveMismatches"][0]["reason"])
+            archive.unlink()
+            external_archive = root / "outside.oci"
+            external_archive.write_bytes(archive_bytes)
+            archive.symlink_to(external_archive)
+            mismatch = bind()
+            self.assertFalse(mismatch["matched"])
+            self.assertTrue(mismatch["archiveMismatches"])
             with self.assertRaises(TypeError):
                 qs.bind_running_images_to_manifest(
                     [pod], inventory_path, kubectl_command=["kubectl"], namespace="kordex-system",
@@ -533,6 +602,7 @@ class TestKordexQuickstart(unittest.TestCase):
             "nodeName": "eval-worker", "containerID": "containerd://" + container_id,
             "container": "api", "containerState": "running", "phase": "Running",
             "image": "localhost/kordex-control-plane:dev", "imageID": image_ref,
+            "podOwnerKind": "ReplicaSet", "podOwnerName": "kordex-api", "podLabels": {"app.kubernetes.io/name": "kordex-api"},
         }
         seen: list[list[str]] = []
         cluster_label = {"value": "eval-hub"}
@@ -560,7 +630,18 @@ class TestKordexQuickstart(unittest.TestCase):
         def trusted_runtime(name: str) -> str | None:
             return "/usr/bin/podman" if name == "podman" else None
 
-        with patch.object(qs, "collect_pod_image_ids", return_value=[item]) as pod_collector, \
+        kubectl_dir = Path(tempfile.mkdtemp(prefix="kordex-test-kubectl-"))
+        kubectl_dir.chmod(0o700)
+        self.addCleanup(lambda: __import__("shutil").rmtree(kubectl_dir, ignore_errors=True))
+        pinned_kubectl = kubectl_dir / "kubectl"
+        pinned_kubectl.write_text("#!/bin/sh\nprintf 'clientVersion:\\n  gitVersion: v1.36.4\\n'\n", encoding="utf-8")
+        os.chmod(pinned_kubectl, 0o700)
+        kubectl_pins = {
+            "kubectlVersion": "v1.36.4", "kubectlSha256": qs._sha256_file(pinned_kubectl),
+            "kubectlPath": str(pinned_kubectl),
+        }
+        with patch.object(qs, "_verification_tool_lock", return_value=kubectl_pins), \
+             patch.object(qs, "collect_pod_image_ids", return_value=[item]) as pod_collector, \
              patch.object(qs, "_trusted_local_runtime_binary", side_effect=trusted_runtime), \
              patch.object(qs, "_docker_local_socket", return_value=None), \
              patch.dict(os.environ, {
@@ -576,7 +657,7 @@ class TestKordexQuickstart(unittest.TestCase):
             identities = evidence["identities"]
             self.assertEqual(evidence["podImageIDs"], [item])
             pod_collector.assert_called_once_with(
-                ["kubectl", "--context", "kind-eval-hub"], "kordex-system", expected_cluster_uid="cluster-uid",
+                [str(pinned_kubectl), "--context", "kind-eval-hub"], "kordex-system", expected_cluster_uid="cluster-uid",
             )
             record = identities[("eval-worker", "pod-uid", container_id, image_ref)]
             self.assertEqual(record["imageConfigDigest"], config_id)
@@ -589,30 +670,34 @@ class TestKordexQuickstart(unittest.TestCase):
 
             # Runtime labels must name the same Kind cluster as the selected Kubernetes context.
             cluster_label["value"] = "other-cluster"
-            with self.assertRaises(RuntimeError):
-                qs.collect_live_runtime_identities("kind-eval-hub", ["kubectl"], "kordex-system", "cluster-uid", runner_fn=fake_runner, probe_fn=fake_probe)
+            with self.assertRaisesRegex(RuntimeError, "not found in active container runtime"):
+                qs.collect_live_runtime_identities("kind-eval-hub", ["kubectl", "--context", "kind-eval-hub"], "kordex-system", "cluster-uid", runner_fn=fake_runner, probe_fn=fake_probe)
             cluster_label["value"] = "eval-hub"
 
             with self.assertRaisesRegex(RuntimeError, "explicit kubectl context"):
                 qs.collect_live_runtime_identities("kind-eval-hub", ["kubectl", "--context", "kind-other"], "kordex-system", "cluster-uid", runner_fn=fake_runner, probe_fn=fake_probe)
 
-            with self.assertRaises(RuntimeError):
-                qs.collect_live_runtime_identities("kind-eval-hub", ["kubectl"], "kordex-system", "wrong-cluster-uid", runner_fn=fake_runner, probe_fn=fake_probe)
+            with self.assertRaisesRegex(RuntimeError, "cluster UID"):
+                qs.collect_live_runtime_identities("kind-eval-hub", ["kubectl", "--context", "kind-eval-hub"], "kordex-system", "wrong-cluster-uid", runner_fn=fake_runner, probe_fn=fake_probe)
 
             wrong_container = dict(item, containerID="containerd://" + "d" * 64)
-            with self.assertRaises(RuntimeError):
+            with self.assertRaisesRegex(RuntimeError, "CRI container identity"):
                 with patch.object(qs, "collect_pod_image_ids", return_value=[wrong_container]):
-                    qs.collect_live_runtime_identities("kind-eval-hub", ["kubectl"], "kordex-system", "cluster-uid", runner_fn=fake_runner, probe_fn=fake_probe)
+                    qs.collect_live_runtime_identities("kind-eval-hub", ["kubectl", "--context", "kind-eval-hub"], "kordex-system", "cluster-uid", runner_fn=fake_runner, probe_fn=fake_probe)
 
             wrong_node = dict(item, nodeName="eval-control-plane")
-            with self.assertRaises(RuntimeError):
+            with self.assertRaisesRegex(RuntimeError, "not found in active container runtime"):
                 with patch.object(qs, "collect_pod_image_ids", return_value=[wrong_node]):
-                    qs.collect_live_runtime_identities("kind-eval-hub", ["kubectl"], "kordex-system", "cluster-uid", runner_fn=fake_runner, probe_fn=fake_probe)
+                    qs.collect_live_runtime_identities("kind-eval-hub", ["kubectl", "--context", "kind-eval-hub"], "kordex-system", "cluster-uid", runner_fn=fake_runner, probe_fn=fake_probe)
 
-            wrong_image = json.dumps({"status": {"id": container_id, "imageRef": "registry.invalid/image@sha256:" + "f" * 64}})
-            with self.assertRaises(RuntimeError):
+            wrong_image = json.dumps({"status": {
+                "id": container_id, "imageRef": "registry.invalid/image@sha256:" + "f" * 64,
+                "metadata": {"name": "api"},
+                "labels": json.loads(crictl_container)["status"]["labels"],
+            }})
+            with self.assertRaisesRegex(RuntimeError, "CRI image reference does not match"):
                 qs.collect_live_runtime_identities(
-                    "kind-eval-hub", ["kubectl"], "kordex-system", "cluster-uid",
+                    "kind-eval-hub", ["kubectl", "--context", "kind-eval-hub"], "kordex-system", "cluster-uid",
                     runner_fn=lambda cmd: wrong_image if cmd[-2:] == ["inspect", container_id] else fake_runner(cmd),
                     probe_fn=fake_probe,
                 )
@@ -627,6 +712,62 @@ class TestKordexQuickstart(unittest.TestCase):
                     runner_fn=lambda cmd: wrong_name if cmd[-2:] == ["inspect", container_id] else fake_runner(cmd),
                     probe_fn=fake_probe,
                 )
+
+        # A successful init container is verified through CRI; a failed Job is never silently omitted.
+        init_item = dict(item, containerType="initContainer", containerState="terminated", containerExitCode=0)
+        with patch.object(qs, "_verification_tool_lock", return_value=kubectl_pins), \
+             patch.object(qs, "collect_pod_image_ids", return_value=[init_item]), \
+             patch.object(qs, "_trusted_local_runtime_binary", side_effect=trusted_runtime), \
+             patch.object(qs, "_docker_local_socket", return_value=None):
+            init_evidence = qs.collect_live_runtime_identities(
+                "kind-eval-hub", ["kubectl", "--context", "kind-eval-hub"], "kordex-system", "cluster-uid",
+                runner_fn=fake_runner, probe_fn=fake_probe,
+            )
+            self.assertEqual(len(init_evidence["identities"]), 1)
+
+        failed_job = dict(item, podOwnerKind="Job", podOwnerName="kordex-bootstrap", phase="Failed",
+                          containerState="terminated", containerExitCode=1)
+        with patch.object(qs, "_verification_tool_lock", return_value=kubectl_pins), \
+             patch.object(qs, "collect_pod_image_ids", return_value=[failed_job]):
+            with self.assertRaisesRegex(RuntimeError, "is not running"):
+                qs.collect_live_runtime_identities(
+                    "kind-eval-hub", ["kubectl", "--context", "kind-eval-hub"], "kordex-system", "cluster-uid",
+                    runner_fn=fake_runner, probe_fn=fake_probe,
+                )
+
+    def test_pinned_kubectl_binary_hash_version_and_location_are_enforced(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory(prefix="kordex-kubectl-pin-") as td:
+            outside = Path(td) / "trusted"
+            candidate = Path(td) / "candidate"
+            outside.mkdir(mode=0o700)
+            candidate.mkdir(mode=0o700)
+            kubectl = outside / "kubectl"
+            kubectl.write_text("#!/bin/sh\nprintf 'clientVersion:\\n  gitVersion: v1.36.4\\n'\n", encoding="utf-8")
+            os.chmod(kubectl, 0o700)
+            pins = {"kubectlVersion": "v1.36.4", "kubectlSha256": qs._sha256_file(kubectl), "kubectlPath": str(kubectl)}
+            with patch.object(qs, "_verification_tool_lock", return_value=pins):
+                command = qs._verified_kubectl_command(
+                    ["kubectl", "--context", "kind-eval-hub"], expected_context="kind-eval-hub",
+                )
+                self.assertEqual(command, [str(kubectl), "--context", "kind-eval-hub"])
+                kubectl.write_text("#!/bin/sh\necho substituted\n", encoding="utf-8")
+                with self.assertRaisesRegex(PermissionError, "digest mismatch"):
+                    qs._verified_kubectl_command(
+                        ["kubectl", "--context", "kind-eval-hub"], expected_context="kind-eval-hub",
+                    )
+            packaged_in_candidate = candidate / "kubectl"
+            packaged_in_candidate.write_text("#!/bin/sh\nprintf 'clientVersion:\\n  gitVersion: v1.36.4\\n'\n", encoding="utf-8")
+            os.chmod(packaged_in_candidate, 0o700)
+            candidate_pins = {"kubectlVersion": "v1.36.4", "kubectlSha256": qs._sha256_file(packaged_in_candidate),
+                              "kubectlPath": str(packaged_in_candidate)}
+            with patch.object(qs, "_verification_tool_lock", return_value=candidate_pins):
+                with self.assertRaisesRegex(PermissionError, "outside the candidate bundle"):
+                    qs._verified_kubectl_command(
+                        ["kubectl", "--context", "kind-eval-hub"], expected_context="kind-eval-hub",
+                        candidate_dirs=(candidate,),
+                    )
 
 
 if __name__ == "__main__":
