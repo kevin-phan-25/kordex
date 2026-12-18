@@ -406,6 +406,17 @@ func (s *Store) SyncNodeOperations(ctx context.Context, cluster, key, nonce stri
 		return result, err
 	}
 	defer tx.Rollback(ctx)
+	var agentPublic ed25519.PublicKey
+	if len(input.Reports) > 0 {
+		var encoded []byte
+		if err = tx.QueryRow(ctx, `SELECT public_key FROM agent_identities WHERE cluster_id=$1 AND key_id=$2 AND revoked_at IS NULL AND expires_at>now()`, cluster, key).Scan(&encoded); err != nil {
+			return result, ErrUnauthorized
+		}
+		if len(encoded) != ed25519.PublicKeySize {
+			return result, ErrUnauthorized
+		}
+		agentPublic = ed25519.PublicKey(encoded)
+	}
 	var lifecycleState string
 	err = tx.QueryRow(ctx, "SELECT state FROM lab_lifecycle WHERE cluster_id=$1", cluster).Scan(&lifecycleState)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
@@ -435,20 +446,15 @@ func (s *Store) SyncNodeOperations(ctx context.Context, cluster, key, nonce stri
 		if err != nil {
 			return result, err
 		}
+		if err = validateOperationReportAttestation(op, report, agentPublic); err != nil {
+			return result, ErrUnauthorized
+		}
 		if report.Sequence < op.Sequence {
 			result.Acknowledged[op.ID] = op.Sequence
 			continue
 		}
 		if report.Sequence == op.Sequence {
-			incoming, err := json.Marshal(report)
-			if err != nil {
-				return result, err
-			}
-			previous, err := json.Marshal(op.Status)
-			if err != nil {
-				return result, err
-			}
-			if string(incoming) != string(previous) {
+			if !sameOperationReportContent(report, op.Status) {
 				return result, ErrConflict
 			}
 			result.Acknowledged[op.ID] = op.Sequence
@@ -500,6 +506,17 @@ func (s *Store) SyncNodeOperations(ctx context.Context, cluster, key, nonce stri
 		if action, metadata, changed, auditErr := operationCheckpointAudit(report, op.Status); auditErr != nil {
 			return result, auditErr
 		} else if changed {
+			if report.AgentAttestation != nil {
+				var checkpoint map[string]any
+				if err = json.Unmarshal(metadata, &checkpoint); err != nil {
+					return result, err
+				}
+				checkpoint["agentAttestation"] = report.AgentAttestation
+				metadata, err = json.Marshal(checkpoint)
+				if err != nil {
+					return result, err
+				}
+			}
 			if err = audit(ctx, tx, org, "agent:"+key, action, op.ID, requestID, metadata); err != nil {
 				return result, err
 			}
@@ -575,4 +592,35 @@ func (s *Store) SyncNodeOperations(ctx context.Context, cluster, key, nonce stri
 		return result, err
 	}
 	return result, tx.Commit(ctx)
+}
+
+func operationRequiresExecutionAttestation(action string) bool {
+	switch action {
+	case protocol.UpgradePackages, protocol.UpgradeK3s, protocol.UpgradeNodePool:
+		return true
+	default:
+		return false
+	}
+}
+
+func validateOperationReportAttestation(op NodeOperation, report protocol.OperationReport, public ed25519.PublicKey) error {
+	if !operationRequiresExecutionAttestation(op.Request.Action) && report.AgentAttestation == nil {
+		return nil
+	}
+	if !protocol.VerifyOperationReportAttestation(report, op.Command.Digest(), public) {
+		return ErrUnauthorized
+	}
+	return nil
+}
+
+func sameOperationReportContent(incoming protocol.OperationReport, previous *protocol.OperationReport) bool {
+	if previous == nil {
+		return false
+	}
+	incoming.AgentAttestation = nil
+	prior := *previous
+	prior.AgentAttestation = nil
+	incomingJSON, incomingErr := json.Marshal(incoming)
+	previousJSON, previousErr := json.Marshal(prior)
+	return incomingErr == nil && previousErr == nil && string(incomingJSON) == string(previousJSON)
 }

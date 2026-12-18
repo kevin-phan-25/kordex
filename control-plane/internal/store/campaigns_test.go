@@ -37,6 +37,7 @@ type campaignLab struct {
 	org                          string
 	clusters                     []string
 	keys                         []string
+	agentPrivateKeys             []ed25519.PrivateKey
 	hub                          ed25519.PrivateKey
 	spec                         campaign.Spec
 	k3sPolicy                    *protocol.K3sUpgradePolicy
@@ -144,6 +145,7 @@ func newCampaignLab(t *testing.T, n int) *campaignLab {
 		}
 		l.clusters = append(l.clusters, c.ID)
 		l.keys = append(l.keys, protocol.KeyID(pub))
+		l.agentPrivateKeys = append(l.agentPrivateKeys, priv)
 		l.spec.Selection.ClusterIDs = append(l.spec.Selection.ClusterIDs, c.ID)
 		l.spec.Policies = append(l.spec.Policies, campaign.PolicyBinding{ClusterID: c.ID, Policy: protocol.PolicyReference{Name: "safe", UID: "policy-" + c.ID, Generation: 1}})
 	}
@@ -291,8 +293,8 @@ func (l *campaignLab) tick() store.ScheduleResult {
 func (l *campaignLab) finish(id, phase, reason string) {
 	l.t.Helper()
 	var cluster string
-	var requestData []byte
-	if e := l.db.Pool.QueryRow(l.ctx, "SELECT cluster_id,request FROM node_operations WHERE id=$1", id).Scan(&cluster, &requestData); e != nil {
+	var requestData, commandData []byte
+	if e := l.db.Pool.QueryRow(l.ctx, "SELECT cluster_id,request,command FROM node_operations WHERE id=$1", id).Scan(&cluster, &requestData, &commandData); e != nil {
 		l.t.Fatal(e)
 	}
 	var request protocol.MaintenanceRequest
@@ -328,6 +330,10 @@ func (l *campaignLab) finish(id, phase, reason string) {
 		phases = append(phases, "SafetyChecking", "Preflighting", "Cordoning", "Draining", "Executing", "VerifyingNode", "VerifyingWorkloads", "Uncordoning", "Succeeded")
 	default:
 		l.t.Fatalf("test operation has unsupported lifecycle action %q", request.Action)
+	}
+	var command protocol.MaintenanceCommand
+	if err := json.Unmarshal(commandData, &command); err != nil {
+		l.t.Fatal(err)
 	}
 	events := make([]protocol.PhaseEvent, 0, len(phases))
 	startedAt := time.Now().UTC()
@@ -410,6 +416,14 @@ func (l *campaignLab) finish(id, phase, reason string) {
 			}
 			report.K3sUpgradeCheckpoint = checkpoint
 		}
+	}
+	switch request.Action {
+	case protocol.UpgradePackages, protocol.UpgradeK3s, protocol.UpgradeNodePool:
+		signed, signErr := protocol.SignOperationReport(report, command.Digest(), l.agentPrivateKeys[idx])
+		if signErr != nil {
+			l.t.Fatal(signErr)
+		}
+		report = signed
 	}
 	if _, e := l.db.SyncNodeOperations(l.ctx, cluster, l.keys[idx], store.NewID(), protocol.OperationSync{Reports: []protocol.OperationReport{report}}, store.NewID()); e != nil {
 		l.t.Fatal(e)
@@ -1508,6 +1522,166 @@ func TestUpgradeCampaignSafetyFailurePausesDespiteFailureTolerance(t *testing.T)
 		t.Fatalf("upgrade was not admitted after approval: %+v", issued)
 	}
 	l.finish(issued.Operations[0], "Failed", "WorkloadRecoveryPending")
+	var storedStatus, storedCommand []byte
+	if err = l.db.Pool.QueryRow(l.ctx, "SELECT status,command FROM node_operations WHERE id=$1", issued.Operations[0]).Scan(&storedStatus, &storedCommand); err != nil {
+		t.Fatal(err)
+	}
+	var attested protocol.OperationReport
+	var maintenanceCommand protocol.MaintenanceCommand
+	if err = json.Unmarshal(storedStatus, &attested); err != nil {
+		t.Fatal(err)
+	}
+	if err = json.Unmarshal(storedCommand, &maintenanceCommand); err != nil {
+		t.Fatal(err)
+	}
+	if attested.AgentAttestation == nil || !protocol.VerifyOperationReportAttestation(attested, maintenanceCommand.Digest(), l.agentPrivateKeys[0].Public().(ed25519.PublicKey)) {
+		t.Fatal("durable campaign operation report has no valid Agent attestation")
+	}
+	// A duplicate report is idempotent when delivered with a fresh transport
+	// nonce. Reusing the transport nonce itself remains rejected by beginAgent.
+	duplicateNonce := store.NewID()
+	duplicate, syncErr := l.db.SyncNodeOperations(l.ctx, clusterID, l.keys[0], duplicateNonce, protocol.OperationSync{Reports: []protocol.OperationReport{attested}}, store.NewID())
+	if syncErr != nil || duplicate.Acknowledged[issued.Operations[0]] != attested.Sequence {
+		t.Fatalf("unchanged signed report was not idempotently acknowledged: ack=%v err=%v", duplicate.Acknowledged, syncErr)
+	}
+	if _, syncErr = l.db.SyncNodeOperations(l.ctx, clusterID, l.keys[0], duplicateNonce, protocol.OperationSync{Reports: []protocol.OperationReport{attested}}, store.NewID()); !errors.Is(syncErr, store.ErrUnauthorized) {
+		t.Fatalf("Agent transport nonce replay was accepted: %v", syncErr)
+	}
+
+	tampered := attested
+	tampered.Reason = "ForgedEvidence"
+	tampered.Events = append([]protocol.PhaseEvent(nil), attested.Events...)
+	tampered.Events[len(tampered.Events)-1].Reason = tampered.Reason
+	if _, err = l.db.SyncNodeOperations(l.ctx, clusterID, l.keys[0], store.NewID(), protocol.OperationSync{Reports: []protocol.OperationReport{tampered}}, store.NewID()); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("tampered Agent-attested report was accepted: %v", err)
+	}
+
+	wrongPermit := attested
+	wrongPermit.AgentAttestation = &protocol.OperationReportAttestation{}
+	*wrongPermit.AgentAttestation = *attested.AgentAttestation
+	wrongPermit.AgentAttestation.PermitDigest = strings.Repeat("0", 64)
+	if _, err = l.db.SyncNodeOperations(l.ctx, clusterID, l.keys[0], store.NewID(), protocol.OperationSync{Reports: []protocol.OperationReport{wrongPermit}}, store.NewID()); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("report signed for a different permit digest was accepted: %v", err)
+	}
+
+	_, wrongSigner, keyErr := ed25519.GenerateKey(rand.Reader)
+	if keyErr != nil {
+		t.Fatal(keyErr)
+	}
+	wrongIdentity, signErr := protocol.SignOperationReport(attested, maintenanceCommand.Digest(), wrongSigner)
+	if signErr != nil {
+		t.Fatal(signErr)
+	}
+	if _, err = l.db.SyncNodeOperations(l.ctx, clusterID, l.keys[0], store.NewID(), protocol.OperationSync{Reports: []protocol.OperationReport{wrongIdentity}}, store.NewID()); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("report signed by an unregistered Agent identity was accepted: %v", err)
+	}
+
+	wrongNode := attested
+	wrongNodeCheckpoint := *attested.UpgradeCheckpoint
+	wrongNodeCheckpoint.NodeUID = "replacement-node"
+	wrongNode.UpgradeCheckpoint = &wrongNodeCheckpoint
+	wrongNode, signErr = protocol.SignOperationReport(wrongNode, maintenanceCommand.Digest(), l.agentPrivateKeys[0])
+	if signErr != nil {
+		t.Fatal(signErr)
+	}
+	if _, err = l.db.SyncNodeOperations(l.ctx, clusterID, l.keys[0], store.NewID(), protocol.OperationSync{Reports: []protocol.OperationReport{wrongNode}}, store.NewID()); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("validly signed evidence for another node was accepted: %v", err)
+	}
+
+	wrongOperation := attested
+	wrongOperation.OperationID = store.NewID()
+	wrongOperation, signErr = protocol.SignOperationReport(wrongOperation, maintenanceCommand.Digest(), l.agentPrivateKeys[0])
+	if signErr != nil {
+		t.Fatal(signErr)
+	}
+	if _, err = l.db.SyncNodeOperations(l.ctx, clusterID, l.keys[0], store.NewID(), protocol.OperationSync{Reports: []protocol.OperationReport{wrongOperation}}, store.NewID()); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("report for an unknown operation identity was accepted: %v", err)
+	}
+
+	hubPublic := l.hub.Public().(ed25519.PublicKey)
+	permit, decodeErr := protocol.DecodeMaintenance(maintenanceCommand, map[string]ed25519.PublicKey{protocol.KeyID(hubPublic): hubPublic})
+	if decodeErr != nil {
+		t.Fatal(decodeErr)
+	}
+	if permit.FencingGeneration > 0 {
+		permit.FencingGeneration-- // stale generation relative to the issued permit
+	} else {
+		permit.FencingGeneration++ // initial generation has no older non-negative value
+	}
+	staleCommand, signErr := protocol.SignMaintenance(permit, l.hub)
+	if signErr != nil {
+		t.Fatal(signErr)
+	}
+	wrongFence, signErr := protocol.SignOperationReport(attested, staleCommand.Digest(), l.agentPrivateKeys[0])
+	if signErr != nil {
+		t.Fatal(signErr)
+	}
+	if _, err = l.db.SyncNodeOperations(l.ctx, clusterID, l.keys[0], store.NewID(), protocol.OperationSync{Reports: []protocol.OperationReport{wrongFence}}, store.NewID()); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("report attested against a different fencing generation was accepted: %v", err)
+	}
+
+	conflicting := attested
+	conflicting.Reason = "ConflictingButSignedEvidence"
+	conflicting.Events = append([]protocol.PhaseEvent(nil), attested.Events...)
+	conflicting.Events[len(conflicting.Events)-1].Reason = conflicting.Reason
+	conflicting, signErr = protocol.SignOperationReport(conflicting, maintenanceCommand.Digest(), l.agentPrivateKeys[0])
+	if signErr != nil {
+		t.Fatal(signErr)
+	}
+	if _, err = l.db.SyncNodeOperations(l.ctx, clusterID, l.keys[0], store.NewID(), protocol.OperationSync{Reports: []protocol.OperationReport{conflicting}}, store.NewID()); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("conflicting signed evidence at the same sequence was accepted: %v", err)
+	}
+
+	// Concurrent duplicate submissions serialize on the operation row and all
+	// receive the same durable acknowledgement without duplicate audit events.
+	var wg sync.WaitGroup
+	concurrentErrors := make(chan error, 4)
+	for i := 0; i < cap(concurrentErrors); i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			result, syncErr := l.db.SyncNodeOperations(l.ctx, clusterID, l.keys[0], store.NewID(), protocol.OperationSync{Reports: []protocol.OperationReport{attested}}, store.NewID())
+			if syncErr == nil && result.Acknowledged[issued.Operations[0]] != attested.Sequence {
+				syncErr = errors.New("concurrent report acknowledgement sequence mismatch")
+			}
+			concurrentErrors <- syncErr
+		}()
+	}
+	wg.Wait()
+	close(concurrentErrors)
+	for syncErr := range concurrentErrors {
+		if syncErr != nil {
+			t.Fatalf("concurrent duplicate report failed: %v", syncErr)
+		}
+	}
+
+	var auditCount int
+	if err = l.db.Pool.QueryRow(l.ctx, `SELECT count(*) FROM audit_events WHERE organization_id=$1 AND action='maintenance.upgrade_checkpoint' AND resource_id=$2`, l.org, issued.Operations[0]).Scan(&auditCount); err != nil || auditCount == 0 {
+		t.Fatalf("signed upgrade checkpoint audit was not persisted: count=%d err=%v", auditCount, err)
+	}
+	var auditMetadata []byte
+	if err = l.db.Pool.QueryRow(l.ctx, `SELECT metadata FROM audit_events WHERE organization_id=$1 AND action='maintenance.upgrade_checkpoint' AND resource_id=$2 ORDER BY id DESC LIMIT 1`, l.org, issued.Operations[0]).Scan(&auditMetadata); err != nil {
+		t.Fatalf("read signed upgrade checkpoint audit metadata: %v", err)
+	}
+	var auditRecord map[string]json.RawMessage
+	if err = json.Unmarshal(auditMetadata, &auditRecord); err != nil {
+		t.Fatalf("decode signed upgrade checkpoint audit metadata: %v", err)
+	}
+	var auditedAttestation protocol.OperationReportAttestation
+	if err = json.Unmarshal(auditRecord["agentAttestation"], &auditedAttestation); err != nil || auditedAttestation != *attested.AgentAttestation {
+		t.Fatalf("checkpoint audit did not preserve the Agent signature: %v", err)
+	}
+	verifyOrganizationAuditExport(t, l.ctx, l.db, l.org)
+
+	restarted := openCampaignStore(t, l)
+	var restartedStatus []byte
+	if err = restarted.Pool.QueryRow(l.ctx, "SELECT status FROM node_operations WHERE id=$1", issued.Operations[0]).Scan(&restartedStatus); err != nil {
+		t.Fatalf("read signed report after store restart: %v", err)
+	}
+	var persisted protocol.OperationReport
+	if err = json.Unmarshal(restartedStatus, &persisted); err != nil || !protocol.VerifyOperationReportAttestation(persisted, maintenanceCommand.Digest(), l.agentPrivateKeys[0].Public().(ed25519.PublicKey)) {
+		t.Fatalf("persisted Agent attestation did not survive store restart: %v", err)
+	}
 	l.tick()
 	updated := l.get(c.ID)
 	if updated.Phase != "Paused" || updated.Reason != "SafetyViolation" {

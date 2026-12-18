@@ -194,6 +194,80 @@ func TestExpiredAuthorizationAllowsObservationButCannotStartNewExecution(t *test
 	}
 }
 
+func TestExpiredPermitAllowsOnlyCheckpointAuthorizedRebootContinuation(t *testing.T) {
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	policy := protocol.UpgradePolicy{
+		SchemaVersion: 2, ID: "debian13-kernel", OSFamily: "debian", OSID: "debian", OSMajor: "13", OSPointRelease: "13.8",
+		ArtifactMode: "OfflineArtifacts", ExecutionBackend: "ansible-ee", ActionMarkerVersion: 1,
+		PlaybookCatalogID: "kordex.os-upgrade.debian.v2", ExecutionEnvironment: "registry.example/kordex/ee@sha256:" + strings.Repeat("a", 64),
+		PlaybookDigest: strings.Repeat("b", 64), CollectionsDigest: strings.Repeat("c", 64),
+		Packages:              []protocol.PackagePin{{Name: "linux-image-generic", Version: "6.1.0-1", ArtifactSHA256: strings.Repeat("d", 64)}},
+		ExpectedKernelVersion: "6.1.0-1-generic", Channel: "stable", Reboot: protocol.RebootRequired,
+		ExecutionTimeout: time.Minute, RebootTimeout: time.Minute, VerificationTimeout: time.Minute, MaxAttempts: 1,
+	}
+	planDigest, err := policy.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	permit := protocol.MaintenancePermit{
+		OrganizationID: "11111111-1111-4111-8111-111111111111", ClusterID: "22222222-2222-4222-8222-222222222222", ClusterUID: "cluster-uid",
+		FencingGeneration:  7,
+		MaintenanceRequest: protocol.MaintenanceRequest{OperationID: "2e15e264-6bc4-4574-8e13-11a135b90e58", NodeName: "worker-01", NodeUID: "00c85ae4-f827-42c8-b43b-b1b0085b1781", Policy: protocol.PolicyReference{Name: "kernel", UID: "policy-kernel", Generation: 3}, Action: protocol.UpgradePackages, PlanDigest: planDigest},
+		CampaignID:         "33333333-3333-4333-8333-333333333333", CampaignStage: 1, CampaignPlanGeneration: 2, SnapshotDigest: strings.Repeat("e", 64), Attempt: 1,
+		IssuedAt: now.Add(-2 * time.Minute), NotBefore: now.Add(-2 * time.Minute), ExpiresAt: now.Add(-time.Minute),
+	}
+	command, err := protocol.SignMaintenance(permit, privateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := AnsibleJobRequest{
+		OperationID: permit.OperationID, ClusterID: permit.ClusterID, ClusterUID: permit.ClusterUID,
+		NodeName: permit.NodeName, NodeUID: permit.NodeUID, MachineID: strings.Repeat("f", 32),
+		BootID: "44444444-4444-4444-8444-444444444444", PlanDigest: planDigest, Phase: EEPhaseReboot,
+		Policy: policy, Command: command, RebootAuthorized: true,
+	}
+	executor := &AnsibleJobExecutor{
+		AuthorizationKeys:          map[string]ed25519.PublicKey{protocol.KeyID(publicKey): publicKey},
+		RequireSignedAuthorization: true, Now: func() time.Time { return now },
+	}
+	if err = executor.requireFreshAuthorization(request); err != nil {
+		t.Fatalf("verified reboot continuation was denied after its permit expired: %v", err)
+	}
+	for name, mutate := range map[string]func(*AnsibleJobRequest){
+		"missing explicit reboot authorization": func(r *AnsibleJobRequest) { r.RebootAuthorized = false },
+		"wrong operation":                       func(r *AnsibleJobRequest) { r.OperationID = "44444444-4444-4444-8444-444444444444" },
+		"wrong cluster":                         func(r *AnsibleJobRequest) { r.ClusterID = "55555555-5555-4555-8555-555555555555" },
+		"wrong node":                            func(r *AnsibleJobRequest) { r.NodeUID = "other-node" },
+		"wrong plan":                            func(r *AnsibleJobRequest) { r.PlanDigest = strings.Repeat("f", 64) },
+		"new package phase":                     func(r *AnsibleJobRequest) { r.Phase = EEPhaseApply; r.RebootAuthorized = false },
+		"policy prohibits reboot":               func(r *AnsibleJobRequest) { r.Policy.Reboot = protocol.RebootNever },
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := request
+			mutate(&changed)
+			if err := executor.requireFreshAuthorization(changed); err == nil {
+				t.Fatal("expired permit authorized a request outside the checkpointed reboot continuation")
+			}
+		})
+	}
+	tooEarly := permit
+	tooEarly.IssuedAt = now
+	tooEarly.NotBefore = now.Add(time.Minute)
+	tooEarly.ExpiresAt = now.Add(2 * time.Minute)
+	tooEarlyCommand, err := protocol.SignMaintenance(tooEarly, privateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Command = tooEarlyCommand
+	if err = executor.requireFreshAuthorization(request); err == nil {
+		t.Fatal("reboot continuation bypassed permit not-before time")
+	}
+}
+
 // newExecutionFakeClient models only the Job fields defaulted by the
 // kube-apiserver. TestEnvtestJobDefaultsAndGeneratedLabels verifies this test
 // double against a real API server before the verifier relies on those fields.
