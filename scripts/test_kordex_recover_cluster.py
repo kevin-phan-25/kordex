@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -23,6 +24,19 @@ class TestKordexRecoverCluster(unittest.TestCase):
                 rec.read_protected_token(tok)
             os.chmod(tok, 0o600)
             self.assertEqual(rec.read_protected_token(tok), "secret-token")
+            link = Path(td) / "token-link"
+            link.symlink_to(tok)
+            with self.assertRaises(PermissionError):
+                rec.read_protected_token(link)
+            oversized = Path(td) / "oversized-token"
+            oversized.write_bytes(b"x" * 16385)
+            os.chmod(oversized, 0o600)
+            with self.assertRaises(ValueError):
+                rec.read_protected_token(oversized)
+            non_regular = Path(td) / "fifo"
+            os.mkfifo(non_regular, 0o600)
+            with self.assertRaises(PermissionError):
+                rec.read_protected_token(non_regular)
 
             ca = Path(td) / "ca.crt"
             ca.write_text("CERT", encoding="utf-8")

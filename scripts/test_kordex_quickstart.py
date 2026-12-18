@@ -8,11 +8,18 @@ import json
 import os
 import stat
 import tempfile
+import threading
+import time
+import base64
+import urllib.parse
+import urllib.request
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import scripts.kordex_quickstart as qs
+import scripts.kordex_recover_cluster as qsrec
 
 
 class TestKordexQuickstart(unittest.TestCase):
@@ -69,23 +76,42 @@ class TestKordexQuickstart(unittest.TestCase):
         self.assertTrue(plan["preservesCRDs"])
         self.assertEqual(plan["commands"][0][0:2], ["helm", "uninstall"])
 
-        args = argparse.Namespace(kubeconfig=None, kube_context="kind-eval", namespace="kordex-qs", release_name="kordex", state_dir=None)
-        # Non-zero helm failure MUST propagate (not silently swallowed)
-        def failing_runner(cmd, **kwargs):
-            return SimpleNamespace(returncode=1, stdout="", stderr="Error: Kubernetes cluster unreachable")
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            state_dir.mkdir(mode=0o700)
+            state = {"namespace": "kordex-qs", "releaseName": "kordex", "hubClusterUid": "hub-uid"}
+            (state_dir / "quickstart-state.json").write_text(json.dumps(state), encoding="utf-8")
+            os.chmod(state_dir / "quickstart-state.json", 0o600)
+            args = argparse.Namespace(kubeconfig=None, kube_context="kind-eval", namespace="kordex-qs", release_name="kordex", state_dir=state_dir)
+            failed_commands = []
 
-        with self.assertRaises(RuntimeError) as ctx:
-            qs.execute_down(args, runner_fn=failing_runner)
-        self.assertIn("helm uninstall", str(ctx.exception))
+            def failing_runner(cmd, **kwargs):
+                failed_commands.append(cmd)
+                if "get" in cmd and "namespace" in cmd:
+                    return SimpleNamespace(returncode=0, stdout="hub-uid\n", stderr="")
+                if cmd[0] == "helm":
+                    return SimpleNamespace(returncode=1, stdout="", stderr="Error: Kubernetes cluster unreachable")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-        # Explicit "release: not found" is idempotent
-        def not_found_runner(cmd, **kwargs):
-            if cmd[0] == "helm":
-                return SimpleNamespace(returncode=1, stdout="", stderr="Error: uninstall: Release not loaded: kordex: release: not found")
-            return SimpleNamespace(returncode=0, stdout="", stderr="")
+            with self.assertRaises(RuntimeError) as ctx:
+                qs.execute_down(args, runner_fn=failing_runner)
+            self.assertIn("helm uninstall", str(ctx.exception))
+            self.assertEqual(sum(cmd[0] == "helm" for cmd in failed_commands), 1)
+            self.assertFalse(any(cmd[0] == "kubectl" and "delete" in cmd for cmd in failed_commands))
 
-        res = qs.execute_down(args, runner_fn=not_found_runner)
-        self.assertTrue(res["uninstalled"])
+            def not_found_runner(cmd, **kwargs):
+                if "get" in cmd and "namespace" in cmd:
+                    return SimpleNamespace(returncode=0, stdout="hub-uid\n", stderr="")
+                if cmd[0] == "helm":
+                    return SimpleNamespace(returncode=1, stdout="", stderr="Error: uninstall: Release not loaded: kordex: release: not found")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            res = qs.execute_down(args, runner_fn=not_found_runner)
+            self.assertTrue(res["uninstalled"])
+
+            args.expected_kube_system_uid = "different-uid"
+            with self.assertRaisesRegex(RuntimeError, "differs from the recorded"):
+                qs.execute_down(args, runner_fn=not_found_runner)
 
     def test_target_cluster_identity_verification_rejects_mismatch_and_colocated(self) -> None:
         uid = qs.verify_target_cluster_identity(["kubectl"], expected_uid="uid-1", runner_fn=lambda _: "uid-1\n")
@@ -94,6 +120,113 @@ class TestKordexQuickstart(unittest.TestCase):
             qs.verify_target_cluster_identity(["kubectl"], expected_uid="uid-1", runner_fn=lambda _: "uid-WRONG\n")
         with self.assertRaises(RuntimeError):
             qs.verify_target_cluster_identity(["kubectl"], forbidden_uid="uid-hub", runner_fn=lambda _: "uid-hub\n")
+
+    def test_noninteractive_target_requires_expected_cluster_identity(self) -> None:
+        with mock.patch.object(qs.sys.stdin, "isatty", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "requires --expected-kube-system-uid"):
+                qs.confirm_target_cluster_identity(["kubectl"], expected_uid="", label="managed-cluster", runner_fn=lambda _: "uid-1\n")
+
+    def test_state_and_token_files_reject_symlink_fifo_and_oversize(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            secret = root / "secret"
+            secret.write_text("synthetic-only\n", encoding="utf-8")
+            os.chmod(secret, 0o600)
+            link = root / "link"
+            link.symlink_to(secret)
+            with self.assertRaises(PermissionError):
+                qs.read_owner_private_file(link)
+            token_link = root / "token-link"
+            token_link.symlink_to(secret)
+            with self.assertRaises(PermissionError):
+                qsrec.read_protected_token(token_link)
+            oversized = root / "oversized"
+            oversized.write_bytes(b"x" * 16385)
+            os.chmod(oversized, 0o600)
+            with self.assertRaises(ValueError):
+                qsrec.read_protected_token(oversized)
+
+    def test_credential_paths_reject_writable_nonsticky_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            unsafe_parent = root / "unsafe"
+            unsafe_parent.mkdir(mode=0o700)
+            credential = unsafe_parent / "credential"
+            credential.write_text("synthetic-only\n", encoding="utf-8")
+            os.chmod(credential, 0o600)
+            os.chmod(unsafe_parent, 0o777)
+            try:
+                with self.assertRaisesRegex(PermissionError, "group/world writable"):
+                    qs.read_owner_private_file(credential)
+                with self.assertRaisesRegex(PermissionError, "group/world writable"):
+                    qs.validate_private_state_dir(unsafe_parent / "state")
+            finally:
+                os.chmod(unsafe_parent, 0o700)
+
+    def test_pkce_browser_flow_uses_state_code_verifier_and_userinfo(self) -> None:
+        issuer = "https://id.example.test/realms/kordex"
+        ca = Path("/dev/null")
+        captured: dict[str, str] = {}
+        original_http = qs._http_json
+
+        def browser_open(url: str, **_kwargs: object) -> bool:
+            captured.update(urllib.parse.parse_qs(urllib.parse.urlsplit(url).query))
+            callback_done = threading.Event()
+
+            def callback() -> None:
+                try:
+                    time.sleep(0.05)
+                    query = urllib.parse.urlencode({"code": "synthetic-code", "state": captured["state"][0]})
+                    urllib.request.urlopen(f"http://127.0.0.1:8765/callback?{query}", timeout=5).read()
+                finally:
+                    callback_done.set()
+
+            threading.Thread(target=callback, daemon=True).start()
+            # Simulate a browser backend that blocks while the browser process
+            # stays open. The PKCE callback must still be served concurrently.
+            callback_done.wait(timeout=3)
+            return True
+
+        def http_json(method: str, url: str, _ca: Path, **kwargs: object):
+            if url.endswith("/protocol/openid-connect/token"):
+                self.assertEqual(method, "POST")
+                form = kwargs["form"]
+                self.assertEqual(form["grant_type"], "authorization_code")
+                self.assertEqual(form["code"], "synthetic-code")
+                self.assertTrue(form["code_verifier"])
+                self.assertNotIn("password", form)
+                payload = {"iss": issuer, "aud": "kordex-dashboard", "exp": int(time.time()) + 60, "sub": "synthetic-subject"}
+                encoded = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+                return 200, {"id_token": f"e30.{encoded}.synthetic", "access_token": "synthetic-access"}
+            self.assertTrue(url.endswith("/protocol/openid-connect/userinfo"))
+            self.assertEqual(kwargs["token"], "synthetic-access")
+            return 200, {"sub": "synthetic-subject"}
+
+        try:
+            with mock.patch.object(qs.webbrowser, "open", side_effect=browser_open), mock.patch.object(qs, "_http_json", side_effect=http_json):
+                token, subject = qs._get_admin_id_token_via_pkce(issuer, ca)
+        finally:
+            qs._http_json = original_http
+        self.assertTrue(token.startswith("e30."))
+        self.assertEqual(subject, "synthetic-subject")
+        self.assertEqual(captured["response_type"], ["code"])
+        self.assertEqual(captured["code_challenge_method"], ["S256"])
+        self.assertNotIn("password", captured)
+
+    def test_bootstrap_job_and_pvc_use_supported_contract(self) -> None:
+        src = Path(qs.__file__).read_text(encoding="utf-8")
+        self.assertIn('"kind": "PersistentVolumeClaim"', src)
+        self.assertIn('"type": "Recreate"', src)
+        self.assertIn('"-bootstrap-first-organization"', src)
+        self.assertIn('"-confirm-empty-database"', src)
+        self.assertIn('"mountPath": "/var/run/kordex-ca"', src)
+        self.assertIn("sslrootcert=/var/run/kordex-ca/ca.crt", src)
+        self.assertIn('"--set", f"fullnameOverride={rel}-dashboard"', src)
+        self.assertIn('"kordex.io/config-sha256": hashlib.sha256(nginx_conf.encode("utf-8")).hexdigest()', src)
+        self.assertIn('"ttlSecondsAfterFinished": 86400', src)
+        self.assertIn('bootstrap_job_name = f"{rel}-bootstrap-org-{secrets.token_hex(4)}"', src)
+        self.assertIn('"auditedBootstrapJob": bootstrap_job_name if not existing_org_items', src)
+        self.assertNotIn('"grant_type": "password"', src)
 
     def test_unsafe_symlink_and_world_readable_paths_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -123,6 +256,33 @@ class TestKordexQuickstart(unittest.TestCase):
         ids = qs.collect_pod_image_ids(["kubectl"], "kordex-qs", runner_fn=lambda _: json.dumps(sample))
         self.assertEqual(len(ids), 1)
         self.assertEqual(ids[0]["imageID"], "sha256:208f8359")
+        sample["items"][0]["status"]["initContainerStatuses"] = [{"name": "migrate", "image": "cp", "imageID": "sha256:init"}]
+        ids = qs.collect_pod_image_ids(["kubectl"], "kordex-qs", runner_fn=lambda _: json.dumps(sample))
+        self.assertEqual({item["containerType"] for item in ids}, {"container", "initContainer"})
+
+    def test_running_image_ids_must_match_protected_artifact_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            manifest_path = Path(td) / "artifact-manifest.json"
+            manifest = {
+                "sourceCommit": "0123456789abcdef",
+                "artifacts": [{
+                    "component": "dashboard",
+                    "tag": "localhost/kordex-dashboard:test",
+                    "ociManifestDigest": "sha256:" + "a" * 64,
+                    "imageConfigDigest": "b" * 64,
+                }],
+                "qualification": {"signed": False},
+            }
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            os.chmod(manifest_path, 0o600)
+            runtime = [{"image": "localhost/kordex-dashboard:test", "imageID": "docker-pullable://localhost/kordex-dashboard@sha256:" + "a" * 64}]
+            result = qs.bind_running_images_to_manifest(runtime, manifest_path)
+            self.assertTrue(result["matched"])
+            self.assertFalse(result["manifestSigned"])
+            runtime[0]["imageID"] = "sha256:" + "c" * 64
+            mismatch = qs.bind_running_images_to_manifest(runtime, manifest_path)
+            self.assertFalse(mismatch["matched"])
+            self.assertEqual(len(mismatch["digestMismatches"]), 1)
 
         src = Path(qs.__file__).read_text(encoding="utf-8")
         self.assertIn("PersistentVolumeClaim", src)

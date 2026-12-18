@@ -15,6 +15,7 @@ Never prints bearer tokens or private keys. Never bypasses two-person human appr
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
@@ -32,12 +33,33 @@ HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def read_protected_token(path: Path) -> str:
-    if not path.is_file():
-        raise FileNotFoundError(f"Token file not found: {path}")
-    mode = stat.S_IMODE(path.stat().st_mode)
-    if mode & 0o077:
-        raise PermissionError(f"Token file {path} must not be group/world readable (mode={oct(mode)}; use chmod 0600)")
-    token = path.read_text(encoding="utf-8").strip()
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PermissionError(f"Refusing symlinked token file: {path}") from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            raise PermissionError(f"Token file {path} must be a regular file owned by the current user")
+        mode = stat.S_IMODE(st.st_mode)
+        if mode & 0o077:
+            raise PermissionError(f"Token file {path} must not be group/world accessible (mode={oct(mode)}; use chmod 0600)")
+        if st.st_size <= 0 or st.st_size > 16384:
+            raise ValueError(f"Token file {path} has an invalid size")
+        data = bytearray()
+        while len(data) <= 16384:
+            chunk = os.read(fd, min(4096, 16385 - len(data)))
+            if not chunk:
+                break
+            data.extend(chunk)
+        if len(data) > 16384:
+            raise ValueError(f"Token file {path} exceeds the 16384-byte limit")
+        token = bytes(data).decode("utf-8").strip()
+    finally:
+        os.close(fd)
     if not token:
         raise ValueError(f"Token file {path} is empty")
     return token
