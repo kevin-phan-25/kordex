@@ -54,12 +54,31 @@ class QuickstartPlan:
     steps: List[Dict[str, Any]]
 
 
+def validate_private_state_dir(state_dir: Path) -> None:
+    """Reject symlinked or group/world-writable state directories (fail-closed)."""
+    for candidate in (state_dir, state_dir / "secrets", state_dir / "pki"):
+        if candidate.is_symlink():
+            raise PermissionError(f"Refusing symlinked credential/state path: {candidate}")
+        if candidate.exists():
+            st = candidate.lstat()
+            if st.st_uid != os.getuid():
+                raise PermissionError(f"State path {candidate} is not owned by current user")
+            if stat.S_IMODE(st.st_mode) & 0o077:
+                raise PermissionError(f"State path {candidate} must be 0700 (found {oct(stat.S_IMODE(st.st_mode))})")
+
+
 def _write_atomic_secret_file(path: Path, content: str) -> None:
-    """Create a 0600 secret file atomically (never world-readable even briefly)."""
+    """Create a 0600 secret file atomically with O_NOFOLLOW (never world-readable even briefly)."""
+    if path.is_symlink():
+        raise PermissionError(f"Refusing symlinked secret file: {path}")
     if path.exists():
+        st = path.lstat()
+        if st.st_uid != os.getuid() or not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"Existing secret path {path} is not a regular user-owned file")
         os.chmod(path, 0o600)
         return
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, 0o600)
     try:
         os.write(fd, content.encode("utf-8"))
         os.fsync(fd)
@@ -67,12 +86,33 @@ def _write_atomic_secret_file(path: Path, content: str) -> None:
         os.close(fd)
 
 
+def read_protected_token_file(path: Path) -> str:
+    """Read an OIDC bearer token from a regular, non-symlink, owner-only 0600 file."""
+    if path.is_symlink():
+        raise PermissionError(f"Refusing symlinked token file: {path}")
+    if not path.is_file():
+        raise FileNotFoundError(f"Token file not found: {path}")
+    st = path.lstat()
+    if st.st_uid != os.getuid() or (stat.S_IMODE(st.st_mode) & 0o077):
+        raise PermissionError(f"Token file {path} must be owner-only 0600 (found {oct(stat.S_IMODE(st.st_mode))})")
+    tok = path.read_text(encoding="utf-8").strip()
+    if not tok:
+        raise ValueError(f"Token file {path} is empty")
+    return tok
+
+
 def generate_unique_install_secrets(state_dir: Path) -> Dict[str, Path]:
     """Generate unique per-install secrets atomically with 0600 permissions; NEVER print values."""
+    if state_dir.is_symlink():
+        raise PermissionError(f"Refusing symlinked state_dir: {state_dir}")
     sec_dir = state_dir / "secrets"
-    sec_dir.mkdir(parents=True, exist_ok=True)
+    if sec_dir.is_symlink():
+        raise PermissionError(f"Refusing symlinked secrets dir: {sec_dir}")
+    state_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(state_dir, 0o700)
+    sec_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(sec_dir, 0o700)
+    validate_private_state_dir(state_dir)
     password_names = (
         "postgres-superuser-password",
         "postgres-migrator-password",
@@ -323,17 +363,103 @@ def _http_json(method: str, url: str, ca_crt: Path, *, token: str = "", body: An
         raise RuntimeError(f"HTTP {exc.code} from {method} {parsed_url.scheme}://{parsed_url.netloc}{parsed_url.path}") from None
 
 
-def _get_admin_id_token(oidc_issuer: str, ca_crt: Path, admin_password: str) -> Tuple[str, str]:
-    """Obtain an OIDC ID token & subject for kordex-admin from bundled Keycloak (never logged)."""
+def verify_target_cluster_identity(
+    kc: List[str],
+    *,
+    expected_uid: str = "",
+    forbidden_uid: str = "",
+    runner_fn: Any = _run,
+) -> str:
+    """Verify target Kubernetes cluster kube-system UID before any mutation."""
+    actual_uid = runner_fn(kc + ["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"]).strip()
+    if not actual_uid:
+        raise RuntimeError("Target Kubernetes cluster identity (kube-system UID) could not be verified")
+    if expected_uid and actual_uid != expected_uid:
+        raise RuntimeError(f"Target cluster UID mismatch: expected {expected_uid}, got {actual_uid}")
+    if forbidden_uid and actual_uid == forbidden_uid:
+        raise RuntimeError(f"Refusing to enroll Hub cluster ({actual_uid}) as a separate spoke without --allow-colocated-hub")
+    return actual_uid
+
+
+def collect_pod_image_ids(kc: List[str], namespace: str, runner_fn: Any = _run) -> List[Dict[str, str]]:
+    """Collect actual running Pod names, images, and containerStatuses[].imageID."""
+    raw = runner_fn(kc + ["-n", namespace, "get", "pods", "-o", "json"])
+    pods = json.loads(raw).get("items", [])
+    out: List[Dict[str, str]] = []
+    for pod in pods:
+        pname = pod.get("metadata", {}).get("name", "")
+        for cs in pod.get("status", {}).get("containerStatuses", []):
+            out.append({
+                "pod": pname,
+                "container": cs.get("name", ""),
+                "image": cs.get("image", ""),
+                "imageID": cs.get("imageID", ""),
+            })
+    return out
+
+
+def _get_admin_id_token_via_pkce(oidc_issuer: str, ca_crt: Path, username: str, password: str, redirect_uri: str) -> Tuple[str, str]:
+    """Perform standard OAuth2 Authorization Code + PKCE S256 login against Keycloak (no password grant)."""
+    import hashlib
+    import http.cookiejar
+    import re as _re
+
+    ctx = ssl.create_default_context(cafile=str(ca_crt))
+    cj = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj), urllib.request.HTTPSHandler(context=ctx))
+
+    verifier = secrets.token_urlsafe(48)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
+    state = secrets.token_urlsafe(24)
+    nonce = secrets.token_urlsafe(24)
+
+    auth_qs = urllib.parse.urlencode({
+        "client_id": "kordex-dashboard",
+        "response_type": "code",
+        "scope": "openid profile email",
+        "redirect_uri": redirect_uri,
+        "state": state,
+        "nonce": nonce,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+    })
+    auth_url = f"{oidc_issuer.rstrip('/')}/protocol/openid-connect/auth?{auth_qs}"
+    with opener.open(auth_url, timeout=20) as resp:
+        html = resp.read().decode("utf-8", errors="replace")
+    m = _re.search(r'action="([^"]+)"', html)
+    if not m:
+        raise RuntimeError("Could not locate Keycloak OIDC login form action URL")
+    action_url = m.group(1).replace("&amp;", "&")
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    no_redir_opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj), urllib.request.HTTPSHandler(context=ctx), _NoRedirect())
+    form_data = urllib.parse.urlencode({"username": username, "password": password, "credentialId": ""}).encode("utf-8")
+    req = urllib.request.Request(action_url, data=form_data, headers={"Content-Type": "application/x-www-form-urlencoded"}, method="POST")
+    location = ""
+    try:
+        no_redir_opener.open(req, timeout=20)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (301, 302, 303, 307, 308):
+            location = exc.headers.get("Location", "")
+        else:
+            raise RuntimeError(f"Keycloak PKCE login failed with HTTP {exc.code}") from None
+    qs = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)
+    if qs.get("state", [""])[0] != state or not qs.get("code"):
+        raise RuntimeError("Keycloak PKCE authorization callback missing valid state or code")
+    code = qs["code"][0]
+
     token_url = f"{oidc_issuer.rstrip('/')}/protocol/openid-connect/token"
     _, tok = _http_json(
         "POST", token_url, ca_crt,
         form={
-            "grant_type": "password",
+            "grant_type": "authorization_code",
             "client_id": "kordex-dashboard",
-            "username": "kordex-admin",
-            "password": admin_password,
-            "scope": "openid profile email",
+            "code": code,
+            "redirect_uri": redirect_uri,
+            "code_verifier": verifier,
         },
     )
     id_token = tok["id_token"]
@@ -352,14 +478,12 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
     state_dir: Path = args.state_dir
 
     # Verify target Kubernetes cluster identity (kube-system UID) before any mutation
-    target_cluster_uid = _run(kc + ["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"]).strip()
-    if not target_cluster_uid:
-        raise RuntimeError("Target Kubernetes cluster identity (kube-system UID) could not be verified")
     meta_path = state_dir / "quickstart-state.json"
+    expected_uid = ""
     if meta_path.is_file():
         prior = json.loads(meta_path.read_text(encoding="utf-8"))
-        if prior.get("hubClusterUid") and prior["hubClusterUid"] != target_cluster_uid:
-            raise RuntimeError(f"Target cluster UID mismatch: state belongs to {prior['hubClusterUid']}, refusing to mutate {target_cluster_uid}")
+        expected_uid = prior.get("hubClusterUid", "")
+    target_cluster_uid = verify_target_cluster_identity(kc, expected_uid=expected_uid)
 
     # Discover Hub Node IP for verified private HTTPS NodePort access
     hub_ip = _run(kc + ["get", "nodes", "-o", "jsonpath={.items[0].status.addresses[?(@.type==\"InternalIP\")].address}"]).strip()
@@ -412,7 +536,7 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
     ):
         _kapply(kc, {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": name, "namespace": ns}, "type": "Opaque", "stringData": data})
 
-    # 2. Bundled PostgreSQL 17 with TLS + automatic migrator/runtime role/grant init
+    # 2. Bundled PostgreSQL 17 with PersistentVolumeClaim + TLS + automatic migrator/runtime role/grant init
     init_sql = (
         f"DO $$ BEGIN\n"
         f"  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'kordex_migrator') THEN CREATE ROLE kordex_migrator LOGIN PASSWORD '{pg_mig}'; END IF;\n"
@@ -426,10 +550,15 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
     )
     _kapply(kc, {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "kordex-postgres-init", "namespace": ns}, "stringData": {"01-roles.sql": init_sql}})
     _kapply(kc, {
+        "apiVersion": "v1", "kind": "PersistentVolumeClaim",
+        "metadata": {"name": "kordex-postgres-data", "namespace": ns},
+        "spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "2Gi"}}},
+    })
+    _kapply(kc, {
         "apiVersion": "apps/v1", "kind": "Deployment",
         "metadata": {"name": "kordex-postgres", "namespace": ns, "labels": {"app": "kordex-postgres"}},
         "spec": {
-            "replicas": 1, "selector": {"matchLabels": {"app": "kordex-postgres"}},
+            "replicas": 1, "strategy": {"type": "Recreate"}, "selector": {"matchLabels": {"app": "kordex-postgres"}},
             "template": {
                 "metadata": {"labels": {"app": "kordex-postgres"}},
                 "spec": {
@@ -443,6 +572,7 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
                         "args": ["-c", "ssl=on", "-c", "ssl_cert_file=/tls/server.crt", "-c", "ssl_key_file=/tls/server.key"],
                         "env": [
                             {"name": "POSTGRES_DB", "value": "kordex"},
+                            {"name": "PGDATA", "value": "/var/lib/postgresql/data/pgdata"},
                             {"name": "POSTGRES_PASSWORD", "valueFrom": {"secretKeyRef": {"name": "kordex-postgres-admin", "key": "POSTGRES_PASSWORD"}}},
                         ],
                         "ports": [{"containerPort": 5432}],
@@ -457,7 +587,7 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
                         {"name": "tls-src", "secret": {"secretName": "kordex-postgres-tls"}},
                         {"name": "tls", "emptyDir": {}},
                         {"name": "init", "secret": {"secretName": "kordex-postgres-init"}},
-                        {"name": "pgdata", "emptyDir": {}},
+                        {"name": "pgdata", "persistentVolumeClaim": {"claimName": "kordex-postgres-data"}},
                     ],
                 },
             },
@@ -469,12 +599,12 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
         "spec": {"selector": {"app": "kordex-postgres"}, "ports": [{"port": 5432, "targetPort": 5432}]},
     })
 
-    # 3. Bundled Keycloak OIDC with pre-imported kordex realm + kordex-dashboard PKCE client + kordex-admin user
+    # 3. Bundled Keycloak OIDC (strict Authorization Code + PKCE S256 ONLY; directAccessGrantsEnabled=False)
     realm_json = {
         "realm": "kordex", "enabled": True, "sslRequired": "external",
         "clients": [{
             "clientId": "kordex-dashboard", "enabled": True, "publicClient": True,
-            "standardFlowEnabled": True, "directAccessGrantsEnabled": True,
+            "standardFlowEnabled": True, "directAccessGrantsEnabled": False,
             "redirectUris": [f"{dashboard_url}/*", f"{dashboard_url}/api/auth/callback"],
             "webOrigins": [dashboard_url],
             "attributes": {"pkce.code.challenge.method": "S256"},
@@ -535,7 +665,7 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
             if time.monotonic() > deadline:
                 raise RuntimeError("Timed out waiting for bundled Keycloak OIDC discovery")
             time.sleep(2)
-        id_token, admin_sub = _get_admin_id_token(oidc_issuer, pki["ca_crt"], kordex_admin_pw)
+        id_token, admin_sub = _get_admin_id_token_via_pkce(oidc_issuer, pki["ca_crt"], "kordex-admin", kordex_admin_pw, f"{dashboard_url}/api/auth/callback")
     finally:
         pf_kc.terminate()
         pf_kc.wait(timeout=5)
@@ -624,35 +754,71 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
     })
     _run(kc + ["-n", ns, "rollout", "status", "deploy/kordex-edge", "--timeout=60s"])
 
-    # 6. Automatic Org/Site/Fleet/Admin-Membership bootstrap (zero manual OIDC subject extraction!)
-    org_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"kordex-qs-org-{ns}"))
-    site_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"kordex-qs-site-{ns}"))
-    fleet_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"kordex-qs-fleet-{ns}"))
-    pg_pod = _run(kc + ["-n", ns, "get", "pods", "-l", "app=kordex-postgres", "-o", "jsonpath={.items[0].metadata.name}"]).strip()
-    bootstrap_sql = (
-        f"INSERT INTO organizations (id, name) VALUES ('{org_id}', 'Quickstart Organization') ON CONFLICT (id) DO NOTHING;\n"
-        f"INSERT INTO memberships (organization_id, subject, role) VALUES ('{org_id}', '{admin_sub}', 'administrator') ON CONFLICT (organization_id, subject) DO NOTHING;\n"
-        f"INSERT INTO sites (id, organization_id, name, region) VALUES ('{site_id}', '{org_id}', 'Default Site', 'local') ON CONFLICT (id) DO NOTHING;\n"
-        f"INSERT INTO fleets (id, organization_id, name) VALUES ('{fleet_id}', '{org_id}', 'Default Fleet') ON CONFLICT (id) DO NOTHING;\n"
-    )
-    _run(kc + ["-n", ns, "exec", "-i", pg_pod, "--", "psql", "-U", "postgres", "-d", "kordex"], input_text=bootstrap_sql)
+    # 6. Supported audited first-organization bootstrap Job (/kordex -bootstrap-first-organization)
+    #    Only runs when no prior orgId exists; creates Site & Fleet via audited Hub API!
+    prior_meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+    if not prior_meta.get("orgId"):
+        boot_job = {
+            "apiVersion": "batch/v1", "kind": "Job",
+            "metadata": {"name": f"{rel}-bootstrap-org", "namespace": ns},
+            "spec": {
+                "backoffLimit": 0, "activeDeadlineSeconds": 120,
+                "template": {
+                    "spec": {
+                        "restartPolicy": "Never", "automountServiceAccountToken": False,
+                        "securityContext": {"runAsNonRoot": True, "runAsUser": 65532, "seccompProfile": {"type": "RuntimeDefault"}},
+                        "containers": [{
+                            "name": "bootstrap", "image": f"{args.cp_image_repo}:{args.cp_image_tag}", "imagePullPolicy": "IfNotPresent",
+                            "command": [
+                                "/kordex", "-bootstrap-first-organization", "-confirm-empty-database",
+                                "-bootstrap-organization-name", "Quickstart Organization",
+                                "-bootstrap-admin-subject", admin_sub,
+                            ],
+                            "env": [
+                                {"name": "DATABASE_URL", "valueFrom": {"secretKeyRef": {"name": "kordex-hub-credentials", "key": "databaseURL"}}},
+                                {"name": "SSL_CERT_FILE", "value": "/var/run/kordex-ca/ca.crt"},
+                            ],
+                            "securityContext": {"readOnlyRootFilesystem": True, "allowPrivilegeEscalation": False, "capabilities": {"drop": ["ALL"]}},
+                            "volumeMounts": [{"name": "management-ca", "mountPath": "/var/run/kordex-ca", "readOnly": True}],
+                        }],
+                        "volumes": [{"name": "management-ca", "secret": {"secretName": "kordex-ca", "defaultMode": 0o444, "items": [{"key": "ca.crt", "path": "ca.crt"}]}}],
+                    }
+                },
+            },
+        }
+        subprocess.run(kc + ["-n", ns, "delete", "job", f"{rel}-bootstrap-org", "--ignore-not-found=true"], capture_output=True, text=True)
+        _kapply(kc, boot_job)
+        _run(kc + ["-n", ns, "wait", "--for=condition=complete", f"job/{rel}-bootstrap-org", "--timeout=120s"])
 
-    # Verify /healthz & /readyz over strict TLS via port-forward
+    # Verify /healthz, /readyz, and ensure Default Site & Fleet via audited Hub API
     pf_edge = subprocess.Popen(kc + ["-n", ns, "port-forward", "--address", "127.0.0.1,::1", "svc/kordex-edge", "31444:9443"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        time.sleep(2)
+        _wait_tcp("127.0.0.1", 31444)
         _, hz = _http_json("GET", f"{api_url}/healthz", pki["ca_crt"])
         _, rz = _http_json("GET", f"{api_url}/readyz", pki["ca_crt"])
+        _, orgs = _http_json("GET", f"{api_url}/v1/organizations?limit=10", pki["ca_crt"], token=id_token)
+        org_items = orgs.get("items", [])
+        if not org_items:
+            raise RuntimeError("Audited bootstrap Job succeeded but no organization was returned by Hub API")
+        org_id = org_items[0]["id"]
+        _, sites = _http_json("GET", f"{api_url}/v1/organizations/{org_id}/sites?limit=50", pki["ca_crt"], token=id_token)
+        site_id = sites["items"][0]["id"] if sites.get("items") else _http_json("POST", f"{api_url}/v1/organizations/{org_id}/sites", pki["ca_crt"], token=id_token, body={"name": "Default Site", "region": "local"})[1]["id"]
+        _, fleets = _http_json("GET", f"{api_url}/v1/organizations/{org_id}/fleets?limit=50", pki["ca_crt"], token=id_token)
+        fleet_id = fleets["items"][0]["id"] if fleets.get("items") else _http_json("POST", f"{api_url}/v1/organizations/{org_id}/fleets", pki["ca_crt"], token=id_token, body={"name": "Default Fleet"})[1]["id"]
     finally:
         pf_edge.terminate()
         pf_edge.wait(timeout=5)
 
+    pod_images = collect_pod_image_ids(kc, ns)
     meta = {
         "namespace": ns, "releaseName": rel, "hubIp": hub_ip, "hubClusterUid": target_cluster_uid,
         "hubKubeconfig": str(args.kubeconfig) if args.kubeconfig else "", "hubContext": args.kube_context,
         "oidcIssuer": oidc_issuer, "dashboardUrl": dashboard_url, "apiUrl": api_url, "spokeApiUrl": spoke_api_url,
         "caCert": str(pki["ca_crt"]), "orgId": org_id, "siteId": site_id, "fleetId": fleet_id,
-        "healthz": hz, "readyz": rz,
+        "healthz": hz, "readyz": rz, "runningPodImageIDs": pod_images,
+        "postgresPersistentVolumeClaim": "kordex-postgres-data",
+        "auditedBootstrapJob": f"{rel}-bootstrap-org",
+        "keycloakDirectAccessGrantsEnabled": False,
         "maintenanceEnabled": False, "manualCredentialsHandled": 0,
         "elapsedSeconds": round(time.monotonic() - t0, 2),
     }
@@ -665,18 +831,31 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
 def execute_connect(args: argparse.Namespace) -> Dict[str, Any]:
     t0 = time.monotonic()
     state_dir: Path = args.state_dir
+    validate_private_state_dir(state_dir)
     meta = json.loads((state_dir / "quickstart-state.json").read_text(encoding="utf-8"))
     ca_crt = Path(meta["caCert"])
     admin_pw = (state_dir / "secrets/kordex-admin-password").read_text(encoding="utf-8").strip()
     hub_kc = _kc_base(Path(meta["hubKubeconfig"]) if meta.get("hubKubeconfig") else None, meta.get("hubContext", ""))
     ns = meta["namespace"]
 
+    spoke_kc = _kc_base(args.spoke_kubeconfig, args.spoke_context)
+    spoke_hb = _helm_base(args.spoke_kubeconfig, args.spoke_context)
+    # Verify spoke cluster identity != Hub cluster UID unless explicitly allowed
+    spoke_uid = verify_target_cluster_identity(
+        spoke_kc,
+        forbidden_uid="" if getattr(args, "allow_colocated_hub", False) else meta.get("hubClusterUid", ""),
+    )
+
     pf_kc = subprocess.Popen(hub_kc + ["-n", ns, "port-forward", "--address", "127.0.0.1,::1", "svc/keycloak", "28443:28443"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     pf_edge = subprocess.Popen(hub_kc + ["-n", ns, "port-forward", "--address", "127.0.0.1,::1", "svc/kordex-edge", "31444:9443"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         _wait_tcp("127.0.0.1", 28443)
         _wait_tcp("127.0.0.1", 31444)
-        id_token, _ = _get_admin_id_token(meta["oidcIssuer"], ca_crt, admin_pw)
+        id_token = (
+            read_protected_token_file(args.id_token_file)
+            if getattr(args, "id_token_file", None)
+            else _get_admin_id_token_via_pkce(meta["oidcIssuer"], ca_crt, "kordex-admin", admin_pw, f"{meta['dashboardUrl']}/api/auth/callback")[0]
+        )
         org_id = meta["orgId"]
         api_url = meta["apiUrl"]
         spoke_api_url = meta["spokeApiUrl"]
@@ -708,8 +887,6 @@ def execute_connect(args: argparse.Namespace) -> Dict[str, Any]:
             if "HTTP 409" not in str(exc):
                 raise
 
-        spoke_kc = _kc_base(args.spoke_kubeconfig, args.spoke_context)
-        spoke_hb = _helm_base(args.spoke_kubeconfig, args.spoke_context)
         _kapply(spoke_kc, {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "kordex-system"}})
         _kapply(spoke_kc, {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "kordex-operations-ledger"}})
         _kapply(spoke_kc, {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "kordex-agent-ca", "namespace": "kordex-system"}, "stringData": {"ca.crt": ca_crt.read_text(encoding="utf-8")}})
@@ -753,15 +930,18 @@ def execute_connect(args: argparse.Namespace) -> Dict[str, Any]:
 
     if not connected:
         raise RuntimeError(f"Cluster {cname} ({cluster_id}) did not report fresh inventory within 90s")
+    agent_images = collect_pod_image_ids(spoke_kc, "kordex-system")
     return {
-        "clusterName": cname, "clusterId": cluster_id, "profile": args.profile,
-        "connected": True, "nodesReported": nodes_count,
+        "clusterName": cname, "clusterId": cluster_id, "spokeClusterUid": spoke_uid,
+        "profile": args.profile, "connected": True, "nodesReported": nodes_count,
+        "runningAgentImageIDs": agent_images,
         "manualTokenCopy": False, "elapsedSeconds": round(time.monotonic() - t0, 2),
     }
 
 
 def execute_status(args: argparse.Namespace) -> Dict[str, Any]:
     state_dir: Path = args.state_dir
+    validate_private_state_dir(state_dir)
     meta = json.loads((state_dir / "quickstart-state.json").read_text(encoding="utf-8"))
     ca_crt = Path(meta["caCert"])
     admin_pw = (state_dir / "secrets/kordex-admin-password").read_text(encoding="utf-8").strip()
@@ -772,7 +952,11 @@ def execute_status(args: argparse.Namespace) -> Dict[str, Any]:
     try:
         _wait_tcp("127.0.0.1", 28443)
         _wait_tcp("127.0.0.1", 31444)
-        id_token, _ = _get_admin_id_token(meta["oidcIssuer"], ca_crt, admin_pw)
+        id_token = (
+            read_protected_token_file(args.id_token_file)
+            if getattr(args, "id_token_file", None)
+            else _get_admin_id_token_via_pkce(meta["oidcIssuer"], ca_crt, "kordex-admin", admin_pw, f"{meta['dashboardUrl']}/api/auth/callback")[0]
+        )
         _, hz = _http_json("GET", f"{meta['apiUrl']}/healthz", ca_crt)
         _, rz = _http_json("GET", f"{meta['apiUrl']}/readyz", ca_crt)
         _, cl = _http_json("GET", f"{meta['apiUrl']}/v1/organizations/{meta['orgId']}/dashboard/clusters?limit=200", ca_crt, token=id_token)
@@ -782,20 +966,40 @@ def execute_status(args: argparse.Namespace) -> Dict[str, Any]:
         pf_edge.terminate()
         pf_kc.wait(timeout=5)
         pf_edge.wait(timeout=5)
-    return {"dashboardUrl": meta["dashboardUrl"], "apiUrl": meta["apiUrl"], "healthz": hz, "readyz": rz, "clusters": clusters}
+    pod_images = collect_pod_image_ids(hub_kc, ns)
+    return {"dashboardUrl": meta["dashboardUrl"], "apiUrl": meta["apiUrl"], "healthz": hz, "readyz": rz, "clusters": clusters, "runningPodImageIDs": pod_images}
 
 
-def execute_down(args: argparse.Namespace) -> Dict[str, Any]:
+def execute_down(args: argparse.Namespace, *, runner_fn: Any = subprocess.run) -> Dict[str, Any]:
     t0 = time.monotonic()
     kc = _kc_base(args.kubeconfig, args.kube_context)
     hb = _helm_base(args.kubeconfig, args.kube_context)
     ns = args.namespace
     rel = args.release_name
+    state_dir: Optional[Path] = getattr(args, "state_dir", None)
+    if state_dir and (state_dir / "quickstart-state.json").is_file():
+        prior = json.loads((state_dir / "quickstart-state.json").read_text(encoding="utf-8"))
+        verify_target_cluster_identity(kc, expected_uid=prior.get("hubClusterUid", ""), runner_fn=lambda cmd: _run_with_fn(cmd, runner_fn))
+
+    failures: List[str] = []
     for r in (f"{rel}-dashboard", rel):
-        subprocess.run(hb + ["uninstall", r, "--namespace", ns], capture_output=True, text=True)
-    for kind_name in ("deploy/kordex-edge", "deploy/kordex-keycloak", "deploy/kordex-postgres", "svc/kordex-edge", "svc/keycloak", "svc/kordex-postgres"):
-        subprocess.run(kc + ["-n", ns, "delete", kind_name, "--ignore-not-found=true"], capture_output=True, text=True)
+        proc = runner_fn(hb + ["uninstall", r, "--namespace", ns], capture_output=True, text=True)
+        if proc.returncode != 0 and "release: not found" not in (proc.stderr or "").lower():
+            failures.append(f"helm uninstall {r}: rc={proc.returncode}")
+    for kind_name in ("deploy/kordex-edge", "deploy/kordex-keycloak", "deploy/kordex-postgres", "svc/kordex-edge", "svc/keycloak", "svc/kordex-postgres", f"job/{rel}-bootstrap-org"):
+        proc = runner_fn(kc + ["-n", ns, "delete", kind_name, "--ignore-not-found=true"], capture_output=True, text=True)
+        if proc.returncode != 0:
+            failures.append(f"kubectl delete {kind_name}: rc={proc.returncode}")
+    if failures:
+        raise RuntimeError(f"Quickstart uninstall encountered errors: {'; '.join(failures)}")
     return {"uninstalled": True, "namespace": ns, "preservesCRDs": True, "elapsedSeconds": round(time.monotonic() - t0, 2)}
+
+
+def _run_with_fn(cmd: List[str], runner_fn: Any) -> str:
+    proc = runner_fn(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"Command failed (rc={proc.returncode}): {' '.join(cmd[:6])}")
+    return proc.stdout
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -825,10 +1029,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_conn.add_argument("--profile", choices=("observer", "maintenance"), default="observer")
     p_conn.add_argument("--agent-image-repo", default="localhost/kordex-agent")
     p_conn.add_argument("--agent-image-tag", default="dev-058cbe72")
+    p_conn.add_argument("--id-token-file", type=Path, default=None)
+    p_conn.add_argument("--allow-colocated-hub", action="store_true")
     p_conn.add_argument("--state-dir", type=Path, default=Path.home() / ".local/state/kordex/quickstart")
     p_conn.add_argument("--dry-run", action="store_true")
 
     p_st = sub.add_parser("status", help="Check Quickstart Hub and enrolled clusters status")
+    p_st.add_argument("--id-token-file", type=Path, default=None)
     p_st.add_argument("--state-dir", type=Path, default=Path.home() / ".local/state/kordex/quickstart")
 
     p_down = sub.add_parser("down", help="Safely uninstall KORDEX Quickstart (preserves CRDs)")
@@ -836,6 +1043,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_down.add_argument("--kube-context", required=True)
     p_down.add_argument("--namespace", default="kordex-management")
     p_down.add_argument("--release-name", default="kordex")
+    p_down.add_argument("--state-dir", type=Path, default=None)
     p_down.add_argument("--dry-run", action="store_true")
 
     args = parser.parse_args(argv)
