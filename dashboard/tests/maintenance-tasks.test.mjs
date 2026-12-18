@@ -38,7 +38,7 @@ test('administrator with connected cluster receives launch links for supported w
   // Kernel updates must use UpgradePackages, never unsupported standalone UpgradeKernel
   const kernelTask = board.tasks.find(t => t.id === 'kernel-update-reboot')
   assert.equal(kernelTask?.apiAction, 'UpgradePackages')
-  assert.equal(kernelTask?.launchHref, '/campaigns/new?action=UpgradePackages')
+  assert.equal(kernelTask?.launchHref, '/campaigns/new')
   const k3sTask = board.tasks.find(t => t.id === 'kubernetes-k3s-upgrade')
   assert.equal(k3sTask?.apiAction, 'UpgradeK3s')
 })

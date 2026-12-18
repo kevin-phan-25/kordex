@@ -52,7 +52,7 @@ export default async function CampaignList({searchParams}:{searchParams:Promise<
           <div>
             <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:8,marginBottom:6}}>
               <strong>{task.title}</strong>
-              <span className={`status ${task.qualificationLabel==='Qualified'?'green':'blue'}`}>{task.qualificationLabel}</span>
+              <span className={`status ${task.qualificationLabel==='Supported'?'green':'blue'}`}>{task.qualificationLabel}</span>
             </div>
             <div className="secondary-cell monospace" style={{marginBottom:6}}>Action: {task.apiAction}</div>
             <p className="secondary-cell" style={{margin:'0 0 8px'}}>{task.summary}</p>

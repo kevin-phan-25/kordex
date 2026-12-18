@@ -10,7 +10,7 @@ export interface MaintenanceTaskCard {
   id: MaintenanceTaskId
   title: string
   apiAction: string
-  qualificationLabel: 'Qualified' | 'Policy-Gated Opt-In'
+  qualificationLabel: 'Supported' | 'Policy-Gated'
   summary: string
   safetyGates: string[]
   launchHref: string | null
@@ -46,48 +46,48 @@ export function buildMaintenanceTaskBoard(input: {
       ? 'Read-only role: you can inspect readiness, dry-run plans, and campaign audit evidence, but cannot launch maintenance.'
       : `${connectedClusters} of ${totalClusters} clusters connected. Execution still requires signed campaign approval and local Operator safety checks.`
 
-  const hrefFor = (action: string): string | null =>
-    canLaunch && hasConnectedCluster ? `/campaigns/new?action=${encodeURIComponent(action)}` : null
+  const hrefFor = (): string | null =>
+    canLaunch && hasConnectedCluster ? '/campaigns/new' : null
 
   const tasks: MaintenanceTaskCard[] = [
     {
       id: 'drain-and-verify',
       title: 'Drain and verify node',
       apiAction: 'DrainAndVerify',
-      qualificationLabel: 'Qualified',
+      qualificationLabel: 'Supported',
       summary: 'Cordon, PDB-aware evict, verify workload recovery, and uncordon managed nodes with local Operator veto.',
       safetyGates: ['Signed campaign + separate human approval', 'PDB and replacement-capacity checks', 'Local Operator veto & fencing'],
-      launchHref: hrefFor('DrainAndVerify'),
+      launchHref: hrefFor(),
       readinessNote,
     },
     {
       id: 'host-package-upgrade',
       title: 'OS package maintenance',
       apiAction: 'UpgradePackages',
-      qualificationLabel: 'Policy-Gated Opt-In',
+      qualificationLabel: 'Policy-Gated',
       summary: 'Execute digest-pinned Debian or RHEL package upgrades through restricted non-root SSH and signed execution permits.',
       safetyGates: ['Exact pinned package names & SHA-256 digests', 'Restricted root-owned host helper', 'Signed execution receipts'],
-      launchHref: hrefFor('UpgradePackages'),
+      launchHref: hrefFor(),
       readinessNote,
     },
     {
       id: 'kernel-update-reboot',
       title: 'Kernel update and reboot recovery',
       apiAction: 'UpgradePackages',
-      qualificationLabel: 'Policy-Gated Opt-In',
+      qualificationLabel: 'Policy-Gated',
       summary: 'Apply pinned kernel packages via UpgradePackages with explicit reboot policy, boot-ID advancement, and checkpointed Operator continuation.',
       safetyGates: ['Explicit ExpectedKernelVersion & opt-in reboot policy', 'Durable pre-reboot checkpoint', 'Post-reboot boot_id & running-kernel verification'],
-      launchHref: hrefFor('UpgradePackages'),
+      launchHref: hrefFor(),
       readinessNote,
     },
     {
       id: 'kubernetes-k3s-upgrade',
       title: 'Kubernetes version upgrade (SUC)',
       apiAction: 'UpgradeK3s',
-      qualificationLabel: 'Policy-Gated Opt-In',
+      qualificationLabel: 'Policy-Gated',
       summary: 'Run server-first K3s upgrades through digest-pinned System Upgrade Controller with least-privilege RBAC and admission enforcement.',
       safetyGates: ['Digest-pinned SUC controller & target version', 'Server-first control-plane sequencing', 'Admission-enforced signed KORDEX Plan'],
-      launchHref: hrefFor('UpgradeK3s'),
+      launchHref: hrefFor(),
       readinessNote,
     },
   ]
