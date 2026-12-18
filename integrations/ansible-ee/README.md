@@ -5,8 +5,19 @@ The EE contains two fixed host-upgrade catalogs: Debian/Ubuntu (`kordex.os-upgra
 ## Restricted Debian host profile (development candidate)
 
 The separate `kordex.os-upgrade.debian.restricted.v1` catalog accepts only
-offline Debian 13 `UpgradePackages` plans with `Reboot: Never`. It runs a
-dedicated playbook with no Ansible `become`; one task invokes
+offline Debian 13 `UpgradePackages` plans with `Reboot: Never`. The opt-in
+`kordex.os-upgrade.debian.restricted-kernel.v1` catalog reuses the same
+restricted helper and playbook for kernel changes. It binds the exact
+versioned `linux-image-<ExpectedKernelVersion>` package and digest, requires
+`Reboot: Required`, and admits only a Debian 13 systemd host with a verified
+GRUB profile and BIOS or UEFI with Secure Boot disabled. Enabled or unreadable
+UEFI Secure Boot state is rejected. A new versioned kernel package may be absent before installation;
+every other package must be installed and move strictly forward. The playbook
+requires protected current/target boot artifacts and at least 1 GiB free in `/boot`,
+then executes a distinct Operator-authorized reboot continuation only after
+the helper has durably recorded package verification.
+
+Both restricted catalogs run a dedicated playbook with no Ansible `become`; a task invokes
 `sudo -n /usr/local/libexec/kordex-host-executor` with no arguments and sends
 the original Hub-signed command and policy over standard input. The helper
 checks the signed campaign, exact operation/cluster/node/policy/plan/fencing
@@ -16,9 +27,11 @@ replay journal and serializes host operations. Its read-only `inspect` phase
 can verify an interrupted package result and finalize a verified action marker
 without retrying installation.
 
-This profile is not enabled by default and has not completed independent
+These profiles are not enabled by default and have not completed independent
 review, supported host installation/configuration, end-to-end KORDEX campaign,
-or VM recovery qualification. Keep `KORDEX_ENABLE_HOST_UPGRADES=false`. The
+or VM recovery qualification. The kernel profile has source-level helper tests
+for its package/checkpoint/reboot phases, but no real kernel package install or
+reboot has been qualified. Keep `KORDEX_ENABLE_HOST_UPGRADES=false`. The
 sudo rule narrows the allowed command but does not make a package safe: Debian
 maintainer scripts execute as root. An administrator must approve and stage
 packages only after validating signed Debian repository metadata; update the
