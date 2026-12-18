@@ -998,10 +998,30 @@ func (e *AnsibleJobExecutor) requireFreshAuthorization(request AnsibleJobRequest
 		return nil
 	}
 	permit, err := protocol.DecodeMaintenance(request.Command, e.AuthorizationKeys)
-	if err != nil || !permit.Fresh(e.now()) {
-		return errors.New("Ansible EE execution authorization is expired or invalid for a new execution transition")
+	now := e.now()
+	if err == nil && permit.Fresh(now) {
+		return nil
 	}
-	return nil
+	if err == nil && authorizedExpiredRebootContinuation(request, permit, now) {
+		return nil
+	}
+	return errors.New("Ansible EE execution authorization is expired or invalid for a new execution transition")
+}
+
+// A reboot that completes an already-admitted package operation may outlive
+// the short-lived permit. The Operator sets RebootAuthorized only after its
+// durable checkpoint contains the verified apply receipt and explicit reboot
+// policy. The EE still requires the original signed permit and exact operation,
+// target, plan, policy and not-before binding; this never authorizes a new
+// package apply or standalone reboot.
+func authorizedExpiredRebootContinuation(request AnsibleJobRequest, permit protocol.MaintenancePermit, now time.Time) bool {
+	return request.Phase == EEPhaseReboot && request.RebootAuthorized &&
+		permit.Action == protocol.UpgradePackages && permit.OperationID == request.OperationID &&
+		permit.ClusterID == request.ClusterID && permit.ClusterUID == request.ClusterUID &&
+		permit.NodeName == request.NodeName && permit.NodeUID == request.NodeUID &&
+		permit.PlanDigest == request.PlanDigest && request.Policy.Reboot != protocol.RebootNever &&
+		!now.Before(permit.ExpiresAt) && !now.Before(permit.NotBefore) &&
+		!permit.IssuedAt.After(now.Add(5*time.Second))
 }
 
 func (e *AnsibleJobExecutor) ensureRequestConfigMap(ctx context.Context, request AnsibleJobRequest, jobName string, data []byte) (bool, error) {
