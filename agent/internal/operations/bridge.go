@@ -121,6 +121,14 @@ func (b *Bridge) Sync(ctx context.Context, key ed25519.PrivateKey) error {
 				continue
 			}
 			report := protocol.OperationReport{OperationID: permit.OperationID, Sequence: sequence, Phase: m.Status.Phase, Reason: m.Status.Reason, Events: m.Status.Events, UpgradeCheckpoint: m.Status.UpgradeCheckpoint, K3sUpgradeCheckpoint: m.Status.K3sUpgradeCheckpoint, ProviderUpgradeCheckpoint: m.Status.ProviderUpgradeCheckpoint}
+			switch permit.Action {
+			case protocol.UpgradePackages, protocol.UpgradeK3s, protocol.UpgradeNodePool:
+				permitCommand := protocol.MaintenanceCommand{Authorization: m.Spec.Authorization, Signature: m.Spec.Signature}
+				report, err = protocol.SignOperationReport(report, permitCommand.Digest(), key)
+				if err != nil {
+					return fmt.Errorf("sign durable operation evidence: %w", err)
+				}
+			}
 			if !report.Validate() {
 				return fmt.Errorf("invalid operator status checkpoint")
 			}
