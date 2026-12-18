@@ -568,17 +568,72 @@ def collect_pod_image_ids(kc: List[str], namespace: str, runner_fn: Any = _run) 
     return out
 
 
-def bind_running_images_to_manifest(image_ids: List[Dict[str, str]], manifest_path: Optional[Path]) -> Dict[str, Any]:
-    """Compare live Kubernetes image IDs with a protected local OCI artifact manifest."""
+def parse_crictl_inspecti_output(raw: str) -> Dict[str, Any]:
+    """Extract verified OCI config digest, rootfs layer diffIDs, and source revision from crictl inspecti JSON."""
+    payload = json.loads(raw)
+    status = payload.get("status", {}) if isinstance(payload, dict) else {}
+    info = payload.get("info", {}) if isinstance(payload, dict) else {}
+    image_spec = info.get("imageSpec", {}) if isinstance(info, dict) else {}
+    rootfs = image_spec.get("rootfs", {}) if isinstance(image_spec, dict) else {}
+    config = image_spec.get("config", {}) if isinstance(image_spec, dict) else {}
+    labels = config.get("Labels", {}) if isinstance(config, dict) else {}
+    config_id = str(status.get("id", "")).strip()
+    if config_id and not config_id.startswith("sha256:"):
+        config_id = f"sha256:{config_id}"
+    diff_ids = [str(d).strip() for d in rootfs.get("diff_ids", []) if str(d).strip()]
+    return {
+        "imageConfigDigest": config_id,
+        "layerDiffIDs": diff_ids,
+        "sourceRevision": str(labels.get("org.opencontainers.image.revision", "")).strip(),
+        "repoDigests": [str(d).strip() for d in status.get("repoDigests", []) if str(d).strip()],
+    }
+
+
+def _normalize_sha256_digest(value: str) -> str:
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("sha256:"):
+        return cleaned
+    if re.fullmatch(r"[0-9a-f]{64}", cleaned):
+        return f"sha256:{cleaned}"
+    return cleaned
+
+
+def _load_runtime_image_identities(path: Optional[Path]) -> Optional[Dict[str, Dict[str, Any]]]:
+    if path is None:
+        return None
+    raw = read_owner_private_file(path, maximum_bytes=2 * 1024 * 1024)
+    loaded = json.loads(raw.decode("utf-8"))
+    if not isinstance(loaded, dict):
+        raise ValueError("Runtime image identities file must be a JSON object keyed by Pod imageID")
+    return loaded
+
+
+def bind_running_images_to_manifest(
+    image_ids: List[Dict[str, str]],
+    manifest_path: Optional[Path],
+    *,
+    runtime_image_identities: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Compare live Kubernetes image IDs with a protected local OCI artifact manifest.
+
+    Supports:
+    1. Direct OCI manifest/config digest match on pod.status.containerStatuses[].imageID.
+    2. Verified runtime identity relationship (e.g., Kind containerd import digest mapped
+       via crictl inspecti to exact OCI imageConfigDigest, ordered layerDiffIDs, and
+       org.opencontainers.image.revision). Mismatches are never suppressed.
+    """
     if manifest_path is None:
         return {"matched": False, "reason": "No artifact manifest was supplied", "matches": []}
     raw = read_owner_private_file(manifest_path, maximum_bytes=2 * 1024 * 1024)
     manifest = json.loads(raw.decode("utf-8"))
     by_tag = {entry.get("tag", ""): entry for entry in manifest.get("artifacts", []) if entry.get("tag")}
     digest_pattern = re.compile(r"sha256:[0-9a-f]{64}")
-    matches: List[Dict[str, str]] = []
+    matches: List[Dict[str, Any]] = []
     unmatched_kordex: List[str] = []
     digest_mismatches: List[Dict[str, str]] = []
+    rt_map = runtime_image_identities or {}
     for running in image_ids:
         image = running.get("image", "")
         image_id = running.get("imageID", "")
@@ -587,14 +642,52 @@ def bind_running_images_to_manifest(image_ids: List[Dict[str, str]], manifest_pa
             if "kordex" in image.lower():
                 unmatched_kordex.append(image)
             continue
-        expected = {entry.get("ociManifestDigest", ""), f"sha256:{entry.get('imageConfigDigest', '')}"}
-        expected.discard("sha256:")
-        actual = set(digest_pattern.findall(image_id))
-        intersection = actual.intersection(expected)
-        if not image_id or not intersection:
-            digest_mismatches.append({"image": image, "imageID": image_id})
+        expected_manifest = _normalize_sha256_digest(str(entry.get("ociManifestDigest", "")))
+        expected_config = _normalize_sha256_digest(str(entry.get("imageConfigDigest", "")))
+        expected_direct = {d for d in (expected_manifest, expected_config) if d}
+        actual = set(digest_pattern.findall(image_id.lower()))
+        if image_id and actual.intersection(expected_direct):
+            matches.append({
+                "image": image,
+                "imageID": image_id,
+                "bindingMode": "direct-oci-digest",
+                "component": entry.get("component", ""),
+                "sourceCommit": manifest.get("sourceCommit", ""),
+            })
             continue
-        matches.append({"image": image, "imageID": image_id, "component": entry.get("component", ""), "sourceCommit": manifest.get("sourceCommit", "")})
+        # Check verified runtime identity relationship (e.g., containerd crictl inspecti for imported archive)
+        rt_record = rt_map.get(image_id) if image_id else None
+        if isinstance(rt_record, dict) and expected_config:
+            rt_cfg = _normalize_sha256_digest(str(rt_record.get("imageConfigDigest", "")))
+            rt_diffs = [str(d).strip().lower() for d in rt_record.get("layerDiffIDs", []) if str(d).strip()]
+            exp_diffs = [str(d).strip().lower() for d in entry.get("layerDiffIDs", []) if str(d).strip()]
+            rt_rev = str(rt_record.get("sourceRevision", "")).strip()
+            exp_rev = str(entry.get("sourceRevision", "")).strip()
+            cfg_ok = bool(rt_cfg) and rt_cfg == expected_config
+            diffs_ok = (not exp_diffs) or (rt_diffs == exp_diffs)
+            rev_ok = (not exp_rev) or (rt_rev == exp_rev)
+            if cfg_ok and diffs_ok and rev_ok:
+                matches.append({
+                    "image": image,
+                    "imageID": image_id,
+                    "bindingMode": "verified-runtime-config-digest",
+                    "verifiedConfigDigest": rt_cfg,
+                    "layerCount": len(rt_diffs),
+                    "sourceRevision": rt_rev,
+                    "component": entry.get("component", ""),
+                    "sourceCommit": manifest.get("sourceCommit", ""),
+                })
+                continue
+            reasons = []
+            if not cfg_ok:
+                reasons.append("imageConfigDigest mismatch")
+            if not diffs_ok:
+                reasons.append("layerDiffIDs mismatch")
+            if not rev_ok:
+                reasons.append("sourceRevision mismatch")
+            digest_mismatches.append({"image": image, "imageID": image_id, "reason": "; ".join(reasons)})
+            continue
+        digest_mismatches.append({"image": image, "imageID": image_id, "reason": "imageID digest does not match manifest and no verified runtime identity record matched"})
     return {
         "matched": bool(matches) and not unmatched_kordex and not digest_mismatches,
         "manifestSha256": hashlib.sha256(raw).hexdigest(),
@@ -1096,7 +1189,8 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
 
     pod_images = collect_pod_image_ids(kc, ns)
     artifact_manifest = getattr(args, "artifact_manifest", None)
-    artifact_binding = bind_running_images_to_manifest(pod_images, artifact_manifest)
+    runtime_ids = _load_runtime_image_identities(getattr(args, "runtime_identities_file", None))
+    artifact_binding = bind_running_images_to_manifest(pod_images, artifact_manifest, runtime_image_identities=runtime_ids)
     meta = {
         "namespace": ns, "releaseName": rel, "hubIp": hub_ip, "hubClusterUid": target_cluster_uid,
         "hubKubeconfig": str(args.kubeconfig) if args.kubeconfig else "", "hubContext": args.kube_context,
@@ -1228,7 +1322,8 @@ def execute_connect(args: argparse.Namespace) -> Dict[str, Any]:
         raise RuntimeError(f"Cluster {cname} ({cluster_id}) did not report fresh inventory within 90s")
     agent_images = collect_pod_image_ids(spoke_kc, "kordex-system")
     artifact_manifest = getattr(args, "artifact_manifest", None) or (Path(meta["artifactManifest"]) if meta.get("artifactManifest") else None)
-    artifact_binding = bind_running_images_to_manifest(agent_images, artifact_manifest)
+    runtime_ids = _load_runtime_image_identities(getattr(args, "runtime_identities_file", None))
+    artifact_binding = bind_running_images_to_manifest(agent_images, artifact_manifest, runtime_image_identities=runtime_ids)
     return {
         "clusterName": cname, "clusterId": cluster_id, "spokeClusterUid": spoke_uid,
         "profile": args.profile, "connected": True, "nodesReported": nodes_count,
@@ -1262,7 +1357,8 @@ def execute_status(args: argparse.Namespace) -> Dict[str, Any]:
         pf_edge.wait(timeout=5)
     pod_images = collect_pod_image_ids(hub_kc, ns)
     artifact_manifest = getattr(args, "artifact_manifest", None) or (Path(meta["artifactManifest"]) if meta.get("artifactManifest") else None)
-    artifact_binding = bind_running_images_to_manifest(pod_images, artifact_manifest)
+    runtime_ids = _load_runtime_image_identities(getattr(args, "runtime_identities_file", None))
+    artifact_binding = bind_running_images_to_manifest(pod_images, artifact_manifest, runtime_image_identities=runtime_ids)
     return {"dashboardUrl": meta["dashboardUrl"], "apiUrl": meta["apiUrl"], "healthz": hz, "readyz": rz, "clusters": clusters, "runningPodImageIDs": pod_images, "runtimeArtifactBinding": artifact_binding}
 
 
@@ -1332,6 +1428,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_up.add_argument("--dash-image-tag", default="develop-0333a96282fd")
     p_up.add_argument("--state-dir", type=Path, default=Path.home() / ".local/state/kordex/quickstart")
     p_up.add_argument("--artifact-manifest", type=Path, default=None, help="Protected OCI artifact manifest for digest-binding live Pod image IDs")
+    p_up.add_argument("--runtime-identities-file", type=Path, default=None, help="Optional protected JSON mapping imported Pod imageIDs to crictl inspecti OCI config/layer identities")
     p_up.add_argument("--dry-run", action="store_true")
 
     p_conn = sub.add_parser("connect", help="Enroll a managed cluster (Observer read-only by default)")
@@ -1346,11 +1443,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_conn.add_argument("--agent-image-tag", default="dev-058cbe72")
     p_conn.add_argument("--state-dir", type=Path, default=Path.home() / ".local/state/kordex/quickstart")
     p_conn.add_argument("--artifact-manifest", type=Path, default=None, help="Protected OCI artifact manifest for digest-binding live Agent image IDs")
+    p_conn.add_argument("--runtime-identities-file", type=Path, default=None, help="Optional protected JSON mapping imported Agent imageIDs to crictl inspecti OCI config/layer identities")
     p_conn.add_argument("--dry-run", action="store_true")
 
     p_st = sub.add_parser("status", help="Check Quickstart Hub and enrolled clusters status")
     p_st.add_argument("--state-dir", type=Path, default=Path.home() / ".local/state/kordex/quickstart")
     p_st.add_argument("--artifact-manifest", type=Path, default=None, help="Protected OCI artifact manifest to verify live Pod image IDs")
+    p_st.add_argument("--runtime-identities-file", type=Path, default=None, help="Optional protected JSON mapping imported Pod imageIDs to crictl inspecti OCI config/layer identities")
 
     p_down = sub.add_parser("down", help="Safely uninstall KORDEX Quickstart (preserves CRDs)")
     p_down.add_argument("--kubeconfig", type=Path, default=None)

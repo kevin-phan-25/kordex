@@ -290,6 +290,67 @@ class TestKordexQuickstart(unittest.TestCase):
         self.assertIn('"directAccessGrantsEnabled": False', src)
         self.assertNotIn('"grant_type": "password"', src)
 
+    def test_runtime_identity_relationship_binding_and_fail_closed_mismatch(self) -> None:
+        crictl_sample = json.dumps({
+            "status": {
+                "id": "sha256:" + "b" * 64,
+                "repoDigests": ["localhost/kordex-control-plane@sha256:" + "d" * 64],
+            },
+            "info": {
+                "imageSpec": {
+                    "rootfs": {"diff_ids": ["sha256:" + "1" * 64, "sha256:" + "2" * 64]},
+                    "config": {"Labels": {"org.opencontainers.image.revision": "058cbe720bb2bdd1d5cc0526556c4967ae387f69"}},
+                }
+            },
+        })
+        parsed = qs.parse_crictl_inspecti_output(crictl_sample)
+        self.assertEqual(parsed["imageConfigDigest"], "sha256:" + "b" * 64)
+        self.assertEqual(parsed["layerDiffIDs"], ["sha256:" + "1" * 64, "sha256:" + "2" * 64])
+        self.assertEqual(parsed["sourceRevision"], "058cbe720bb2bdd1d5cc0526556c4967ae387f69")
+
+        with tempfile.TemporaryDirectory() as td:
+            manifest_path = Path(td) / "artifact-manifest.json"
+            manifest = {
+                "sourceCommit": "058cbe720bb2bdd1d5cc0526556c4967ae387f69",
+                "artifacts": [{
+                    "component": "control-plane",
+                    "tag": "localhost/kordex-control-plane:dev-058cbe72",
+                    "ociManifestDigest": "sha256:" + "a" * 64,
+                    "imageConfigDigest": "b" * 64,
+                    "layerDiffIDs": ["sha256:" + "1" * 64, "sha256:" + "2" * 64],
+                    "sourceRevision": "058cbe720bb2bdd1d5cc0526556c4967ae387f69",
+                }],
+                "qualification": {"signed": True},
+            }
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            os.chmod(manifest_path, 0o600)
+
+            imported_id = "sha256:" + "e" * 64
+            runtime = [{"image": "localhost/kordex-control-plane:dev-058cbe72", "imageID": imported_id}]
+
+            # Without verified runtime identity record, Kind import digest must NOT match
+            no_rt = qs.bind_running_images_to_manifest(runtime, manifest_path)
+            self.assertFalse(no_rt["matched"])
+            self.assertEqual(len(no_rt["digestMismatches"]), 1)
+
+            # With verified crictl inspecti config + ordered layerDiffIDs + sourceRevision -> MATCH
+            ok = qs.bind_running_images_to_manifest(runtime, manifest_path, runtime_image_identities={imported_id: parsed})
+            self.assertTrue(ok["matched"])
+            self.assertTrue(ok["manifestSigned"])
+            self.assertEqual(ok["matches"][0]["bindingMode"], "verified-runtime-config-digest")
+
+            # Tampered layerDiffIDs must fail closed (zero suppression)
+            bad_layers = dict(parsed, layerDiffIDs=["sha256:" + "1" * 64, "sha256:" + "f" * 64])
+            fail_layers = qs.bind_running_images_to_manifest(runtime, manifest_path, runtime_image_identities={imported_id: bad_layers})
+            self.assertFalse(fail_layers["matched"])
+            self.assertIn("layerDiffIDs mismatch", fail_layers["digestMismatches"][0]["reason"])
+
+            # Mismatched sourceRevision must fail closed (zero suppression)
+            bad_rev = dict(parsed, sourceRevision="deadbeef")
+            fail_rev = qs.bind_running_images_to_manifest(runtime, manifest_path, runtime_image_identities={imported_id: bad_rev})
+            self.assertFalse(fail_rev["matched"])
+            self.assertIn("sourceRevision mismatch", fail_rev["digestMismatches"][0]["reason"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
