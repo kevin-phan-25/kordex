@@ -428,14 +428,17 @@ class TestKordexQuickstart(unittest.TestCase):
                      patch.object(qs, "collect_live_runtime_identities", return_value={
                          "podImageIDs": [pod] if pod_images is None else pod_images,
                          "identities": runtime if runtime is not None else {rt_key: runtime_record},
-                     }):
-                    return qs.bind_running_images_to_manifest(
+                     }) as identity_collector:
+                    result = qs.bind_running_images_to_manifest(
                         inventory_path, kubectl_command=["kubectl", "--context", "kind-eval-hub"],
                         namespace="kordex-system", kube_context="kind-eval-hub", expected_cluster_uid="cluster-456",
                         required_components=required_components,
                         artifact_dir=cand_dir, public_key_path=trusted_pub, cosign_bin=fake_cosign,
                         tool_runner_fn=runner or make_runner(),
                     )
+                    identity_collector.assert_called_once()
+                    self.assertEqual(identity_collector.call_args.kwargs["candidate_dirs"], (cand_dir, cand_dir, cand_dir))
+                    return result
 
             # Valid signature and image content are bound to the exact Pod UID, node UID and CRI container ID.
             verified = bind()
@@ -448,6 +451,7 @@ class TestKordexQuickstart(unittest.TestCase):
             self.assertEqual(verified["matches"][0]["containerID"], container_id)
             self.assertEqual(verified["matches"][0]["containerName"], "api")
             self.assertEqual(verified["matches"][0]["runtimeProvider"], "podman")
+            self.assertEqual(verified["nonInventoryImages"], [])
             self.assertTrue(staged_seen)
             self.assertFalse(staged_seen[-1].exists(), "staged archive must be removed after verification")
             self.assertLess(skopeo_calls.index(next(call for call in skopeo_calls if call[1:3] == ["inspect", "--raw"])),
@@ -560,6 +564,18 @@ class TestKordexQuickstart(unittest.TestCase):
             mismatch = bind(runtime=wrong_node)
             self.assertFalse(mismatch["matched"])
             self.assertEqual(len(mismatch["digestMismatches"]), 1)
+            unrelated = dict(pod, pod="metrics-agent-0", podUID="metrics-pod-uid",
+                             container="metrics", image="registry.example/metrics:v4",
+                             imageID="sha256:" + "d" * 64, podOwnerName="metrics-agent",
+                             podLabels={"app.kubernetes.io/name": "metrics-agent"})
+            report = bind(pod_images=[pod, unrelated])
+            self.assertTrue(report["matched"])
+            self.assertEqual(len(report["matches"]), 1)
+            self.assertEqual(report["nonInventoryImages"], [{
+                "podNamespace": "kordex-system", "podName": "metrics-agent-0", "podUID": "metrics-pod-uid",
+                "nodeName": "eval-worker", "containerName": "metrics", "image": "registry.example/metrics:v4",
+                "imageID": "sha256:" + "d" * 64, "classification": "outside_kordex_component_inventory",
+            }])
             archive.write_bytes(b"tampered-oci-archive-bytes")
             mismatch = bind()
             self.assertFalse(mismatch["matched"])
@@ -768,6 +784,39 @@ class TestKordexQuickstart(unittest.TestCase):
                         ["kubectl", "--context", "kind-eval-hub"], expected_context="kind-eval-hub",
                         candidate_dirs=(candidate,),
                     )
+                with self.assertRaisesRegex(PermissionError, "outside the candidate bundle"):
+                    qs.collect_live_runtime_identities(
+                        "kind-eval-hub", ["kubectl", "--context", "kind-eval-hub"],
+                        "kordex-system", "cluster-uid", candidate_dirs=(candidate,),
+                    )
+
+    def test_kubectl_verifier_pin_is_arch_specific_and_fail_closed(self) -> None:
+        from unittest.mock import patch
+
+        build_lock = json.loads((Path(qs.__file__).resolve().parents[1] / "scripts" / "community-local-build-tools.json").read_text())
+        skopeo_lock = json.loads((Path(qs.__file__).resolve().parents[1] / "tools" / "skopeo" / "rocky-10.json").read_text())
+        with patch.object(qs.platform, "machine", return_value="x86_64"):
+            amd64 = qs._verification_tool_lock()
+        with patch.object(qs.platform, "machine", return_value="aarch64"):
+            arm64 = qs._verification_tool_lock()
+        self.assertEqual(amd64["kubectlVersion"], "v1.36.4")
+        self.assertEqual(amd64["kubectlSha256"], "8b8f088da2dab964f853b38464033b1be15ede2839eca751482357c45abdd05a")
+        self.assertEqual(arm64["kubectlVersion"], "v1.36.4")
+        self.assertEqual(arm64["kubectlSha256"], "0ecf44450ee6063bf19dd166a103ee6df4a9034455c2abce626e6eea657d73fb")
+
+        broken_build = json.loads(json.dumps(build_lock))
+        del broken_build["quickstartVerifier"]["kubectl"]["linux-arm64"]
+        with patch.object(qs.platform, "machine", return_value="aarch64"), \
+             patch.object(qs.json, "loads", side_effect=[broken_build, skopeo_lock]):
+            with self.assertRaisesRegex(RuntimeError, "artifact-verification tools are unavailable"):
+                qs._verification_tool_lock()
+
+        malformed_build = json.loads(json.dumps(build_lock))
+        malformed_build["quickstartVerifier"]["kubectl"]["linux-arm64"]["sha256"] = "bad"
+        with patch.object(qs.platform, "machine", return_value="aarch64"), \
+             patch.object(qs.json, "loads", side_effect=[malformed_build, skopeo_lock]):
+            with self.assertRaisesRegex(RuntimeError, "kubectl version or SHA-256 is invalid"):
+                qs._verification_tool_lock()
 
 
 if __name__ == "__main__":

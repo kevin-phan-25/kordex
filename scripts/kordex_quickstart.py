@@ -666,13 +666,18 @@ def _verification_tool_lock(*candidate_dirs: Path) -> Dict[str, Any]:
     skopeo = json.loads(skopeo_lock.read_text(encoding="utf-8"))
     machine = platform.machine()
     cosign_pins = build.get("quickstartVerifier", {}).get("cosign", {})
+    kubectl_pins = build.get("quickstartVerifier", {}).get("kubectl", {})
     skopeo_arch = {"x86_64": "linux-amd64", "aarch64": "linux-arm64"}.get(machine, "")
     cosign_pin = cosign_pins.get(skopeo_arch)
+    kubectl_pin = kubectl_pins.get(skopeo_arch)
     skopeo_pin = skopeo.get("profiles", {}).get(skopeo_arch)
-    kubectl_version = str(build.get("kubectl", ""))
-    kubectl_sha256 = str(build.get("kubectlSha256", "")).lower()
-    if not isinstance(cosign_pin, dict) or not isinstance(skopeo_pin, dict):
+    if (not isinstance(cosign_pin, dict) or not isinstance(kubectl_pin, dict)
+            or not isinstance(skopeo_pin, dict)):
         raise RuntimeError(f"Pinned Quickstart artifact-verification tools are unavailable for {machine}")
+    kubectl_version = str(kubectl_pin.get("version", ""))
+    kubectl_sha256 = str(kubectl_pin.get("sha256", "")).lower()
+    if not re.fullmatch(r"v\d+\.\d+\.\d+", kubectl_version) or not re.fullmatch(r"[0-9a-f]{64}", kubectl_sha256):
+        raise RuntimeError(f"Pinned Quickstart kubectl version or SHA-256 is invalid for {machine}")
     return {
         "cosignVersion": str(cosign_pin.get("version", "")),
         "cosignSha256": str(cosign_pin.get("sha256", "")).lower(),
@@ -1163,11 +1168,14 @@ def collect_live_runtime_identities(
     expected_cluster_uid: str,
     *,
     expected_images: Sequence[str] = (),
+    candidate_dirs: Sequence[Path] = (),
     runner_fn: Any = _run_local_runtime,
     probe_fn: Any = subprocess.run,
 ) -> Dict[str, Any]:
     """Query Kubernetes and local CRI directly; no supplied Pod identity records are authoritative."""
-    verified_kubectl = _verified_kubectl_command(kubectl_command, expected_context=kube_context)
+    verified_kubectl = _verified_kubectl_command(
+        kubectl_command, expected_context=kube_context, candidate_dirs=candidate_dirs,
+    )
     if not kube_context.startswith("kind-"):
         raise RuntimeError("Live runtime identity verification currently requires a supported Kind node runtime")
     cluster = kube_context[len("kind-"):]
@@ -1346,6 +1354,7 @@ def bind_running_images_to_manifest(
     runtime_evidence = collect_live_runtime_identities(
         kube_context, kubectl_command, namespace, expected_cluster_uid,
         expected_images=tuple(by_tag),
+        candidate_dirs=(artifact_dir, manifest_path.parent, bundle_path.parent),
     )
     image_ids = runtime_evidence["podImageIDs"]
     rt_map = runtime_evidence["identities"]
@@ -1353,6 +1362,20 @@ def bind_running_images_to_manifest(
         (str(item.get("podNamespace", "")), str(item.get("podUID", "")))
         for item in image_ids if _is_kordex_workload(item, tuple(by_tag))
     }
+    non_inventory_images = [
+        {
+            "podNamespace": str(item.get("podNamespace", "")),
+            "podName": str(item.get("pod", "")),
+            "podUID": str(item.get("podUID", "")),
+            "nodeName": str(item.get("nodeName", "")),
+            "containerName": str(item.get("container", "")),
+            "image": str(item.get("image", "")),
+            "imageID": str(item.get("imageID", "")),
+            "classification": "outside_kordex_component_inventory",
+        }
+        for item in image_ids
+        if (str(item.get("podNamespace", "")), str(item.get("podUID", ""))) not in kordex_pod_keys
+    ]
 
     for running in image_ids:
         pod_key = (str(running.get("podNamespace", "")), str(running.get("podUID", "")))
@@ -1454,6 +1477,7 @@ def bind_running_images_to_manifest(
         "podImageIDs": image_ids,
         "matches": matches,
         "unmatchedKordexImages": sorted(set(unmatched_kordex)),
+        "nonInventoryImages": non_inventory_images,
         "missingRequiredComponents": missing_required_components,
         "digestMismatches": digest_mismatches,
         "archiveMismatches": archive_mismatches,
