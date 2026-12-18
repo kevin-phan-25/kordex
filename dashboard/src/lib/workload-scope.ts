@@ -1,4 +1,4 @@
-import type { FleetPodObservation, FleetWorkloadSummary } from './types'
+import type { Cluster, FleetPodObservation, FleetWorkloadSummary, Summary } from './types'
 
 export type WorkloadIssueScope = 'Active' | 'All' | 'Historical'
 
@@ -11,8 +11,96 @@ export interface WorkloadScopePresentation {
   matchingBadgeLabel: string
 }
 
+export interface OverviewCoveragePresentation {
+  connectedClusters: number
+  totalClusters: number
+  expiredIdentityClusters: number
+  fleetCoverageUnavailable: boolean
+  latestAgentReportAt: string | null
+  freshIssuePods: FleetPodObservation[]
+  staleIssuePods: FleetPodObservation[]
+  fleetHealthDescription: string
+  campaignsEmptyHeading: string
+  campaignsEmptyDetail: string
+  workloadSectionTitle: string
+  workloadSectionDescription: string
+}
+
 export function isFreshActivePodObservation(pod: Pick<FleetPodObservation, 'connected' | 'fresh' | 'complete' | 'state'>): boolean {
   return Boolean(pod.connected && pod.fresh && pod.complete && pod.state === 'Observed')
+}
+
+export function latestAgentReportTimestamp(
+  clusters: ReadonlyArray<Pick<Cluster, 'observedAt' | 'lastHeartbeatAt'>>,
+): string | null {
+  let latestMs = Number.NEGATIVE_INFINITY
+  let latestIso: string | null = null
+  for (const cluster of clusters) {
+    for (const candidate of [cluster.lastHeartbeatAt, cluster.observedAt]) {
+      if (!candidate) continue
+      const ms = Date.parse(candidate)
+      if (Number.isFinite(ms) && ms > latestMs) {
+        latestMs = ms
+        latestIso = candidate
+      }
+    }
+  }
+  return latestIso
+}
+
+export function summarizeOverviewFleetCoverage(input: {
+  summary: Summary | null
+  clusters: ReadonlyArray<Pick<Cluster, 'connected' | 'agentIdentityStatus' | 'observedAt' | 'lastHeartbeatAt'>>
+  workloadSummary?: FleetWorkloadSummary
+  workloadItems: ReadonlyArray<FleetPodObservation>
+}): OverviewCoveragePresentation {
+  const totalClusters = input.summary?.clusters ?? input.clusters.length
+  const disconnectedClusters = input.summary?.disconnectedClusters ?? input.clusters.filter(c => !c.connected).length
+  const connectedClusters = Math.max(0, totalClusters - disconnectedClusters)
+  const expiredIdentityClusters = input.clusters.filter(c => c.agentIdentityStatus === 'Expired').length
+  const fleetCoverageUnavailable = totalClusters > 0 && connectedClusters === 0
+  const latestAgentReportAt = latestAgentReportTimestamp(input.clusters)
+
+  const freshIssuePods = input.workloadItems.filter(pod => isFreshActivePodObservation(pod))
+  const staleIssuePods = input.workloadItems.filter(pod => !isFreshActivePodObservation(pod))
+  const onlyStaleIssues = freshIssuePods.length === 0 && (staleIssuePods.length > 0 || fleetCoverageUnavailable)
+
+  const fleetHealthDescription = fleetCoverageUnavailable
+    ? 'No current agent evidence — all registered clusters are disconnected or stale'
+    : disconnectedClusters > 0
+      ? `Partial coverage (${connectedClusters}/${totalClusters} clusters connected); disconnected nodes remain unknown`
+      : 'Node readiness using current agent evidence'
+
+  const campaignsEmptyHeading = fleetCoverageUnavailable
+    ? 'Maintenance coverage unavailable'
+    : 'No active campaigns'
+
+  const campaignsEmptyDetail = fleetCoverageUnavailable
+    ? 'Restore cluster connectivity and expired Agent identities before planning or launching maintenance.'
+    : 'Plan a validation or maintenance campaign.'
+
+  const workloadSectionTitle = onlyStaleIssues
+    ? 'Historical workload issue records (stale / disconnected)'
+    : 'Workload issues by owner'
+
+  const workloadSectionDescription = onlyStaleIssues
+    ? 'These pod issue records come from stale or disconnected clusters and do not represent current unhealthy or degraded workloads.'
+    : 'Fresh active issue groups by cluster, namespace, controller kind, and Kubernetes UID. Stale cluster records are excluded from current health claims.'
+
+  return {
+    connectedClusters,
+    totalClusters,
+    expiredIdentityClusters,
+    fleetCoverageUnavailable,
+    latestAgentReportAt,
+    freshIssuePods,
+    staleIssuePods,
+    fleetHealthDescription,
+    campaignsEmptyHeading,
+    campaignsEmptyDetail,
+    workloadSectionTitle,
+    workloadSectionDescription,
+  }
 }
 
 export function summarizeWorkloadScope(input: {
