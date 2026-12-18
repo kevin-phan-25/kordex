@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import ast
 import shutil
 import subprocess
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 
 import yaml
@@ -172,6 +174,44 @@ class MaintenanceSmokeLeaseFixture(unittest.TestCase):
         self.assertIn("('Lease', 'kordex-hub-connection')", source)
         self.assertIn("retained bootstrap resources as hooks", source)
         self.assertIn("retained bootstrap state leaked into the normal Helm release manifest", source)
+
+
+class MaintenanceSmokePolling(unittest.TestCase):
+    def test_wait_for_retries_unwrapped_socket_read_timeout(self) -> None:
+        source = MAINTENANCE_SMOKE.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        function = next(
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "wait_for"
+        )
+
+        class FakeTime:
+            now = 0.0
+
+            @classmethod
+            def monotonic(cls) -> float:
+                return cls.now
+
+            @classmethod
+            def sleep(cls, seconds: float) -> None:
+                cls.now += seconds
+
+        namespace = {"time": FakeTime, "processes": [], "urllib": urllib}
+        isolated = ast.Module(body=[function], type_ignores=[])
+        exec(compile(isolated, str(MAINTENANCE_SMOKE), "exec"), namespace)
+
+        attempts = 0
+
+        def check() -> str | None:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise TimeoutError("HTTP response body stalled during transient apiserver delay")
+            return "maintenance checkpoint reconciled"
+
+        result = namespace["wait_for"](check, timeout=5)
+        self.assertEqual(result, "maintenance checkpoint reconciled")
+        self.assertEqual(attempts, 2)
 
 
 if __name__ == "__main__":
