@@ -28,7 +28,6 @@ import ssl
 import stat
 import subprocess
 import sys
-import tarfile
 import tempfile
 import threading
 import time
@@ -550,6 +549,7 @@ def collect_pod_image_ids(kc: List[str], namespace: str, runner_fn: Any = _run) 
     out: List[Dict[str, str]] = []
     for pod in pods:
         pname = pod.get("metadata", {}).get("name", "")
+        node_name = pod.get("spec", {}).get("nodeName", "")
         status = pod.get("status", {})
         for container_type, statuses in (
             ("container", status.get("containerStatuses", [])),
@@ -559,6 +559,7 @@ def collect_pod_image_ids(kc: List[str], namespace: str, runner_fn: Any = _run) 
             for cs in statuses:
                 out.append({
                     "pod": pname,
+                    "nodeName": node_name,
                     "phase": status.get("phase", ""),
                     "containerType": container_type,
                     "container": cs.get("name", ""),
@@ -583,166 +584,137 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def verify_cosign_bundle_signature(target_path: Path, bundle_path: Path, public_key_path: Path) -> Dict[str, Any]:
-    """Independently verify a Sigstore v0.3 Cosign blob bundle against a public key using openssl."""
-    for p in (target_path, bundle_path, public_key_path):
-        if p.is_symlink() or not p.is_file():
-            raise PermissionError(f"Refusing non-regular or symlinked signature verification input: {p}")
-    bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
-    media_type = str(bundle.get("mediaType", ""))
-    if media_type != "application/vnd.dev.sigstore.bundle.v0.3+json":
-        raise ValueError(f"Unsupported Cosign bundle mediaType: {media_type}")
-    msg_sig = bundle.get("messageSignature", {})
-    if not isinstance(msg_sig, dict):
-        raise ValueError("Cosign bundle missing messageSignature")
-    expected_digest = base64.b64decode(str(msg_sig.get("messageDigest", {}).get("digest", "")))
-    actual_digest_hex = _sha256_file(target_path)
-    if bytes.fromhex(actual_digest_hex) != expected_digest:
-        raise ValueError("Target file SHA-256 does not match Cosign bundle messageDigest")
-    sig_bytes = base64.b64decode(str(msg_sig.get("signature", "")))
-    if not sig_bytes:
-        raise ValueError("Cosign bundle signature is empty")
-    with tempfile.NamedTemporaryFile(prefix="kordex-sig-", suffix=".bin", delete=True) as sf:
-        sf.write(sig_bytes)
-        sf.flush()
-        proc = subprocess.run(
-            ["openssl", "dgst", "-sha256", "-verify", str(public_key_path), "-signature", sf.name, str(target_path)],
-            capture_output=True, text=True, timeout=30,
-        )
-    if proc.returncode != 0 or "verified ok" not in (proc.stdout or "").lower():
-        raise ValueError(f"Cryptographic signature verification failed for {target_path.name}")
-    return {
-        "verified": True,
-        "targetSha256": actual_digest_hex,
-        "bundleSha256": _sha256_file(bundle_path),
-        "publicKeySha256": _sha256_file(public_key_path),
-        "mediaType": media_type,
-    }
+def _resolve_cosign_binary(explicit_path: Optional[Path] = None) -> str:
+    if explicit_path is not None:
+        if explicit_path.is_symlink() or not explicit_path.is_file():
+            raise FileNotFoundError(f"Configured cosign binary not found: {explicit_path}")
+        return str(explicit_path)
+    env_bin = os.environ.get("KORDEX_COSIGN_BIN", "").strip()
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    packaged = Path.home() / ".local/state/kordex/private-candidates/tools/bin/cosign"
+    if packaged.is_file():
+        return str(packaged)
+    found = shutil.which("cosign")
+    if found:
+        return found
+    raise FileNotFoundError("cosign binary not found; install cosign or set --cosign-bin / KORDEX_COSIGN_BIN")
 
 
-def verify_oci_archive_contents(oci_archive_path: Path) -> Dict[str, Any]:
-    """Independently hash and verify an OCI archive tar (index.json -> manifest -> config -> layer blobs)."""
-    archive_sha256 = _sha256_file(oci_archive_path)
-    with tarfile.open(oci_archive_path, mode="r:*") as tf:
-        members: Dict[str, tarfile.TarInfo] = {}
-        for m in tf.getmembers():
-            norm = m.name.lstrip("./")
-            if ".." in Path(norm).parts or m.issym() or m.islnk():
-                raise ValueError(f"Unsafe member in OCI archive {oci_archive_path.name}: {m.name}")
-            if m.isfile():
-                members[norm] = m
-
-        def _read_member(name: str) -> bytes:
-            info = members.get(name)
-            if info is None:
-                raise ValueError(f"Missing required OCI archive member: {name}")
-            fh = tf.extractfile(info)
-            if fh is None:
-                raise ValueError(f"Unable to read OCI archive member: {name}")
-            return fh.read()
-
-        index = json.loads(_read_member("index.json").decode("utf-8"))
-        manifests = index.get("manifests", [])
-        if not manifests:
-            raise ValueError(f"OCI archive {oci_archive_path.name} index.json has no manifests")
-        manifest_digest = _normalize_sha256_digest(str(manifests[0].get("digest", "")))
-        if not manifest_digest.startswith("sha256:"):
-            raise ValueError(f"Invalid manifest digest in OCI archive: {manifest_digest}")
-        manifest_hex = manifest_digest.split(":", 1)[1]
-        manifest_bytes = _read_member(f"blobs/sha256/{manifest_hex}")
-        if hashlib.sha256(manifest_bytes).hexdigest() != manifest_hex:
-            raise ValueError(f"OCI manifest blob hash mismatch in {oci_archive_path.name}")
-        manifest_obj = json.loads(manifest_bytes.decode("utf-8"))
-
-        config_digest = _normalize_sha256_digest(str(manifest_obj.get("config", {}).get("digest", "")))
-        if not config_digest.startswith("sha256:"):
-            raise ValueError(f"Invalid config digest in OCI archive: {config_digest}")
-        config_hex = config_digest.split(":", 1)[1]
-        config_bytes = _read_member(f"blobs/sha256/{config_hex}")
-        if hashlib.sha256(config_bytes).hexdigest() != config_hex:
-            raise ValueError(f"OCI config blob hash mismatch in {oci_archive_path.name}")
-        config_obj = json.loads(config_bytes.decode("utf-8"))
-
-        layers = manifest_obj.get("layers", [])
-        if not layers:
-            raise ValueError(f"OCI manifest in {oci_archive_path.name} has no layers")
-        for layer in layers:
-            ldig = _normalize_sha256_digest(str(layer.get("digest", "")))
-            if not ldig.startswith("sha256:"):
-                raise ValueError(f"Invalid layer digest in OCI archive: {ldig}")
-            lhex = ldig.split(":", 1)[1]
-            info = members.get(f"blobs/sha256/{lhex}")
-            if info is None:
-                raise ValueError(f"Missing OCI layer blob blobs/sha256/{lhex}")
-            fh = tf.extractfile(info)
-            if fh is None:
-                raise ValueError(f"Unable to read OCI layer blob blobs/sha256/{lhex}")
-            lh = hashlib.sha256()
-            while True:
-                chunk = fh.read(1024 * 1024)
-                if not chunk:
-                    break
-                lh.update(chunk)
-            if lh.hexdigest() != lhex:
-                raise ValueError(f"OCI layer blob hash mismatch for {ldig}")
-
-        diff_ids = [str(d).strip().lower() for d in config_obj.get("rootfs", {}).get("diff_ids", []) if str(d).strip()]
-        labels = config_obj.get("config", {}).get("Labels") or {}
-        source_revision = str(labels.get("org.opencontainers.image.revision", "")).strip()
-        return {
-            "archivePath": str(oci_archive_path),
-            "archiveSha256": archive_sha256,
-            "ociManifestDigest": manifest_digest,
-            "imageConfigDigest": config_digest,
-            "layerDiffIDs": diff_ids,
-            "layerCount": len(layers),
-            "sourceRevision": source_revision,
-        }
+def _ensure_independent_signing_key(public_key_path: Path, bundle_dir: Path) -> None:
+    """Ensure the trusted public key is provisioned independently of the candidate artifact directory."""
+    if public_key_path.is_symlink() or not public_key_path.is_file():
+        raise PermissionError(f"Refusing non-regular or symlinked trusted signing key: {public_key_path}")
+    resolved_key = public_key_path.resolve()
+    resolved_dir = bundle_dir.resolve()
+    try:
+        resolved_key.relative_to(resolved_dir)
+        raise PermissionError(f"Trusted signing key {public_key_path} must be provisioned outside candidate directory {bundle_dir}")
+    except ValueError:
+        return
 
 
-def verify_signed_oci_artifact_bundle(
-    artifact_dir: Path,
-    *,
+def verify_cosign_signed_inventory(
+    inventory_path: Path,
+    bundle_path: Path,
     public_key_path: Path,
-    component_tags: Optional[Dict[str, str]] = None,
+    *,
+    artifact_dir: Path,
+    cosign_bin: Optional[Path] = None,
+    runner_fn: Any = subprocess.run,
 ) -> Dict[str, Any]:
-    """Verify SHA256SUMS Cosign bundle signature, archive hashes, and OCI archive blob contents."""
-    sums_path = artifact_dir / "SHA256SUMS"
-    bundle_path = artifact_dir / "SHA256SUMS.cosign.bundle.json"
-    sig_info = verify_cosign_bundle_signature(sums_path, bundle_path, public_key_path)
+    """Verify an authoritative release inventory JSON using upstream cosign verify-blob (offline/air-gapped)."""
+    _ensure_independent_signing_key(public_key_path, artifact_dir)
+    for p in (inventory_path, bundle_path):
+        if p.is_symlink() or not p.is_file():
+            raise PermissionError(f"Refusing non-regular or symlinked inventory input: {p}")
+    cosign = _resolve_cosign_binary(cosign_bin)
+    cmd = [
+        cosign, "verify-blob",
+        "--key", str(public_key_path),
+        "--bundle", str(bundle_path),
+        "--insecure-ignore-tlog=true",
+        "--offline=true",
+        str(inventory_path),
+    ]
+    proc = runner_fn(cmd, capture_output=True, text=True, timeout=30)
+    combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".lower()
+    if proc.returncode != 0 or "verified ok" not in combined:
+        raise ValueError(f"Cosign signature verification failed for {inventory_path.name}")
+    raw = read_owner_private_file(inventory_path, maximum_bytes=2 * 1024 * 1024)
+    return json.loads(raw.decode("utf-8"))
 
-    expected_sums: Dict[str, str] = {}
-    for line in sums_path.read_text(encoding="utf-8").splitlines():
-        parts = line.strip().split()
-        if len(parts) >= 2:
-            expected_sums[parts[1].lstrip("*")] = parts[0].lower()
 
-    comp_map = component_tags or {
-        "control-plane": "kordex-control-plane.oci",
-        "agent": "kordex-agent.oci",
-        "dashboard": "kordex-dashboard.oci",
-        "operator": "kordex-operator.oci",
-    }
-    verified_archives: Dict[str, Dict[str, Any]] = {}
-    for comp, filename in comp_map.items():
-        archive_path = artifact_dir / filename
-        if not archive_path.exists():
-            continue
-        if filename not in expected_sums:
-            raise ValueError(f"OCI archive {filename} is not listed in signed SHA256SUMS")
-        verified = verify_oci_archive_contents(archive_path)
-        if verified["archiveSha256"].lower() != expected_sums[filename]:
-            raise ValueError(f"SHA256SUMS mismatch for {filename}")
-        verified["component"] = comp
-        verified_archives[comp] = verified
+def verify_oci_archive_with_skopeo(
+    archive_path: Path,
+    expected_entry: Dict[str, Any],
+    *,
+    runner_fn: Any = subprocess.run,
+) -> Dict[str, Any]:
+    """Verify an OCI archive's SHA-256, manifest digest, config digest, layer diffIDs, and source revision via skopeo."""
+    expected_archive_sha = str(expected_entry.get("archiveSha256", "")).strip().lower()
+    expected_manifest = _normalize_sha256_digest(str(expected_entry.get("ociManifestDigest", "")))
+    expected_config = _normalize_sha256_digest(str(expected_entry.get("imageConfigDigest", "")))
+    expected_diffs = [str(d).strip().lower() for d in expected_entry.get("layerDiffIDs", []) if str(d).strip()]
+    expected_rev = str(expected_entry.get("sourceRevision", "")).strip()
+    if not (expected_archive_sha and expected_manifest and expected_config and expected_diffs and expected_rev):
+        raise ValueError(f"Signed inventory entry for {expected_entry.get('component', 'unknown')} is missing required digest/revision fields")
 
-    if not verified_archives:
-        raise ValueError(f"No signed OCI archives were found in {artifact_dir}")
+    actual_archive_sha = _sha256_file(archive_path).lower()
+    if actual_archive_sha != expected_archive_sha:
+        raise ValueError(f"Archive SHA-256 mismatch for {archive_path.name}")
+
+    raw_proc = runner_fn(["skopeo", "inspect", "--raw", f"oci-archive:{archive_path}"], capture_output=True, timeout=30)
+    if raw_proc.returncode != 0:
+        raise ValueError(f"skopeo inspect --raw failed for {archive_path.name}")
+    raw_manifest_bytes = raw_proc.stdout if isinstance(raw_proc.stdout, bytes) else str(raw_proc.stdout).encode("utf-8")
+    actual_manifest_digest = f"sha256:{hashlib.sha256(raw_manifest_bytes).hexdigest()}"
+    if actual_manifest_digest != expected_manifest:
+        raise ValueError(f"OCI manifest digest mismatch for {archive_path.name}: expected {expected_manifest}, got {actual_manifest_digest}")
+    manifest_obj = json.loads(raw_manifest_bytes.decode("utf-8"))
+    actual_config_digest = _normalize_sha256_digest(str(manifest_obj.get("config", {}).get("digest", "")))
+    if actual_config_digest != expected_config:
+        raise ValueError(f"OCI config digest mismatch for {archive_path.name}: expected {expected_config}, got {actual_config_digest}")
+
+    cfg_proc = runner_fn(["skopeo", "inspect", "--config", f"oci-archive:{archive_path}"], capture_output=True, text=True, timeout=30)
+    if cfg_proc.returncode != 0:
+        raise ValueError(f"skopeo inspect --config failed for {archive_path.name}")
+    cfg_obj = json.loads(cfg_proc.stdout)
+    actual_diffs = [str(d).strip().lower() for d in cfg_obj.get("rootfs", {}).get("diff_ids", []) if str(d).strip()]
+    if actual_diffs != expected_diffs:
+        raise ValueError(f"OCI layerDiffIDs mismatch for {archive_path.name}")
+    actual_rev = str((cfg_obj.get("config", {}).get("Labels") or {}).get("org.opencontainers.image.revision", "")).strip()
+    if actual_rev != expected_rev:
+        raise ValueError(f"OCI sourceRevision mismatch for {archive_path.name}: expected {expected_rev}, got {actual_rev}")
+
     return {
-        "signatureVerified": True,
-        "signature": sig_info,
-        "verifiedArchives": verified_archives,
+        "archivePath": str(archive_path),
+        "archiveSha256": actual_archive_sha,
+        "ociManifestDigest": actual_manifest_digest,
+        "imageConfigDigest": actual_config_digest,
+        "layerDiffIDs": actual_diffs,
+        "layerCount": len(actual_diffs),
+        "sourceRevision": actual_rev,
     }
+
+
+def _resolve_kind_node_runtime(node_name: str, *, probe_fn: Any = subprocess.run) -> str:
+    """Resolve the actual container runtime hosting a specific Kind node container."""
+    preferred = os.environ.get("KIND_EXPERIMENTAL_PROVIDER", "").strip().lower()
+    candidates = [preferred] if preferred in ("podman", "docker") else ["podman", "docker"]
+    found: List[str] = []
+    for rt in candidates:
+        if not shutil.which(rt):
+            continue
+        check_cmd = [rt, "container", "exists", node_name] if rt == "podman" else [rt, "container", "inspect", node_name]
+        proc = probe_fn(check_cmd, capture_output=True, text=True, timeout=10)
+        if proc.returncode == 0:
+            found.append(rt)
+    if len(found) == 1:
+        return found[0]
+    if len(found) > 1:
+        raise RuntimeError(f"Ambiguous Kind runtime for node {node_name}: found in both podman and docker")
+    raise RuntimeError(f"Kind node container '{node_name}' was not found in active container runtime")
 
 
 def collect_live_runtime_identities(
@@ -750,36 +722,43 @@ def collect_live_runtime_identities(
     image_ids: Sequence[Dict[str, str]],
     *,
     runner_fn: Any = _run,
-) -> Dict[str, Dict[str, Any]]:
-    """Collect actual crictl inspecti OCI config/layer identities from a live Kind node runtime."""
+    probe_fn: Any = subprocess.run,
+) -> Dict[Tuple[str, str], Dict[str, Any]]:
+    """Collect actual crictl inspecti OCI config/layer identities from each Pod's exact hosting Kind node."""
     if not kube_context.startswith("kind-"):
         return {}
     cluster = kube_context[len("kind-"):]
     if not re.fullmatch(r"[a-z0-9-]+", cluster):
         raise ValueError(f"Refusing unsafe Kind cluster name: {cluster}")
-    node_container = f"{cluster}-control-plane"
-    runtime_bin = "podman" if shutil.which("podman") else "docker"
-    collected: Dict[str, Dict[str, Any]] = {}
-    seen: set[str] = set()
+    collected: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    runtime_by_node: Dict[str, str] = {}
+    seen: set[Tuple[str, str]] = set()
     for item in image_ids:
         img = item.get("image", "")
         iid = item.get("imageID", "")
-        if "kordex" not in img.lower() or not iid or iid in seen:
+        node_name = str(item.get("nodeName", "")).strip()
+        if "kordex" not in img.lower() or not iid:
             continue
-        seen.add(iid)
-        # Kind containerd records pod imageID as docker.io/library/import-YYYY-MM-DD@sha256:...,
-        # which crictl inspecti resolves via the image ref while exposing iid in status.repoDigests.
+        if not node_name or not re.fullmatch(r"[a-z0-9.-]+", node_name):
+            raise RuntimeError(f"Pod {item.get('pod', 'unknown')} is missing a valid spec.nodeName for runtime identity lookup")
+        key = (node_name, iid)
+        if key in seen:
+            continue
+        seen.add(key)
+        if node_name not in runtime_by_node:
+            runtime_by_node[node_name] = _resolve_kind_node_runtime(node_name, probe_fn=probe_fn)
+        runtime_bin = runtime_by_node[node_name]
         try:
-            raw = runner_fn([runtime_bin, "exec", node_container, "crictl", "inspecti", "--output", "json", iid])
+            raw = runner_fn([runtime_bin, "exec", node_name, "crictl", "inspecti", "--output", "json", iid])
             parsed = parse_crictl_inspecti_output(raw)
         except RuntimeError:
-            raw = runner_fn([runtime_bin, "exec", node_container, "crictl", "inspecti", "--output", "json", img])
+            raw = runner_fn([runtime_bin, "exec", node_name, "crictl", "inspecti", "--output", "json", img])
             parsed = parse_crictl_inspecti_output(raw)
             repo_digests = parsed.get("repoDigests", [])
             norm_iid = iid.removeprefix("docker-pullable://")
             if norm_iid not in repo_digests and iid not in repo_digests:
-                raise RuntimeError(f"Runtime image {img} repoDigests do not contain running Pod imageID {iid}")
-        collected[iid] = parsed
+                raise RuntimeError(f"Runtime image {img} on node {node_name} repoDigests do not contain running Pod imageID {iid}")
+        collected[key] = parsed
     return collected
 
 
@@ -815,49 +794,38 @@ def _normalize_sha256_digest(value: str) -> str:
     return cleaned
 
 
-def _load_runtime_image_identities(path: Optional[Path]) -> Optional[Dict[str, Dict[str, Any]]]:
-    if path is None:
-        return None
-    raw = read_owner_private_file(path, maximum_bytes=2 * 1024 * 1024)
-    loaded = json.loads(raw.decode("utf-8"))
-    if not isinstance(loaded, dict):
-        raise ValueError("Runtime image identities file must be a JSON object keyed by Pod imageID")
-    return loaded
-
-
 def bind_running_images_to_manifest(
     image_ids: List[Dict[str, str]],
     manifest_path: Optional[Path],
     *,
-    runtime_image_identities: Optional[Dict[str, Dict[str, Any]]] = None,
+    runtime_image_identities: Optional[Dict[Any, Dict[str, Any]]] = None,
     artifact_dir: Optional[Path] = None,
     public_key_path: Optional[Path] = None,
+    cosign_bin: Optional[Path] = None,
+    tool_runner_fn: Any = subprocess.run,
 ) -> Dict[str, Any]:
-    """Compare live Kubernetes image IDs with a protected local OCI artifact manifest.
-
-    Supports:
-    1. Independent cryptographic signature + SHA256SUMS + OCI archive blob verification
-       when artifact_dir and public_key_path are supplied (never trusts self-asserted JSON booleans).
-    2. Direct OCI manifest/config digest match on pod.status.containerStatuses[].imageID.
-    3. Verified runtime identity relationship (e.g., Kind containerd import digest mapped
-       via live crictl inspecti to exact OCI imageConfigDigest, ordered layerDiffIDs, and
-       org.opencontainers.image.revision). Mismatches are never suppressed.
-    """
+    """Verify live Kubernetes Pod image IDs against a Cosign-signed release inventory and skopeo-verified OCI archives."""
     if manifest_path is None:
         return {"matched": False, "signatureVerified": False, "ociArchiveContentsVerified": False, "reason": "No artifact manifest was supplied", "matches": []}
-    raw = read_owner_private_file(manifest_path, maximum_bytes=2 * 1024 * 1024)
-    manifest = json.loads(raw.decode("utf-8"))
 
-    verified_bundle: Optional[Dict[str, Any]] = None
     signature_verified = False
     oci_contents_verified = False
     archive_mismatches: List[Dict[str, str]] = []
+    verified_archives: Dict[str, Dict[str, Any]] = {}
+
     if artifact_dir is not None or public_key_path is not None:
         if artifact_dir is None or public_key_path is None:
-            raise ValueError("Both --artifact-dir and --artifact-pubkey are required for independent archive/signature verification")
-        verified_bundle = verify_signed_oci_artifact_bundle(artifact_dir, public_key_path=public_key_path)
-        signature_verified = bool(verified_bundle.get("signatureVerified", False))
-        oci_contents_verified = True
+            raise ValueError("Both --artifact-dir and --artifact-pubkey are required for Cosign + skopeo verification")
+        bundle_path = manifest_path.with_name(f"{manifest_path.name}.cosign.bundle.json")
+        manifest = verify_cosign_signed_inventory(
+            manifest_path, bundle_path, public_key_path,
+            artifact_dir=artifact_dir, cosign_bin=cosign_bin, runner_fn=tool_runner_fn,
+        )
+        signature_verified = True
+        raw = read_owner_private_file(manifest_path, maximum_bytes=2 * 1024 * 1024)
+    else:
+        raw = read_owner_private_file(manifest_path, maximum_bytes=2 * 1024 * 1024)
+        manifest = json.loads(raw.decode("utf-8"))
 
     by_tag = {entry.get("tag", ""): entry for entry in manifest.get("artifacts", []) if entry.get("tag")}
     digest_pattern = re.compile(r"sha256:[0-9a-f]{64}")
@@ -865,9 +833,11 @@ def bind_running_images_to_manifest(
     unmatched_kordex: List[str] = []
     digest_mismatches: List[Dict[str, str]] = []
     rt_map = runtime_image_identities or {}
+
     for running in image_ids:
         image = running.get("image", "")
         image_id = running.get("imageID", "")
+        node_name = str(running.get("nodeName", "")).strip()
         entry = by_tag.get(image)
         if entry is None:
             if "kordex" in image.lower():
@@ -879,43 +849,41 @@ def bind_running_images_to_manifest(
         exp_diffs = [str(d).strip().lower() for d in entry.get("layerDiffIDs", []) if str(d).strip()]
         exp_rev = str(entry.get("sourceRevision", "")).strip()
 
-        # If signed OCI archive bundle was independently verified, override/cross-check against actual hashed OCI blobs!
-        if verified_bundle is not None:
-            arch = verified_bundle["verifiedArchives"].get(comp)
-            if arch is None:
-                archive_mismatches.append({"component": comp, "image": image, "reason": f"signed OCI archive for component '{comp}' not found"})
-                continue
-            # Config digest, layer diffIDs, and sourceRevision MUST match the independently hashed OCI archive!
-            if expected_config and arch["imageConfigDigest"] != expected_config:
-                archive_mismatches.append({"component": comp, "image": image, "reason": "manifest imageConfigDigest does not match independently hashed OCI archive config"})
-                continue
-            if exp_diffs and arch["layerDiffIDs"] != exp_diffs:
-                archive_mismatches.append({"component": comp, "image": image, "reason": "manifest layerDiffIDs do not match independently hashed OCI archive config"})
-                continue
-            if exp_rev and arch["sourceRevision"] != exp_rev:
-                archive_mismatches.append({"component": comp, "image": image, "reason": "manifest sourceRevision does not match independently hashed OCI archive config"})
-                continue
-            # Use the independently hashed archive values as ground truth
+        if signature_verified and artifact_dir is not None:
+            if comp not in verified_archives:
+                archive_file = str(entry.get("archiveFile", "")).strip()
+                if not archive_file or "/" in archive_file or ".." in archive_file:
+                    archive_mismatches.append({"component": comp, "image": image, "reason": "signed inventory missing safe archiveFile"})
+                    continue
+                try:
+                    verified_archives[comp] = verify_oci_archive_with_skopeo(artifact_dir / archive_file, entry, runner_fn=tool_runner_fn)
+                except (ValueError, PermissionError, FileNotFoundError) as exc:
+                    archive_mismatches.append({"component": comp, "image": image, "reason": str(exc)})
+                    continue
+            arch = verified_archives[comp]
+            expected_manifest = arch["ociManifestDigest"]
             expected_config = arch["imageConfigDigest"]
             exp_diffs = arch["layerDiffIDs"]
             exp_rev = arch["sourceRevision"]
-            expected_direct = {d for d in (expected_manifest, arch["ociManifestDigest"], expected_config) if d}
-        else:
-            expected_direct = {d for d in (expected_manifest, expected_config) if d}
+            oci_contents_verified = True
 
+        expected_direct = {d for d in (expected_manifest, expected_config) if d}
         actual = set(digest_pattern.findall(image_id.lower()))
         if image_id and actual.intersection(expected_direct):
             matches.append({
                 "image": image,
                 "imageID": image_id,
+                "nodeName": node_name,
                 "bindingMode": "direct-oci-digest",
                 "component": comp,
-                "sourceCommit": manifest.get("sourceCommit", ""),
-                "ociArchiveVerified": verified_bundle is not None,
+                "sourceRevision": exp_rev,
+                "ociArchiveVerified": comp in verified_archives,
             })
             continue
-        # Check verified runtime identity relationship (e.g., containerd crictl inspecti for imported archive)
-        rt_record = rt_map.get(image_id) if image_id else None
+
+        rt_record = rt_map.get((node_name, image_id)) if node_name else None
+        if rt_record is None and not node_name:
+            rt_record = rt_map.get(image_id)
         if isinstance(rt_record, dict) and expected_config:
             rt_cfg = _normalize_sha256_digest(str(rt_record.get("imageConfigDigest", "")))
             rt_diffs = [str(d).strip().lower() for d in rt_record.get("layerDiffIDs", []) if str(d).strip()]
@@ -927,13 +895,13 @@ def bind_running_images_to_manifest(
                 matches.append({
                     "image": image,
                     "imageID": image_id,
+                    "nodeName": node_name,
                     "bindingMode": "verified-runtime-config-digest",
                     "verifiedConfigDigest": rt_cfg,
                     "layerCount": len(rt_diffs),
                     "sourceRevision": rt_rev,
                     "component": comp,
-                    "sourceCommit": manifest.get("sourceCommit", ""),
-                    "ociArchiveVerified": verified_bundle is not None,
+                    "ociArchiveVerified": comp in verified_archives,
                 })
                 continue
             reasons = []
@@ -943,14 +911,14 @@ def bind_running_images_to_manifest(
                 reasons.append("layerDiffIDs mismatch")
             if not rev_ok:
                 reasons.append("sourceRevision mismatch")
-            digest_mismatches.append({"image": image, "imageID": image_id, "reason": "; ".join(reasons)})
+            digest_mismatches.append({"image": image, "imageID": image_id, "nodeName": node_name, "reason": "; ".join(reasons)})
             continue
-        digest_mismatches.append({"image": image, "imageID": image_id, "reason": "imageID digest does not match manifest and no verified runtime identity record matched"})
+        digest_mismatches.append({"image": image, "imageID": image_id, "nodeName": node_name, "reason": "imageID digest does not match inventory and no verified node runtime identity matched"})
+
     return {
         "matched": bool(matches) and not unmatched_kordex and not digest_mismatches and not archive_mismatches,
-        "manifestSha256": hashlib.sha256(raw).hexdigest(),
-        "sourceCommit": manifest.get("sourceCommit", ""),
-        "manifestDeclaredSigned": bool(manifest.get("qualification", {}).get("signed", False)),
+        "inventorySha256": hashlib.sha256(raw).hexdigest(),
+        "verifiedSourceCommit": str(manifest.get("sourceCommit", "")) if signature_verified else "",
         "signatureVerified": signature_verified,
         "ociArchiveContentsVerified": oci_contents_verified and not archive_mismatches,
         "matches": matches,
@@ -1452,14 +1420,14 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
     artifact_manifest = getattr(args, "artifact_manifest", None)
     artifact_dir = getattr(args, "artifact_dir", None)
     artifact_pubkey = getattr(args, "artifact_pubkey", None)
-    runtime_ids = _load_runtime_image_identities(getattr(args, "runtime_identities_file", None))
-    if runtime_ids is None and artifact_manifest is not None and args.kube_context.startswith("kind-"):
-        runtime_ids = collect_live_runtime_identities(args.kube_context, pod_images)
+    cosign_bin = getattr(args, "cosign_bin", None)
+    runtime_ids = collect_live_runtime_identities(args.kube_context, pod_images) if (artifact_manifest is not None and args.kube_context.startswith("kind-")) else None
     artifact_binding = bind_running_images_to_manifest(
         pod_images, artifact_manifest,
         runtime_image_identities=runtime_ids,
         artifact_dir=artifact_dir,
         public_key_path=artifact_pubkey,
+        cosign_bin=cosign_bin,
     )
     meta = {
         "namespace": ns, "releaseName": rel, "hubIp": hub_ip, "hubClusterUid": target_cluster_uid,
@@ -1596,14 +1564,14 @@ def execute_connect(args: argparse.Namespace) -> Dict[str, Any]:
     artifact_manifest = getattr(args, "artifact_manifest", None) or (Path(meta["artifactManifest"]) if meta.get("artifactManifest") else None)
     artifact_dir = getattr(args, "artifact_dir", None) or (Path(meta["artifactDir"]) if meta.get("artifactDir") else None)
     artifact_pubkey = getattr(args, "artifact_pubkey", None) or (Path(meta["artifactPubkey"]) if meta.get("artifactPubkey") else None)
-    runtime_ids = _load_runtime_image_identities(getattr(args, "runtime_identities_file", None))
-    if runtime_ids is None and artifact_manifest is not None and args.spoke_context.startswith("kind-"):
-        runtime_ids = collect_live_runtime_identities(args.spoke_context, agent_images)
+    cosign_bin = getattr(args, "cosign_bin", None)
+    runtime_ids = collect_live_runtime_identities(args.spoke_context, agent_images) if (artifact_manifest is not None and args.spoke_context.startswith("kind-")) else None
     artifact_binding = bind_running_images_to_manifest(
         agent_images, artifact_manifest,
         runtime_image_identities=runtime_ids,
         artifact_dir=artifact_dir,
         public_key_path=artifact_pubkey,
+        cosign_bin=cosign_bin,
     )
     return {
         "clusterName": cname, "clusterId": cluster_id, "spokeClusterUid": spoke_uid,
@@ -1640,15 +1608,15 @@ def execute_status(args: argparse.Namespace) -> Dict[str, Any]:
     artifact_manifest = getattr(args, "artifact_manifest", None) or (Path(meta["artifactManifest"]) if meta.get("artifactManifest") else None)
     artifact_dir = getattr(args, "artifact_dir", None) or (Path(meta["artifactDir"]) if meta.get("artifactDir") else None)
     artifact_pubkey = getattr(args, "artifact_pubkey", None) or (Path(meta["artifactPubkey"]) if meta.get("artifactPubkey") else None)
-    runtime_ids = _load_runtime_image_identities(getattr(args, "runtime_identities_file", None))
+    cosign_bin = getattr(args, "cosign_bin", None)
     hub_ctx = str(meta.get("hubContext", ""))
-    if runtime_ids is None and artifact_manifest is not None and hub_ctx.startswith("kind-"):
-        runtime_ids = collect_live_runtime_identities(hub_ctx, pod_images)
+    runtime_ids = collect_live_runtime_identities(hub_ctx, pod_images) if (artifact_manifest is not None and hub_ctx.startswith("kind-")) else None
     artifact_binding = bind_running_images_to_manifest(
         pod_images, artifact_manifest,
         runtime_image_identities=runtime_ids,
         artifact_dir=artifact_dir,
         public_key_path=artifact_pubkey,
+        cosign_bin=cosign_bin,
     )
     return {"dashboardUrl": meta["dashboardUrl"], "apiUrl": meta["apiUrl"], "healthz": hz, "readyz": rz, "clusters": clusters, "runningPodImageIDs": pod_images, "runtimeArtifactBinding": artifact_binding}
 
@@ -1718,10 +1686,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_up.add_argument("--dash-image-repo", default="localhost/kordex-dashboard")
     p_up.add_argument("--dash-image-tag", default="develop-0333a96282fd")
     p_up.add_argument("--state-dir", type=Path, default=Path.home() / ".local/state/kordex/quickstart")
-    p_up.add_argument("--artifact-manifest", type=Path, default=None, help="Protected OCI artifact manifest for digest-binding live Pod image IDs")
-    p_up.add_argument("--artifact-dir", type=Path, default=None, help="Directory containing signed SHA256SUMS, SHA256SUMS.cosign.bundle.json, and .oci archives")
-    p_up.add_argument("--artifact-pubkey", type=Path, default=None, help="Public key PEM for independent Cosign bundle signature verification")
-    p_up.add_argument("--runtime-identities-file", type=Path, default=None, help="Optional protected JSON mapping imported Pod imageIDs to crictl inspecti OCI config/layer identities")
+    p_up.add_argument("--artifact-manifest", type=Path, default=None, help="Cosign-signed authoritative release inventory JSON for digest-binding live Pod image IDs")
+    p_up.add_argument("--artifact-dir", type=Path, default=None, help="Directory containing OCI archives verified by skopeo against the Cosign-signed inventory")
+    p_up.add_argument("--artifact-pubkey", type=Path, default=None, help="Independently provisioned public key PEM for cosign verify-blob")
+    p_up.add_argument("--cosign-bin", type=Path, default=None, help="Optional explicit path to pinned cosign binary for air-gapped verification")
     p_up.add_argument("--dry-run", action="store_true")
 
     p_conn = sub.add_parser("connect", help="Enroll a managed cluster (Observer read-only by default)")
@@ -1735,18 +1703,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_conn.add_argument("--agent-image-repo", default="localhost/kordex-agent")
     p_conn.add_argument("--agent-image-tag", default="dev-058cbe72")
     p_conn.add_argument("--state-dir", type=Path, default=Path.home() / ".local/state/kordex/quickstart")
-    p_conn.add_argument("--artifact-manifest", type=Path, default=None, help="Protected OCI artifact manifest for digest-binding live Agent image IDs")
-    p_conn.add_argument("--artifact-dir", type=Path, default=None, help="Directory containing signed SHA256SUMS, SHA256SUMS.cosign.bundle.json, and .oci archives")
-    p_conn.add_argument("--artifact-pubkey", type=Path, default=None, help="Public key PEM for independent Cosign bundle signature verification")
-    p_conn.add_argument("--runtime-identities-file", type=Path, default=None, help="Optional protected JSON mapping imported Agent imageIDs to crictl inspecti OCI config/layer identities")
+    p_conn.add_argument("--artifact-manifest", type=Path, default=None, help="Cosign-signed authoritative release inventory JSON for digest-binding live Agent image IDs")
+    p_conn.add_argument("--artifact-dir", type=Path, default=None, help="Directory containing OCI archives verified by skopeo against the Cosign-signed inventory")
+    p_conn.add_argument("--artifact-pubkey", type=Path, default=None, help="Independently provisioned public key PEM for cosign verify-blob")
+    p_conn.add_argument("--cosign-bin", type=Path, default=None, help="Optional explicit path to pinned cosign binary for air-gapped verification")
     p_conn.add_argument("--dry-run", action="store_true")
 
     p_st = sub.add_parser("status", help="Check Quickstart Hub and enrolled clusters status")
     p_st.add_argument("--state-dir", type=Path, default=Path.home() / ".local/state/kordex/quickstart")
-    p_st.add_argument("--artifact-manifest", type=Path, default=None, help="Protected OCI artifact manifest to verify live Pod image IDs")
-    p_st.add_argument("--artifact-dir", type=Path, default=None, help="Directory containing signed SHA256SUMS, SHA256SUMS.cosign.bundle.json, and .oci archives")
-    p_st.add_argument("--artifact-pubkey", type=Path, default=None, help="Public key PEM for independent Cosign bundle signature verification")
-    p_st.add_argument("--runtime-identities-file", type=Path, default=None, help="Optional protected JSON mapping imported Pod imageIDs to crictl inspecti OCI config/layer identities")
+    p_st.add_argument("--artifact-manifest", type=Path, default=None, help="Cosign-signed authoritative release inventory JSON to verify live Pod image IDs")
+    p_st.add_argument("--artifact-dir", type=Path, default=None, help="Directory containing OCI archives verified by skopeo against the Cosign-signed inventory")
+    p_st.add_argument("--artifact-pubkey", type=Path, default=None, help="Independently provisioned public key PEM for cosign verify-blob")
+    p_st.add_argument("--cosign-bin", type=Path, default=None, help="Optional explicit path to pinned cosign binary for air-gapped verification")
 
     p_down = sub.add_parser("down", help="Safely uninstall KORDEX Quickstart (preserves CRDs)")
     p_down.add_argument("--kubeconfig", type=Path, default=None)

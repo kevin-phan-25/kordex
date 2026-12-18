@@ -252,10 +252,11 @@ class TestKordexQuickstart(unittest.TestCase):
                 qs.read_protected_token_file(tok_link)
 
     def test_collect_pod_image_ids_and_contract_invariants(self) -> None:
-        sample = {"items": [{"metadata": {"name": "kordex-api-1"}, "status": {"containerStatuses": [{"name": "api", "image": "localhost/kordex-control-plane:dev-058cbe72", "imageID": "sha256:208f8359"}]}}]}
+        sample = {"items": [{"metadata": {"name": "kordex-api-1"}, "spec": {"nodeName": "eval-worker"}, "status": {"containerStatuses": [{"name": "api", "image": "localhost/kordex-control-plane:dev-058cbe72", "imageID": "sha256:208f8359"}]}}]}
         ids = qs.collect_pod_image_ids(["kubectl"], "kordex-qs", runner_fn=lambda _: json.dumps(sample))
         self.assertEqual(len(ids), 1)
         self.assertEqual(ids[0]["imageID"], "sha256:208f8359")
+        self.assertEqual(ids[0]["nodeName"], "eval-worker")
         sample["items"][0]["status"]["initContainerStatuses"] = [{"name": "migrate", "image": "cp", "imageID": "sha256:init"}]
         ids = qs.collect_pod_image_ids(["kubectl"], "kordex-qs", runner_fn=lambda _: json.dumps(sample))
         self.assertEqual({item["containerType"] for item in ids}, {"container", "initContainer"})
@@ -271,16 +272,15 @@ class TestKordexQuickstart(unittest.TestCase):
                     "ociManifestDigest": "sha256:" + "a" * 64,
                     "imageConfigDigest": "b" * 64,
                 }],
-                "qualification": {"signed": False},
             }
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             os.chmod(manifest_path, 0o600)
-            runtime = [{"image": "localhost/kordex-dashboard:test", "imageID": "docker-pullable://localhost/kordex-dashboard@sha256:" + "a" * 64}]
+            runtime = [{"image": "localhost/kordex-dashboard:test", "nodeName": "n1", "imageID": "docker-pullable://localhost/kordex-dashboard@sha256:" + "a" * 64}]
             result = qs.bind_running_images_to_manifest(runtime, manifest_path)
             self.assertTrue(result["matched"])
-            self.assertFalse(result["manifestDeclaredSigned"])
             self.assertFalse(result["signatureVerified"])
             self.assertFalse(result["ociArchiveContentsVerified"])
+            self.assertEqual(result["verifiedSourceCommit"], "")
             runtime[0]["imageID"] = "sha256:" + "c" * 64
             mismatch = qs.bind_running_images_to_manifest(runtime, manifest_path)
             self.assertFalse(mismatch["matched"])
@@ -291,179 +291,190 @@ class TestKordexQuickstart(unittest.TestCase):
         self.assertIn("-bootstrap-first-organization", src)
         self.assertIn('"directAccessGrantsEnabled": False', src)
         self.assertNotIn('"grant_type": "password"', src)
+        self.assertNotIn("--runtime-identities-file", src)
 
-    def test_runtime_identity_relationship_binding_and_fail_closed_mismatch(self) -> None:
-        crictl_sample = json.dumps({
-            "status": {
-                "id": "sha256:" + "b" * 64,
-                "repoDigests": ["localhost/kordex-control-plane@sha256:" + "d" * 64],
-            },
-            "info": {
-                "imageSpec": {
-                    "rootfs": {"diff_ids": ["sha256:" + "1" * 64, "sha256:" + "2" * 64]},
-                    "config": {"Labels": {"org.opencontainers.image.revision": "058cbe720bb2bdd1d5cc0526556c4967ae387f69"}},
-                }
-            },
-        })
-        parsed = qs.parse_crictl_inspecti_output(crictl_sample)
-        self.assertEqual(parsed["imageConfigDigest"], "sha256:" + "b" * 64)
-        self.assertEqual(parsed["layerDiffIDs"], ["sha256:" + "1" * 64, "sha256:" + "2" * 64])
-        self.assertEqual(parsed["sourceRevision"], "058cbe720bb2bdd1d5cc0526556c4967ae387f69")
-
-        with tempfile.TemporaryDirectory() as td:
-            manifest_path = Path(td) / "artifact-manifest.json"
-            manifest = {
-                "sourceCommit": "058cbe720bb2bdd1d5cc0526556c4967ae387f69",
-                "artifacts": [{
-                    "component": "control-plane",
-                    "tag": "localhost/kordex-control-plane:dev-058cbe72",
-                    "ociManifestDigest": "sha256:" + "a" * 64,
-                    "imageConfigDigest": "b" * 64,
-                    "layerDiffIDs": ["sha256:" + "1" * 64, "sha256:" + "2" * 64],
-                    "sourceRevision": "058cbe720bb2bdd1d5cc0526556c4967ae387f69",
-                }],
-                "qualification": {"signed": True},
-            }
-            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-            os.chmod(manifest_path, 0o600)
-
-            imported_id = "sha256:" + "e" * 64
-            runtime = [{"image": "localhost/kordex-control-plane:dev-058cbe72", "imageID": imported_id}]
-
-            # Without verified runtime identity record, Kind import digest must NOT match
-            no_rt = qs.bind_running_images_to_manifest(runtime, manifest_path)
-            self.assertFalse(no_rt["matched"])
-            self.assertEqual(len(no_rt["digestMismatches"]), 1)
-
-            # With verified crictl inspecti config + ordered layerDiffIDs + sourceRevision -> MATCH
-            # Without --artifact-dir/--artifact-pubkey, self-asserted signed=True MUST NOT set signatureVerified=True
-            ok = qs.bind_running_images_to_manifest(runtime, manifest_path, runtime_image_identities={imported_id: parsed})
-            self.assertTrue(ok["matched"])
-            self.assertTrue(ok["manifestDeclaredSigned"])
-            self.assertFalse(ok["signatureVerified"])
-            self.assertFalse(ok["ociArchiveContentsVerified"])
-            self.assertEqual(ok["matches"][0]["bindingMode"], "verified-runtime-config-digest")
-
-            # Tampered layerDiffIDs must fail closed (zero suppression)
-            bad_layers = dict(parsed, layerDiffIDs=["sha256:" + "1" * 64, "sha256:" + "f" * 64])
-            fail_layers = qs.bind_running_images_to_manifest(runtime, manifest_path, runtime_image_identities={imported_id: bad_layers})
-            self.assertFalse(fail_layers["matched"])
-            self.assertIn("layerDiffIDs mismatch", fail_layers["digestMismatches"][0]["reason"])
-
-            # Mismatched sourceRevision must fail closed (zero suppression)
-            bad_rev = dict(parsed, sourceRevision="deadbeef")
-            fail_rev = qs.bind_running_images_to_manifest(runtime, manifest_path, runtime_image_identities={imported_id: bad_rev})
-            self.assertFalse(fail_rev["matched"])
-            self.assertIn("sourceRevision mismatch", fail_rev["digestMismatches"][0]["reason"])
-
-    def test_independent_oci_archive_and_cosign_signature_verification(self) -> None:
-        import base64
+    def test_cosign_skopeo_verification_and_adversarial_regressions(self) -> None:
         import hashlib
-        import io
         import subprocess
-        import tarfile
 
         with tempfile.TemporaryDirectory() as td:
-            base = Path(td)
-            priv = base / "test.key"
-            pub = base / "test.pub"
-            wrong_priv = base / "wrong.key"
-            wrong_pub = base / "wrong.pub"
-            subprocess.check_call(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(priv)], stderr=subprocess.DEVNULL)
-            subprocess.check_call(["openssl", "ec", "-in", str(priv), "-pubout", "-out", str(pub)], stderr=subprocess.DEVNULL)
-            subprocess.check_call(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(wrong_priv)], stderr=subprocess.DEVNULL)
-            subprocess.check_call(["openssl", "ec", "-in", str(wrong_priv), "-pubout", "-out", str(wrong_pub)], stderr=subprocess.DEVNULL)
+            root = Path(td)
+            cand_dir = root / "candidate"
+            trust_dir = root / "trusted-keys"
+            cand_dir.mkdir(mode=0o700)
+            trust_dir.mkdir(mode=0o700)
+            trusted_pub = trust_dir / "release.pub"
+            trusted_pub.write_text("-----BEGIN PUBLIC KEY-----\nTEST\n-----END PUBLIC KEY-----\n", encoding="utf-8")
+            in_bundle_pub = cand_dir / "untrusted-inline.pub"
+            in_bundle_pub.write_text("-----BEGIN PUBLIC KEY-----\nINLINE\n-----END PUBLIC KEY-----\n", encoding="utf-8")
+            fake_cosign = trust_dir / "cosign"
+            fake_cosign.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(fake_cosign, 0o700)
 
-            layer_bytes = b"synthetic-layer-payload"
-            layer_hex = hashlib.sha256(layer_bytes).hexdigest()
-            config_bytes = json.dumps({
-                "rootfs": {"type": "layers", "diff_ids": [f"sha256:{layer_hex}"]},
+            oci_path = cand_dir / "kordex-control-plane.oci"
+            oci_path.write_bytes(b"deterministic-oci-archive-bytes")
+            archive_sha = hashlib.sha256(oci_path.read_bytes()).hexdigest()
+
+            config_hex = "b" * 64
+            layer_diff = "sha256:" + "1" * 64
+            raw_manifest = json.dumps({"schemaVersion": 2, "config": {"digest": f"sha256:{config_hex}"}}).encode("utf-8")
+            manifest_digest = "sha256:" + hashlib.sha256(raw_manifest).hexdigest()
+            cfg_json = json.dumps({
+                "rootfs": {"diff_ids": [layer_diff]},
                 "config": {"Labels": {"org.opencontainers.image.revision": "058cbe720bb2bdd1d5cc0526556c4967ae387f69"}},
-            }).encode("utf-8")
-            config_hex = hashlib.sha256(config_bytes).hexdigest()
-            manifest_bytes = json.dumps({
-                "schemaVersion": 2,
-                "config": {"digest": f"sha256:{config_hex}", "size": len(config_bytes)},
-                "layers": [{"digest": f"sha256:{layer_hex}", "size": len(layer_bytes)}],
-            }).encode("utf-8")
-            manifest_hex = hashlib.sha256(manifest_bytes).hexdigest()
-            index_bytes = json.dumps({"schemaVersion": 2, "manifests": [{"digest": f"sha256:{manifest_hex}", "size": len(manifest_bytes)}]}).encode("utf-8")
+            })
 
-            oci_path = base / "kordex-control-plane.oci"
-            with tarfile.open(oci_path, "w") as tf:
-                for name, data in (
-                    ("index.json", index_bytes),
-                    (f"blobs/sha256/{manifest_hex}", manifest_bytes),
-                    (f"blobs/sha256/{config_hex}", config_bytes),
-                    (f"blobs/sha256/{layer_hex}", layer_bytes),
-                ):
-                    ti = tarfile.TarInfo(name=name)
-                    ti.size = len(data)
-                    tf.addfile(ti, io.BytesIO(data))
-
-            oci_sha = hashlib.sha256(oci_path.read_bytes()).hexdigest()
-            sums_path = base / "SHA256SUMS"
-            sums_path.write_text(f"{oci_sha}  kordex-control-plane.oci\n", encoding="utf-8")
-            sig_bin = base / "sums.sig"
-            subprocess.check_call(["openssl", "dgst", "-sha256", "-sign", str(priv), "-out", str(sig_bin), str(sums_path)])
-            bundle_path = base / "SHA256SUMS.cosign.bundle.json"
-            bundle_path.write_text(json.dumps({
-                "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
-                "messageSignature": {
-                    "messageDigest": {"algorithm": "SHA2_256", "digest": base64.b64encode(hashlib.sha256(sums_path.read_bytes()).digest()).decode("ascii")},
-                    "signature": base64.b64encode(sig_bin.read_bytes()).decode("ascii"),
-                },
-            }), encoding="utf-8")
-
-            art_manifest = base / "artifact-manifest.json"
-            art_manifest.write_text(json.dumps({
+            inv_path = cand_dir / "release-inventory.json"
+            bundle_path = cand_dir / "release-inventory.json.cosign.bundle.json"
+            bundle_path.write_text('{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json"}', encoding="utf-8")
+            base_inv = {
                 "sourceCommit": "058cbe720bb2bdd1d5cc0526556c4967ae387f69",
                 "artifacts": [{
                     "component": "control-plane",
                     "tag": "localhost/kordex-control-plane:dev-058cbe72",
-                    "ociManifestDigest": f"sha256:{manifest_hex}",
-                    "imageConfigDigest": config_hex,
-                    "layerDiffIDs": [f"sha256:{layer_hex}"],
+                    "archiveFile": "kordex-control-plane.oci",
+                    "archiveSha256": archive_sha,
+                    "ociManifestDigest": manifest_digest,
+                    "imageConfigDigest": f"sha256:{config_hex}",
+                    "layerDiffIDs": [layer_diff],
                     "sourceRevision": "058cbe720bb2bdd1d5cc0526556c4967ae387f69",
                 }],
-                "qualification": {"signed": True},
-            }), encoding="utf-8")
-            os.chmod(art_manifest, 0o600)
+            }
+            inv_path.write_text(json.dumps(base_inv), encoding="utf-8")
+            os.chmod(inv_path, 0o600)
 
-            imported_id = "sha256:" + "9" * 64
-            runtime = [{"image": "localhost/kordex-control-plane:dev-058cbe72", "imageID": imported_id}]
-            rt_ids = {imported_id: {"imageConfigDigest": f"sha256:{config_hex}", "layerDiffIDs": [f"sha256:{layer_hex}"], "sourceRevision": "058cbe720bb2bdd1d5cc0526556c4967ae387f69"}}
+            imported_id = "docker.io/library/import-2026-12-18@sha256:" + "9" * 64
+            runtime_pods = [{"pod": "kordex-api-1", "nodeName": "eval-worker", "image": "localhost/kordex-control-plane:dev-058cbe72", "imageID": imported_id}]
+            rt_identities = {("eval-worker", imported_id): {"imageConfigDigest": f"sha256:{config_hex}", "layerDiffIDs": [layer_diff], "sourceRevision": "058cbe720bb2bdd1d5cc0526556c4967ae387f69"}}
 
-            res = qs.bind_running_images_to_manifest(runtime, art_manifest, runtime_image_identities=rt_ids, artifact_dir=base, public_key_path=pub)
-            self.assertTrue(res["matched"])
-            self.assertTrue(res["signatureVerified"])
-            self.assertTrue(res["ociArchiveContentsVerified"])
+            def make_runner(*, cosign_ok: bool = True, raw_out: bytes = raw_manifest, cfg_out: str = cfg_json):
+                def _runner(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess:
+                    if cmd[0] == str(fake_cosign):
+                        return subprocess.CompletedProcess(cmd, 0 if cosign_ok else 1, "Verified OK\n" if cosign_ok else "", "" if cosign_ok else "signature mismatch")
+                    if cmd[:3] == ["skopeo", "inspect", "--raw"]:
+                        return subprocess.CompletedProcess(cmd, 0, raw_out, b"")
+                    if cmd[:3] == ["skopeo", "inspect", "--config"]:
+                        return subprocess.CompletedProcess(cmd, 0, cfg_out, "")
+                    raise AssertionError(f"Unexpected tool call: {cmd}")
+                return _runner
 
-            # Wrong public key must fail closed
+            # 1. Valid Cosign + skopeo + exact-node runtime identity -> PASS
+            ok = qs.bind_running_images_to_manifest(
+                runtime_pods, inv_path,
+                runtime_image_identities=rt_identities,
+                artifact_dir=cand_dir, public_key_path=trusted_pub,
+                cosign_bin=fake_cosign, tool_runner_fn=make_runner(),
+            )
+            self.assertTrue(ok["matched"])
+            self.assertTrue(ok["signatureVerified"])
+            self.assertTrue(ok["ociArchiveContentsVerified"])
+            self.assertEqual(ok["verifiedSourceCommit"], "058cbe720bb2bdd1d5cc0526556c4967ae387f69")
+
+            # 2. Trusted signing key inside candidate directory -> REJECTED
+            with self.assertRaises(PermissionError):
+                qs.bind_running_images_to_manifest(
+                    runtime_pods, inv_path, runtime_image_identities=rt_identities,
+                    artifact_dir=cand_dir, public_key_path=in_bundle_pub,
+                    cosign_bin=fake_cosign, tool_runner_fn=make_runner(),
+                )
+
+            # 3. Untrusted / invalid Cosign signature -> REJECTED
             with self.assertRaises(ValueError):
-                qs.bind_running_images_to_manifest(runtime, art_manifest, runtime_image_identities=rt_ids, artifact_dir=base, public_key_path=wrong_pub)
+                qs.bind_running_images_to_manifest(
+                    runtime_pods, inv_path, runtime_image_identities=rt_identities,
+                    artifact_dir=cand_dir, public_key_path=trusted_pub,
+                    cosign_bin=fake_cosign, tool_runner_fn=make_runner(cosign_ok=False),
+                )
 
-            # Tampered SHA256SUMS must fail closed
-            sums_path.write_text(f"{'0' * 64}  kordex-control-plane.oci\n", encoding="utf-8")
-            with self.assertRaises(ValueError):
-                qs.bind_running_images_to_manifest(runtime, art_manifest, runtime_image_identities=rt_ids, artifact_dir=base, public_key_path=pub)
+            # 4. Forged source revision (OCI config label != signed inventory) -> REJECTED
+            forged_cfg = json.dumps({"rootfs": {"diff_ids": [layer_diff]}, "config": {"Labels": {"org.opencontainers.image.revision": "deadbeef"}}})
+            res_forged_rev = qs.bind_running_images_to_manifest(
+                runtime_pods, inv_path, runtime_image_identities=rt_identities,
+                artifact_dir=cand_dir, public_key_path=trusted_pub,
+                cosign_bin=fake_cosign, tool_runner_fn=make_runner(cfg_out=forged_cfg),
+            )
+            self.assertFalse(res_forged_rev["matched"])
+            self.assertIn("sourceRevision mismatch", res_forged_rev["archiveMismatches"][0]["reason"])
 
-    def test_collect_live_runtime_identities_kind_import_fallback_verifies_repo_digest(self) -> None:
+            # 5. Substituted manifest digest -> REJECTED
+            sub_raw = json.dumps({"schemaVersion": 2, "config": {"digest": "sha256:" + "f" * 64}}).encode("utf-8")
+            res_sub = qs.bind_running_images_to_manifest(
+                runtime_pods, inv_path, runtime_image_identities=rt_identities,
+                artifact_dir=cand_dir, public_key_path=trusted_pub,
+                cosign_bin=fake_cosign, tool_runner_fn=make_runner(raw_out=sub_raw),
+            )
+            self.assertFalse(res_sub["matched"])
+            self.assertIn("OCI manifest digest mismatch", res_sub["archiveMismatches"][0]["reason"])
+
+            # 6. Wrong-node runtime lookup (identities collected only for control-plane, Pod is on eval-worker) -> REJECTED
+            wrong_node_rt = {("eval-control-plane", imported_id): rt_identities[("eval-worker", imported_id)]}
+            res_wrong_node = qs.bind_running_images_to_manifest(
+                runtime_pods, inv_path, runtime_image_identities=wrong_node_rt,
+                artifact_dir=cand_dir, public_key_path=trusted_pub,
+                cosign_bin=fake_cosign, tool_runner_fn=make_runner(),
+            )
+            self.assertFalse(res_wrong_node["matched"])
+            self.assertEqual(len(res_wrong_node["digestMismatches"]), 1)
+
+            # 7. Tampered archive bytes -> REJECTED
+            oci_path.write_bytes(b"tampered-oci-archive-bytes")
+            res_tampered = qs.bind_running_images_to_manifest(
+                runtime_pods, inv_path, runtime_image_identities=rt_identities,
+                artifact_dir=cand_dir, public_key_path=trusted_pub,
+                cosign_bin=fake_cosign, tool_runner_fn=make_runner(),
+            )
+            self.assertFalse(res_tampered["matched"])
+            self.assertIn("Archive SHA-256 mismatch", res_tampered["archiveMismatches"][0]["reason"])
+
+    def test_collect_live_runtime_identities_uses_pod_node_name_and_active_runtime(self) -> None:
+        import subprocess
+
         import_id = "docker.io/library/import-2026-12-18@sha256:" + "a" * 64
         img = "localhost/kordex-control-plane:dev-058cbe72"
         crictl_ok = json.dumps({
             "status": {"id": "sha256:" + "b" * 64, "repoDigests": [import_id]},
             "info": {"imageSpec": {"rootfs": {"diff_ids": ["sha256:" + "1" * 64]}, "config": {"Labels": {"org.opencontainers.image.revision": "058cbe72"}}}},
         })
+        seen_cmds: list[list[str]] = []
+
+        def fake_probe(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess:
+            ok = cmd[0] == "podman" and cmd[-1] == "eval-worker"
+            return subprocess.CompletedProcess(cmd, 0 if ok else 1, "", "")
 
         def fake_runner(cmd: list[str]) -> str:
+            seen_cmds.append(cmd)
             if cmd[-1] == import_id:
                 raise RuntimeError("no such image")
             return crictl_ok
 
-        res = qs.collect_live_runtime_identities("kind-eval-hub", [{"image": img, "imageID": import_id}], runner_fn=fake_runner)
-        self.assertEqual(res[import_id]["imageConfigDigest"], "sha256:" + "b" * 64)
+        res = qs.collect_live_runtime_identities(
+            "kind-eval-hub",
+            [{"pod": "kordex-api-1", "nodeName": "eval-worker", "image": img, "imageID": import_id}],
+            runner_fn=fake_runner,
+            probe_fn=fake_probe,
+        )
+        self.assertEqual(res[("eval-worker", import_id)]["imageConfigDigest"], "sha256:" + "b" * 64)
+        self.assertTrue(all(cmd[2] == "eval-worker" for cmd in seen_cmds))
 
+        # Missing nodeName must fail closed (never silently fall back to control-plane)
+        with self.assertRaises(RuntimeError):
+            qs.collect_live_runtime_identities(
+                "kind-eval-hub",
+                [{"pod": "kordex-api-1", "nodeName": "", "image": img, "imageID": import_id}],
+                runner_fn=fake_runner,
+                probe_fn=fake_probe,
+            )
+
+        # Wrong node container missing from runtime must fail closed
+        with self.assertRaises(RuntimeError):
+            qs.collect_live_runtime_identities(
+                "kind-eval-hub",
+                [{"pod": "kordex-api-1", "nodeName": "missing-worker", "image": img, "imageID": import_id}],
+                runner_fn=fake_runner,
+                probe_fn=fake_probe,
+            )
+
+        # Mismatched repoDigests on node must fail closed
         crictl_mismatch = json.dumps({
             "status": {"id": "sha256:" + "b" * 64, "repoDigests": ["docker.io/library/import-2026-12-18@sha256:" + "f" * 64]},
             "info": {"imageSpec": {"rootfs": {"diff_ids": ["sha256:" + "1" * 64]}, "config": {"Labels": {}}}},
@@ -471,8 +482,9 @@ class TestKordexQuickstart(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             qs.collect_live_runtime_identities(
                 "kind-eval-hub",
-                [{"image": img, "imageID": import_id}],
+                [{"pod": "kordex-api-1", "nodeName": "eval-worker", "image": img, "imageID": import_id}],
                 runner_fn=lambda cmd: (_ for _ in ()).throw(RuntimeError("no such image")) if cmd[-1] == import_id else crictl_mismatch,
+                probe_fn=fake_probe,
             )
 
 
