@@ -75,9 +75,18 @@ test('registration recovery routes are narrowly method-scoped and organization-s
   assert.equal(scopedProxyTarget('https://hub.example', org, detail, 'GET', '').pathname,
     `/v1/organizations/${org}/clusters/${id}/registration-recoveries/${recoveryID}`)
   const approved = [...detail, 'approve']
+  deps.fetch = async (url, options) => {
+    deps.calls.push({url, options})
+    return Response.json({recovery:{id:recoveryID,clusterId:id,state:'Authorized',mode:'independent-evidence',initiatedBy:'oidc:operator',approvedBy:'oidc:approver',createdAt:'2026-12-18T12:00:00Z',authorization:'unexpected-nested-data'},authorization:{signed:'sensitive-short-lived-authorization'}})
+  }
   const approval = await proxyManagementRequest(request('POST', '{}'), approved, deps)
   assert.equal(approval.status, 200)
   assert.equal(deps.calls[1].url.pathname, `/v1/organizations/${org}/clusters/${id}/registration-recoveries/${recoveryID}/approve`)
+  const approvalBody = await approval.json()
+  assert.equal(approvalBody.recovery.state, 'Authorized')
+  assert.equal('authorization' in approvalBody, false)
+  assert.equal(JSON.stringify(approvalBody).includes('sensitive-short-lived-authorization'), false)
+  assert.equal(JSON.stringify(approvalBody).includes('unexpected-nested-data'), false)
   const operatorKey = ['clusters', id, 'registration-recovery-operator-key']
   assert.equal(scopedProxyTarget('https://hub.example', org, operatorKey, 'PUT', '').pathname,
     `/v1/organizations/${org}/clusters/${id}/registration-recovery-operator-key`)
@@ -87,6 +96,38 @@ test('registration recovery routes are narrowly method-scoped and organization-s
   for (const method of ['GET', 'PUT', 'DELETE']) assert.throws(() => scopedProxyTarget('https://hub.example', org, approved, method, ''))
   assert.throws(() => scopedProxyTarget('https://hub.example', org,
     ['clusters', id, 'registration-recoveries', recoveryID, 'unapproved-action'], 'POST', ''))
+})
+test('malformed recovery approval response fails closed instead of reaching the browser', async () => {
+  const deps=dependencies()
+  deps.fetch=async(url,options)=>{
+    deps.calls.push({url,options})
+    return Response.json({recovery:{id,clusterId:id,state:'Authorized'},authorization:{signed:'sensitive'}})
+  }
+  const path=['clusters',id,'registration-recoveries','a0bd80f9-f097-4474-86f4-b80986fd5423','approve']
+  const result=await proxyManagementRequest(request('POST','{}'),path,deps)
+  assert.equal(result.status,502)
+  assert.deepEqual(await result.json(),{error:'invalid_recovery_approval_response'})
+})
+test('recovery review returns only the comparison fields needed by the approver', async () => {
+  const deps=dependencies()
+  const recoveryID='a0bd80f9-f097-4474-86f4-b80986fd5423'
+  deps.fetch=async(url,options)=>{
+    deps.calls.push({url,options})
+    return Response.json({
+      recovery:{id:recoveryID,clusterId:id,state:'PendingApproval',mode:'independent-evidence',initiatedBy:'oidc:operator',createdAt:'2026-12-18T12:00:00Z',internal:'must-not-leak'},
+      evidence:{managedClusterId:id,clusterUid:'cluster-uid',newIdentityKeyId:'a'.repeat(64),fencingGeneration:7,nodeMaintenanceCount:2,activeOperationCount:0,pendingAcknowledgementCount:0,activeReservationCount:0,observedAt:'2026-12-18T12:00:00Z',newIdentityPublicKey:'public-material',newIdentitySignature:'signed-material',operations:[{name:'internal-operation'}]},
+    })
+  }
+  const path=['clusters',id,'registration-recoveries',recoveryID]
+  const result=await proxyManagementRequest(new Request(`${origin}/api/kordex/${path.join('/')}`),path,deps)
+  assert.equal(result.status,200)
+  const review=await result.json()
+  assert.equal(review.recovery.id,recoveryID)
+  assert.equal(review.evidence.fencingGeneration,7)
+  assert.equal('newIdentityPublicKey' in review.evidence,false)
+  assert.equal('newIdentitySignature' in review.evidence,false)
+  assert.equal('operations' in review.evidence,false)
+  assert.equal('internal' in review.recovery,false)
 })
 test('registration retirement exposes only the approved two-person lifecycle routes', async () => {
   const deps = dependencies()

@@ -92,6 +92,44 @@ type Dependencies = {
   getSession: () => Promise<{token: string; organizationID: string} | null>
   fetch?: typeof fetch
 }
+const recoveryStates = ['PendingApproval','Authorized','Rejected','Applied','Expired','Cancelled'] as const
+const recoveryModes = ['old-identity','independent-evidence'] as const
+function recoveryProjection(value: unknown, clusterID: string, recoveryID: string, includeEvidence: boolean) {
+  if (!value || typeof value !== 'object') return null
+  const payload = value as Record<string, unknown>
+  const raw = payload.recovery as Record<string, unknown> | undefined
+  const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+  if (!raw || typeof raw.id !== 'string' || raw.id !== recoveryID || !uuidPattern.test(raw.id) ||
+      raw.clusterId !== clusterID || typeof raw.clusterId !== 'string' ||
+      !recoveryStates.includes(raw.state as typeof recoveryStates[number]) ||
+      !recoveryModes.includes(raw.mode as typeof recoveryModes[number]) ||
+      typeof raw.initiatedBy !== 'string' || typeof raw.createdAt !== 'string' || !Number.isFinite(Date.parse(raw.createdAt)) ||
+      raw.approvedBy !== undefined && typeof raw.approvedBy !== 'string') return null
+  const recovery = {
+    id: raw.id, clusterId: raw.clusterId, state: raw.state, mode: raw.mode,
+    initiatedBy: raw.initiatedBy,
+    ...(typeof raw.approvedBy === 'string' ? {approvedBy: raw.approvedBy} : {}),
+    createdAt: raw.createdAt,
+  }
+  if (!includeEvidence) return {recovery}
+  const evidence = payload.evidence as Record<string, unknown> | undefined
+  if (!evidence || typeof evidence.clusterUid !== 'string' || typeof evidence.newIdentityKeyId !== 'string' ||
+      !/^[0-9a-f]{64}$/i.test(evidence.newIdentityKeyId) ||
+      typeof evidence.fencingGeneration !== 'number' || !Number.isSafeInteger(evidence.fencingGeneration) || evidence.fencingGeneration < 0 ||
+      typeof evidence.nodeMaintenanceCount !== 'number' || !Number.isSafeInteger(evidence.nodeMaintenanceCount) || evidence.nodeMaintenanceCount < 0 ||
+      typeof evidence.activeOperationCount !== 'number' || !Number.isSafeInteger(evidence.activeOperationCount) || evidence.activeOperationCount < 0 ||
+      typeof evidence.pendingAcknowledgementCount !== 'number' || !Number.isSafeInteger(evidence.pendingAcknowledgementCount) || evidence.pendingAcknowledgementCount < 0 ||
+      typeof evidence.activeReservationCount !== 'number' || !Number.isSafeInteger(evidence.activeReservationCount) || evidence.activeReservationCount < 0 ||
+      typeof evidence.observedAt !== 'string' || !Number.isFinite(Date.parse(evidence.observedAt))) return null
+  return {recovery, evidence: {
+    managedClusterId: typeof evidence.managedClusterId === 'string' ? evidence.managedClusterId : clusterID,
+    clusterUid: evidence.clusterUid,
+    newIdentityKeyId: evidence.newIdentityKeyId, fencingGeneration: evidence.fencingGeneration,
+    nodeMaintenanceCount: evidence.nodeMaintenanceCount, activeOperationCount: evidence.activeOperationCount,
+    pendingAcknowledgementCount: evidence.pendingAcknowledgementCount,
+    activeReservationCount: evidence.activeReservationCount, observedAt: evidence.observedAt,
+  }}
+}
 export async function proxyManagementRequest(request: Request, path: string[], deps: Dependencies): Promise<Response> {
   const failure = (status: number, error: string) => Response.json({error}, {
     status, headers: {'cache-control': 'no-store', 'x-content-type-options': 'nosniff'},
@@ -117,6 +155,43 @@ export async function proxyManagementRequest(request: Request, path: string[], d
       method: request.method, headers, body, cache: 'no-store', signal: AbortSignal.timeout(12000),
     }, deps.fetch ?? fetch)
     if (upstream.status >= 300 && upstream.status < 400) return failure(502, 'upstream_redirect_refused')
+    // The API returns a short-lived signed authorization so the Agent can
+    // fetch it through its authenticated recovery channel. A dashboard user
+    // must not become an alternate transport for that authorization.
+    const recoveryDetail = request.method === 'GET' && path.length === 4 &&
+      path[0] === 'clusters' && path[2] === 'registration-recoveries'
+    const recoveryApproval = request.method === 'POST' && path.length === 5 &&
+      path[0] === 'clusters' && path[2] === 'registration-recoveries' && path[4] === 'approve'
+    if ((recoveryDetail || recoveryApproval) && upstream.ok) {
+      const reader = upstream.body?.getReader()
+      const errorCode = recoveryDetail ? 'invalid_recovery_review_response' : 'invalid_recovery_approval_response'
+      if (!reader) return failure(502, errorCode)
+      const chunks: Uint8Array[] = []
+      let size = 0
+      try {
+        for (;;) {
+          const {done, value} = await reader.read()
+          if (done) break
+          size += value.byteLength
+          if (size > 64 << 10) {
+            await reader.cancel().catch(() => {})
+            return failure(502, errorCode)
+          }
+          chunks.push(value)
+        }
+      } finally { reader.releaseLock() }
+      const bytes = new Uint8Array(size)
+      let offset = 0
+      for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength }
+      try {
+        const parsed = JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(bytes)) as unknown
+        const projection = recoveryProjection(parsed, path[1], path[3], recoveryDetail)
+        if (!projection) return failure(502, errorCode)
+        return Response.json(projection, {status: upstream.status, headers: {
+          'cache-control': 'no-store', 'x-content-type-options': 'nosniff',
+        }})
+      } catch { return failure(502, errorCode) }
+    }
     return new Response(upstream.body, {status: upstream.status, headers: {
       'content-type': upstream.headers.get('content-type') ?? 'application/json',
       'cache-control': 'no-store', 'x-content-type-options': 'nosniff',

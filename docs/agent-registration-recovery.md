@@ -70,6 +70,30 @@ Initiation requires the organization operator role. Approval requires the
 approver role and a different OIDC subject. The server writes both decisions
 to the organization audit chain and issues a short-lived signed authorization.
 
+## Dashboard workflow
+
+From an expired Agent identity on Cluster details, open **Guided identity
+recovery**. An operator can start a review after the local Operator has
+submitted fresh signed recovery evidence. Choose `old-identity` only when the
+former Agent signed the evidence and its key remains trusted; choose
+`independent-evidence` when the old identity is expired, unavailable, or
+suspected compromised. The API checks the saved evidence and current
+operation/fencing state when the request is started and again when it is
+approved.
+
+The review link contains only the cluster and recovery request identifiers. It
+does not contain credentials. A different authorized approver opens the link,
+checks the cluster UID, replacement key fingerprint, fencing generation,
+evidence time, and unresolved operation counts, then approves through the
+dashboard. The browser receives only the resulting recovery status; the
+short-lived signed authorization stays in the Agent's authenticated recovery
+channel. Approval does not transfer the Lease. The local Operator performs the
+resourceVersion-guarded transfer after its independent live checks.
+
+For a suspected recovery-key compromise, complete the separately authorized
+recovery-key rotation first. The registration recovery page does not rotate
+keys, cancel relay containment, enable maintenance, or restore an old identity.
+
 ## Local enforcement
 
 The agent places that authorization in a `RegistrationRecovery` resource. The

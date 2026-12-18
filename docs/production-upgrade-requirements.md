@@ -51,6 +51,24 @@ expired. No live recovery was performed. Multi-Hub inventory transport and
 installation-time recovery governance profiles are not implemented; the
 existing live two-person policy remains unchanged.
 
+Guided Agent identity recovery — 2026-12-18 (implemented and source tested,
+not deployed): Cluster details now links expired identities to a customer
+workflow that starts or reviews the existing registration recovery. The page
+explains prerequisites, distinguishes old-identity from independent-evidence
+review, shows only comparison metadata, requires a different approver, and
+describes the local Operator's final Lease/fencing checks. The dashboard proxy
+now allowlists only the recovery status and selected evidence summary; it
+strips public-key/signature payloads and the short-lived signed authorization
+from its responses and fails closed on malformed API data. API RBAC, distinct
+OIDC subject enforcement, audit, signed authorization delivery to the Agent,
+and local transfer validation remain authoritative. Proxy regressions pass
+(15/15) and dashboard TypeScript checking passes. This is source-level UX and
+proxy qualification only: no live recovery was initiated, no cluster identity
+or relay mapping was changed, and no deployment or human approval was tested.
+The registration recovery requires fresh cluster-local evidence; this page
+cannot manufacture it. The open cross-Hub visibility requirement is
+unimplemented.
+
 Durable Agent attestation for upgrade evidence — 2026-12-18 (partial UPG-05/UPG-14): upgrade operation reports now carry an Ed25519 signature from the existing Agent identity over the full report and the digest of the exact signed maintenance permit. The control plane verifies the currently registered Agent key and permit digest before storing the report; changed checkpoint audit entries include the attestation. A disposable PostgreSQL run passed the full control-plane store test package plus focused signed-campaign, status-sync, restart, key-revocation, and audit-chain cases. The cases reject invalid signatures, wrong permit/fencing digest, wrong signer, wrong node and operation, conflicting same-sequence evidence, and replayed nonces; idempotent duplicates and concurrent duplicate delivery preserve one durable status/audit result. The database integration also passed audit-failure rollback and fresh-pool recovery. This authenticates the Agent's attestation of Operator-accepted receipt evidence; it is not a host-held signature and does not prove independent host origin. No real VM campaign has run; UPG-05/UPG-14 remain partial.
 
 Kernel lifecycle readiness and execution contract — 2026-12-18 (partial UPG-02/UPG-03/UPG-06): kernel maintenance composes through the existing signed `UpgradePackages` lifecycle, not a separate `UpgradeKernel` or standalone reboot action. Readiness requires a fresh, digest-matched package policy with a kernel package, exact `ExpectedKernelVersion`, and explicit reboot policy; schema 2 binds package artifact digests. The baseline restricted Debian 13 profile has `RebootNever`. A separate opt-in restricted-kernel catalog now supports source-level Debian 13 amd64/systemd/GRUB execution using the exact digest-pinned `linux-image-<ExpectedKernelVersion>` package; only that new versioned kernel package may be absent before installation. BIOS and UEFI with Secure Boot disabled are accepted; enabled or unreadable Secure Boot state fails closed until image-signature verification is qualified. The host helper verifies current and target boot files, GRUB syntax, and a durable apply checkpoint, then requires the Operator-authorized continuation and verifies changed boot identity, installed package state, and the actual running kernel. Operator/EE workload recovery remains the final step before uncordoning. The EE can finish only the same already-admitted reboot continuation after permit expiry when the Operator derives explicit reboot authorization from its verified durable apply receipt; it still rejects expired package apply, target/plan mismatch, and pre-`notBefore` execution. Unit, protocol, playbook-contract, and offline policy-generator tests cover the source path. No real VM package installation, reboot, workload recovery, or interruption drill has run, so UPG-02/03/06 remain partial and no kernel lifecycle requirement is closed.
