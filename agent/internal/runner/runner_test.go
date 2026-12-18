@@ -191,6 +191,110 @@ func TestRenewalFailureIsPersistedWithoutRawErrorAndSurvivesRestart(t *testing.T
 	}
 }
 
+func TestTransientHubOutageDuringRenewalRetriesPersistedKeyAfterRestart(t *testing.T) {
+	const clusterID = "80bd80f9-f097-4474-86f4-b80986fd5423"
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var currentPublic = public
+	var outage = true
+	var rotationAttempts, enrollmentAttempts atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		respond := func(value any) {
+			w.Header().Set("Content-Type", "application/json")
+			if encodeErr := json.NewEncoder(w).Encode(value); encodeErr != nil {
+				t.Error(encodeErr)
+			}
+		}
+		switch r.URL.Path {
+		case "/v1/agent/identity":
+			if !protocol.Verify(r, currentPublic, body, time.Now()) {
+				w.WriteHeader(http.StatusUnauthorized)
+				respond(map[string]string{"error": "unauthorized"})
+				return
+			}
+			respond(protocol.Identity{ClusterID: clusterID, RegistrationID: clusterID, KeyID: protocol.KeyID(currentPublic), ExpiresAt: time.Now().Add(2 * time.Hour)})
+		case "/v1/agent/rotate":
+			if !protocol.Verify(r, currentPublic, body, time.Now()) {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			rotationAttempts.Add(1)
+			var rotation protocol.Rotation
+			if decodeErr := json.Unmarshal(body, &rotation); decodeErr != nil {
+				t.Errorf("decode rotation: %v", decodeErr)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			nextPublic, decodeErr := protocol.DecodeKey(rotation.PublicKey)
+			if decodeErr != nil || !protocol.VerifyProof(nextPublic, protocol.RotationMessage(clusterID, protocol.KeyID(currentPublic), rotation.PublicKey), rotation.Proof) {
+				t.Errorf("rotation proof invalid: %v", decodeErr)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if outage {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				respond(map[string]string{"error": "temporary_hub_outage"})
+				return
+			}
+			currentPublic = nextPublic
+			respond(protocol.Identity{ClusterID: clusterID, RegistrationID: clusterID, KeyID: protocol.KeyID(currentPublic), ExpiresAt: time.Now().Add(24 * time.Hour)})
+		case "/v1/agent/enroll":
+			enrollmentAttempts.Add(1)
+			w.WriteHeader(http.StatusUnauthorized)
+		case "/v1/agent/report":
+			if !protocol.Verify(r, currentPublic, body, time.Now()) {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	remote, err := client.New(server.URL, clusterID, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote.HTTP = server.Client()
+	statePath := filepath.Join(t.TempDir(), "identity.json")
+	store := state.FileStore{Path: statePath}
+	initial := state.State{ClusterID: clusterID, ClusterUID: "kube-system-uid", PrivateKey: private}
+	if err = store.Save(context.Background(), &initial); err != nil {
+		t.Fatal(err)
+	}
+	worker := Runner{Client: remote, Store: store, Collector: collector{}, EnrollmentToken: "mounted-but-not-a-recovery-credential", Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)), RenewalWindow: 18 * time.Hour}
+	if err = worker.Step(context.Background()); err == nil {
+		t.Fatal("renewal unexpectedly succeeded during simulated Hub outage")
+	}
+	afterOutage, err := store.Load(context.Background())
+	if err != nil || len(afterOutage.PendingKey) != ed25519.PrivateKeySize || afterOutage.IdentityLastRenewalFailureCode != "hub_unavailable" {
+		t.Fatalf("failed renewal did not retain a retryable pending key and safe diagnostic: state=%+v err=%v", afterOutage, err)
+	}
+
+	// Simulate process restart and Hub recovery. The pending key probe is denied
+	// because the first rotation did not commit; the still-valid identity then
+	// retries the same persisted key through the ordinary authenticated route.
+	outage = false
+	restarted := Runner{Client: remote, Store: state.FileStore{Path: statePath}, Collector: collector{}, EnrollmentToken: worker.EnrollmentToken, Logger: worker.Logger, RenewalWindow: worker.RenewalWindow}
+	if err = restarted.Step(context.Background()); err != nil {
+		t.Fatalf("valid Agent did not renew automatically after Hub recovery: %v", err)
+	}
+	afterRecovery, err := (state.FileStore{Path: statePath}).Load(context.Background())
+	if err != nil || len(afterRecovery.PendingKey) != 0 || afterRecovery.IdentityLastRotatedAt == nil || afterRecovery.IdentityLastRenewalFailureAt != nil || afterRecovery.IdentityLastRenewalFailureCode != "" {
+		t.Fatalf("successful reconnect did not finalize rotation state: state=%+v err=%v", afterRecovery, err)
+	}
+	if rotationAttempts.Load() != 2 {
+		t.Fatalf("rotation attempts=%d, want initial failed attempt and one retry", rotationAttempts.Load())
+	}
+	if enrollmentAttempts.Load() != 0 {
+		t.Fatal("registered Agent incorrectly used its bootstrap token during renewal recovery")
+	}
+}
+
 func TestExpiredIdentityFailsClosedAndPersistsRecoveryGuidanceCode(t *testing.T) {
 	const clusterID = "80bd80f9-f097-4474-86f4-b80986fd5423"
 	_, private, err := ed25519.GenerateKey(rand.Reader)

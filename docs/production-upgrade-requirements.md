@@ -30,6 +30,27 @@ summary integration test passed on the working source. No live identity
 recovery, local deployment, cross-Hub inventory bridge, or GCP runtime test was
 performed; these requirements remain partial.
 
+Agent recovery usability increment — 2026-12-18 (source tested, not deployed):
+the Agent now has a regression test for a transient Hub outage during
+pre-expiry renewal followed by process restart and automatic renewal after
+connectivity returns. It proves the persisted pending key is retried, the
+mounted bootstrap token is not used for a registered identity, and renewal
+failure state clears after successful rotation. Existing tests separately
+cover lost rotation acknowledgments, restart reconciliation, expired-identity
+rejection, and retry behavior. The dashboard summary now returns tenant-scoped
+counts for expired identities and identities expiring within 24 hours, while
+the overview gives recovery or renewal guidance and retains the all-disconnected
+unknown-health warning. Doctor already reports the configured renewal window;
+a regression test now asserts its upcoming-expiry warning. Focused Agent and
+Doctor tests, OpenAPI and contract validation, dashboard typecheck/tests, and a
+disposable PostgreSQL summary integration test pass. The fixed 24-hour API
+warning is informational only; each Agent's configured renewal threshold is
+reported by that Agent and may differ. The incident's historical Hub outage
+does not establish whether rotation was attempted before either identity
+expired. No live recovery was performed. Multi-Hub inventory transport and
+installation-time recovery governance profiles are not implemented; the
+existing live two-person policy remains unchanged.
+
 Durable Agent attestation for upgrade evidence — 2026-12-18 (partial UPG-05/UPG-14): upgrade operation reports now carry an Ed25519 signature from the existing Agent identity over the full report and the digest of the exact signed maintenance permit. The control plane verifies the currently registered Agent key and permit digest before storing the report; changed checkpoint audit entries include the attestation. A disposable PostgreSQL run passed the full control-plane store test package plus focused signed-campaign, status-sync, restart, key-revocation, and audit-chain cases. The cases reject invalid signatures, wrong permit/fencing digest, wrong signer, wrong node and operation, conflicting same-sequence evidence, and replayed nonces; idempotent duplicates and concurrent duplicate delivery preserve one durable status/audit result. The database integration also passed audit-failure rollback and fresh-pool recovery. This authenticates the Agent's attestation of Operator-accepted receipt evidence; it is not a host-held signature and does not prove independent host origin. No real VM campaign has run; UPG-05/UPG-14 remain partial.
 
 Kernel lifecycle readiness and execution contract — 2026-12-18 (partial UPG-02/UPG-03/UPG-06): kernel maintenance composes through the existing signed `UpgradePackages` lifecycle, not a separate `UpgradeKernel` or standalone reboot action. Readiness requires a fresh, digest-matched package policy with a kernel package, exact `ExpectedKernelVersion`, and explicit reboot policy; schema 2 binds package artifact digests. The baseline restricted Debian 13 profile has `RebootNever`. A separate opt-in restricted-kernel catalog now supports source-level Debian 13 amd64/systemd/GRUB execution using the exact digest-pinned `linux-image-<ExpectedKernelVersion>` package; only that new versioned kernel package may be absent before installation. BIOS and UEFI with Secure Boot disabled are accepted; enabled or unreadable Secure Boot state fails closed until image-signature verification is qualified. The host helper verifies current and target boot files, GRUB syntax, and a durable apply checkpoint, then requires the Operator-authorized continuation and verifies changed boot identity, installed package state, and the actual running kernel. Operator/EE workload recovery remains the final step before uncordoning. The EE can finish only the same already-admitted reboot continuation after permit expiry when the Operator derives explicit reboot authorization from its verified durable apply receipt; it still rejects expired package apply, target/plan mismatch, and pre-`notBefore` execution. Unit, protocol, playbook-contract, and offline policy-generator tests cover the source path. No real VM package installation, reboot, workload recovery, or interruption drill has run, so UPG-02/03/06 remain partial and no kernel lifecycle requirement is closed.

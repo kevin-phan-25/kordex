@@ -15091,6 +15091,14 @@
           "disconnectedClusters": {
             "type": "integer"
           },
+          "expiredIdentities": {
+            "type": "integer",
+            "description": "Active registered clusters whose Agent identity has expired; normal authenticated renewal cannot use an expired identity."
+          },
+          "expiringIdentities": {
+            "type": "integer",
+            "description": "Active registered clusters whose Agent identity expires within 24 hours. This is an early warning and does not represent each Agent's configured renewal window."
+          },
           "activeCampaigns": {
             "type": "integer"
           },
@@ -15127,6 +15135,8 @@
           "unhealthyNodes",
           "unknownNodes",
           "disconnectedClusters",
+          "expiredIdentities",
+          "expiringIdentities",
           "activeCampaigns",
           "failedOperations",
           "pendingOperations",

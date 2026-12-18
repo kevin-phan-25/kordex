@@ -21,7 +21,10 @@ exponential backoff capped at five minutes and jitter. Kubernetes workloads
 continue independently. The Agent reports failed management synchronization
 and does not start new Hub-authorized maintenance. If connectivity returns
 while the identity is valid, ordinary identity rotation and synchronization
-resume automatically. If the identity has expired, routine rotation is
+resume automatically without new enrollment or manual identity action. A lost
+rotation response is resolved by probing the persisted pending identity after
+restart; if the rotation did not commit, the Agent retries that same key with
+the still-valid identity. If the identity has expired, routine rotation is
 rejected. The Agent must remain fail-closed until the supported, separately
 authorized registration recovery process issues a replacement identity and
 advances fencing. This is not offline maintenance authorization.
@@ -36,7 +39,11 @@ organization-scoped cluster inventory independently reports the Hub's
 credential status (`Valid`, `Expired`, `Revoked`, `NotEnrolled`, or `Unknown`)
 and the Hub-recorded identity expiry. Heartbeat connection is a separate
 field; the dashboard keeps both separate from node health and inventory
-freshness.
+freshness. Its summary counts expired identities and identities expiring within
+24 hours. That is an early warning only: an Agent may have a custom renewal
+window, which Doctor reports from the Agent's protected state. If every
+registered cluster is disconnected or stale, fleet health remains unknown even
+when retained workload history contains no active issue record.
 
 ## Doctor
 
@@ -56,7 +63,12 @@ Routine rotation uses the still-valid Agent identity and does not require
 manual approval. Expired identity replacement is a separate privileged
 registration recovery, requiring the registered recovery authority, distinct
 operator and approver, local Lease validation, and a monotonic fencing
-advance. Never restore or reuse an expired private key to avoid that workflow.
+advance. This installation's current governance also requires a separate
+eligible human organization administrator for recovery-key rotation. Account
+presence does not establish that two people are available. Governance profiles
+for personal labs and single-administrator organizations are not implemented;
+do not lower current policy during an incident. Never restore or reuse an
+expired private key to avoid that workflow.
 An unavailable Hub does not stop workloads, but a disconnection longer than
 the remaining identity lifetime will require authorized recovery before
 management synchronization resumes.

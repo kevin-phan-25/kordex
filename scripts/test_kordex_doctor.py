@@ -91,6 +91,27 @@ class TestKordexDoctor(unittest.TestCase):
             self.assertEqual(clock.status, "WARN")
             self.assertIn("time synchronization", clock.remediation)
 
+    def test_agent_identity_expiring_inside_configured_window_is_actionable(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_file = Path(td) / "state.json"
+            state_file.write_text(
+                json.dumps(
+                    {
+                        "identityExpiresAt": "2026-12-18T18:00:00Z",
+                        "identityRenewalWindowSeconds": 43200,
+                        "identityLastRotatedAt": "2026-12-17T18:00:00Z",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            state_file.chmod(0o600)
+            now = doctor.datetime.datetime(2026, 12, 18, 13, 0, tzinfo=doctor.datetime.timezone.utc)
+            findings = doctor.check_agent_identity_state(state_file, now=now)
+            expiry = next(item for item in findings if item.check_id == "agent.identity.expiry")
+            self.assertEqual(expiry.status, "WARN")
+            self.assertIn("inside its configured renewal window", expiry.summary)
+            self.assertIn("Hub and relay reachability", expiry.remediation)
+
     def test_offline_security_json_output_and_fresh_sanitized_bundle(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             bundle = Path(td) / "support-bundle"
