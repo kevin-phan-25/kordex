@@ -15069,6 +15069,10 @@
           "clusters": {
             "type": "integer"
           },
+          "connectedClusters": {
+            "type": "integer",
+            "description": "Registered clusters with a valid Agent identity and fresh heartbeat and inventory evidence."
+          },
           "nodes": {
             "type": "integer"
           },

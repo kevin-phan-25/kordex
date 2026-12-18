@@ -393,7 +393,7 @@ func TestPostgresTenantScopedReadPaths(t *testing.T) {
 				}
 			}
 			summary, err := db.DashboardSummary(ctx, fixture.org.ID)
-			if err != nil || summary.Fleets != 1 || summary.Sites != 1 || summary.Clusters != 1 || summary.Nodes != 1 || summary.UnknownNodes != 1 {
+			if err != nil || summary.Fleets != 1 || summary.Sites != 1 || summary.Clusters != 1 || summary.ConnectedClusters != 0 || summary.DisconnectedClusters != 1 || summary.Nodes != 1 || summary.UnknownNodes != 1 {
 				t.Fatalf("dashboard aggregate escaped tenant scope: summary=%+v err=%v", summary, err)
 			}
 		})

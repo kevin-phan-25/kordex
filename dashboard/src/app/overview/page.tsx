@@ -9,6 +9,7 @@ import type {Campaign,Cluster,FleetEventPage,FleetWorkloadPage,InventoryNode,Pag
 import {relative,shortID} from '../../lib/format'
 import {nodeOperationalState} from '../../lib/node-health'
 import {aggregateWorkloadIssues,correlateMemoryPressureEvents} from '../../lib/workload-aggregation'
+import {fleetConnectivity} from '../../lib/fleet-connectivity'
 
 export const dynamic='force-dynamic'
 export const metadata={title:'Fleet overview'}
@@ -31,6 +32,7 @@ export default async function Overview(){
     load<FleetEventPage>(session,'/workloads/events?limit=100&offset=0'),
   ])
   const summary=summaryLoad.value
+  const connectivity=summary?fleetConnectivity(summary):null
   const campaigns=campaignLoad.value??{items:[],limit:6,offset:0}
   const clusters=clusterLoad.value??{items:[],limit:5,offset:0}
   const nodes=nodeLoad.value??{items:[],limit:5,offset:0}
@@ -40,8 +42,8 @@ export default async function Overview(){
   const workloadEvents=eventLoad.value?.items??[]
   const workloadComplete=Boolean(workload&&workload.staleClusters===0&&workload.incompleteClusters===0)
   const metrics=[
-    ['Clusters',summary?.clusters??'—',summary?`${summary.disconnectedClusters} disconnected or stale`:'Summary unavailable',Server,'orange','/fleet?tab=clusters'],
-    ['Nodes ready',summary?`${summary.healthyNodes} / ${summary.nodes}`:'—',summary?`${summary.degradedNodes} under pressure · ${summary.unhealthyNodes} not Ready · ${summary.unknownNodes} unknown`:'Summary unavailable',Boxes,'teal','/fleet?tab=nodes'],
+    ['Clusters',summary?.clusters??'—',connectivity?`${connectivity.connectedClusters} connected · ${connectivity.registeredClusters} registered · ${connectivity.disconnectedClusters} disconnected or stale`:'Summary unavailable',Server,'orange','/fleet?tab=clusters'],
+    ['Nodes ready',summary?(connectivity?.allDisconnected?'Unknown':`${summary.healthyNodes} / ${summary.nodes}`):'—',summary?`${summary.degradedNodes} under pressure · ${summary.unhealthyNodes} not Ready · ${summary.unknownNodes} unknown`:'Summary unavailable',Boxes,'teal','/fleet?tab=nodes'],
     ['Affected workloads',workloadComplete?(workload?.affectedWorkloads??0):'Unknown',workload?`${workload.affectedPods??workload.unhealthyPods} issue-bearing pods · ${workload.workloadIdentityIncompletePods??0} missing owner UID${workloadComplete?'':' · coverage incomplete'}`:'Workload observations unavailable',HardDrive,'red','/workloads?issueState=Active'],
     ['Active maintenance',summary?.activeCampaigns??'—','Campaigns across the organization',Workflow,'orange','/campaigns'],
   ] as const
@@ -50,7 +52,8 @@ export default async function Overview(){
     <div className="eyebrow">FLEET OPERATIONS / OVERVIEW</div>
     <div className="page-title-row"><div><h1 className="page-title">Fleet overview</h1><p className="page-subtitle">See what is connected, what needs attention, and what maintenance is underway.</p></div><div style={{display:'flex',alignItems:'center',gap:10}}><span className="secondary-cell">Updated {summary?relative(summary.observedAt):'—'}</span><Link className="button" href="/connect-cluster"><Plus size={14}/>Connect cluster</Link><Link className="button primary" href="/campaigns/new"><Workflow size={14}/>Plan maintenance</Link></div></div>
     {(summaryLoad.failed||campaignLoad.failed||clusterLoad.failed||nodeLoad.failed||workloadLoad.failed||eventLoad.failed)&&<div className="banner warning"><AlertTriangle size={16}/><span>Some dashboard data could not be loaded. The affected sections are marked unavailable; empty results are not treated as zero inventory.</span></div>}
-    {summary&&(summary.disconnectedClusters>0||summary.blockedOperations>0||summary.retainedReservations>0)&&<div className="banner warning"><AlertTriangle size={16}/><span>{summary.disconnectedClusters>0&&`${summary.disconnectedClusters} clusters have stale agent or inventory evidence. `}{summary.blockedOperations>0&&`${summary.blockedOperations} operations are blocked and need review. `}{summary.retainedReservations>0&&`${summary.retainedReservations} reservations remain held until terminal status is verified.`}</span></div>}
+    {connectivity?.allDisconnected&&<div className="banner warning" role="alert"><AlertTriangle size={16}/><span><strong>Fleet health cannot be determined.</strong> All {connectivity.registeredClusters} registered clusters are disconnected or stale, so current node and workload health is unknown. Review each cluster’s connection and identity status, then restore connectivity or use authorized identity recovery before evaluating maintenance. <Link className="table-link" href="/fleet?tab=clusters">Review cluster identity status</Link></span></div>}
+    {summary&&((summary.disconnectedClusters>0&&!connectivity?.allDisconnected)||summary.blockedOperations>0||summary.retainedReservations>0)&&<div className="banner warning"><AlertTriangle size={16}/><span>{summary.disconnectedClusters>0&&!connectivity?.allDisconnected&&`${summary.disconnectedClusters} clusters have stale agent or inventory evidence. `}{summary.blockedOperations>0&&`${summary.blockedOperations} operations are blocked and need review. `}{summary.retainedReservations>0&&`${summary.retainedReservations} reservations remain held until terminal status is verified.`}</span></div>}
 
     <div className="metrics-grid overview-metrics">{metrics.map(([label,value,foot,Icon,tone,href])=><Link className="card metric" key={label} href={href} aria-label={`${label}: ${typeof value==='number'?value.toLocaleString():value}. ${foot}`}><div className="metric-top"><span>{label}</span><span className={`metric-icon ${tone}`}><Icon size={15}/></span></div><div className="metric-value">{typeof value==='number'?value.toLocaleString():value}</div><div className="metric-foot">{foot}</div></Link>)}</div>
 
@@ -89,7 +92,7 @@ export default async function Overview(){
     <div className="grid-two">
       <section className="card"><div className="card-head"><div><h2 className="card-title">Fleet health</h2><div className="card-description">Node readiness using current agent evidence</div></div><Link className="table-link" href="/fleet">View nodes <ArrowRight size={12}/></Link></div><div className="card-body">
         {summary&&[['Ready','healthyNodes','#2c9b75'],['Under pressure','degradedNodes','#e8ad48'],['Not Ready','unhealthyNodes','#d05a5d'],['Unknown / stale','unknownNodes','#a3adbb']].map(([name,key,color])=>{const count=Number(summary[key as keyof Summary]??0),total=summary.nodes;return <div className="health-row" key={name}><div className="health-label">{name}</div><div className="track"><div className="track-fill" style={{background:color,width:`${total?Math.max(count?2:0,count/total*100):0}%`}}/></div><div className="health-number">{count.toLocaleString()}</div></div>})}
-        {!summary&&<div className="banner warning">Fleet health summary unavailable.</div>}{summary?.nodes===0&&<div className="empty"><strong>No node inventory yet</strong>Nodes appear after an outbound agent reports.</div>}
+        {!summary&&<div className="banner warning">Fleet health summary unavailable.</div>}{summary?.nodes===0&&!connectivity?.allDisconnected&&<div className="empty"><strong>No node inventory yet</strong>Nodes appear after an outbound agent reports.</div>}
         {summary&&<div className="legend"><span><i style={{background:'#2c9b75'}}/>Ready</span><span><i style={{background:'#e8ad48'}}/>Under pressure</span><span><i style={{background:'#d05a5d'}}/>Not Ready</span><span><i style={{background:'#a3adbb'}}/>Evidence unknown or stale</span></div>}
       </div></section>
       <section className="card"><div className="card-head"><div><h2 className="card-title">Campaign progress</h2><div className="card-description">Approval gates and rollout stages</div></div><Link className="table-link" href="/campaigns">All campaigns <ArrowRight size={12}/></Link></div><div className="card-body">
