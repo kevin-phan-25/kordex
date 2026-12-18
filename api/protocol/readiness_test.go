@@ -1,9 +1,61 @@
 package protocol
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestKernelAndRebootReadinessComposeTheSignedPackageLifecycle(t *testing.T) {
+	plan := UpgradePolicy{
+		SchemaVersion: 2, ID: "worker-kernel", OSFamily: "debian", OSID: "ubuntu", OSMajor: "24", OSMinor: "04",
+		ExecutionBackend: "ansible-ee", ActionMarkerVersion: 1, PlaybookCatalogID: "kordex.os-upgrade.debian.v2",
+		ExecutionEnvironment: "registry.example/ee@sha256:" + strings.Repeat("a", 64),
+		PlaybookDigest:       strings.Repeat("b", 64), CollectionsDigest: strings.Repeat("c", 64),
+		ArtifactMode:          "OfflineArtifacts",
+		Packages:              []PackagePin{{Name: "linux-image-generic", Version: "6.1.0-1", ArtifactSHA256: strings.Repeat("d", 64)}},
+		ExpectedKernelVersion: "6.1.0-1-generic", Channel: "stable", Reboot: RebootRequired,
+		ExecutionTimeout: time.Minute, RebootTimeout: time.Minute, VerificationTimeout: time.Minute, MaxAttempts: 1,
+	}
+	digest, err := plan.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog := &MaintenancePolicyCatalog{Items: []MaintenancePolicyCatalogEntry{{AllowedActions: []string{UpgradePackages}, Upgrade: &plan, UpgradePlanDigest: digest}}}
+	for _, operation := range []ReadinessOperation{OperationUpgradeKernel, OperationNodeReboot} {
+		if supported, known := policyCatalogSupportsOperation(catalog, true, operation); !known || !supported {
+			t.Fatalf("%s should be represented by the exact signed package/reboot plan", operation)
+		}
+	}
+	// Repository-only version pins do not satisfy the kernel-specific artifact
+	// identity requirement, even when the OS package version and reboot policy
+	// are otherwise valid.
+	repositoryPlan := plan
+	repositoryPlan.SchemaVersion = 1
+	repositoryPlan.ArtifactMode = ""
+	repositoryPlan.Packages = []PackagePin{{Name: "linux-image-generic", Version: "6.1.0-1"}}
+	repositoryDigest, err := repositoryPlan.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog.Items[0].Upgrade = &repositoryPlan
+	catalog.Items[0].UpgradePlanDigest = repositoryDigest
+	if supported, known := policyCatalogSupportsOperation(catalog, true, OperationUpgradeKernel); !known || supported {
+		t.Fatal("kernel readiness accepted a repository-only package pin without an artifact digest")
+	}
+	// A package upgrade policy without a kernel pin cannot authorize the kernel
+	// readiness row even if it allows ordinary package operations.
+	plan.ExpectedKernelVersion = ""
+	plan.Packages = []PackagePin{{Name: "curl", Version: "8.5.0-1", ArtifactSHA256: strings.Repeat("e", 64)}}
+	digest, err = plan.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog.Items[0].UpgradePlanDigest = digest
+	if supported, known := policyCatalogSupportsOperation(catalog, true, OperationUpgradeKernel); !known || supported {
+		t.Fatal("ordinary package policy incorrectly advertised kernel-upgrade support")
+	}
+}
 
 func TestAssessMaintenanceReadinessUnknownNeverBecomesEligible(t *testing.T) {
 	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)

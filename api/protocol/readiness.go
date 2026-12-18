@@ -1625,6 +1625,27 @@ func policyCatalogSupportsOperation(catalog *MaintenancePolicyCatalog, fresh boo
 	if catalog == nil || !fresh {
 		return false, false
 	}
+	if op == OperationUpgradeKernel || op == OperationNodeReboot {
+		for _, entry := range catalog.Items {
+			if entry.Suspended || !slices.Contains(entry.AllowedActions, UpgradePackages) || entry.Upgrade == nil || entry.Upgrade.Validate() != nil {
+				continue
+			}
+			digest, err := entry.Upgrade.Digest()
+			if err != nil || digest != entry.UpgradePlanDigest || entry.Upgrade.Reboot == RebootNever {
+				continue
+			}
+			if op == OperationUpgradeKernel {
+				if entry.Upgrade.SchemaVersion != 2 || entry.Upgrade.ArtifactMode != "OfflineArtifacts" || entry.Upgrade.ExpectedKernelVersion == "" || !slices.ContainsFunc(entry.Upgrade.Packages, func(pin PackagePin) bool { return isKernelPackage(pin.Name) }) {
+					continue
+				}
+			}
+			// Kernel installation and reboot are one signed UpgradePackages
+			// lifecycle. These readiness rows describe the relevant policy
+			// capability; they do not create a standalone reboot action.
+			return true, true
+		}
+		return false, true
+	}
 	action := string(op)
 	for _, entry := range catalog.Items {
 		if entry.Suspended {
