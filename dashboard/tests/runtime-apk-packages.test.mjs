@@ -15,7 +15,7 @@ test("runtime APK lock pins the fixed package set for both release architectures
   for (const architecture of ["x64", "arm64"]) {
     assert.deepEqual(lock.architectures[architecture].map((pkg) => pkg.name), packageNames);
     assert.deepEqual(lock.architectures[architecture].map((pkg) => pkg.version), architecture === "x64"
-      ? ["1.38.0-r10", "1.38.0-r10", "1.38.0-r10", "3.5.10-r0", "3.5.10-r0"]
+      ? ["1.38.0-r13", "1.38.0-r13", "1.38.0-r13", "3.5.10-r0", "3.5.10-r0"]
       : ["1.38.0-r9", "1.38.0-r9", "1.38.0-r9", "3.5.10-r0", "3.5.10-r0"]);
     for (const pkg of lock.architectures[architecture]) assert.match(pkg.sha256, /^[a-f0-9]{64}$/);
   }
