@@ -299,6 +299,35 @@ VALUES($1,$2,$3,$4,'Revoked',now(),'recovery approval race fixture')`, raceEvide
 	if err = db.Pool.QueryRow(ctx, `SELECT superseded_at FROM registration_recovery_evidence WHERE id=$1`, staleEvidenceID).Scan(&storedSupersededAt); err != nil || storedSupersededAt.IsZero() {
 		t.Fatalf("stale proof lifecycle marker was not persisted: superseded_at=%v err=%v", storedSupersededAt, err)
 	}
+	// Refresh again before the five-minute boundary with the same Lease and
+	// operation snapshot. The immutable prior row must be superseded rather than
+	// silently winning the partial unique index and leaving stale evidence active.
+	var priorFreshEvidenceID string
+	if err = db.Pool.QueryRow(ctx, `SELECT id::text FROM registration_recovery_evidence WHERE cluster_id=$1 AND consumed_at IS NULL AND superseded_at IS NULL`, cluster.ID).Scan(&priorFreshEvidenceID); err != nil {
+		t.Fatal(err)
+	}
+	boundaryObservedAt := recoveryNow.Add(4 * time.Minute).Truncate(time.Microsecond)
+	evidence.ObservedAt = boundaryObservedAt
+	evidence, err = protocol.SignRegistrationRecoveryNewIdentity(evidence, replacementPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Clock = func() time.Time { return boundaryObservedAt }
+	if err = db.RecordRegistrationRecoveryEvidence(ctx, evidence); err != nil {
+		t.Fatalf("fresh evidence before the previous snapshot expires was rejected: %v", err)
+	}
+	var priorFreshWasSuperseded bool
+	if err = db.Pool.QueryRow(ctx, `SELECT superseded_at IS NOT NULL FROM registration_recovery_evidence WHERE id=$1`, priorFreshEvidenceID).Scan(&priorFreshWasSuperseded); err != nil || !priorFreshWasSuperseded {
+		t.Fatalf("newer evidence did not supersede the still-fresh immutable proof: superseded=%t err=%v", priorFreshWasSuperseded, err)
+	}
+	var latestObservedAt time.Time
+	if err = db.Pool.QueryRow(ctx, `SELECT observed_at FROM registration_recovery_evidence WHERE cluster_id=$1 AND consumed_at IS NULL AND superseded_at IS NULL ORDER BY observed_at DESC,received_at DESC LIMIT 1`, cluster.ID).Scan(&latestObservedAt); err != nil || !latestObservedAt.Equal(boundaryObservedAt) {
+		t.Fatalf("fresh recovery evidence was not retained as current: observed_at=%s want=%s err=%v", latestObservedAt, boundaryObservedAt, err)
+	}
+	recoveryNow = boundaryObservedAt
+	if err = db.Pool.QueryRow(ctx, `SELECT count(*),count(*) FILTER (WHERE superseded_at IS NULL AND consumed_at IS NULL),count(*) FILTER (WHERE superseded_at IS NOT NULL) FROM registration_recovery_evidence WHERE cluster_id=$1`, cluster.ID).Scan(&evidenceTotal, &activeEvidence, &supersededEvidence); err != nil || evidenceTotal != 3 || activeEvidence != 1 || supersededEvidence != 2 {
+		t.Fatalf("newer immutable evidence did not supersede the prior proof: total=%d active=%d superseded=%d err=%v", evidenceTotal, activeEvidence, supersededEvidence, err)
+	}
 	initiators := []string{"oidc:first", "oidc:second"}
 	var wg sync.WaitGroup
 	type initiateResult struct {
@@ -538,7 +567,7 @@ VALUES ($1,$2,$3,$4,1,$5,$6::jsonb)`, unappliedRecoveryID, org.ID, cluster.ID, p
 	}
 	verifyRuntimeRecoveryStateGuards(t, ctx, db, org.ID, permanentClusterID, recoveryID, cluster.ID, staleEvidenceID)
 	var recoveryAuditEvents int
-	if err = db.Pool.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE organization_id=$1 AND resource_id=$2 AND action LIKE 'registration_recovery.%'`, org.ID, cluster.ID).Scan(&recoveryAuditEvents); err != nil || recoveryAuditEvents != 7 {
+	if err = db.Pool.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE organization_id=$1 AND resource_id=$2 AND action LIKE 'registration_recovery.%'`, org.ID, cluster.ID).Scan(&recoveryAuditEvents); err != nil || recoveryAuditEvents != 8 {
 		t.Fatalf("recovery and operator-key decisions were not recorded exactly once in audit history: events=%d err=%v", recoveryAuditEvents, err)
 	}
 	var clusterCount int

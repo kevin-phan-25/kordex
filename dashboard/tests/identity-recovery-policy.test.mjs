@@ -39,3 +39,8 @@ test('every recovery step-up link opens a protected tab so the original workflow
     assert.match(link,/rel="noopener noreferrer"/)
   }
 })
+
+test('API correlation values are identified as trace IDs, not recovery request IDs',()=>{
+  assert.match(component,/API trace ID:/)
+  assert.doesNotMatch(component,/Request reference: \$\{id\}/)
+})

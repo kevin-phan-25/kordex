@@ -132,19 +132,18 @@ WHERE a.registration_id=$1 AND c.registration_retired_at IS NULL AND c.registrat
 	if reused {
 		return fmt.Errorf("%w: replacement registration has prior recovery history", ErrConflict)
 	}
-	// A recovery proof is immutable, including its observation time. Once an
-	// unconsumed proof is stale, retain it for audit but mark it superseded so
-	// the replacement can submit a freshly signed snapshot for the same lease
-	// and operation state. Never supersede evidence already bound to an active
-	// two-person decision.
+	// A recovery proof is immutable, including its observation time. A newer
+	// signed snapshot supersedes an older unconsumed snapshot so the active
+	// evidence stays fresh even when the Lease and operation digest have not
+	// changed. Never supersede evidence already bound to an active decision.
 	if _, err = tx.Exec(ctx, `UPDATE registration_recovery_evidence e
 SET superseded_at=$3
 WHERE e.cluster_id=$1 AND e.new_registration_id=$2 AND e.consumed_at IS NULL
-  AND e.superseded_at IS NULL AND e.observed_at < ($3::timestamptz - interval '5 minutes')
+  AND e.superseded_at IS NULL AND e.observed_at < $4
   AND NOT EXISTS (
     SELECT 1 FROM registration_recoveries r
     WHERE r.evidence_id=e.id AND r.state IN ('PendingApproval','Authorized')
-  )`, cluster, evidence.NewClusterID, now); err != nil {
+  )`, cluster, evidence.NewClusterID, now, evidence.ObservedAt); err != nil {
 		return err
 	}
 	encoded, err := json.Marshal(evidence)
@@ -227,7 +226,7 @@ ORDER BY r.created_at DESC LIMIT 1 FOR UPDATE OF r`, org, cluster).Scan(
 	var evidence protocol.RegistrationRecoveryEvidence
 	err = tx.QueryRow(ctx, `SELECT id,evidence,old_identity_key_id,old_identity_signature,observed_at
 FROM registration_recovery_evidence WHERE cluster_id=$1 AND consumed_at IS NULL AND superseded_at IS NULL
-ORDER BY received_at DESC LIMIT 1 FOR UPDATE`, cluster).Scan(&evidenceID, &evidenceJSON, &oldKeyID, &oldSignature, &evidenceObservedAt)
+ORDER BY observed_at DESC,received_at DESC LIMIT 1 FOR UPDATE`, cluster).Scan(&evidenceID, &evidenceJSON, &oldKeyID, &oldSignature, &evidenceObservedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return result, fmt.Errorf("%w: %w", ErrRecoveryEvidenceUnavailable, ErrConflict)
 	}

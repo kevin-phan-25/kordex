@@ -109,7 +109,7 @@ export function IdentityRecoveryWorkflow({cluster,organizationID,role,subject,in
 
   function requestReference(response:Response,payload:{requestId?:string}|null){
     const id=payload?.requestId??response.headers.get('x-request-id')
-    return id?` Request reference: ${id}.`:''
+    return id?` API trace ID: ${id}.`:''
   }
 
   async function discoverExistingRecovery(){
