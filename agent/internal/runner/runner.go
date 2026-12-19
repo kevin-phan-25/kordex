@@ -10,7 +10,6 @@ import (
 	"math"
 	"net"
 	"net/http"
-	"strings"
 	"time"
 
 	k8sutiluuid "k8s.io/apimachinery/pkg/util/uuid"
@@ -24,6 +23,9 @@ type Collector interface {
 	ClusterUID(context.Context) (string, error)
 	Collect(context.Context) (protocol.Report, error)
 }
+
+var errRegistrationRecovery = errors.New("registration recovery")
+
 type OperationBridge interface {
 	Sync(context.Context, ed25519.PrivateKey) error
 }
@@ -95,6 +97,13 @@ func jitteredRetryDelay(backoff time.Duration, randomByte byte) time.Duration {
 	delay := minimum + time.Duration(randomByte)*span/255
 	if delay > maximumRetryBackoff {
 		return maximumRetryBackoff
+	}
+	return delay
+}
+
+func capRegistrationRecoveryDelay(delay time.Duration, recoveryFailure bool) time.Duration {
+	if recoveryFailure && delay > 60*time.Second {
+		return 60 * time.Second
 	}
 	return delay
 }
@@ -286,7 +295,7 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 			stage = "registration_recovery"
 			attempted, recoveryErr := recovery.RecoverRegistration(ctx, private)
 			if recoveryErr != nil {
-				return fmt.Errorf("registration recovery: %w", recoveryErr)
+				return fmt.Errorf("%w: %w", errRegistrationRecovery, recoveryErr)
 			}
 			if attempted {
 				recoveryAttempted = true
@@ -546,6 +555,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	for {
 		step, cancel := context.WithTimeout(ctx, 60*time.Second)
 		err := r.Step(step)
+		recoveryFailure := errors.Is(err, errRegistrationRecovery)
 		cancel()
 		if r.Observer != nil {
 			r.Observer.RecordCycle(err)
@@ -556,9 +566,6 @@ func (r *Runner) Run(ctx context.Context) error {
 		if err != nil {
 			r.Logger.Warn("agent cycle failed", "error", err.Error())
 			backoff = nextRetryBackoff(backoff)
-			if strings.Contains(err.Error(), "registration recovery:") && backoff > 60*time.Second {
-				backoff = 60 * time.Second
-			}
 		} else {
 			r.Logger.Info("inventory synchronized")
 			backoff = interval
@@ -569,6 +576,7 @@ func (r *Runner) Run(ctx context.Context) error {
 			return err
 		}
 		delay := jitteredRetryDelay(backoff, b[0])
+		delay = capRegistrationRecoveryDelay(delay, recoveryFailure)
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
