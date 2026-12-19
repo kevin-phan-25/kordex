@@ -38,6 +38,7 @@ type DashboardSummary struct {
 	BlockedOperations    int        `json:"blockedOperations"`
 	RetainedReservations int        `json:"retainedReservations"`
 	OldestPendingAt      *time.Time `json:"oldestPendingAt"`
+	LatestAgentReportAt  *time.Time `json:"latestAgentReportAt"`
 	ObservedAt           time.Time  `json:"observedAt"`
 }
 
@@ -58,7 +59,8 @@ func (s *Store) DashboardSummary(ctx context.Context, org string) (DashboardSumm
  (SELECT count(*) FROM node_operations WHERE organization_id=$1 AND phase='Failed'),(SELECT count(*) FROM node_operations WHERE organization_id=$1 AND phase='Pending'),
  (SELECT count(*) FROM node_operations WHERE organization_id=$1 AND phase IN ('Blocked','RecoveryRequired')),
  (SELECT count(*) FROM operation_reservations r JOIN node_operations o ON o.id=r.operation_id WHERE r.organization_id=$1 AND r.released_at IS NULL AND o.phase NOT IN ('Succeeded','Failed','Cancelled')),
-		 (SELECT min(created_at) FROM node_operations WHERE organization_id=$1 AND phase='Pending'),now()`, org).Scan(&v.Fleets, &v.Sites, &v.Clusters, &v.ConnectedClusters, &v.Nodes, &v.HealthyNodes, &v.DegradedNodes, &v.UnhealthyNodes, &v.UnknownNodes, &v.DisconnectedClusters, &v.ExpiredIdentities, &v.ExpiringIdentities, &v.ActiveCampaigns, &v.FailedOperations, &v.PendingOperations, &v.BlockedOperations, &v.RetainedReservations, &v.OldestPendingAt, &v.ObservedAt)
+		 (SELECT min(created_at) FROM node_operations WHERE organization_id=$1 AND phase='Pending'),
+		 (SELECT max(GREATEST(c.last_heartbeat_at,c.observed_at)) FROM clusters c WHERE c.organization_id=$1),now()`, org).Scan(&v.Fleets, &v.Sites, &v.Clusters, &v.ConnectedClusters, &v.Nodes, &v.HealthyNodes, &v.DegradedNodes, &v.UnhealthyNodes, &v.UnknownNodes, &v.DisconnectedClusters, &v.ExpiredIdentities, &v.ExpiringIdentities, &v.ActiveCampaigns, &v.FailedOperations, &v.PendingOperations, &v.BlockedOperations, &v.RetainedReservations, &v.OldestPendingAt, &v.LatestAgentReportAt, &v.ObservedAt)
 	return v, err
 }
 

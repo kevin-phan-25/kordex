@@ -1,5 +1,17 @@
 # Production upgrade requirements and delivery plan
 
+Fleet freshness display correction — 2026-12-19 (partial UPG-04/UPG-14):
+the Overview previously labeled the summary-query timestamp (`now()`) as the
+last Agent observation, making an all-stale fleet display “0 sec ago”. The
+summary now separately reports the latest stored Agent heartbeat/inventory
+report timestamp across the organization. The Overview labels that value
+“Latest Agent report” and says “Never received” when no cluster has reported;
+connection and readiness continue to use their existing per-cluster freshness
+checks. A PostgreSQL-backed tenant-scoping integration case verified the
+timestamp comes from the organization’s cluster records, and the focused
+Dashboard regression plus TypeScript check passed. This corrects freshness
+presentation only; it does not reconnect Agents or change the Hub’s authority.
+
 Alma registration-recovery evidence freshness race — 2026-12-19 (partial
 UPG-04/UPG-14/UPG-18): source commit
 `abfc85417761e8a44d71fa1f69732a8f06e6b8bd` fixes a five-minute freshness race.

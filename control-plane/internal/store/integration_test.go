@@ -381,6 +381,10 @@ func TestPostgresTenantScopedReadPaths(t *testing.T) {
 	for _, fixture := range []tenantFixture{left, right} {
 		t.Run(fixture.org.Name, func(t *testing.T) {
 			const limit = 20
+			reportAt := time.Now().UTC().Add(-time.Hour).Truncate(time.Microsecond)
+			if _, err := db.Pool.Exec(ctx, `UPDATE clusters SET last_heartbeat_at=$2,observed_at=$2 WHERE id=$1`, fixture.cluster.ID, reportAt); err != nil {
+				t.Fatal(err)
+			}
 			sites, err := db.ListInventorySites(ctx, fixture.org.ID, limit, 0)
 			if err != nil || len(sites) != 1 || sites[0].ID != fixture.site.ID || sites[0].OrganizationID != fixture.org.ID {
 				t.Fatalf("site list escaped tenant scope: items=%+v err=%v", sites, err)
@@ -419,7 +423,7 @@ func TestPostgresTenantScopedReadPaths(t *testing.T) {
 			if fixture.cluster.ID == right.cluster.ID {
 				wantExpired, wantExpiring = 0, 1
 			}
-			if err != nil || summary.Fleets != 1 || summary.Sites != 1 || summary.Clusters != 1 || summary.ConnectedClusters != 0 || summary.DisconnectedClusters != 1 || summary.ExpiredIdentities != wantExpired || summary.ExpiringIdentities != wantExpiring || summary.Nodes != 1 || summary.UnknownNodes != 1 {
+			if err != nil || summary.Fleets != 1 || summary.Sites != 1 || summary.Clusters != 1 || summary.ConnectedClusters != 0 || summary.DisconnectedClusters != 1 || summary.ExpiredIdentities != wantExpired || summary.ExpiringIdentities != wantExpiring || summary.Nodes != 1 || summary.UnknownNodes != 1 || summary.LatestAgentReportAt == nil || !summary.LatestAgentReportAt.Equal(reportAt) {
 				t.Fatalf("dashboard aggregate escaped tenant scope: summary=%+v err=%v", summary, err)
 			}
 		})
