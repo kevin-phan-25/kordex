@@ -45,6 +45,15 @@ test('allowlist constrains method and organization while preserving queries', as
     `/v1/organizations/${org}/operations`)
   assert.equal(scopedProxyTarget('https://hub.example', org, ['kubernetes-compatibility'], 'GET', '').pathname,
     `/v1/organizations/${org}/kubernetes-compatibility`)
+  const retirement = dependencies()
+  assert.equal((await proxyManagementRequest(request('POST', JSON.stringify({reason:'suspected exposure'})),
+    ['clusters', id, 'registration-recovery-candidates', 'retire'], retirement)).status, 200)
+  assert.equal(retirement.calls[0].url.pathname,
+    `/v1/organizations/${org}/clusters/${id}/registration-recovery-candidates/retire`)
+  const deniedRetirementRead = dependencies()
+  assert.equal((await proxyManagementRequest(request('GET'),
+    ['clusters', id, 'registration-recovery-candidates', 'retire'], deniedRetirementRead)).status, 405)
+  assert.equal(deniedRetirementRead.calls.length, 0)
   const attention = dependencies()
   assert.equal((await proxyManagementRequest(new Request(`${origin}/api/kordex/operations?phase=RecoveryRequired`), ['operations'], attention)).status, 200)
   assert.equal(attention.calls[0].url.search, '?phase=RecoveryRequired')

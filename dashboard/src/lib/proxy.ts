@@ -38,6 +38,7 @@ const routes: Array<[RegExp, string[]]> = [
   [new RegExp(`^clusters/${uuid}/registration-recovery-operator-key-rotations$`), ['POST']],
   [new RegExp(`^clusters/${uuid}/registration-recovery-operator-key-rotations/${uuid}/(approve|reject)$`), ['POST']],
   [new RegExp(`^clusters/${uuid}/registration-recoveries$`), ['GET', 'POST']],
+  [new RegExp(`^clusters/${uuid}/registration-recovery-candidates/retire$`), ['POST']],
   [new RegExp(`^clusters/${uuid}/registration-recoveries/${uuid}$`), ['GET']],
   [new RegExp(`^clusters/${uuid}/registration-recoveries/${uuid}/(approve|cancel)$`), ['POST']],
 ]

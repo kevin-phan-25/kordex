@@ -128,6 +128,7 @@ func buildOrganizationRouteAccess() map[string]routeAccess {
 	add(routeOperator,
 		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens/cancel",
 		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}/cancel",
+		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-candidates/retire",
 		"POST /v1/organizations/{organizationID}/workloads/log-requests",
 		"GET /v1/organizations/{organizationID}/workloads/log-requests/{requestID}",
 		"POST /v1/organizations/{organizationID}/sites",

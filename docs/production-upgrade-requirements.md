@@ -1,30 +1,44 @@
 # Production upgrade requirements and delivery plan
 
-Pending registration-recovery evidence expiration — 2026-12-19 (source
-implemented and focused verified; not yet deployed; partial UPG-04/UPG-05/
-UPG-09/UPG-14/UPG-18): stale unapproved recovery requests now transition
-server-side from `PendingApproval` to `Expired` when status is read, recovery
-is initiated or approved, or fresh Agent evidence arrives. The transaction
-consumes the bound candidate and appends an audit event while preserving the
-immutable signed evidence payload; it never carries an approval to a replacement
-candidate. The Agent's existing consumed-candidate path mints and persists a
-new candidate. Expired `Authorized` requests are deliberately retained for
-local Operator reconciliation because the Hub cannot infer whether a Lease
-transfer already occurred; the expired signed authorization is rejected by
-protocol verification and expiry does not advance fencing. The Dashboard
-reconciles active recovery status every ten seconds and clears an expired
-pending review so fresh evidence can be reviewed. Disposable PostgreSQL
-integration verified stale expiry, immutable evidence, consumption, audit,
-candidate replay rejection, fresh-candidate review, and expired-authorization
-fencing behavior. Existing recovery integration additionally passed concurrent
-evidence/initiation/approval, lost-approval-response retry, and Operator
-receipt checks. Agent runner tests passed proactive renewal, bounded outage
-retry across restart, and consumed-candidate replacement. Dashboard tests
-passed 145/145 and TypeScript checking passed. This is source verification
-only: the live Mylab and Alma Agents remain unrecovered, no cluster Lease or
-identity was changed, and this fix has not been deployed. The incident logs
-still do not establish whether those Agents attempted renewal before their
-identities expired; UPG-04/05/09/14/18 remain partial.
+Pending registration-recovery evidence expiration — 2026-12-19 (UPG-04/UPG-05/
+UPG-09/UPG-14/UPG-18, partial): source `3248c8a7735e6056e869397a5b62b24a412fef7b`
+adds audited server-side expiry for stale unapproved requests. They transition
+from `PendingApproval` to `Expired`; bound candidate evidence is consumed,
+immutable signed bytes and audit history are retained, and approval never
+carries to a replacement candidate. The Agent's existing consumed-candidate
+path persists a new candidate. Expired `Authorized` requests remain available
+for local Operator reconciliation because the Hub cannot infer whether a Lease
+transfer occurred; an expired authorization cannot pass protocol verification
+and expiry does not advance fencing. The Dashboard polls recovery state and
+clears expired reviews. Disposable PostgreSQL integration verified expiry,
+immutable evidence, audit, replay rejection, fresh-candidate review, and expired
+authorization fencing behavior. Existing recovery integration covers
+concurrent evidence/initiation/approval, lost-approval-response retry, and
+Operator receipt checks. Agent runner tests cover proactive renewal, bounded
+outage retry across restart, and consumed-candidate replacement. Dashboard
+tests passed 145/145 and TypeScript checking passed. The control-plane and
+Dashboard from this source were deployed to the existing local Hub; both
+deployments reached 1/1 Ready. The Agents remain unrecovered and no cluster
+Lease or identity changed. A separate audited retirement action for exposed
+unbound candidates is in progress and is not yet deployed. Incident logs do
+not establish whether either retained Agent attempted renewal before expiry;
+UPG-04/05/09/14/18 remain partial.
+
+Retiring exposed unbound recovery candidates — 2026-12-19 (source
+implemented and focused-tested; not yet deployed; partial UPG-04/UPG-14/UPG-18):
+the recovery screen now offers an audited operator action to consume and retire
+only replacement evidence that is unbound to a request or active identity. The
+API requires a configured recent strong-authentication ACR before decoding or
+mutating state, and refuses retirement while a recovery is pending or
+authorized. It preserves the permanent cluster registration and cannot approve
+recovery, alter a Lease, or advance fencing. Retired candidates cannot replay;
+the existing Agent consumed-candidate path can generate fresh signed evidence.
+HTTP authorization regression tests, focused Go tests, Go vet, Dashboard tests
+(145/145), TypeScript checking, OpenAPI contract checks (92 operations), and a
+disposable PostgreSQL integration test passed. The exact candidate-retirement
+change has not yet been deployed or used against Alma; an existing exposed
+candidate remains unretired until an authenticated operator performs the
+supported action. No recovery approval or Lease transfer is implied.
 
 Fleet freshness display correction — 2026-12-19 (partial UPG-04/UPG-14):
 the Overview previously labeled the summary-query timestamp (`now()`) as the

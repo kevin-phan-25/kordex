@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"kordex.local/api/protocol"
@@ -26,6 +27,35 @@ func (s *Server) registrationRecoveryAdmin(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	org := r.PathValue("organizationID")
+	retireCandidateRoute := r.Pattern == "POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-candidates/retire"
+	if retireCandidateRoute && !s.requireRecoveryStepUp(w, r) {
+		return
+	}
+	if retireCandidateRoute {
+		retirementRepo, ok := s.repo.(RegistrationRecoveryCandidateRetirementRepository)
+		if !ok {
+			problem(w, http.StatusServiceUnavailable, "registration_recovery_candidate_retirement_unavailable")
+			return
+		}
+		var input struct {
+			Reason string `json:"reason"`
+		}
+		if !decode(w, r, &input) {
+			return
+		}
+		input.Reason = strings.TrimSpace(input.Reason)
+		if input.Reason == "" || len(input.Reason) > 512 {
+			problem(w, http.StatusBadRequest, "invalid_candidate_retirement_reason")
+			return
+		}
+		count, err := retirementRepo.RetireUnboundRegistrationRecoveryCandidates(r.Context(), org, cluster, actor(r), requestID(r), input.Reason)
+		if err != nil {
+			s.failure(w, r, err)
+			return
+		}
+		write(w, http.StatusOK, map[string]any{"retiredCandidates": count})
+		return
+	}
 	if r.Method == http.MethodGet && r.PathValue("recoveryID") == "" {
 		current, found, err := repo.GetActiveRegistrationRecovery(r.Context(), org, cluster)
 		if err != nil {
@@ -39,7 +69,7 @@ func (s *Server) registrationRecoveryAdmin(w http.ResponseWriter, r *http.Reques
 		write(w, http.StatusOK, current)
 		return
 	}
-	if isRecoveryAuthorizationRoute(r.Pattern) {
+	if isRecoveryAuthorizationRoute(r.Pattern) && !retireCandidateRoute {
 		policyRepo, ok := s.repo.(RecoveryApprovalReader)
 		if !ok {
 			problem(w, http.StatusServiceUnavailable, "recovery_policy_unavailable")

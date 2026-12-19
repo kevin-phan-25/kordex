@@ -30,6 +30,7 @@ export function IdentityRecoveryWorkflow({cluster,organizationID,role,subject,in
   const [policyReason,setPolicyReason]=useState('')
   const [policyConfirmed,setPolicyConfirmed]=useState(false)
   const [policyError,setPolicyError]=useState('')
+  const [candidateRetirementStatus,setCandidateRetirementStatus]=useState('')
   const [stepUpRequired,setStepUpRequired]=useState(false)
   const [verification,setVerification]=useState<RecoveryVerification|null>(null)
   const [discovering,setDiscovering]=useState(!initialReview&&!hasRecoveryReference)
@@ -150,6 +151,23 @@ export function IdentityRecoveryWorkflow({cluster,organizationID,role,subject,in
     finally{setBusy(false)}
   }
 
+  async function retireExposedCandidate(){
+    if(!window.confirm('Retire the unbound replacement candidate for this cluster? This revokes only pending recovery evidence. It does not approve recovery, change the Lease, or alter the permanent cluster registration.'))return
+    setBusy(true);setError('');setCandidateRetirementStatus('')
+    try{
+      const response=await fetch(`/api/kordex/clusters/${encodeURIComponent(cluster.id)}/registration-recovery-candidates/retire`,{method:'POST',headers:{'content-type':'application/json','x-kordex-expected-organization':organizationID},body:JSON.stringify({reason:'Owner-directed retirement of a suspected exposed Agent recovery candidate.'}),cache:'no-store'})
+      const payload=await response.json().catch(()=>null) as {error?:string;retiredCandidates?:number;requestId?:string}|null
+      if(!response.ok){
+        const stepUpMessage=payload?.error?explainStepUp(payload.error):''
+        if(stepUpMessage)throw new Error(stepUpMessage+requestReference(response,payload))
+        throw new Error(payload?.error?`Candidate retirement rejected (${payload.error}). Check the current recovery state.`:`Candidate retirement failed (HTTP ${response.status}).`)
+      }
+      if(!payload?.retiredCandidates)throw new Error('The Hub found no unbound candidate to retire. Check the current recovery state before retrying.')
+      setCandidateRetirementStatus(`Retired ${payload.retiredCandidates} unbound candidate. The Agent will rotate it and submit fresh signed evidence; no recovery was approved and no Lease changed.`)
+    }catch(value){setError(value instanceof Error?value.message:'Could not retire the exposed recovery candidate.')}
+    finally{setBusy(false)}
+  }
+
   async function submit(path:string,body:Record<string,unknown>) {
     setBusy(true);setError('')
     try {
@@ -257,6 +275,8 @@ export function IdentityRecoveryWorkflow({cluster,organizationID,role,subject,in
         {canInitiate&&!referenceProvided&&<fieldset className="recovery-mode"><legend>How will the replacement be verified?</legend><label><input type="radio" name="recovery-mode" value="old-identity" checked={mode==='old-identity'} onChange={()=>setMode('old-identity')}/> The previous Agent can sign its recovery evidence and its key is trusted.</label><label><input type="radio" name="recovery-mode" value="independent-evidence" checked={mode==='independent-evidence'} onChange={()=>setMode('independent-evidence')}/> The previous identity is expired, unavailable, or suspected compromised.</label><p className="form-note">For expired or exposed keys, keep relay authorization disabled and use independent evidence. The local Operator still checks the live Lease and fencing.</p></fieldset>}
         {recoveryPolicy?.mode==='single_owner'&&canInitiate&&<a className="button small" href={stepUpHref} target="_blank" rel="noopener noreferrer">Sign in again with recovery verification</a>}
         {stepUpRequired&&<a className="button small" href={stepUpHref} target="_blank" rel="noopener noreferrer">Complete strong sign-in, then retry</a>}
+        {canInitiate&&cluster.agentIdentityStatus==='Expired'&&<div className="banner warning" role="group" aria-label="Retire exposed recovery candidate"><span>If the pending replacement candidate is suspected exposed, retire it before starting recovery. This revocation cannot authorize a cluster transfer.</span><button className="button" type="button" disabled={busy||policyUnavailable||!recoveryPolicy} onClick={()=>void retireExposedCandidate()}>{busy?<LoaderCircle size={14}/>:null}Retire exposed candidate</button></div>}
+        {candidateRetirementStatus&&<div className="banner success" role="status">{candidateRetirementStatus}</div>}
         {!referenceProvided&&<button className="button primary" type="button" disabled={!canInitiate||discovering||busy||policyUnavailable||!recoveryPolicy} onClick={()=>void submit(`/api/kordex/clusters/${encodeURIComponent(cluster.id)}/registration-recoveries`,{mode})}>
           {busy?<LoaderCircle size={14}/>:null}Start recovery review
         </button>}

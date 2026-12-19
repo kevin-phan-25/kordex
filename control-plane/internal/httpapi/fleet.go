@@ -82,6 +82,10 @@ type RegistrationRecoveryRepository interface {
 	ApproveRegistrationRecovery(context.Context, string, string, string, string, string, ed25519.PrivateKey) (protocol.SignedRegistrationRecoveryAuthorization, store.RegistrationRecovery, error)
 }
 
+type RegistrationRecoveryCandidateRetirementRepository interface {
+	RetireUnboundRegistrationRecoveryCandidates(context.Context, string, string, string, string, string) (int, error)
+}
+
 type RegistrationRetirementRepository interface {
 	InitiateRegistrationRetirement(context.Context, string, string, string, string, string, string, string) (store.RegistrationRetirement, error)
 	ApproveRegistrationRetirement(context.Context, string, string, string, string, string) (store.RegistrationRetirement, error)
@@ -97,6 +101,7 @@ func (s *Server) registerFleetRoutes(mux *http.ServeMux) {
 	}
 	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries", s.auth(http.HandlerFunc(s.registrationRecoveryAdmin)))
 	mux.Handle("GET /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries", s.auth(http.HandlerFunc(s.registrationRecoveryAdmin)))
+	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-candidates/retire", s.auth(http.HandlerFunc(s.registrationRecoveryAdmin)))
 	mux.Handle("PUT /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-key", s.auth(http.HandlerFunc(s.registrationRecoveryAdmin)))
 	mux.Handle("GET /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-keys", s.auth(http.HandlerFunc(s.recoveryOperatorKeyAdmin)))
 	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-key-rotations", s.auth(http.HandlerFunc(s.recoveryOperatorKeyAdmin)))

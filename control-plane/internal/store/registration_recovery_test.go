@@ -966,6 +966,33 @@ func TestStalePendingRegistrationRecoveryExpiresWithoutRewritingEvidence(t *test
 		signed, signErr := protocol.SignRegistrationRecoveryNewIdentity(evidence, replacementPrivate)
 		return signed, replacementPrivate, signErr
 	}
+	compromised, compromisedPrivate, err := newEvidence(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.RecordRegistrationRecoveryEvidence(ctx, compromised); err != nil {
+		t.Fatal(err)
+	}
+	retired, err := db.RetireUnboundRegistrationRecoveryCandidates(ctx, org.ID, cluster.ID, "oidc:initiator", store.NewID(), "Owner-directed suspected exposure")
+	if err != nil || retired != 1 {
+		t.Fatalf("authorized unbound candidate retirement failed: count=%d err=%v", retired, err)
+	}
+	var candidateConsumed bool
+	if err = db.Pool.QueryRow(ctx, `SELECT consumed_at IS NOT NULL FROM registration_recovery_evidence WHERE new_registration_id=$1`, compromised.NewClusterID).Scan(&candidateConsumed); err != nil || !candidateConsumed {
+		t.Fatalf("retired candidate evidence remains reusable: consumed=%t err=%v", candidateConsumed, err)
+	}
+	var retirementAudit int
+	if err = db.Pool.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE organization_id=$1 AND resource_id=$2 AND action='registration_recovery.candidate_retired' AND metadata->>'reason'='Owner-directed suspected exposure'`, org.ID, cluster.ID).Scan(&retirementAudit); err != nil || retirementAudit != 1 {
+		t.Fatalf("candidate retirement audit missing: count=%d err=%v", retirementAudit, err)
+	}
+	compromised.ObservedAt = now
+	compromised, err = protocol.SignRegistrationRecoveryNewIdentity(compromised, compromisedPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.RecordRegistrationRecoveryEvidence(ctx, compromised); !errors.Is(err, store.ErrRecoveryCandidateConsumed) {
+		t.Fatalf("retired candidate could be replayed: %v", err)
+	}
 	stale, stalePrivate, err := newEvidence(now)
 	if err != nil {
 		t.Fatal(err)
@@ -1019,6 +1046,9 @@ func TestStalePendingRegistrationRecoveryExpiresWithoutRewritingEvidence(t *test
 	second, err := db.InitiateRegistrationRecovery(ctx, org.ID, cluster.ID, "oidc:initiator", protocol.RecoveryModeIndependent, store.NewID())
 	if err != nil || second.ID == first.ID || second.State != "PendingApproval" {
 		t.Fatalf("fresh candidate did not create an independent review: first=%+v second=%+v err=%v", first, second, err)
+	}
+	if _, err = db.RetireUnboundRegistrationRecoveryCandidates(ctx, org.ID, cluster.ID, "oidc:initiator", store.NewID(), "retire during review"); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("candidate retirement bypassed an active approval decision: %v", err)
 	}
 	hubPublic, hubPrivate, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {

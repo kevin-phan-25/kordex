@@ -34,11 +34,12 @@ type registrationRecoveryIdentityRepository struct {
 	Repository
 	FleetRepository
 	RegistrationRecoveryRepository
-	roles          map[string]string
-	gotSubject     string
-	gotActor       string
-	activeRecovery store.RegistrationRecoveryReview
-	hasActive      bool
+	roles           map[string]string
+	gotSubject      string
+	gotActor        string
+	activeRecovery  store.RegistrationRecoveryReview
+	hasActive       bool
+	retirementCalls int
 }
 
 func (r *registrationRecoveryIdentityRepository) Membership(_ context.Context, _, subject string) (string, error) {
@@ -61,6 +62,33 @@ func (r *registrationRecoveryIdentityRepository) RegisterRegistrationRecoveryOpe
 
 func (r *registrationRecoveryIdentityRepository) GetActiveRegistrationRecovery(context.Context, string, string) (store.RegistrationRecoveryReview, bool, error) {
 	return r.activeRecovery, r.hasActive, nil
+}
+
+func (r *registrationRecoveryIdentityRepository) RetireUnboundRegistrationRecoveryCandidates(context.Context, string, string, string, string, string) (int, error) {
+	r.retirementCalls++
+	return 1, nil
+}
+
+func TestRegistrationRecoveryCandidateRetirementRequiresStrongStepUpBeforeMutation(t *testing.T) {
+	const subject = "verified-operator"
+	const organization = "55555555-5555-4555-8555-555555555555"
+	const cluster = "a9fa8677-6480-4581-8cde-949b6577eb5c"
+	repo := &registrationRecoveryIdentityRepository{roles: map[string]string{subject: "operator"}}
+	handler := NewWithOptions(repo, "", "Kordex", slog.New(slog.NewTextHandler(io.Discard, nil)), Options{
+		Verifier:            registrationRecoveryIdentityVerifier{"operator-token": subject},
+		RecoveryRequiredACR: "urn:kordex:recovery:mfa",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/organizations/"+organization+"/clusters/"+cluster+"/registration-recovery-candidates/retire", strings.NewReader(`{"reason":"suspected exposure"}`))
+	req.Header.Set("Authorization", "Bearer operator-token")
+	req.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, req)
+	if response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), "recovery_acr_missing") {
+		t.Fatalf("candidate retirement without strong step-up returned status=%d body=%s", response.Code, response.Body.String())
+	}
+	if repo.retirementCalls != 0 {
+		t.Fatalf("candidate retirement mutated state before strong step-up: calls=%d", repo.retirementCalls)
+	}
 }
 
 func TestRegistrationRecoveryCollectionResumesExistingRequestForViewer(t *testing.T) {

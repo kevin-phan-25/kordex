@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -386,6 +387,93 @@ func (s *Store) CancelRegistrationRecovery(ctx context.Context, org, cluster, re
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// RetireUnboundRegistrationRecoveryCandidates revokes only replacement
+// candidates that have not been attached to any recovery decision or active
+// identity. It cannot authorize a transfer, alter a Lease, or retire the
+// permanent cluster registration.
+func (s *Store) RetireUnboundRegistrationRecoveryCandidates(ctx context.Context, org, cluster, actor, request, reason string) (int, error) {
+	reason = strings.TrimSpace(reason)
+	if reason == "" || len(reason) > 512 || actor == "" || request == "" {
+		return 0, ErrUnauthorized
+	}
+	if err := s.expireStalePendingRegistrationRecoveries(ctx, org, cluster, s.now()); err != nil {
+		return 0, err
+	}
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+	var actualOrg string
+	var retiredAt, abandonedAt *time.Time
+	if err = tx.QueryRow(ctx, `SELECT organization_id,registration_retired_at,registration_abandoned_at FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&actualOrg, &retiredAt, &abandonedAt); errors.Is(err, pgx.ErrNoRows) || err == nil && actualOrg != org {
+		return 0, ErrNotFound
+	}
+	if err != nil {
+		return 0, err
+	}
+	if retiredAt != nil || abandonedAt != nil {
+		return 0, ErrConflict
+	}
+	var activeDecision bool
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM registration_recoveries WHERE organization_id=$1 AND cluster_id=$2 AND state IN ('PendingApproval','Authorized'))`, org, cluster).Scan(&activeDecision); err != nil {
+		return 0, err
+	}
+	if activeDecision {
+		return 0, ErrConflict
+	}
+	rows, err := tx.Query(ctx, `SELECT e.id::text,e.new_registration_id::text
+FROM registration_recovery_evidence e
+WHERE e.organization_id=$1 AND e.cluster_id=$2 AND e.consumed_at IS NULL AND e.superseded_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM registration_recoveries r WHERE r.evidence_id=e.id)
+  AND NOT EXISTS (SELECT 1 FROM agent_identities a WHERE a.registration_id=e.new_registration_id)
+ORDER BY e.received_at
+FOR UPDATE OF e`, org, cluster)
+	if err != nil {
+		return 0, err
+	}
+	type candidate struct{ evidenceID, registrationID string }
+	var candidates []candidate
+	for rows.Next() {
+		var item candidate
+		if err = rows.Scan(&item.evidenceID, &item.registrationID); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		candidates = append(candidates, item)
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+	if len(candidates) == 0 {
+		return 0, ErrNotFound
+	}
+	registrationIDs := make([]string, 0, len(candidates))
+	evidenceIDs := make([]string, 0, len(candidates))
+	for _, item := range candidates {
+		if _, err = tx.Exec(ctx, `UPDATE registration_recovery_evidence SET consumed_at=$2
+WHERE organization_id=$3 AND cluster_id=$4 AND new_registration_id=$1 AND consumed_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM registration_recoveries r WHERE r.evidence_id=registration_recovery_evidence.id)`, item.registrationID, s.now(), org, cluster); err != nil {
+			return 0, err
+		}
+		registrationIDs = append(registrationIDs, item.registrationID)
+		evidenceIDs = append(evidenceIDs, item.evidenceID)
+	}
+	metadata, err := json.Marshal(map[string]any{"reason": reason, "candidateRegistrationIds": registrationIDs, "evidenceIds": evidenceIDs})
+	if err != nil {
+		return 0, err
+	}
+	if err = audit(ctx, tx, org, actor, "registration_recovery.candidate_retired", cluster, request, metadata); err != nil {
+		return 0, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return len(registrationIDs), nil
 }
 
 // expireStalePendingRegistrationRecoveries invalidates only unapproved
