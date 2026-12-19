@@ -894,6 +894,154 @@ $role$`); err != nil {
 	return db, nil
 }
 
+func TestStalePendingRegistrationRecoveryExpiresWithoutRewritingEvidence(t *testing.T) {
+	dsn := os.Getenv("KORDEX_TEST_DATABASE_URL")
+	if dsn == "" {
+		if os.Getenv("CI") == "true" {
+			t.Fatal("disposable database required in CI")
+		}
+		t.Skip("set KORDEX_TEST_DATABASE_URL to a disposable PostgreSQL database")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	db, err := openIsolatedRecoveryDatabase(t, ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	db.Clock = func() time.Time { return now }
+	request := store.NewID()
+	org, err := db.CreateOrganization(ctx, "expiry-"+store.NewID(), "test", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	site, err := db.CreateSite(ctx, org.ID, "site", "region", "test", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fleet, err := db.CreateFleet(ctx, org.ID, "fleet", "test", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cluster, err := db.CreateCluster(ctx, store.Cluster{OrganizationID: org.ID, FleetID: fleet.ID, SiteID: site.ID, Name: "expiry-test", Provider: "self-managed"}, "test", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.SetMembership(ctx, org.ID, "oidc:initiator", "administrator", "test", request); err != nil {
+		t.Fatal(err)
+	}
+	recoveryOperatorPublic, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.RegisterRegistrationRecoveryOperatorKey(ctx, org.ID, cluster.ID, "oidc:initiator", "oidc:initiator", request, recoveryOperatorPublic); err != nil {
+		t.Fatal(err)
+	}
+	oldPublic, oldPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := db.IssueEnrollment(ctx, org.ID, cluster.ID, "test", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enrollment := protocol.Enrollment{ClusterID: cluster.ID, ClusterUID: "expiry-test-uid", Token: token.Token, PublicKey: protocol.EncodeKey(oldPublic)}
+	enrollment.Proof = protocol.Proof(oldPrivate, protocol.EnrollmentMessage(enrollment))
+	if _, err = db.EnrollAgent(ctx, enrollment, request); err != nil {
+		t.Fatal(err)
+	}
+	operationDigest, err := protocol.RegistrationRecoveryOperationDigest(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newEvidence := func(observed time.Time) (protocol.RegistrationRecoveryEvidence, ed25519.PrivateKey, error) {
+		_, replacementPrivate, keyErr := ed25519.GenerateKey(rand.Reader)
+		if keyErr != nil {
+			return protocol.RegistrationRecoveryEvidence{}, nil, keyErr
+		}
+		evidence := protocol.RegistrationRecoveryEvidence{OldClusterID: cluster.ID, NewClusterID: store.NewID(), ManagedClusterID: cluster.ID, ClusterUID: "expiry-test-uid", LeaseResourceVersion: "lease-rv-1", FencingGeneration: 0, OperationDigest: operationDigest, ObservedAt: observed}
+		signed, signErr := protocol.SignRegistrationRecoveryNewIdentity(evidence, replacementPrivate)
+		return signed, replacementPrivate, signErr
+	}
+	stale, stalePrivate, err := newEvidence(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.RecordRegistrationRecoveryEvidence(ctx, stale); err != nil {
+		t.Fatal(err)
+	}
+	first, err := db.InitiateRegistrationRecovery(ctx, org.ID, cluster.ID, "oidc:initiator", protocol.RecoveryModeIndependent, store.NewID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var evidenceID, evidenceBefore string
+	if err = db.Pool.QueryRow(ctx, `SELECT e.id::text,e.evidence::text FROM registration_recoveries r JOIN registration_recovery_evidence e ON e.id=r.evidence_id WHERE r.id=$1`, first.ID).Scan(&evidenceID, &evidenceBefore); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(6 * time.Minute)
+	staleReview, err := db.GetRegistrationRecovery(ctx, org.ID, cluster.ID, first.ID)
+	if err != nil || staleReview.Recovery.State != "Expired" {
+		t.Fatalf("direct recovery review did not expire stale pending request: review=%+v err=%v", staleReview, err)
+	}
+	var evidenceAfter string
+	var consumed bool
+	if err = db.Pool.QueryRow(ctx, `SELECT e.evidence::text,e.consumed_at IS NOT NULL FROM registration_recovery_evidence e WHERE e.id=$1`, evidenceID).Scan(&evidenceAfter, &consumed); err != nil || evidenceAfter != evidenceBefore || !consumed {
+		t.Fatalf("expiry rewrote evidence or left it reusable: unchanged=%t consumed=%t err=%v", evidenceAfter == evidenceBefore, consumed, err)
+	}
+	var expiryAudit int
+	if err = db.Pool.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE organization_id=$1 AND resource_id=$2 AND action='registration_recovery.expired' AND metadata->>'recoveryId'=$3 AND metadata->>'reason'='PendingEvidenceExpired'`, org.ID, cluster.ID, first.ID).Scan(&expiryAudit); err != nil || expiryAudit != 1 {
+		t.Fatalf("stale request expiry audit missing or duplicated: count=%d err=%v", expiryAudit, err)
+	}
+	if _, found, getErr := db.GetActiveRegistrationRecovery(ctx, org.ID, cluster.ID); getErr != nil || found {
+		t.Fatalf("expired request still blocks active recovery lookup: found=%t err=%v", found, getErr)
+	}
+	if _, initiateErr := db.InitiateRegistrationRecovery(ctx, org.ID, cluster.ID, "oidc:initiator", protocol.RecoveryModeIndependent, store.NewID()); !errors.Is(initiateErr, store.ErrRecoveryEvidenceUnavailable) {
+		t.Fatalf("new request bypassed requirement for fresh evidence: %v", initiateErr)
+	}
+	stale.ObservedAt = now
+	stale, err = protocol.SignRegistrationRecoveryNewIdentity(stale, stalePrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.RecordRegistrationRecoveryEvidence(ctx, stale); !errors.Is(err, store.ErrRecoveryCandidateConsumed) {
+		t.Fatalf("expired replacement candidate was replayed instead of retired: %v", err)
+	}
+	fresh, _, err := newEvidence(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.RecordRegistrationRecoveryEvidence(ctx, fresh); err != nil {
+		t.Fatalf("fresh replacement candidate rejected after expiry: %v", err)
+	}
+	second, err := db.InitiateRegistrationRecovery(ctx, org.ID, cluster.ID, "oidc:initiator", protocol.RecoveryModeIndependent, store.NewID())
+	if err != nil || second.ID == first.ID || second.State != "PendingApproval" {
+		t.Fatalf("fresh candidate did not create an independent review: first=%+v second=%+v err=%v", first, second, err)
+	}
+	hubPublic, hubPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed, authorized, err := db.ApproveRegistrationRecovery(ctx, org.ID, cluster.ID, second.ID, "oidc:independent-approver", store.NewID(), hubPrivate)
+	if err != nil || authorized.State != "Authorized" {
+		t.Fatalf("fresh candidate approval failed: result=%+v err=%v", authorized, err)
+	}
+	now = now.Add(3 * time.Minute)
+	active, found, err := db.GetActiveRegistrationRecovery(ctx, org.ID, cluster.ID)
+	if err != nil || !found || active.Recovery.ID != second.ID || active.Recovery.State != "Authorized" {
+		t.Fatalf("expired authorization was discarded before local reconciliation: active=%+v found=%t err=%v", active, found, err)
+	}
+	if _, verifyErr := protocol.VerifyRegistrationRecovery(signed, map[string]ed25519.PublicKey{protocol.KeyID(hubPublic): hubPublic}, now); verifyErr == nil {
+		t.Fatal("expired signed authorization remained valid for local Lease transfer")
+	}
+	var fencing int64
+	if err = db.Pool.QueryRow(ctx, `SELECT fencing_generation FROM clusters WHERE id=$1`, cluster.ID).Scan(&fencing); err != nil || fencing != 0 {
+		t.Fatalf("expiry or approval changed Lease fencing without local completion: generation=%d err=%v", fencing, err)
+	}
+}
+
 func TestPermanentIdentityMigrationPreservesRC10ClusterAndRecoveryEvidence(t *testing.T) {
 	dsn := os.Getenv("KORDEX_TEST_DATABASE_URL")
 	if dsn == "" {

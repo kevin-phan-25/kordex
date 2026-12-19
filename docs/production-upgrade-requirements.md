@@ -1,5 +1,31 @@
 # Production upgrade requirements and delivery plan
 
+Pending registration-recovery evidence expiration — 2026-12-19 (source
+implemented and focused verified; not yet deployed; partial UPG-04/UPG-05/
+UPG-09/UPG-14/UPG-18): stale unapproved recovery requests now transition
+server-side from `PendingApproval` to `Expired` when status is read, recovery
+is initiated or approved, or fresh Agent evidence arrives. The transaction
+consumes the bound candidate and appends an audit event while preserving the
+immutable signed evidence payload; it never carries an approval to a replacement
+candidate. The Agent's existing consumed-candidate path mints and persists a
+new candidate. Expired `Authorized` requests are deliberately retained for
+local Operator reconciliation because the Hub cannot infer whether a Lease
+transfer already occurred; the expired signed authorization is rejected by
+protocol verification and expiry does not advance fencing. The Dashboard
+reconciles active recovery status every ten seconds and clears an expired
+pending review so fresh evidence can be reviewed. Disposable PostgreSQL
+integration verified stale expiry, immutable evidence, consumption, audit,
+candidate replay rejection, fresh-candidate review, and expired-authorization
+fencing behavior. Existing recovery integration additionally passed concurrent
+evidence/initiation/approval, lost-approval-response retry, and Operator
+receipt checks. Agent runner tests passed proactive renewal, bounded outage
+retry across restart, and consumed-candidate replacement. Dashboard tests
+passed 145/145 and TypeScript checking passed. This is source verification
+only: the live Mylab and Alma Agents remain unrecovered, no cluster Lease or
+identity was changed, and this fix has not been deployed. The incident logs
+still do not establish whether those Agents attempted renewal before their
+identities expired; UPG-04/05/09/14/18 remain partial.
+
 Fleet freshness display correction — 2026-12-19 (partial UPG-04/UPG-14):
 the Overview previously labeled the summary-query timestamp (`now()`) as the
 last Agent observation, making an all-stale fleet display “0 sec ago”. The

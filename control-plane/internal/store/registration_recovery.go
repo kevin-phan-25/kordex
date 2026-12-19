@@ -48,6 +48,19 @@ func (s *Store) RecordRegistrationRecoveryEvidence(ctx context.Context, evidence
 	if err != nil {
 		return ErrUnauthorized
 	}
+	// Expire a stale, unapproved decision before checking whether this candidate
+	// has already been consumed. This commits the expiry independently so the
+	// Agent can observe the consumed-candidate response and rotate its identity.
+	var cluster, org string
+	if err = s.Pool.QueryRow(ctx, `SELECT a.cluster_id,c.organization_id FROM agent_identities a JOIN clusters c ON c.id=a.cluster_id
+WHERE a.registration_id=$1 AND c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL`, evidence.OldClusterID).Scan(&cluster, &org); errors.Is(err, pgx.ErrNoRows) {
+		return ErrUnauthorized
+	} else if err != nil {
+		return err
+	}
+	if err = s.expireStalePendingRegistrationRecoveries(ctx, org, cluster, now); err != nil {
+		return err
+	}
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -55,14 +68,12 @@ func (s *Store) RecordRegistrationRecoveryEvidence(ctx context.Context, evidence
 	defer tx.Rollback(ctx)
 	// Resolve the permanent cluster, then acquire locks in the shared order:
 	// cluster -> registration -> evidence -> recovery.
-	var cluster string
 	if err = tx.QueryRow(ctx, `SELECT a.cluster_id FROM agent_identities a JOIN clusters c ON c.id=a.cluster_id
 WHERE a.registration_id=$1 AND c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL`, evidence.OldClusterID).Scan(&cluster); errors.Is(err, pgx.ErrNoRows) {
 		return ErrUnauthorized
 	} else if err != nil {
 		return err
 	}
-	var org string
 	var clusterUID sql.NullString
 	var retiredAt, abandonedAt *time.Time
 	var oldPublic []byte
@@ -181,6 +192,9 @@ func (s *Store) InitiateRegistrationRecovery(ctx context.Context, org, cluster, 
 	if mode != protocol.RecoveryModeOldIdentity && mode != protocol.RecoveryModeIndependent {
 		return result, ErrConflict
 	}
+	if err := s.expireStalePendingRegistrationRecoveries(ctx, org, cluster, s.now()); err != nil {
+		return result, err
+	}
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return result, err
@@ -199,9 +213,10 @@ func (s *Store) InitiateRegistrationRecovery(ctx context.Context, org, cluster, 
 	if retiredAt != nil || abandonedAt != nil {
 		return result, ErrConflict
 	}
-	// A retry must find the active request before trying to consume evidence
-	// again. The cluster row lock serializes this lookup with initiation and
-	// cancellation, while the partial unique index remains the final race guard.
+	// A retry resumes a current request only after expired pending decisions have
+	// been transitioned and audited. The cluster row lock serializes this lookup
+	// with initiation and cancellation, while the partial unique index remains
+	// the final race guard.
 	err = tx.QueryRow(ctx, `SELECT r.id::text,r.cluster_id::text,r.state,r.mode,r.initiated_by,
 coalesce(r.approved_by,''),r.created_at
 FROM registration_recoveries r JOIN registration_recovery_evidence e ON e.id=r.evidence_id
@@ -216,9 +231,6 @@ ORDER BY r.created_at DESC LIMIT 1 FOR UPDATE OF r`, org, cluster).Scan(
 		return RegistrationRecovery{}, err
 	}
 	result = RegistrationRecovery{}
-	if err = expireAuthorizedRecoveries(ctx, tx, org, cluster, s.now()); err != nil {
-		return result, err
-	}
 	var evidenceID string
 	var evidenceJSON []byte
 	var oldKeyID, oldSignature sql.NullString
@@ -376,21 +388,38 @@ func (s *Store) CancelRegistrationRecovery(ctx context.Context, org, cluster, re
 	return tx.Commit(ctx)
 }
 
-func expireAuthorizedRecoveries(ctx context.Context, tx pgx.Tx, org, cluster string, now time.Time) error {
-	rows, err := tx.Query(ctx, `SELECT r.id::text,r.state,e.observed_at FROM registration_recoveries r
+// expireStalePendingRegistrationRecoveries invalidates only unapproved
+// requests whose immutable signed evidence is outside the approval window.
+// Authorized requests are deliberately preserved: an expired authorization
+// cannot prove that the cluster-local Lease CAS did not already happen.
+func (s *Store) expireStalePendingRegistrationRecoveries(ctx context.Context, org, cluster string, now time.Time) error {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var actualOrg string
+	if err = tx.QueryRow(ctx, `SELECT organization_id FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&actualOrg); errors.Is(err, pgx.ErrNoRows) || err == nil && actualOrg != org {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	rows, err := tx.Query(ctx, `SELECT r.id::text,e.id::text,e.observed_at FROM registration_recoveries r
 JOIN registration_recovery_evidence e ON e.id=r.evidence_id
-WHERE r.cluster_id=$1 AND r.state IN ('PendingApproval','Authorized') FOR UPDATE OF r`, cluster)
+WHERE r.organization_id=$1 AND r.cluster_id=$2 AND r.state='PendingApproval'
+FOR UPDATE OF r,e`, org, cluster)
 	if err != nil {
 		return err
 	}
 	type candidate struct {
-		id, state  string
-		observedAt time.Time
+		id, evidenceID string
+		observedAt     time.Time
 	}
 	var candidates []candidate
 	for rows.Next() {
 		var item candidate
-		if err = rows.Scan(&item.id, &item.state, &item.observedAt); err != nil {
+		if err = rows.Scan(&item.id, &item.evidenceID, &item.observedAt); err != nil {
 			rows.Close()
 			return err
 		}
@@ -402,34 +431,29 @@ WHERE r.cluster_id=$1 AND r.state IN ('PendingApproval','Authorized') FOR UPDATE
 	}
 	rows.Close()
 	for _, item := range candidates {
-		if item.state == "Authorized" {
-			// Expiry does not prove that a local Lease CAS did not happen. Keep the
-			// request available for authenticated completion/reconciliation.
-			return ErrConflict
+		if now.Sub(item.observedAt) <= 5*time.Minute && !item.observedAt.After(now.Add(protocol.ClockSkew)) {
+			continue
 		}
-		expired := now.Sub(item.observedAt) > 5*time.Minute
-		if !expired {
-			return ErrConflict
-		}
-		if _, err = tx.Exec(ctx, `UPDATE registration_recoveries SET state='Expired' WHERE id=$1 AND state IN ('PendingApproval','Authorized')`, item.id); err != nil {
+		if _, err = tx.Exec(ctx, `UPDATE registration_recoveries SET state='Expired' WHERE id=$1 AND state='PendingApproval'`, item.id); err != nil {
 			return err
 		}
-		if item.state == "PendingApproval" {
-			if _, err = tx.Exec(ctx, `UPDATE registration_recovery_evidence SET consumed_at=now() WHERE id=(SELECT evidence_id FROM registration_recoveries WHERE id=$1) AND consumed_at IS NULL`, item.id); err != nil {
-				return err
-			}
+		if _, err = tx.Exec(ctx, `UPDATE registration_recovery_evidence SET consumed_at=$2 WHERE id=$1 AND consumed_at IS NULL`, item.evidenceID, now); err != nil {
+			return err
 		}
-		metadata, _ := json.Marshal(map[string]string{"recoveryId": item.id, "reason": "RecoveryEvidenceOrAuthorizationExpired"})
+		metadata, _ := json.Marshal(map[string]string{"recoveryId": item.id, "evidenceId": item.evidenceID, "reason": "PendingEvidenceExpired"})
 		if err = audit(ctx, tx, org, "control-plane", "registration_recovery.expired", cluster, NewID(), metadata); err != nil {
 			return err
 		}
 	}
-	return nil
+	return tx.Commit(ctx)
 }
 
 func (s *Store) GetRegistrationRecovery(ctx context.Context, org, cluster, recoveryID string) (RegistrationRecoveryReview, error) {
 	var review RegistrationRecoveryReview
 	var encoded []byte
+	if err := s.expireStalePendingRegistrationRecoveries(ctx, org, cluster, s.now()); err != nil {
+		return review, err
+	}
 	err := s.Pool.QueryRow(ctx, `SELECT r.id::text,r.cluster_id::text,r.state,r.mode,r.initiated_by,coalesce(r.approved_by,''),r.created_at,e.evidence
 FROM registration_recoveries r JOIN registration_recovery_evidence e ON e.id=r.evidence_id
 WHERE r.organization_id=$1 AND r.cluster_id=$2 AND r.id=$3`, org, cluster, recoveryID).Scan(
@@ -453,6 +477,9 @@ WHERE r.organization_id=$1 AND r.cluster_id=$2 AND r.id=$3`, org, cluster, recov
 func (s *Store) GetActiveRegistrationRecovery(ctx context.Context, org, cluster string) (RegistrationRecoveryReview, bool, error) {
 	var review RegistrationRecoveryReview
 	var encoded []byte
+	if err := s.expireStalePendingRegistrationRecoveries(ctx, org, cluster, s.now()); err != nil {
+		return review, false, err
+	}
 	err := s.Pool.QueryRow(ctx, `SELECT r.id::text,r.cluster_id::text,r.state,r.mode,r.initiated_by,
 coalesce(r.approved_by,''),r.created_at,e.evidence
 FROM registration_recoveries r JOIN registration_recovery_evidence e ON e.id=r.evidence_id
@@ -480,6 +507,9 @@ func (s *Store) ApproveRegistrationRecovery(ctx context.Context, org, cluster, r
 	var result RegistrationRecovery
 	if len(signingKey) != ed25519.PrivateKeySize {
 		return signed, result, ErrUnauthorized
+	}
+	if err := s.expireStalePendingRegistrationRecoveries(ctx, org, cluster, s.now()); err != nil {
+		return signed, result, err
 	}
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
