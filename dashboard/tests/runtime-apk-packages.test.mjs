@@ -27,7 +27,7 @@ test("fetches only the selected architecture and verifies bytes before writing",
   const testLock = {
     schemaVersion: 1,
     repository: lock.repository,
-    architectures: { x64: [{ name: "busybox", version: "1.38.0-r10", sha256: digest }] },
+    architectures: { x64: [{ name: "busybox", version: "1.38.0-r13", sha256: digest }] },
   };
   const directory = await mkdtemp(path.join(os.tmpdir(), "kordex-apk-test-"));
   try {
@@ -36,9 +36,9 @@ test("fetches only the selected architecture and verifies bytes before writing",
       requestedUrl = url;
       return new Response(bytes);
     });
-    assert.equal(requestedUrl, `${lock.repository}/x86_64/busybox-1.38.0-r10.apk`);
-    assert.deepEqual(await readFile(path.join(directory, "busybox-1.38.0-r10.apk")), bytes);
-    assert.equal(await readFile(path.join(directory, "installed-package-lock.tsv"), "utf8"), "busybox 1.38.0-r10\n");
+    assert.equal(requestedUrl, `${lock.repository}/x86_64/busybox-1.38.0-r13.apk`);
+    assert.deepEqual(await readFile(path.join(directory, "busybox-1.38.0-r13.apk")), bytes);
+    assert.equal(await readFile(path.join(directory, "installed-package-lock.tsv"), "utf8"), "busybox 1.38.0-r13\n");
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

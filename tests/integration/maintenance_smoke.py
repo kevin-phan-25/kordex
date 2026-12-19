@@ -121,7 +121,11 @@ def wait_for(check, timeout=180):
             result = check()
             if result:
                 return result
-        except (urllib.error.URLError, ConnectionError):
+        # urllib can surface a socket read timeout directly as TimeoutError,
+        # rather than wrapping it in URLError. During transient apiserver or
+        # port-forward stalls, keep polling the durable maintenance state
+        # until the existing overall deadline instead of aborting the drill.
+        except (urllib.error.URLError, ConnectionError, TimeoutError):
             pass
         time.sleep(0.3)
     raise RuntimeError('timed out waiting for maintenance checkpoint')

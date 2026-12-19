@@ -4,6 +4,29 @@
   "cosign": "v3.1.4",
   "cosignBootstrap": "v3.0.6",
   "cosignBootstrapSha256": "c956e5dfcac53d52bcf058360d579472f0c1d2d9b69f55209e256fe7783f4c74",
+  "quickstartVerifier": {
+    "cosignReleaseKeySha256": "f4cea466e5e887a45da5031757fa1d32655d83420639dc1758749b744179f126",
+    "kubectl": {
+      "linux-amd64": {
+        "version": "v1.36.4",
+        "sha256": "8b8f088da2dab964f853b38464033b1be15ede2839eca751482357c45abdd05a"
+      },
+      "linux-arm64": {
+        "version": "v1.36.4",
+        "sha256": "0ecf44450ee6063bf19dd166a103ee6df4a9034455c2abce626e6eea657d73fb"
+      }
+    },
+    "cosign": {
+      "linux-amd64": {
+        "version": "v3.1.4",
+        "sha256": "424e2c97d0b45fd7a6b608a87f090f35633f4c23ece5f092d48bba11aaf4bbfa"
+      },
+      "linux-arm64": {
+        "version": "v3.1.4",
+        "sha256": "ade83b7aac62e131cacfe96d958948b2150cc9efec46a570a2649b8e27dedad2"
+      }
+    }
+  },
   "go": "go1.26.12",
   "goArchiveSha256": "625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f",
   "helm": "v3.19.0",
