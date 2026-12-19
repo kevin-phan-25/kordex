@@ -85,6 +85,64 @@ func TestRegistrationRecoveryTransferReceiptRequiresOperatorKeyAndBindsLeaseCAS(
 	}
 }
 
+func TestSingleOwnerRecoveryRequiresExplicitPolicyAndIndependentEvidence(t *testing.T) {
+	now := time.Now().UTC()
+	digest, err := RegistrationRecoveryOperationDigest(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence, _, _ := signReplacementEvidence(t, RegistrationRecoveryEvidence{
+		OldClusterID: "11111111-1111-4111-8111-111111111111", NewClusterID: "22222222-2222-4222-8222-222222222222",
+		ManagedClusterID: "44444444-4444-4444-8444-444444444444", ClusterUID: "cluster-uid", LeaseResourceVersion: "7",
+		OperationDigest: digest, ObservedAt: now, Operations: []RegistrationRecoveryOperation{},
+	})
+	authorization := validRecoveryAuthorization(now)
+	authorization.OldClusterID = evidence.OldClusterID
+	authorization.NewClusterID = evidence.NewClusterID
+	authorization.ManagedClusterID = evidence.ManagedClusterID
+	authorization.NewIdentityKeyID = evidence.NewIdentityKeyID
+	authorization.ClusterUID = evidence.ClusterUID
+	authorization.ExpectedLeaseVersion = evidence.LeaseResourceVersion
+	authorization.ExpectedFencingGeneration = evidence.FencingGeneration
+	authorization.NewFencingGeneration = evidence.FencingGeneration + 1
+	authorization.OperationDigest = evidence.OperationDigest
+	authorization.Initiator = "oidc:owner"
+	authorization.Approver = "oidc:owner"
+	authorization.ApprovalPolicy = "single_owner"
+	if err := ValidateRegistrationRecoveryDecision(evidence, authorization, now); err != nil {
+		t.Fatalf("explicit single-owner decision with independent evidence rejected: %v", err)
+	}
+	managementPublic, managementPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signedAuthorization, err := SignRegistrationRecovery(authorization, managementPrivate)
+	if err != nil {
+		t.Fatalf("single-owner authorization could not be signed: %v", err)
+	}
+	if _, err = VerifyRegistrationRecovery(signedAuthorization, map[string]ed25519.PublicKey{KeyID(managementPublic): managementPublic}, now); err != nil {
+		t.Fatalf("single-owner authorization signature failed verification: %v", err)
+	}
+	for name, mutate := range map[string]func(*RegistrationRecoveryEvidence, *RegistrationRecoveryAuthorization){
+		"policy omitted": func(_ *RegistrationRecoveryEvidence, a *RegistrationRecoveryAuthorization) { a.ApprovalPolicy = "" },
+		"old identity mode": func(_ *RegistrationRecoveryEvidence, a *RegistrationRecoveryAuthorization) {
+			a.Mode = RecoveryModeOldIdentity
+		},
+		"old identity evidence": func(e *RegistrationRecoveryEvidence, _ *RegistrationRecoveryAuthorization) {
+			e.OldIdentityKeyID = strings.Repeat("b", 64)
+			e.OldIdentitySignature = "signature"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, a := evidence, authorization
+			mutate(&e, &a)
+			if err := ValidateRegistrationRecoveryDecision(e, a, now); err == nil {
+				t.Fatal("single-owner recovery accepted without explicit independent-evidence policy")
+			}
+		})
+	}
+}
+
 func signReplacementEvidence(t *testing.T, evidence RegistrationRecoveryEvidence) (RegistrationRecoveryEvidence, ed25519.PublicKey, ed25519.PrivateKey) {
 	t.Helper()
 	public, private, err := ed25519.GenerateKey(rand.Reader)

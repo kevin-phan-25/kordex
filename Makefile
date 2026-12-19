@@ -26,6 +26,7 @@ test:
 	python3 -m unittest scripts.test_validate_image_sbom scripts.test_create_image_sbom_manifest -v
 	python3 -m unittest scripts.test_container_base_lock -v
 	python3 -m unittest scripts.test_local_oidc scripts.test_local_oidc_test_principal -v
+	python3 -m unittest scripts.test_local_oidc_up -v
 	python3 -m unittest scripts.test_prepare_offline_supporting_image -v
 	python3 -m unittest scripts.test_release_image_workflow -v
 	python3 -m unittest scripts.test_kyverno_image_policy -v

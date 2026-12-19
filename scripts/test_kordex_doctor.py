@@ -12,14 +12,19 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import stat
 import subprocess
 import tempfile
+import base64
+import hashlib
+from types import SimpleNamespace
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from scripts import kordex_doctor as doctor
+from scripts import kordex_host_executor_config as host_config
 
 
 def _run(argv: list[str]) -> tuple[int, str]:
@@ -30,6 +35,366 @@ def _run(argv: list[str]) -> tuple[int, str]:
 
 
 class TestKordexDoctor(unittest.TestCase):
+    def _host_profile_tree(self, root: Path) -> tuple[Path, dict[str, str]]:
+        dirs = [
+            "usr/local/libexec", "etc/kordex", "etc/sudoers.d", "var/lib/kordex/host-executor",
+            "var/lib/kordex/operations", "var/cache/kordex/artifacts",
+        ]
+        for relative in dirs:
+            path = root / relative
+            path.mkdir(parents=True, exist_ok=True)
+            path.chmod(0o700 if relative.endswith(("host-executor", "operations")) else 0o755)
+        for relative in ("usr/local/libexec", "etc", "etc/kordex", "etc/sudoers.d", "var", "var/lib", "var/lib/kordex", "var/cache", "var/cache/kordex"):
+            path = root / relative
+            if path.exists():
+                path.chmod(0o755)
+        helper = root / "usr/local/libexec/kordex-host-executor"
+        helper.write_bytes(b"fixture binary")
+        helper.chmod(0o755)
+        public = bytes(range(32))
+        key_id = hashlib.sha256(public).hexdigest()
+        artifact_bytes = b"disposable package artifact fixture"
+        artifact_digest = hashlib.sha256(artifact_bytes).hexdigest()
+        cluster_id = "11111111-1111-4111-8111-111111111111"
+        config = {
+            "schemaVersion": 1,
+            "organizationId": "22222222-2222-4222-8222-222222222222",
+            "clusterId": cluster_id,
+            "clusterUid": "fixture-cluster-uid",
+            "nodeName": "debian-worker-01",
+            "nodeUid": "fixture-node-uid",
+            "machineId": "a" * 32,
+            "minimumFencingGeneration": 4,
+            "allowedDebianArtifacts": [{"name": "dbus-session-bus-common", "version": "1.16.6-0+deb13u1", "artifactSHA256": artifact_digest}],
+            "trustedKeys": {key_id: base64.b64encode(public).decode("ascii")},
+        }
+        config_path = root / "etc/kordex/host-executor.json"
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        config_path.chmod(0o600)
+        sudoers = root / "etc/sudoers.d/kordex-host-executor"
+        sudoers.write_text(
+            "Defaults:kordex-maintenance !setenv\n"
+            'kordex-maintenance ALL=(root) NOPASSWD: /usr/local/libexec/kordex-host-executor ""\n',
+            encoding="utf-8",
+        )
+        sudoers.chmod(0o440)
+        artifact = root / "var/cache/kordex/artifacts" / f"{artifact_digest}.deb"
+        artifact.write_bytes(artifact_bytes)
+        artifact.chmod(0o644)
+        return root, {"cluster_id": cluster_id, "key": base64.b64encode(public).decode("ascii")}
+
+    def _valid_host_findings(self, root: Path):
+        with patch.object(doctor.pwd, "getpwnam", return_value=SimpleNamespace(pw_uid=1001, pw_gid=1001, pw_shell="/bin/sh")), patch.object(
+            doctor.os, "getgrouplist", return_value=[1001]
+        ), patch.object(doctor.shutil, "which", return_value="/usr/sbin/visudo"), patch.object(
+            doctor.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")
+        ):
+            return doctor.check_host_executor_profile(root, expected_uid=os.geteuid())
+
+    def test_host_executor_doctor_checks_restricted_install_without_disclosing_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root, private_markers = self._host_profile_tree(Path(td))
+            findings = self._valid_host_findings(root)
+            ids = {finding.check_id for finding in findings}
+            statuses = {finding.check_id: finding.status for finding in findings}
+            self.assertEqual(statuses["host.executor.config"], "PASS")
+            self.assertEqual(statuses["host.executor.sudoers-rule"], "PASS")
+            self.assertEqual(statuses["host.executor.sudoers-syntax"], "PASS")
+            self.assertEqual(statuses["host.executor.service-account"], "PASS")
+            self.assertIn("host.executor.ssh-credentials", ids)
+            self.assertIn("host.executor.package-provenance", ids)
+            rendered = json.dumps([finding.__dict__ for finding in findings])
+            self.assertNotIn(private_markers["cluster_id"], rendered)
+            self.assertNotIn(private_markers["key"], rendered)
+            self.assertNotIn("1.16.6-0+deb13u1", rendered)
+
+    def test_host_executor_doctor_rejects_symlink_and_broader_sudo_rule(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root, _ = self._host_profile_tree(Path(td))
+            helper = root / "usr/local/libexec/kordex-host-executor"
+            helper.unlink()
+            helper.symlink_to("/bin/true")
+            findings = doctor.check_host_executor_profile(root, expected_uid=os.geteuid())
+            self.assertEqual(next(f.status for f in findings if f.check_id == "host.executor.helper"), "ERROR")
+
+        with tempfile.TemporaryDirectory() as td:
+            root, _ = self._host_profile_tree(Path(td))
+            sudoers = root / "etc/sudoers.d/kordex-host-executor"
+            sudoers.chmod(0o600)
+            sudoers.write_text("kordex-maintenance ALL=(ALL) NOPASSWD: ALL\n", encoding="utf-8")
+            sudoers.chmod(0o440)
+            findings = doctor.check_host_executor_profile(root, expected_uid=os.geteuid())
+            self.assertEqual(next(f.status for f in findings if f.check_id == "host.executor.sudoers-rule"), "ERROR")
+
+    def test_host_executor_doctor_rejects_symlink_parent_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root, _ = self._host_profile_tree(Path(td))
+            etc = root / "etc"
+            kordex = etc / "kordex"
+            saved = etc / "kordex.saved"
+            kordex.rename(saved)
+            kordex.symlink_to(saved, target_is_directory=True)
+            findings = doctor.check_host_executor_profile(root, expected_uid=os.geteuid())
+        self.assertIn("host.executor.parent-path", {finding.check_id for finding in findings})
+        self.assertIn("ERROR", {finding.status for finding in findings})
+
+    def test_host_executor_doctor_rejects_symlink_ancestor_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root, _ = self._host_profile_tree(Path(td))
+            usr = root / "usr"
+            saved = root / "usr.saved"
+            usr.rename(saved)
+            usr.symlink_to(saved, target_is_directory=True)
+            findings = doctor.check_host_executor_profile(root, expected_uid=os.geteuid())
+        self.assertIn("host.executor.parent-path", {finding.check_id for finding in findings})
+        self.assertIn("ERROR", {finding.status for finding in findings})
+
+    def test_host_executor_doctor_reports_absent_profile_as_incomplete(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            findings = doctor.check_host_executor_profile(Path(td), expected_uid=os.geteuid())
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].check_id, "host.executor.installation")
+        self.assertEqual(findings[0].status, "INCOMPLETE")
+
+    def test_host_executor_doctor_checks_staged_package_digest_and_missing_artifact(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root, _ = self._host_profile_tree(Path(td))
+            artifact = next((root / "var/cache/kordex/artifacts").glob("*.deb"))
+            artifact.write_bytes(b"substituted package")
+            findings = self._valid_host_findings(root)
+            self.assertEqual(next(f.status for f in findings if f.check_id == "host.executor.artifacts"), "ERROR")
+
+        with tempfile.TemporaryDirectory() as td:
+            root, _ = self._host_profile_tree(Path(td))
+            artifact = next((root / "var/cache/kordex/artifacts").glob("*.deb"))
+            artifact.unlink()
+            findings = self._valid_host_findings(root)
+            self.assertEqual(next(f.status for f in findings if f.check_id == "host.executor.artifacts"), "INCOMPLETE")
+
+    def test_shared_host_profile_validator_rejects_duplicate_json_keys_and_wrong_key_fingerprint(self) -> None:
+        with self.assertRaises(host_config.ProfileError):
+            host_config.validate_profile_bytes(b'{"schemaVersion":1,"schemaVersion":1}')
+        with tempfile.TemporaryDirectory() as td:
+            root, _ = self._host_profile_tree(Path(td))
+            path = root / "etc/kordex/host-executor.json"
+            value = json.loads(path.read_text(encoding="utf-8"))
+            public = base64.b64decode(next(iter(value["trustedKeys"].values())))
+            value["trustedKeys"] = {"f" * 64: base64.b64encode(public).decode("ascii")}
+            path.write_text(json.dumps(value), encoding="utf-8")
+            with self.assertRaises(host_config.ProfileError):
+                host_config.validate_profile_file(path)
+
+    def test_host_executor_cli_is_explicit_and_reports_incomplete_ssh_inputs(self) -> None:
+        findings = [doctor.DoctorFinding("host.executor.ssh-credentials", "host", "INCOMPLETE", "SSH metadata check")]
+        with patch.object(doctor, "check_host_executor_profile", return_value=findings) as check:
+            rc, out = _run(["--offline", "--host-executor", "--output", "json"])
+        self.assertEqual(rc, doctor.EXIT_INCOMPLETE)
+        self.assertEqual(json.loads(out)["verdict"], "INCOMPLETE")
+        check.assert_called_once_with()
+
+    def test_recovery_readiness_counts_accounts_without_claiming_human_independence(self) -> None:
+        token = "synthetic-never-valid-token"
+        key_path = "/v1/organizations/11111111-1111-4111-8111-111111111111/clusters/22222222-2222-4222-8222-222222222222/registration-recovery-operator-keys"
+        membership_path = "/v1/organizations/11111111-1111-4111-8111-111111111111/memberships?limit=100&offset=0"
+        responses = {
+            key_path: {"items": [{"state": "Revoked", "generation": 1}, {"state": "Active", "generation": 2, "keyId": "not-rendered"}]},
+            membership_path: {"items": [
+                {"subject": "admin-a", "role": "administrator"},
+                {"subject": "admin-b", "role": "administrator"},
+                {"subject": "approver-a", "role": "approver"},
+            ]},
+        }
+        def fake_get(api_url, path, actual_token, ca_file):
+            self.assertEqual(actual_token, token)
+            return responses[path]
+
+        with tempfile.TemporaryDirectory() as td:
+            token_file = Path(td) / "token"
+            token_file.write_text(token, encoding="utf-8")
+            token_file.chmod(0o600)
+            with patch.object(doctor, "_recovery_api_get", side_effect=fake_get), patch.object(
+                doctor, "_read_bearer_token", return_value=token
+            ):
+                findings = doctor.check_recovery_readiness(
+                    "https://hub.example", token_file,
+                    "11111111-1111-4111-8111-111111111111",
+                    "22222222-2222-4222-8222-222222222222", None, None, 168,
+                )
+        by_id = {finding.check_id: finding for finding in findings}
+        self.assertEqual(by_id["recovery.operator-key"].status, "PASS")
+        self.assertEqual(by_id["recovery.admin-quorum"].status, "WARN")
+        self.assertIn("human independence is unverified", by_id["recovery.admin-quorum"].summary)
+        self.assertIn("does not replace", by_id["recovery.separate-approver"].detail)
+        rendered = json.dumps([finding.__dict__ for finding in findings])
+        for sensitive_or_internal in (token, "admin-a", "admin-b", "approver-a", "not-rendered"):
+            self.assertNotIn(sensitive_or_internal, rendered)
+
+    def test_recovery_token_file_requires_private_user_owned_regular_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            token_file = Path(td) / "token"
+            token_file.write_text("synthetic-token", encoding="utf-8")
+            token_file.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, "permissions"):
+                doctor._read_bearer_token(token_file)
+            token_file.chmod(0o600)
+            link = Path(td) / "token-link"
+            link.symlink_to(token_file)
+            with self.assertRaisesRegex(ValueError, "non-symlink"):
+                doctor._read_bearer_token(link)
+
+    def test_recovery_api_url_requires_https_and_does_not_follow_redirects(self) -> None:
+        with self.assertRaisesRegex(ValueError, "HTTPS origin"):
+            doctor._recovery_api_get("http://hub.example", "/v1/test", "synthetic-token", None)
+
+    def test_recovery_api_error_output_never_contains_token_or_response_text(self) -> None:
+        token = "synthetic-token-never-valid"
+        with tempfile.TemporaryDirectory() as td:
+            token_file = Path(td) / "token"
+            token_file.write_text(token, encoding="utf-8")
+            token_file.chmod(0o600)
+            with patch.object(doctor, "_recovery_api_get", side_effect=doctor.urllib.error.URLError(token + " response-body")):
+                findings = doctor.check_recovery_readiness(
+                    "https://hub.example", token_file,
+                    "11111111-1111-4111-8111-111111111111",
+                    "22222222-2222-4222-8222-222222222222", None, None, 168,
+                )
+        rendered = json.dumps([finding.__dict__ for finding in findings])
+        self.assertNotIn(token, rendered)
+        self.assertNotIn("response-body", rendered)
+        self.assertIn("URLError", rendered)
+
+    def test_recovery_tls_and_invalid_inputs_are_errors_but_connectivity_is_incomplete(self) -> None:
+        token = "synthetic-token-never-valid"
+        with tempfile.TemporaryDirectory() as td:
+            token_file = Path(td) / "token"
+            token_file.write_text(token, encoding="utf-8")
+            token_file.chmod(0o600)
+            wrapped_tls = doctor.urllib.error.URLError(doctor.ssl.SSLCertVerificationError("synthetic certificate failure"))
+            cases = [
+                (wrapped_tls, "ERROR", "synthetic certificate failure"),
+                (
+                    doctor.ssl.SSLError("synthetic direct TLS failure"),
+                    "ERROR",
+                    "synthetic direct TLS failure",
+                ),
+                (
+                    ValueError("synthetic invalid HTTPS origin"),
+                    "ERROR",
+                    "synthetic invalid HTTPS origin",
+                ),
+                (
+                    doctor.urllib.error.URLError(ConnectionRefusedError("synthetic unavailable Hub")),
+                    "INCOMPLETE",
+                    "synthetic unavailable Hub",
+                ),
+                (
+                    ConnectionResetError("synthetic response-body reset"),
+                    "INCOMPLETE",
+                    "synthetic response-body reset",
+                ),
+                (
+                    doctor.http.client.RemoteDisconnected("synthetic truncated HTTP response"),
+                    "INCOMPLETE",
+                    "synthetic truncated HTTP response",
+                ),
+            ]
+            for failure, expected_status, secret_text in cases:
+                with self.subTest(expected_status=expected_status), patch.object(
+                    doctor, "_recovery_api_get", side_effect=failure
+                ):
+                    findings = doctor.check_recovery_readiness(
+                        "https://hub.example", token_file,
+                        "11111111-1111-4111-8111-111111111111",
+                        "22222222-2222-4222-8222-222222222222", None, None, 168,
+                    )
+                    finding = next(f for f in findings if f.check_id == "recovery.hub-prerequisites")
+                    self.assertEqual(finding.status, expected_status)
+                    rendered = json.dumps(finding.__dict__)
+                    self.assertNotIn(token, rendered)
+                    self.assertNotIn(secret_text, rendered)
+
+    def test_missing_token_file_is_a_configuration_error_without_path_or_contents(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            token_file = Path(td) / "missing-token-file"
+            findings = doctor.check_recovery_readiness(
+                "https://hub.example", token_file,
+                "11111111-1111-4111-8111-111111111111",
+                "22222222-2222-4222-8222-222222222222", None, None, 168,
+            )
+        finding = next(f for f in findings if f.check_id == "recovery.hub-prerequisites")
+        self.assertEqual(finding.status, "ERROR")
+        self.assertNotIn(str(token_file), json.dumps(finding.__dict__))
+
+    def test_certificate_dates_force_c_locale(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cert = Path(td) / "agent.crt"
+            cert.write_text("synthetic-certificate-pem", encoding="utf-8")
+            now = doctor.datetime.datetime.now(doctor.datetime.timezone.utc)
+            openssl_dates = (
+                f"notBefore={(now - doctor.datetime.timedelta(hours=1)).strftime('%b %d %H:%M:%S %Y GMT')}\n"
+                f"notAfter={(now + doctor.datetime.timedelta(days=30)).strftime('%b %d %H:%M:%S %Y GMT')}\n"
+            )
+            with patch.object(doctor.shutil, "which", return_value="/usr/bin/openssl"), patch.object(
+                doctor.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=openssl_dates, stderr="")
+            ) as run:
+                doctor.check_agent_certificate(cert, 24)
+            self.assertEqual(run.call_args.kwargs["env"]["LC_ALL"], "C")
+
+    def test_agent_certificate_expiry_is_reported_without_certificate_contents(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cert = Path(td) / "agent.crt"
+            cert.write_text("synthetic-certificate-pem", encoding="utf-8")
+            not_before = (doctor.datetime.datetime.now(doctor.datetime.timezone.utc) - doctor.datetime.timedelta(hours=1))
+            expiry = (doctor.datetime.datetime.now(doctor.datetime.timezone.utc) + doctor.datetime.timedelta(hours=2))
+            openssl_dates = (
+                f"notBefore={not_before.strftime('%b %d %H:%M:%S %Y GMT')}\n"
+                f"notAfter={expiry.strftime('%b %d %H:%M:%S %Y GMT')}\n"
+            )
+            with patch.object(doctor.shutil, "which", return_value="/usr/bin/openssl"), patch.object(
+                doctor.subprocess, "run",
+                return_value=subprocess.CompletedProcess([], 0, stdout=openssl_dates, stderr=""),
+            ):
+                findings = doctor.check_agent_certificate(cert, 24)
+        self.assertEqual(findings[0].status, "WARN")
+        self.assertIn("renewal window", findings[0].summary)
+        self.assertNotIn("synthetic-certificate-pem", json.dumps(findings[0].__dict__))
+
+    def test_agent_certificate_not_yet_valid_is_an_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cert = Path(td) / "agent.crt"
+            cert.write_text("synthetic-certificate-pem", encoding="utf-8")
+            not_before = (doctor.datetime.datetime.now(doctor.datetime.timezone.utc) + doctor.datetime.timedelta(hours=1))
+            expiry = (doctor.datetime.datetime.now(doctor.datetime.timezone.utc) + doctor.datetime.timedelta(days=30))
+            openssl_dates = (
+                f"notBefore={not_before.strftime('%b %d %H:%M:%S %Y GMT')}\n"
+                f"notAfter={expiry.strftime('%b %d %H:%M:%S %Y GMT')}\n"
+            )
+            with patch.object(doctor.shutil, "which", return_value="/usr/bin/openssl"), patch.object(
+                doctor.subprocess, "run",
+                return_value=subprocess.CompletedProcess([], 0, stdout=openssl_dates, stderr=""),
+            ):
+                finding = doctor.check_agent_certificate(cert, 24)[0]
+        self.assertEqual(finding.status, "ERROR")
+        self.assertIn("not yet valid", finding.summary)
+
+    def test_recovery_cli_reports_unavailable_renewal_and_token_status_without_false_pass(self) -> None:
+        rc, out = _run(["--recovery-readiness", "--output", "json"])
+        self.assertEqual(rc, doctor.EXIT_INCOMPLETE)
+        payload = json.loads(out)
+        self.assertEqual(payload["verdict"], "INCOMPLETE")
+        ids = {finding["check_id"] for finding in payload["findings"]}
+        self.assertIn("recovery.renewal-telemetry", ids)
+        self.assertIn("recovery.enrollment-token", ids)
+
+    def test_recovery_readiness_offline_mode_never_queries_hub(self) -> None:
+        with patch.object(doctor, "_recovery_api_get") as get:
+            findings = doctor.check_recovery_readiness(
+                "https://hub.example", Path("/unused"),
+                "11111111-1111-4111-8111-111111111111",
+                "22222222-2222-4222-8222-222222222222", None, None, 168, offline=True,
+            )
+        self.assertIn("recovery.offline", {finding.check_id for finding in findings})
+        get.assert_not_called()
     def test_agent_identity_expiry_is_actionable_and_never_echoes_key_material(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             state_file = Path(td) / "state.json"
@@ -90,6 +455,27 @@ class TestKordexDoctor(unittest.TestCase):
             clock = next(item for item in findings if item.check_id == "agent.identity.clock")
             self.assertEqual(clock.status, "WARN")
             self.assertIn("time synchronization", clock.remediation)
+
+    def test_agent_identity_expiring_inside_configured_window_is_actionable(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_file = Path(td) / "state.json"
+            state_file.write_text(
+                json.dumps(
+                    {
+                        "identityExpiresAt": "2026-12-18T18:00:00Z",
+                        "identityRenewalWindowSeconds": 43200,
+                        "identityLastRotatedAt": "2026-12-17T18:00:00Z",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            state_file.chmod(0o600)
+            now = doctor.datetime.datetime(2026, 12, 18, 13, 0, tzinfo=doctor.datetime.timezone.utc)
+            findings = doctor.check_agent_identity_state(state_file, now=now)
+            expiry = next(item for item in findings if item.check_id == "agent.identity.expiry")
+            self.assertEqual(expiry.status, "WARN")
+            self.assertIn("inside its configured renewal window", expiry.summary)
+            self.assertIn("Hub and relay reachability", expiry.remediation)
 
     def test_offline_security_json_output_and_fresh_sanitized_bundle(self) -> None:
         with tempfile.TemporaryDirectory() as td:

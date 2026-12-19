@@ -21,6 +21,12 @@ var ErrLastAdministrator = errors.New("organization must retain an administrator
 var ErrUpgradeAdmission = errors.New("upgrade admission evidence unavailable")
 var ErrApprovalExpired = errors.New("campaign approval expired")
 var ErrRateLimited = errors.New("request rate limited")
+var ErrRecoveryEvidenceUnavailable = errors.New("fresh registration recovery evidence unavailable")
+var ErrRecoveryEvidenceStale = errors.New("registration recovery evidence is stale")
+var ErrRecoveryEvidenceInvalid = errors.New("registration recovery evidence is invalid")
+var ErrRecoveryModeMismatch = errors.New("registration recovery mode does not match evidence")
+var ErrRecoverySafetyBlocked = errors.New("registration recovery safety preconditions are not met")
+var ErrRecoveryActionsPending = errors.New("recovery actions must be resolved before changing policy")
 
 type Organization struct {
 	ID        string    `json:"id"`
@@ -35,8 +41,9 @@ type Site struct {
 	CreatedAt      time.Time `json:"createdAt"`
 }
 type Store struct {
-	Pool  *pgxpool.Pool
-	Clock func() time.Time
+	Pool                     *pgxpool.Pool
+	Clock                    func() time.Time
+	RequireTwoPersonRecovery bool
 }
 
 func (s *Store) now() time.Time {
@@ -75,7 +82,7 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 		p.Close()
 		return nil, fmt.Errorf("connect database: %w", err)
 	}
-	return &Store{Pool: p}, nil
+	return &Store{Pool: p, RequireTwoPersonRecovery: true}, nil
 }
 func (s *Store) Close() { s.Pool.Close() }
 

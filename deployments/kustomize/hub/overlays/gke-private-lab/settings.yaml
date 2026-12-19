@@ -12,6 +12,8 @@ data:
   oidcTokenMode: id_token
   oidcAccessClientID: ""
   oidcAccessRequiredScopes: ""
+  requireTwoPersonRecovery: "true"
+  recoveryRequiredACR: ""
   dashboardApiTokenMode: id_token
   dashboardApiScopes: ""
   dashboardURL: http://127.0.0.1:3000

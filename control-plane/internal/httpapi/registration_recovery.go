@@ -26,6 +26,29 @@ func (s *Server) registrationRecoveryAdmin(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	org := r.PathValue("organizationID")
+	if r.Method == http.MethodGet && r.PathValue("recoveryID") == "" {
+		current, found, err := repo.GetActiveRegistrationRecovery(r.Context(), org, cluster)
+		if err != nil {
+			s.failure(w, r, err)
+			return
+		}
+		if !found {
+			write(w, http.StatusOK, map[string]any{"recovery": nil})
+			return
+		}
+		write(w, http.StatusOK, current)
+		return
+	}
+	if isRecoveryAuthorizationRoute(r.Pattern) {
+		policyRepo, ok := s.repo.(RecoveryApprovalReader)
+		if !ok {
+			problem(w, http.StatusServiceUnavailable, "recovery_policy_unavailable")
+			return
+		}
+		if !s.requireSingleOwnerStepUp(w, r, org, policyRepo) {
+			return
+		}
+	}
 	if r.Pattern == "PUT /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-key" {
 		var input struct {
 			PublicKeyPEM string `json:"publicKeyPem"`
@@ -82,7 +105,11 @@ func (s *Server) registrationRecoveryAdmin(w http.ResponseWriter, r *http.Reques
 			s.failure(w, r, err)
 			return
 		}
-		write(w, http.StatusAccepted, result)
+		status := http.StatusAccepted
+		if result.Resumed {
+			status = http.StatusOK
+		}
+		write(w, status, result)
 		return
 	}
 	recoveryID := r.PathValue("recoveryID")

@@ -581,10 +581,20 @@ type fixture struct {
 	request                  Request
 	calls                    [][]string
 	artifacts, state, digest string
+	packageName              string
+	baselineVersion          string
 	currentVersion           string
+	targetVersion            string
+	rebootBootID             string
+	rebootKernel             string
 	packageStatus            string
 	private                  ed25519.PrivateKey
 }
+
+type testExitStatusError int
+
+func (e testExitStatusError) Error() string { return "test command exit status" }
+func (e testExitStatusError) ExitCode() int { return int(e) }
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
@@ -638,35 +648,56 @@ func newFixture(t *testing.T) *fixture {
 	}
 	markerRoot := filepath.Join(dir, "operations")
 	rebootRequired := filepath.Join(dir, "reboot-required")
-	fx := &fixture{artifacts: artifacts, state: state, digest: digest, currentVersion: "1.16.2-2", packageStatus: "installed", private: priv}
-	fx.engine = &Engine{Config: config, Now: func() time.Time { return point.Add(time.Minute) }, MachineIDPath: machine, OSReleasePath: osRelease, DebianVersionPath: debianVersion, BootIDPath: bootID, KernelVersionPath: kernelVersion, RebootRequiredPath: rebootRequired, ArtifactRoot: artifacts, StateRoot: state, MarkerRoot: markerRoot, RequiredOwnerID: uint32(os.Getuid())}
+	fx := &fixture{artifacts: artifacts, state: state, digest: digest, packageName: "dbus-session-bus-common", baselineVersion: "1.16.2-2", currentVersion: "1.16.2-2", targetVersion: "1.16.6-0+deb13u1", packageStatus: "installed", private: priv}
+	fx.engine = &Engine{Config: config, Now: func() time.Time { return point.Add(time.Minute) }, MachineIDPath: machine, OSReleasePath: osRelease, DebianVersionPath: debianVersion, BootIDPath: bootID, KernelVersionPath: kernelVersion, RebootRequiredPath: rebootRequired, EFIDirectoryPath: filepath.Join(dir, "efi"), SecureBootVarPath: filepath.Join(dir, "efi", "SecureBoot"), ArtifactRoot: artifacts, StateRoot: state, MarkerRoot: markerRoot, RequiredOwnerID: uint32(os.Getuid())}
 	fx.engine.Runner = func(name string, args ...string) ([]byte, error) {
 		call := append([]string{name}, args...)
 		fx.calls = append(fx.calls, call)
 		switch name {
 		case "/usr/bin/dpkg-query":
+			if fx.packageStatus == "absent" {
+				return nil, testExitStatusError(1)
+			}
 			return []byte(fx.packageStatus + "\t" + fx.currentVersion + "\n"), nil
 		case "/usr/bin/dpkg":
 			if len(args) > 0 && args[0] == "--compare-versions" {
-				if args[1] == "1.16.2-2" && args[3] == "1.16.6-0+deb13u1" {
+				if args[1] == fx.baselineVersion && args[3] == fx.targetVersion {
 					return nil, nil
 				}
 				return nil, os.ErrInvalid
 			}
 			if len(args) > 0 && args[0] == "--install" {
-				fx.currentVersion = "1.16.6-0+deb13u1"
+				fx.currentVersion = fx.targetVersion
+				fx.packageStatus = "installed"
 			}
 			return []byte("ok"), nil
 		case "/usr/bin/dpkg-deb":
 			switch args[len(args)-1] {
 			case "Package":
-				return []byte("dbus-session-bus-common\n"), nil
+				return []byte(fx.packageName + "\n"), nil
 			case "Version":
-				return []byte("1.16.6-0+deb13u1\n"), nil
+				return []byte(fx.targetVersion + "\n"), nil
 			case "Architecture":
 				return []byte("all\n"), nil
 			}
 			return nil, os.ErrInvalid
+		case "/usr/bin/grub-script-check":
+			return nil, nil
+		case "/usr/bin/systemctl":
+			if len(args) != 2 || args[0] != "reboot" || args[1] != "--no-block" {
+				return nil, os.ErrInvalid
+			}
+			if fx.rebootBootID != "" {
+				if err := os.WriteFile(fx.engine.bootIDPath(), []byte(fx.rebootBootID+"\n"), 0600); err != nil {
+					return nil, err
+				}
+			}
+			if fx.rebootKernel != "" {
+				if err := os.WriteFile(fx.engine.kernelVersionPath(), []byte(fx.rebootKernel+"\n"), 0600); err != nil {
+					return nil, err
+				}
+			}
+			return nil, nil
 		default:
 			return nil, os.ErrNotExist
 		}
@@ -692,4 +723,247 @@ func (f *fixture) resign(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.request.Command = command
+}
+
+func restrictedKernelFixture(t *testing.T) *fixture {
+	t.Helper()
+	fx := newFixture(t)
+	const expectedKernel = "6.12.1-test"
+	fx.packageName = "linux-image-" + expectedKernel
+	fx.baselineVersion = "6.12.0-1"
+	fx.currentVersion = ""
+	fx.packageStatus = "absent"
+	fx.targetVersion = "6.12.1-1"
+	fx.request.Policy.PlaybookCatalogID = protocol.DebianRestrictedKernelCatalogID
+	fx.request.Policy.Reboot = protocol.RebootRequired
+	fx.request.Policy.ExpectedKernelVersion = expectedKernel
+	fx.request.Policy.Packages = []protocol.PackagePin{{Name: fx.packageName, Version: fx.targetVersion, ArtifactSHA256: fx.digest}}
+	fx.engine.Config.AllowedDebianArtifacts = append([]protocol.PackagePin(nil), fx.request.Policy.Packages...)
+	fx.request.Phase = "apply"
+	if err := os.WriteFile(fx.engine.KernelVersionPath, []byte("6.12.0-test\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	boot := filepath.Join(filepath.Dir(fx.engine.KernelVersionPath), "boot")
+	grub := filepath.Join(boot, "grub")
+	if err := os.MkdirAll(grub, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{"vmlinuz-6.12.0-test", "initrd.img-6.12.0-test", "vmlinuz-" + expectedKernel, "initrd.img-" + expectedKernel} {
+		if err := os.WriteFile(filepath.Join(boot, file), []byte("verified test boot artifact"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	grubConfig := "menuentry 'Kordex old kernel' { linux /vmlinuz-6.12.0-test; initrd /initrd.img-6.12.0-test }\n" +
+		"menuentry 'Kordex target kernel' { linux /vmlinuz-" + expectedKernel + "; initrd /initrd.img-" + expectedKernel + " }\n"
+	grubConfigPath := filepath.Join(grub, "grub.cfg")
+	if err := os.WriteFile(grubConfigPath, []byte(grubConfig), 0600); err != nil {
+		t.Fatal(err)
+	}
+	pid1 := filepath.Join(filepath.Dir(fx.engine.KernelVersionPath), "pid1-comm")
+	if err := os.WriteFile(pid1, []byte("systemd\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fx.engine.BootDirectory = boot
+	fx.engine.GrubConfigPath = grubConfigPath
+	fx.engine.PID1CommPath = pid1
+	fx.rebootBootID = "44444444-4444-4444-8444-444444444444"
+	fx.rebootKernel = expectedKernel
+	fx.resign(t)
+	return fx
+}
+
+func TestRestrictedDebianKernelLifecycleUsesSignedPackageOperationAndDurableReboot(t *testing.T) {
+	fx := restrictedKernelFixture(t)
+	if err := os.MkdirAll(fx.engine.EFIDirectoryPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fx.engine.SecureBootVarPath, []byte{7, 0, 0, 0, 0}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(fx.request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	installed, err := fx.engine.Run(encoded)
+	if err != nil {
+		t.Fatalf("restricted kernel package apply failed: %v", err)
+	}
+	if installed.Outcome != "packages-installed" || !installed.RebootRequired || installed.Rebooted || installed.ExpectedKernelVersion != "6.12.1-test" || installed.ActionMarker == nil || installed.ActionMarker.Phase != "packages-verified" || installed.ActionMarker.Sequence != 2 {
+		t.Fatalf("kernel apply did not leave the required durable checkpoint: %+v", installed)
+	}
+
+	publicKey := fx.private.Public().(ed25519.PublicKey)
+	permit, err := protocol.DecodeMaintenance(fx.request.Command, map[string]ed25519.PublicKey{protocol.KeyID(publicKey): publicKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiredAt := permit.ExpiresAt.Add(time.Second)
+	fx.engine.Now = func() time.Time { return expiredAt }
+	fx.request.Phase = "reboot"
+	fx.request.RebootAuthorized = true
+	encoded, _ = json.Marshal(fx.request)
+	rebooted, err := fx.engine.Run(encoded)
+	if err != nil {
+		t.Fatalf("explicitly authorized reboot continuation failed: %v", err)
+	}
+	if rebooted.Outcome != "kernel-reboot-requested" || rebooted.ActionMarker == nil || rebooted.ActionMarker.Phase != "reboot-intent" || rebooted.ActionMarker.Sequence != 3 {
+		t.Fatalf("reboot did not persist its intent before execution: %+v", rebooted)
+	}
+
+	fx.request.Phase = "verify-reboot"
+	encoded, _ = json.Marshal(fx.request)
+	verified, err := fx.engine.Run(encoded)
+	if err != nil {
+		t.Fatalf("post-reboot verification failed: %v", err)
+	}
+	if verified.Outcome != "kernel-reboot-verified" || !verified.Rebooted || !verified.RebootRequired || verified.BootIDAfter != fx.rebootBootID || verified.BootIDAfter == verified.BootIDBefore || verified.KernelVersion != "6.12.1-test" || verified.ActionMarker == nil || verified.ActionMarker.Phase != "reboot-verified" || verified.ActionMarker.Sequence != 4 {
+		t.Fatalf("post-reboot receipt lacks the expected boot, kernel, or checkpoint evidence: %+v", verified)
+	}
+	for _, call := range fx.calls {
+		if call[0] == "/usr/bin/systemctl" && !reflect.DeepEqual(call, []string{"/usr/bin/systemctl", "reboot", "--no-block"}) {
+			t.Fatalf("helper invoked an unexpected reboot command: %#v", call)
+		}
+	}
+}
+
+func TestRestrictedDebianKernelRebootRequiresExactAcceptedPermitAndCurrentFence(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*fixture)
+	}{
+		{name: "changed signed operation attempt", mutate: func(fx *fixture) {
+			publicKey := fx.private.Public().(ed25519.PublicKey)
+			permit, err := protocol.DecodeMaintenance(fx.request.Command, map[string]ed25519.PublicKey{protocol.KeyID(publicKey): publicKey})
+			if err != nil {
+				t.Fatal(err)
+			}
+			permit.Attempt++
+			fx.request.Command, err = protocol.SignMaintenance(permit, fx.private)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "advanced local fencing floor", mutate: func(fx *fixture) { fx.engine.Config.MinimumFencingGeneration++ }},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fx := restrictedKernelFixture(t)
+			encoded, _ := json.Marshal(fx.request)
+			if _, err := fx.engine.Run(encoded); err != nil {
+				t.Fatal(err)
+			}
+			fx.request.Phase = "reboot"
+			fx.request.RebootAuthorized = true
+			test.mutate(fx)
+			encoded, _ = json.Marshal(fx.request)
+			if _, err := fx.engine.Run(encoded); err == nil {
+				t.Fatal("reboot continued with changed authorization or stale fencing")
+			}
+			for _, call := range fx.calls {
+				if call[0] == "/usr/bin/systemctl" {
+					t.Fatal("rejected reboot request reached systemctl")
+				}
+			}
+		})
+	}
+}
+
+func TestRestrictedDebianKernelProfileRejectsMissingRebootAuthorization(t *testing.T) {
+	fx := restrictedKernelFixture(t)
+	encoded, _ := json.Marshal(fx.request)
+	if _, err := fx.engine.Run(encoded); err != nil {
+		t.Fatal(err)
+	}
+	fx.request.Phase = "reboot"
+	fx.request.RebootAuthorized = false
+	encoded, _ = json.Marshal(fx.request)
+	if _, err := fx.engine.Run(encoded); err == nil || !strings.Contains(err.Error(), "authorization is invalid") {
+		t.Fatalf("reboot without explicit operator authorization was accepted: %v", err)
+	}
+	for _, call := range fx.calls {
+		if call[0] == "/usr/bin/systemctl" {
+			t.Fatal("unauthorized reboot reached systemctl")
+		}
+	}
+}
+
+func TestRestrictedDebianKernelProfileFailsClosedWithoutBootloaderOrSystemd(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*fixture)
+	}{
+		{name: "invalid grub config", mutate: func(fx *fixture) { _ = os.WriteFile(fx.engine.GrubConfigPath, []byte("no target entry\n"), 0600) }},
+		{name: "non-systemd pid1", mutate: func(fx *fixture) { _ = os.WriteFile(fx.engine.PID1CommPath, []byte("bash\n"), 0600) }},
+		{name: "secure boot enabled", mutate: func(fx *fixture) {
+			if err := os.MkdirAll(fx.engine.EFIDirectoryPath, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(fx.engine.SecureBootVarPath, []byte{7, 0, 0, 0, 1}, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "unknown secure boot state", mutate: func(fx *fixture) {
+			if err := os.MkdirAll(fx.engine.EFIDirectoryPath, 0700); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fx := restrictedKernelFixture(t)
+			tt.mutate(fx)
+			encoded, _ := json.Marshal(fx.request)
+			if _, err := fx.engine.Run(encoded); err == nil {
+				t.Fatal("kernel package operation passed an unsafe boot profile")
+			}
+			for _, call := range fx.calls {
+				if len(call) > 1 && call[0] == "/usr/bin/dpkg" && call[1] == "--install" {
+					t.Fatal("unsafe boot profile reached package installation")
+				}
+			}
+		})
+	}
+	t.Run("missing target initramfs leaves package intent fenced", func(t *testing.T) {
+		fx := restrictedKernelFixture(t)
+		if err := os.Remove(filepath.Join(fx.engine.BootDirectory, "initrd.img-6.12.1-test")); err != nil {
+			t.Fatal(err)
+		}
+		encoded, _ := json.Marshal(fx.request)
+		if _, err := fx.engine.Run(encoded); err == nil || !strings.Contains(err.Error(), "kernel-boot-artifacts-invalid") {
+			t.Fatalf("operation without a target initramfs did not fail closed: %v", err)
+		}
+		marker, err := fx.engine.readActionMarker(testOp)
+		if err != nil || marker.Phase != "apply-intent" || marker.Sequence != 1 {
+			t.Fatalf("partial package operation was not left in its durable fenced intent: marker=%+v err=%v", marker, err)
+		}
+		fx.request.Phase = "reboot"
+		fx.request.RebootAuthorized = true
+		encoded, _ = json.Marshal(fx.request)
+		if _, err := fx.engine.Run(encoded); err == nil || !strings.Contains(err.Error(), "durable package checkpoint") {
+			t.Fatalf("incomplete kernel apply intent authorized reboot: %v", err)
+		}
+		for _, call := range fx.calls {
+			if call[0] == "/usr/bin/systemctl" {
+				t.Fatal("missing target initramfs unexpectedly authorized reboot")
+			}
+		}
+	})
+}
+
+func TestRestrictedDebianKernelProfileDoesNotAllowOtherAbsentPackages(t *testing.T) {
+	fx := restrictedKernelFixture(t)
+	fx.request.Policy.Packages = append(fx.request.Policy.Packages, protocol.PackagePin{
+		Name: "initramfs-tools", Version: "0.142+deb13u1", ArtifactSHA256: fx.digest,
+	})
+	fx.engine.Config.AllowedDebianArtifacts = append([]protocol.PackagePin(nil), fx.request.Policy.Packages...)
+	fx.resign(t)
+	encoded, _ := json.Marshal(fx.request)
+	if _, err := fx.engine.Run(encoded); err == nil || !strings.Contains(err.Error(), "installed-version-unavailable") {
+		t.Fatalf("restricted kernel profile accepted an absent non-kernel package: %v", err)
+	}
+	for _, call := range fx.calls {
+		if len(call) > 1 && call[0] == "/usr/bin/dpkg" && call[1] == "--install" {
+			t.Fatal("absent non-kernel package reached installation")
+		}
+	}
 }

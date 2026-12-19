@@ -75,6 +75,11 @@ spec:
                 configMapKeyRef:
                   name: kordex-hub-settings
                   key: oidcClientID
+            - name: KORDEX_RECOVERY_REQUIRED_ACR
+              valueFrom:
+                configMapKeyRef:
+                  name: kordex-hub-settings
+                  key: recoveryRequiredACR
             - name: KORDEX_OIDC_API_TOKEN_MODE
               valueFrom:
                 configMapKeyRef:

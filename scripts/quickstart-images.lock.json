@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "images": {
+    "postgres": {
+      "reference": "docker.io/library/postgres@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73",
+      "version": "17.12",
+      "architectures": ["amd64", "arm64"]
+    },
+    "keycloak": {
+      "reference": "quay.io/keycloak/keycloak@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3",
+      "version": "26.8.2",
+      "architectures": ["amd64", "arm64"]
+    },
+    "edge": {
+      "reference": "docker.io/nginxinc/nginx-unprivileged@sha256:0c79d56aee561a1d81c63f00eee5fb5fe29279560cdc55e91425133104c7fbe6",
+      "version": "1.29.8-alpine",
+      "architectures": ["amd64", "arm64"]
+    }
+  }
+}

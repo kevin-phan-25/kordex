@@ -39,7 +39,7 @@ for path, item in spec['paths'].items():
             phase = next(parameter for parameter in operation['parameters'] if parameter['name'] == 'phase')
             assert phase['required'] is True
             assert set(phase['schema']['enum']) == {'Blocked', 'RecoveryRequired', 'Failed'}
-assert len(identifiers) == 89
+assert len(identifiers) == 91
 cancel_tokens = spec['paths']['/v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens/cancel']
 assert cancel_tokens['post']['x-kordex-role'] == 'operator'
 abandon = spec['paths']['/v1/organizations/{organizationID}/clusters/{clusterID}/abandon']
@@ -126,3 +126,12 @@ pod_logs = spec['paths']['/v1/agent/workload-logs/sync']['post']
 assert pod_logs['security'] == [{'agentSignature': []}]
 assert spec['components']['schemas']['PodLogRequest']['properties']['maxBytes']['maximum'] == 262144
 print(f'Contract sanity checks passed ({len(identifiers)} operations, local refs, auth declarations).')
+
+recovery_policy = spec['paths']['/v1/organizations/{organizationID}/recovery-policy']
+assert recovery_policy['get']['x-kordex-role'] == 'viewer'
+assert recovery_policy['put']['x-kordex-role'] == 'administrator'
+assert recovery_policy['put']['x-kordex-requires-recent-oidc-step-up'] is True
+policy_update_ref = recovery_policy['put']['requestBody']['content']['application/json']['schema']['$ref']
+assert policy_update_ref == '#/components/schemas/RecoveryApprovalPolicyUpdate'
+assert spec['components']['schemas']['RecoveryApprovalPolicyUpdate']['required'] == ['expectedMode', 'mode', 'reason']
+assert spec['components']['schemas']['RecoveryApprovalPolicy']['properties']['mode']['enum'] == ['two_person', 'single_owner']

@@ -378,6 +378,7 @@ spec:
                     enum:
                     - kordex.os-upgrade.debian.v2
                     - kordex.os-upgrade.debian.restricted.v1
+                    - kordex.os-upgrade.debian.restricted-kernel.v1
                     - kordex.os-upgrade.rhel.v1
                     type: string
                   playbookDigest:

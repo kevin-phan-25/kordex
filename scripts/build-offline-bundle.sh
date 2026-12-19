@@ -87,7 +87,7 @@ declare -A offline_tool_versions=() offline_tool_digests=() offline_skopeo_artif
 "$ROOT/scripts/verify-offline-tools-lock.sh" "$KORDEX_OFFLINE_TOOLS_LOCK" "$KORDEX_OFFLINE_TOOLS_LOCK_SIGNATURE" "$KORDEX_OFFLINE_TOOLS_LOCK_PUBLIC_KEY" "$KORDEX_OFFLINE_TOOLS_HELM_SIGNERS_FILE" >/dev/null
 while IFS=$'\t' read -r name version arch digest artifact_digest artifact_url verification signer extra || [[ -n "${name:-}" ]]; do
   [[ -n "${name:-}" && -z "${extra:-}" ]] || { echo "malformed offline tools lock row" >&2; exit 2; }
-  [[ "$name" == helm || "$name" == kubectl || "$name" == skopeo ]] || { echo "unsupported offline tool: $name" >&2; exit 2; }
+  [[ "$name" == helm || "$name" == kubectl || "$name" == cosign || "$name" == skopeo ]] || { echo "unsupported offline tool: $name" >&2; exit 2; }
   [[ "$arch" == linux-amd64 || "$arch" == linux-arm64 ]] || { echo "unsupported offline tool architecture: $arch" >&2; exit 2; }
   [[ "$version" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.-]+)?$ ]] || { echo "invalid offline tool version: $version" >&2; exit 2; }
   [[ "$digest" =~ ^[a-f0-9]{64}$ ]] || { echo "invalid offline tool SHA-256 for $name/$arch" >&2; exit 2; }
@@ -110,11 +110,11 @@ while IFS=$'\t' read -r name version arch digest artifact_digest artifact_url ve
 done < "$KORDEX_OFFLINE_TOOLS_LOCK"
 for arch in linux-amd64 linux-arm64; do
   [[ -d "$KORDEX_OFFLINE_TOOLS_DIR/$arch" && ! -L "$KORDEX_OFFLINE_TOOLS_DIR/$arch" ]] || { echo "offline tools architecture path must be a regular directory: $arch" >&2; exit 2; }
-  for name in helm kubectl; do
+  for name in helm kubectl cosign; do
     [[ -n "${offline_tool_versions[$name/$arch]:-}" ]] || { echo "offline tools lock is missing $name/$arch" >&2; exit 2; }
   done
 done
-[[ "${#offline_tool_versions[@]}" -eq 4 || "${#offline_tool_versions[@]}" -eq 6 ]] || { echo "offline tools lock must contain four base tools and optional paired Skopeo artifacts" >&2; exit 2; }
+[[ "${#offline_tool_versions[@]}" -eq 6 || "${#offline_tool_versions[@]}" -eq 8 ]] || { echo "offline tools lock must contain Helm, kubectl, and Cosign for both architectures, plus optional paired Skopeo artifacts" >&2; exit 2; }
 if [[ "${#offline_skopeo_artifacts[@]}" -ne 0 && "${#offline_skopeo_artifacts[@]}" -ne 2 ]]; then
   echo "offline Skopeo lock must include both architectures" >&2
   exit 2
@@ -126,7 +126,7 @@ for license in helm.txt kubernetes.txt; do
 done
 mkdir -p "$OUT/bin/tools/linux-amd64" "$OUT/bin/tools/linux-arm64" "$OUT/bin/tools/LICENSES"
 for arch in linux-amd64 linux-arm64; do
-  for name in helm kubectl; do
+  for name in helm kubectl cosign; do
     cp "$KORDEX_OFFLINE_TOOLS_DIR/$arch/$name" "$OUT/bin/tools/$arch/$name"
     chmod 0555 "$OUT/bin/tools/$arch/$name"
   done

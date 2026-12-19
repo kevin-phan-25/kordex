@@ -9,7 +9,7 @@ import (
 )
 
 // Readiness is unknown when inventory or the reporting identity is stale.
-const clusterFresh = `coalesce(c.last_heartbeat_at>now()-interval '90 seconds' AND c.observed_at>now()-interval '90 seconds' AND EXISTS(SELECT 1 FROM agent_identities a WHERE a.cluster_id=c.id AND a.revoked_at IS NULL AND a.expires_at>now()),false)`
+const clusterFresh = `coalesce(c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL AND c.last_heartbeat_at>now()-interval '90 seconds' AND c.observed_at>now()-interval '90 seconds' AND EXISTS(SELECT 1 FROM agent_identities a WHERE a.cluster_id=c.id AND a.revoked_at IS NULL AND a.expires_at>now()),false)`
 const inventoryFresh = `coalesce(n.present AND n.last_seen_at>now()-interval '90 seconds' AND c.last_heartbeat_at>now()-interval '90 seconds' AND c.observed_at>now()-interval '90 seconds' AND EXISTS(SELECT 1 FROM agent_identities a WHERE a.cluster_id=c.id AND a.revoked_at IS NULL AND a.expires_at>now()),false)`
 const nodePressureConditions = `CASE WHEN jsonb_typeof(n.inventory->'conditions')='array' THEN n.inventory->'conditions' ELSE '[]'::jsonb END`
 const nodePressureComplete = `coalesce((SELECT count(DISTINCT pc->>'type')=3 FROM jsonb_array_elements(` + nodePressureConditions + `) pc WHERE pc->>'type' IN ('MemoryPressure','DiskPressure','PIDPressure') AND pc->>'status' IN ('True','False')),false)`
@@ -23,12 +23,15 @@ type DashboardSummary struct {
 	Fleets               int        `json:"fleets"`
 	Sites                int        `json:"sites"`
 	Clusters             int        `json:"clusters"`
+	ConnectedClusters    int        `json:"connectedClusters"`
 	Nodes                int        `json:"nodes"`
 	HealthyNodes         int        `json:"healthyNodes"`
 	DegradedNodes        int        `json:"degradedNodes"`
 	UnhealthyNodes       int        `json:"unhealthyNodes"`
 	UnknownNodes         int        `json:"unknownNodes"`
 	DisconnectedClusters int        `json:"disconnectedClusters"`
+	ExpiredIdentities    int        `json:"expiredIdentities"`
+	ExpiringIdentities   int        `json:"expiringIdentities"`
 	ActiveCampaigns      int        `json:"activeCampaigns"`
 	FailedOperations     int        `json:"failedOperations"`
 	PendingOperations    int        `json:"pendingOperations"`
@@ -42,17 +45,20 @@ func (s *Store) DashboardSummary(ctx context.Context, org string) (DashboardSumm
 	var v DashboardSummary
 	err := s.Pool.QueryRow(ctx, `WITH inventory AS (SELECT n.inventory,`+inventoryFresh+` fresh,
  `+nodePressureComplete+` pressure_complete,`+nodePressureActive+` pressure_active FROM nodes n JOIN clusters c ON c.id=n.cluster_id WHERE c.organization_id=$1)
- SELECT (SELECT count(*) FROM fleets WHERE organization_id=$1),(SELECT count(*) FROM sites WHERE organization_id=$1),(SELECT count(*) FROM clusters WHERE organization_id=$1),(SELECT count(*) FROM inventory),
+	 SELECT (SELECT count(*) FROM fleets WHERE organization_id=$1),(SELECT count(*) FROM sites WHERE organization_id=$1),(SELECT count(*) FROM clusters WHERE organization_id=$1),
+	 (SELECT count(*) FROM clusters c WHERE organization_id=$1 AND (`+clusterFresh+`)),(SELECT count(*) FROM inventory),
  (SELECT count(*) FROM inventory WHERE fresh AND (inventory->>'ready')::boolean AND pressure_complete AND NOT pressure_active),
  (SELECT count(*) FROM inventory WHERE fresh AND (inventory->>'ready')::boolean AND pressure_active),
  (SELECT count(*) FROM inventory WHERE fresh AND NOT (inventory->>'ready')::boolean),
  (SELECT count(*) FROM inventory WHERE NOT fresh OR (fresh AND (inventory->>'ready')::boolean AND NOT pressure_active AND NOT pressure_complete)),
- (SELECT count(*) FROM clusters c WHERE organization_id=$1 AND NOT (`+clusterFresh+`)),
+		 (SELECT count(*) FROM clusters c WHERE organization_id=$1 AND NOT (`+clusterFresh+`)),
+		 (SELECT count(*) FROM clusters c JOIN agent_identities a ON a.cluster_id=c.id WHERE c.organization_id=$1 AND c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL AND a.revoked_at IS NULL AND a.expires_at<=now()),
+		 (SELECT count(*) FROM clusters c JOIN agent_identities a ON a.cluster_id=c.id WHERE c.organization_id=$1 AND c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL AND a.revoked_at IS NULL AND a.expires_at>now() AND a.expires_at<=now()+interval '24 hours'),
  (SELECT count(*) FROM campaigns WHERE organization_id=$1 AND phase NOT IN ('Draft','Succeeded','Failed','Cancelled','CompletedWithFailures')),
  (SELECT count(*) FROM node_operations WHERE organization_id=$1 AND phase='Failed'),(SELECT count(*) FROM node_operations WHERE organization_id=$1 AND phase='Pending'),
  (SELECT count(*) FROM node_operations WHERE organization_id=$1 AND phase IN ('Blocked','RecoveryRequired')),
  (SELECT count(*) FROM operation_reservations r JOIN node_operations o ON o.id=r.operation_id WHERE r.organization_id=$1 AND r.released_at IS NULL AND o.phase NOT IN ('Succeeded','Failed','Cancelled')),
-	 (SELECT min(created_at) FROM node_operations WHERE organization_id=$1 AND phase='Pending'),now()`, org).Scan(&v.Fleets, &v.Sites, &v.Clusters, &v.Nodes, &v.HealthyNodes, &v.DegradedNodes, &v.UnhealthyNodes, &v.UnknownNodes, &v.DisconnectedClusters, &v.ActiveCampaigns, &v.FailedOperations, &v.PendingOperations, &v.BlockedOperations, &v.RetainedReservations, &v.OldestPendingAt, &v.ObservedAt)
+		 (SELECT min(created_at) FROM node_operations WHERE organization_id=$1 AND phase='Pending'),now()`, org).Scan(&v.Fleets, &v.Sites, &v.Clusters, &v.ConnectedClusters, &v.Nodes, &v.HealthyNodes, &v.DegradedNodes, &v.UnhealthyNodes, &v.UnknownNodes, &v.DisconnectedClusters, &v.ExpiredIdentities, &v.ExpiringIdentities, &v.ActiveCampaigns, &v.FailedOperations, &v.PendingOperations, &v.BlockedOperations, &v.RetainedReservations, &v.OldestPendingAt, &v.ObservedAt)
 	return v, err
 }
 

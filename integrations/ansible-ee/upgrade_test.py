@@ -240,6 +240,37 @@ class RequestContractTest(unittest.TestCase):
                     rejected["planDigest"] = "a" * 64
                 self.assert_rejected(rejected)
 
+    def test_restricted_debian_kernel_catalog_binds_exact_kernel_and_required_reboot(self) -> None:
+        payload = request("apply")
+        policy = payload["policy"]
+        expected = "6.12.57+deb13-amd64"
+        policy.update({
+            "schemaVersion": 2,
+            "osId": "debian",
+            "osMajor": "13",
+            "osMinor": "",
+            "osPointRelease": "13.8",
+            "playbookCatalogId": "kordex.os-upgrade.debian.restricted-kernel.v1",
+            "artifactMode": "OfflineArtifacts",
+            "reboot": "Required",
+            "expectedKernelVersion": expected,
+            "packages": [{"name": "linux-image-" + expected, "version": "6.12.57-1", "artifactSHA256": "d" * 64}],
+        })
+        payload["command"] = {"authorization": "{}", "signature": "A" * 88}
+        payload["planDigest"] = upgrade.upgrade_policy_digest(policy)
+        self.assertEqual(self.parse(payload)["policy"]["playbookCatalogId"], "kordex.os-upgrade.debian.restricted-kernel.v1")
+
+        for mutate in (
+            lambda candidate: candidate["policy"].update({"reboot": "Never"}),
+            lambda candidate: candidate["policy"]["packages"][0].update({"name": "linux-image-amd64"}),
+            lambda candidate: candidate["policy"]["packages"][0].pop("artifactSHA256"),
+        ):
+            rejected = json.loads(json.dumps(payload))
+            mutate(rejected)
+            if rejected["policy"]["packages"][0].get("artifactSHA256"):
+                rejected["planDigest"] = upgrade.upgrade_policy_digest(rejected["policy"])
+            self.assert_rejected(rejected)
+
     def test_offline_artifact_digest_matches_go_protocol_canonicalization(self) -> None:
         policy = request("apply")["policy"]
         policy.update({
@@ -457,7 +488,10 @@ class CatalogContractTest(unittest.TestCase):
             for release in entry["osReleases"]:
                 identity = (release["osId"], release["major"], release["minor"])
                 if identity in releases:
-                    self.assertEqual(catalog_id, "kordex.os-upgrade.debian.restricted.v1", "only the separately opted-in restricted profile may share a supported OS tuple")
+                    self.assertIn(catalog_id, (
+                        "kordex.os-upgrade.debian.restricted.v1",
+                        "kordex.os-upgrade.debian.restricted-kernel.v1",
+                    ), "only separately opted-in restricted profiles may share the Debian 13 release tuple")
                 else:
                     releases[identity] = entry["osFamily"]
         self.assertEqual(releases, {**upgrade.SUPPORTED_OS_RELEASES, ("rhel", "9", "8"): "rhel"})
@@ -606,7 +640,7 @@ class PlaybookPreflightTest(unittest.TestCase):
                     text=True, capture_output=True, timeout=60, check=False)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_restricted_debian_playbook_uses_no_become_and_one_fixed_sudo_entrypoint(self) -> None:
+    def test_restricted_debian_playbook_uses_no_become_and_fixed_sudo_entrypoint(self) -> None:
         play = yaml.safe_load((Path(__file__).with_name("upgrade-debian-restricted.yml")).read_text(encoding="utf-8"))[0]
         self.assertFalse(play.get("become", False))
         helper_tasks = []
@@ -617,19 +651,28 @@ class PlaybookPreflightTest(unittest.TestCase):
                 argv = command.get("argv", [])
                 if argv and argv[0] == "sudo":
                     helper_tasks.append(task)
-        self.assertEqual(len(helper_tasks), 1)
-        helper = helper_tasks[0]["ansible.builtin.command"]
-        self.assertEqual(helper["argv"], ["sudo", "-n", "/usr/local/libexec/kordex-host-executor"])
-        self.assertIn("kordex_request.command", helper["stdin"])
-        self.assertIn("kordex_policy", helper["stdin"])
-        self.assertIn("expectedBootId", helper["stdin"])
-        self.assertIn("kordex_request.node.bootId", helper["stdin"])
-        self.assertNotIn("become", helper_tasks[0])
+        self.assertEqual(len(helper_tasks), 3)
+        for task in helper_tasks:
+            helper = task["ansible.builtin.command"]
+            self.assertEqual(helper["argv"], ["sudo", "-n", "/usr/local/libexec/kordex-host-executor"])
+            self.assertIn("kordex_request.command", helper["stdin"])
+            self.assertIn("kordex_policy", helper["stdin"])
+            self.assertIn("expectedBootId", helper["stdin"])
+            self.assertIn("kordex_request.node.bootId", helper["stdin"])
+            self.assertNotIn("become", task)
+        reboot_helper = next(task["ansible.builtin.command"] for task in helper_tasks if task.get("name") == "Request the exact checkpointed kernel reboot through the restricted helper")
+        self.assertIn("'rebootAuthorized': true", reboot_helper["stdin"])
         identity_assertion = next(task for task in play["tasks"] if task.get("name") == "Require the non-root Debian restricted profile")
         self.assertIn("ansible_facts.user_uid != 0", identity_assertion["ansible.builtin.assert"]["that"])
         baseline = next(task for task in play["tasks"] if task.get("name") == "Read requested installed package versions without privilege escalation")
         self.assertIn("${db:Status-Status}", baseline["ansible.builtin.command"]["argv"][2])
         self.assertFalse(baseline["ansible.builtin.command"]["expand_argument_vars"])
+        absent_kernel = next(task for task in play["tasks"] if task.get("name") == "Require installed packages except the exact new kernel release package")
+        self.assertTrue(any("linux-image-" in condition and "item.rc == 1" in condition for condition in absent_kernel["ansible.builtin.assert"]["that"]))
+        secure_boot = next(task for task in play["tasks"] if task.get("name") == "Reject enabled or unreadable UEFI Secure Boot state")
+        self.assertIn("kordex_secure_boot_state.stdout | trim == '0'", secure_boot["ansible.builtin.assert"]["that"])
+        secure_boot_read = next(task for task in play["tasks"] if task.get("name") == "Read UEFI Secure Boot state when firmware exposes it")
+        self.assertIn("SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c", secure_boot_read["ansible.builtin.command"]["argv"][-1])
         self.assertNotIn("args", baseline)
 
     def test_restricted_helper_result_is_bound_to_the_signed_authorization(self) -> None:

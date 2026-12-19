@@ -17,11 +17,13 @@ type Config struct {
 	LocalDevelopment                                              bool
 	OIDCIssuer, OIDCAudience, OIDCTokenMode, OIDCAccessClientID   string
 	OIDCAccessRequiredScopes                                      []string
+	RecoveryRequiredACR                                           string
+	RequireTwoPersonRecovery                                      bool
 	AllowBootstrap                                                bool
 }
 
 func Load() (Config, error) {
-	c := Config{Address: os.Getenv("KORDEX_LISTEN_ADDRESS"), MetricsAddress: os.Getenv("KORDEX_METRICS_LISTEN_ADDRESS"), DatabaseURL: os.Getenv("DATABASE_URL"), AdminToken: os.Getenv("KORDEX_ADMIN_TOKEN"), ProductName: os.Getenv("KORDEX_PRODUCT_NAME"), LocalDevelopment: os.Getenv("KORDEX_LOCAL_DEVELOPMENT") == "true"}
+	c := Config{Address: os.Getenv("KORDEX_LISTEN_ADDRESS"), MetricsAddress: os.Getenv("KORDEX_METRICS_LISTEN_ADDRESS"), DatabaseURL: os.Getenv("DATABASE_URL"), AdminToken: os.Getenv("KORDEX_ADMIN_TOKEN"), ProductName: os.Getenv("KORDEX_PRODUCT_NAME"), LocalDevelopment: os.Getenv("KORDEX_LOCAL_DEVELOPMENT") == "true", RequireTwoPersonRecovery: true}
 	c.APIRateLimitRPS, c.APIRateLimitBurst = 20, 600
 	if value := os.Getenv("KORDEX_API_RATE_LIMIT_RPS"); value != "" {
 		parsed, err := strconv.ParseFloat(value, 64)
@@ -45,6 +47,14 @@ func Load() (Config, error) {
 	}
 	c.OIDCAccessClientID = os.Getenv("KORDEX_OIDC_ACCESS_CLIENT_ID")
 	c.OIDCAccessRequiredScopes = strings.Fields(os.Getenv("KORDEX_OIDC_ACCESS_REQUIRED_SCOPES"))
+	c.RecoveryRequiredACR = strings.TrimSpace(os.Getenv("KORDEX_RECOVERY_REQUIRED_ACR"))
+	if value := os.Getenv("KORDEX_REQUIRE_TWO_PERSON_RECOVERY"); value != "" {
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return c, fmt.Errorf("KORDEX_REQUIRE_TWO_PERSON_RECOVERY must be true or false")
+		}
+		c.RequireTwoPersonRecovery = parsed
+	}
 	if port := os.Getenv("PORT"); c.Address == "" && port != "" {
 		c.Address = ":" + port
 	}
@@ -76,6 +86,12 @@ func Load() (Config, error) {
 	c.AllowBootstrap = c.OIDCIssuer == "" && (c.LocalDevelopment || (ip != nil && ip.IsLoopback()))
 	if (c.OIDCIssuer == "") != (c.OIDCAudience == "") {
 		return c, fmt.Errorf("OIDC issuer and audience must be configured together")
+	}
+	if c.RecoveryRequiredACR != "" && (c.OIDCIssuer == "" || !validOIDCIdentifier(c.RecoveryRequiredACR)) {
+		return c, fmt.Errorf("KORDEX_RECOVERY_REQUIRED_ACR requires OIDC and a valid ACR value")
+	}
+	if !c.RequireTwoPersonRecovery && (c.OIDCIssuer == "" || c.RecoveryRequiredACR == "") {
+		return c, fmt.Errorf("single-owner recovery requires OIDC and KORDEX_RECOVERY_REQUIRED_ACR; two-person recovery remains the default")
 	}
 	if c.OIDCTokenMode != "id_token" && c.OIDCTokenMode != "access_token" {
 		return c, fmt.Errorf("KORDEX_OIDC_TOKEN_MODE must be id_token or access_token")

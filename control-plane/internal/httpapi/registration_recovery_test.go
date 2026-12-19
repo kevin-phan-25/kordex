@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -33,9 +34,11 @@ type registrationRecoveryIdentityRepository struct {
 	Repository
 	FleetRepository
 	RegistrationRecoveryRepository
-	roles      map[string]string
-	gotSubject string
-	gotActor   string
+	roles          map[string]string
+	gotSubject     string
+	gotActor       string
+	activeRecovery store.RegistrationRecoveryReview
+	hasActive      bool
 }
 
 func (r *registrationRecoveryIdentityRepository) Membership(_ context.Context, _, subject string) (string, error) {
@@ -54,6 +57,29 @@ func (r *registrationRecoveryIdentityRepository) RevokeToken(context.Context, []
 func (r *registrationRecoveryIdentityRepository) RegisterRegistrationRecoveryOperatorKey(_ context.Context, _, _, subject, actor, _ string, _ ed25519.PublicKey) error {
 	r.gotSubject, r.gotActor = subject, actor
 	return nil
+}
+
+func (r *registrationRecoveryIdentityRepository) GetActiveRegistrationRecovery(context.Context, string, string) (store.RegistrationRecoveryReview, bool, error) {
+	return r.activeRecovery, r.hasActive, nil
+}
+
+func TestRegistrationRecoveryCollectionResumesExistingRequestForViewer(t *testing.T) {
+	const subject = "verified-viewer"
+	const organization = "55555555-5555-4555-8555-555555555555"
+	const cluster = "a9fa8677-6480-4581-8cde-949b6577eb5c"
+	const recoveryID = "b597ba54-6730-4ca4-add3-5ab7374fb1ed"
+	repo := &registrationRecoveryIdentityRepository{
+		roles: map[string]string{subject: "viewer"}, hasActive: true,
+		activeRecovery: store.RegistrationRecoveryReview{Recovery: store.RegistrationRecovery{ID: recoveryID, ClusterID: cluster, State: "PendingApproval", Mode: protocol.RecoveryModeIndependent, InitiatedBy: "oidc:operator", CreatedAt: time.Now().UTC()}},
+	}
+	handler := NewWithOptions(repo, "", "Kordex", slog.New(slog.NewTextHandler(io.Discard, nil)), Options{Verifier: registrationRecoveryIdentityVerifier{"viewer-token": subject}})
+	req := httptest.NewRequest(http.MethodGet, "/v1/organizations/"+organization+"/clusters/"+cluster+"/registration-recoveries", nil)
+	req.Header.Set("Authorization", "Bearer viewer-token")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, req)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), recoveryID) {
+		t.Fatalf("viewer could not discover active recovery: status=%d body=%s", response.Code, response.Body.String())
+	}
 }
 
 func TestRegistrationRecoveryOperatorKeyUsesVerifiedSubjectAndPrefixedAuditActor(t *testing.T) {

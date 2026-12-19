@@ -242,6 +242,14 @@ VALUES($1,$2,$3,$4,'Revoked',now(),'recovery approval race fixture')`, raceEvide
 	if err != nil {
 		t.Fatalf("could not prepare reused-key approval regression: %v", err)
 	}
+	retriedRecovery, err := db.InitiateRegistrationRecovery(ctx, org.ID, raceCluster.ID, "oidc:reused-key-initiator", protocol.RecoveryModeIndependent, store.NewID())
+	if err != nil || retriedRecovery.ID != raceRecovery.ID || !retriedRecovery.Resumed {
+		t.Fatalf("retry did not resume the existing recovery: first=%+v retry=%+v err=%v", raceRecovery, retriedRecovery, err)
+	}
+	activeReview, found, err := db.GetActiveRegistrationRecovery(ctx, org.ID, raceCluster.ID)
+	if err != nil || !found || activeReview.Recovery.ID != raceRecovery.ID {
+		t.Fatalf("active recovery lookup failed: review=%+v found=%t err=%v", activeReview, found, err)
+	}
 	if _, _, err = db.ApproveRegistrationRecovery(ctx, org.ID, raceCluster.ID, raceRecovery.ID, "oidc:reused-key-approver", store.NewID(), private); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("approval issued authorization for a key added to used-key history: %v", err)
 	}
@@ -293,28 +301,37 @@ VALUES($1,$2,$3,$4,'Revoked',now(),'recovery approval race fixture')`, raceEvide
 	}
 	initiators := []string{"oidc:first", "oidc:second"}
 	var wg sync.WaitGroup
-	results := make(chan error, len(initiators))
+	type initiateResult struct {
+		recovery store.RegistrationRecovery
+		err      error
+	}
+	results := make(chan initiateResult, len(initiators))
 	for _, actor := range initiators {
 		wg.Add(1)
 		go func(actor string) {
 			defer wg.Done()
-			_, initiateErr := db.InitiateRegistrationRecovery(ctx, org.ID, cluster.ID, actor, protocol.RecoveryModeIndependent, store.NewID())
-			results <- initiateErr
+			recovery, initiateErr := db.InitiateRegistrationRecovery(ctx, org.ID, cluster.ID, actor, protocol.RecoveryModeIndependent, store.NewID())
+			results <- initiateResult{recovery: recovery, err: initiateErr}
 		}(actor)
 	}
 	wg.Wait()
 	close(results)
 	var initiatedBy string
 	successes := 0
+	var concurrentRecoveryID string
 	for result := range results {
-		if result == nil {
+		if result.err == nil {
 			successes++
-		} else if !errors.Is(result, store.ErrConflict) {
-			t.Fatalf("concurrent recovery initiation error = %v", result)
+			if concurrentRecoveryID != "" && concurrentRecoveryID != result.recovery.ID {
+				t.Fatalf("concurrent retry created a second recovery: %s != %s", concurrentRecoveryID, result.recovery.ID)
+			}
+			concurrentRecoveryID = result.recovery.ID
+		} else {
+			t.Fatalf("concurrent recovery initiation error = %v", result.err)
 		}
 	}
-	if successes != 1 {
-		t.Fatalf("simultaneous recovery initiations succeeded %d times; want exactly one", successes)
+	if successes != len(initiators) {
+		t.Fatalf("simultaneous recovery retries succeeded %d times; want all %d to resume", successes, len(initiators))
 	}
 	var recoveryID string
 	var initiator string
@@ -603,43 +620,48 @@ VALUES ($1,$2,$3,$4,1,$5,$6::jsonb)`, unappliedRecoveryID, org.ID, cluster.ID, p
 		}
 		candidates[i] = item
 	}
-	results = make(chan error, len(candidates))
+	evidenceResults = make(chan error, len(candidates))
 	for _, item := range candidates {
 		wg.Add(1)
 		go func(item candidate) {
 			defer wg.Done()
-			results <- db.RecordRegistrationRecoveryEvidence(ctx, item.evidence)
+			evidenceResults <- db.RecordRegistrationRecoveryEvidence(ctx, item.evidence)
 		}(item)
 	}
 	wg.Wait()
-	close(results)
-	for result := range results {
+	close(evidenceResults)
+	for result := range evidenceResults {
 		if result != nil {
 			t.Fatalf("simultaneous competing candidate evidence failed: %v", result)
 		}
 	}
 	initiators = []string{"oidc:recovery-operator-a", "oidc:recovery-operator-b"}
-	results = make(chan error, len(initiators))
+	results = make(chan initiateResult, len(initiators))
 	for _, actor := range initiators {
 		wg.Add(1)
 		go func(actor string) {
 			defer wg.Done()
-			_, initiateErr := db.InitiateRegistrationRecovery(ctx, org.ID, permanentClusterID, actor, protocol.RecoveryModeIndependent, store.NewID())
-			results <- initiateErr
+			recovery, initiateErr := db.InitiateRegistrationRecovery(ctx, org.ID, permanentClusterID, actor, protocol.RecoveryModeIndependent, store.NewID())
+			results <- initiateResult{recovery: recovery, err: initiateErr}
 		}(actor)
 	}
 	wg.Wait()
 	close(results)
 	initiationWinners := 0
+	var competingRecovery string
 	for result := range results {
-		if result == nil {
+		if result.err == nil {
 			initiationWinners++
-		} else if !errors.Is(result, store.ErrConflict) {
-			t.Fatalf("competing registration recovery initiation failed unexpectedly: %v", result)
+			if competingRecovery != "" && competingRecovery != result.recovery.ID {
+				t.Fatalf("competing retry created a second recovery: %s != %s", competingRecovery, result.recovery.ID)
+			}
+			competingRecovery = result.recovery.ID
+		} else {
+			t.Fatalf("competing registration recovery initiation failed unexpectedly: %v", result.err)
 		}
 	}
-	if initiationWinners != 1 {
-		t.Fatalf("competing candidate recoveries initiated %d times; want one", initiationWinners)
+	if initiationWinners != len(initiators) {
+		t.Fatalf("competing candidate recovery retries returned %d results; want %d existing request references", initiationWinners, len(initiators))
 	}
 	var competingRecoveryID, competingInitiator, competingCandidate string
 	if err = db.Pool.QueryRow(ctx, `SELECT r.id::text,r.initiated_by,e.new_registration_id::text FROM registration_recoveries r JOIN registration_recovery_evidence e ON e.id=r.evidence_id WHERE r.cluster_id=$1 AND r.state='PendingApproval'`, permanentClusterID).Scan(&competingRecoveryID, &competingInitiator, &competingCandidate); err != nil {

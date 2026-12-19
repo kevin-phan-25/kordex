@@ -164,6 +164,39 @@ func TestRestrictedDebianCatalogIsOptInAndNeverAuthorizesReboot(t *testing.T) {
 	}
 }
 
+func TestRestrictedDebianKernelCatalogRequiresExactKernelPackageAndReboot(t *testing.T) {
+	policy := validUpgradePolicyForTest()
+	policy.SchemaVersion = 2
+	policy.OSID = "debian"
+	policy.OSMajor = "13"
+	policy.OSMinor = ""
+	policy.OSPointRelease = "13.8"
+	policy.PlaybookCatalogID = DebianRestrictedKernelCatalogID
+	policy.ArtifactMode = "OfflineArtifacts"
+	policy.ExpectedKernelVersion = "6.12.57+deb13-amd64"
+	policy.Reboot = RebootRequired
+	policy.Packages = []PackagePin{{Name: "linux-image-" + policy.ExpectedKernelVersion, Version: "6.12.57-1", ArtifactSHA256: strings.Repeat("d", 64)}}
+	if err := policy.Validate(); err != nil {
+		t.Fatalf("valid restricted Debian kernel plan rejected: %v", err)
+	}
+
+	wrongPackage := policy.DeepCopy()
+	wrongPackage.Packages[0].Name = "linux-image-amd64"
+	if err := wrongPackage.Validate(); err == nil {
+		t.Fatal("restricted kernel catalog accepted a floating meta-package instead of the exact running-kernel package")
+	}
+	noReboot := policy.DeepCopy()
+	noReboot.Reboot = RebootNever
+	if err := noReboot.Validate(); err == nil {
+		t.Fatal("restricted kernel catalog accepted a package plan without explicit reboot policy")
+	}
+	missingDigest := policy.DeepCopy()
+	missingDigest.Packages[0].ArtifactSHA256 = ""
+	if err := missingDigest.Validate(); err == nil {
+		t.Fatal("restricted kernel catalog accepted an unverified package artifact")
+	}
+}
+
 func TestUpgradePolicyBindsDebianStablePointAndRHELMinor(t *testing.T) {
 	debian := validUpgradePolicyForTest()
 	debian.OSID, debian.OSMajor, debian.OSMinor = "debian", "13", ""

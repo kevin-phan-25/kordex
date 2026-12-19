@@ -6,7 +6,7 @@ trap 'rm -rf "$TMP"' EXIT
 BUNDLE="$TMP/bundle"
 mkdir -p "$BUNDLE/scripts" "$BUNDLE/ansible-ee"
 cp "$ROOT/scripts/verify-image-lock.sh" "$BUNDLE/scripts/verify-image-lock.sh"
-cp "$ROOT/integrations/ansible-ee/upgrade-debian.yml" "$ROOT/integrations/ansible-ee/upgrade-rhel.yml" "$ROOT/integrations/ansible-ee/collections.lock" "$BUNDLE/ansible-ee/"
+cp "$ROOT/integrations/ansible-ee/upgrade-debian.yml" "$ROOT/integrations/ansible-ee/upgrade-debian-restricted.yml" "$ROOT/integrations/ansible-ee/upgrade-rhel.yml" "$ROOT/integrations/ansible-ee/collections.lock" "$BUNDLE/ansible-ee/"
 printf 'verified-bundle-fixture\n' > "$BUNDLE/SHA256SUMS"
 openssl genpkey -algorithm ED25519 -out "$TMP/release-private.pem"
 openssl pkey -in "$TMP/release-private.pem" -pubout -out "$TMP/release-public.pem"
@@ -113,6 +113,30 @@ fi
 if python3 "$ROOT/scripts/generate-offline-upgrade-policy.py" "$BUNDLE" "$LOCK" "$TMP/bad-rpm.json" \
   --family rhel --os-id rhel --os-major 9 --os-minor 9 --os-point-release 9.9 --name bad-rpm --selector pool=workers --package kernel=6.1.0 >/dev/null 2>&1; then
   echo 'accepted RPM package pin without a release component' >&2; exit 1
+fi
+python3 "$ROOT/scripts/generate-offline-upgrade-policy.py" "$BUNDLE" "$LOCK" "$TMP/restricted-debian-kernel.json" \
+  --family debian --os-id debian --os-major 13 --os-point-release 13.8 --name debian13-kernel \
+  --selector pool=workers --artifact-mode OfflineArtifacts --restricted-debian-kernel \
+  --package linux-image-6.12.57+deb13-amd64=6.12.57-1 \
+  --artifact-sha256 linux-image-6.12.57+deb13-amd64=$(printf 'c%.0s' {1..64}) \
+  --reboot Required --expected-kernel-version 6.12.57+deb13-amd64 >/dev/null
+python3 - "$TMP/restricted-debian-kernel.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+plan = json.loads(Path(sys.argv[1]).read_text())["spec"]["upgrade"]
+assert plan["playbookCatalogId"] == "kordex.os-upgrade.debian.restricted-kernel.v1"
+assert plan["reboot"] == "Required"
+assert plan["expectedKernelVersion"] == "6.12.57+deb13-amd64"
+assert plan["packages"] == [{"name": "linux-image-6.12.57+deb13-amd64", "version": "6.12.57-1", "artifactSHA256": "c" * 64}]
+PY
+if python3 "$ROOT/scripts/generate-offline-upgrade-policy.py" "$BUNDLE" "$LOCK" "$TMP/restricted-kernel-missing-reboot.json" \
+  --family debian --os-id debian --os-major 13 --os-point-release 13.8 --name restricted-kernel-no-reboot \
+  --selector pool=workers --artifact-mode OfflineArtifacts --restricted-debian-kernel \
+  --package linux-image-6.12.57+deb13-amd64=6.12.57-1 \
+  --artifact-sha256 linux-image-6.12.57+deb13-amd64=$(printf 'c%.0s' {1..64}) \
+  --expected-kernel-version 6.12.57+deb13-amd64 >/dev/null 2>&1; then
+  echo 'accepted restricted Debian kernel policy without explicit reboot authorization' >&2; exit 1
 fi
 python3 "$ROOT/scripts/generate-offline-upgrade-policy.py" "$BUNDLE" "$LOCK" "$TMP/rhel-policy.json" \
   --family rhel --os-id rhel --os-major 9 --os-minor 9 --os-point-release 9.9 --name rhel-kernel-workers --selector pool=workers \

@@ -119,18 +119,19 @@ func TestFailedTerminalUpgradeJobIsNotCancelledBeforeDiagnosticRetention(t *test
 
 func TestRebootJobRequiresVerifiedPackageCheckpoint(t *testing.T) {
 	policy := protocol.UpgradePolicy{
-		SchemaVersion: 1,
+		SchemaVersion: 2,
 		ID:            "debian-test",
-		OSFamily:      "debian", OSID: "ubuntu", OSMajor: "24", OSMinor: "04",
+		OSFamily:      "debian", OSID: "debian", OSMajor: "13", OSMinor: "", OSPointRelease: "13.8",
+		ArtifactMode:     "OfflineArtifacts",
 		ExecutionBackend: "ansible-ee", ActionMarkerVersion: 1,
-		PlaybookCatalogID:     "kordex.os-upgrade.debian.v2",
+		PlaybookCatalogID:     protocol.DebianRestrictedKernelCatalogID,
 		ExecutionEnvironment:  "registry.example/kordex/ee@sha256:" + strings.Repeat("a", 64),
 		PlaybookDigest:        strings.Repeat("b", 64),
 		CollectionsDigest:     strings.Repeat("c", 64),
-		Packages:              []protocol.PackagePin{{Name: "linux-image-generic", Version: "6.1.0-1"}},
-		ExpectedKernelVersion: "6.1.0-1-generic",
+		Packages:              []protocol.PackagePin{{Name: "linux-image-6.12.57+deb13-amd64", Version: "6.12.57-1", ArtifactSHA256: strings.Repeat("d", 64)}},
+		ExpectedKernelVersion: "6.12.57+deb13-amd64",
 		Channel:               "stable",
-		Reboot:                protocol.RebootIfNeeded,
+		Reboot:                protocol.RebootRequired,
 		ExecutionTimeout:      time.Minute,
 		RebootTimeout:         time.Minute,
 		VerificationTimeout:   time.Minute,
@@ -155,7 +156,7 @@ func TestRebootJobRequiresVerifiedPackageCheckpoint(t *testing.T) {
 			Phase: execution.EEPhaseApply, Reference: "kordex-ee-receipt", Digest: strings.Repeat("e", 64),
 			MachineID: strings.Repeat("d", 32), BootIDBefore: "33333333-3333-4333-8333-333333333333", BootIDAfter: "33333333-3333-4333-8333-333333333333",
 			ExpectedKernelVersion: policy.ExpectedKernelVersion, RebootRequired: true,
-			Packages: map[string]string{"linux-image-generic": "6.1.0-1"}, CompletedAt: metav1.Now(),
+			Packages: map[string]string{"linux-image-6.12.57+deb13-amd64": "6.12.57-1"}, CompletedAt: metav1.Now(),
 			ActionMarker: &protocol.ActionMarkerEvidence{Version: 1, OperationID: testOperation, ActionDigest: digest, NodeUID: permit.NodeUID,
 				MachineID: strings.Repeat("d", 32), BootID: "33333333-3333-4333-8333-333333333333", Phase: "packages-verified", Sequence: 2, SHA256: strings.Repeat("f", 64)},
 		}},
@@ -168,7 +169,7 @@ func TestRebootJobRequiresVerifiedPackageCheckpoint(t *testing.T) {
 	if !request.RebootAuthorized {
 		t.Fatal("verified package receipt did not authorize reboot Job")
 	}
-	m.Status.UpgradeCheckpoint.Receipts[0].Packages["linux-image-generic"] = "6.1.0-2"
+	m.Status.UpgradeCheckpoint.Receipts[0].Packages["linux-image-6.12.57+deb13-amd64"] = "6.12.57-2"
 	if _, err = upgradeJobRequest(m, permit, node, policy, execution.EEPhaseReboot); err == nil {
 		t.Fatal("package receipt for a different version authorized reboot")
 	}
