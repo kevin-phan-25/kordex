@@ -171,6 +171,9 @@ func TestSingleOwnerCompromisedKeyRotationAndRegistrationRecovery(t *testing.T) 
 	if err != nil {
 		t.Fatalf("initiate independent-evidence registration recovery: %v", err)
 	}
+	if _, err = db.SetRecoveryApprovalMode(ctx, org.ID, "owner", "oidc:owner", store.NewID(), store.RecoveryApprovalSingleOwner, store.RecoveryApprovalTwoPerson, "verify pending recovery blocks policy transition"); !errors.Is(err, store.ErrRecoveryActionsPending) {
+		t.Fatalf("pending recovery was not reported as a distinct policy blocker: %v", err)
+	}
 	managementPublic, managementPrivate, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)

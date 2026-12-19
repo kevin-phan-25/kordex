@@ -68,7 +68,7 @@ func (s *Store) SetRecoveryApprovalMode(ctx context.Context, organizationID, sub
 			return "", err
 		}
 		if pending != 0 {
-			return "", ErrConflict
+			return "", fmt.Errorf("%w: %w", ErrRecoveryActionsPending, ErrConflict)
 		}
 	}
 	var role string

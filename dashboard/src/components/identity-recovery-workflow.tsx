@@ -159,6 +159,7 @@ export function IdentityRecoveryWorkflow({cluster,organizationID,role,subject,in
       const payload=await response.json().catch(()=>null) as {error?:string;mode?:string;auditRecorded?:boolean;requestId?:string}|null
       if(!response.ok){
         const stepUpMessage=payload?.error?explainStepUp(payload.error):''
+        if(payload?.error==='recovery_actions_pending')throw new Error('A registration recovery or recovery-key rotation is already pending. Complete or withdraw it through the audited workflow before changing recovery policy.'+requestReference(response,payload))
         throw new Error((stepUpMessage||(payload?.error?`Policy change rejected (${payload.error}). Check the current policy and pending recovery actions.`:`Policy change rejected (HTTP ${response.status}).`))+requestReference(response,payload))
       }
       if(payload?.mode!==nextMode||payload.auditRecorded!==true)throw new Error('The Hub did not confirm the audited policy change. Refresh policy status before retrying.')

@@ -26,6 +26,7 @@ var ErrRecoveryEvidenceStale = errors.New("registration recovery evidence is sta
 var ErrRecoveryEvidenceInvalid = errors.New("registration recovery evidence is invalid")
 var ErrRecoveryModeMismatch = errors.New("registration recovery mode does not match evidence")
 var ErrRecoverySafetyBlocked = errors.New("registration recovery safety preconditions are not met")
+var ErrRecoveryActionsPending = errors.New("recovery actions must be resolved before changing policy")
 
 type Organization struct {
 	ID        string    `json:"id"`

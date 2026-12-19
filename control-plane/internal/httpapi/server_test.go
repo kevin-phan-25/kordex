@@ -177,7 +177,7 @@ func TestRecoveryPreconditionErrorsHaveDistinctSafeCodes(t *testing.T) {
 	for _, tc := range []struct {
 		err  error
 		code string
-	}{{store.ErrRecoveryEvidenceUnavailable, "recovery_evidence_unavailable"}, {store.ErrRecoveryEvidenceStale, "recovery_evidence_stale"}, {store.ErrRecoveryEvidenceInvalid, "recovery_evidence_invalid"}, {store.ErrRecoveryModeMismatch, "recovery_mode_mismatch"}, {store.ErrRecoverySafetyBlocked, "recovery_safety_blocked"}} {
+	}{{store.ErrRecoveryEvidenceUnavailable, "recovery_evidence_unavailable"}, {store.ErrRecoveryEvidenceStale, "recovery_evidence_stale"}, {store.ErrRecoveryEvidenceInvalid, "recovery_evidence_invalid"}, {store.ErrRecoveryModeMismatch, "recovery_mode_mismatch"}, {store.ErrRecoverySafetyBlocked, "recovery_safety_blocked"}, {store.ErrRecoveryActionsPending, "recovery_actions_pending"}} {
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest(http.MethodPost, "/", nil)
 		s.failure(w, r, tc.err)

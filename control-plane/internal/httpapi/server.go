@@ -612,6 +612,7 @@ func (s *Server) failure(w http.ResponseWriter, r *http.Request, err error) {
 		{store.ErrRecoveryEvidenceInvalid, "recovery_evidence_invalid"},
 		{store.ErrRecoveryModeMismatch, "recovery_mode_mismatch"},
 		{store.ErrRecoverySafetyBlocked, "recovery_safety_blocked"},
+		{store.ErrRecoveryActionsPending, "recovery_actions_pending"},
 	} {
 		if errors.Is(err, diagnostic.err) {
 			problem(w, http.StatusConflict, diagnostic.code)
