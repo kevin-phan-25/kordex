@@ -415,12 +415,12 @@ func newHandler(target *url.URL, byIdentity map[string]Mapping, opts Options, al
 			return
 		}
 		if r.URL == nil {
-			http.Error(w, "invalid request target", http.StatusBadRequest)
+			writeRelayProblem(w, http.StatusBadRequest, "relay_request_target_invalid")
 			return
 		}
 		route, allowed := matchRoute(r)
 		if !canonicalTarget(r) {
-			http.Error(w, "invalid request target", http.StatusBadRequest)
+			writeRelayProblem(w, http.StatusBadRequest, "relay_request_target_invalid")
 			return
 		}
 		if !allowed {
@@ -448,11 +448,7 @@ func newHandler(target *url.URL, byIdentity map[string]Mapping, opts Options, al
 			// which makes a safe relay mapping defect indistinguishable from a
 			// Hub API outage.
 			code := relayHeaderProblemCode(err)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(struct {
-				Error string `json:"error"`
-			}{Error: code})
+			writeRelayProblem(w, http.StatusBadRequest, code)
 			return
 		}
 		if r.ContentLength > opts.MaxRequestBytes {
@@ -464,7 +460,7 @@ func newHandler(target *url.URL, byIdentity map[string]Mapping, opts Options, al
 			var err error
 			body, err = io.ReadAll(io.LimitReader(r.Body, opts.MaxRequestBytes+1))
 			if err != nil {
-				http.Error(w, "invalid request body", http.StatusBadRequest)
+				writeRelayProblem(w, http.StatusBadRequest, "relay_request_body_invalid")
 				return
 			}
 		}
@@ -473,7 +469,7 @@ func newHandler(target *url.URL, byIdentity map[string]Mapping, opts Options, al
 			return
 		}
 		if route.Method == http.MethodGet && len(body) != 0 {
-			http.Error(w, "GET body not accepted", http.StatusBadRequest)
+			writeRelayProblem(w, http.StatusBadRequest, "relay_get_body_rejected")
 			return
 		}
 		if route.Path == "/v1/agent/enroll" {
@@ -546,6 +542,14 @@ func matchRoute(r *http.Request) (Route, bool) {
 		}
 	}
 	return Route{}, false
+}
+
+func writeRelayProblem(w http.ResponseWriter, status int, code string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(struct {
+		Error string `json:"error"`
+	}{Error: code})
 }
 
 func allowedMethod(path string) (string, bool) {
