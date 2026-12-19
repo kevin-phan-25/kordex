@@ -11,6 +11,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -25,6 +26,21 @@ import (
 	"testing"
 	"time"
 )
+
+func TestRelayHeaderProblemCodesAreBounded(t *testing.T) {
+	for _, test := range []struct {
+		input string
+		want  string
+	}{
+		{"recovery-only mapping cannot use this route or registration", "recovery_cluster_binding_invalid"},
+		{"signed cluster differs from certificate mapping", "agent_cluster_mapping_mismatch"},
+		{"caller-controlled-value must not be reflected", "invalid_agent_request"},
+	} {
+		if got := relayHeaderProblemCode(errors.New(test.input)); got != test.want {
+			t.Errorf("relayHeaderProblemCode(%q) = %q, want %q", test.input, got, test.want)
+		}
+	}
+}
 
 const (
 	testCluster  = "11111111-1111-4111-8111-111111111111"
