@@ -13,6 +13,7 @@ type Evidence={
   activeReservationCount:number;observedAt:string
 }
 type RecoveryPolicy={mode:'two_person'|'single_owner';singleOwnerRequires?:string[];enterpriseTwoPersonEnforced?:boolean}
+type RecoveryVerification={status:'active'|'required'|'expired';expiresAt?:string}
 export type IdentityRecoveryReview={recovery:Recovery;evidence:Evidence}
 
 export function IdentityRecoveryWorkflow({cluster,organizationID,role,subject,initialReview,initialError,hasRecoveryReference=false}:{
@@ -30,6 +31,7 @@ export function IdentityRecoveryWorkflow({cluster,organizationID,role,subject,in
   const [policyConfirmed,setPolicyConfirmed]=useState(false)
   const [policyError,setPolicyError]=useState('')
   const [stepUpRequired,setStepUpRequired]=useState(false)
+  const [verification,setVerification]=useState<RecoveryVerification|null>(null)
   const [discovering,setDiscovering]=useState(!initialReview&&!hasRecoveryReference)
   const [mode,setMode]=useState<'old-identity'|'independent-evidence'>(cluster.agentIdentityStatus==='Expired'?'independent-evidence':'old-identity')
   const [referenceProvided,setReferenceProvided]=useState(hasRecoveryReference)
@@ -38,6 +40,34 @@ export function IdentityRecoveryWorkflow({cluster,organizationID,role,subject,in
   const recoveryPath=review?`/recovery/identity?clusterId=${encodeURIComponent(cluster.id)}&recoveryId=${encodeURIComponent(review.recovery.id)}`:''
   const stepUpReturnTo=`/recovery/identity?clusterId=${encodeURIComponent(cluster.id)}${review?`&recoveryId=${encodeURIComponent(review.recovery.id)}`:''}`
   const stepUpHref=`/api/auth/login?step_up=1&return_to=${encodeURIComponent(stepUpReturnTo)}`
+
+  useEffect(()=>{
+    if(initialReview)setReview(initialReview)
+  },[initialReview])
+
+  useEffect(()=>{
+    if(initialError)setError(initialError)
+  },[initialError])
+
+  useEffect(()=>{
+    let active=true
+    const loadVerification=()=>{
+      void fetch('/api/session',{cache:'no-store'}).then(async response=>{
+        if(!response.ok)return
+        const value=await response.json() as {recoveryVerification?:RecoveryVerification}
+        if(active&&value.recoveryVerification){
+          setVerification(value.recoveryVerification)
+          if(value.recoveryVerification.status==='active')setStepUpRequired(false)
+        }
+      }).catch(()=>{})
+    }
+    loadVerification()
+    const onFocus=()=>loadVerification()
+    const onVisible=()=>{if(document.visibilityState==='visible')loadVerification()}
+    window.addEventListener('focus',onFocus)
+    document.addEventListener('visibilitychange',onVisible)
+    return()=>{active=false;window.removeEventListener('focus',onFocus);document.removeEventListener('visibilitychange',onVisible)}
+  },[organizationID])
 
   useEffect(()=>{
     let active=true
@@ -182,6 +212,14 @@ export function IdentityRecoveryWorkflow({cluster,organizationID,role,subject,in
           <p className="form-note">Configured policy: <strong>{recoveryPolicy.mode==='single_owner'?'single administrator (personal/development)':'two distinct administrators'}</strong>. Account count does not prove that two accounts represent independent people.</p>
           {recoveryPolicy.enterpriseTwoPersonEnforced?<div className="banner warning" role="status">This deployment enforces enterprise two-person recovery. The policy cannot be changed here.</div>:role!=='administrator'?<p className="form-note">Only an organization administrator can change recovery governance.</p>:<>
             <p className="form-note">Changing this setting never accepts an expired Agent identity or skips independent cluster evidence, local Operator checks, Lease fencing, replay protection, or audit logging.</p>
+            {verification&&<div className={`banner ${verification.status==='active'?'success':'warning'}`} role="status">
+              <strong>Recovery MFA verification:</strong>{' '}
+              {verification.status==='active'
+                ? `Active${verification.expiresAt?` until ${date(verification.expiresAt)}`:''}. This session satisfies the strong-authentication policy.`
+                : verification.status==='expired'
+                  ? 'Expired. Complete a fresh recovery sign-in below before changing policy or approving recovery.'
+                  : 'Required. This session does not include a recent strong MFA sign-in.'}
+            </div>}
             <div className="form-field"><label className="form-label" htmlFor="recovery-policy-reason">Reason for the policy change</label><textarea id="recovery-policy-reason" className="form-textarea" maxLength={512} value={policyReason} onChange={event=>setPolicyReason(event.target.value)} placeholder="For example: owner-operated personal development environment" disabled={policyBusy}/></div>
             <fieldset className="recovery-mode"><legend>Confirm this organization-level change</legend><label><input type="checkbox" checked={policyConfirmed} onChange={event=>setPolicyConfirmed(event.target.checked)} disabled={policyBusy}/> {recoveryPolicy.mode==='two_person'?'I confirm this is a personal or development organization and accept single-administrator recovery with strong step-up.':'I confirm that this organization should require a different administrator for recovery approval again.'} The change is audited and does not alter credentials or transfer a cluster Lease.</label></fieldset>
             <button className="button" type="button" disabled={policyBusy||!policyConfirmed||!policyReason.trim()} onClick={()=>void changeRecoveryPolicy()}>{policyBusy?<LoaderCircle size={14}/>:null}{recoveryPolicy.mode==='two_person'?'Enable single-owner recovery':'Restore two-person recovery'}</button>

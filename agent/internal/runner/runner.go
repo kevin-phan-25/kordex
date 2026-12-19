@@ -10,6 +10,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	k8sutiluuid "k8s.io/apimachinery/pkg/util/uuid"
@@ -555,6 +556,9 @@ func (r *Runner) Run(ctx context.Context) error {
 		if err != nil {
 			r.Logger.Warn("agent cycle failed", "error", err.Error())
 			backoff = nextRetryBackoff(backoff)
+			if strings.Contains(err.Error(), "registration recovery:") && backoff > 60*time.Second {
+				backoff = 60 * time.Second
+			}
 		} else {
 			r.Logger.Info("inventory synchronized")
 			backoff = interval
