@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 umask 077
+export PYTHONDONTWRITEBYTECODE=1
 
 helper=/usr/local/libexec/kordex-host-executor
 config=/etc/kordex/host-executor.json

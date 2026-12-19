@@ -583,6 +583,14 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
         if source_doc.is_symlink() or not source_doc.is_file():
             raise ReleaseError(f"customer-facing Community document is missing: {name}")
         shutil.copyfile(source_doc, docs_dir / name)
+    start_here_source = docs_root / "docs" / "START-HERE.md"
+    if start_here_source.is_symlink() or not start_here_source.is_file():
+        raise ReleaseError("customer-facing START-HERE quickstart is missing")
+    start_here_text = start_here_source.read_text(encoding="utf-8")
+    if not start_here_text.startswith("# Start Here"):
+        raise ReleaseError("customer-facing START-HERE quickstart has an unexpected title")
+    start_here_target = output_dir / "START-HERE.md"
+    start_here_target.write_text(start_here_text, encoding="utf-8")
     capability_source = docs_root / "docs" / "community-capability-matrix.md"
     if capability_source.is_symlink() or not capability_source.is_file():
         raise ReleaseError("customer-facing Community capability matrix is missing")
@@ -618,6 +626,36 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
     shutil.copyfile(seed_source, seed_target)
     seed_target.chmod(0o755)
     _copy_customer_diagnostic_tools(source_root, tools_dir)
+    quickstart_sources = (
+        ("scripts/kordex", "kordex"),
+        ("scripts/kordex-quickstart", "kordex-quickstart"),
+        ("scripts/kordex_quickstart.py", "kordex_quickstart.py"),
+    )
+    for source_rel, package_name in quickstart_sources:
+        source = source_root / source_rel
+        if source.is_symlink() or not source.is_file():
+            raise ReleaseError(f"source-free Quickstart file is missing or unsafe: {source_rel}")
+        target = tools_dir / package_name
+        shutil.copyfile(source, target)
+        target.chmod(0o755)
+    quickstart_image_lock = source_root / "scripts" / "quickstart-images.lock.json"
+    if quickstart_image_lock.is_symlink() or not quickstart_image_lock.is_file():
+        raise ReleaseError("Quickstart supporting-image lock is missing or unsafe")
+    quickstart_image_lock_target = tools_dir / "quickstart-images.lock.json"
+    shutil.copyfile(quickstart_image_lock, quickstart_image_lock_target)
+    try:
+        quickstart_image_inventory = json.loads(quickstart_image_lock_target.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ReleaseError("Quickstart supporting-image lock is invalid") from exc
+    if (not isinstance(quickstart_image_inventory, dict)
+            or quickstart_image_inventory.get("schemaVersion") != 1
+            or not isinstance(quickstart_image_inventory.get("images"), dict)
+            or set(quickstart_image_inventory["images"]) != {"postgres", "keycloak", "edge"}):
+        raise ReleaseError("Quickstart supporting-image lock has an invalid component inventory")
+    for component, item in quickstart_image_inventory["images"].items():
+        reference = str(item.get("reference", "")) if isinstance(item, dict) else ""
+        if not re.fullmatch(r"[a-z0-9./:-]+@sha256:[0-9a-f]{64}", reference):
+            raise ReleaseError(f"Quickstart supporting image is not digest-pinned: {component}")
     keygen_source = source_root / "api"
     if keygen_source.is_symlink() or not (keygen_source / "go.mod").is_file():
         raise ReleaseError("Community key-generation source is missing from the pinned product source")
@@ -650,6 +688,9 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
             "helmCharts": [entry["helmChart"] for entry in images],
             "kustomize": f"installers/kustomize-community-{tag}.tar.gz",
             "hubKustomize": f"installers/kustomize-hub-{tag}.tar.gz",
+            "startHere": "START-HERE.md",
+            "quickstartCommand": "tools/kordex",
+            "quickstartSupportingImages": "tools/quickstart-images.lock.json",
             "keyGenerator": "tools/kordex-keygen",
             "instructions": "INSTALLATION.md",
             "quickstart": "docs/community-quickstart.md",
@@ -665,6 +706,18 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
             "doctorGuide": "docs/kordex-doctor.md",
         },
         "tools": {
+            "quickstart": {
+                "path": "tools/kordex",
+                "support": ["tools/kordex-quickstart", "tools/kordex_quickstart.py"],
+                "sourceRevision": source_commit,
+                "sha256": files["tools/kordex"],
+                "defaultProfile": "quickstart",
+                "maintenanceEnabledByDefault": False,
+                "imageSelection": "digest-pinned-release-Helm-charts",
+                "documentation": "START-HERE.md",
+                "supportingImages": quickstart_image_inventory["images"],
+                "supportingImagesSha256": files["tools/quickstart-images.lock.json"],
+            },
             "seed_agent_identity_secret": {
                 "path": "tools/seed_agent_identity_secret.py",
                 "sourceRevision": source_commit,
@@ -969,6 +1022,16 @@ def _write_installation(path: Path, tag: str, source_commit: str, images: list[d
         "secret management are site-provided prerequisites. Python 3 is required for the "
         "guided read-only Kustomize enrollment helper included with the spoke installer. "
         "The extracted package also contains diagnostic and installation preflight tools under tools/.", "",
+        "## Recommended disposable Quickstart", "",
+        "After verifying the release checksums and signature, follow `START-HERE.md`. "
+        "The source-free `tools/kordex` command installs the bundled Quickstart profile "
+        "using the digest-pinned charts in this package, connects clusters in observer "
+        "mode, reports status, and performs a safe uninstall. This profile includes "
+        "PostgreSQL and Keycloak; it does not enable maintenance by default.", "",
+        "## Production or externally managed services", "",
+        "The remaining instructions cover the manually managed self-hosted profile. "
+        "Use customer-provided PostgreSQL, OIDC, HTTPS, certificates, and secret "
+        "management there; do not use the disposable Quickstart profile for production.", "",
         "## Generate signing keys", "",
         "The source-pinned `tools/kordex-keygen` utility is included for Linux/amd64. "
         "It writes the maintenance key seed in the format expected by the API and its "

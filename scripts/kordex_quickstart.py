@@ -44,9 +44,122 @@ ROOT = Path(__file__).resolve().parents[1]
 HUB_CHART = ROOT / "deployments/helm/kordex-control-plane"
 DASH_CHART = ROOT / "deployments/helm/kordex-dashboard"
 AGENT_CHART = ROOT / "deployments/helm/kordex-agent"
+SOURCE_CHARTS = {
+    "control-plane": HUB_CHART,
+    "dashboard": DASH_CHART,
+    "agent": AGENT_CHART,
+}
 
-ALLOWED_PROFILES = ("quickstart", "production", "airgap", "observer")
+ALLOWED_PROFILES = ("quickstart",)
 OIDC_CALLBACK_URI = "http://127.0.0.1:8765/callback"
+
+
+def _load_quickstart_images() -> Dict[str, str]:
+    if (ROOT / "release-manifest.json").is_file():
+        path = ROOT / "tools" / "quickstart-images.lock.json"
+    else:
+        path = ROOT / "scripts" / "quickstart-images.lock.json"
+    if path.is_symlink() or not path.is_file():
+        raise FileNotFoundError("Quickstart's digest-pinned supporting-image lock is missing")
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    rows = raw.get("images") if isinstance(raw, dict) and raw.get("schemaVersion") == 1 else None
+    required = {"postgres", "keycloak", "edge"}
+    if not isinstance(rows, dict) or set(rows) != required:
+        raise ValueError("Quickstart supporting-image lock has an invalid component set")
+    result: Dict[str, str] = {}
+    for name, row in rows.items():
+        reference = str(row.get("reference", "")) if isinstance(row, dict) else ""
+        architectures = row.get("architectures") if isinstance(row, dict) else None
+        if (not re.fullmatch(r"[a-z0-9./:-]+@sha256:[0-9a-f]{64}", reference)
+                or not isinstance(architectures, list) or not {"amd64", "arm64"}.issubset(architectures)):
+            raise ValueError(f"Quickstart {name} supporting image is not digest-pinned for amd64 and arm64")
+        result[name] = reference
+    return result
+
+
+QUICKSTART_IMAGES = _load_quickstart_images()
+
+
+def _release_bundle_manifest() -> Optional[Dict[str, Any]]:
+    """Return the local Community release manifest when running from an installer bundle."""
+    path = ROOT / "release-manifest.json"
+    if not path.exists():
+        return None
+    if path.is_symlink() or not path.is_file():
+        raise PermissionError("Refusing an unsafe Community release manifest")
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError("Community release manifest is invalid") from exc
+    if (not isinstance(manifest, dict) or manifest.get("release") != "Kordex Community"
+            or not re.fullmatch(r"[0-9a-f]{40,64}", str(manifest.get("sourceRevision", "")))):
+        raise ValueError("Community release manifest has an invalid product or source identity")
+    return manifest
+
+
+def _chart_path(component: str) -> Path:
+    """Use the exact chart from a verified release bundle, or the source chart in development."""
+    if component not in SOURCE_CHARTS:
+        raise ValueError(f"Unsupported Quickstart chart component: {component}")
+    manifest = _release_bundle_manifest()
+    if manifest is None:
+        chart = SOURCE_CHARTS[component]
+        if not chart.is_dir():
+            raise FileNotFoundError(f"KORDEX Helm chart missing at {chart}")
+        return chart
+
+    rows = manifest.get("components")
+    installers = manifest.get("installers")
+    if not isinstance(rows, list) or not isinstance(installers, dict):
+        raise ValueError("Community release manifest has no component chart inventory")
+    row = next((item for item in rows if isinstance(item, dict) and item.get("component") == component), None)
+    chart_rel = row.get("helmChart") if isinstance(row, dict) else None
+    if not isinstance(chart_rel, str) or chart_rel not in installers.get("helmCharts", []):
+        raise ValueError(f"Community release bundle does not declare the {component} Helm chart")
+    relative = Path(chart_rel)
+    if relative.is_absolute() or ".." in relative.parts or relative.parts[:1] != ("charts",):
+        raise ValueError(f"Community release manifest has an unsafe {component} chart path")
+    chart = ROOT / relative
+    if chart.is_symlink() or not chart.is_file():
+        raise FileNotFoundError(f"Pinned Community {component} chart is missing from the release bundle")
+    return chart
+
+
+def _release_image_args(args: argparse.Namespace, component: str, default_repository: str,
+                        default_tag: str) -> List[str]:
+    """Keep candidate charts' digest pins intact; use mutable tags only in source development."""
+    manifest = _release_bundle_manifest()
+    repo_attr, tag_attr = {
+        "control-plane": ("cp_image_repo", "cp_image_tag"),
+        "dashboard": ("dash_image_repo", "dash_image_tag"),
+        "agent": ("agent_image_repo", "agent_image_tag"),
+    }[component]
+    repository = getattr(args, repo_attr, None)
+    tag = getattr(args, tag_attr, None)
+    if manifest is not None:
+        if repository or tag:
+            raise ValueError("Image tag overrides are disabled for a digest-pinned Community release bundle")
+        return []
+    return ["--set", f"image.repository={repository or default_repository}",
+            "--set", f"image.tag={tag or default_tag}"]
+
+
+def _release_image_reference(component: str, development_reference: str) -> str:
+    manifest = _release_bundle_manifest()
+    if manifest is None:
+        return development_reference
+    rows = manifest.get("components")
+    if not isinstance(rows, list):
+        raise ValueError("Community release manifest has no image inventory")
+    row = next((item for item in rows if isinstance(item, dict) and item.get("component") == component), None)
+    if not isinstance(row, dict):
+        raise ValueError(f"Community release bundle does not declare the {component} image")
+    image = str(row.get("image", ""))
+    digest = str(row.get("digest", ""))
+    reference = str(row.get("reference", ""))
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest) or reference != f"{image}@{digest}":
+        raise ValueError(f"Community release manifest has an invalid {component} image reference")
+    return reference
 
 
 @dataclasses.dataclass(frozen=True)
@@ -189,6 +302,7 @@ def generate_unique_install_secrets(state_dir: Path) -> Dict[str, Path]:
         "postgres-migrator-password",
         "postgres-runtime-password",
         "keycloak-admin-password",
+        "keycloak-database-password",
         "dashboard-session-secret",
     )
     seed_names = (
@@ -205,6 +319,27 @@ def generate_unique_install_secrets(state_dir: Path) -> Dict[str, Path]:
         _write_atomic_secret_file(p, base64.b64encode(os.urandom(32)).decode("ascii").rstrip("=") + "\n")
         paths[name] = p
     return paths
+
+
+def build_quickstart_postgres_init_sql(migrator_password: str, runtime_password: str,
+                                      keycloak_password: str) -> str:
+    """Create isolated Hub and IdP databases with generated password material only."""
+    passwords = (migrator_password, runtime_password, keycloak_password)
+    if any(not re.fullmatch(r"[0-9a-f]{48}", value) for value in passwords):
+        raise ValueError("Quickstart database credentials must be generated 48-character lowercase hex values")
+    return (
+        "DO $$ BEGIN\n"
+        f"  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'kordex_migrator') THEN CREATE ROLE kordex_migrator LOGIN PASSWORD '{migrator_password}'; END IF;\n"
+        f"  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'kordex_runtime') THEN CREATE ROLE kordex_runtime LOGIN PASSWORD '{runtime_password}'; END IF;\n"
+        f"  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'kordex_keycloak') THEN CREATE ROLE kordex_keycloak LOGIN PASSWORD '{keycloak_password}'; END IF;\n"
+        "END $$;\n"
+        "CREATE DATABASE keycloak OWNER kordex_keycloak;\n"
+        "ALTER DATABASE kordex OWNER TO kordex_migrator;\n"
+        "GRANT CONNECT ON DATABASE kordex TO kordex_runtime;\n"
+        "GRANT USAGE ON SCHEMA public TO kordex_runtime;\n"
+        "ALTER DEFAULT PRIVILEGES FOR ROLE kordex_migrator IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO kordex_runtime;\n"
+        "ALTER DEFAULT PRIVILEGES FOR ROLE kordex_migrator IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO kordex_runtime;\n"
+    )
 
 
 def _ensure_initial_admin_password(state_dir: Path) -> Tuple[str, bool]:
@@ -248,8 +383,7 @@ def build_quickstart_up_plan(
         raise ValueError(f"Unsupported profile {profile!r}; allowed: {ALLOWED_PROFILES}")
     if not kube_context.strip():
         raise ValueError("Explicit --kube-context is required to prevent accidental deployment to the wrong cluster")
-    if not HUB_CHART.is_dir():
-        raise FileNotFoundError(f"KORDEX Helm chart missing at {HUB_CHART}")
+    hub_chart = _chart_path("control-plane")
 
     steps: List[Dict[str, Any]] = [
         {
@@ -264,14 +398,14 @@ def build_quickstart_up_plan(
         },
         {
             "id": "qs-03-bundled-dependencies",
-            "description": "Deploy bundled PostgreSQL 17 and bundled Keycloak OIDC with strict private TLS (skipped in external-DB production mode)",
+            "description": "Deploy bundled PostgreSQL 17 and bundled Keycloak OIDC with strict private TLS",
             "command": ["kubectl", "--context", kube_context, "-n", namespace, "get", "pods"],
         },
         {
             "id": "qs-04-helm-hub-install",
             "description": "Install KORDEX Hub (API, scheduler, dashboard, edge, migrations) via existing Helm charts with maintenance disabled by default",
             "command": [
-                "helm", "upgrade", "--install", release_name, str(HUB_CHART),
+                "helm", "upgrade", "--install", release_name, str(hub_chart),
                 "--kube-context", kube_context,
                 "--namespace", namespace,
                 "--wait", "--timeout", "10m",
@@ -324,7 +458,7 @@ def build_connect_plan(
         "maintenanceEnabled": profile == "maintenance",
         "manualCertOrTokenCopy": False,
         "command": [
-            "helm", "upgrade", "--install", "kordex-agent", str(AGENT_CHART),
+            "helm", "upgrade", "--install", "kordex-agent", str(_chart_path("agent")),
             "--kube-context", spoke_context,
             "--namespace", "kordex-system", "--create-namespace",
             "--set", f"controlPlaneURL={hub_url}",
@@ -1603,6 +1737,11 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
     expected_uid = getattr(args, "expected_kube_system_uid", "")
     if meta_path.exists():
         prior = json.loads(read_owner_private_file(meta_path, maximum_bytes=65536).decode("utf-8"))
+        if (prior.get("quickstartSchemaVersion") != 2 or prior.get("keycloakDatabase") != "keycloak"):
+            raise RuntimeError(
+                "Existing Quickstart data predates the separate PostgreSQL-backed Keycloak database; "
+                "preserve this data and follow an explicit migration before reinstalling"
+            )
         saved_uid = prior.get("hubClusterUid", "")
         if expected_uid and saved_uid and expected_uid != saved_uid:
             raise RuntimeError("Provided target UID differs from the saved Quickstart cluster identity")
@@ -1629,6 +1768,7 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
     pg_mig = read_sec("postgres-migrator-password")
     pg_run = read_sec("postgres-runtime-password")
     kc_admin_pw = read_sec("keycloak-admin-password")
+    kc_db_pw = read_sec("keycloak-database-password")
     dash_sess = read_sec("dashboard-session-secret")
     maint_seed = read_sec("hub-maintenance-signing-seed")
     audit_seed = read_sec("hub-audit-signing-seed")
@@ -1665,21 +1805,12 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
         ("kordex-dashboard-identity", {"session-secret": dash_sess}),
         ("kordex-postgres-admin", {"POSTGRES_PASSWORD": pg_super}),
         ("kordex-keycloak-admin", {"KC_BOOTSTRAP_ADMIN_USERNAME": "admin", "KC_BOOTSTRAP_ADMIN_PASSWORD": kc_admin_pw}),
+        ("kordex-keycloak-db", {"KC_DB_USERNAME": "kordex_keycloak", "KC_DB_PASSWORD": kc_db_pw}),
     ):
         apply_hub({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": name, "namespace": ns}, "type": "Opaque", "stringData": data})
 
     # 2. Bundled PostgreSQL 17 with PersistentVolumeClaim + TLS + automatic migrator/runtime role/grant init
-    init_sql = (
-        f"DO $$ BEGIN\n"
-        f"  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'kordex_migrator') THEN CREATE ROLE kordex_migrator LOGIN PASSWORD '{pg_mig}'; END IF;\n"
-        f"  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'kordex_runtime') THEN CREATE ROLE kordex_runtime LOGIN PASSWORD '{pg_run}'; END IF;\n"
-        f"END $$;\n"
-        f"ALTER DATABASE kordex OWNER TO kordex_migrator;\n"
-        f"GRANT CONNECT ON DATABASE kordex TO kordex_runtime;\n"
-        f"GRANT USAGE ON SCHEMA public TO kordex_runtime;\n"
-        f"ALTER DEFAULT PRIVILEGES FOR ROLE kordex_migrator IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO kordex_runtime;\n"
-        f"ALTER DEFAULT PRIVILEGES FOR ROLE kordex_migrator IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO kordex_runtime;\n"
-    )
+    init_sql = build_quickstart_postgres_init_sql(pg_mig, pg_run, kc_db_pw)
     apply_hub({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "kordex-postgres-init", "namespace": ns}, "stringData": {"01-roles.sql": init_sql}})
     apply_hub({
         "apiVersion": "v1", "kind": "PersistentVolumeClaim",
@@ -1695,12 +1826,12 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
                 "metadata": {"labels": {"app": "kordex-postgres"}},
                 "spec": {
                     "initContainers": [{
-                        "name": "copy-tls", "image": "docker.io/library/postgres:17-alpine", "imagePullPolicy": "IfNotPresent",
+                        "name": "copy-tls", "image": QUICKSTART_IMAGES["postgres"], "imagePullPolicy": "IfNotPresent",
                         "command": ["sh", "-c", "cp /tls-src/tls.crt /tls/server.crt && cp /tls-src/tls.key /tls/server.key && chmod 0600 /tls/server.key && chown 70:70 /tls/server.key /tls/server.crt"],
                         "volumeMounts": [{"name": "tls-src", "mountPath": "/tls-src"}, {"name": "tls", "mountPath": "/tls"}],
                     }],
                     "containers": [{
-                        "name": "postgres", "image": "docker.io/library/postgres:17-alpine", "imagePullPolicy": "IfNotPresent",
+                        "name": "postgres", "image": QUICKSTART_IMAGES["postgres"], "imagePullPolicy": "IfNotPresent",
                         "args": ["-c", "ssl=on", "-c", "ssl_cert_file=/tls/server.crt", "-c", "ssl_key_file=/tls/server.key"],
                         "env": [
                             {"name": "POSTGRES_DB", "value": "kordex"},
@@ -1757,18 +1888,21 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
                 "metadata": {"labels": {"app": "kordex-keycloak"}},
                 "spec": {
                     "containers": [{
-                        "name": "keycloak", "image": "localhost/kordex-keycloak:local", "imagePullPolicy": "IfNotPresent",
-                        "args": ["start-dev", "--import-realm", "--https-certificate-file=/tls/tls.crt", "--https-certificate-key-file=/tls/tls.key", "--https-port=8443", "--http-enabled=false", "--hostname=https://keycloak.localhost:28443"],
-                        "envFrom": [{"secretRef": {"name": "kordex-keycloak-admin"}}],
+                        "name": "keycloak", "image": QUICKSTART_IMAGES["keycloak"], "imagePullPolicy": "IfNotPresent",
+                        "args": ["start-dev", "--db=postgres", "--import-realm", "--https-certificate-file=/tls/tls.crt", "--https-certificate-key-file=/tls/tls.key", "--https-port=8443", "--http-enabled=false", "--hostname=https://keycloak.localhost:28443"],
+                        "envFrom": [{"secretRef": {"name": "kordex-keycloak-admin"}}, {"secretRef": {"name": "kordex-keycloak-db"}}],
+                        "env": [{"name": "KC_DB_URL", "value": f"jdbc:postgresql://kordex-postgres.{ns}.svc.cluster.local:5432/keycloak?sslmode=verify-full&sslrootcert=/var/run/kordex-ca/ca.crt"}],
                         "ports": [{"containerPort": 8443}],
                         "readinessProbe": {"tcpSocket": {"port": 8443}, "initialDelaySeconds": 10, "periodSeconds": 5, "failureThreshold": 36},
                         "volumeMounts": [
                             {"name": "tls", "mountPath": "/tls", "readOnly": True},
+                            {"name": "management-ca", "mountPath": "/var/run/kordex-ca", "readOnly": True},
                             {"name": "realm", "mountPath": "/opt/keycloak/data/import", "readOnly": True},
                         ],
                     }],
                     "volumes": [
                         {"name": "tls", "secret": {"secretName": "kordex-keycloak-tls"}},
+                        {"name": "management-ca", "secret": {"secretName": "kordex-ca", "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
                         {"name": "realm", "secret": {"secretName": "kordex-keycloak-realm"}},
                     ],
                 },
@@ -1804,10 +1938,9 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
     # 4. Install KORDEX Control Plane & Dashboard via existing Helm charts (idempotent)
     verify_target_cluster_identity(kc, expected_uid=target_cluster_uid)
     _run(hb + [
-        "upgrade", "--install", rel, str(HUB_CHART),
+        "upgrade", "--install", rel, str(_chart_path("control-plane")),
         "--namespace", ns, "--wait", "--timeout", "5m",
-        "--set", f"image.repository={args.cp_image_repo}",
-        "--set", f"image.tag={args.cp_image_tag}",
+        *_release_image_args(args, "control-plane", "localhost/kordex-control-plane", "dev-058cbe72"),
         "--set", "image.pullPolicy=IfNotPresent",
         "--set", "apiReplicas=1",
         "--set", "schedulerReplicas=1",
@@ -1821,10 +1954,9 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
     api_svc = f"http://{rel}-api.{ns}.svc.cluster.local:8080"
     verify_target_cluster_identity(kc, expected_uid=target_cluster_uid)
     _run(hb + [
-        "upgrade", "--install", f"{rel}-dashboard", str(DASH_CHART),
+        "upgrade", "--install", f"{rel}-dashboard", str(_chart_path("dashboard")),
         "--namespace", ns, "--wait", "--timeout", "5m",
-        "--set", f"image.repository={args.dash_image_repo}",
-        "--set", f"image.tag={args.dash_image_tag}",
+        *_release_image_args(args, "dashboard", "localhost/kordex-dashboard", "develop-0333a96282fd"),
         "--set", "image.pullPolicy=IfNotPresent",
         "--set", "replicaCount=1",
         "--set", f"fullnameOverride={rel}-dashboard",
@@ -1863,7 +1995,7 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
                 },
                 "spec": {
                     "containers": [{
-                        "name": "nginx", "image": "docker.io/nginxinc/nginx-unprivileged:1.29-alpine", "imagePullPolicy": "IfNotPresent",
+                        "name": "nginx", "image": QUICKSTART_IMAGES["edge"], "imagePullPolicy": "IfNotPresent",
                         "ports": [{"containerPort": 8443}, {"containerPort": 9443}],
                         "volumeMounts": [
                             {"name": "conf", "mountPath": "/etc/nginx/conf.d", "readOnly": True},
@@ -1927,7 +2059,10 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
                         "restartPolicy": "Never", "automountServiceAccountToken": False,
                         "securityContext": {"runAsNonRoot": True, "runAsUser": 65532, "runAsGroup": 65532, "fsGroup": 65532, "seccompProfile": {"type": "RuntimeDefault"}},
                         "containers": [{
-                            "name": "bootstrap", "image": f"{args.cp_image_repo}:{args.cp_image_tag}", "imagePullPolicy": "IfNotPresent",
+                            "name": "bootstrap", "image": _release_image_reference(
+                                "control-plane",
+                                f"{args.cp_image_repo or 'localhost/kordex-control-plane'}:{args.cp_image_tag or 'dev-058cbe72'}",
+                            ), "imagePullPolicy": "IfNotPresent",
                             "command": [
                                 "/kordex", "-bootstrap-first-organization", "-confirm-empty-database",
                                 "-bootstrap-organization-name=$(KORDEX_BOOTSTRAP_ORGANIZATION_NAME)",
@@ -1989,6 +2124,8 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
     if not isinstance(pod_images, list):
         pod_images = collect_pod_image_ids(kc, ns, expected_cluster_uid=target_cluster_uid)
     meta = {
+        "quickstartSchemaVersion": 2,
+        "keycloakDatabase": "keycloak",
         "namespace": ns, "releaseName": rel, "hubIp": hub_ip, "hubClusterUid": target_cluster_uid,
         "hubKubeconfig": str(args.kubeconfig) if args.kubeconfig else "", "hubContext": args.kube_context,
         "oidcIssuer": oidc_issuer, "dashboardUrl": dashboard_url, "apiUrl": api_url, "spokeApiUrl": spoke_api_url,
@@ -2083,10 +2220,9 @@ def execute_connect(args: argparse.Namespace) -> Dict[str, Any]:
 
         verify_target_cluster_identity(spoke_kc, expected_uid=spoke_uid)
         _run(spoke_hb + [
-            "upgrade", "--install", "kordex-agent", str(AGENT_CHART),
+            "upgrade", "--install", "kordex-agent", str(_chart_path("agent")),
             "--namespace", "kordex-system", "--wait", "--timeout", "5m",
-            "--set", f"image.repository={args.agent_image_repo}",
-            "--set", f"image.tag={args.agent_image_tag}",
+            *_release_image_args(args, "agent", "localhost/kordex-agent", "dev-058cbe72"),
             "--set", "image.pullPolicy=IfNotPresent",
             "--set", f"controlPlaneURL={spoke_api_url}",
             "--set", f"clusterID={cluster_id}",
@@ -2238,7 +2374,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="KORDEX One-Command Quickstart CLI (Kubernetes-native)")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_up = sub.add_parser("up", help="Install KORDEX Quickstart Hub on a target Kubernetes context")
+    p_up = sub.add_parser("up", aliases=["install"], help="Install KORDEX Quickstart Hub on a target Kubernetes context")
     p_up.add_argument("--kubeconfig", type=Path, default=None)
     p_up.add_argument("--kube-context", required=True)
     p_up.add_argument("--expected-kube-system-uid", default="", help="Expected target cluster UID; interactive installs prompt if omitted")
@@ -2246,10 +2382,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_up.add_argument("--release-name", default="kordex")
     p_up.add_argument("--profile", choices=ALLOWED_PROFILES, default="quickstart")
     p_up.add_argument("--image-registry", default="")
-    p_up.add_argument("--cp-image-repo", default="localhost/kordex-control-plane")
-    p_up.add_argument("--cp-image-tag", default="dev-058cbe72")
-    p_up.add_argument("--dash-image-repo", default="localhost/kordex-dashboard")
-    p_up.add_argument("--dash-image-tag", default="develop-0333a96282fd")
+    p_up.add_argument("--cp-image-repo", default=None, help=argparse.SUPPRESS)
+    p_up.add_argument("--cp-image-tag", default=None, help=argparse.SUPPRESS)
+    p_up.add_argument("--dash-image-repo", default=None, help=argparse.SUPPRESS)
+    p_up.add_argument("--dash-image-tag", default=None, help=argparse.SUPPRESS)
     p_up.add_argument("--state-dir", type=Path, default=Path.home() / ".local/state/kordex/quickstart")
     p_up.add_argument("--artifact-manifest", type=Path, default=None, help="Cosign-signed authoritative release inventory JSON for digest-binding live Pod image IDs")
     p_up.add_argument("--artifact-dir", type=Path, default=None, help="Directory containing OCI archives verified by skopeo against the Cosign-signed inventory")
@@ -2264,8 +2400,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_conn.add_argument("--ca-cert", type=Path, default=None)
     p_conn.add_argument("--cluster-name", required=True)
     p_conn.add_argument("--profile", choices=("observer", "maintenance"), default="observer")
-    p_conn.add_argument("--agent-image-repo", default="localhost/kordex-agent")
-    p_conn.add_argument("--agent-image-tag", default="dev-058cbe72")
+    p_conn.add_argument("--agent-image-repo", default=None, help=argparse.SUPPRESS)
+    p_conn.add_argument("--agent-image-tag", default=None, help=argparse.SUPPRESS)
     p_conn.add_argument("--state-dir", type=Path, default=Path.home() / ".local/state/kordex/quickstart")
     p_conn.add_argument("--artifact-manifest", type=Path, default=None, help="Cosign-signed authoritative release inventory JSON for digest-binding live Agent image IDs")
     p_conn.add_argument("--artifact-dir", type=Path, default=None, help="Directory containing OCI archives verified by skopeo against the Cosign-signed inventory")
@@ -2278,7 +2414,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_st.add_argument("--artifact-dir", type=Path, default=None, help="Directory containing OCI archives verified by skopeo against the Cosign-signed inventory")
     p_st.add_argument("--artifact-pubkey", type=Path, default=None, help="Independently provisioned public key PEM for cosign verify-blob")
 
-    p_down = sub.add_parser("down", help="Safely uninstall KORDEX Quickstart (preserves CRDs)")
+    p_down = sub.add_parser("down", aliases=["uninstall"], help="Safely uninstall KORDEX Quickstart (preserves CRDs)")
     p_down.add_argument("--kubeconfig", type=Path, default=None)
     p_down.add_argument("--kube-context", required=True)
     p_down.add_argument("--namespace", default="kordex-management")
@@ -2289,7 +2425,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     args = parser.parse_args(argv)
     t0 = time.monotonic()
-    if args.cmd == "up":
+    if args.cmd in ("up", "install"):
         prereqs = check_prerequisites()
         plan = build_quickstart_up_plan(
             kube_context=args.kube_context, namespace=args.namespace, release_name=args.release_name,
@@ -2316,7 +2452,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.cmd == "status":
         print(json.dumps(execute_status(args), indent=2))
         return 0
-    if args.cmd == "down":
+    if args.cmd in ("down", "uninstall"):
         if args.dry_run:
             print(json.dumps({"mode": "dry-run", "plan": build_uninstall_plan(kube_context=args.kube_context, namespace=args.namespace, release_name=args.release_name)}, indent=2))
             return 0

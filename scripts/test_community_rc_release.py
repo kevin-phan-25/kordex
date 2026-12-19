@@ -473,6 +473,52 @@ class CommunityReleaseContractTests(unittest.TestCase):
                                                     release.RELEASE_TAG, release.SOURCE_COMMIT)
             self.assertEqual({item["component"] for item in manifest["components"]}, set(release.COMPONENTS))
             self.assertEqual(manifest["architecture"], "linux/amd64")
+            self.assertEqual(manifest["installers"]["startHere"], "START-HERE.md")
+            self.assertEqual(manifest["installers"]["quickstartCommand"], "tools/kordex")
+            quickstart = manifest["tools"]["quickstart"]
+            self.assertEqual(quickstart["sourceRevision"], release.SOURCE_COMMIT)
+            self.assertFalse(quickstart["maintenanceEnabledByDefault"])
+            self.assertEqual(set(quickstart["supportingImages"]), {"postgres", "keycloak", "edge"})
+            self.assertEqual(
+                hashlib.sha256((output / "tools/quickstart-images.lock.json").read_bytes()).hexdigest(),
+                quickstart["supportingImagesSha256"],
+            )
+            self.assertEqual(
+                hashlib.sha256((output / quickstart["path"]).read_bytes()).hexdigest(),
+                quickstart["sha256"],
+            )
+            self.assertTrue((output / "START-HERE.md").is_file())
+            for relative in ("tools/kordex", "tools/kordex-quickstart", "tools/kordex_quickstart.py"):
+                self.assertTrue((output / relative).is_file(), relative)
+            self.assertTrue((output / "tools/kordex").stat().st_mode & 0o111)
+            for command in (
+                ["--help"], ["install", "--help"], ["connect", "--help"],
+                ["status", "--help"], ["uninstall", "--help"], ["doctor", "--help"],
+            ):
+                invocation = subprocess.run(
+                    [str(output / "tools/kordex"), *command], capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(invocation.returncode, 0, invocation.stderr)
+            install_dry_run = subprocess.run(
+                [str(output / "tools/kordex"), "install", "--kube-context", "kind-eval", "--dry-run"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(install_dry_run.returncode, 0, install_dry_run.stderr)
+            install_plan = json.loads(install_dry_run.stdout)["plan"]
+            hub_step = next(step for step in install_plan["steps"] if step["id"] == "qs-04-helm-hub-install")
+            self.assertEqual(hub_step["command"][4], str(output / manifest["components"][0]["helmChart"]))
+            self.assertFalse(any("image.tag=" in argument for argument in hub_step["command"]))
+            connect_dry_run = subprocess.run(
+                [str(output / "tools/kordex"), "connect", "--spoke-context", "kind-spoke",
+                 "--cluster-name", "eval-spoke", "--dry-run"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(connect_dry_run.returncode, 0, connect_dry_run.stderr)
+            connect_plan = json.loads(connect_dry_run.stdout)["plan"]["command"]
+            agent_chart = next(row["helmChart"] for row in manifest["components"] if row["component"] == "agent")
+            self.assertEqual(connect_plan[4], str(output / agent_chart))
+            self.assertFalse((output / "docs" / "START-HERE.md").exists())
+            self.assertFalse(any(output.rglob("__pycache__")), "packaged commands must not mutate the verified bundle")
             artifact_results = install_preflight.check_artifact_integrity(output, "linux/amd64")
             artifact_errors = [item for item in artifact_results if item.status == "ERROR"]
             self.assertEqual(artifact_errors, [], "\n".join(

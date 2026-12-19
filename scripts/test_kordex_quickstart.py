@@ -23,10 +23,88 @@ import scripts.kordex_recover_cluster as qsrec
 
 
 class TestKordexQuickstart(unittest.TestCase):
+    def test_quickstart_supporting_images_are_immutable_multiarch_references(self) -> None:
+        self.assertEqual(set(qs.QUICKSTART_IMAGES), {"postgres", "keycloak", "edge"})
+        for name, reference in qs.QUICKSTART_IMAGES.items():
+            with self.subTest(name=name):
+                self.assertRegex(reference, r"^[a-z0-9./:-]+@sha256:[0-9a-f]{64}$")
+
+    def test_postgres_quickstart_bootstrap_creates_separate_idp_database(self) -> None:
+        sql = qs.build_quickstart_postgres_init_sql("a" * 48, "b" * 48, "c" * 48)
+        self.assertIn("CREATE ROLE kordex_migrator LOGIN PASSWORD", sql)
+        self.assertIn("CREATE ROLE kordex_runtime LOGIN PASSWORD", sql)
+        self.assertIn("CREATE ROLE kordex_keycloak LOGIN PASSWORD", sql)
+        self.assertIn("CREATE DATABASE keycloak OWNER kordex_keycloak", sql)
+        self.assertIn("ALTER DATABASE kordex OWNER TO kordex_migrator", sql)
+        with self.assertRaisesRegex(ValueError, "generated"):
+            qs.build_quickstart_postgres_init_sql("a'; DROP ROLE postgres;--", "b" * 48, "c" * 48)
+
+    def test_verified_release_bundle_uses_declared_digest_pinned_charts(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            charts = root / "charts"
+            charts.mkdir()
+            component_rows = []
+            chart_paths = []
+            for component in ("control-plane", "dashboard", "agent"):
+                relative = f"charts/kordex-{component}-0.7.0-rc.16.tgz"
+                path = root / relative
+                path.write_bytes(b"digest-pinned chart fixture")
+                chart_paths.append(relative)
+                image = f"registry.example/kordex/{component}"
+                digest = "sha256:" + ("d" if component == "control-plane" else "e" if component == "dashboard" else "f") * 64
+                component_rows.append({
+                    "component": component, "helmChart": relative, "image": image,
+                    "digest": digest, "reference": f"{image}@{digest}",
+                })
+            (root / "release-manifest.json").write_text(json.dumps({
+                "release": "Kordex Community",
+                "sourceRevision": "a" * 40,
+                "components": component_rows,
+                "installers": {"helmCharts": chart_paths},
+            }), encoding="utf-8")
+            with mock.patch.object(qs, "ROOT", root):
+                self.assertEqual(qs._chart_path("control-plane"), root / chart_paths[0])
+                self.assertEqual(qs._chart_path("dashboard"), root / chart_paths[1])
+                self.assertEqual(qs._chart_path("agent"), root / chart_paths[2])
+                self.assertEqual(
+                    qs._release_image_reference("control-plane", "localhost/dev:tag"),
+                    "registry.example/kordex/control-plane@sha256:" + "d" * 64,
+                )
+                args = argparse.Namespace(cp_image_repo=None, cp_image_tag=None)
+                self.assertEqual(qs._release_image_args(args, "control-plane", "local/cp", "dev"), [])
+                with self.assertRaisesRegex(ValueError, "digest-pinned"):
+                    qs._release_image_args(
+                        argparse.Namespace(cp_image_repo="local/cp", cp_image_tag=None),
+                        "control-plane", "local/cp", "dev",
+                    )
+
+    def test_release_bundle_chart_path_rejects_manifest_traversal_and_missing_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            manifest_path = root / "release-manifest.json"
+            manifest = {
+                "release": "Kordex Community", "sourceRevision": "b" * 40,
+                "components": [{"component": "agent", "helmChart": "../outside.tgz"}],
+                "installers": {"helmCharts": ["../outside.tgz"]},
+            }
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with mock.patch.object(qs, "ROOT", root):
+                with self.assertRaisesRegex(ValueError, "unsafe"):
+                    qs._chart_path("agent")
+                manifest["components"][0]["helmChart"] = "charts/missing.tgz"
+                manifest["installers"]["helmCharts"] = ["charts/missing.tgz"]
+                manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                with self.assertRaisesRegex(FileNotFoundError, "missing"):
+                    qs._chart_path("agent")
+
     def test_unique_per_install_0600_secrets_no_shared_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as td1, tempfile.TemporaryDirectory() as td2:
             s1 = qs.generate_unique_install_secrets(Path(td1))
             s2 = qs.generate_unique_install_secrets(Path(td2))
+            first_values = {name: path.read_bytes() for name, path in s1.items()}
+            s1_retry = qs.generate_unique_install_secrets(Path(td1))
+            self.assertEqual({name: path.read_bytes() for name, path in s1_retry.items()}, first_values)
             self.assertEqual(set(s1.keys()), set(s2.keys()))
             for k in s1:
                 self.assertEqual(stat.S_IMODE(s1[k].stat().st_mode), 0o600)
@@ -51,6 +129,11 @@ class TestKordexQuickstart(unittest.TestCase):
             helm_step = [s for s in plan.steps if s["id"] == "qs-04-helm-hub-install"][0]
             self.assertIn("credentialsSecretName=kordex-hub-credentials", helm_step["command"])
             self.assertIn("maintenance.enabled=false", helm_step["command"])
+            with self.assertRaisesRegex(ValueError, "Unsupported profile"):
+                qs.build_quickstart_up_plan(
+                    kube_context="kind-eval", namespace="kordex-management", release_name="kordex",
+                    state_dir=Path(td), profile="production",
+                )
 
     def test_connect_rejects_http_and_defaults_to_observer(self) -> None:
         with self.assertRaises(ValueError):

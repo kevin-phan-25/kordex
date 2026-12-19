@@ -1,6 +1,6 @@
 # Start Here — KORDEX Quickstart
 
-Get from a verified KORDEX bundle to your first live cluster inventory and maintenance readiness report in one linear path.
+Get from a verified KORDEX bundle to your first live cluster inventory in one linear path. Run these commands from the extracted, verified release directory; no source checkout is required.
 
 > **Safety by default:** Quickstart installs KORDEX in **read-only Observer mode**. It never enables node maintenance, never prints generated secrets, never disables TLS verification, and never creates cloud resources.
 
@@ -8,20 +8,21 @@ Get from a verified KORDEX bundle to your first live cluster inventory and maint
 
 ## Prerequisites
 - `kubectl` configured for a disposable evaluation Kubernetes cluster (e.g., Kind or K3s)
-- `helm` (`v3.19+`) and `openssl`
-- Verified KORDEX release bundle (`SHA256SUMS` and signature verified)
+- Python 3.12+, Helm (`v3.19+`), and OpenSSL
+- Verified KORDEX Community release bundle (`SHA256SUMS` and release signature verified)
+- Outbound access to the bundle's digest-pinned public OCI images for this online Quickstart profile
 
 ---
 
 ## 1. Install the KORDEX Hub (One Command)
 
 ```bash
-./scripts/kordex-quickstart up \
+./tools/kordex install \
   --kube-context <your-eval-context> \
   --profile quickstart
 ```
 
-This automatically configures bundled PostgreSQL, bundled Keycloak OIDC, unique `0600` per-install secrets (stored locally under `~/.local/state/kordex/quickstart/secrets/`, never printed), private TLS CA, Ed25519 signing keys, database migrations, default organization/site/fleet, and the KORDEX Hub Helm release.
+This uses the digest-pinned charts from the release bundle. It configures bundled PostgreSQL, bundled Keycloak OIDC, unique `0600` per-install secrets (stored locally under `~/.local/state/kordex/quickstart/secrets/`, never printed), private TLS CA, Ed25519 signing keys, database migrations, the initial organization/site/fleet, and the KORDEX Hub. The installer prompts you to set the initial administrator password and opens the browser login flow; it does not ask you to copy tokens or manage generated keys.
 
 ---
 
@@ -34,7 +35,7 @@ This automatically configures bundled PostgreSQL, bundled Keycloak OIDC, unique 
 ## 3. Connect Your First Cluster (Read-Only Observer)
 
 ```bash
-./scripts/kordex-quickstart connect \
+./tools/kordex connect \
   --spoke-context <your-spoke-context> \
   --cluster-name eval-cluster-1 \
   --profile observer
@@ -46,6 +47,13 @@ Within ~30 seconds, open **Fleet** in the dashboard to see:
 - **Operation-Specific Maintenance Readiness** (advisory visibility; execution remains disabled)
 - **Advisory Dry-Run Maintenance Planning** (waves, canaries, deferred nodes, remediation guidance)
 
+Check connection and freshness from the same release bundle:
+
+```bash
+./tools/kordex status
+./tools/kordex doctor --offline --output text
+```
+
 ---
 
 ## 4. Optional: Enable Supported Maintenance (`DrainAndVerify`)
@@ -56,7 +64,7 @@ Read-only Observer mode never mutates clusters. When you are ready to evaluate s
 ## 5. Safe Uninstall
 
 ```bash
-./scripts/kordex-quickstart down \
+./tools/kordex uninstall \
   --kube-context <your-eval-context>
 ```
 
