@@ -89,6 +89,8 @@ type RegistrationRetirementRepository interface {
 }
 
 func (s *Server) registerFleetRoutes(mux *http.ServeMux) {
+	mux.Handle("GET /v1/organizations/{organizationID}/recovery-policy", s.auth(http.HandlerFunc(s.recoveryPolicyAdmin)))
+	mux.Handle("PUT /v1/organizations/{organizationID}/recovery-policy", s.auth(http.HandlerFunc(s.recoveryPolicyAdmin)))
 	for _, route := range []string{"GET /v1/organizations/{organizationID}/fleets", "POST /v1/organizations/{organizationID}/fleets", "GET /v1/organizations/{organizationID}/clusters", "POST /v1/organizations/{organizationID}/clusters", "GET /v1/organizations/{organizationID}/maintenance-readiness", "POST /v1/organizations/{organizationID}/maintenance-plans/dry-run", "GET /v1/organizations/{organizationID}/workloads/pods", "GET /v1/organizations/{organizationID}/workloads/events", "GET /v1/organizations/{organizationID}/workloads/incidents", "POST /v1/organizations/{organizationID}/workloads/log-requests", "GET /v1/organizations/{organizationID}/workloads/log-requests/{requestID}", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/revoke", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/nodes", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-policies", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-readiness", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads/pods", "GET /v1/organizations/{organizationID}/memberships", "PUT /v1/organizations/{organizationID}/memberships"} {
 		mux.Handle(route, s.auth(http.HandlerFunc(s.fleetAdmin)))
 	}

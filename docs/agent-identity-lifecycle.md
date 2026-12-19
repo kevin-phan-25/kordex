@@ -52,7 +52,7 @@ non-secret lifecycle fields from a protected Agent state file. It refuses
 symlinks and files accessible to group or other users, never prints the file,
 and reports expiry, remaining validity, renewal window, last rotation, and
 bounded renewal failure code. An expired identity is an error and recommends
-the two-person registration recovery workflow. The state file alone cannot
+the configured registration recovery workflow. The state file alone cannot
 prove recovery eligibility, protected Lease ownership, Hub/relay reachability,
 or trust-chain validity; those require separate live checks. Use
 `--security --cert PATH` for the configured X.509 certificate checks.
@@ -61,13 +61,16 @@ or trust-chain validity; those require separate live checks. Use
 
 Routine rotation uses the still-valid Agent identity and does not require
 manual approval. Expired identity replacement is a separate privileged
-registration recovery, requiring the registered recovery authority, distinct
-operator and approver, local Lease validation, and a monotonic fencing
-advance. This installation's current governance also requires a separate
-eligible human organization administrator for recovery-key rotation. Account
-presence does not establish that two people are available. Governance profiles
-for personal labs and single-administrator organizations are not implemented;
-do not lower current policy during an incident. Never restore or reuse an
+registration recovery, requiring the registered recovery authority, local
+Lease validation, and a monotonic fencing advance. The default `two_person`
+profile requires a distinct eligible human approver. A personal/development
+deployment can explicitly configure `single_owner` only with OIDC, a strong
+ACR step-up, and fresh independent evidence signed by a newly generated Agent
+identity. Enterprise deployments remain locked to `two_person`. Account
+presence does not establish that two people are available. Never lower a
+saved policy during an incident unless an administrator explicitly changes it
+through the audited, strongly authenticated configuration API before a
+recovery request is pending. Never restore or reuse an
 expired private key to avoid that workflow.
 An unavailable Hub does not stop workloads, but a disconnection longer than
 the remaining identity lifetime will require authorized recovery before

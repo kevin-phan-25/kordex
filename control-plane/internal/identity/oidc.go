@@ -119,6 +119,32 @@ func (v *Verifier) VerifyWithExpiry(ctx context.Context, token string) (string, 
 	return id.Subject, id.Expiry, nil
 }
 
+// VerifyWithAuthenticationContext returns signed OIDC authentication context
+// claims for step-up protected recovery actions. auth_time and acr are never
+// inferred when absent; callers must fail closed for policies that require them.
+func (v *Verifier) VerifyWithAuthenticationContext(ctx context.Context, token string) (string, time.Time, string, time.Time, error) {
+	subject, expiry, err := v.VerifyWithExpiry(ctx, token)
+	if err != nil {
+		return "", time.Time{}, "", time.Time{}, err
+	}
+	id, err := v.verifier.Verify(ctx, token)
+	if err != nil {
+		return "", time.Time{}, "", time.Time{}, fmt.Errorf("invalid OIDC token")
+	}
+	var claims struct {
+		ACR      string `json:"acr"`
+		AuthTime int64  `json:"auth_time"`
+	}
+	if err := id.Claims(&claims); err != nil {
+		return "", time.Time{}, "", time.Time{}, fmt.Errorf("invalid OIDC authentication context")
+	}
+	var authTime time.Time
+	if claims.AuthTime > 0 {
+		authTime = time.Unix(claims.AuthTime, 0).UTC()
+	}
+	return subject, expiry, claims.ACR, authTime, nil
+}
+
 // validSubject enforces the OIDC subject identifier's ASCII and length
 // contract, and rejects control bytes before the value becomes a tenant
 // membership key or audit actor. Subjects remain opaque and case-sensitive.

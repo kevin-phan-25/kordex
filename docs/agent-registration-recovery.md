@@ -31,6 +31,34 @@ identity and `registrationID` for the authorized target. Kustomize uses
 `managedClusterID` on the agent settings and `registrationID` on the operator
 settings; their initial values match `clusterID`.
 
+## Recovery governance profiles
+
+Organizations retain `two_person` recovery by default. This is also the
+mandatory deployment profile when `KORDEX_REQUIRE_TWO_PERSON_RECOVERY` is
+enabled (the default and required for Enterprise builds). A personal or
+development deployment may explicitly permit a single administrator by setting
+`KORDEX_REQUIRE_TWO_PERSON_RECOVERY=false` and configuring
+`KORDEX_RECOVERY_REQUIRED_ACR` to the exact strong-authentication ACR emitted
+by its OIDC provider. Configuration fails closed if OIDC or that ACR is absent.
+This deployment setting does not silently change any organization's saved
+policy.
+
+An organization administrator then changes its policy from `two_person` to
+`single_owner` through the authenticated recovery-policy API. The change uses
+recent OIDC step-up, compare-and-set mode matching, an audit event, and is
+blocked while recovery actions are pending. Enterprise deployments cannot use
+the API to downgrade the enforced two-person profile. Account count is not
+proof of independent human availability.
+
+Single-owner mode does not accept an expired Agent certificate, a recovery key
+as sole proof, or a self-asserted cluster snapshot. It requires recent strong
+OIDC authentication and fresh independent evidence signed by a newly generated
+Agent identity. The local Operator still checks the live Kubernetes UID, Lease
+resourceVersion, fencing generation, operation state and safety finalizers. A
+completed recovery keeps the existing permanent cluster registration and audit
+history, advances fencing, and rejects the old identity and revoked recovery
+key. If these prerequisites cannot be produced, the recovery remains blocked.
+
 ## Organization decision
 
 The operator starts a recovery using the permanent managed-cluster ID and
@@ -60,14 +88,17 @@ durable maintenance operation's phase and acknowledgement, reservation count,
 and evidence observation time. Hub-side operation, reservation and campaign
 state is independently checked again at approval.
 
-A different approver must approve:
+A second administrator approves in the default `two_person` profile:
 
 ```http
 POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}/approve
 ```
 
 Initiation requires the organization operator role. Approval requires the
-approver role and a different OIDC subject. The server writes both decisions
+approver role. In `two_person` mode the approver must have a different OIDC
+subject. In explicitly configured `single_owner` personal/development mode,
+the same administrator can approve only with recent configured ACR step-up and
+the independent evidence described above. The server writes both decisions
 to the organization audit chain and issues a short-lived signed authorization.
 
 ## Dashboard workflow
@@ -82,10 +113,12 @@ operation/fencing state when the request is started and again when it is
 approved.
 
 The review link contains only the cluster and recovery request identifiers. It
-does not contain credentials. A different authorized approver opens the link,
-checks the cluster UID, replacement key fingerprint, fencing generation,
-evidence time, and unresolved operation counts, then approves through the
-dashboard. The browser receives only the resulting recovery status; the
+does not contain credentials. An authorized approver opens the link, checks the
+cluster UID, replacement key fingerprint, fencing generation, evidence time,
+and unresolved operation counts, then approves through the dashboard. In
+single-owner mode the same administrator completes a recent OIDC step-up; the
+dashboard identifies this as single-owner approval and does not present it as
+two-person authorization. The browser receives only the resulting recovery status; the
 short-lived signed authorization stays in the Agent's authenticated recovery
 channel. Approval does not transfer the Lease. The local Operator performs the
 resourceVersion-guarded transfer after its independent live checks.

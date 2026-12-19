@@ -1,11 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { callbackAuthorizationOptions, canonicalCallbackURL, canonicalLoginRedirect, pkceAuthorizationParameters, resolveApiTokenContract, safeOidcErrorDetails, selectApiBearerToken, sessionCookieOptions } from '../src/lib/oidc-contract.ts'
+import { callbackAuthorizationOptions, canonicalCallbackURL, canonicalLoginRedirect, pkceAuthorizationParameters, recoveryStepUpAuthorizationParameters, resolveApiTokenContract, safeOidcErrorDetails, selectApiBearerToken, sessionCookieOptions } from '../src/lib/oidc-contract.ts'
 
 test('authorization requests explicitly require S256 PKCE', () => {
   assert.deepEqual(pkceAuthorizationParameters('challenge'), {
     code_challenge: 'challenge', code_challenge_method: 'S256',
   })
+})
+
+test('recovery step-up forces a fresh OIDC login and the configured ACR', () => {
+  assert.deepEqual(recoveryStepUpAuthorizationParameters(' urn:kordex:recovery:mfa '), {
+    prompt: 'login', max_age: '0', acr_values: 'urn:kordex:recovery:mfa',
+  })
+  for (const value of ['', undefined, 'urn:bad acr', 'urn:bad\nacr']) assert.throws(() => recoveryStepUpAuthorizationParameters(value))
 })
 
 test('callback token exchange uses the configured canonical redirect URI and preserves only response query', () => {

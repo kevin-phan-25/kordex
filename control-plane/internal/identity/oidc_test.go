@@ -80,6 +80,25 @@ func TestOIDCSignatureIssuerAudienceAndExpiry(t *testing.T) {
 			}
 		})
 	}
+	stepUpTime := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+	stepUpToken, err := jwt.Signed(signer).Claims(jwt.Claims{Issuer: issuer, Subject: "alice", Audience: jwt.Audience{"kordex"}, Expiry: jwt.NewNumericDate(time.Now().Add(time.Hour))}).Claims(map[string]any{
+		"acr": "urn:kordex:recovery:mfa", "auth_time": stepUpTime.Unix(),
+	}).Serialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	subject, expiry, acr, authTime, err := verifier.VerifyWithAuthenticationContext(ctx, stepUpToken)
+	if err != nil || subject != "alice" || expiry.IsZero() || acr != "urn:kordex:recovery:mfa" || !authTime.Equal(stepUpTime) {
+		t.Fatalf("verified recovery step-up context subject=%q acr=%q authTime=%v err=%v", subject, acr, authTime, err)
+	}
+	missingContextToken, err := jwt.Signed(signer).Claims(jwt.Claims{Issuer: issuer, Subject: "alice", Audience: jwt.Audience{"kordex"}, Expiry: jwt.NewNumericDate(time.Now().Add(time.Hour))}).Serialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, acr, authTime, err = verifier.VerifyWithAuthenticationContext(ctx, missingContextToken)
+	if err != nil || acr != "" || !authTime.IsZero() {
+		t.Fatalf("missing OIDC step-up claims were inferred: acr=%q authTime=%v err=%v", acr, authTime, err)
+	}
 	otherKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)

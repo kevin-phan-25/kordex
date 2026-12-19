@@ -67,6 +67,12 @@ export function pkceAuthorizationParameters(codeChallenge: string): { code_chall
   return { code_challenge: codeChallenge, code_challenge_method: 'S256' }
 }
 
+export function recoveryStepUpAuthorizationParameters(acrValue?: string): { prompt: 'login'; max_age: '0'; acr_values: string } {
+  const acr=acrValue?.trim()??''
+  if(!acr||acr.length>256||/[\x00-\x20\x7f]/.test(acr))throw new Error('Recovery strong-authentication ACR is not configured.')
+  return {prompt:'login',max_age:'0',acr_values:acr}
+}
+
 export function resolveApiTokenContract(modeValue?: string, scopeValue?: string): ApiTokenContract {
   const mode=modeValue||'id_token',scopeText=scopeValue?.trim()||''
   if(mode!=='id_token'&&mode!=='access_token')throw new Error('KORDEX_OIDC_API_TOKEN_MODE must be id_token or access_token')

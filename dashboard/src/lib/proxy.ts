@@ -19,7 +19,7 @@ const routes: Array<[RegExp, string[]]> = [
   [/^workloads\/incidents$/, ['GET']],
   [/^workloads\/log-requests$/, ['POST']],
   [new RegExp(`^workloads/log-requests/${uuid}$`), ['GET']],
-  [/^(memberships|concurrency-policy)$/, ['GET', 'PUT']],
+  [/^(memberships|concurrency-policy|recovery-policy)$/, ['GET', 'PUT']],
   [/^campaigns\/preview$/, ['POST']],
   [new RegExp(`^campaigns/${uuid}$`), ['GET', 'PUT']],
   [new RegExp(`^campaigns/${uuid}/(targets|operations|events|approvals)$`), ['GET']],

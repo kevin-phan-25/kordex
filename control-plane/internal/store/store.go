@@ -35,8 +35,9 @@ type Site struct {
 	CreatedAt      time.Time `json:"createdAt"`
 }
 type Store struct {
-	Pool  *pgxpool.Pool
-	Clock func() time.Time
+	Pool                     *pgxpool.Pool
+	Clock                    func() time.Time
+	RequireTwoPersonRecovery bool
 }
 
 func (s *Store) now() time.Time {
@@ -75,7 +76,7 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 		p.Close()
 		return nil, fmt.Errorf("connect database: %w", err)
 	}
-	return &Store{Pool: p}, nil
+	return &Store{Pool: p, RequireTwoPersonRecovery: true}, nil
 }
 func (s *Store) Close() { s.Pool.Close() }
 

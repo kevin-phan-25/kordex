@@ -197,7 +197,7 @@ func VerifyRegistrationRecoveryOldIdentity(e RegistrationRecoveryEvidence, key e
 }
 
 // RegistrationRecoveryAuthorization is signed by the management authority
-// after independent organization approval and durable-state reconciliation.
+// after configured policy authorization and durable-state reconciliation.
 // The exact old Lease version and generation make the local transfer a CAS.
 type RegistrationRecoveryAuthorization struct {
 	Version                   string    `json:"version"`
@@ -214,6 +214,7 @@ type RegistrationRecoveryAuthorization struct {
 	OperationDigest           string    `json:"operationDigest"`
 	Initiator                 string    `json:"initiator"`
 	Approver                  string    `json:"approver"`
+	ApprovalPolicy            string    `json:"approvalPolicy,omitempty"`
 	Mode                      string    `json:"mode"`
 	IssuedAt                  time.Time `json:"issuedAt"`
 	ExpiresAt                 time.Time `json:"expiresAt"`
@@ -398,10 +399,16 @@ func VerifyRegistrationRecovery(s SignedRegistrationRecoveryAuthorization, keys 
 	if len(key) != ed25519.PublicKeySize || !VerifyProof(key, append([]byte(RegistrationRecoveryDomain), []byte(s.Authorization)...), s.Signature) {
 		return a, fmt.Errorf("invalid recovery signature")
 	}
-	if a.Version != Version || !ValidUUID(a.RecoveryID) || !ValidUUID(a.OrganizationID) || !ValidUUID(a.OldClusterID) || !ValidUUID(a.NewClusterID) || a.OldClusterID == a.NewClusterID || !ValidUUID(a.ManagedClusterID) || len(a.NewIdentityKeyID) != 64 ||
+	policy := a.ApprovalPolicy
+	if policy == "" {
+		policy = "two_person" // Legacy signatures remain valid only with distinct actors.
+	}
+	validApproval := policy == "two_person" && a.Initiator != a.Approver ||
+		policy == "single_owner" && (a.Initiator != a.Approver || a.Mode == RecoveryModeIndependent)
+	if a.Version != Version || !validApproval || !ValidUUID(a.RecoveryID) || !ValidUUID(a.OrganizationID) || !ValidUUID(a.OldClusterID) || !ValidUUID(a.NewClusterID) || a.OldClusterID == a.NewClusterID || !ValidUUID(a.ManagedClusterID) || len(a.NewIdentityKeyID) != 64 ||
 		strings.TrimSpace(a.ClusterUID) == "" || len(a.ClusterUID) > 128 || a.ExpectedLeaseVersion == "" || len(a.ExpectedLeaseVersion) > 64 ||
 		a.ExpectedFencingGeneration < 0 || a.NewFencingGeneration <= a.ExpectedFencingGeneration || !validDigest(a.OperationDigest) ||
-		strings.TrimSpace(a.Initiator) == "" || len(a.Initiator) > 255 || strings.TrimSpace(a.Approver) == "" || len(a.Approver) > 255 || a.Initiator == a.Approver ||
+		strings.TrimSpace(a.Initiator) == "" || len(a.Initiator) > 255 || strings.TrimSpace(a.Approver) == "" || len(a.Approver) > 255 || (policy != "two_person" && policy != "single_owner") ||
 		(a.Mode != RecoveryModeOldIdentity && a.Mode != RecoveryModeIndependent) ||
 		a.IssuedAt.IsZero() || a.IssuedAt.After(now.Add(5*time.Second)) || !a.ExpiresAt.After(now) || a.ExpiresAt.Sub(a.IssuedAt) > 5*time.Minute {
 		return a, fmt.Errorf("invalid recovery authorization constraints")
@@ -419,7 +426,9 @@ func ValidateRegistrationRecoveryDecision(e RegistrationRecoveryEvidence, a Regi
 	if a.OldClusterID != e.OldClusterID || a.NewClusterID != e.NewClusterID || !ValidUUID(a.ManagedClusterID) || e.ManagedClusterID != "" && a.ManagedClusterID != e.ManagedClusterID || a.NewIdentityKeyID != e.NewIdentityKeyID || a.ClusterUID != e.ClusterUID ||
 		a.ExpectedLeaseVersion != e.LeaseResourceVersion || a.ExpectedFencingGeneration != e.FencingGeneration ||
 		a.OperationDigest != e.OperationDigest || a.NewFencingGeneration <= e.FencingGeneration ||
-		a.Initiator == a.Approver || a.Initiator == "" || a.Approver == "" || !a.ExpiresAt.After(now) {
+		(a.Initiator == a.Approver && (a.ApprovalPolicy != "single_owner" || a.Mode != RecoveryModeIndependent)) ||
+		(a.ApprovalPolicy != "" && a.ApprovalPolicy != "two_person" && a.ApprovalPolicy != "single_owner") ||
+		a.Initiator == "" || a.Approver == "" || !a.ExpiresAt.After(now) {
 		return fmt.Errorf("recovery authorization does not match local evidence")
 	}
 	if a.Mode == RecoveryModeOldIdentity {

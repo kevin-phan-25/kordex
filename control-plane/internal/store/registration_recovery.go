@@ -415,7 +415,7 @@ WHERE r.organization_id=$1 AND r.cluster_id=$2 AND r.id=$3`, org, cluster, recov
 	return review, nil
 }
 
-// ApproveRegistrationRecovery is the independent approval boundary. It
+// ApproveRegistrationRecovery enforces the configured approval boundary. It
 // rechecks durable hub state in the transaction and signs a short-lived,
 // generation-bound authorization for local operator CAS enforcement.
 func (s *Store) ApproveRegistrationRecovery(ctx context.Context, org, cluster, recoveryID, actor, request string, signingKey ed25519.PrivateKey) (protocol.SignedRegistrationRecoveryAuthorization, RegistrationRecovery, error) {
@@ -467,8 +467,20 @@ FROM registration_recoveries WHERE id=$1 AND cluster_id=$2 FOR UPDATE`, recovery
 		result = RegistrationRecovery{ID: recoveryID, ClusterID: cluster, State: state, Mode: mode, InitiatedBy: initiator, ApprovedBy: approvedBy.String, CreatedAt: createdAt}
 		return signed, result, tx.Commit(ctx)
 	}
-	if state != "PendingApproval" || actor == initiator {
+	if state != "PendingApproval" {
 		return signed, result, ErrConflict
+	}
+	var approvalMode RecoveryApprovalMode
+	if err = tx.QueryRow(ctx, `SELECT recovery_approval_mode FROM organizations WHERE id=$1`, org).Scan(&approvalMode); err != nil {
+		return signed, result, err
+	}
+	if actor == initiator {
+		if s.RequireTwoPersonRecovery || approvalMode != RecoveryApprovalSingleOwner {
+			return signed, result, ErrConflict
+		}
+		if mode != protocol.RecoveryModeIndependent {
+			return signed, result, ErrUnauthorized
+		}
 	}
 	var evidenceJSON []byte
 	var observedOldKeyID string
@@ -502,7 +514,7 @@ FROM registration_recoveries WHERE id=$1 AND cluster_id=$2 FOR UPDATE`, recovery
 		ManagedClusterID: cluster, NewIdentityKeyID: evidence.NewIdentityKeyID,
 		ClusterUID: evidence.ClusterUID, ExpectedLeaseVersion: evidence.LeaseResourceVersion,
 		ExpectedFencingGeneration: evidence.FencingGeneration, NewFencingGeneration: evidence.FencingGeneration + 1,
-		OperationDigest: evidence.OperationDigest, Initiator: initiator, Approver: actor, Mode: mode,
+		OperationDigest: evidence.OperationDigest, Initiator: initiator, Approver: actor, ApprovalPolicy: string(approvalMode), Mode: mode,
 		IssuedAt: now, ExpiresAt: now.Add(2 * time.Minute),
 	}
 	signed, err = protocol.SignRegistrationRecovery(authorization, signingKey)

@@ -25,6 +25,16 @@ func (s *Server) recoveryOperatorKeyAdmin(w http.ResponseWriter, r *http.Request
 		return
 	}
 	org := r.PathValue("organizationID")
+	if isRecoveryAuthorizationRoute(r.Pattern) {
+		policyRepo, ok := s.repo.(RecoveryApprovalReader)
+		if !ok {
+			problem(w, http.StatusServiceUnavailable, "recovery_policy_unavailable")
+			return
+		}
+		if !s.requireSingleOwnerStepUp(w, r, org, policyRepo) {
+			return
+		}
+	}
 	cluster := r.PathValue("clusterID")
 	if !validID(cluster) {
 		problem(w, http.StatusBadRequest, "invalid_cluster_id")

@@ -2,7 +2,7 @@ import 'server-only'
 import { cookies } from 'next/headers'
 import { redirect } from 'next/navigation'
 import { randomNonce, randomPKCECodeVerifier, randomState, buildAuthorizationUrl, authorizationCodeGrant, type Configuration } from 'openid-client'
-import { callbackAuthorizationOptions, canonicalCallbackURL, expireAuthCookies, pkceAuthorizationParameters, resolveApiTokenContract, safeOidcErrorDetails, selectApiBearerToken, sessionCookieOptions } from './oidc-contract'
+import { callbackAuthorizationOptions, canonicalCallbackURL, expireAuthCookies, pkceAuthorizationParameters, recoveryStepUpAuthorizationParameters, resolveApiTokenContract, safeOidcErrorDetails, selectApiBearerToken, sessionCookieOptions } from './oidc-contract'
 import { discoverOIDC } from './oidc-provider'
 import { decryptSession, encryptSession, type EncryptedSession } from './session-contract'
 import { fetchManagementNoRedirect } from './proxy'
@@ -33,14 +33,18 @@ async function oidc(): Promise<Configuration> {
   catch (error) { configPromise = undefined; throw error }
 }
 function apiTokenContract() { return resolveApiTokenContract(process.env.KORDEX_OIDC_API_TOKEN_MODE,process.env.KORDEX_OIDC_API_SCOPES) }
-export async function loginURL() {
+export async function loginURL(recoveryStepUp=false) {
   const {mode,scopes}=apiTokenContract()
   const state=randomState(), nonce=randomNonce(), verifier=randomPKCECodeVerifier()
   const jar=await cookies()
   const common=cookieSettings(600)
   jar.set(cookieName('state'),state,common);jar.set(cookieName('nonce'),nonce,common);jar.set(cookieName('pkce'),verifier,common)
   const scope=['openid','profile','email',...(mode==='access_token'?scopes:[])].join(' ')
-  return buildAuthorizationUrl(await oidc(),{redirect_uri:`${appURL()}/api/auth/callback`,scope,state,nonce,...pkceAuthorizationParameters(await (await import('openid-client')).calculatePKCECodeChallenge(verifier))})
+  const parameters:Record<string,string>={redirect_uri:`${appURL()}/api/auth/callback`,scope,state,nonce,...pkceAuthorizationParameters(await (await import('openid-client')).calculatePKCECodeChallenge(verifier))}
+  if(recoveryStepUp){
+    Object.assign(parameters,recoveryStepUpAuthorizationParameters(process.env.KORDEX_RECOVERY_REQUIRED_ACR))
+  }
+  return buildAuthorizationUrl(await oidc(),parameters)
 }
 export type Session=EncryptedSession
 export type OidcFailureCategory='provider_returned_error'|'transaction_cookie_missing'|'oidc_response_rejected'|'token_response_invalid'|'api_auth_rejected'|'organization_access_denied'|'api_unavailable'|'identity_mismatch'|'session_creation_failed'

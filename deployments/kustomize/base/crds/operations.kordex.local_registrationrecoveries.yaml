@@ -20,9 +20,10 @@ spec:
     schema:
       openAPIV3Schema:
         description: |-
-          RegistrationRecovery is a signed, short-lived two-person authorization.
-          Only the local operator may transfer a foreign connection Lease, after it
-          independently verifies local operation and reservation state.
+          RegistrationRecovery is a signed, short-lived authorization issued under
+          the organization's configured recovery policy. Only the local operator may
+          transfer a foreign connection Lease, after it independently verifies local
+          operation and reservation state.
         properties:
           apiVersion:
             description: |-

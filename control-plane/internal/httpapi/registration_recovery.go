@@ -26,6 +26,16 @@ func (s *Server) registrationRecoveryAdmin(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	org := r.PathValue("organizationID")
+	if isRecoveryAuthorizationRoute(r.Pattern) {
+		policyRepo, ok := s.repo.(RecoveryApprovalReader)
+		if !ok {
+			problem(w, http.StatusServiceUnavailable, "recovery_policy_unavailable")
+			return
+		}
+		if !s.requireSingleOwnerStepUp(w, r, org, policyRepo) {
+			return
+		}
+	}
 	if r.Pattern == "PUT /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-key" {
 		var input struct {
 			PublicKeyPEM string `json:"publicKeyPem"`

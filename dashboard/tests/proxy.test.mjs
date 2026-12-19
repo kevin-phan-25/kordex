@@ -166,6 +166,21 @@ test('concurrency policy reads and revision-checked updates stay under the activ
   assert.equal((await staleResponse.json()).error, 'organization_changed')
   assert.equal(stale.calls.length, 0)
 })
+test('recovery governance read and explicit update use the organization-scoped management proxy', async () => {
+  const deps = dependencies()
+  const target = scopedProxyTarget('https://hub.example', org, ['recovery-policy'], 'GET', '')
+  assert.equal(target.pathname, `/v1/organizations/${org}/recovery-policy`)
+  assert.equal((await proxyManagementRequest(request('GET'), ['recovery-policy'], deps)).status, 200)
+  assert.equal(deps.calls[0].url.pathname, `/v1/organizations/${org}/recovery-policy`)
+  assert.equal((await proxyManagementRequest(request('PUT', JSON.stringify({expectedMode:'two_person',mode:'single_owner',reason:'personal recovery profile'}), {'x-kordex-expected-organization':org}), ['recovery-policy'], deps)).status, 200)
+  assert.equal(deps.calls[1].options.method, 'PUT')
+  for (const method of ['POST','DELETE']) assert.throws(() => scopedProxyTarget('https://hub.example', org, ['recovery-policy'], method, ''))
+  const stale = dependencies()
+  const changedOrganization = 'a0bd80f9-f097-4474-86f4-b80986fd5423'
+  const response = await proxyManagementRequest(request('PUT', JSON.stringify({expectedMode:'two_person',mode:'single_owner',reason:'profile'}), {'x-kordex-expected-organization':changedOrganization}), ['recovery-policy'], stale)
+  assert.equal(response.status, 409)
+  assert.equal(stale.calls.length, 0)
+})
 test('mutations require same origin and a session; API authorization errors propagate', async () => {
   const deps = dependencies(403)
   assert.equal((await proxyManagementRequest(request('POST', '{}', {origin: 'https://other.example'}), ['campaigns'], deps)).status, 403)

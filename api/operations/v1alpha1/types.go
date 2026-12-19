@@ -170,9 +170,10 @@ type MaintenanceCampaignList struct {
 	Items           []MaintenanceCampaign `json:"items"`
 }
 
-// RegistrationRecovery is a signed, short-lived two-person authorization.
-// Only the local operator may transfer a foreign connection Lease, after it
-// independently verifies local operation and reservation state.
+// RegistrationRecovery is a signed, short-lived authorization issued under
+// the organization's configured recovery policy. Only the local operator may
+// transfer a foreign connection Lease, after it independently verifies local
+// operation and reservation state.
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:shortName=rr
