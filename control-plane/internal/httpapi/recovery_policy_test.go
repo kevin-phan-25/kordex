@@ -143,7 +143,13 @@ func TestRecoveryStepUpRequiresConfiguredRecentACR(t *testing.T) {
 			}
 		})
 	}
-	if isRecoveryAuthorizationRoute("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}/approve") != true || isRecoveryAuthorizationRoute("GET /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}") {
+	if !isRecoveryAuthorizationRoute("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}/approve") ||
+		!isRecoveryAuthorizationRoute("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-candidates/retire") ||
+		isRecoveryAuthorizationRoute("GET /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}") {
 		t.Fatal("recovery step-up route classification is incorrect")
+	}
+	retireCandidate := &http.Request{Method: http.MethodPost, Pattern: "POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-candidates/retire"}
+	if !authorizedRoute(retireCandidate, "operator") || authorizedRoute(retireCandidate, "viewer") {
+		t.Fatal("candidate retirement must require operator authority")
 	}
 }

@@ -31,6 +31,7 @@ export function IdentityRecoveryWorkflow({cluster,organizationID,role,subject,in
   const [policyReason,setPolicyReason]=useState('')
   const [policyConfirmed,setPolicyConfirmed]=useState(false)
   const [policyError,setPolicyError]=useState('')
+  const [candidateRetirementStatus,setCandidateRetirementStatus]=useState('')
   const [stepUpRequired,setStepUpRequired]=useState(false)
   const [verification,setVerification]=useState<RecoveryVerification|null>(null)
   const [discovering,setDiscovering]=useState(!initialReview&&!hasRecoveryReference)
@@ -81,20 +82,34 @@ export function IdentityRecoveryWorkflow({cluster,organizationID,role,subject,in
   },[organizationID])
 
   useEffect(()=>{
-    if(initialReview||hasRecoveryReference)return
     let active=true
-    void fetch(`/api/kordex/clusters/${encodeURIComponent(cluster.id)}/registration-recoveries`,{cache:'no-store'}).then(async response=>{
-      const payload=await response.json().catch(()=>null) as {recovery?:Recovery|null;evidence?:Evidence;error?:string}|null
-      if(!response.ok)throw new Error(payload?.error??`Recovery status lookup failed (HTTP ${response.status}).`)
-      if(payload?.recovery&&payload.evidence&&active){
-        setReview({recovery:payload.recovery,evidence:payload.evidence})
-        setReferenceProvided(true)
-        const url=new URL(window.location.href);url.searchParams.set('recoveryId',payload.recovery.id);window.history.replaceState({},'',url)
-      }
-    }).catch(value=>{if(active)setError(value instanceof Error?value.message:'Could not check for an existing recovery request.')})
-      .finally(()=>{if(active)setDiscovering(false)})
-    return()=>{active=false}
-  },[cluster.id,hasRecoveryReference,initialReview])
+    const reconcile=async()=>{
+      try{
+        const response=await fetch(`/api/kordex/clusters/${encodeURIComponent(cluster.id)}/registration-recoveries`,{cache:'no-store'})
+        const payload=await response.json().catch(()=>null) as {recovery?:Recovery|null;evidence?:Evidence;error?:string}|null
+        if(!response.ok)throw new Error(payload?.error??`Recovery status lookup failed (HTTP ${response.status}).`)
+        if(!active)return
+        if(payload?.recovery&&payload.evidence){
+          const next={recovery:payload.recovery,evidence:payload.evidence}
+          setReview(current=>current?.recovery.id===next.recovery.id&&current.recovery.state===next.recovery.state&&current.evidence.observedAt===next.evidence.observedAt?current:next)
+          setReferenceProvided(true)
+          const url=new URL(window.location.href)
+          if(url.searchParams.get('recoveryId')!==payload.recovery.id){url.searchParams.set('recoveryId',payload.recovery.id);window.history.replaceState({},'',url)}
+        }else if(review?.recovery.state==='PendingApproval'||review?.recovery.state==='Expired'){
+          setReview(undefined);setReferenceProvided(false)
+          const url=new URL(window.location.href);url.searchParams.delete('recoveryId');window.history.replaceState({},'',url)
+          setError('This pending recovery review expired automatically because its signed evidence became stale. The request and evidence remain in audit history; fresh Agent evidence can now start a new review.')
+        }
+      }catch(value){
+        if(active&&!review)setError(value instanceof Error?value.message:'Could not check for an existing recovery request.')
+      }finally{if(active)setDiscovering(false)}
+    }
+    void reconcile()
+    const timer=window.setInterval(()=>void reconcile(),10000)
+    const onFocus=()=>void reconcile()
+    window.addEventListener('focus',onFocus)
+    return()=>{active=false;window.clearInterval(timer);window.removeEventListener('focus',onFocus)}
+  },[cluster.id,initialReview,hasRecoveryReference,review?.recovery.id,review?.recovery.state])
 
   function explainStepUp(code:string){
     if(['recent_strong_authentication_required','recovery_acr_missing','recovery_acr_mismatch','recovery_auth_time_missing','recovery_auth_time_in_future','recovery_auth_time_stale'].includes(code)){
@@ -109,7 +124,7 @@ export function IdentityRecoveryWorkflow({cluster,organizationID,role,subject,in
 
   function requestReference(response:Response,payload:{requestId?:string}|null){
     const id=payload?.requestId??response.headers.get('x-request-id')
-    return id?` Request reference: ${id}.`:''
+    return id?` API trace ID: ${id}.`:''
   }
 
   async function discoverExistingRecovery(){
@@ -133,6 +148,23 @@ export function IdentityRecoveryWorkflow({cluster,organizationID,role,subject,in
       const url=new URL(window.location.href);url.searchParams.delete('recoveryId');window.history.replaceState({},'',url);router.refresh()
       setError('The pending request was withdrawn through the audited recovery workflow. Its evidence was consumed. Wait for fresh signed Agent evidence before starting another request.')
     }catch(value){setError(value instanceof Error?value.message:'Could not withdraw the pending recovery request.')}
+    finally{setBusy(false)}
+  }
+
+  async function retireExposedCandidate(){
+    if(!window.confirm('Retire the unbound replacement candidate for this cluster? This revokes only pending recovery evidence. It does not approve recovery, change the Lease, or alter the permanent cluster registration.'))return
+    setBusy(true);setError('');setCandidateRetirementStatus('')
+    try{
+      const response=await fetch(`/api/kordex/clusters/${encodeURIComponent(cluster.id)}/registration-recovery-candidates/retire`,{method:'POST',headers:{'content-type':'application/json','x-kordex-expected-organization':organizationID},body:JSON.stringify({reason:'Operator-directed retirement of a suspected exposed Agent recovery candidate.'}),cache:'no-store'})
+      const payload=await response.json().catch(()=>null) as {error?:string;retiredCandidates?:number;requestId?:string}|null
+      if(!response.ok){
+        const stepUpMessage=payload?.error?explainStepUp(payload.error):''
+        if(stepUpMessage)throw new Error(stepUpMessage+requestReference(response,payload))
+        throw new Error(payload?.error?`Candidate retirement rejected (${payload.error}). Check the current recovery state.`:`Candidate retirement failed (HTTP ${response.status}).`)
+      }
+      if(!payload?.retiredCandidates)throw new Error('The Hub found no unbound candidate to retire. Check the current recovery state before retrying.')
+      setCandidateRetirementStatus(`Retired ${payload.retiredCandidates} unbound candidate. The Agent will rotate it and submit fresh signed evidence; no recovery was approved and no Lease changed.`)
+    }catch(value){setError(value instanceof Error?value.message:'Could not retire the exposed recovery candidate.')}
     finally{setBusy(false)}
   }
 
@@ -244,6 +276,8 @@ export function IdentityRecoveryWorkflow({cluster,organizationID,role,subject,in
         {canInitiate&&!referenceProvided&&<fieldset className="recovery-mode"><legend>How will the replacement be verified?</legend><label><input type="radio" name="recovery-mode" value="old-identity" checked={mode==='old-identity'} onChange={()=>setMode('old-identity')}/> The previous Agent can sign its recovery evidence and its key is trusted.</label><label><input type="radio" name="recovery-mode" value="independent-evidence" checked={mode==='independent-evidence'} onChange={()=>setMode('independent-evidence')}/> The previous identity is expired, unavailable, or suspected compromised.</label><p className="form-note">For expired or exposed keys, keep relay authorization disabled and use independent evidence. The local Operator still checks the live Lease and fencing.</p></fieldset>}
         {recoveryPolicy?.mode==='single_owner'&&canInitiate&&<a className="button small" href={stepUpHref} target="_blank" rel="noopener noreferrer">Sign in again with recovery verification</a>}
         {stepUpRequired&&<a className="button small" href={stepUpHref} target="_blank" rel="noopener noreferrer">Complete strong sign-in, then retry</a>}
+        {canInitiate&&cluster.agentIdentityStatus==='Expired'&&<div className="banner warning" role="group" aria-label="Retire exposed recovery candidate"><span>If the replacement candidate is suspected exposed, retire it before starting recovery. Retirement requires recent strong sign-in and revokes only unbound recovery evidence.</span>{verification?.status!=='active'&&<a className="button small" href={stepUpHref} target="_blank" rel="noopener noreferrer">Complete strong sign-in</a>}<button className="button" type="button" disabled={busy||policyUnavailable||!recoveryPolicy||verification?.status!=='active'} onClick={()=>void retireExposedCandidate()}>{busy?<LoaderCircle size={14}/>:null}Retire exposed candidate</button></div>}
+        {candidateRetirementStatus&&<div className="banner success" role="status">{candidateRetirementStatus}</div>}
         {!referenceProvided&&<button className="button primary" type="button" disabled={!canInitiate||discovering||busy||policyUnavailable||!recoveryPolicy} onClick={()=>void submit(`/api/kordex/clusters/${encodeURIComponent(cluster.id)}/registration-recoveries`,{mode})}>
           {busy?<LoaderCircle size={14}/>:null}Start recovery review
         </button>}
@@ -258,7 +292,7 @@ export function IdentityRecoveryWorkflow({cluster,organizationID,role,subject,in
           <div><div className="detail-stat-label">Observed evidence</div><div className="detail-stat-value">{date(review.evidence.observedAt)}</div><div className="secondary-cell">Evidence must remain fresh when approved.</div></div>
           <div><div className="detail-stat-label">Unresolved local work</div><div className="detail-stat-value">{review.evidence.activeOperationCount} active · {review.evidence.pendingAcknowledgementCount} unacknowledged</div><div className="secondary-cell">{review.evidence.activeReservationCount} reservations · {review.evidence.nodeMaintenanceCount} maintenance records</div></div>
         </div>
-        {!evidenceFresh&&review.recovery.state==='PendingApproval'&&<div className="banner warning" role="status">This saved evidence is stale. Approval is disabled. The initiator can withdraw this pending request through the audited action below; the Agent must then submit fresh evidence.</div>}
+        {!evidenceFresh&&review.recovery.state==='PendingApproval'&&<div className="banner warning" role="status">This saved evidence is stale. Approval is disabled. The Hub will expire this unapproved request through an audited state transition; its evidence remains immutable and no approval carries forward. The page will refresh the recovery state automatically.</div>}
         <div className="banner info" role="status">Compare the cluster UID, replacement key fingerprint, fencing generation, and operation counts with your authorized recovery record. The server and local Operator revalidate these conditions. This page does not display signing keys or the signed recovery authorization.</div>
         {review.recovery.state==='PendingApproval'&&sameInitiator&&recoveryPolicy?.mode!=='single_owner'&&<div className="banner warning" role="status">This organization requires a different authorized approver. Recovery policy is not downgraded by this request.</div>}
         {review.recovery.state==='PendingApproval'&&sameInitiator&&(policyUnavailable||!recoveryPolicy)&&<div className="banner warning" role="status">The current approval policy could not be verified; approval remains unavailable.</div>}

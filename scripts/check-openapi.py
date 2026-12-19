@@ -39,7 +39,7 @@ for path, item in spec['paths'].items():
             phase = next(parameter for parameter in operation['parameters'] if parameter['name'] == 'phase')
             assert phase['required'] is True
             assert set(phase['schema']['enum']) == {'Blocked', 'RecoveryRequired', 'Failed'}
-assert len(identifiers) == 91
+assert len(identifiers) == 92
 cancel_tokens = spec['paths']['/v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens/cancel']
 assert cancel_tokens['post']['x-kordex-role'] == 'operator'
 abandon = spec['paths']['/v1/organizations/{organizationID}/clusters/{clusterID}/abandon']
@@ -135,3 +135,9 @@ policy_update_ref = recovery_policy['put']['requestBody']['content']['applicatio
 assert policy_update_ref == '#/components/schemas/RecoveryApprovalPolicyUpdate'
 assert spec['components']['schemas']['RecoveryApprovalPolicyUpdate']['required'] == ['expectedMode', 'mode', 'reason']
 assert spec['components']['schemas']['RecoveryApprovalPolicy']['properties']['mode']['enum'] == ['two_person', 'single_owner']
+
+candidate_retirement = spec['paths']['/v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-candidates/retire']['post']
+assert candidate_retirement['x-kordex-role'] == 'operator'
+assert candidate_retirement['x-kordex-requires-recent-oidc-step-up'] is True
+assert candidate_retirement['requestBody']['content']['application/json']['schema']['required'] == ['reason']
+assert candidate_retirement['responses']['200']['content']['application/json']['schema']['properties']['retiredCandidates']['minimum'] == 1

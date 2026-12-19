@@ -12,6 +12,8 @@ data:
   oidcTokenMode: id_token
   oidcAccessClientID: ""
   oidcAccessRequiredScopes: ""
+  requireTwoPersonRecovery: "true"
+  recoveryRequiredACR: ""
   dashboardApiTokenMode: id_token
   dashboardApiScopes: ""
   dashboardURL: https://REPLACE_WITH_DASHBOARD_HOST

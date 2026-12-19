@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -48,6 +49,19 @@ func (s *Store) RecordRegistrationRecoveryEvidence(ctx context.Context, evidence
 	if err != nil {
 		return ErrUnauthorized
 	}
+	// Expire a stale, unapproved decision before checking whether this candidate
+	// has already been consumed. This commits the expiry independently so the
+	// Agent can observe the consumed-candidate response and rotate its identity.
+	var cluster, org string
+	if err = s.Pool.QueryRow(ctx, `SELECT a.cluster_id,c.organization_id FROM agent_identities a JOIN clusters c ON c.id=a.cluster_id
+WHERE a.registration_id=$1 AND c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL`, evidence.OldClusterID).Scan(&cluster, &org); errors.Is(err, pgx.ErrNoRows) {
+		return ErrUnauthorized
+	} else if err != nil {
+		return err
+	}
+	if err = s.expireStalePendingRegistrationRecoveries(ctx, org, cluster, now); err != nil {
+		return err
+	}
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -55,14 +69,12 @@ func (s *Store) RecordRegistrationRecoveryEvidence(ctx context.Context, evidence
 	defer tx.Rollback(ctx)
 	// Resolve the permanent cluster, then acquire locks in the shared order:
 	// cluster -> registration -> evidence -> recovery.
-	var cluster string
 	if err = tx.QueryRow(ctx, `SELECT a.cluster_id FROM agent_identities a JOIN clusters c ON c.id=a.cluster_id
 WHERE a.registration_id=$1 AND c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL`, evidence.OldClusterID).Scan(&cluster); errors.Is(err, pgx.ErrNoRows) {
 		return ErrUnauthorized
 	} else if err != nil {
 		return err
 	}
-	var org string
 	var clusterUID sql.NullString
 	var retiredAt, abandonedAt *time.Time
 	var oldPublic []byte
@@ -101,7 +113,7 @@ WHERE a.registration_id=$1 AND c.registration_retired_at IS NULL AND c.registrat
 		return err
 	}
 	if previouslyUsedKey {
-		return fmt.Errorf("%w: replacement agent identity key was previously used", ErrConflict)
+		return fmt.Errorf("%w: %w: replacement agent identity key was previously used", ErrConflict, ErrRecoveryCandidateConsumed)
 	}
 	if evidence.OldIdentityKeyID != "" {
 		if evidence.OldIdentityKeyID != protocol.KeyID(ed25519.PublicKey(oldPublic)) || !protocol.VerifyRegistrationRecoveryOldIdentity(evidence, ed25519.PublicKey(oldPublic)) {
@@ -130,21 +142,20 @@ WHERE a.registration_id=$1 AND c.registration_retired_at IS NULL AND c.registrat
 		return err
 	}
 	if reused {
-		return fmt.Errorf("%w: replacement registration has prior recovery history", ErrConflict)
+		return fmt.Errorf("%w: %w: replacement registration has prior recovery history", ErrConflict, ErrRecoveryCandidateConsumed)
 	}
-	// A recovery proof is immutable, including its observation time. Once an
-	// unconsumed proof is stale, retain it for audit but mark it superseded so
-	// the replacement can submit a freshly signed snapshot for the same lease
-	// and operation state. Never supersede evidence already bound to an active
-	// two-person decision.
+	// A recovery proof is immutable, including its observation time. A newer
+	// signed snapshot supersedes an older unconsumed snapshot so the active
+	// evidence stays fresh even when the Lease and operation digest have not
+	// changed. Never supersede evidence already bound to an active decision.
 	if _, err = tx.Exec(ctx, `UPDATE registration_recovery_evidence e
 SET superseded_at=$3
 WHERE e.cluster_id=$1 AND e.new_registration_id=$2 AND e.consumed_at IS NULL
-  AND e.superseded_at IS NULL AND e.observed_at < ($3::timestamptz - interval '5 minutes')
+  AND e.superseded_at IS NULL AND e.observed_at < $4
   AND NOT EXISTS (
     SELECT 1 FROM registration_recoveries r
     WHERE r.evidence_id=e.id AND r.state IN ('PendingApproval','Authorized')
-  )`, cluster, evidence.NewClusterID, now); err != nil {
+  )`, cluster, evidence.NewClusterID, now, evidence.ObservedAt); err != nil {
 		return err
 	}
 	encoded, err := json.Marshal(evidence)
@@ -182,6 +193,9 @@ func (s *Store) InitiateRegistrationRecovery(ctx context.Context, org, cluster, 
 	if mode != protocol.RecoveryModeOldIdentity && mode != protocol.RecoveryModeIndependent {
 		return result, ErrConflict
 	}
+	if err := s.expireStalePendingRegistrationRecoveries(ctx, org, cluster, s.now()); err != nil {
+		return result, err
+	}
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return result, err
@@ -200,9 +214,10 @@ func (s *Store) InitiateRegistrationRecovery(ctx context.Context, org, cluster, 
 	if retiredAt != nil || abandonedAt != nil {
 		return result, ErrConflict
 	}
-	// A retry must find the active request before trying to consume evidence
-	// again. The cluster row lock serializes this lookup with initiation and
-	// cancellation, while the partial unique index remains the final race guard.
+	// A retry resumes a current request only after expired pending decisions have
+	// been transitioned and audited. The cluster row lock serializes this lookup
+	// with initiation and cancellation, while the partial unique index remains
+	// the final race guard.
 	err = tx.QueryRow(ctx, `SELECT r.id::text,r.cluster_id::text,r.state,r.mode,r.initiated_by,
 coalesce(r.approved_by,''),r.created_at
 FROM registration_recoveries r JOIN registration_recovery_evidence e ON e.id=r.evidence_id
@@ -217,9 +232,6 @@ ORDER BY r.created_at DESC LIMIT 1 FOR UPDATE OF r`, org, cluster).Scan(
 		return RegistrationRecovery{}, err
 	}
 	result = RegistrationRecovery{}
-	if err = expireAuthorizedRecoveries(ctx, tx, org, cluster, s.now()); err != nil {
-		return result, err
-	}
 	var evidenceID string
 	var evidenceJSON []byte
 	var oldKeyID, oldSignature sql.NullString
@@ -227,7 +239,7 @@ ORDER BY r.created_at DESC LIMIT 1 FOR UPDATE OF r`, org, cluster).Scan(
 	var evidence protocol.RegistrationRecoveryEvidence
 	err = tx.QueryRow(ctx, `SELECT id,evidence,old_identity_key_id,old_identity_signature,observed_at
 FROM registration_recovery_evidence WHERE cluster_id=$1 AND consumed_at IS NULL AND superseded_at IS NULL
-ORDER BY received_at DESC LIMIT 1 FOR UPDATE`, cluster).Scan(&evidenceID, &evidenceJSON, &oldKeyID, &oldSignature, &evidenceObservedAt)
+ORDER BY observed_at DESC,received_at DESC LIMIT 1 FOR UPDATE`, cluster).Scan(&evidenceID, &evidenceJSON, &oldKeyID, &oldSignature, &evidenceObservedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return result, fmt.Errorf("%w: %w", ErrRecoveryEvidenceUnavailable, ErrConflict)
 	}
@@ -377,21 +389,125 @@ func (s *Store) CancelRegistrationRecovery(ctx context.Context, org, cluster, re
 	return tx.Commit(ctx)
 }
 
-func expireAuthorizedRecoveries(ctx context.Context, tx pgx.Tx, org, cluster string, now time.Time) error {
-	rows, err := tx.Query(ctx, `SELECT r.id::text,r.state,e.observed_at FROM registration_recoveries r
+// RetireUnboundRegistrationRecoveryCandidates revokes only replacement
+// candidates that have not been attached to any recovery decision or active
+// identity. It cannot authorize a transfer, alter a Lease, or retire the
+// permanent cluster registration.
+func (s *Store) RetireUnboundRegistrationRecoveryCandidates(ctx context.Context, org, cluster, actor, request, reason string) (int, error) {
+	reason = strings.TrimSpace(reason)
+	if reason == "" || len(reason) > 512 || actor == "" || request == "" {
+		return 0, ErrUnauthorized
+	}
+	if err := s.expireStalePendingRegistrationRecoveries(ctx, org, cluster, s.now()); err != nil {
+		return 0, err
+	}
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+	var actualOrg string
+	var retiredAt, abandonedAt *time.Time
+	if err = tx.QueryRow(ctx, `SELECT organization_id,registration_retired_at,registration_abandoned_at FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&actualOrg, &retiredAt, &abandonedAt); errors.Is(err, pgx.ErrNoRows) || err == nil && actualOrg != org {
+		return 0, ErrNotFound
+	}
+	if err != nil {
+		return 0, err
+	}
+	if retiredAt != nil || abandonedAt != nil {
+		return 0, ErrConflict
+	}
+	var activeDecision bool
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM registration_recoveries WHERE organization_id=$1 AND cluster_id=$2 AND state IN ('PendingApproval','Authorized'))`, org, cluster).Scan(&activeDecision); err != nil {
+		return 0, err
+	}
+	if activeDecision {
+		return 0, ErrConflict
+	}
+	rows, err := tx.Query(ctx, `SELECT e.id::text,e.new_registration_id::text
+FROM registration_recovery_evidence e
+WHERE e.organization_id=$1 AND e.cluster_id=$2 AND e.consumed_at IS NULL AND e.superseded_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM registration_recoveries r WHERE r.evidence_id=e.id)
+  AND NOT EXISTS (SELECT 1 FROM agent_identities a WHERE a.registration_id=e.new_registration_id)
+ORDER BY e.received_at
+FOR UPDATE OF e`, org, cluster)
+	if err != nil {
+		return 0, err
+	}
+	type candidate struct{ evidenceID, registrationID string }
+	var candidates []candidate
+	for rows.Next() {
+		var item candidate
+		if err = rows.Scan(&item.evidenceID, &item.registrationID); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		candidates = append(candidates, item)
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+	if len(candidates) == 0 {
+		return 0, ErrNotFound
+	}
+	registrationIDs := make([]string, 0, len(candidates))
+	evidenceIDs := make([]string, 0, len(candidates))
+	for _, item := range candidates {
+		if _, err = tx.Exec(ctx, `UPDATE registration_recovery_evidence SET consumed_at=$2
+WHERE organization_id=$3 AND cluster_id=$4 AND new_registration_id=$1 AND consumed_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM registration_recoveries r WHERE r.evidence_id=registration_recovery_evidence.id)`, item.registrationID, s.now(), org, cluster); err != nil {
+			return 0, err
+		}
+		registrationIDs = append(registrationIDs, item.registrationID)
+		evidenceIDs = append(evidenceIDs, item.evidenceID)
+	}
+	metadata, err := json.Marshal(map[string]any{"reason": reason, "candidateRegistrationIds": registrationIDs, "evidenceIds": evidenceIDs})
+	if err != nil {
+		return 0, err
+	}
+	if err = audit(ctx, tx, org, actor, "registration_recovery.candidate_retired", cluster, request, metadata); err != nil {
+		return 0, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return len(registrationIDs), nil
+}
+
+// expireStalePendingRegistrationRecoveries invalidates only unapproved
+// requests whose immutable signed evidence is outside the approval window.
+// Authorized requests are deliberately preserved: an expired authorization
+// cannot prove that the cluster-local Lease CAS did not already happen.
+func (s *Store) expireStalePendingRegistrationRecoveries(ctx context.Context, org, cluster string, now time.Time) error {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var actualOrg string
+	if err = tx.QueryRow(ctx, `SELECT organization_id FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&actualOrg); errors.Is(err, pgx.ErrNoRows) || err == nil && actualOrg != org {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	rows, err := tx.Query(ctx, `SELECT r.id::text,e.id::text,e.observed_at FROM registration_recoveries r
 JOIN registration_recovery_evidence e ON e.id=r.evidence_id
-WHERE r.cluster_id=$1 AND r.state IN ('PendingApproval','Authorized') FOR UPDATE OF r`, cluster)
+WHERE r.organization_id=$1 AND r.cluster_id=$2 AND r.state='PendingApproval'
+FOR UPDATE OF r,e`, org, cluster)
 	if err != nil {
 		return err
 	}
 	type candidate struct {
-		id, state  string
-		observedAt time.Time
+		id, evidenceID string
+		observedAt     time.Time
 	}
 	var candidates []candidate
 	for rows.Next() {
 		var item candidate
-		if err = rows.Scan(&item.id, &item.state, &item.observedAt); err != nil {
+		if err = rows.Scan(&item.id, &item.evidenceID, &item.observedAt); err != nil {
 			rows.Close()
 			return err
 		}
@@ -403,34 +519,29 @@ WHERE r.cluster_id=$1 AND r.state IN ('PendingApproval','Authorized') FOR UPDATE
 	}
 	rows.Close()
 	for _, item := range candidates {
-		if item.state == "Authorized" {
-			// Expiry does not prove that a local Lease CAS did not happen. Keep the
-			// request available for authenticated completion/reconciliation.
-			return ErrConflict
+		if now.Sub(item.observedAt) <= 5*time.Minute && !item.observedAt.After(now.Add(protocol.ClockSkew)) {
+			continue
 		}
-		expired := now.Sub(item.observedAt) > 5*time.Minute
-		if !expired {
-			return ErrConflict
-		}
-		if _, err = tx.Exec(ctx, `UPDATE registration_recoveries SET state='Expired' WHERE id=$1 AND state IN ('PendingApproval','Authorized')`, item.id); err != nil {
+		if _, err = tx.Exec(ctx, `UPDATE registration_recoveries SET state='Expired' WHERE id=$1 AND state='PendingApproval'`, item.id); err != nil {
 			return err
 		}
-		if item.state == "PendingApproval" {
-			if _, err = tx.Exec(ctx, `UPDATE registration_recovery_evidence SET consumed_at=now() WHERE id=(SELECT evidence_id FROM registration_recoveries WHERE id=$1) AND consumed_at IS NULL`, item.id); err != nil {
-				return err
-			}
+		if _, err = tx.Exec(ctx, `UPDATE registration_recovery_evidence SET consumed_at=$2 WHERE id=$1 AND consumed_at IS NULL`, item.evidenceID, now); err != nil {
+			return err
 		}
-		metadata, _ := json.Marshal(map[string]string{"recoveryId": item.id, "reason": "RecoveryEvidenceOrAuthorizationExpired"})
+		metadata, _ := json.Marshal(map[string]string{"recoveryId": item.id, "evidenceId": item.evidenceID, "reason": "PendingEvidenceExpired"})
 		if err = audit(ctx, tx, org, "control-plane", "registration_recovery.expired", cluster, NewID(), metadata); err != nil {
 			return err
 		}
 	}
-	return nil
+	return tx.Commit(ctx)
 }
 
 func (s *Store) GetRegistrationRecovery(ctx context.Context, org, cluster, recoveryID string) (RegistrationRecoveryReview, error) {
 	var review RegistrationRecoveryReview
 	var encoded []byte
+	if err := s.expireStalePendingRegistrationRecoveries(ctx, org, cluster, s.now()); err != nil {
+		return review, err
+	}
 	err := s.Pool.QueryRow(ctx, `SELECT r.id::text,r.cluster_id::text,r.state,r.mode,r.initiated_by,coalesce(r.approved_by,''),r.created_at,e.evidence
 FROM registration_recoveries r JOIN registration_recovery_evidence e ON e.id=r.evidence_id
 WHERE r.organization_id=$1 AND r.cluster_id=$2 AND r.id=$3`, org, cluster, recoveryID).Scan(
@@ -454,6 +565,9 @@ WHERE r.organization_id=$1 AND r.cluster_id=$2 AND r.id=$3`, org, cluster, recov
 func (s *Store) GetActiveRegistrationRecovery(ctx context.Context, org, cluster string) (RegistrationRecoveryReview, bool, error) {
 	var review RegistrationRecoveryReview
 	var encoded []byte
+	if err := s.expireStalePendingRegistrationRecoveries(ctx, org, cluster, s.now()); err != nil {
+		return review, false, err
+	}
 	err := s.Pool.QueryRow(ctx, `SELECT r.id::text,r.cluster_id::text,r.state,r.mode,r.initiated_by,
 coalesce(r.approved_by,''),r.created_at,e.evidence
 FROM registration_recoveries r JOIN registration_recovery_evidence e ON e.id=r.evidence_id
@@ -481,6 +595,9 @@ func (s *Store) ApproveRegistrationRecovery(ctx context.Context, org, cluster, r
 	var result RegistrationRecovery
 	if len(signingKey) != ed25519.PrivateKeySize {
 		return signed, result, ErrUnauthorized
+	}
+	if err := s.expireStalePendingRegistrationRecoveries(ctx, org, cluster, s.now()); err != nil {
+		return signed, result, err
 	}
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
@@ -641,8 +758,11 @@ WHERE c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL 
 	return result, nil
 }
 
-func (s *Store) CompleteRegistrationRecovery(ctx context.Context, completion protocol.RegistrationRecoveryCompletion) error {
+func (s *Store) CompleteRegistrationRecovery(ctx context.Context, completion protocol.RegistrationRecoveryCompletion, authenticatedKeyID string) error {
 	if !completion.Validate() {
+		return ErrUnauthorized
+	}
+	if authenticatedKeyID == "" {
 		return ErrUnauthorized
 	}
 	tx, err := s.Pool.Begin(ctx)
@@ -725,10 +845,18 @@ WHERE id=$1 AND cluster_id=$2 AND organization_id=$3 FOR UPDATE`, completion.Rec
 	}
 	if state == "Applied" && generation == completion.FencingGeneration {
 		var activeRegistration, activeKey string
-		if err = tx.QueryRow(ctx, `SELECT registration_id::text,key_id FROM agent_identities WHERE cluster_id=$1`, completion.ManagedClusterID).Scan(&activeRegistration, &activeKey); err != nil {
+		if err = tx.QueryRow(ctx, `SELECT registration_id::text,key_id FROM agent_identities
+WHERE cluster_id=$1 AND revoked_at IS NULL AND expires_at>now()`, completion.ManagedClusterID).Scan(&activeRegistration, &activeKey); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrUnauthorized
+			}
 			return err
 		}
-		if activeRegistration != completion.NewClusterID || activeKey != completion.NewIdentityKeyID {
+		// Recovery evidence names the original replacement key, which may
+		// legitimately have rotated after completion. An idempotent retry is
+		// accepted only when signed by the currently active key for the same
+		// registration and when the exact original Operator receipt is recorded.
+		if activeRegistration != completion.NewClusterID || activeKey != authenticatedKeyID {
 			return ErrConflict
 		}
 		// An idempotent retry may only verify the receipt recorded by the
@@ -740,6 +868,9 @@ WHERE id=$1 AND cluster_id=$2 AND organization_id=$3 FOR UPDATE`, completion.Rec
 	}
 	if state != "Authorized" || generation != authorization.ExpectedFencingGeneration || oldRegistrationID != authorization.OldClusterID {
 		return ErrConflict
+	}
+	if authenticatedKeyID != completion.NewIdentityKeyID {
+		return ErrUnauthorized
 	}
 	if len(operatorPublic) != ed25519.PublicKeySize || protocol.VerifyRegistrationRecoveryTransfer(completion.TransferReceipt, ed25519.PublicKey(operatorPublic)) != nil {
 		return ErrUnauthorized

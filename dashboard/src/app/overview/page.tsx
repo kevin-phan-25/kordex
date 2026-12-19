@@ -219,7 +219,7 @@ export default async function Overview() {
         subtitle="Real-time fleet connectivity, node readiness, maintenance safety gates, and immediate actions."
         meta={
           <>
-            <span>Last observation: <strong className="monospace">{summary ? relative(summary.observedAt) : 'Unavailable'}</strong></span>
+            <span>Latest Agent report: <strong className="monospace">{summary ? summary.latestAgentReportAt ? relative(summary.latestAgentReportAt) : 'Never received' : 'Unavailable'}</strong></span>
             {summary && summary.retainedReservations > 0 && (
               <Status value="Warning" label={`${summary.retainedReservations} held reservations`} />
             )}

@@ -1,5 +1,172 @@
 # Production upgrade requirements and delivery plan
 
+Pending registration-recovery evidence expiration — 2026-12-19 (UPG-04/UPG-05/
+UPG-09/UPG-14/UPG-18, partial): source `3248c8a7735e6056e869397a5b62b24a412fef7b`
+adds audited server-side expiry for stale unapproved requests. They transition
+from `PendingApproval` to `Expired`; bound candidate evidence is consumed,
+immutable signed bytes and audit history are retained, and approval never
+carries to a replacement candidate. The Agent's existing consumed-candidate
+path persists a new candidate. Expired `Authorized` requests remain available
+for local Operator reconciliation because the Hub cannot infer whether a Lease
+transfer occurred; an expired authorization cannot pass protocol verification
+and expiry does not advance fencing. The Dashboard polls recovery state and
+clears expired reviews. Disposable PostgreSQL integration verified expiry,
+immutable evidence, audit, replay rejection, fresh-candidate review, and expired
+authorization fencing behavior. Existing recovery integration covers
+concurrent evidence/initiation/approval, lost-approval-response retry, and
+Operator receipt checks. Agent runner tests cover proactive renewal, bounded
+outage retry across restart, and consumed-candidate replacement. Dashboard
+tests passed 145/145 and TypeScript checking passed. The expiry and candidate-
+retirement API from `f46e2d7afa9278d792741bf40454df0609d5cea2` and Dashboard
+from `a3182f3c273788c085816d6b07da5503008678aa` are deployed to the existing
+local Hub; API and Dashboard each report 1/1 Ready. The current API Pod image
+ID is `sha256:c4ef6fc8d2310222355f1b00757e9340eb3b30d5c567ac734f55305ab4986885`
+(imported OCI manifest `sha256:70969735e4dd9995662a1bec96089b198d66fe348ac085c18458789d849d9531`);
+the Dashboard Pod image ID is `sha256:31bd96126ff35fe87eb32e2e6e4f3f78e0c872f9efe2decd53ac387a1cbdb8ae`
+(imported OCI manifest `sha256:58e693edcd4aaea0f01eb32d89beab66655cc82c05b7c2f567f7f5351917a6b8`).
+The Dashboard HTTPS endpoint returned 200 and `/api/session` returned 401;
+both had TLS verification result 0. The Agents remain unrecovered, and no
+cluster Lease or identity changed. Incident logs do not establish whether
+either retained Agent attempted renewal before expiry; UPG-04/05/09/14/18
+remain partial.
+
+Retiring exposed unbound recovery candidates — 2026-12-19 (implemented,
+focused-tested, and deployed; awaiting authenticated use; partial
+UPG-04/UPG-14/UPG-18):
+the recovery screen now offers an audited operator action to consume and retire
+only replacement evidence that is unbound to a request or active identity. The
+API requires a configured recent strong-authentication ACR before decoding or
+mutating state, and refuses retirement while a recovery is pending or
+authorized. The Dashboard directs the operator to strong sign-in before
+enabling retirement, rather than requiring a failed request to reveal that
+requirement. It preserves the permanent cluster registration and cannot
+approve recovery, alter a Lease, or advance fencing. Retired candidates cannot
+replay; the existing Agent consumed-candidate path can generate fresh signed
+evidence.
+HTTP authorization regression tests, focused Go tests, Go vet, Dashboard tests
+(145/145), TypeScript checking, OpenAPI contract checks (92 operations), and a
+disposable PostgreSQL integration test passed. The API is deployed from
+`f46e2d7` and the MFA-guided Dashboard from `a3182f3`; the exposed Alma
+candidate has not yet been retired because no authenticated operator action
+has occurred. No recovery approval or Lease transfer is implied.
+
+Retained fleet check — 2026-12-19 18:38 UTC (runtime observation; recovery
+blocked on owner strong sign-in): both retained local cluster identities are
+expired; neither cluster has an active pending or authorized recovery. Each
+has one fresh unbound candidate. The Mylab and Alma Kubernetes nodes are Ready
+(six and one respectively); both Agents are 0/1 and both Operators are 1/1.
+Recorded fencing generations remain 0. Agent logs report HTTP 404 while
+awaiting independent recovery authorization, not a transport failure. No
+approval, identity change, or Lease/fencing transfer was performed. Source
+renewal tests cover proactive rotation and bounded retries across outage and
+restart, but retained pre-expiry logs do not establish why these two
+identities missed renewal.
+
+The existing GCP qualification Hub remains unchanged: its managed cluster has
+three Ready nodes, Agent and Operator each 1/1, and the Hub API is 2/2 Ready.
+The local Hub has no GCP cluster registration, and no cross-Hub authority
+transfer or secure route from the GCP Agent to the local Hub has been
+demonstrated. No duplicate execution authority was created.
+
+Fleet freshness display correction — 2026-12-19 (partial UPG-04/UPG-14):
+the Overview previously labeled the summary-query timestamp (`now()`) as the
+last Agent observation, making an all-stale fleet display “0 sec ago”. The
+summary now separately reports the latest stored Agent heartbeat/inventory
+report timestamp across the organization. The Overview labels that value
+“Latest Agent report” and says “Never received” when no cluster has reported;
+connection and readiness continue to use their existing per-cluster freshness
+checks. A PostgreSQL-backed tenant-scoping integration case verified the
+timestamp comes from the organization’s cluster records, and the focused
+Dashboard regression plus TypeScript check passed. This corrects freshness
+presentation only; it does not reconnect Agents or change the Hub’s authority.
+The Dashboard suite passed 145/145. Source `fca17217a62f71180b14d65c948ce5785ac434c5`
+was built and deployed to the existing local `kubernetes-admin-cluster.local@cluster.local`
+Hub. API and Dashboard are Ready 1/1; runtime image IDs are
+`sha256:06520200af9b3e1a6922356d8d229e665582097757a2753d073de78758ff9e8e`
+and `sha256:961bb3faf08919a9d6709dd0b21b626bf3a75829bca0e1115ad8f4761f5e5497`,
+with OCI manifests `sha256:64f15b1b2fbbdca9dcb5b8bf15b9043a97e5b8b5fd7f3d4d6f7729154f78c634`
+and `sha256:29a49e0ce7b05069484ff823e9692303778637dedf8eb817aa2bd1f2c0f9e348`.
+The TLS-verified Dashboard session probe returned the expected unauthenticated
+401 with TLS verification result 0. The owner must reload the authenticated
+Dashboard to visually verify its latest-report label; local Agents remain
+disconnected pending authorized recovery, and multi-Hub centralization remains
+unqualified.
+
+Alma registration-recovery evidence freshness race — 2026-12-19 (partial
+UPG-04/UPG-14/UPG-18): source commit
+`abfc85417761e8a44d71fa1f69732a8f06e6b8bd` fixes a five-minute freshness race.
+The Agent submitted newer signed evidence with the same replacement ID,
+Lease resourceVersion, fencing generation, and operation digest. The partial
+unique index correctly treated those snapshots as duplicates, but the store
+only superseded a prior snapshot after it was already stale. The API therefore
+returned accepted while retaining the older observation, and recovery start
+later rejected it as stale. The store now marks every older unbound immutable
+snapshot superseded before inserting a newer one, protects evidence already
+bound to a pending/authorized recovery, and selects the newest signed
+observation rather than relying only on arrival order. The Dashboard now labels
+the API correlation value as a trace ID, not a recovery-request reference.
+
+Verification: the focused PostgreSQL-backed registration-recovery integration
+test passed, then the full `control-plane/internal/store` package passed against
+a disposable PostgreSQL 17 container. All 144 Dashboard tests and Dashboard
+TypeScript checking passed. The local Hub was privately updated from the same
+source commit. Runtime image identities reported by containerd are control
+plane `sha256:10aff21c8c4533760138ff7c569fa0cacf8d44acd29cc1f29e956f935cd43b8c`
+and Dashboard `sha256:a7011aed9ee4bea6f6749bf0635497bc68470c950390d4a63c43b380ac1c99b6`;
+OCI archive SHA-256 values are `cb1a678941bec0bfb0d06097ad8054abb2cf8223c0f422ef6877e99a08b852b7`
+and `9bc7692fb1ad44d303d72a5fe0724809f4de8f41dd148d0fda7b1394600343e1`
+respectively. Dashboard TLS verification succeeded and unauthenticated session
+lookup correctly returned 401. At 2026-12-19 16:18 UTC, Alma's latest signed
+evidence was fresh and unbound; the Agent remained pending authorization, as
+expected. No recovery was initiated or approved, no Lease/fencing or identity
+was changed, and no browser MFA was performed. These images are private
+development artifacts without release signatures, provenance, SBOM, or a
+vulnerability scan. UPG-04/14/18 remain partial; this does not qualify
+registration recovery end-to-end.
+
+Recovery completion after Agent key rotation — 2026-12-19 (partial
+UPG-04/UPG-05/UPG-09/UPG-14/UPG-18): source revision
+`918f1a31ca58660da3d94cb975e6ce5bddad0cc5` fixes an idempotent recovery
+completion failure. The Agent had kept the recovery request identifier on its
+Operator Lease and retried completion on every synchronization, while the
+control plane compared the currently active Agent key with the original
+recovery-evidence key. A valid later key rotation therefore prevented all
+subsequent syncs. Completion now distinguishes the original authorized
+transfer from an already-applied retry: retries require the current active,
+unexpired, non-revoked Agent key and the exact previously recorded Operator
+transfer receipt; they cannot rewrite recovery state or receipt history.
+The initial completion still requires the evidence key, and revoked or
+incorrect keys remain rejected.
+
+The Agent suite passed, and disposable PostgreSQL-backed recovery store and
+HTTP API suites passed, including rotation, idempotent retry, old-key rejection,
+and invalid-key rejection. The exact source was built and privately deployed to
+the existing GCP Community P1 Hub and managed cluster on 2026-12-19. OCI archive
+SHA-256 values were `669d84641000f95b4b3c35125404a5b717ff8755a7802672745feae7c9b3148e`
+(Agent) and
+`19f79fb9415dc1d69a8272430c7a07e65120be050fd311c1aafce42d29a14f60`
+(control plane). The deployed Agent manifest is pinned to
+`sha256:1c2fc84bb6cb963789825c5a1f652598697cddaf7667e9f14e7910a51aaddf98`;
+the control-plane API manifest is pinned to
+`sha256:7727846acb4abdf4ecee06ac8b8065f7061e70f9e203bde825cea075515eb4c8`.
+Containerd reports the imported OCI archive index as each running pod's
+`imageID`, so that runtime index digest differs from the digest-pinned manifest.
+After rollout, the API and Agent became Ready, recovery completion and sync
+requests returned HTTP 200, the Agent repeatedly logged inventory
+synchronization, and the connection Lease renewed under the recovered
+registration at fencing generation 1. Hub PostgreSQL reported a fresh heartbeat
+and node/workload snapshots for all three managed nodes. Hub dashboard HTTPS
+and Keycloak OIDC discovery also succeeded over an IAP tunnel with the
+development CA explicitly trusted by the probe.
+
+This was a private development build without release signing, SBOM, provenance,
+or vulnerability-scan evidence. The existing successful signed
+`DrainAndVerify` operation
+`op-ae93b12f-4033-46ae-8f0e-8185649d30e1` predates this source change and is not
+claimed as a post-fix rerun. Authenticated browser login, a new maintenance
+operation, and independent review remain unverified; these items do not close
+UPG-04/05/09/14/18.
+
 Expired Agent identity candidate recovery and relay transport — 2026-12-19
 (source implemented and focused-tested; not yet deployed for live recovery):
 when the Agent's persisted identity is already expired, it now persists one

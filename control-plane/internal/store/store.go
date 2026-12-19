@@ -16,6 +16,12 @@ import (
 )
 
 var ErrConflict = errors.New("resource already exists")
+
+// ErrRecoveryCandidateConsumed identifies a replacement identity that cannot
+// be reused because its key or registration was already recorded or consumed.
+// Callers may safely mint a new pending candidate; they must not replay this
+// candidate or alter the active registration.
+var ErrRecoveryCandidateConsumed = errors.New("registration recovery candidate was already used")
 var ErrNotFound = errors.New("resource not found")
 var ErrLastAdministrator = errors.New("organization must retain an administrator")
 var ErrUpgradeAdmission = errors.New("upgrade admission evidence unavailable")

@@ -415,12 +415,12 @@ func newHandler(target *url.URL, byIdentity map[string]Mapping, opts Options, al
 			return
 		}
 		if r.URL == nil {
-			http.Error(w, "invalid request target", http.StatusBadRequest)
+			writeRelayProblem(w, http.StatusBadRequest, "relay_request_target_invalid")
 			return
 		}
 		route, allowed := matchRoute(r)
 		if !canonicalTarget(r) {
-			http.Error(w, "invalid request target", http.StatusBadRequest)
+			writeRelayProblem(w, http.StatusBadRequest, "relay_request_target_invalid")
 			return
 		}
 		if !allowed {
@@ -442,7 +442,13 @@ func newHandler(target *url.URL, byIdentity map[string]Mapping, opts Options, al
 			return
 		}
 		if err := validateHeaders(r, route, mapping.ClusterID, mapping.RecoveryOnly); err != nil {
-			http.Error(w, "invalid agent request", http.StatusBadRequest)
+			// Keep malformed signed requests diagnosable for Agents without
+			// reflecting caller-controlled header values or signature material.
+			// Recovery failures otherwise collapse into invalid_error_response,
+			// which makes a safe relay mapping defect indistinguishable from a
+			// Hub API outage.
+			code := relayHeaderProblemCode(err)
+			writeRelayProblem(w, http.StatusBadRequest, code)
 			return
 		}
 		if r.ContentLength > opts.MaxRequestBytes {
@@ -454,7 +460,7 @@ func newHandler(target *url.URL, byIdentity map[string]Mapping, opts Options, al
 			var err error
 			body, err = io.ReadAll(io.LimitReader(r.Body, opts.MaxRequestBytes+1))
 			if err != nil {
-				http.Error(w, "invalid request body", http.StatusBadRequest)
+				writeRelayProblem(w, http.StatusBadRequest, "relay_request_body_invalid")
 				return
 			}
 		}
@@ -463,7 +469,7 @@ func newHandler(target *url.URL, byIdentity map[string]Mapping, opts Options, al
 			return
 		}
 		if route.Method == http.MethodGet && len(body) != 0 {
-			http.Error(w, "GET body not accepted", http.StatusBadRequest)
+			writeRelayProblem(w, http.StatusBadRequest, "relay_get_body_rejected")
 			return
 		}
 		if route.Path == "/v1/agent/enroll" {
@@ -538,6 +544,14 @@ func matchRoute(r *http.Request) (Route, bool) {
 	return Route{}, false
 }
 
+func writeRelayProblem(w http.ResponseWriter, status int, code string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(struct {
+		Error string `json:"error"`
+	}{Error: code})
+}
+
 func allowedMethod(path string) (string, bool) {
 	for _, route := range Routes() {
 		if route.Path == path {
@@ -570,6 +584,29 @@ func mappedMapping(r *http.Request, mappings map[string]Mapping) (Mapping, int) 
 		return Mapping{}, http.StatusForbidden
 	}
 	return mapping, 0
+}
+
+func relayHeaderProblemCode(err error) string {
+	switch err.Error() {
+	case "content type required":
+		return "agent_content_type_required"
+	case "signed request headers required":
+		return "agent_signature_headers_required"
+	case "signed cluster header required":
+		return "agent_cluster_header_required"
+	case "recovery-only mapping cannot use this route or registration":
+		return "recovery_cluster_binding_invalid"
+	case "signed cluster differs from certificate mapping":
+		return "agent_cluster_mapping_mismatch"
+	case "enrollment must use proof authentication":
+		return "agent_enrollment_auth_invalid"
+	case "untrusted header":
+		return "agent_untrusted_header_rejected"
+	case "unknown Kordex header":
+		return "agent_unknown_protocol_header"
+	default:
+		return "invalid_agent_request"
+	}
 }
 
 func validateHeaders(r *http.Request, route Route, clusterID string, recoveryOnly bool) error {

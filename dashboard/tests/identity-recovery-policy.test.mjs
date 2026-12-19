@@ -53,3 +53,8 @@ test('evidence freshness uses a React-managed clock and expires while the page s
   assert.match(component,/now-evidenceObservedAt<=5\*60\*1000/)
   assert.doesNotMatch(component,/Date\.now\(\)-evidenceObservedAt/)
 })
+
+test('API correlation values are identified as trace IDs, not recovery request IDs',()=>{
+  assert.match(component,/API trace ID:/)
+  assert.doesNotMatch(component,/Request reference: \$\{id\}/)
+})

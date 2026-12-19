@@ -21,6 +21,7 @@ func isRecoveryAuthorizationRoute(pattern string) bool {
 	switch pattern {
 	case "PUT /v1/organizations/{organizationID}/recovery-policy",
 		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries",
+		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-candidates/retire",
 		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}/approve",
 		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-key-rotations",
 		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-key-rotations/{rotationID}/approve":

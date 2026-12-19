@@ -42,6 +42,51 @@ func TestRegistrationRecoveryAllowsFirstEnrollmentBeforeLeaseInitialization(t *t
 	}
 }
 
+func TestConsumedRecoveryCandidateErrorRemainsStructuredForRunner(t *testing.T) {
+	const candidateID = "11111111-1111-4111-8111-111111111111"
+	const oldID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	const managedID = "44444444-4444-4444-8444-444444444444"
+	_, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/agent/registration-recovery/authorization" {
+			http.Error(w, `{"error":"not_found"}`, http.StatusNotFound)
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/agent/registration-recovery/evidence" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, `{"error":"recovery_candidate_consumed"}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+	remoteClient, err := remote.New(server.URL, candidateID, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteClient.HTTP = server.Client()
+	holder := oldID
+	kube := kubefake.NewClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "6df7ebce-0607-4a19-b76c-62f3813b1fb5"}},
+		&coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: protocol.ConnectionLease, Namespace: "ops", ResourceVersion: "17", Annotations: map[string]string{protocol.RegistrationFencingGenerationAnnotation: "0"}}, Spec: coordinationv1.LeaseSpec{HolderIdentity: &holder}},
+	)
+	scheme := runtime.NewScheme()
+	if err = operations.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	bridge := Bridge{Remote: remoteClient, Dynamic: dynamicfake.NewSimpleDynamicClient(scheme), Kubernetes: kube, Namespace: "ops", ManagedClusterID: managedID}
+	attempted, err := bridge.RecoverRegistration(context.Background(), private)
+	var apiErr *remote.APIError
+	var consumed *remote.RecoveryCandidateConsumedError
+	if !attempted || !errors.As(err, &consumed) || consumed.OldRegistrationID != oldID || !errors.As(err, &apiErr) || apiErr.Status != http.StatusConflict || apiErr.Code != remote.ErrorRecoveryCandidateConsumed {
+		t.Fatalf("bridge did not preserve the consumed-candidate response: attempted=%t err=%v", attempted, err)
+	}
+}
+
 func TestForeignRegistrationRecoveryFailsClosedWhenReservationLedgerIsForbidden(t *testing.T) {
 	const clusterID = "11111111-1111-4111-8111-111111111111"
 	const oldClusterID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -506,6 +551,10 @@ func TestAppliedRegistrationRecoveryCompletesAfterSameHolderLeaseRenewal(t *test
 	const recoveryID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 	const clusterUID = "cluster-uid"
 	now := time.Now().UTC()
+	recoveryIdentityPublic, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, agentPrivate, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -517,7 +566,7 @@ func TestAppliedRegistrationRecoveryCompletesAfterSameHolderLeaseRenewal(t *test
 	evidence := protocol.RegistrationRecoveryEvidence{
 		OldClusterID: oldRegistration, NewClusterID: newRegistration, ManagedClusterID: managedCluster,
 		ClusterUID: clusterUID, LeaseResourceVersion: "19", FencingGeneration: 0,
-		NewIdentityKeyID: protocol.KeyID(agentPrivate.Public().(ed25519.PublicKey)), OperationDigest: strings.Repeat("a", 64),
+		NewIdentityKeyID: protocol.KeyID(recoveryIdentityPublic), OperationDigest: strings.Repeat("a", 64),
 	}
 	receipt, err := protocol.SignRegistrationRecoveryTransfer(protocol.RegistrationRecoveryTransferReceipt{
 		RecoveryID: recoveryID, OrganizationID: "55555555-5555-4555-8555-555555555555", ManagedClusterID: managedCluster,
@@ -553,8 +602,20 @@ func TestAppliedRegistrationRecoveryCompletesAfterSameHolderLeaseRenewal(t *test
 			http.NotFound(w, r)
 			return
 		}
-		if err := json.NewDecoder(r.Body).Decode(&completion); err != nil {
-			t.Error(err)
+		body, err := io.ReadAll(r.Body)
+		if err != nil || json.Unmarshal(body, &completion) != nil {
+			t.Errorf("read completion body: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		requestPublic, err := protocol.DecodeKey(r.Header.Get(protocol.AgentPublicKeyHeader))
+		if err != nil || protocol.KeyID(requestPublic) != protocol.KeyID(agentPrivate.Public().(ed25519.PublicKey)) || !protocol.Verify(r, requestPublic, body, time.Now()) {
+			t.Errorf("completion was not authenticated using the currently active rotated identity")
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if completion.NewIdentityKeyID != evidence.NewIdentityKeyID {
+			t.Errorf("completion lost the original recovery-authorized identity key: got %s want %s", completion.NewIdentityKeyID, evidence.NewIdentityKeyID)
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -588,6 +649,9 @@ func TestAppliedRegistrationRecoveryCompletesAfterSameHolderLeaseRenewal(t *test
 	}
 	if completion.LeaseResourceVersion != receipt.Receipt.LeaseResourceVersion || completion.LeaseResourceVersion == "36" {
 		t.Fatalf("idempotent completion did not retain the signed CAS resourceVersion: completion=%q receipt=%q currentLease=36", completion.LeaseResourceVersion, receipt.Receipt.LeaseResourceVersion)
+	}
+	if completion.NewIdentityKeyID == protocol.KeyID(agentPrivate.Public().(ed25519.PublicKey)) {
+		t.Fatal("completion substituted the rotated Agent key for the recovery-authorized key")
 	}
 }
 

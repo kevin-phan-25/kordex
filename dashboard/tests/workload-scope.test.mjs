@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import {readFileSync} from 'node:fs'
 import {
   currentActiveWorkloadIssues,
   hasCompleteCurrentWorkloadCoverage,
@@ -26,6 +27,13 @@ test('incomplete workload coverage is not described as current health', () => {
   assert.equal(hasCompleteCurrentWorkloadCoverage({ staleClusters: 1, incompleteClusters: 0 }), false)
   assert.equal(hasCompleteCurrentWorkloadCoverage({ staleClusters: 0, incompleteClusters: 1 }), false)
   assert.equal(hasCompleteCurrentWorkloadCoverage({ staleClusters: 0, incompleteClusters: 0 }), true)
+})
+
+test('overview labels the latest Agent report rather than the dashboard refresh time as an observation', () => {
+  const page = readFileSync(new URL('../src/app/overview/page.tsx', import.meta.url), 'utf8')
+  assert.match(page, /Latest Agent report:/)
+  assert.match(page, /summary\.latestAgentReportAt/)
+  assert.doesNotMatch(page, /Last observation:.*summary\.observedAt/)
 })
 
 test('disconnected fleet observations are presented as historical, never current active health', () => {
