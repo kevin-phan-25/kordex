@@ -294,6 +294,18 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 		if recovery != nil {
 			stage = "registration_recovery"
 			attempted, recoveryErr := recovery.RecoverRegistration(ctx, private)
+			if attempted && s.RecoveryPending && recoveryCandidateConsumed(recoveryErr) {
+				// A supported cancellation consumes the pending candidate to prevent
+				// replay. Preserve the permanent cluster and old registration, but
+				// durably mint a distinct replacement key/ID before retrying evidence.
+				previousCandidateID := s.ClusterID
+				if err = r.rotateConsumedRecoveryCandidate(ctx, &s, previousCandidateID); err != nil {
+					return fmt.Errorf("persist replacement recovery candidate: %w", err)
+				}
+				private = ed25519.PrivateKey(s.PrivateKey)
+				stage = "registration_recovery"
+				attempted, recoveryErr = recovery.RecoverRegistration(ctx, private)
+			}
 			if recoveryErr != nil {
 				return fmt.Errorf("%w: %w", errRegistrationRecovery, recoveryErr)
 			}
@@ -481,6 +493,41 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 	}
 	stage = "inventory_report_upload"
 	return r.Client.Call(ctx, "POST", "/v1/agent/report", report, nil, private)
+}
+
+func recoveryCandidateConsumed(err error) bool {
+	var apiErr *client.APIError
+	return errors.As(err, &apiErr) && apiErr.Status == http.StatusConflict && apiErr.Code == client.ErrorRecoveryCandidateConsumed
+}
+
+func (r *Runner) rotateConsumedRecoveryCandidate(ctx context.Context, s *state.State, previousCandidateID string) error {
+	var candidateID string
+	for i := 0; i < 4; i++ {
+		candidateID = string(k8sutiluuid.NewUUID())
+		if protocol.ValidUUID(candidateID) && candidateID != previousCandidateID && candidateID != s.RecoveryOldRegistrationID && candidateID != s.ConfiguredRegistrationID && candidateID != s.ManagedClusterID {
+			break
+		}
+		candidateID = ""
+	}
+	if candidateID == "" {
+		return fmt.Errorf("could not create a distinct recovery registration identity")
+	}
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	s.ClusterID = candidateID
+	s.PrivateKey = key
+	s.PendingKey = nil
+	s.IdentityExpiresAt = nil
+	s.EnrollmentPending = false
+	s.RecoveryStartedAt = &now
+	if err = r.Store.Save(ctx, s); err != nil {
+		return err
+	}
+	r.Client.ClusterID = candidateID
+	return nil
 }
 
 func (r *Runner) registrationRecovery() RegistrationRecoveryBridge {

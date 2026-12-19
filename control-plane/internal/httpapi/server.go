@@ -607,6 +607,7 @@ func (s *Server) failure(w http.ResponseWriter, r *http.Request, err error) {
 		err  error
 		code string
 	}{
+		{store.ErrRecoveryCandidateConsumed, "recovery_candidate_consumed"},
 		{store.ErrRecoveryEvidenceUnavailable, "recovery_evidence_unavailable"},
 		{store.ErrRecoveryEvidenceStale, "recovery_evidence_stale"},
 		{store.ErrRecoveryEvidenceInvalid, "recovery_evidence_invalid"},

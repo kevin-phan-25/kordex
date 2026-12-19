@@ -32,6 +32,8 @@ type APIError struct {
 	Reason string
 }
 
+const ErrorRecoveryCandidateConsumed = "recovery_candidate_consumed"
+
 func (e *APIError) Error() string {
 	return fmt.Sprintf("management API status %d (%s)", e.Status, e.Code)
 }

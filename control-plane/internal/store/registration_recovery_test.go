@@ -145,7 +145,7 @@ has_column_privilege('kordex_runtime','agent_identities','registration_id','UPDA
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = db.RecordRegistrationRecoveryEvidence(ctx, previouslyUsedEvidence); !errors.Is(err, store.ErrConflict) {
+	if err = db.RecordRegistrationRecoveryEvidence(ctx, previouslyUsedEvidence); !errors.Is(err, store.ErrConflict) || !errors.Is(err, store.ErrRecoveryCandidateConsumed) {
 		t.Fatalf("recovery evidence reused a previously active agent identity key: %v", err)
 	}
 	wrongUID := evidence
@@ -638,7 +638,7 @@ VALUES ($1,$2,$3,$4,1,$5,$6::jsonb)`, unappliedRecoveryID, org.ID, cluster.ID, p
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = db.RecordRegistrationRecoveryEvidence(ctx, replayedCancellationEvidence); !errors.Is(err, store.ErrConflict) {
+	if err = db.RecordRegistrationRecoveryEvidence(ctx, replayedCancellationEvidence); !errors.Is(err, store.ErrConflict) || !errors.Is(err, store.ErrRecoveryCandidateConsumed) {
 		t.Fatalf("cancelled replacement registration was reusable for new recovery evidence: %v", err)
 	}
 	// Two distinct candidate IDs contend on the same permanent cluster. Evidence

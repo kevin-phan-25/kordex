@@ -129,6 +129,7 @@ type recoveryAgentHTTPRepository struct {
 	keyID              string
 	completion         protocol.RegistrationRecoveryCompletion
 	completionKeyID    string
+	recordEvidenceErr  error
 }
 
 func (r *recoveryAgentHTTPRepository) AgentIdentity(context.Context, string) (store.AgentKey, error) {
@@ -136,6 +137,9 @@ func (r *recoveryAgentHTTPRepository) AgentIdentity(context.Context, string) (st
 }
 
 func (r *recoveryAgentHTTPRepository) RecordRegistrationRecoveryEvidence(_ context.Context, evidence protocol.RegistrationRecoveryEvidence) error {
+	if r.recordEvidenceErr != nil {
+		return r.recordEvidenceErr
+	}
 	r.registeredEvidence = evidence
 	return nil
 }
@@ -201,6 +205,11 @@ func TestPendingRegistrationCanUseOnlyAuthenticatedRecoveryRoutes(t *testing.T) 
 	if repository.registeredEvidence.NewIdentityKeyID != protocol.KeyID(public) || repository.registeredEvidence.ManagedClusterID != managedID {
 		t.Fatal("recovery evidence handler did not preserve the pending key and permanent cluster binding")
 	}
+	repository.recordEvidenceErr = errors.Join(store.ErrConflict, store.ErrRecoveryCandidateConsumed)
+	if response := request("POST", "/v1/agent/registration-recovery/evidence", evidence); response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), `"error":"recovery_candidate_consumed"`) {
+		t.Fatalf("consumed candidate did not receive its specific conflict code: status=%d body=%s", response.Code, response.Body.String())
+	}
+	repository.recordEvidenceErr = nil
 	if response := request("GET", "/v1/agent/registration-recovery/authorization", nil); response.Code != 200 {
 		t.Fatalf("pending identity could not retrieve recovery authorization: status=%d body=%s", response.Code, response.Body.String())
 	}

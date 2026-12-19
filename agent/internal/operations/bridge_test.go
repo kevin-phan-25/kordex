@@ -42,6 +42,50 @@ func TestRegistrationRecoveryAllowsFirstEnrollmentBeforeLeaseInitialization(t *t
 	}
 }
 
+func TestConsumedRecoveryCandidateErrorRemainsStructuredForRunner(t *testing.T) {
+	const candidateID = "11111111-1111-4111-8111-111111111111"
+	const oldID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	const managedID = "44444444-4444-4444-8444-444444444444"
+	_, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/agent/registration-recovery/authorization" {
+			http.Error(w, `{"error":"not_found"}`, http.StatusNotFound)
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/agent/registration-recovery/evidence" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, `{"error":"recovery_candidate_consumed"}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+	remoteClient, err := remote.New(server.URL, candidateID, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteClient.HTTP = server.Client()
+	holder := oldID
+	kube := kubefake.NewClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "6df7ebce-0607-4a19-b76c-62f3813b1fb5"}},
+		&coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: protocol.ConnectionLease, Namespace: "ops", ResourceVersion: "17", Annotations: map[string]string{protocol.RegistrationFencingGenerationAnnotation: "0"}}, Spec: coordinationv1.LeaseSpec{HolderIdentity: &holder}},
+	)
+	scheme := runtime.NewScheme()
+	if err = operations.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	bridge := Bridge{Remote: remoteClient, Dynamic: dynamicfake.NewSimpleDynamicClient(scheme), Kubernetes: kube, Namespace: "ops", ManagedClusterID: managedID}
+	attempted, err := bridge.RecoverRegistration(context.Background(), private)
+	var apiErr *remote.APIError
+	if !attempted || !errors.As(err, &apiErr) || apiErr.Status != http.StatusConflict || apiErr.Code != remote.ErrorRecoveryCandidateConsumed {
+		t.Fatalf("bridge did not preserve the consumed-candidate response: attempted=%t err=%v", attempted, err)
+	}
+}
+
 func TestForeignRegistrationRecoveryFailsClosedWhenReservationLedgerIsForbidden(t *testing.T) {
 	const clusterID = "11111111-1111-4111-8111-111111111111"
 	const oldClusterID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"

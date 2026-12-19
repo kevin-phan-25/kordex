@@ -73,11 +73,17 @@ type pendingRecoveryRecorder struct {
 	calls int
 	key   ed25519.PrivateKey
 	err   error
+	errs  []error
+	keys  []ed25519.PrivateKey
 }
 
 func (r *pendingRecoveryRecorder) RecoverRegistration(_ context.Context, key ed25519.PrivateKey) (bool, error) {
 	r.calls++
 	r.key = append(ed25519.PrivateKey(nil), key...)
+	r.keys = append(r.keys, append(ed25519.PrivateKey(nil), key...))
+	if r.calls <= len(r.errs) {
+		return true, r.errs[r.calls-1]
+	}
 	return true, r.err
 }
 
@@ -485,6 +491,100 @@ func TestExpiredIdentityCreatesDurableFreshRecoveryCandidateWithoutBootstrap(t *
 	}
 	if enrollmentCalls.Load() != 0 {
 		t.Fatal("expired identity used the mounted enrollment token")
+	}
+}
+
+func TestConsumedRecoveryCandidateIsReplacedAndRetriedOnce(t *testing.T) {
+	const oldID = "80bd80f9-f097-4474-86f4-b80986fd5423"
+	const consumedCandidateID = "a43c70e8-5555-4555-8555-b3334cc02201"
+	const managedID = "55555555-5555-4555-8555-555555555555"
+	_, priorKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var identityCalls, enrollmentCalls atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/agent/identity" {
+			identityCalls.Add(1)
+		}
+		if r.URL.Path == "/v1/agent/enroll" {
+			enrollmentCalls.Add(1)
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
+	remote, err := client.New(server.URL, oldID, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote.HTTP = server.Client()
+	store := state.FileStore{Path: filepath.Join(t.TempDir(), "identity.json")}
+	started := time.Now().Add(-time.Hour).UTC()
+	initial := state.State{
+		ClusterID: consumedCandidateID, ConfiguredRegistrationID: oldID, ManagedClusterID: managedID,
+		ClusterUID: "kube-system-uid", PrivateKey: priorKey, RecoveryPending: true,
+		RecoveryOldRegistrationID: oldID, RecoveryStartedAt: &started,
+	}
+	if err = store.Save(context.Background(), &initial); err != nil {
+		t.Fatal(err)
+	}
+	recorder := &pendingRecoveryRecorder{errs: []error{
+		&client.APIError{Status: http.StatusConflict, Code: client.ErrorRecoveryCandidateConsumed},
+		errors.New("awaiting owner-authorized recovery"),
+	}}
+	worker := Runner{Client: remote, Store: store, Collector: collector{}, Recovery: recorder, EnrollmentToken: "must-not-be-used", Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))}
+	if err = worker.Step(context.Background()); err == nil || !strings.Contains(err.Error(), "owner-authorized recovery") {
+		t.Fatalf("replacement candidate should remain pending human authorization, got %v", err)
+	}
+	saved, loadErr := store.Load(context.Background())
+	if loadErr != nil {
+		t.Fatal(loadErr)
+	}
+	if recorder.calls != 2 || len(recorder.keys) != 2 {
+		t.Fatalf("consumed candidate was not retried exactly once: calls=%d", recorder.calls)
+	}
+	if saved.ClusterID == consumedCandidateID || saved.ClusterID == oldID || saved.ClusterID == managedID || remote.ClusterID != saved.ClusterID {
+		t.Fatalf("replacement candidate identity was not rebound safely: stored=%q client=%q", saved.ClusterID, remote.ClusterID)
+	}
+	if string(recorder.keys[0]) == string(recorder.keys[1]) || string(saved.PrivateKey) != string(recorder.keys[1]) {
+		t.Fatal("replacement recovery key was not fresh and durably persisted before retry")
+	}
+	if !saved.RecoveryPending || saved.RecoveryOldRegistrationID != oldID || saved.ManagedClusterID != managedID || saved.ClusterUID != "kube-system-uid" || saved.ConfiguredRegistrationID != oldID {
+		t.Fatalf("candidate rotation changed permanent recovery anchors: %+v", saved)
+	}
+	if enrollmentCalls.Load() != 0 || identityCalls.Load() != 1 {
+		t.Fatalf("candidate rotation fell back to enrollment or repeated identity auth: identity=%d enrollment=%d", identityCalls.Load(), enrollmentCalls.Load())
+	}
+}
+
+func TestGenericRecoveryConflictDoesNotRotateCandidate(t *testing.T) {
+	const oldID = "80bd80f9-f097-4474-86f4-b80986fd5423"
+	const candidateID = "a43c70e8-5555-4555-8555-b3334cc02201"
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusUnauthorized) }))
+	defer server.Close()
+	remote, err := client.New(server.URL, oldID, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote.HTTP = server.Client()
+	store := state.FileStore{Path: filepath.Join(t.TempDir(), "identity.json")}
+	started := time.Now().UTC()
+	initial := state.State{ClusterID: candidateID, ConfiguredRegistrationID: oldID, ClusterUID: "kube-system-uid", PrivateKey: key, RecoveryPending: true, RecoveryOldRegistrationID: oldID, RecoveryStartedAt: &started}
+	if err = store.Save(context.Background(), &initial); err != nil {
+		t.Fatal(err)
+	}
+	recorder := &pendingRecoveryRecorder{err: &client.APIError{Status: http.StatusConflict, Code: "already_exists"}}
+	worker := Runner{Client: remote, Store: store, Collector: collector{}, Recovery: recorder, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))}
+	if err = worker.Step(context.Background()); err == nil || !strings.Contains(err.Error(), "already_exists") {
+		t.Fatalf("generic recovery conflict was not preserved: %v", err)
+	}
+	saved, loadErr := store.Load(context.Background())
+	if loadErr != nil || recorder.calls != 1 || saved.ClusterID != candidateID || string(saved.PrivateKey) != string(key) || remote.ClusterID != candidateID {
+		t.Fatalf("generic conflict rotated or lost the pending candidate: calls=%d state=%+v err=%v", recorder.calls, saved, loadErr)
 	}
 }
 

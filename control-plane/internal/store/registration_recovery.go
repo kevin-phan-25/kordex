@@ -101,7 +101,7 @@ WHERE a.registration_id=$1 AND c.registration_retired_at IS NULL AND c.registrat
 		return err
 	}
 	if previouslyUsedKey {
-		return fmt.Errorf("%w: replacement agent identity key was previously used", ErrConflict)
+		return fmt.Errorf("%w: %w: replacement agent identity key was previously used", ErrConflict, ErrRecoveryCandidateConsumed)
 	}
 	if evidence.OldIdentityKeyID != "" {
 		if evidence.OldIdentityKeyID != protocol.KeyID(ed25519.PublicKey(oldPublic)) || !protocol.VerifyRegistrationRecoveryOldIdentity(evidence, ed25519.PublicKey(oldPublic)) {
@@ -130,7 +130,7 @@ WHERE a.registration_id=$1 AND c.registration_retired_at IS NULL AND c.registrat
 		return err
 	}
 	if reused {
-		return fmt.Errorf("%w: replacement registration has prior recovery history", ErrConflict)
+		return fmt.Errorf("%w: %w: replacement registration has prior recovery history", ErrConflict, ErrRecoveryCandidateConsumed)
 	}
 	// A recovery proof is immutable, including its observation time. A newer
 	// signed snapshot supersedes an older unconsumed snapshot so the active
