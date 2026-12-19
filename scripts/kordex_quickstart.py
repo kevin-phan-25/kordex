@@ -2296,7 +2296,7 @@ def execute_status(args: argparse.Namespace) -> Dict[str, Any]:
         _, hz = _http_json("GET", f"{meta['apiUrl']}/healthz", ca_crt)
         _, rz = _http_json("GET", f"{meta['apiUrl']}/readyz", ca_crt)
         _, cl = _http_json("GET", f"{meta['apiUrl']}/v1/organizations/{meta['orgId']}/dashboard/clusters?limit=200", ca_crt, token=id_token)
-        clusters = [{"name": c["name"], "id": c["id"], "connected": c.get("connected", False), "kubernetesVersion": c.get("kubernetesVersion", "")} for c in cl.get("items", [])]
+        clusters = [quickstart_status_cluster(c) for c in cl.get("items", []) if isinstance(c, dict)]
     finally:
         pf_kc.terminate()
         pf_edge.terminate()
@@ -2320,6 +2320,44 @@ def execute_status(args: argparse.Namespace) -> Dict[str, Any]:
     if not isinstance(pod_images, list):
         pod_images = collect_pod_image_ids(hub_kc, ns, expected_cluster_uid=str(meta.get("hubClusterUid", "")))
     return {"dashboardUrl": meta["dashboardUrl"], "apiUrl": meta["apiUrl"], "healthz": hz, "readyz": rz, "clusters": clusters, "runningPodImageIDs": pod_images, "runtimeArtifactBinding": artifact_binding}
+
+
+def quickstart_status_cluster(cluster: Dict[str, Any]) -> Dict[str, Any]:
+    """Keep status tied to the API's freshness decision and retain recovery context."""
+    api_connected = cluster.get("connected") is True
+    lifecycle = cluster.get("registrationLifecycleState") or "Unknown"
+    identity = cluster.get("agentIdentityStatus") or "Unknown"
+    if lifecycle in {"Recovering", "Retired", "Abandoned"}:
+        state = lifecycle.lower()
+    elif identity in {"Expired", "Revoked", "NeverEnrolled", "NotEnrolled", "Unknown"}:
+        state = {
+            "NeverEnrolled": "not_enrolled",
+            "NotEnrolled": "not_enrolled",
+        }.get(identity, identity.lower())
+    elif api_connected and lifecycle == "Active" and identity == "Valid":
+        state = "connected"
+    elif api_connected:
+        # Contradictory or incomplete server state must remain unknown, even if
+        # one field alone says connected.
+        state = "status_inconsistent"
+    else:
+        # The API's `connected` value already requires a fresh heartbeat and
+        # inventory plus a currently valid identity. Do not infer health from
+        # a historical timestamp when that authoritative decision is false.
+        state = "stale_or_disconnected"
+    return {
+        "name": cluster.get("name", ""),
+        "id": cluster.get("id", ""),
+        "state": state,
+        "connected": state == "connected",
+        "apiConnected": api_connected,
+        "kubernetesVersion": cluster.get("kubernetesVersion", ""),
+        "registrationLifecycleState": lifecycle,
+        "agentIdentityStatus": identity,
+        "agentIdentityExpiresAt": cluster.get("agentIdentityExpiresAt"),
+        "observedAt": cluster.get("observedAt"),
+        "lastHeartbeatAt": cluster.get("lastHeartbeatAt"),
+    }
 
 
 def execute_down(args: argparse.Namespace, *, runner_fn: Any = subprocess.run) -> Dict[str, Any]:

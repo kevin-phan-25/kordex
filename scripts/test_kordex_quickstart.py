@@ -23,6 +23,27 @@ import scripts.kordex_recover_cluster as qsrec
 
 
 class TestKordexQuickstart(unittest.TestCase):
+    def test_status_never_promotes_stale_or_unenrolled_cluster_to_connected(self) -> None:
+        cases = (
+            ({"id": "c1", "connected": True, "agentIdentityStatus": "Valid",
+              "registrationLifecycleState": "Active"}, "connected", True),
+            ({"id": "c2", "connected": False, "agentIdentityStatus": "Valid",
+              "registrationLifecycleState": "Active", "lastHeartbeatAt": "2026-12-18T00:00:00Z"},
+             "stale_or_disconnected", False),
+            ({"id": "c3", "connected": False, "agentIdentityStatus": "Expired",
+              "registrationLifecycleState": "Active"}, "expired", False),
+            ({"id": "c4", "connected": False, "agentIdentityStatus": "Valid",
+              "registrationLifecycleState": "Recovering"}, "recovering", False),
+            ({"id": "c5", "connected": False, "agentIdentityStatus": "NotEnrolled"}, "not_enrolled", False),
+            ({"id": "c6", "connected": True}, "unknown", False),
+        )
+        for source, want_state, want_connected in cases:
+            with self.subTest(cluster=source["id"]):
+                summary = qs.quickstart_status_cluster(source)
+                self.assertEqual(summary["state"], want_state)
+                self.assertIs(summary["connected"], want_connected)
+                self.assertEqual(summary["id"], source["id"])
+
     def test_quickstart_supporting_images_are_immutable_multiarch_references(self) -> None:
         self.assertEqual(set(qs.QUICKSTART_IMAGES), {"postgres", "keycloak", "edge"})
         for name, reference in qs.QUICKSTART_IMAGES.items():
