@@ -186,6 +186,33 @@ func TestSingleOwnerCompromisedKeyRotationAndRegistrationRecovery(t *testing.T) 
 	if err != nil || authorization.ApprovalPolicy != string(store.RecoveryApprovalSingleOwner) || authorization.Initiator != authorization.Approver || authorization.Mode != protocol.RecoveryModeIndependent {
 		t.Fatalf("signed owner recovery authorization does not bind policy and independent evidence: auth=%+v err=%v", authorization, err)
 	}
+	completion := protocol.RegistrationRecoveryCompletion{
+		RecoveryID: recovery.ID, NewClusterID: replacementRegistration, ManagedClusterID: cluster.ID,
+		NewIdentityKeyID: evidence.NewIdentityKeyID, ClusterUID: evidence.ClusterUID,
+		LeaseResourceVersion: "lease-rv-11", FencingGeneration: 1,
+	}
+	transfer := protocol.RegistrationRecoveryTransferReceipt{
+		Version:    protocol.Version,
+		RecoveryID: recovery.ID, OrganizationID: org.ID, ManagedClusterID: cluster.ID,
+		OldRegistrationID: evidence.OldClusterID, NewRegistrationID: replacementRegistration,
+		NewIdentityKeyID: evidence.NewIdentityKeyID, ClusterUID: evidence.ClusterUID,
+		ExpectedLeaseResourceVersion: evidence.LeaseResourceVersion,
+		LeaseResourceVersion:         completion.LeaseResourceVersion,
+		ExpectedFencingGeneration:    evidence.FencingGeneration, FencingGeneration: completion.FencingGeneration,
+		OperationDigest: evidence.OperationDigest, TransferredAt: time.Now().UTC(),
+	}
+	completion.TransferReceipt, err = protocol.SignRegistrationRecoveryTransfer(transfer, newRecoveryPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.RequireTwoPersonRecovery = true
+	if err = db.CompleteRegistrationRecovery(ctx, completion); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("single-owner completion bypassed the deployment two-person lock: %v", err)
+	}
+	db.RequireTwoPersonRecovery = false
+	if err = db.CompleteRegistrationRecovery(ctx, completion); err != nil {
+		t.Fatalf("policy-authorized single-owner completion failed: %v", err)
+	}
 	if protocol.KeyID(newAgentPublic) != evidence.NewIdentityKeyID {
 		t.Fatal("test replacement identity evidence mismatch")
 	}

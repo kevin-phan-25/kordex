@@ -326,9 +326,14 @@ func (s *Store) CancelRegistrationRecovery(ctx context.Context, org, cluster, re
 		if json.Unmarshal(authorizationJSON, &authorization) != nil || json.Unmarshal([]byte(authorization.Authorization), &signed) != nil {
 			return ErrConflict
 		}
+		var approvalMode RecoveryApprovalMode
+		if err = tx.QueryRow(ctx, `SELECT recovery_approval_mode FROM organizations WHERE id=$1`, org).Scan(&approvalMode); err != nil {
+			return err
+		}
 		receipt := local.Receipt
 		now := s.now()
-		if signed.RecoveryID != recoveryID || signed.OrganizationID != org || signed.ManagedClusterID != cluster || signed.Initiator != initiator || signed.Initiator == signed.Approver ||
+		if signed.RecoveryID != recoveryID || signed.OrganizationID != org || signed.ManagedClusterID != cluster || signed.Initiator != initiator ||
+			!registrationRecoveryApprovalAllowsSameOwner(signed, approvalMode, s.RequireTwoPersonRecovery) ||
 			receipt.RecoveryID != recoveryID || receipt.OrganizationID != org || receipt.ManagedClusterID != cluster ||
 			receipt.OldRegistrationID != signed.OldClusterID || receipt.NewRegistrationID != signed.NewClusterID || receipt.NewIdentityKeyID != signed.NewIdentityKeyID ||
 			receipt.ClusterUID != clusterUID || receipt.ExpectedLeaseResourceVersion != signed.ExpectedLeaseVersion || receipt.ObservedHolderID != signed.OldClusterID ||
@@ -698,11 +703,15 @@ WHERE id=$1 AND cluster_id=$2 AND organization_id=$3 FOR UPDATE`, completion.Rec
 	if err = json.Unmarshal(authorizationJSON, &signed); err != nil {
 		return ErrConflict
 	}
+	var approvalMode RecoveryApprovalMode
+	if err = tx.QueryRow(ctx, `SELECT recovery_approval_mode FROM organizations WHERE id=$1`, org).Scan(&approvalMode); err != nil {
+		return err
+	}
 	var authorization protocol.RegistrationRecoveryAuthorization
 	if err = json.Unmarshal([]byte(signed.Authorization), &authorization); err != nil || authorization.RecoveryID != completion.RecoveryID || authorization.OrganizationID != org || authorization.OldClusterID != evidence.OldClusterID || authorization.NewClusterID != completion.NewClusterID ||
 		authorization.ManagedClusterID != completion.ManagedClusterID || authorization.NewIdentityKeyID != completion.NewIdentityKeyID || authorization.ClusterUID != completion.ClusterUID ||
 		authorization.ExpectedLeaseVersion != evidence.LeaseResourceVersion || authorization.ExpectedFencingGeneration != evidence.FencingGeneration ||
-		authorization.OperationDigest != evidence.OperationDigest || authorization.Initiator == authorization.Approver ||
+		authorization.OperationDigest != evidence.OperationDigest || !registrationRecoveryApprovalAllowsSameOwner(authorization, approvalMode, s.RequireTwoPersonRecovery) ||
 		authorization.NewFencingGeneration != completion.FencingGeneration || authorization.ExpectedLeaseVersion == completion.LeaseResourceVersion || clusterUID != completion.ClusterUID {
 		return ErrUnauthorized
 	}
@@ -765,6 +774,14 @@ WHERE id=$1 AND cluster_id=$2 AND organization_id=$3 FOR UPDATE`, completion.Rec
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+func registrationRecoveryApprovalAllowsSameOwner(authorization protocol.RegistrationRecoveryAuthorization, currentMode RecoveryApprovalMode, requireTwoPerson bool) bool {
+	if authorization.Initiator != authorization.Approver {
+		return true
+	}
+	return !requireTwoPerson && currentMode == RecoveryApprovalSingleOwner &&
+		authorization.ApprovalPolicy == string(RecoveryApprovalSingleOwner) && authorization.Mode == protocol.RecoveryModeIndependent
 }
 
 // RegisterRegistrationRecoveryOperatorKey pins the local operator's public
