@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import stat
@@ -14,6 +15,7 @@ import base64
 import urllib.parse
 import urllib.request
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -23,6 +25,40 @@ import scripts.kordex_recover_cluster as qsrec
 
 
 class TestKordexQuickstart(unittest.TestCase):
+    def test_customer_commands_accept_common_context_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            common = Path(td)
+            cases = (
+                (
+                    "install --context",
+                    ["install", "--context", "kind-hub", "--profile", "quickstart", "--state-dir", str(common / "install"), "--dry-run"],
+                    "kind-hub",
+                    "kube_context",
+                ),
+                (
+                    "connect --context",
+                    ["connect", "--context", "kind-spoke", "--cluster-name", "eval-spoke", "--hub-url", "https://hub.example:31444", "--ca-cert", str(common / "hub-ca.crt"), "--state-dir", str(common / "connect"), "--dry-run"],
+                    "kind-spoke",
+                    "spokeContext",
+                ),
+                (
+                    "uninstall --context",
+                    ["uninstall", "--context", "kind-hub", "--state-dir", str(common / "uninstall"), "--dry-run"],
+                    "kind-hub",
+                    "kubeContext",
+                ),
+                ("install --kube-context compatibility", ["install", "--kube-context", "kind-hub", "--profile", "quickstart", "--dry-run"], "kind-hub", "kube_context"),
+                ("connect --spoke-context compatibility", ["connect", "--spoke-context", "kind-spoke", "--cluster-name", "eval-spoke", "--hub-url", "https://hub.example:31444", "--ca-cert", str(common / "hub-ca.crt"), "--dry-run"], "kind-spoke", "spokeContext"),
+                ("uninstall --kube-context compatibility", ["uninstall", "--kube-context", "kind-hub", "--dry-run"], "kind-hub", "kubeContext"),
+            )
+            for name, argv, expected_context, context_key in cases:
+                with self.subTest(command=name):
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        self.assertEqual(qs.main(argv), 0)
+                    result = json.loads(output.getvalue())
+                    self.assertEqual(result["plan"][context_key], expected_context)
+
     def test_status_never_promotes_stale_or_unenrolled_cluster_to_connected(self) -> None:
         cases = (
             ({"id": "c1", "connected": True, "agentIdentityStatus": "Valid",

@@ -2414,7 +2414,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     p_up = sub.add_parser("up", aliases=["install"], help="Install KORDEX Quickstart Hub on a target Kubernetes context")
     p_up.add_argument("--kubeconfig", type=Path, default=None)
-    p_up.add_argument("--kube-context", required=True)
+    p_up.add_argument("--kube-context", "--context", dest="kube_context", required=True)
     p_up.add_argument("--expected-kube-system-uid", default="", help="Expected target cluster UID; interactive installs prompt if omitted")
     p_up.add_argument("--namespace", default="kordex-management")
     p_up.add_argument("--release-name", default="kordex")
@@ -2432,7 +2432,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     p_conn = sub.add_parser("connect", help="Enroll a managed cluster (Observer read-only by default)")
     p_conn.add_argument("--spoke-kubeconfig", type=Path, default=None)
-    p_conn.add_argument("--spoke-context", required=True)
+    p_conn.add_argument("--spoke-context", "--context", dest="spoke_context", required=True)
     p_conn.add_argument("--expected-spoke-kube-system-uid", default="", help="Expected managed-cluster UID; interactive use prompts if omitted")
     p_conn.add_argument("--hub-url", default="")
     p_conn.add_argument("--ca-cert", type=Path, default=None)
@@ -2454,7 +2454,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     p_down = sub.add_parser("down", aliases=["uninstall"], help="Safely uninstall KORDEX Quickstart (preserves CRDs)")
     p_down.add_argument("--kubeconfig", type=Path, default=None)
-    p_down.add_argument("--kube-context", required=True)
+    p_down.add_argument("--kube-context", "--context", dest="kube_context", required=True)
     p_down.add_argument("--namespace", default="kordex-management")
     p_down.add_argument("--release-name", default="kordex")
     p_down.add_argument("--state-dir", type=Path, default=Path.home() / ".local/state/kordex/quickstart")

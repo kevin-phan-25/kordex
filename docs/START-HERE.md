@@ -35,7 +35,7 @@ digest does not match.
 
 ```bash
 ./tools/kordex install \
-  --kube-context <your-eval-context> \
+  --context <your-eval-context> \
   --profile quickstart
 ```
 
@@ -53,7 +53,7 @@ This uses the digest-pinned charts from the release bundle. It configures bundle
 
 ```bash
 ./tools/kordex connect \
-  --spoke-context <your-spoke-context> \
+  --context <your-spoke-context> \
   --cluster-name eval-cluster-1 \
   --profile observer
 ```
@@ -62,7 +62,7 @@ Run the command again for a second cluster using its own Kubernetes context:
 
 ```bash
 ./tools/kordex connect \
-  --spoke-context <second-spoke-context> \
+  --context <second-spoke-context> \
   --cluster-name eval-cluster-2 \
   --profile observer
 ```
@@ -95,7 +95,7 @@ Read-only Observer mode never mutates clusters. When you are ready to evaluate s
 
 ```bash
 ./tools/kordex uninstall \
-  --kube-context <your-eval-context>
+  --context <your-eval-context>
 ```
 
 Safe uninstall removes the Hub Helm release while preserving CRDs and safety state. See [Safe Removal Guide](community-uninstall.md) for full cleanup steps.
