@@ -1,12 +1,360 @@
 import Link from 'next/link'
-import {Plus,Search} from 'lucide-react'
+import {AlertTriangle, ArrowRight, Plus, Search, Server} from 'lucide-react'
 import {Shell} from '../../components/shell'
 import {Status} from '../../components/status'
+import {EmptyState, ModeBadge, PageHeader, SafetyGateNotice} from '../../components/ui'
 import {api} from '../../lib/api'
-import {publicBrand,publicEdition,requireSession} from '../../lib/auth'
-import type {CapabilityObservation,Cluster,Fleet,InventoryNode,Page,Site} from '../../lib/types'
-import {date,shortID} from '../../lib/format'
+import {publicBrand, publicEdition, requireSession} from '../../lib/auth'
+import type {Cluster, InventoryNode, Page, PolicyCatalog} from '../../lib/types'
+import {date, relative, shortID} from '../../lib/format'
 import {nodeOperationalState} from '../../lib/node-health'
-export const dynamic='force-dynamic';export const metadata={title:'Fleet inventory'}
-function capabilityLine(label:string,observation:CapabilityObservation,stale:boolean){const detail=observation.state==='Observed'&&observation.values.length?observation.values.join(', '):observation.reasonCode??'No recognized evidence';return `${label}: ${stale?'Stale · ':''}${observation.state} · ${detail}`}
-export default async function FleetPage({searchParams}:{searchParams:Promise<{clusterId?:string;fleetId?:string;siteId?:string;health?:string;search?:string;tab?:string}>}){const[s,q]=await Promise.all([requireSession(),searchParams]);const tab=q.tab==='clusters'||q.tab==='fleets'||q.tab==='sites'?q.tab:'nodes';const query=new URLSearchParams({limit:'200'});for(const[k,v]of Object.entries({clusterId:q.clusterId,fleetId:q.fleetId,siteId:q.siteId,health:q.health,search:q.search}))if(v)query.set(k,v);const[nodes,fleets,sites,clusters]=await Promise.all([api<Page<InventoryNode>>(s,`/nodes?${query}`),api<Page<Fleet>>(s,'/dashboard/fleets?limit=500'),api<Page<Site>>(s,'/dashboard/sites?limit=500'),api<Page<Cluster>>(s,'/dashboard/clusters?limit=500')]);return <Shell brand={publicBrand()} edition={publicEdition()} identity={{name:s.name,email:s.email,role:s.role,subject:s.sub}} organization={s.organizationID} organizationName={s.organizationName}><div className="eyebrow">INVENTORY / DISTRIBUTED INFRASTRUCTURE</div><div className="page-title-row"><div><h1 className="page-title">Fleet inventory</h1><p className="page-subtitle">Clusters, sites and nodes reported by outbound agents.</p></div><Link className="button primary" href="/connect-cluster"><Plus size={14}/>Connect cluster</Link></div><form className="toolbar"><input type="hidden" name="tab" value={tab}/><input className="search" name="search" placeholder="Search nodes or operating systems" defaultValue={q.search}/><select className="select" name="clusterId" defaultValue={q.clusterId??''}><option value="">All clusters</option>{clusters.items.map(x=><option key={x.id} value={x.id}>{x.name}</option>)}</select><select className="select" name="health" defaultValue={q.health??''}><option value="">All health</option><option value="healthy">Ready</option><option value="degraded">Under pressure</option><option value="unhealthy">Not Ready</option><option value="unknown">Unknown / stale / incomplete</option></select><button className="button" type="submit"><Search size={13}/>Filter</button></form><div className="tabs">{(['nodes','clusters','sites','fleets'] as const).map(x=><Link className={`tab ${tab===x?'active':''}`} href={`/fleet?tab=${x}`} key={x}>{x[0].toUpperCase()+x.slice(1)} <span className="secondary-cell">{x==='nodes'?nodes.items.length:x==='clusters'?clusters.items.length:x==='sites'?sites.items.length:fleets.items.length}</span></Link>)}</div><section className="card"><div className="table-wrap">{tab==='nodes'?<table><thead><tr><th>Node</th><th>Cluster</th><th>Site</th><th>Operating system</th><th>Kubernetes</th><th>Health</th><th>Last report</th></tr></thead><tbody>{nodes.items.map(v=><tr key={`${v.clusterId}/${v.node.uid}`}><td className="primary-cell"><Link className="table-link" href={`/fleet/nodes/${encodeURIComponent(v.node.uid)}?clusterId=${v.clusterId}`}>{v.node.name}</Link><div className="secondary-cell">{shortID(v.node.uid)} · {v.node.architecture||'—'}</div></td><td><Link className="table-link" href={`/fleet?tab=nodes&clusterId=${v.clusterId}`}>{v.clusterName}</Link></td><td>{sites.items.find(x=>x.id===v.siteId)?.name??shortID(v.siteId)}</td><td>{v.node.osImage||'—'}<div className="secondary-cell">{v.node.osId??'unknown'} {v.node.osVersion??''} · Kernel {v.node.kernelVersion||'—'}</div></td><td>{clusters.items.find(x=>x.id===v.clusterId)?.kubernetesVersion||'—'}<div className="secondary-cell">{v.node.lifecycle?.kubernetes.distribution??'unknown'} · {v.node.lifecycle?.kubernetes.role??(v.node.controlPlane?'control-plane':'worker')}</div>{v.node.lifecycle?.kubernetes.nodePool&&<div className="secondary-cell">Pool {v.node.lifecycle.kubernetes.nodePool}</div>}</td><td><Status value={!v.present?'Absent':nodeOperationalState(v)}/> {!v.present&&<div className="secondary-cell">Not in latest report</div>}{v.node.unschedulable&&<div className="secondary-cell">Cordoned</div>}</td><td>{date(v.observedAt)}</td></tr>)}</tbody></table>:tab==='clusters'?<table><thead><tr><th>Cluster</th><th>Provider</th><th>Fleet</th><th>Site</th><th>Kubernetes</th><th>Compatibility</th><th>Inventory capabilities</th><th>Nodes</th><th>Agent</th><th>Last report</th></tr></thead><tbody>{clusters.items.map(c=>{const cap=c.capabilities;const comp=c.compatibility;const capabilityAge=Date.parse(c.lastHeartbeatAt??'')-Date.parse(cap?.observedAt??'');const stale=!cap||!c.connected||!Number.isFinite(capabilityAge)||capabilityAge>5*60*1000;return <tr key={c.id}><td className="primary-cell"><Link className="table-link" href={`/fleet/clusters/${encodeURIComponent(c.id)}`}>{c.name}</Link><div className="secondary-cell">{shortID(c.id)} · Registered {date(c.createdAt)}</div></td><td>{c.provider}{c.providerMetadata&&<div className="secondary-cell">{c.providerMetadata.gcpProjectId} · {c.providerMetadata.location}</div>}{c.clusterUid&&<div className="secondary-cell">Identity {shortID(c.clusterUid)}</div>}</td><td>{fleets.items.find(x=>x.id===c.fleetId)?.name??'—'}</td><td>{sites.items.find(x=>x.id===c.siteId)?.name??'—'}</td><td>{c.kubernetesVersion||'—'}</td><td>{comp?<><Status value={comp.status}/><div className="secondary-cell">{comp.distributionHints.length?comp.distributionHints.join(', '):'No distribution hint'}</div><div className="secondary-cell">{comp.nodeCount} nodes · {comp.distinctOSImages} OS display values · {comp.distinctArchitectures} architectures</div>{comp.reasonCodes.map(reason=><div className="secondary-cell" key={reason}>{reason}</div>)}</>:<Status value="Unknown"/>}</td><td>{cap?<><div className="secondary-cell">{capabilityLine('CNI hint',cap.cniHints,stale)}</div><div className="secondary-cell">{capabilityLine('CSI',cap.csiDrivers,stale)} · {capabilityLine('Admission config',cap.admissionAPIs,stale)}</div><div className="secondary-cell">{capabilityLine('Storage',cap.storageProvisioners,stale)} · {capabilityLine('Pod Security labels',cap.podSecurityNamespaceLabels,stale)}</div><div className="secondary-cell">Observed {date(cap.observedAt)} · inventory signals only</div></>:'Not reported'}</td><td><Link className="table-link" href={`/fleet?tab=nodes&clusterId=${c.id}`}>View nodes</Link></td><td><div>Connection <Status value={c.connected?'Connected':'Disconnected'}/></div><div className="secondary-cell">Identity <Status value={c.agentIdentityStatus??'Unknown'}/>{c.agentIdentityExpiresAt?` · expires ${date(c.agentIdentityExpiresAt)}`:''}</div>{c.agentIdentityStatus==='Expired'&&<div className="secondary-cell">Use authorized registration recovery; do not re-enroll</div>}</td><td>{date(c.observedAt)}</td></tr>})}</tbody></table>:tab==='sites'?<table><thead><tr><th>Site</th><th>Region</th><th>Clusters</th><th>Nodes</th><th>Fresh clusters</th></tr></thead><tbody>{sites.items.map(x=>{const cs=clusters.items.filter(c=>c.siteId===x.id);return <tr key={x.id}><td className="primary-cell">{x.name}</td><td>{x.region}</td><td>{cs.length}</td><td><Link className="table-link" href={`/fleet?tab=nodes&siteId=${x.id}`}>View nodes</Link></td><td>{cs.filter(c=>c.connected).length} / {cs.length}</td></tr>})}</tbody></table>:<table><thead><tr><th>Fleet</th><th>Clusters</th><th>Nodes</th><th>Sites</th></tr></thead><tbody>{fleets.items.map(x=>{const cs=clusters.items.filter(c=>c.fleetId===x.id);return <tr key={x.id}><td className="primary-cell">{x.name}</td><td>{cs.length}</td><td><Link className="table-link" href={`/fleet?tab=nodes&fleetId=${x.id}`}>View nodes</Link></td><td>{new Set(cs.map(c=>c.siteId)).size}</td></tr>})}</tbody></table>}{tab==='nodes'&&!nodes.items.length&&<div className="empty"><strong>No matching nodes</strong>Inventory filters only include nodes with matching cluster, site, health and search criteria.</div>}</div><div className="table-foot">Inventory pages show up to 200 nodes. Select a cluster to narrow a larger fleet; agent and node freshness are evaluated independently.</div></section></Shell>}
+import {maintenanceCatalogState} from '../../lib/maintenance-readiness'
+
+export const dynamic = 'force-dynamic'
+export const metadata = {title: 'Infrastructure'}
+
+function clusterMode(cluster: Cluster, catalog: PolicyCatalog | undefined, unavailable: boolean): 'observe' | 'maintenance' | 'unknown' {
+  const state = maintenanceCatalogState({
+    endpointUnavailable: unavailable,
+    connected: cluster.connected,
+    catalog,
+  })
+  if (state !== 'synchronized') return 'unknown'
+  const enabled = catalog?.maintenanceDeliveryEnabled === true
+  const hasActivePolicy = (catalog?.items ?? []).some(
+    item => !item.suspended && (item.allowedActions?.some(action => action !== 'ValidateOnly') ?? false),
+  )
+  return enabled && hasActivePolicy ? 'maintenance' : 'observe'
+}
+
+export default async function FleetPage({
+  searchParams,
+}: {
+  searchParams: Promise<{clusterId?: string; fleetId?: string; siteId?: string; health?: string; search?: string; tab?: string}>
+}) {
+  const [session, query] = await Promise.all([requireSession(), searchParams])
+  const tab = query.tab === 'nodes' ? 'nodes' : 'clusters'
+
+  const nodeQuery = new URLSearchParams({limit: '250'})
+  for (const [k, v] of Object.entries({
+    clusterId: query.clusterId,
+    fleetId: query.fleetId,
+    siteId: query.siteId,
+    health: query.health,
+    search: query.search,
+  })) {
+    if (v) nodeQuery.set(k, v)
+  }
+
+  const [clustersRes, nodesRes] = await Promise.allSettled([
+    api<Page<Cluster>>(session, '/dashboard/clusters?limit=500'),
+    api<Page<InventoryNode>>(session, `/nodes?${nodeQuery}`),
+  ])
+
+  const clustersUnavailable = clustersRes.status === 'rejected'
+  const nodesUnavailable = nodesRes.status === 'rejected'
+  const allClusters = clustersRes.status === 'fulfilled' ? clustersRes.value.items : []
+  const nodes = nodesRes.status === 'fulfilled' ? nodesRes.value.items : []
+
+  const searchNeedle = query.search?.trim().toLowerCase() ?? ''
+  const filteredClusters = allClusters.filter(cluster => {
+    if (query.clusterId && cluster.id !== query.clusterId) return false
+    if (query.fleetId && cluster.fleetId !== query.fleetId) return false
+    if (query.siteId && cluster.siteId !== query.siteId) return false
+    if (query.health === 'healthy' && !cluster.connected) return false
+    if (query.health === 'unknown' && cluster.connected) return false
+    if (searchNeedle && !`${cluster.name} ${cluster.provider} ${cluster.kubernetesVersion ?? ''}`.toLowerCase().includes(searchNeedle)) {
+      return false
+    }
+    return true
+  })
+
+  // Fetch policy catalogs for visible clusters (capped at 40) to accurately display Observe vs Maintenance-capable mode.
+  const catalogResults = tab === 'clusters'
+    ? await Promise.allSettled(
+        filteredClusters.slice(0, 40).map(async cluster => {
+          const catalog = await api<PolicyCatalog>(session, `/clusters/${encodeURIComponent(cluster.id)}/maintenance-policies`)
+          return [cluster.id, catalog] as const
+        }),
+      )
+    : []
+
+  const catalogs = new Map<string, PolicyCatalog>()
+  const catalogFailed = new Set<string>()
+  catalogResults.forEach((result, index) => {
+    const cluster = filteredClusters[index]
+    if (!cluster) return
+    if (result.status === 'fulfilled') catalogs.set(result.value[0], result.value[1])
+    else catalogFailed.add(cluster.id)
+  })
+
+  // Aggregate node counts per cluster from the loaded node slice (when unfiltered by health/search)
+  const nodesByCluster = new Map<string, {present: number; ready: number; issues: number}>()
+  for (const item of nodes) {
+    const entry = nodesByCluster.get(item.clusterId) ?? {present: 0, ready: 0, issues: 0}
+    if (item.present) {
+      entry.present += 1
+      const state = nodeOperationalState(item)
+      if (state === 'Ready') entry.ready += 1
+      else entry.issues += 1
+    }
+    nodesByCluster.set(item.clusterId, entry)
+  }
+
+  return (
+    <Shell
+      brand={publicBrand()}
+      edition={publicEdition()}
+      identity={{name: session.name, email: session.email, role: session.role, subject: session.sub}}
+      organization={session.organizationID}
+      organizationName={session.organizationName}
+    >
+      <PageHeader
+        eyebrow="Infrastructure"
+        title="Clusters & nodes"
+        subtitle="Inspect cluster connectivity, operating mode, report freshness, and drill into node-level readiness."
+        meta={
+          <span>
+            Topology (sites &amp; fleets) is managed under <Link className="table-link" href="/settings">Settings</Link>.
+          </span>
+        }
+        actions={
+          <Link className="button primary" href="/connect-cluster">
+            <Plus size={14} />
+            Connect cluster
+          </Link>
+        }
+      />
+
+      <SafetyGateNotice>
+        Clusters default to <strong>Observe-only</strong> until maintenance delivery is explicitly enabled and a cluster-local policy authorizes operations.
+      </SafetyGateNotice>
+
+      {(clustersUnavailable || nodesUnavailable) && (
+        <div className="banner warning" role="status">
+          <AlertTriangle size={15} aria-hidden="true" />
+          <span>Some infrastructure inventory could not be loaded. Unavailable sections are not treated as empty or healthy.</span>
+        </div>
+      )}
+
+      <nav className="tabs" aria-label="Infrastructure views">
+        <Link className={`tab ${tab === 'clusters' ? 'active' : ''}`} href="/fleet?tab=clusters">
+          Clusters <span className="secondary-cell monospace">{allClusters.length}</span>
+        </Link>
+        <Link className={`tab ${tab === 'nodes' ? 'active' : ''}`} href="/fleet?tab=nodes">
+          All nodes <span className="secondary-cell monospace">{nodes.length}</span>
+        </Link>
+      </nav>
+
+      <form className="toolbar" action="/fleet">
+        <input type="hidden" name="tab" value={tab} />
+        <label className="sr-only" htmlFor="infra-search">Search infrastructure</label>
+        <input
+          id="infra-search"
+          className="search"
+          name="search"
+          placeholder={tab === 'clusters' ? 'Search clusters, providers, versions…' : 'Search nodes, OS, kernels…'}
+          defaultValue={query.search}
+        />
+        {tab === 'nodes' && (
+          <>
+            <label className="sr-only" htmlFor="infra-cluster">Cluster</label>
+            <select id="infra-cluster" className="select" name="clusterId" defaultValue={query.clusterId ?? ''}>
+              <option value="">All clusters</option>
+              {allClusters.map(cluster => (
+                <option key={cluster.id} value={cluster.id}>{cluster.name}</option>
+              ))}
+            </select>
+            <label className="sr-only" htmlFor="infra-health">Node health</label>
+            <select id="infra-health" className="select" name="health" defaultValue={query.health ?? ''}>
+              <option value="">All readiness</option>
+              <option value="healthy">Ready</option>
+              <option value="degraded">Under pressure</option>
+              <option value="unhealthy">Not Ready</option>
+              <option value="unknown">Unknown / stale</option>
+            </select>
+          </>
+        )}
+        <button className="button" type="submit">
+          <Search size={13} />
+          Filter
+        </button>
+      </form>
+
+      <section className="card">
+        <div className="table-wrap">
+          {tab === 'clusters' ? (
+            filteredClusters.length > 0 ? (
+              <table>
+                <thead>
+                  <tr>
+                    <th>Cluster</th>
+                    <th>Health &amp; identity</th>
+                    <th>Mode</th>
+                    <th>Nodes</th>
+                    <th>Kubernetes</th>
+                    <th>Last report</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredClusters.map(cluster => {
+                    const counts = nodesByCluster.get(cluster.id)
+                    const mode = clusterMode(cluster, catalogs.get(cluster.id), catalogFailed.has(cluster.id))
+                    const nodeCount = counts?.present ?? cluster.compatibility?.nodeCount
+                    return (
+                      <tr key={cluster.id}>
+                        <td>
+                          <Link className="primary-cell row-link" href={`/fleet/clusters/${encodeURIComponent(cluster.id)}`}>
+                            {cluster.name}
+                          </Link>
+                          <div className="secondary-cell monospace">
+                            {cluster.provider} · {shortID(cluster.id)}
+                          </div>
+                        </td>
+                        <td>
+                          <div style={{display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center'}}>
+                            <Status value={cluster.connected ? 'Connected' : 'Disconnected'} />
+                            {cluster.agentIdentityStatus && cluster.agentIdentityStatus !== 'Valid' && (
+                              <Status value={cluster.agentIdentityStatus} />
+                            )}
+                          </div>
+                          {cluster.agentIdentityStatus === 'Expired' && (
+                            <div className="secondary-cell">
+                              <Link className="table-link" href={`/recovery/identity?clusterId=${encodeURIComponent(cluster.id)}`}>
+                                Recover expired identity
+                              </Link>
+                            </div>
+                          )}
+                        </td>
+                        <td>
+                          <ModeBadge mode={mode} />
+                        </td>
+                        <td>
+                          {nodeCount !== undefined ? (
+                            <>
+                              <span className="primary-cell monospace">
+                                {counts ? `${counts.ready} / ${counts.present}` : nodeCount}
+                              </span>
+                              <div className="secondary-cell">
+                                {counts
+                                  ? (counts.issues > 0 ? `${counts.issues} needing attention` : 'Ready')
+                                  : 'Reported'}
+                              </div>
+                            </>
+                          ) : (
+                            <span className="secondary-cell">—</span>
+                          )}
+                        </td>
+                        <td className="monospace">{cluster.kubernetesVersion || '—'}</td>
+                        <td>
+                          <div>{relative(cluster.observedAt)}</div>
+                          <div className="secondary-cell monospace">{date(cluster.observedAt)}</div>
+                        </td>
+                        <td style={{textAlign: 'right'}}>
+                          <Link className="table-link" href={`/fleet/clusters/${encodeURIComponent(cluster.id)}`}>
+                            Inspect <ArrowRight size={12} />
+                          </Link>
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            ) : (
+              <EmptyState
+                title={allClusters.length === 0 ? 'No clusters connected' : 'No clusters match your filter'}
+                description={
+                  allClusters.length === 0
+                    ? 'Connect an existing Kubernetes cluster to inspect node health, workloads, and maintenance readiness.'
+                    : 'Clear or adjust your search criteria.'
+                }
+                icon={<Server size={16} />}
+                action={
+                  allClusters.length === 0 ? (
+                    <Link className="button primary" href="/connect-cluster">
+                      <Plus size={14} />
+                      Connect cluster
+                    </Link>
+                  ) : undefined
+                }
+              />
+            )
+          ) : nodes.length > 0 ? (
+            <table>
+              <thead>
+                <tr>
+                  <th>Node</th>
+                  <th>Cluster</th>
+                  <th>Role</th>
+                  <th>OS / Kubernetes</th>
+                  <th>Readiness</th>
+                  <th>Scheduling</th>
+                  <th>Last report</th>
+                </tr>
+              </thead>
+              <tbody>
+                {nodes.map(item => {
+                  const role = item.node.controlPlane
+                    ? 'control-plane'
+                    : item.node.lifecycle?.kubernetes.role || 'worker'
+                  const k8sVer = item.node.lifecycle?.kubernetes.version || item.node.kubeletVersion || '—'
+                  return (
+                    <tr key={`${item.clusterId}/${item.node.uid}`}>
+                      <td>
+                        <Link
+                          className="primary-cell row-link"
+                          href={`/fleet/nodes/${encodeURIComponent(item.node.uid)}?clusterId=${encodeURIComponent(item.clusterId)}`}
+                        >
+                          {item.node.name}
+                        </Link>
+                        <div className="secondary-cell monospace">{item.node.architecture || '—'} · {shortID(item.node.uid)}</div>
+                      </td>
+                      <td>
+                        <Link className="table-link" href={`/fleet/clusters/${encodeURIComponent(item.clusterId)}`}>
+                          {item.clusterName}
+                        </Link>
+                      </td>
+                      <td className="monospace">{role}</td>
+                      <td>
+                        <div>{item.node.osImage || 'Not reported'}</div>
+                        <div className="secondary-cell monospace">k8s {k8sVer}</div>
+                      </td>
+                      <td>
+                        <Status value={!item.present ? 'Absent' : nodeOperationalState(item)} />
+                      </td>
+                      <td>
+                        <Status
+                          value={item.node.unschedulable ? 'Warning' : 'Healthy'}
+                          label={item.node.unschedulable ? 'Cordoned' : 'Schedulable'}
+                        />
+                      </td>
+                      <td>
+                        <div>{relative(item.observedAt)}</div>
+                        <div className="secondary-cell monospace">{date(item.observedAt)}</div>
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          ) : (
+            <EmptyState
+              title="No matching nodes"
+              description="Nodes appear here once connected cluster agents report inventory matching your filters."
+              icon={<Server size={16} />}
+            />
+          )}
+        </div>
+        <div className="table-foot">
+          <span>
+            {tab === 'clusters'
+              ? `Showing ${filteredClusters.length} of ${allClusters.length} clusters`
+              : `Showing ${nodes.length} nodes (up to 250 per view)`}
+          </span>
+          <span>Agent connectivity and inventory freshness are evaluated independently.</span>
+        </div>
+      </section>
+    </Shell>
+  )
+}
