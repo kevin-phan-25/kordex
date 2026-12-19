@@ -39,3 +39,17 @@ test('every recovery step-up link opens a protected tab so the original workflow
     assert.match(link,/rel="noopener noreferrer"/)
   }
 })
+
+test('server recovery state is keyed to the route instead of copied into client state by effects',()=>{
+  const page=readFileSync(new URL('../src/app/recovery/identity/page.tsx',import.meta.url),'utf8')
+  assert.match(page,/<IdentityRecoveryWorkflow key=\{/)
+  assert.doesNotMatch(component,/useEffect\(\(\)=>\{\s*if\(initialReview\)setReview\(initialReview\)/)
+  assert.doesNotMatch(component,/useEffect\(\(\)=>\{\s*if\(initialError\)setError\(initialError\)/)
+})
+
+test('evidence freshness uses a React-managed clock and expires while the page stays open',()=>{
+  assert.match(component,/requestAnimationFrame\(\(\)=>setNow\(Date\.now\(\)\)\)/)
+  assert.match(component,/setInterval\(\(\)=>setNow\(Date\.now\(\)\),15_000\)/)
+  assert.match(component,/now-evidenceObservedAt<=5\*60\*1000/)
+  assert.doesNotMatch(component,/Date\.now\(\)-evidenceObservedAt/)
+})

@@ -36,6 +36,6 @@ export default async function IdentityRecoveryPage({searchParams}:{searchParams:
   return <Shell brand={publicBrand()} edition={publicEdition()} identity={{name:session.name,email:session.email,role:session.role,subject:session.sub}} organization={session.organizationID} organizationName={session.organizationName}>
     <div className="eyebrow">INFRASTRUCTURE / IDENTITY RECOVERY</div>
     <div className="page-title-row"><div><h1 className="page-title">Recover {cluster.name}</h1><p className="page-subtitle">Review the existing registration recovery process for this organization-owned cluster.</p></div><Link className="button" href={`/fleet/clusters/${encodeURIComponent(cluster.id)}`}><ArrowLeft size={14}/>Cluster details</Link></div>
-    <IdentityRecoveryWorkflow cluster={cluster} organizationID={session.organizationID} role={session.role as Role} subject={session.sub} initialReview={review} initialError={error||undefined} hasRecoveryReference={Boolean(query.recoveryId)}/>
+    <IdentityRecoveryWorkflow key={`${cluster.id}:${query.recoveryId??''}:${review?.recovery.state??''}:${review?.evidence.observedAt??''}:${error}`} cluster={cluster} organizationID={session.organizationID} role={session.role as Role} subject={session.sub} initialReview={review} initialError={error||undefined} hasRecoveryReference={Boolean(query.recoveryId)}/>
   </Shell>
 }

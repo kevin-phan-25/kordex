@@ -33,6 +33,7 @@ export function IdentityRecoveryWorkflow({cluster,organizationID,role,subject,in
   const [stepUpRequired,setStepUpRequired]=useState(false)
   const [verification,setVerification]=useState<RecoveryVerification|null>(null)
   const [discovering,setDiscovering]=useState(!initialReview&&!hasRecoveryReference)
+  const [now,setNow]=useState(0)
   const [mode,setMode]=useState<'old-identity'|'independent-evidence'>(cluster.agentIdentityStatus==='Expired'?'independent-evidence':'old-identity')
   const [referenceProvided,setReferenceProvided]=useState(hasRecoveryReference)
   const canInitiate=role==='operator'||role==='administrator'
@@ -42,12 +43,10 @@ export function IdentityRecoveryWorkflow({cluster,organizationID,role,subject,in
   const stepUpHref=`/api/auth/login?step_up=1&return_to=${encodeURIComponent(stepUpReturnTo)}`
 
   useEffect(()=>{
-    if(initialReview)setReview(initialReview)
-  },[initialReview])
-
-  useEffect(()=>{
-    if(initialError)setError(initialError)
-  },[initialError])
+    const frame=window.requestAnimationFrame(()=>setNow(Date.now()))
+    const timer=window.setInterval(()=>setNow(Date.now()),15_000)
+    return()=>{window.cancelAnimationFrame(frame);window.clearInterval(timer)}
+  },[])
 
   useEffect(()=>{
     let active=true
@@ -200,7 +199,8 @@ export function IdentityRecoveryWorkflow({cluster,organizationID,role,subject,in
   }
 
   const sameInitiator=review?.recovery.initiatedBy===`oidc:${subject}`
-  const evidenceFresh=Boolean(review&&Number.isFinite(Date.parse(review.evidence.observedAt))&&Date.now()-Date.parse(review.evidence.observedAt)<=5*60*1000&&Date.parse(review.evidence.observedAt)<=Date.now()+30_000)
+  const evidenceObservedAt=review?Date.parse(review.evidence.observedAt):Number.NaN
+  const evidenceFresh=Boolean(review&&Number.isFinite(evidenceObservedAt)&&now-evidenceObservedAt<=5*60*1000&&evidenceObservedAt<=now+30_000)
   const selfApprovalAllowed=sameInitiator&&recoveryPolicy?.mode==='single_owner'&&!policyUnavailable
   const mayApprove=canApprove&&recoveryPolicy!==null&&!policyUnavailable&&evidenceFresh&&(!sameInitiator||selfApprovalAllowed)
   return <section className="card" aria-labelledby="identity-recovery-title">
