@@ -103,6 +103,22 @@ This document tracks the production bar requested for Kordex as an infrastructur
 
 ## Qualification status — authoritative record
 
+Restricted Debian host-profile diagnostics — 2026-12-14 (partial UPG-11):
+KORDEX Doctor's explicit `--host-executor` check validates ownership/modes of
+the helper, profile, sudoers rule, replay state, operation markers and staged
+package artifacts; verifies the exact no-argument sudo scope, profile schema,
+public-key fingerprints, staged artifact digests and non-root service-account
+groups; and runs read-only `visudo` syntax validation. The Community package
+now includes the shared profile validator and administrator installer. Doctor
+returns INCOMPLETE for Operator SSH Secret/known-hosts verification and Debian
+repository-signature provenance because it does not read Secret contents and
+a digest alone does not establish signed-repository provenance. The explicit
+local run correctly returned INCOMPLETE because this management host has no
+host-executor profile installed. Focused Doctor and package-render tests, the
+installer test and Python/shell syntax checks passed. This does not install or
+enable host execution, qualify a KORDEX package campaign, or change UPG-11's
+runtime qualification status.
+
 Current-source recovery-witness service and isolated runtime check — 2026-12-04
 (partial UPG-12/UPG-18): the recovery-witness protocol now has a standalone
 PostgreSQL-backed HTTPS service in the current development branch, plus Helm
