@@ -5,8 +5,9 @@ import {Status} from '../../components/status'
 import {EmptyState, PageHeader, SafetyGateNotice} from '../../components/ui'
 import {api} from '../../lib/api'
 import {publicBrand, publicEdition, requireSession} from '../../lib/auth'
-import type {Campaign, Page} from '../../lib/types'
+import type {Campaign, Cluster, Page} from '../../lib/types'
 import {date, relative, shortID} from '../../lib/format'
+import {buildMaintenanceTaskBoard} from '../../lib/maintenance-tasks'
 
 export const dynamic = 'force-dynamic'
 export const metadata = {title: 'Maintenance'}
@@ -40,6 +41,14 @@ export default async function CampaignList({
     ? runs.filter(item => item.phase === 'AwaitingApproval')
     : runs
   const canPlan = ['administrator', 'operator'].includes(session.role)
+  let clusters: Cluster[] = []
+  let clusterInventoryUnavailable = false
+  try {
+    clusters = (await api<Page<Cluster>>(session, '/dashboard/clusters?limit=500')).items
+  } catch {
+    clusterInventoryUnavailable = true
+  }
+  const board = buildMaintenanceTaskBoard({role: session.role, campaigns: runs, clusters})
 
   return (
     <Shell
@@ -103,6 +112,41 @@ export default async function CampaignList({
       <SafetyGateNotice>
         Blocked maintenance stops at local safety gates. Uncertain operations retain capacity reservations until terminal recovery is verified.
       </SafetyGateNotice>
+
+      <section className="card" aria-labelledby="supported-workflows-title">
+        <div className="card-head">
+          <div>
+            <h2 className="card-title" id="supported-workflows-title">Supported maintenance workflows</h2>
+            <div className="card-description">Execution requires signed authorization, independent approval, and a fresh local Operator safety decision.</div>
+          </div>
+        </div>
+        {clusterInventoryUnavailable && (
+          <div className="banner warning" role="status">
+            <AlertTriangle size={15} />
+            <span>Cluster connectivity is unavailable, so maintenance launch readiness cannot be confirmed.</span>
+          </div>
+        )}
+        <div className="card-body" style={{display: 'grid', gap: 12}}>
+          {board.tasks.map(task => (
+            <article key={task.id} className="card" style={{padding: 14}}>
+              <div className="card-head">
+                <div>
+                  <h3 className="card-title">{task.title}</h3>
+                  <div className="card-description">{task.summary}</div>
+                </div>
+                <Status value={task.qualificationLabel === 'Supported' ? 'Supported' : 'Not qualified'} />
+              </div>
+              <div className="secondary-cell">Action: {task.apiAction}</div>
+              <ul className="secondary-cell" style={{margin: '8px 0', paddingLeft: 20}}>
+                {task.safetyGates.map(gate => <li key={gate}>{gate}</li>)}
+              </ul>
+              {task.launchHref && !clusterInventoryUnavailable
+                ? <Link className="button small primary" href={task.launchHref}>Plan {task.title.toLowerCase()} <ArrowRight size={12} /></Link>
+                : <p className="form-note">{clusterInventoryUnavailable ? 'Readiness is unknown while cluster inventory is unavailable.' : task.readinessNote}</p>}
+            </article>
+          ))}
+        </div>
+      </section>
 
       {unavailable && (
         <div className="banner warning" role="alert">
