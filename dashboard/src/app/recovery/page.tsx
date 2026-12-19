@@ -7,6 +7,7 @@ import {publicBrand,publicEdition,requireSession} from '../../lib/auth'
 import type {Cluster,Operation,Page} from '../../lib/types'
 import {date,relative,shortID} from '../../lib/format'
 import {explainBlockerCode} from '../../lib/safety-visibility'
+import {summarizeFleetRecovery} from '../../lib/agent-recovery'
 
 export const dynamic='force-dynamic'
 export const metadata={title:'Recovery and failures'}
@@ -25,6 +26,7 @@ export default async function RecoveryPage({searchParams}:{searchParams:Promise<
     api<Page<Cluster>>(session,'/dashboard/clusters?limit=500'),
   ])
   const clusterNames=new Map(clusters.items.map(cluster=>[cluster.id,cluster.name]))
+  const fleetRecovery=summarizeFleetRecovery(clusters.items)
   const hasPrevious=offset>0
   const hasNext=operations.items.length===pageSize
   const previousOffset=Math.max(0,offset-pageSize)
@@ -39,6 +41,50 @@ export default async function RecoveryPage({searchParams}:{searchParams:Promise<
       {phases.map(value=><Link key={value} className={`button small ${phase===value?'primary':''}`} href={`/recovery?phase=${value}`}>{value}</Link>)}
     </div>
     <div className="banner warning">This page is read-only. Reported inventory and agent connectivity are point-in-time context. They do not authorize retrying host work, uncordoning a node, or releasing a reservation; the cluster-local operator must verify recovery.</div>
+    <section className="card" style={{marginBottom:18}}>
+      <div className="card-head">
+        <div>
+          <h2 className="card-title">Agent identity renewal and guided cluster recovery</h2>
+          <div className="card-description">Expired, revoked, expiring, or disconnected clusters require guided recovery or connectivity triage. Never delete and re-enroll an existing cluster to bypass identity recovery.</div>
+        </div>
+        <div style={{display:'flex',gap:8,flexWrap:'wrap'}}>
+          {fleetRecovery.expiredCount>0&&<span className="status red">{fleetRecovery.expiredCount} expired</span>}
+          {fleetRecovery.revokedCount>0&&<span className="status red">{fleetRecovery.revokedCount} revoked</span>}
+          {fleetRecovery.expiringSoonCount>0&&<span className="status amber">{fleetRecovery.expiringSoonCount} expiring soon</span>}
+          {fleetRecovery.unknownIdentityCount>0&&<span className="status amber">{fleetRecovery.unknownIdentityCount} unknown identity</span>}
+          {fleetRecovery.disconnectedCount>0&&<span className="status amber">{fleetRecovery.disconnectedCount} disconnected</span>}
+          <span className="status green">{fleetRecovery.healthyCount} / {fleetRecovery.totalClusters} healthy</span>
+        </div>
+      </div>
+      <div className="table-wrap"><table><thead><tr><th>Cluster</th><th>Identity and expiry</th><th>Recovery guidance</th><th>Guided runbook</th></tr></thead><tbody>
+        {fleetRecovery.attentionClusters.map(item=><tr key={item.clusterId}>
+          <td>
+            <Link className="table-link primary-cell" href={`/fleet/clusters/${encodeURIComponent(item.clusterId)}`}>{item.clusterName}</Link>
+            <div className="secondary-cell monospace">{shortID(item.clusterId)}</div>
+          </td>
+          <td>
+            <Status value={item.identityStatus}/>
+            <div className="secondary-cell">{item.expiresAt?`Expires ${date(item.expiresAt)}`:'Expiry unavailable'}</div>
+            {item.requiresIndependentApprover&&<div className="secondary-cell">Two-person approval required</div>}
+          </td>
+          <td>
+            <div>{item.summary}</div>
+            {item.prohibitReEnrollment&&<div className="secondary-cell">Preserves cluster UID, fencing, Lease continuity, and audit history.</div>}
+          </td>
+          <td>
+            <details>
+              <summary>View guided steps ({item.steps.length})</summary>
+              <ol style={{margin:'8px 0 8px 18px',padding:0}}>
+                {item.steps.map((step,idx)=><li key={`${item.clusterId}-step-${idx}`} style={{marginBottom:6}}>
+                  <strong>[{step.actor}] {step.title}:</strong> <span className="secondary-cell">{step.detail}</span>
+                </li>)}
+              </ol>
+              {item.safeCliTemplate&&<pre className="code-block" style={{marginTop:8,whiteSpace:'pre-wrap'}}>{item.safeCliTemplate}</pre>}
+            </details>
+          </td>
+        </tr>)}
+      </tbody></table>{!fleetRecovery.attentionClusters.length&&<div className="empty"><strong>All enrolled clusters have healthy Agent identities</strong>Expired, revoked, expiring-soon, or disconnected clusters will appear here with guided recovery steps.</div>}</div>
+    </section>
     <section className="card">
       <div className="table-wrap"><table><thead><tr><th>Operation and node</th><th>Cluster</th><th>Phase and reason</th><th>Last evidence</th><th>Review</th></tr></thead><tbody>
         {operations.items.map(operation=>{
