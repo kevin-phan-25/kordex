@@ -58,7 +58,20 @@ This uses the digest-pinned charts from the release bundle. It configures bundle
   --profile observer
 ```
 
-Within ~30 seconds, open **Fleet** in the dashboard to see:
+Run the command again for a second cluster using its own Kubernetes context:
+
+```bash
+./tools/kordex connect \
+  --spoke-context <second-spoke-context> \
+  --cluster-name eval-cluster-2 \
+  --profile observer
+```
+
+Use `./tools/kordex status` to confirm each cluster reports `connected` with a
+fresh observation time. If a cluster remains disconnected or stale, status
+includes its registration lifecycle and Agent identity state; the dashboard
+does not treat old inventory as current. Once fresh inventory arrives, open
+**Fleet** in the dashboard to see:
 - Live node health and Kubernetes version
 - Workload observations and PDB / storage blockers
 - **Operation-Specific Maintenance Readiness** (advisory visibility; execution remains disabled)

@@ -492,6 +492,8 @@ class CommunityReleaseContractTests(unittest.TestCase):
             self.assertIn("sha256sum -c SHA256SUMS", start_here)
             self.assertIn("does not identify who produced the archive", " ".join(start_here.split()))
             self.assertTrue((output / "docs/community-release-supply-chain.md").is_file())
+            self.assertIn("--cluster-name eval-cluster-2", start_here)
+            self.assertNotIn("Within ~30 seconds", start_here)
             for relative in ("tools/kordex", "tools/kordex-quickstart", "tools/kordex_quickstart.py"):
                 self.assertTrue((output / relative).is_file(), relative)
             self.assertTrue((output / "tools/kordex").stat().st_mode & 0o111)
