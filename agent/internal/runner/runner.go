@@ -98,9 +98,14 @@ func jitteredRetryDelay(backoff time.Duration, randomByte byte) time.Duration {
 	return delay
 }
 
-func unauthorized(err error) bool {
+func authorizationDenied(err error) bool {
 	var e *client.APIError
-	return errors.As(err, &e) && e.Status == 401
+	return errors.As(err, &e) && (e.Status == http.StatusUnauthorized || e.Status == http.StatusForbidden)
+}
+
+func forbidden(err error) bool {
+	var e *client.APIError
+	return errors.As(err, &e) && e.Status == http.StatusForbidden
 }
 
 type stepFailure struct {
@@ -266,7 +271,7 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 			if err = r.Store.Save(ctx, &s); err != nil {
 				return err
 			}
-		} else if !unauthorized(pendingErr) {
+		} else if !authorizationDenied(pendingErr) {
 			return pendingErr
 		}
 	}
@@ -274,7 +279,7 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 	stage = "hub_identity_read"
 	identity, err := r.Client.Identity(ctx, private)
 	recoveryAttempted := false
-	if unauthorized(err) || s.RecoveryPending {
+	if authorizationDenied(err) || s.RecoveryPending {
 		recovery := r.registrationRecovery()
 		if recovery != nil {
 			stage = "registration_recovery"
@@ -288,10 +293,17 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 			}
 		}
 	}
-	if unauthorized(err) {
+	if authorizationDenied(err) {
 		if recoveryAttempted {
 			r.recordIdentityFailure(ctx, &s, identityRejectionCode(&s))
 			return fmt.Errorf("identity remains unauthorized after local registration recovery")
+		}
+		// A relay recovery-only mapping deliberately returns 403 for ordinary
+		// identity and enrollment routes. Never send a mounted bootstrap token
+		// after that explicit denial; recovery must use the signed, scoped routes.
+		if forbidden(err) {
+			r.recordIdentityFailure(ctx, &s, identityRejectionCode(&s))
+			return fmt.Errorf("identity access forbidden; bootstrap enrollment is not attempted")
 		}
 		if !s.EnrollmentPending {
 			r.recordIdentityFailure(ctx, &s, identityRejectionCode(&s))
@@ -314,7 +326,7 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 	if err != nil {
 		if s.IdentityExpiresAt != nil && !time.Now().Before(*s.IdentityExpiresAt) {
 			r.recordIdentityFailure(ctx, &s, "identity_expired")
-		} else if unauthorized(err) {
+		} else if authorizationDenied(err) {
 			r.recordIdentityFailure(ctx, &s, "identity_rejected")
 		} else if len(s.PendingKey) > 0 || (s.IdentityExpiresAt != nil && time.Until(*s.IdentityExpiresAt) < r.renewalWindow()) {
 			r.recordIdentityFailure(ctx, &s, identityFailureCode(err, len(s.PendingKey) > 0))

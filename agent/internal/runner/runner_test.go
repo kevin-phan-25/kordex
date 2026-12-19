@@ -354,6 +354,77 @@ func TestExpiredIdentityFailsClosedAndPersistsRecoveryGuidanceCode(t *testing.T)
 	}
 }
 
+func TestRecoveryOnlyForbiddenIdentityUsesRecoveryBridgeWithoutBootstrap(t *testing.T) {
+	const clusterID = "80bd80f9-f097-4474-86f4-b80986fd5423"
+	_, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var enrollmentCalls atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/agent/enroll" {
+			enrollmentCalls.Add(1)
+		}
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer server.Close()
+	remote, err := client.New(server.URL, clusterID, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote.HTTP = server.Client()
+	store := state.FileStore{Path: filepath.Join(t.TempDir(), "identity.json")}
+	initial := state.State{ClusterID: clusterID, ConfiguredRegistrationID: clusterID, ClusterUID: "kube-system-uid", PrivateKey: private, EnrollmentPending: true}
+	if err = store.Save(context.Background(), &initial); err != nil {
+		t.Fatal(err)
+	}
+	recoveryErr := errors.New("awaiting owner-authorized registration recovery")
+	recorder := &pendingRecoveryRecorder{err: recoveryErr}
+	worker := Runner{Client: remote, Store: store, Collector: collector{}, Recovery: recorder, EnrollmentToken: "exposed-token-must-not-be-used", Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))}
+	if err = worker.Step(context.Background()); err == nil || !strings.Contains(err.Error(), recoveryErr.Error()) {
+		t.Fatalf("forbidden normal identity route did not enter the recovery bridge: %v", err)
+	}
+	if recorder.calls != 1 {
+		t.Fatalf("recovery bridge calls=%d, want 1", recorder.calls)
+	}
+	if enrollmentCalls.Load() != 0 {
+		t.Fatal("403 from a recovery-only relay mapping caused bootstrap token submission")
+	}
+}
+
+func TestForbiddenIdentityNeverFallsBackToBootstrapEnrollment(t *testing.T) {
+	const clusterID = "80bd80f9-f097-4474-86f4-b80986fd5423"
+	_, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var enrollmentCalls atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/agent/enroll" {
+			enrollmentCalls.Add(1)
+		}
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer server.Close()
+	remote, err := client.New(server.URL, clusterID, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote.HTTP = server.Client()
+	store := state.FileStore{Path: filepath.Join(t.TempDir(), "identity.json")}
+	initial := state.State{ClusterID: clusterID, ConfiguredRegistrationID: clusterID, ClusterUID: "kube-system-uid", PrivateKey: private, EnrollmentPending: true}
+	if err = store.Save(context.Background(), &initial); err != nil {
+		t.Fatal(err)
+	}
+	worker := Runner{Client: remote, Store: store, Collector: collector{}, EnrollmentToken: "exposed-token-must-not-be-used", Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))}
+	if err = worker.Step(context.Background()); err == nil || !strings.Contains(err.Error(), "bootstrap enrollment is not attempted") {
+		t.Fatalf("forbidden identity access did not fail closed: %v", err)
+	}
+	if enrollmentCalls.Load() != 0 {
+		t.Fatal("forbidden identity access caused bootstrap token submission")
+	}
+}
+
 func TestExpiredIdentityCreatesDurableFreshRecoveryCandidateWithoutBootstrap(t *testing.T) {
 	const oldID = "80bd80f9-f097-4474-86f4-b80986fd5423"
 	_, oldKey, err := ed25519.GenerateKey(rand.Reader)
