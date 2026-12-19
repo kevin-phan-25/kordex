@@ -16,6 +16,7 @@ import type {
   WorkloadInventorySnapshot,
 } from '../../lib/types'
 import {relative} from '../../lib/format'
+import {summarizeWorkloadScope} from '../../lib/workload-scope'
 
 export const dynamic = 'force-dynamic'
 export const metadata = {title: 'Workloads'}
@@ -155,6 +156,12 @@ export default async function WorkloadsPage({
 
   const inventory = selectedSnapshot?.inventory
   const incompleteCoverage = Boolean((summary?.staleClusters ?? 0) > 0 || (summary?.incompleteClusters ?? 0) > 0)
+  const scopePresentation = summarizeWorkloadScope({
+    summary,
+    rows,
+    issueState,
+    total: workloadPage?.total ?? rows.length,
+  })
 
   return (
     <Shell
@@ -326,11 +333,11 @@ export default async function WorkloadsPage({
                   <div className="card-head">
                     <div>
                       <h2 className="card-title">
-                        {issueState === 'Active' ? 'Current unhealthy & degraded pods' : 'Observed pods'}
+                        {scopePresentation.sectionTitle}
                       </h2>
-                      <div className="card-description">Current agent-reported pod state across selected clusters</div>
+                      <div className="card-description">{scopePresentation.sectionDescription}</div>
                     </div>
-                    <span className="status gray">{workloadPage.total.toLocaleString()} pods</span>
+                    <span className="status gray">{scopePresentation.matchingBadgeLabel}</span>
                   </div>
 
                   {Object.keys(activeIssueCounts).length > 0 && (
