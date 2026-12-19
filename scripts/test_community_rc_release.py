@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import base64
 import io
 import json
 import os
@@ -508,6 +509,44 @@ class CommunityReleaseContractTests(unittest.TestCase):
                 invocation = subprocess.run([str(output / "tools" / tool), "--help"],
                                             capture_output=True, text=True, check=False)
                 self.assertEqual(invocation.returncode, 0, invocation.stderr)
+            doctor_host = subprocess.run(
+                [str(output / "tools" / "kordex-doctor"), "--offline", "--host-executor", "--output", "json"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(doctor_host.returncode, 3, doctor_host.stderr)
+            self.assertIn('"host.executor.installation"', doctor_host.stdout)
+            installer_help = subprocess.run(
+                [str(output / "tools" / "host-executor" / "install-host-executor.sh"), "--help"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(installer_help.returncode, 0, installer_help.stderr)
+            installer_check = output / "tools" / "host-executor" / "sudoers" / "kordex-host-executor"
+            self.assertTrue(installer_check.is_file())
+            self.assertIn("tools/kordex_host_executor_config.py", manifest["tools"]["doctor"]["support"])
+            self.assertFalse(manifest["tools"]["restrictedHostExecutorInstaller"]["executionEnabledByDefault"])
+            fixture_public_key = bytes(range(32))
+            fixture_key_id = hashlib.sha256(fixture_public_key).hexdigest()
+            fixture_profile = {
+                "schemaVersion": 1,
+                "organizationId": "22222222-2222-4222-8222-222222222222",
+                "clusterId": "11111111-1111-4111-8111-111111111111",
+                "clusterUid": "fixture-cluster-uid",
+                "nodeName": "debian-worker-01",
+                "nodeUid": "fixture-node-uid",
+                "machineId": "a" * 32,
+                "minimumFencingGeneration": 4,
+                "allowedDebianArtifacts": [{"name": "dbus-session-bus-common", "version": "1.16.6-0+deb13u1", "artifactSHA256": "b" * 64}],
+                "trustedKeys": {fixture_key_id: base64.b64encode(fixture_public_key).decode("ascii")},
+            }
+            with tempfile.TemporaryDirectory() as fixture_dir:
+                profile_path = Path(fixture_dir) / "profile.json"
+                profile_path.write_text(json.dumps(fixture_profile), encoding="utf-8")
+                packaged_config_check = subprocess.run(
+                    [str(output / "tools" / "host-executor" / "install-host-executor.sh"), "check-config", str(profile_path)],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(packaged_config_check.returncode, 0, packaged_config_check.stderr)
+                self.assertNotIn(fixture_profile["organizationId"], packaged_config_check.stdout)
             helper_syntax = subprocess.run(["bash", "-n"],
                                           input=(output / "tools/lib/safe-diag.sh").read_text(),
                                           capture_output=True, text=True, check=False)

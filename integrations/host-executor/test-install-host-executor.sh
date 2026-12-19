@@ -49,6 +49,7 @@ if grep -Eqi '(private key|password|token|secret data)' "$work/out"; then
     exit 1
 fi
 grep -q 'Usage:' "$script"
+grep -q 'for directory in /usr /usr/local /usr/local/libexec /etc /etc/kordex /etc/sudoers.d /var /var/lib /var/lib/kordex' "$script"
 grep -q 'kordex-maintenance ALL=(root) NOPASSWD: /usr/local/libexec/kordex-host-executor ""' "$root/sudoers/kordex-host-executor"
 grep -q 'mv -fT -- "$temporary_binary" "$helper"' "$script"
 grep -q 'installed host executor configuration is invalid' "$script"

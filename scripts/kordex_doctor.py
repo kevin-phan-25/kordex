@@ -22,14 +22,20 @@ from __future__ import annotations
 import argparse
 import datetime
 import hashlib
+import http.client
 import json
 import os
+import pwd
 import re
 import resource
 import shutil
+import ssl
 import stat
 import subprocess
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
@@ -49,6 +55,14 @@ except ImportError:
         import kordex_install_preflight as preflight  # type: ignore[no-redef]
     except ImportError:
         preflight = None  # type: ignore[assignment]
+
+try:
+    from scripts import kordex_host_executor_config as host_executor_config
+except ImportError:
+    try:
+        import kordex_host_executor_config as host_executor_config  # type: ignore[no-redef]
+    except ImportError:
+        host_executor_config = None  # type: ignore[assignment]
 
 EXIT_PASS = 0
 EXIT_FAIL = 1
@@ -165,6 +179,274 @@ def check_host_prerequisites() -> List[DoctorFinding]:
     return findings
 
 
+def check_host_executor_profile(
+    root: Path = Path("/"),
+    expected_uid: int = 0,
+    account_name: str = "kordex-maintenance",
+) -> List[DoctorFinding]:
+    """Read-only check of the installed restricted Debian execution profile.
+
+    The function never displays profile values or reads SSH credential files.
+    `root` and `expected_uid` are injectable for isolated filesystem tests.
+    """
+    findings: List[DoctorFinding] = []
+    paths = {
+        "helper": (root / "usr/local/libexec/kordex-host-executor", 0o755, "file"),
+        "config": (root / "etc/kordex/host-executor.json", 0o600, "file"),
+        "sudoers": (root / "etc/sudoers.d/kordex-host-executor", 0o440, "file"),
+        "state": (root / "var/lib/kordex/host-executor", 0o700, "dir"),
+        "markers": (root / "var/lib/kordex/operations", 0o700, "dir"),
+        "artifacts": (root / "var/cache/kordex/artifacts", 0o755, "dir"),
+    }
+    parent_paths = (
+        root / "usr",
+        root / "usr/local",
+        root / "usr/local/libexec",
+        root / "etc",
+        root / "etc/kordex",
+        root / "etc/sudoers.d",
+        root / "var",
+        root / "var/lib",
+        root / "var/lib/kordex",
+        root / "var/cache",
+        root / "var/cache/kordex",
+    )
+    unsafe_parent = False
+    for parent in parent_paths:
+        try:
+            info = parent.lstat()
+        except OSError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != expected_uid or stat.S_IMODE(info.st_mode) & 0o022:
+            unsafe_parent = True
+            findings.append(DoctorFinding(
+                "host.executor.parent-path", "host", "ERROR",
+                "A parent directory for restricted host-executor files is writable or has unsafe ownership/type",
+                remediation="Use root-owned non-symlink directories that are not group- or world-writable; preserve existing state while repairing.",
+            ))
+    existing = 0
+    unsafe = False
+    for name, (path, mode, kind) in paths.items():
+        check_name = "artifacts-directory" if name == "artifacts" else name
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            unsafe = True
+            findings.append(DoctorFinding(
+                f"host.executor.{check_name}", "host", "ERROR",
+                f"Could not inspect the restricted host-executor {name} path",
+                remediation="Check the host profile path and administrator access; do not relax its permissions.",
+            ))
+            continue
+        existing += 1
+        if stat.S_ISLNK(info.st_mode):
+            unsafe = True
+            findings.append(DoctorFinding(
+                f"host.executor.{check_name}", "host", "ERROR",
+                f"Restricted host-executor {name} path is a symlink",
+                remediation="Replace it through the explicit administrator installation workflow after reviewing the target.",
+            ))
+            continue
+        is_expected_type = stat.S_ISREG(info.st_mode) if kind == "file" else stat.S_ISDIR(info.st_mode)
+        if not is_expected_type or info.st_uid != expected_uid or stat.S_IMODE(info.st_mode) != mode:
+            unsafe = True
+            findings.append(DoctorFinding(
+                f"host.executor.{check_name}", "host", "ERROR",
+                f"Restricted host-executor {name} ownership, type, or mode is unsafe",
+                remediation=f"Require a root-owned {kind} with mode {mode:04o}; inspect and repair it using the administrator installation procedure.",
+            ))
+            continue
+        if name == "helper" and not (info.st_mode & 0o111):
+            unsafe = True
+            findings.append(DoctorFinding(
+                "host.executor.helper", "host", "ERROR",
+                "Restricted host-executor helper is not executable",
+                remediation="Reinstall the reviewed helper with the documented root-owned mode.",
+            ))
+            continue
+        findings.append(DoctorFinding(
+            f"host.executor.{check_name}", "host", "PASS",
+            f"Restricted host-executor {name} metadata matches the required ownership and mode",
+        ))
+
+    if existing == 0:
+        return [DoctorFinding(
+            "host.executor.installation", "host", "INCOMPLETE",
+            "Restricted host execution is not installed on this node",
+            remediation="If host execution is required, obtain explicit administrator authorization and use the reviewed offline installer. Discovery does not install privileged components.",
+        )]
+    if existing != len(paths):
+        findings.append(DoctorFinding(
+            "host.executor.installation", "host", "ERROR",
+            "Restricted host-executor installation is incomplete",
+            remediation="Review all required helper, config, sudoers, state, marker, and artifact paths before enabling host execution.",
+        ))
+        return findings
+    if unsafe or unsafe_parent:
+        return findings
+
+    config_path = paths["config"][0]
+    try:
+        if host_executor_config is None:
+            raise RuntimeError("shared validator unavailable")
+        pin_count, key_count = host_executor_config.validate_profile_file(config_path)
+        pins = host_executor_config.profile_artifact_pins(config_path)
+    except Exception:
+        findings.append(DoctorFinding(
+            "host.executor.config", "host", "ERROR",
+            "Restricted host-executor profile is malformed or unreadable",
+            remediation="Revalidate the profile with the packaged shared validator and reinstall only after an administrator reviews its authority bindings.",
+        ))
+        return findings
+    findings.append(DoctorFinding(
+        "host.executor.config", "host", "PASS",
+        "Restricted host-executor profile schema and public-key fingerprints are valid",
+        detail=f"{pin_count} package pin(s), {key_count} trusted public key(s); values are not displayed",
+    ))
+
+    artifact_root = paths["artifacts"][0]
+    bytes_hashed = 0
+    artifact_errors = False
+    artifact_incomplete = False
+    max_hash_bytes = 4 * 1024 * 1024 * 1024
+    for _package, _version, digest in pins:
+        artifact_path = artifact_root / f"{digest}.deb"
+        try:
+            fd = os.open(artifact_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except FileNotFoundError:
+            artifact_incomplete = True
+            continue
+        except OSError:
+            artifact_errors = True
+            continue
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != expected_uid or stat.S_IMODE(info.st_mode) != 0o644:
+                artifact_errors = True
+                continue
+            if bytes_hashed + info.st_size > max_hash_bytes:
+                artifact_incomplete = True
+                continue
+            digest_check = hashlib.sha256()
+            while True:
+                block = os.read(fd, 1024 * 1024)
+                if not block:
+                    break
+                bytes_hashed += len(block)
+                digest_check.update(block)
+            if digest_check.hexdigest() != digest:
+                artifact_errors = True
+        finally:
+            os.close(fd)
+    if artifact_errors:
+        findings.append(DoctorFinding(
+            "host.executor.artifacts", "host", "ERROR",
+            "A staged package artifact is unsafe or does not match its root-approved digest",
+            remediation="Remove only after preserving evidence; restage the exact administrator-approved package artifact and verify its signed repository provenance.",
+        ))
+    elif artifact_incomplete:
+        findings.append(DoctorFinding(
+            "host.executor.artifacts", "host", "INCOMPLETE",
+            "One or more approved package artifacts are missing or exceed Doctor's bounded hashing budget",
+            remediation="Stage each exact pinned artifact using the administrator workflow; hash larger artifacts with the approved offline verifier.",
+        ))
+    else:
+        findings.append(DoctorFinding(
+            "host.executor.artifacts", "host", "PASS",
+            f"All {len(pins)} staged package artifacts match their approved SHA-256 pins",
+        ))
+
+    sudoers_path = paths["sudoers"][0]
+    try:
+        fd = os.open(sudoers_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 8192:
+                raise OSError("unsafe sudoers type or size")
+            raw = os.read(fd, 8193).decode("utf-8")
+        finally:
+            os.close(fd)
+        active_lines = [line.strip() for line in raw.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    except (OSError, UnicodeError):
+        active_lines = []
+    expected_lines = [
+        f"Defaults:{account_name} !setenv",
+        f'{account_name} ALL=(root) NOPASSWD: /usr/local/libexec/kordex-host-executor ""',
+    ]
+    if sorted(active_lines) != sorted(expected_lines):
+        findings.append(DoctorFinding(
+            "host.executor.sudoers-rule", "host", "ERROR",
+            "Sudoers contains a missing or broader-than-approved host-executor rule",
+            remediation="Restrict the service account to the fixed no-argument helper; remove shell, interpreter, package-manager, and wildcard grants.",
+        ))
+        return findings
+    findings.append(DoctorFinding(
+        "host.executor.sudoers-rule", "host", "PASS",
+        "Maintenance account is limited to the fixed no-argument helper",
+    ))
+    if not shutil.which("visudo"):
+        findings.append(DoctorFinding(
+            "host.executor.sudoers-syntax", "host", "INCOMPLETE",
+            "visudo is unavailable, so the restricted sudoers file could not be syntax-checked",
+            remediation="Install the platform sudo package and run visudo validation before enabling host execution.",
+        ))
+    else:
+        try:
+            check = subprocess.run(
+                [shutil.which("visudo") or "visudo", "-cf", str(sudoers_path)],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            check = None
+        if check is None or check.returncode != 0:
+            findings.append(DoctorFinding(
+                "host.executor.sudoers-syntax", "host", "ERROR",
+                "Restricted host-executor sudoers syntax validation failed",
+                remediation="Correct the file with visudo; do not enable host execution while validation fails.",
+            ))
+        else:
+            findings.append(DoctorFinding(
+                "host.executor.sudoers-syntax", "host", "PASS",
+                "Restricted host-executor sudoers syntax is valid",
+            ))
+
+    try:
+        service = pwd.getpwnam(account_name)
+        supplementary = os.getgrouplist(account_name, service.pw_gid)
+        account_ok = (
+            service.pw_uid != 0
+            and supplementary == [service.pw_gid]
+            and service.pw_shell in ("/bin/sh", "/bin/bash")
+        )
+    except (KeyError, OSError):
+        account_ok = False
+    if account_ok:
+        findings.append(DoctorFinding(
+            "host.executor.service-account", "host", "PASS",
+            "Maintenance SSH account is non-root with no supplementary groups",
+        ))
+    else:
+        findings.append(DoctorFinding(
+            "host.executor.service-account", "host", "ERROR",
+            "Maintenance SSH account is missing or has unsafe identity/group settings",
+            remediation="Provision the dedicated non-root account with no supplementary groups; never use root SSH.",
+        ))
+
+    findings.append(DoctorFinding(
+        "host.executor.ssh-credentials", "host", "INCOMPLETE",
+        "SSH credential and pinned known-hosts verification are managed by the Operator and were not inspected",
+        remediation="Verify the configured credential Secret reference and pinned known_hosts using the explicit cluster-target checks; Doctor does not read Secret data.",
+    ))
+    findings.append(DoctorFinding(
+        "host.executor.package-provenance", "host", "INCOMPLETE",
+        "Artifact SHA-256 pins do not prove Debian repository-signature provenance",
+        remediation="Before each campaign, verify the package against authenticated Debian signed repository metadata and retain that evidence with the operation.",
+    ))
+    return findings
+
+
 def check_security_posture(cert_paths: Sequence[Path] = ()) -> List[DoctorFinding]:
     findings: List[DoctorFinding] = []
 
@@ -222,6 +504,244 @@ def check_security_posture(cert_paths: Sequence[Path] = ()) -> List[DoctorFindin
                 )
             )
 
+    return findings
+
+
+def _read_bearer_token(path: Path) -> str:
+    """Read a user-owned, private token file without ever rendering its value."""
+    if not path.is_absolute() or path.is_symlink():
+        raise ValueError("token file must be an absolute, non-symlink path")
+    fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+            raise ValueError("token file must be a regular file owned by the invoking user")
+        if stat.S_IMODE(info.st_mode) & 0o077:
+            raise ValueError("token file permissions must be 0600 or stricter")
+        if info.st_size <= 0 or info.st_size > 16 * 1024:
+            raise ValueError("token file has an invalid size")
+        raw = os.read(fd, 16 * 1024 + 1)
+    finally:
+        os.close(fd)
+    token = raw.decode("utf-8", errors="strict").strip()
+    if not token or any(character.isspace() or ord(character) < 0x20 for character in token):
+        raise ValueError("token file must contain one non-empty token")
+    return token
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _recovery_api_get(
+    api_url: str,
+    path: str,
+    token: str,
+    ca_file: Optional[Path],
+) -> Dict[str, Any]:
+    parsed = urllib.parse.urlsplit(api_url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("API URL must be an HTTPS origin without credentials, query, or fragment")
+    if parsed.path not in ("", "/"):
+        raise ValueError("API URL must be an HTTPS origin without a path")
+    context = ssl.create_default_context()
+    if ca_file is not None:
+        if not ca_file.is_absolute() or ca_file.is_symlink() or not ca_file.is_file():
+            raise ValueError("CA file must be an absolute, regular, non-symlink file")
+        context.load_verify_locations(cafile=str(ca_file))
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=context), _NoRedirect()
+    )
+    request = urllib.request.Request(
+        api_url.rstrip("/") + path,
+        headers={"Authorization": "Bearer " + token, "Accept": "application/json"},
+        method="GET",
+    )
+    with opener.open(request, timeout=10) as response:
+        raw = response.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise ValueError("API response exceeded the safe size limit")
+    value = json.loads(raw.decode("utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError("API response was not a JSON object")
+    return value
+
+
+def check_agent_certificate(cert_path: Optional[Path], renewal_window_hours: int) -> List[DoctorFinding]:
+    if cert_path is None:
+        return [DoctorFinding(
+            "recovery.agent-certificate", "recovery", "INCOMPLETE",
+            "Agent certificate expiry was not inspected",
+            remediation="Pass --agent-cert with the Agent client certificate PEM; the certificate is public metadata and no private key is read.",
+        )]
+    if not cert_path.is_absolute() or cert_path.is_symlink() or not cert_path.is_file() or not os.access(cert_path, os.R_OK):
+        return [DoctorFinding(
+            "recovery.agent-certificate", "recovery", "ERROR",
+            "Agent client certificate path is unavailable or unsafe",
+            remediation="Provide an absolute, readable, regular certificate file; never provide a private-key path.",
+        )]
+    if not shutil.which("openssl"):
+        return [DoctorFinding(
+            "recovery.agent-certificate", "recovery", "INCOMPLETE",
+            "OpenSSL is unavailable, so certificate expiry could not be read",
+            remediation="Install OpenSSL or use a supported certificate inspection environment.",
+        )]
+    try:
+        proc = subprocess.run(
+            ["openssl", "x509", "-in", str(cert_path), "-noout", "-dates"],
+            capture_output=True, text=True, timeout=10, check=False,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return [DoctorFinding(
+            "recovery.agent-certificate", "recovery", "INCOMPLETE",
+            "OpenSSL could not inspect the Agent certificate",
+            remediation="Check local certificate-file readability and OpenSSL availability; do not provide a private key.",
+        )]
+    if proc.returncode != 0:
+        return [DoctorFinding(
+            "recovery.agent-certificate", "recovery", "ERROR",
+            "Agent certificate is not a readable X.509 PEM certificate",
+            remediation="Supply only the Agent client certificate PEM and verify its trust chain separately.",
+        )]
+    try:
+        cert_dates = {}
+        for line in proc.stdout.splitlines():
+            name, value = line.split("=", 1)
+            cert_dates[name] = datetime.datetime.strptime(value, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=datetime.timezone.utc)
+        not_before = cert_dates["notBefore"]
+        expires = cert_dates["notAfter"]
+    except (ValueError, KeyError):
+        return [DoctorFinding(
+            "recovery.agent-certificate", "recovery", "INCOMPLETE",
+            "Agent certificate expiry could not be parsed",
+            remediation="Inspect the certificate with the supported PKI tooling.",
+        )]
+    remaining = expires - datetime.datetime.now(datetime.timezone.utc)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    status = "ERROR" if now < not_before or remaining.total_seconds() <= 0 else ("WARN" if remaining.total_seconds() <= renewal_window_hours * 3600 else "PASS")
+    summary = "Agent client certificate is not yet valid" if now < not_before else ("Agent client certificate is expired" if status == "ERROR" else (
+        f"Agent client certificate expires within the configured {renewal_window_hours}-hour renewal window"
+        if status == "WARN" else "Agent client certificate is outside the configured renewal window"
+    ))
+    return [DoctorFinding(
+        "recovery.agent-certificate", "recovery", status, summary,
+        detail=f"Valid from {not_before.isoformat().replace('+00:00', 'Z')} until {expires.isoformat().replace('+00:00', 'Z')}; approximately {max(0, int(remaining.total_seconds() // 3600))} hours remain",
+        remediation="Verify proactive renewal telemetry and relay acceptance; renew before expiry. Expiry alone does not revoke the identity.",
+    ), DoctorFinding(
+        "recovery.agent-certificate-trust", "recovery", "INCOMPLETE",
+        "Agent certificate trust-chain and relay acceptance were not verified",
+        remediation="Verify certificate chain, cluster mapping, and relay acceptance using the supported authenticated connectivity check.",
+    )]
+
+
+def check_recovery_readiness(
+    api_url: Optional[str], token_file: Optional[Path], organization_id: Optional[str],
+    cluster_id: Optional[str], ca_file: Optional[Path], cert_path: Optional[Path],
+    renewal_window_hours: int, offline: bool = False,
+) -> List[DoctorFinding]:
+    findings = check_agent_certificate(cert_path, renewal_window_hours)
+    if offline:
+        findings.append(DoctorFinding(
+            "recovery.offline", "recovery", "INCOMPLETE",
+            "Offline mode prevented Hub recovery-prerequisite queries",
+            remediation="Omit --offline to query the explicitly selected Hub over validated HTTPS; no operation is performed.",
+        ))
+        return findings
+    if not api_url or token_file is None or not organization_id or not cluster_id:
+        findings.append(DoctorFinding(
+            "recovery.hub-prerequisites", "recovery", "INCOMPLETE",
+            "Hub recovery prerequisites were not queried",
+            remediation="Provide an HTTPS Hub origin, a private administrator bearer-token file, organization ID, and cluster ID.",
+        ))
+        findings.extend([
+            DoctorFinding("recovery.renewal-telemetry", "recovery", "INCOMPLETE", "Proactive renewal status is not exposed by the read-only recovery APIs", remediation="Check Agent renewal telemetry through the supported operational status view; do not infer renewal success from certificate validity alone."),
+            DoctorFinding("recovery.enrollment-token", "recovery", "INCOMPLETE", "Enrollment-token state cannot be queried by the supported read-only API", remediation="An authorized organization administrator or operator can invoke the cancellation endpoint; its result covers unused tokens only and does not establish whether a token was previously consumed."),
+        ])
+        return findings
+    try:
+        if not re.fullmatch(r"[0-9a-fA-F-]{36}", organization_id) or not re.fullmatch(r"[0-9a-fA-F-]{36}", cluster_id):
+            raise ValueError("organization and cluster IDs must be UUIDs")
+        token = _read_bearer_token(token_file)
+        base = f"/v1/organizations/{organization_id}/clusters/{cluster_id}"
+        key_doc = _recovery_api_get(api_url, base + "/registration-recovery-operator-keys", token, ca_file)
+        keys = key_doc.get("items")
+        if not isinstance(keys, list):
+            raise ValueError("recovery-key response schema is unsupported")
+        active = [item for item in keys if isinstance(item, dict) and item.get("state") == "Active"]
+        if len(active) == 1:
+            findings.append(DoctorFinding(
+                "recovery.operator-key", "recovery", "PASS",
+                "Exactly one active recovery-operator key is registered",
+                detail=f"{len(keys)} key generation record(s) are available; public key material is not displayed.",
+            ))
+        else:
+            findings.append(DoctorFinding(
+                "recovery.operator-key", "recovery", "ERROR" if len(active) > 1 else "INCOMPLETE",
+                "Recovery-operator key state is missing or ambiguous",
+                detail=f"{len(active)} active key record(s) among {len(keys)} total records; key material is not displayed.",
+                remediation="Use the supported two-administrator recovery-key lifecycle; do not edit trust records directly.",
+            ))
+        membership_items: List[dict[str, Any]] = []
+        memberships_complete = True
+        for offset in range(0, 500, 100):
+            page = _recovery_api_get(
+                api_url,
+                f"/v1/organizations/{organization_id}/memberships?limit=100&offset={offset}",
+                token, ca_file,
+            )
+            items = page.get("items")
+            if not isinstance(items, list):
+                raise ValueError("membership response schema is unsupported")
+            membership_items.extend(item for item in items if isinstance(item, dict))
+            if len(items) < 100:
+                break
+            if offset == 400:
+                memberships_complete = False
+        admins = {item.get("subject") for item in membership_items if item.get("role") == "administrator" and isinstance(item.get("subject"), str)}
+        approvers = {item.get("subject") for item in membership_items if item.get("role") == "approver" and isinstance(item.get("subject"), str)}
+        findings.append(DoctorFinding(
+            "recovery.admin-quorum", "recovery", "WARN" if len(admins) >= 2 else "INCOMPLETE",
+            f"{'At least ' if not memberships_complete else ''}{len(admins)} distinct administrator account(s) are configured; human independence is unverified",
+            remediation="Confirm two genuinely distinct, available human organization administrators before a recovery-key rotation. Account count alone does not prove two-person independence.",
+        ))
+        findings.append(DoctorFinding(
+            "recovery.separate-approver", "recovery", "WARN" if approvers else "INCOMPLETE",
+            "Approver-role account presence is visible; separate human approval is not established by account configuration",
+            detail=f"{len(approvers)} approver-role account(s) configured; approver role does not replace the two-administrator key-rotation quorum.",
+            remediation="Use a distinct human approver for recovery authorization and two distinct human administrators for key rotation.",
+        ))
+        findings.extend([
+            DoctorFinding("recovery.renewal-telemetry", "recovery", "INCOMPLETE", "Proactive renewal status is not exposed by the read-only recovery APIs", remediation="Check Agent renewal telemetry through the supported operational status view; do not infer renewal success from certificate validity alone."),
+            DoctorFinding("recovery.enrollment-token", "recovery", "INCOMPLETE", "Enrollment-token state cannot be queried by the supported read-only API", remediation="An authorized organization administrator or operator can invoke the cancellation endpoint; its result covers unused tokens only and does not establish whether a token was previously consumed."),
+        ])
+    except (
+        OSError, UnicodeError, ValueError, urllib.error.URLError,
+        urllib.error.HTTPError, TimeoutError, json.JSONDecodeError,
+        http.client.HTTPException,
+    ) as exc:
+        # Deliberately omit exception text: HTTP errors and parsing context may carry
+        # request or response data. Only disclose the failure class.
+        tls_verification_error = isinstance(exc, ssl.SSLError) or (
+            isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, ssl.SSLError)
+        )
+        invalid_input = isinstance(exc, ValueError)
+        local_prerequisite_error = isinstance(exc, OSError) and not isinstance(
+            exc, (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException)
+        )
+        status = "ERROR" if (
+            isinstance(exc, urllib.error.HTTPError)
+            or tls_verification_error
+            or invalid_input
+            or local_prerequisite_error
+        ) else "INCOMPLETE"
+        findings.append(DoctorFinding(
+            "recovery.hub-prerequisites", "recovery", status,
+            "Could not verify Hub recovery prerequisites using the supported read-only API",
+            detail=f"Failure type: {type(exc).__name__}; response bodies and credentials were suppressed.",
+            remediation="Check HTTPS trust, administrator read permissions, API version, and the private token file without sharing credential contents.",
+        ))
     return findings
 
 
@@ -670,6 +1190,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--preflight", action="store_true", help="Run installer preflight and artifact validation checks")
     p.add_argument("--cluster", action="store_true", help="Run read-only allowlisted Kubernetes cluster checks")
     p.add_argument("--security", action="store_true", help="Run host security posture checks (SELinux, FIPS, certs)")
+    p.add_argument("--host-executor", action="store_true", help="Read-only check of a locally installed restricted Debian host-executor profile")
+    p.add_argument("--recovery-readiness", action="store_true", help="Read-only Agent certificate and Hub recovery-prerequisite checks")
     p.add_argument("--output", choices=("text", "json"), default="text", help="Output format (default: text)")
     p.add_argument("--package-dir", type=Path, default=None, help="Extracted KORDEX package directory for --preflight")
     p.add_argument("--overlay-dir", type=Path, default=None, help="Overlay directory for --preflight")
@@ -683,6 +1205,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--context", default=None, help="Explicit Kubernetes context for --cluster")
     p.add_argument("--expected-cluster-uid", default=None, help="Expected kube-system namespace UID for --cluster")
     p.add_argument("--cert", dest="certs", action="append", type=Path, default=[], help="PEM cert to inspect under --security")
+    p.add_argument("--agent-cert", type=Path, default=None, help="Agent client certificate PEM to inspect under --recovery-readiness (never a private key)")
+    p.add_argument("--renewal-window-hours", type=int, default=168, help="Certificate expiry warning window for --recovery-readiness (default: 168)")
+    p.add_argument("--api-url", default=None, help="HTTPS Hub origin for --recovery-readiness; normal TLS verification is always enabled")
+    p.add_argument("--token-file", type=Path, default=None, help="0600-or-stricter administrator bearer token file; its contents are never displayed")
+    p.add_argument("--api-ca", type=Path, default=None, help="Optional CA bundle for private Hub PKI under --recovery-readiness")
+    p.add_argument("--organization-id", default=None, help="Organization UUID for --recovery-readiness")
+    p.add_argument("--cluster-id", default=None, help="Cluster UUID for --recovery-readiness")
     p.add_argument("--bundle-dir", type=Path, default=None, help="Fresh directory path for sanitized 0700 support bundle")
     return p
 
@@ -690,7 +1219,14 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    run_all = not (args.preflight or args.cluster or args.security or args.agent_identity_state is not None)
+    run_all = not (
+        args.preflight
+        or args.cluster
+        or args.security
+        or args.host_executor
+        or args.recovery_readiness
+        or args.agent_identity_state is not None
+    )
 
     findings: List[DoctorFinding] = []
     findings.extend(check_host_prerequisites())
@@ -719,6 +1255,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 args.expected_cluster_uid,
             )
         )
+    if args.host_executor:
+        findings.extend(check_host_executor_profile())
+    if args.recovery_readiness:
+        if args.renewal_window_hours < 1 or args.renewal_window_hours > 8760:
+            parser.error("--renewal-window-hours must be between 1 and 8760")
+        findings.extend(check_recovery_readiness(
+            args.api_url, args.token_file, args.organization_id, args.cluster_id,
+            args.api_ca, args.agent_cert, args.renewal_window_hours, args.offline,
+        ))
     if args.agent_identity_state is not None:
         findings.extend(check_agent_identity_state(args.agent_identity_state))
 
