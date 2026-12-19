@@ -81,7 +81,8 @@ func TestConsumedRecoveryCandidateErrorRemainsStructuredForRunner(t *testing.T) 
 	bridge := Bridge{Remote: remoteClient, Dynamic: dynamicfake.NewSimpleDynamicClient(scheme), Kubernetes: kube, Namespace: "ops", ManagedClusterID: managedID}
 	attempted, err := bridge.RecoverRegistration(context.Background(), private)
 	var apiErr *remote.APIError
-	if !attempted || !errors.As(err, &apiErr) || apiErr.Status != http.StatusConflict || apiErr.Code != remote.ErrorRecoveryCandidateConsumed {
+	var consumed *remote.RecoveryCandidateConsumedError
+	if !attempted || !errors.As(err, &consumed) || consumed.OldRegistrationID != oldID || !errors.As(err, &apiErr) || apiErr.Status != http.StatusConflict || apiErr.Code != remote.ErrorRecoveryCandidateConsumed {
 		t.Fatalf("bridge did not preserve the consumed-candidate response: attempted=%t err=%v", attempted, err)
 	}
 }

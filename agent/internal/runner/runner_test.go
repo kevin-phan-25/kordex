@@ -513,23 +513,21 @@ func TestConsumedRecoveryCandidateIsReplacedAndRetriedOnce(t *testing.T) {
 		w.WriteHeader(http.StatusUnauthorized)
 	}))
 	defer server.Close()
-	remote, err := client.New(server.URL, oldID, false, nil)
+	remote, err := client.New(server.URL, consumedCandidateID, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	remote.HTTP = server.Client()
 	store := state.FileStore{Path: filepath.Join(t.TempDir(), "identity.json")}
-	started := time.Now().Add(-time.Hour).UTC()
 	initial := state.State{
-		ClusterID: consumedCandidateID, ConfiguredRegistrationID: oldID, ManagedClusterID: managedID,
-		ClusterUID: "kube-system-uid", PrivateKey: priorKey, RecoveryPending: true,
-		RecoveryOldRegistrationID: oldID, RecoveryStartedAt: &started,
+		ClusterID: consumedCandidateID, ConfiguredRegistrationID: consumedCandidateID, ManagedClusterID: managedID,
+		ClusterUID: "kube-system-uid", PrivateKey: priorKey, EnrollmentPending: true,
 	}
 	if err = store.Save(context.Background(), &initial); err != nil {
 		t.Fatal(err)
 	}
 	recorder := &pendingRecoveryRecorder{errs: []error{
-		&client.APIError{Status: http.StatusConflict, Code: client.ErrorRecoveryCandidateConsumed},
+		&client.RecoveryCandidateConsumedError{OldRegistrationID: oldID, Cause: &client.APIError{Status: http.StatusConflict, Code: client.ErrorRecoveryCandidateConsumed}},
 		errors.New("awaiting owner-authorized recovery"),
 	}}
 	worker := Runner{Client: remote, Store: store, Collector: collector{}, Recovery: recorder, EnrollmentToken: "must-not-be-used", Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))}
@@ -549,7 +547,7 @@ func TestConsumedRecoveryCandidateIsReplacedAndRetriedOnce(t *testing.T) {
 	if string(recorder.keys[0]) == string(recorder.keys[1]) || string(saved.PrivateKey) != string(recorder.keys[1]) {
 		t.Fatal("replacement recovery key was not fresh and durably persisted before retry")
 	}
-	if !saved.RecoveryPending || saved.RecoveryOldRegistrationID != oldID || saved.ManagedClusterID != managedID || saved.ClusterUID != "kube-system-uid" || saved.ConfiguredRegistrationID != oldID {
+	if !saved.RecoveryPending || saved.RecoveryOldRegistrationID != oldID || saved.ManagedClusterID != managedID || saved.ClusterUID != "kube-system-uid" || saved.ConfiguredRegistrationID != consumedCandidateID || saved.EnrollmentPending {
 		t.Fatalf("candidate rotation changed permanent recovery anchors: %+v", saved)
 	}
 	if enrollmentCalls.Load() != 0 || identityCalls.Load() != 1 {

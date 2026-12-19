@@ -469,9 +469,12 @@ func (b *Bridge) recoverForeignRegistration(ctx context.Context, key ed25519.Pri
 		if err = b.Remote.Call(ctx, "POST", "/v1/agent/registration-recovery/evidence", evidence, nil, key); err != nil {
 			if apiErr, ok := err.(*client.APIError); ok && apiErr.Status == 409 && apiErr.Code == client.ErrorRecoveryCandidateConsumed {
 				// Preserve this exact machine-readable response so Runner can rotate
-				// only the consumed pending candidate. Other conflicts remain pending
-				// failures and must not cause identity churn.
-				return fmt.Errorf("submit consumed registration recovery candidate: %w", err)
+				// only the consumed candidate, including older state written before
+				// RecoveryPending was persisted. The old ID came from the live Lease.
+				return fmt.Errorf("submit consumed registration recovery candidate: %w", &client.RecoveryCandidateConsumedError{
+					OldRegistrationID: *lease.Spec.HolderIdentity,
+					Cause:             err,
+				})
 			}
 			return fmt.Errorf("submit registration recovery evidence: %w", err)
 		}
