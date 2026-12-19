@@ -22,6 +22,7 @@ type RegistrationRecovery struct {
 	InitiatedBy string    `json:"initiatedBy"`
 	ApprovedBy  string    `json:"approvedBy,omitempty"`
 	CreatedAt   time.Time `json:"createdAt"`
+	Resumed     bool      `json:"resumed,omitempty"`
 }
 
 type RegistrationRecoveryBundle struct {
@@ -199,27 +200,54 @@ func (s *Store) InitiateRegistrationRecovery(ctx context.Context, org, cluster, 
 	if retiredAt != nil || abandonedAt != nil {
 		return result, ErrConflict
 	}
+	// A retry must find the active request before trying to consume evidence
+	// again. The cluster row lock serializes this lookup with initiation and
+	// cancellation, while the partial unique index remains the final race guard.
+	err = tx.QueryRow(ctx, `SELECT r.id::text,r.cluster_id::text,r.state,r.mode,r.initiated_by,
+coalesce(r.approved_by,''),r.created_at
+FROM registration_recoveries r JOIN registration_recovery_evidence e ON e.id=r.evidence_id
+WHERE r.organization_id=$1 AND r.cluster_id=$2 AND r.state IN ('PendingApproval','Authorized')
+ORDER BY r.created_at DESC LIMIT 1 FOR UPDATE OF r`, org, cluster).Scan(
+		&result.ID, &result.ClusterID, &result.State, &result.Mode, &result.InitiatedBy,
+		&result.ApprovedBy, &result.CreatedAt)
+	if err == nil {
+		result.Resumed = true
+		return result, tx.Commit(ctx)
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return RegistrationRecovery{}, err
+	}
+	result = RegistrationRecovery{}
 	if err = expireAuthorizedRecoveries(ctx, tx, org, cluster, s.now()); err != nil {
 		return result, err
 	}
 	var evidenceID string
 	var evidenceJSON []byte
 	var oldKeyID, oldSignature sql.NullString
+	var evidenceObservedAt time.Time
 	var evidence protocol.RegistrationRecoveryEvidence
-	err = tx.QueryRow(ctx, `SELECT id,evidence,old_identity_key_id,old_identity_signature
+	err = tx.QueryRow(ctx, `SELECT id,evidence,old_identity_key_id,old_identity_signature,observed_at
 FROM registration_recovery_evidence WHERE cluster_id=$1 AND consumed_at IS NULL AND superseded_at IS NULL
-ORDER BY received_at DESC LIMIT 1 FOR UPDATE`, cluster).Scan(&evidenceID, &evidenceJSON, &oldKeyID, &oldSignature)
+ORDER BY received_at DESC LIMIT 1 FOR UPDATE`, cluster).Scan(&evidenceID, &evidenceJSON, &oldKeyID, &oldSignature, &evidenceObservedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return result, ErrConflict
+		return result, fmt.Errorf("%w: %w", ErrRecoveryEvidenceUnavailable, ErrConflict)
 	}
 	if err != nil {
 		return result, err
 	}
-	if err = json.Unmarshal(evidenceJSON, &evidence); err != nil || evidence.ValidateAt(s.now()) != nil || evidence.FencingGeneration != generation {
-		return result, ErrConflict
+	if err = json.Unmarshal(evidenceJSON, &evidence); err != nil {
+		return result, fmt.Errorf("%w: %w", ErrRecoveryEvidenceInvalid, ErrConflict)
+	}
+	if err = evidence.ValidateAt(s.now()); err != nil {
+		if s.now().Sub(evidenceObservedAt) > 5*time.Minute || evidenceObservedAt.After(s.now().Add(protocol.ClockSkew)) {
+			return result, fmt.Errorf("%w: %w", ErrRecoveryEvidenceStale, ErrConflict)
+		}
+		return result, fmt.Errorf("%w: %w", ErrRecoveryEvidenceInvalid, ErrConflict)
+	}
+	if evidence.FencingGeneration != generation {
+		return result, fmt.Errorf("%w: %w", ErrRecoveryEvidenceStale, ErrConflict)
 	}
 	if mode == protocol.RecoveryModeOldIdentity && (!oldKeyID.Valid || !oldSignature.Valid) || mode == protocol.RecoveryModeIndependent && oldKeyID.Valid {
-		return result, ErrConflict
+		return result, fmt.Errorf("%w: %w", ErrRecoveryModeMismatch, ErrConflict)
 	}
 	if err = ensureRecoveryQuiescent(ctx, tx, cluster, evidence); err != nil {
 		return result, err
@@ -415,6 +443,31 @@ WHERE r.organization_id=$1 AND r.cluster_id=$2 AND r.id=$3`, org, cluster, recov
 	return review, nil
 }
 
+// GetActiveRegistrationRecovery returns the outstanding request for a cluster
+// so clients can resume it after a lost response or interrupted browser flow.
+// It never returns authorization material beyond the existing review object.
+func (s *Store) GetActiveRegistrationRecovery(ctx context.Context, org, cluster string) (RegistrationRecoveryReview, bool, error) {
+	var review RegistrationRecoveryReview
+	var encoded []byte
+	err := s.Pool.QueryRow(ctx, `SELECT r.id::text,r.cluster_id::text,r.state,r.mode,r.initiated_by,
+coalesce(r.approved_by,''),r.created_at,e.evidence
+FROM registration_recoveries r JOIN registration_recovery_evidence e ON e.id=r.evidence_id
+WHERE r.organization_id=$1 AND r.cluster_id=$2 AND r.state IN ('PendingApproval','Authorized')
+ORDER BY r.created_at DESC LIMIT 1`, org, cluster).Scan(
+		&review.Recovery.ID, &review.Recovery.ClusterID, &review.Recovery.State, &review.Recovery.Mode,
+		&review.Recovery.InitiatedBy, &review.Recovery.ApprovedBy, &review.Recovery.CreatedAt, &encoded)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return review, false, nil
+	}
+	if err != nil {
+		return review, false, err
+	}
+	if err = json.Unmarshal(encoded, &review.Evidence); err != nil {
+		return RegistrationRecoveryReview{}, false, err
+	}
+	return review, true, nil
+}
+
 // ApproveRegistrationRecovery enforces the configured approval boundary. It
 // rechecks durable hub state in the transaction and signs a short-lived,
 // generation-bound authorization for local operator CAS enforcement.
@@ -551,7 +604,7 @@ WHERE t.cluster_id=$1 AND t.state NOT IN ('Succeeded','Failed','Cancelled','Skip
 		return err
 	}
 	if activeOperations != 0 || reservations != 0 || activeCampaignTargets != 0 || evidence.ActiveOperationCount != 0 || evidence.PendingAcknowledgement != 0 || evidence.ActiveReservationCount != 0 {
-		return fmt.Errorf("%w: registration recovery requires reconciled operations and reservations", ErrConflict)
+		return fmt.Errorf("%w: %w: registration recovery requires reconciled operations and reservations", ErrRecoverySafetyBlocked, ErrConflict)
 	}
 	return nil
 }

@@ -25,7 +25,7 @@ test('strong step-up, fresh independent evidence, and local Operator authority r
   assert.match(component,/\/api\/auth\/login\?step_up=1/)
   assert.match(component,/factor already enrolled there \(for example, your existing OTP\)/)
   assert.match(component,/KORDEX does not enroll or reset authentication factors here/)
-  assert.match(component,/return to this tab and retry the action/)
+  assert.match(component,/You will return to this recovery page with the renewed Dashboard session/)
   assert.match(component,/independent cluster evidence/)
   assert.match(component,/The local Operator still decides whether Lease transfer is safe/)
   assert.doesNotMatch(component,/localStorage|sessionStorage/)

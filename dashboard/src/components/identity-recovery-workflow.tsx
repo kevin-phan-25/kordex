@@ -30,11 +30,14 @@ export function IdentityRecoveryWorkflow({cluster,organizationID,role,subject,in
   const [policyConfirmed,setPolicyConfirmed]=useState(false)
   const [policyError,setPolicyError]=useState('')
   const [stepUpRequired,setStepUpRequired]=useState(false)
+  const [discovering,setDiscovering]=useState(!initialReview&&!hasRecoveryReference)
   const [mode,setMode]=useState<'old-identity'|'independent-evidence'>(cluster.agentIdentityStatus==='Expired'?'independent-evidence':'old-identity')
   const [referenceProvided,setReferenceProvided]=useState(hasRecoveryReference)
   const canInitiate=role==='operator'||role==='administrator'
   const canApprove=role==='approver'||role==='administrator'
   const recoveryPath=review?`/recovery/identity?clusterId=${encodeURIComponent(cluster.id)}&recoveryId=${encodeURIComponent(review.recovery.id)}`:''
+  const stepUpReturnTo=`/recovery/identity?clusterId=${encodeURIComponent(cluster.id)}${review?`&recoveryId=${encodeURIComponent(review.recovery.id)}`:''}`
+  const stepUpHref=`/api/auth/login?step_up=1&return_to=${encodeURIComponent(stepUpReturnTo)}`
 
   useEffect(()=>{
     let active=true
@@ -47,13 +50,82 @@ export function IdentityRecoveryWorkflow({cluster,organizationID,role,subject,in
     return()=>{active=false}
   },[organizationID])
 
+  useEffect(()=>{
+    if(initialReview||hasRecoveryReference)return
+    let active=true
+    void fetch(`/api/kordex/clusters/${encodeURIComponent(cluster.id)}/registration-recoveries`,{cache:'no-store'}).then(async response=>{
+      const payload=await response.json().catch(()=>null) as {recovery?:Recovery|null;evidence?:Evidence;error?:string}|null
+      if(!response.ok)throw new Error(payload?.error??`Recovery status lookup failed (HTTP ${response.status}).`)
+      if(payload?.recovery&&payload.evidence&&active){
+        setReview({recovery:payload.recovery,evidence:payload.evidence})
+        setReferenceProvided(true)
+        const url=new URL(window.location.href);url.searchParams.set('recoveryId',payload.recovery.id);window.history.replaceState({},'',url)
+      }
+    }).catch(value=>{if(active)setError(value instanceof Error?value.message:'Could not check for an existing recovery request.')})
+      .finally(()=>{if(active)setDiscovering(false)})
+    return()=>{active=false}
+  },[cluster.id,hasRecoveryReference,initialReview])
+
+  function explainStepUp(code:string){
+    if(['recent_strong_authentication_required','recovery_acr_missing','recovery_acr_mismatch','recovery_auth_time_missing','recovery_auth_time_in_future','recovery_auth_time_stale'].includes(code)){
+      setStepUpRequired(true)
+      if(code==='recovery_acr_missing'||code==='recovery_acr_mismatch')return 'The Management API did not receive the configured recovery assurance claim in this signed session. Complete the recovery sign-in below, then retry.'
+      if(code==='recovery_auth_time_missing')return 'The signed identity token did not include auth_time. Complete the recovery sign-in below, then retry.'
+      if(code==='recovery_auth_time_stale'||code==='recovery_auth_time_in_future')return 'The signed recovery authentication time is outside the accepted window. Complete a fresh recovery sign-in, then retry.'
+      return 'This recovery action requires a recent strong sign-in. Complete the recovery sign-in below, then retry.'
+    }
+    return ''
+  }
+
+  function requestReference(response:Response,payload:{requestId?:string}|null){
+    const id=payload?.requestId??response.headers.get('x-request-id')
+    return id?` Request reference: ${id}.`:''
+  }
+
+  async function discoverExistingRecovery(){
+    const response=await fetch(`/api/kordex/clusters/${encodeURIComponent(cluster.id)}/registration-recoveries`,{cache:'no-store'})
+    const payload=await response.json().catch(()=>null) as {recovery?:Recovery|null;evidence?:Evidence}|null
+    if(response.ok&&payload?.recovery&&payload.evidence){
+      setReview({recovery:payload.recovery,evidence:payload.evidence});setReferenceProvided(true)
+      const url=new URL(window.location.href);url.searchParams.set('recoveryId',payload.recovery.id);window.history.replaceState({},'',url);router.refresh();return true
+    }
+    return false
+  }
+
+  async function cancelPendingRecovery(){
+    if(!review||review.recovery.state!=='PendingApproval'||review.recovery.initiatedBy!==`oidc:${subject}`)return
+    setBusy(true);setError('')
+    try{
+      const response=await fetch(`/api/kordex/clusters/${encodeURIComponent(cluster.id)}/registration-recoveries/${encodeURIComponent(review.recovery.id)}/cancel`,{method:'POST',headers:{'content-type':'application/json','x-kordex-expected-organization':organizationID},body:'{}',cache:'no-store'})
+      const payload=await response.json().catch(()=>null) as {error?:string}|null
+      if(!response.ok)throw new Error(payload?.error?`Recovery withdrawal rejected (${payload.error}).`:`Recovery withdrawal failed (HTTP ${response.status}).`)
+      setReview(undefined);setReferenceProvided(false)
+      const url=new URL(window.location.href);url.searchParams.delete('recoveryId');window.history.replaceState({},'',url);router.refresh()
+      setError('The pending request was withdrawn through the audited recovery workflow. Its evidence was consumed. Wait for fresh signed Agent evidence before starting another request.')
+    }catch(value){setError(value instanceof Error?value.message:'Could not withdraw the pending recovery request.')}
+    finally{setBusy(false)}
+  }
+
   async function submit(path:string,body:Record<string,unknown>) {
     setBusy(true);setError('')
     try {
       const response=await fetch(path,{method:'POST',headers:{'content-type':'application/json','x-kordex-expected-organization':organizationID},body:JSON.stringify(body),cache:'no-store'})
-      const payload=await response.json().catch(()=>null) as {error?:string;id?:string;recovery?:Recovery}|null
+      const payload=await response.json().catch(()=>null) as {error?:string;id?:string;recovery?:Recovery;requestId?:string}|null
       if(!response.ok){
-        if(payload?.error==='recent_strong_authentication_required'){setStepUpRequired(true);throw new Error('This recovery action needs a recent strong sign-in from your organization identity provider.')}
+        const stepUpMessage=payload?.error?explainStepUp(payload.error):''
+        if(stepUpMessage)throw new Error(stepUpMessage+requestReference(response,payload))
+        if(response.status===409&&payload?.error==='already_exists'){
+          if(await discoverExistingRecovery())return
+          throw new Error('A recovery request already exists, but the Hub could not return its status. Retry the status lookup; do not create another request.'+requestReference(response,payload))
+        }
+        const recoveryErrors:Record<string,string>={
+          recovery_evidence_stale:'The Agent evidence is stale or its fencing generation changed. The Agent must submit a fresh signed snapshot before authorization.',
+          recovery_evidence_unavailable:'The Hub has no current signed recovery evidence for this cluster. Restore the Agent recovery channel and wait for a fresh snapshot.',
+          recovery_evidence_invalid:'The Hub rejected the stored recovery evidence as invalid. Do not retry with the same identity; inspect Agent and local Operator evidence.',
+          recovery_mode_mismatch:'The selected recovery method does not match the evidence signed by the replacement Agent.',
+          recovery_safety_blocked:'Recovery is blocked because operations or reservations remain unresolved. Reconcile them through the supported workflow first.',
+        }
+        if(payload?.error&&recoveryErrors[payload.error])throw new Error(recoveryErrors[payload.error]+requestReference(response,payload))
         throw new Error(payload?.error?`Request rejected (${payload.error}). Check current identity and recovery prerequisites.`:`Request rejected (HTTP ${response.status}).`)
       }
       setStepUpRequired(false)
@@ -84,10 +156,10 @@ export function IdentityRecoveryWorkflow({cluster,organizationID,role,subject,in
     setPolicyBusy(true);setPolicyError('')
     try{
       const response=await fetch('/api/kordex/recovery-policy',{method:'PUT',headers:{'content-type':'application/json','x-kordex-expected-organization':organizationID},body:JSON.stringify({expectedMode:recoveryPolicy.mode,mode:nextMode,reason:policyReason.trim()}),cache:'no-store'})
-      const payload=await response.json().catch(()=>null) as {error?:string;mode?:string;auditRecorded?:boolean}|null
+      const payload=await response.json().catch(()=>null) as {error?:string;mode?:string;auditRecorded?:boolean;requestId?:string}|null
       if(!response.ok){
-        if(payload?.error==='recent_strong_authentication_required')setStepUpRequired(true)
-        throw new Error(payload?.error==='recent_strong_authentication_required'?'A fresh recovery step-up is required. Sign in again with the recovery verification flow, then retry.':payload?.error?`Policy change rejected (${payload.error}). Check the current policy and pending recovery actions.`:`Policy change rejected (HTTP ${response.status}).`)
+        const stepUpMessage=payload?.error?explainStepUp(payload.error):''
+        throw new Error((stepUpMessage||(payload?.error?`Policy change rejected (${payload.error}). Check the current policy and pending recovery actions.`:`Policy change rejected (HTTP ${response.status}).`))+requestReference(response,payload))
       }
       if(payload?.mode!==nextMode||payload.auditRecorded!==true)throw new Error('The Hub did not confirm the audited policy change. Refresh policy status before retrying.')
       setRecoveryPolicy({...recoveryPolicy,mode:nextMode})
@@ -97,8 +169,9 @@ export function IdentityRecoveryWorkflow({cluster,organizationID,role,subject,in
   }
 
   const sameInitiator=review?.recovery.initiatedBy===`oidc:${subject}`
+  const evidenceFresh=Boolean(review&&Number.isFinite(Date.parse(review.evidence.observedAt))&&Date.now()-Date.parse(review.evidence.observedAt)<=5*60*1000&&Date.parse(review.evidence.observedAt)<=Date.now()+30_000)
   const selfApprovalAllowed=sameInitiator&&recoveryPolicy?.mode==='single_owner'&&!policyUnavailable
-  const mayApprove=canApprove&&recoveryPolicy!==null&&!policyUnavailable&&(!sameInitiator||selfApprovalAllowed)
+  const mayApprove=canApprove&&recoveryPolicy!==null&&!policyUnavailable&&evidenceFresh&&(!sameInitiator||selfApprovalAllowed)
   return <section className="card" aria-labelledby="identity-recovery-title">
     <div className="card-head"><div><h2 className="card-title" id="identity-recovery-title">Agent identity recovery</h2><div className="card-description">A guided view of the configured {recoveryPolicy?.mode==='single_owner'?'single-owner':'two-person'} recovery process. The local Operator still decides whether Lease transfer is safe.</div></div><ShieldAlert size={16}/></div>
     <div className="card-body">
@@ -111,13 +184,14 @@ export function IdentityRecoveryWorkflow({cluster,organizationID,role,subject,in
             <div className="form-field"><label className="form-label" htmlFor="recovery-policy-reason">Reason for the policy change</label><textarea id="recovery-policy-reason" className="form-textarea" maxLength={512} value={policyReason} onChange={event=>setPolicyReason(event.target.value)} placeholder="For example: owner-operated personal development environment" disabled={policyBusy}/></div>
             <fieldset className="recovery-mode"><legend>Confirm this organization-level change</legend><label><input type="checkbox" checked={policyConfirmed} onChange={event=>setPolicyConfirmed(event.target.checked)} disabled={policyBusy}/> {recoveryPolicy.mode==='two_person'?'I confirm this is a personal or development organization and accept single-administrator recovery with strong step-up.':'I confirm that this organization should require a different administrator for recovery approval again.'} The change is audited and does not alter credentials or transfer a cluster Lease.</label></fieldset>
             <button className="button" type="button" disabled={policyBusy||!policyConfirmed||!policyReason.trim()} onClick={()=>void changeRecoveryPolicy()}>{policyBusy?<LoaderCircle size={14}/>:null}{recoveryPolicy.mode==='two_person'?'Enable single-owner recovery':'Restore two-person recovery'}</button>
-            {stepUpRequired&&<div className="banner warning" role="status"><span>Fresh strong authentication is required for this change.</span> <a href="/api/auth/login?step_up=1" target="_blank" rel="noreferrer">Sign in with recovery verification</a></div>}
+            <div className="form-note">{stepUpRequired?'The previous request was rejected because its signed authentication context did not meet recovery policy.':'Before changing recovery governance, complete fresh recovery verification.'} <a href={stepUpHref}>Sign in with recovery verification</a>. You will return to this recovery page with the renewed Dashboard session.</div>
             {policyError&&<div className="banner error" role="alert">{policyError}</div>}
           </>}
         </>}
       </section>
       <div className="banner warning"><ShieldCheck size={15}/><span><strong>Recovery does not recreate the cluster registration.</strong> It preserves the permanent cluster record, audit history, and monotonic fencing. Never reuse an expired or compromised key. Relay authorization stays disabled until the replacement identity is verified.</span></div>
       {!review?<>
+        {discovering&&<div className="form-note" role="status">Checking the Hub for an existing recovery request…</div>}
         <ol className="recovery-steps">
           <li>Confirm the Hub and relay are available and the cluster-local Operator can submit fresh signed recovery evidence.</li>
           <li>For a compromised recovery key, complete its authorized replacement first. This request cannot rotate recovery keys.</li>
@@ -128,9 +202,9 @@ export function IdentityRecoveryWorkflow({cluster,organizationID,role,subject,in
         {policyUnavailable&&<div className="banner warning" role="status">Recovery governance could not be verified. This workflow is paused until the Hub policy can be read.</div>}
         {referenceProvided&&<div className="banner warning" role="status">A recovery reference exists, but its details are not available yet. Refresh this page or reopen the shared link; do not create a second request.</div>}
         {canInitiate&&!referenceProvided&&<fieldset className="recovery-mode"><legend>How will the replacement be verified?</legend><label><input type="radio" name="recovery-mode" value="old-identity" checked={mode==='old-identity'} onChange={()=>setMode('old-identity')}/> The previous Agent can sign its recovery evidence and its key is trusted.</label><label><input type="radio" name="recovery-mode" value="independent-evidence" checked={mode==='independent-evidence'} onChange={()=>setMode('independent-evidence')}/> The previous identity is expired, unavailable, or suspected compromised.</label><p className="form-note">For expired or exposed keys, keep relay authorization disabled and use independent evidence. The local Operator still checks the live Lease and fencing.</p></fieldset>}
-        {recoveryPolicy?.mode==='single_owner'&&canInitiate&&<a className="button small" href="/api/auth/login?step_up=1" target="_blank" rel="noreferrer">Sign in again with recovery verification</a>}
-        {stepUpRequired&&<a className="button small" href="/api/auth/login?step_up=1" target="_blank" rel="noreferrer">Complete strong sign-in, then retry</a>}
-        {!referenceProvided&&<button className="button primary" type="button" disabled={!canInitiate||busy||policyUnavailable||!recoveryPolicy} onClick={()=>void submit(`/api/kordex/clusters/${encodeURIComponent(cluster.id)}/registration-recoveries`,{mode})}>
+        {recoveryPolicy?.mode==='single_owner'&&canInitiate&&<a className="button small" href={stepUpHref}>Sign in again with recovery verification</a>}
+        {stepUpRequired&&<a className="button small" href={stepUpHref}>Complete strong sign-in, then retry</a>}
+        {!referenceProvided&&<button className="button primary" type="button" disabled={!canInitiate||discovering||busy||policyUnavailable||!recoveryPolicy} onClick={()=>void submit(`/api/kordex/clusters/${encodeURIComponent(cluster.id)}/registration-recoveries`,{mode})}>
           {busy?<LoaderCircle size={14}/>:null}Start recovery review
         </button>}
         <p className="form-note">The API will refuse this request if current signed evidence, operation reconciliation, key state, or fencing prerequisites are missing. Starting a request is not approval or execution authorization.</p>
@@ -144,12 +218,14 @@ export function IdentityRecoveryWorkflow({cluster,organizationID,role,subject,in
           <div><div className="detail-stat-label">Observed evidence</div><div className="detail-stat-value">{date(review.evidence.observedAt)}</div><div className="secondary-cell">Evidence must remain fresh when approved.</div></div>
           <div><div className="detail-stat-label">Unresolved local work</div><div className="detail-stat-value">{review.evidence.activeOperationCount} active · {review.evidence.pendingAcknowledgementCount} unacknowledged</div><div className="secondary-cell">{review.evidence.activeReservationCount} reservations · {review.evidence.nodeMaintenanceCount} maintenance records</div></div>
         </div>
+        {!evidenceFresh&&review.recovery.state==='PendingApproval'&&<div className="banner warning" role="status">This saved evidence is stale. Approval is disabled. The initiator can withdraw this pending request through the audited action below; the Agent must then submit fresh evidence.</div>}
         <div className="banner info" role="status">Compare the cluster UID, replacement key fingerprint, fencing generation, and operation counts with your authorized recovery record. The server and local Operator revalidate these conditions. This page does not display signing keys or the signed recovery authorization.</div>
         {review.recovery.state==='PendingApproval'&&sameInitiator&&recoveryPolicy?.mode!=='single_owner'&&<div className="banner warning" role="status">This organization requires a different authorized approver. Recovery policy is not downgraded by this request.</div>}
         {review.recovery.state==='PendingApproval'&&sameInitiator&&(policyUnavailable||!recoveryPolicy)&&<div className="banner warning" role="status">The current approval policy could not be verified; approval remains unavailable.</div>}
         {recoveryPolicy?.mode==='single_owner'&&canApprove&&<p className="form-note">Single-owner recovery is authorized only by the configured personal-development policy, a recent strong OIDC sign-in, and fresh independent cluster evidence.</p>}
         {review.recovery.state==='PendingApproval'&&mayApprove&&<button className="button primary" type="button" disabled={busy} onClick={()=>void submit(`/api/kordex/clusters/${encodeURIComponent(cluster.id)}/registration-recoveries/${encodeURIComponent(review.recovery.id)}/approve`,{})}>{busy?<LoaderCircle size={14}/>:null}{sameInitiator?'Approve under single-owner recovery':'Approve reviewed recovery'}</button>}
-        {stepUpRequired&&<a className="button small" href="/api/auth/login?step_up=1" target="_blank" rel="noreferrer">Complete strong sign-in, then retry</a>}
+        {review.recovery.state==='PendingApproval'&&sameInitiator&&canInitiate&&<button className="button" type="button" disabled={busy} onClick={()=>void cancelPendingRecovery()}>{busy?<LoaderCircle size={14}/>:null}Withdraw pending request</button>}
+        {stepUpRequired&&<a className="button small" href={stepUpHref}>Complete strong sign-in, then retry</a>}
         {review.recovery.state==='Authorized'&&<div className="banner success" role="status">Approval was recorded. The Agent retrieves signed authorization through its authenticated channel; the local Operator must still validate and perform the transfer. Keep maintenance disabled until fresh inventory and identity checks pass.</div>}
         {review.recovery.state==='Applied'&&<div className="banner success" role="status">The control plane recorded local recovery completion. Verify fresh inventory, new Agent identity, fencing, and audit history before restoring any relay mapping.</div>}
         {!mayApprove&&review.recovery.state==='PendingApproval'&&<p className="form-note">Approval requires an authorized approver. The active policy may require a different administrator; this page cannot change recovery governance.</p>}

@@ -174,6 +174,9 @@ type requestKey struct{}
 func (s *Server) observe(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		request := store.NewID()
+		if candidate := r.Header.Get("X-Request-ID"); validID(candidate) {
+			request = candidate
+		}
 		ctx := otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header))
 		tracer := s.tracer
 		if tracer == nil {
@@ -599,6 +602,21 @@ func (s *Server) failure(w http.ResponseWriter, r *http.Request, err error) {
 		w.Header().Set("Retry-After", "60")
 		problem(w, http.StatusTooManyRequests, "pod_log_rate_limited")
 		return
+	}
+	for _, diagnostic := range []struct {
+		err  error
+		code string
+	}{
+		{store.ErrRecoveryEvidenceUnavailable, "recovery_evidence_unavailable"},
+		{store.ErrRecoveryEvidenceStale, "recovery_evidence_stale"},
+		{store.ErrRecoveryEvidenceInvalid, "recovery_evidence_invalid"},
+		{store.ErrRecoveryModeMismatch, "recovery_mode_mismatch"},
+		{store.ErrRecoverySafetyBlocked, "recovery_safety_blocked"},
+	} {
+		if errors.Is(err, diagnostic.err) {
+			problem(w, http.StatusConflict, diagnostic.code)
+			return
+		}
 	}
 	if errors.Is(err, store.ErrUnauthorized) {
 		problem(w, 401, "unauthorized")

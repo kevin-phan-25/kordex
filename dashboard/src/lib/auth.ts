@@ -2,7 +2,7 @@ import 'server-only'
 import { cookies } from 'next/headers'
 import { redirect } from 'next/navigation'
 import { randomNonce, randomPKCECodeVerifier, randomState, buildAuthorizationUrl, authorizationCodeGrant, type Configuration } from 'openid-client'
-import { callbackAuthorizationOptions, canonicalCallbackURL, expireAuthCookies, pkceAuthorizationParameters, recoveryStepUpAuthorizationParameters, resolveApiTokenContract, safeOidcErrorDetails, selectApiBearerToken, sessionCookieOptions } from './oidc-contract'
+import { callbackAuthorizationOptions, canonicalCallbackURL, expireAuthCookies, pkceAuthorizationParameters, recoveryStepUpAuthorizationParameters, resolveApiTokenContract, safeOidcErrorDetails, safeRecoveryReturnTo, selectApiBearerToken, sessionCookieOptions } from './oidc-contract'
 import { discoverOIDC } from './oidc-provider'
 import { decryptSession, encryptSession, type EncryptedSession } from './session-contract'
 import { fetchManagementNoRedirect } from './proxy'
@@ -23,7 +23,7 @@ export function apiURL() { return env('KORDEX_API_URL').replace(/\/$/, '') }
 function cookieSettings(maxAge:number) {
   return sessionCookieOptions(appURL(), process.env.NODE_ENV, maxAge)
 }
-function cookieName(kind:'session'|'state'|'pkce'|'nonce') {
+function cookieName(kind:'session'|'state'|'pkce'|'nonce'|'returnTo') {
   const prefix=new URL(appURL()).protocol==='https:'?'__Host-kordex_':'kordex_dev_'
   return `${prefix}${kind}`
 }
@@ -33,12 +33,13 @@ async function oidc(): Promise<Configuration> {
   catch (error) { configPromise = undefined; throw error }
 }
 function apiTokenContract() { return resolveApiTokenContract(process.env.KORDEX_OIDC_API_TOKEN_MODE,process.env.KORDEX_OIDC_API_SCOPES) }
-export async function loginURL(recoveryStepUp=false) {
+export async function loginURL(recoveryStepUp=false,returnTo?:string|null) {
   const {mode,scopes}=apiTokenContract()
   const state=randomState(), nonce=randomNonce(), verifier=randomPKCECodeVerifier()
   const jar=await cookies()
   const common=cookieSettings(600)
   jar.set(cookieName('state'),state,common);jar.set(cookieName('nonce'),nonce,common);jar.set(cookieName('pkce'),verifier,common)
+  jar.set(cookieName('returnTo'),safeRecoveryReturnTo(returnTo)??'',common)
   const scope=['openid','profile','email',...(mode==='access_token'?scopes:[])].join(' ')
   const parameters:Record<string,string>={redirect_uri:`${appURL()}/api/auth/callback`,scope,state,nonce,...pkceAuthorizationParameters(await (await import('openid-client')).calculatePKCECodeChallenge(verifier))}
   if(recoveryStepUp){
@@ -96,6 +97,11 @@ export async function getSession():Promise<Session|null> {
 export async function clearSession(){
   const jar=await cookies()
   expireAuthCookies(jar,appURL(),process.env.NODE_ENV,(kind)=>cookieName(kind))
+}
+export async function consumePostLoginReturnTo():Promise<string|null>{
+  const jar=await cookies(),value=jar.get(cookieName('returnTo'))?.value
+  jar.delete(cookieName('returnTo'))
+  return safeRecoveryReturnTo(value)
 }
 export async function endSessionEndpoint():Promise<string>{
   const issuer=env('KORDEX_OIDC_ISSUER').replace(/\/$/,'')

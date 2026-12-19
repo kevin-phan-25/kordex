@@ -22,6 +22,76 @@ func (recoveryPolicyTestRepo) SetRecoveryApprovalMode(context.Context, string, s
 	return store.RecoveryApprovalTwoPerson, nil
 }
 
+type recoveryContextFixture struct{ claims map[string]Principal }
+
+func (v recoveryContextFixture) Verify(_ context.Context, token string) (string, error) {
+	p, ok := v.claims[token]
+	if !ok {
+		return "", store.ErrUnauthorized
+	}
+	return p.Subject, nil
+}
+func (v recoveryContextFixture) VerifyWithAuthenticationContext(_ context.Context, token string) (string, time.Time, string, time.Time, error) {
+	p, ok := v.claims[token]
+	if !ok {
+		return "", time.Time{}, "", time.Time{}, store.ErrUnauthorized
+	}
+	return p.Subject, time.Now().Add(time.Hour), p.ACR, p.AuthTime, nil
+}
+
+type recoveryPolicyAuthRepo struct {
+	authorizationRepo
+	mode  store.RecoveryApprovalMode
+	roles map[string]string
+	next  store.RecoveryApprovalMode
+}
+
+func (r *recoveryPolicyAuthRepo) Membership(_ context.Context, _ string, subject string) (string, error) {
+	if role := r.roles[subject]; role != "" {
+		return role, nil
+	}
+	return "", store.ErrUnauthorized
+}
+func (r *recoveryPolicyAuthRepo) RecoveryApprovalMode(context.Context, string) (store.RecoveryApprovalMode, error) {
+	return r.mode, nil
+}
+func (r *recoveryPolicyAuthRepo) SetRecoveryApprovalMode(_ context.Context, _, _, _, _ string, _ store.RecoveryApprovalMode, next store.RecoveryApprovalMode, _ string) (store.RecoveryApprovalMode, error) {
+	r.next = next
+	return next, nil
+}
+
+func TestRecoveryPolicyStepUpEndToEndAuthorization(t *testing.T) {
+	now := time.Now().UTC()
+	repo := &recoveryPolicyAuthRepo{authorizationRepo: authorizationRepo{Repository: &fakeRepo{}}, mode: store.RecoveryApprovalTwoPerson, roles: map[string]string{"owner": "administrator", "viewer": "viewer"}}
+	verifier := recoveryContextFixture{claims: map[string]Principal{
+		"fresh":  {Subject: "owner", ACR: "urn:kordex:recovery:mfa", AuthTime: now},
+		"no-acr": {Subject: "owner", AuthTime: now},
+		"stale":  {Subject: "owner", ACR: "urn:kordex:recovery:mfa", AuthTime: now.Add(-6 * time.Minute)},
+		"viewer": {Subject: "viewer", ACR: "urn:kordex:recovery:mfa", AuthTime: now},
+	}}
+	handler := NewWithOptions(repo, "", "Kordex", slog.New(slog.NewTextHandler(io.Discard, nil)), Options{Verifier: verifier, RecoveryRequiredACR: "urn:kordex:recovery:mfa", AllowSingleOwnerRecovery: true})
+	request := func(token string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPut, "/v1/organizations/80bd80f9-f097-4474-86f4-b80986fd5423/recovery-policy", strings.NewReader(`{"expectedMode":"two_person","mode":"single_owner","reason":"owner-operated lab"}`))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		return w
+	}
+	for _, tc := range []struct {
+		token, code string
+		status      int
+	}{{"fresh", "", 200}, {"no-acr", "recovery_acr_missing", 403}, {"stale", "recovery_auth_time_stale", 403}, {"viewer", "forbidden", 403}} {
+		response := request(tc.token)
+		if response.Code != tc.status || tc.code != "" && !strings.Contains(response.Body.String(), tc.code) {
+			t.Fatalf("token=%s status=%d body=%s want status=%d code=%s", tc.token, response.Code, response.Body.String(), tc.status, tc.code)
+		}
+	}
+	if repo.next != store.RecoveryApprovalSingleOwner {
+		t.Fatalf("fresh authorized administrator did not reach audited policy store: mode=%s", repo.next)
+	}
+}
+
 func TestRecoveryGovernanceDefaultsToTwoPersonUnlessExplicitlyUnlocked(t *testing.T) {
 	org := "80bd80f9-f097-4474-86f4-b80986fd5423"
 	tests := []struct {
@@ -50,12 +120,14 @@ func TestRecoveryStepUpRequiresConfiguredRecentACR(t *testing.T) {
 		acr  string
 		at   time.Time
 		want int
+		code string
 	}{
 		{name: "matching recent ACR", acr: "urn:kordex:recovery:mfa", at: now.Add(-time.Minute), want: 200},
-		{name: "missing ACR", at: now.Add(-time.Minute), want: 403},
-		{name: "wrong ACR", acr: "urn:basic", at: now.Add(-time.Minute), want: 403},
-		{name: "stale authentication", acr: "urn:kordex:recovery:mfa", at: now.Add(-6 * time.Minute), want: 403},
-		{name: "future authentication", acr: "urn:kordex:recovery:mfa", at: now.Add(time.Minute), want: 403},
+		{name: "missing ACR", at: now.Add(-time.Minute), want: 403, code: "recovery_acr_missing"},
+		{name: "wrong ACR", acr: "urn:basic", at: now.Add(-time.Minute), want: 403, code: "recovery_acr_mismatch"},
+		{name: "missing authentication time", acr: "urn:kordex:recovery:mfa", want: 403, code: "recovery_auth_time_missing"},
+		{name: "stale authentication", acr: "urn:kordex:recovery:mfa", at: now.Add(-6 * time.Minute), want: 403, code: "recovery_auth_time_stale"},
+		{name: "future authentication", acr: "urn:kordex:recovery:mfa", at: now.Add(time.Minute), want: 403, code: "recovery_auth_time_in_future"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -65,6 +137,9 @@ func TestRecoveryStepUpRequiresConfiguredRecentACR(t *testing.T) {
 			w := httptest.NewRecorder()
 			if got := s.requireRecoveryStepUp(w, r); (got && test.want != 200) || (!got && test.want != 403) {
 				t.Fatalf("step-up accepted=%v, status=%d; want status=%d", got, w.Code, test.want)
+			}
+			if test.code != "" && !strings.Contains(w.Body.String(), test.code) {
+				t.Fatalf("step-up denial code=%s; want %s", w.Body.String(), test.code)
 			}
 		})
 	}

@@ -21,6 +21,11 @@ var ErrLastAdministrator = errors.New("organization must retain an administrator
 var ErrUpgradeAdmission = errors.New("upgrade admission evidence unavailable")
 var ErrApprovalExpired = errors.New("campaign approval expired")
 var ErrRateLimited = errors.New("request rate limited")
+var ErrRecoveryEvidenceUnavailable = errors.New("fresh registration recovery evidence unavailable")
+var ErrRecoveryEvidenceStale = errors.New("registration recovery evidence is stale")
+var ErrRecoveryEvidenceInvalid = errors.New("registration recovery evidence is invalid")
+var ErrRecoveryModeMismatch = errors.New("registration recovery mode does not match evidence")
+var ErrRecoverySafetyBlocked = errors.New("registration recovery safety preconditions are not met")
 
 type Organization struct {
 	ID        string    `json:"id"`

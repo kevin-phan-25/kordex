@@ -55,22 +55,35 @@ export function sessionCookieOptions(appUrl: string, nodeEnv: string | undefined
   return { httpOnly: true, secure, sameSite: 'lax' as const, path: '/', maxAge }
 }
 
-export type AuthCookieKind='session'|'state'|'pkce'|'nonce'
+export type AuthCookieKind='session'|'state'|'pkce'|'nonce'|'returnTo'
 type AuthCookieStore={set:(name:string,value:string,options:ReturnType<typeof sessionCookieOptions>&{expires:Date})=>unknown}
 
 export function expireAuthCookies(store:AuthCookieStore,appUrl:string,nodeEnv:string|undefined,nameFor:(kind:AuthCookieKind)=>string){
   const options={...sessionCookieOptions(appUrl,nodeEnv,0),expires:new Date(0)}
-  for(const kind of ['session','state','pkce','nonce'] as const)store.set(nameFor(kind),'',options)
+  for(const kind of ['session','state','pkce','nonce','returnTo'] as const)store.set(nameFor(kind),'',options)
 }
 
 export function pkceAuthorizationParameters(codeChallenge: string): { code_challenge: string; code_challenge_method: 'S256' } {
   return { code_challenge: codeChallenge, code_challenge_method: 'S256' }
 }
 
-export function recoveryStepUpAuthorizationParameters(acrValue?: string): { prompt: 'login'; max_age: '0'; acr_values: string } {
+export function recoveryStepUpAuthorizationParameters(acrValue?: string): { prompt: 'login'; max_age: '0'; acr_values: string; claims:string } {
   const acr=acrValue?.trim()??''
   if(!acr||acr.length>256||/[\x00-\x20\x7f]/.test(acr))throw new Error('Recovery strong-authentication ACR is not configured.')
-  return {prompt:'login',max_age:'0',acr_values:acr}
+  return {prompt:'login',max_age:'0',acr_values:acr,claims:JSON.stringify({id_token:{acr:{essential:true,values:[acr]}}})}
+}
+
+export function safeRecoveryReturnTo(value?:string|null):string|null{
+  if(!value)return null
+  try{
+    const target=new URL(value,'https://kordex.invalid')
+    if(target.origin!=='https://kordex.invalid'||target.pathname!=='/recovery/identity'||target.hash||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(target.searchParams.get('clusterId')??''))return null
+    const recoveryID=target.searchParams.get('recoveryId')
+    if(recoveryID!==null&&!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(recoveryID))return null
+    for(const key of target.searchParams.keys())if(key!=='clusterId'&&key!=='recoveryId')return null
+    return target.pathname+target.search
+  }catch{return null}
 }
 
 export function resolveApiTokenContract(modeValue?: string, scopeValue?: string): ApiTokenContract {

@@ -33,9 +33,24 @@ func isRecoveryAuthorizationRoute(pattern string) bool {
 func (s *Server) requireRecoveryStepUp(w http.ResponseWriter, r *http.Request) bool {
 	p := principal(r)
 	now := time.Now()
-	if s.recoveryRequiredACR == "" || p.ACR != s.recoveryRequiredACR || p.AuthTime.IsZero() || p.AuthTime.After(now.Add(30*time.Second)) || now.Sub(p.AuthTime) > 5*time.Minute {
-		s.authorizationDenied(r, "recovery_step_up_required")
-		problem(w, http.StatusForbidden, "recent_strong_authentication_required")
+	code := ""
+	switch {
+	case s.recoveryRequiredACR == "":
+		code = "recovery_step_up_not_configured"
+	case p.ACR == "":
+		code = "recovery_acr_missing"
+	case p.ACR != s.recoveryRequiredACR:
+		code = "recovery_acr_mismatch"
+	case p.AuthTime.IsZero():
+		code = "recovery_auth_time_missing"
+	case p.AuthTime.After(now.Add(30 * time.Second)):
+		code = "recovery_auth_time_in_future"
+	case now.Sub(p.AuthTime) > 5*time.Minute:
+		code = "recovery_auth_time_stale"
+	}
+	if code != "" {
+		s.authorizationDenied(r, code)
+		problem(w, http.StatusForbidden, code)
 		return false
 	}
 	return true
