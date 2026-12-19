@@ -199,10 +199,16 @@ def check_host_executor_profile(
         "artifacts": (root / "var/cache/kordex/artifacts", 0o755, "dir"),
     }
     parent_paths = (
+        root / "usr",
+        root / "usr/local",
         root / "usr/local/libexec",
+        root / "etc",
         root / "etc/kordex",
         root / "etc/sudoers.d",
+        root / "var",
+        root / "var/lib",
         root / "var/lib/kordex",
+        root / "var/cache",
         root / "var/cache/kordex",
     )
     unsafe_parent = False

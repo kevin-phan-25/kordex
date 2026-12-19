@@ -138,6 +138,17 @@ class TestKordexDoctor(unittest.TestCase):
         self.assertIn("host.executor.parent-path", {finding.check_id for finding in findings})
         self.assertIn("ERROR", {finding.status for finding in findings})
 
+    def test_host_executor_doctor_rejects_symlink_ancestor_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root, _ = self._host_profile_tree(Path(td))
+            usr = root / "usr"
+            saved = root / "usr.saved"
+            usr.rename(saved)
+            usr.symlink_to(saved, target_is_directory=True)
+            findings = doctor.check_host_executor_profile(root, expected_uid=os.geteuid())
+        self.assertIn("host.executor.parent-path", {finding.check_id for finding in findings})
+        self.assertIn("ERROR", {finding.status for finding in findings})
+
     def test_host_executor_doctor_reports_absent_profile_as_incomplete(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             findings = doctor.check_host_executor_profile(Path(td), expected_uid=os.geteuid())

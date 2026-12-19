@@ -59,7 +59,7 @@ install_profile() {
     validate_config "$source_config" || fail 'refusing invalid host executor configuration'
     [ -f "$script_dir/sudoers/kordex-host-executor" ] && [ ! -L "$script_dir/sudoers/kordex-host-executor" ] || fail 'packaged sudoers rule is missing or unsafe'
     command -v visudo >/dev/null 2>&1 || fail 'visudo is required to validate the sudo rule'
-    for directory in /usr/local/libexec /etc/kordex /var/cache/kordex "$artifacts" /var/lib/kordex "$state" "$markers"; do
+    for directory in /usr /usr/local /usr/local/libexec /etc /etc/kordex /etc/sudoers.d /var /var/lib /var/lib/kordex "$state" "$markers" /var/cache /var/cache/kordex "$artifacts"; do
         [ ! -L "$directory" ] || fail 'an installation directory is a symlink'
     done
     [ ! -L /etc/kordex ] && [ ! -L /usr/local/libexec ] || fail 'configuration or helper directory is a symlink'
