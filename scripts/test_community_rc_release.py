@@ -488,6 +488,10 @@ class CommunityReleaseContractTests(unittest.TestCase):
                 quickstart["sha256"],
             )
             self.assertTrue((output / "START-HERE.md").is_file())
+            start_here = (output / "START-HERE.md").read_text(encoding="utf-8")
+            self.assertIn("sha256sum -c SHA256SUMS", start_here)
+            self.assertIn("does not identify who produced the archive", " ".join(start_here.split()))
+            self.assertTrue((output / "docs/community-release-supply-chain.md").is_file())
             for relative in ("tools/kordex", "tools/kordex-quickstart", "tools/kordex_quickstart.py"):
                 self.assertTrue((output / relative).is_file(), relative)
             self.assertTrue((output / "tools/kordex").stat().st_mode & 0o111)

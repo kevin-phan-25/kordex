@@ -9,8 +9,25 @@ Get from a verified KORDEX bundle to your first live cluster inventory in one li
 ## Prerequisites
 - `kubectl` configured for a disposable evaluation Kubernetes cluster (e.g., Kind or K3s)
 - Python 3.12+, Helm (`v3.19+`), and OpenSSL
-- Verified KORDEX Community release bundle (`SHA256SUMS` and release signature verified)
+- KORDEX Community release bundle and its published verification evidence
 - Outbound access to the bundle's digest-pinned public OCI images for this online Quickstart profile
+
+---
+
+## 0. Verify the Release Bundle
+
+From the extracted release directory, verify the packaged files and each image
+against the exact digest in `release-manifest.json`:
+
+```bash
+sha256sum -c SHA256SUMS
+```
+
+The checksum file detects changed or incomplete package contents; it does not
+identify who produced the archive. Verify the image signatures and provenance
+using [Community release supply-chain verification](docs/community-release-supply-chain.md)
+before installing. Stop if a checksum, signature, provenance identity, or image
+digest does not match.
 
 ---
 
