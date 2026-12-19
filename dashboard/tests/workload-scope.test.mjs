@@ -157,3 +157,25 @@ test('overview fleet coverage separates dashboard refresh time from agent report
   assert.match(cov.fleetHealthDescription, /No current agent evidence/)
   assert.match(cov.workloadSectionTitle, /Historical workload issue records/)
 })
+
+test('paginated stale-only page does not override fresh aggregate summary for the whole scope', () => {
+  const res = summarizeWorkloadScope({
+    summary: {
+      observedPods: 100,
+      healthyPods: 50,
+      unhealthyPods: 10,
+      pendingPods: 0,
+      unknownPods: 40,
+      staleClusters: 1,
+      incompleteClusters: 0,
+    },
+    rows: [{ connected: false, fresh: false, complete: true, state: 'Observed' }],
+    issueState: 'Active',
+    total: 100,
+  })
+  assert.equal(res.allObservationsStaleOrDisconnected, false)
+  assert.equal(res.isHistoricalScope, false)
+  assert.equal(res.sectionTitle, 'Needs attention')
+  assert.equal(res.matchingBadgeLabel, '100 matching pods')
+  assert.equal(res.observedMetricSubtitle, 'Includes stale or disconnected cluster observations')
+})

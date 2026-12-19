@@ -120,7 +120,10 @@ export function summarizeWorkloadScope(input: {
     (summary.staleClusters > 0 || summary.incompleteClusters > 0),
   )
   const rowsAllStaleOrDisconnected = rows.length > 0 && rows.every(pod => !isFreshActivePodObservation(pod))
-  const allObservationsStaleOrDisconnected = summaryAllUnknown || rowsAllStaleOrDisconnected
+  const pageIsComplete = rows.length >= total
+  const allObservationsStaleOrDisconnected = summary
+    ? summaryAllUnknown
+    : (pageIsComplete && rowsAllStaleOrDisconnected)
   const isHistoricalScope = issueState === 'Historical' || allObservationsStaleOrDisconnected
   const hasStaleOrIncomplete = Boolean((summary?.staleClusters ?? 0) > 0 || (summary?.incompleteClusters ?? 0) > 0)
 
