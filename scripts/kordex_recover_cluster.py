@@ -24,6 +24,7 @@ import stat
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Tuple
@@ -75,8 +76,23 @@ def _http_json(
     request_id: str = "",
     timeout: int = 30,
 ) -> Tuple[int, Dict[str, Any]]:
-    if not url.startswith("https://"):
-        raise ValueError("Refusing non-HTTPS management API URL (TLS verification required)")
+    try:
+        parsed_url = urllib.parse.urlsplit(url)
+        # These API calls never need URL parameters. Reject userinfo and query
+        # values so credentials cannot enter proxy logs or exception messages.
+        valid_url = (
+            parsed_url.scheme.lower() == "https"
+            and bool(parsed_url.hostname)
+            and parsed_url.username is None
+            and parsed_url.password is None
+            and not parsed_url.query
+            and not parsed_url.fragment
+        )
+        parsed_url.port  # Validate malformed and out-of-range ports.
+    except ValueError:
+        valid_url = False
+    if not valid_url:
+        raise ValueError("Management API URL must be HTTPS and contain no credentials, query, or fragment")
     if not ca_cert.is_file():
         raise FileNotFoundError(f"CA certificate file not found: {ca_cert}")
     ctx = ssl.create_default_context(cafile=str(ca_cert))
@@ -96,7 +112,14 @@ def _http_json(
             raw = resp.read().decode("utf-8") or "{}"
             return resp.status, json.loads(raw)
     except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"HTTP {exc.code} from {method} {url}") from None
+        # Management responses can echo request data. Keep the CLI error useful
+        # while excluding response bodies, URL paths, query values and tokens.
+        host = parsed_url.hostname or "management API"
+        if ":" in host:
+            host = f"[{host}]"
+        if parsed_url.port is not None:
+            host = f"{host}:{parsed_url.port}"
+        raise RuntimeError(f"HTTP {exc.code} from {method} to {host}") from None
 
 
 def build_rotation_url(api_url: str, org_id: str, cluster_id: str, rotation_id: str = "") -> str:

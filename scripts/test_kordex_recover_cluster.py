@@ -4,12 +4,15 @@
 from __future__ import annotations
 
 import json
+import io
 import os
 import stat
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import scripts.kordex_recover_cluster as rec
 
@@ -42,6 +45,38 @@ class TestKordexRecoverCluster(unittest.TestCase):
             ca.write_text("CERT", encoding="utf-8")
             with self.assertRaises(ValueError):
                 rec._http_json(method="POST", url="http://hub.local/v1", ca_cert=ca, token="t")
+
+    def test_http_error_does_not_expose_response_body_or_endpoint_path(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ca = Path(td) / "ca.crt"
+            ca.write_text("CERT", encoding="utf-8")
+            url = "https://hub.local:32444/v1/organizations/org/clusters/cluster/recoveries"
+            response = urllib.error.HTTPError(
+                url, 403, "Forbidden", {}, io.BytesIO(b"CANARY_BEARER_TOKEN and private details")
+            )
+            with mock.patch.object(rec.ssl, "create_default_context", return_value=object()), mock.patch.object(
+                rec.urllib.request, "urlopen", side_effect=response
+            ):
+                with self.assertRaisesRegex(RuntimeError, "HTTP 403 from POST to hub.local:32444") as ctx:
+                    rec._http_json(method="POST", url=url, ca_cert=ca, token="request-token")
+            self.assertNotIn("CANARY", str(ctx.exception))
+            self.assertNotIn("request-token", str(ctx.exception))
+            self.assertNotIn("/v1/organizations", str(ctx.exception))
+
+    def test_management_api_url_rejects_embedded_credentials_and_parameters(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ca = Path(td) / "ca.crt"
+            ca.write_text("CERT", encoding="utf-8")
+            unsafe_urls = (
+                "https://user:CANARY_PASSWORD@hub.local/v1/recoveries",
+                "https://hub.local/v1/recoveries?access_token=CANARY_TOKEN",
+                "https://hub.local/v1/recoveries#CANARY_FRAGMENT",
+            )
+            for url in unsafe_urls:
+                with self.subTest(url=url), mock.patch.object(rec.urllib.request, "urlopen") as open_request:
+                    with self.assertRaisesRegex(ValueError, "no credentials, query, or fragment"):
+                        rec._http_json(method="POST", url=url, ca_cert=ca, token="request-token")
+                    open_request.assert_not_called()
 
     def test_urls_match_exact_api_contract(self) -> None:
         org = "97d99a54-8565-4283-802f-038995e826f2"
