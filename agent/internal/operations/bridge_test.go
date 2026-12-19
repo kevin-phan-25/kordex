@@ -506,6 +506,10 @@ func TestAppliedRegistrationRecoveryCompletesAfterSameHolderLeaseRenewal(t *test
 	const recoveryID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 	const clusterUID = "cluster-uid"
 	now := time.Now().UTC()
+	recoveryIdentityPublic, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, agentPrivate, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -517,7 +521,7 @@ func TestAppliedRegistrationRecoveryCompletesAfterSameHolderLeaseRenewal(t *test
 	evidence := protocol.RegistrationRecoveryEvidence{
 		OldClusterID: oldRegistration, NewClusterID: newRegistration, ManagedClusterID: managedCluster,
 		ClusterUID: clusterUID, LeaseResourceVersion: "19", FencingGeneration: 0,
-		NewIdentityKeyID: protocol.KeyID(agentPrivate.Public().(ed25519.PublicKey)), OperationDigest: strings.Repeat("a", 64),
+		NewIdentityKeyID: protocol.KeyID(recoveryIdentityPublic), OperationDigest: strings.Repeat("a", 64),
 	}
 	receipt, err := protocol.SignRegistrationRecoveryTransfer(protocol.RegistrationRecoveryTransferReceipt{
 		RecoveryID: recoveryID, OrganizationID: "55555555-5555-4555-8555-555555555555", ManagedClusterID: managedCluster,
@@ -553,8 +557,20 @@ func TestAppliedRegistrationRecoveryCompletesAfterSameHolderLeaseRenewal(t *test
 			http.NotFound(w, r)
 			return
 		}
-		if err := json.NewDecoder(r.Body).Decode(&completion); err != nil {
-			t.Error(err)
+		body, err := io.ReadAll(r.Body)
+		if err != nil || json.Unmarshal(body, &completion) != nil {
+			t.Errorf("read completion body: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		requestPublic, err := protocol.DecodeKey(r.Header.Get(protocol.AgentPublicKeyHeader))
+		if err != nil || protocol.KeyID(requestPublic) != protocol.KeyID(agentPrivate.Public().(ed25519.PublicKey)) || !protocol.Verify(r, requestPublic, body, time.Now()) {
+			t.Errorf("completion was not authenticated using the currently active rotated identity")
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if completion.NewIdentityKeyID != evidence.NewIdentityKeyID {
+			t.Errorf("completion lost the original recovery-authorized identity key: got %s want %s", completion.NewIdentityKeyID, evidence.NewIdentityKeyID)
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -588,6 +604,9 @@ func TestAppliedRegistrationRecoveryCompletesAfterSameHolderLeaseRenewal(t *test
 	}
 	if completion.LeaseResourceVersion != receipt.Receipt.LeaseResourceVersion || completion.LeaseResourceVersion == "36" {
 		t.Fatalf("idempotent completion did not retain the signed CAS resourceVersion: completion=%q receipt=%q currentLease=36", completion.LeaseResourceVersion, receipt.Receipt.LeaseResourceVersion)
+	}
+	if completion.NewIdentityKeyID == protocol.KeyID(agentPrivate.Public().(ed25519.PublicKey)) {
+		t.Fatal("completion substituted the rotated Agent key for the recovery-authorized key")
 	}
 }
 

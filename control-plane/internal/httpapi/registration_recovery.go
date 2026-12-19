@@ -187,11 +187,14 @@ func (s *Server) registrationRecoveryAgent(w http.ResponseWriter, r *http.Reques
 			problem(w, http.StatusBadRequest, "invalid_registration_recovery_completion")
 			return true
 		}
-		if completion.NewClusterID != registrationID || completion.NewIdentityKeyID != keyID {
+		if completion.NewClusterID != registrationID {
 			problem(w, http.StatusUnauthorized, "invalid_replacement_registration_proof")
 			return true
 		}
-		if err := recoveryRepo.CompleteRegistrationRecovery(r.Context(), completion); err != nil {
+		// The request signature proves possession of keyID. The repository
+		// binds that key to the active identity for already-applied retries;
+		// first completion still requires the recovery-authorized candidate key.
+		if err := recoveryRepo.CompleteRegistrationRecovery(r.Context(), completion, keyID); err != nil {
 			s.failure(w, r, err)
 			return true
 		}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"os"
 	"testing"
@@ -206,11 +207,11 @@ func TestSingleOwnerCompromisedKeyRotationAndRegistrationRecovery(t *testing.T) 
 		t.Fatal(err)
 	}
 	db.RequireTwoPersonRecovery = true
-	if err = db.CompleteRegistrationRecovery(ctx, completion); !errors.Is(err, store.ErrUnauthorized) {
+	if err = db.CompleteRegistrationRecovery(ctx, completion, evidence.NewIdentityKeyID); !errors.Is(err, store.ErrUnauthorized) {
 		t.Fatalf("single-owner completion bypassed the deployment two-person lock: %v", err)
 	}
 	db.RequireTwoPersonRecovery = false
-	if err = db.CompleteRegistrationRecovery(ctx, completion); err != nil {
+	if err = db.CompleteRegistrationRecovery(ctx, completion, evidence.NewIdentityKeyID); err != nil {
 		t.Fatalf("policy-authorized single-owner completion failed: %v", err)
 	}
 	staleAgentPublic, staleAgentPrivate, err := ed25519.GenerateKey(rand.Reader)
@@ -222,24 +223,37 @@ func TestSingleOwnerCompromisedKeyRotationAndRegistrationRecovery(t *testing.T) 
 		OldClusterID: replacementRegistration, NewClusterID: staleRegistration, ManagedClusterID: cluster.ID,
 		ClusterUID: evidence.ClusterUID, LeaseResourceVersion: completion.LeaseResourceVersion,
 		FencingGeneration: completion.FencingGeneration, OperationDigest: operationDigest,
-		ObservedAt: time.Now().UTC(), Operations: []protocol.RegistrationRecoveryOperation{},
+		ObservedAt: time.Now().UTC().Add(-10 * time.Minute), Operations: []protocol.RegistrationRecoveryOperation{},
 	}, staleAgentPrivate)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = db.RecordRegistrationRecoveryEvidence(ctx, staleEvidence); err != nil {
-		t.Fatalf("record evidence for stale-request policy test: %v", err)
-	}
-	staleRequest, err := db.InitiateRegistrationRecovery(ctx, org.ID, cluster.ID, "oidc:owner", protocol.RecoveryModeIndependent, store.NewID())
+	// Seed an already-expired pending request as an immutable test fixture.
+	// Updating a signed evidence row after insertion is deliberately forbidden.
+	staleEvidenceJSON, err := json.Marshal(staleEvidence)
 	if err != nil {
-		t.Fatalf("create pending recovery for stale-evidence policy test: %v", err)
-	}
-	var staleEvidenceID string
-	if err = db.Pool.QueryRow(ctx, `SELECT evidence_id::text FROM registration_recoveries WHERE id=$1`, staleRequest.ID).Scan(&staleEvidenceID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = db.Pool.Exec(ctx, `UPDATE registration_recovery_evidence SET observed_at=now()-interval '10 minutes' WHERE id=$1`, staleEvidenceID); err != nil {
-		t.Fatalf("age isolated stale test evidence: %v", err)
+	staleEvidenceID, staleRequestID := store.NewID(), store.NewID()
+	_, err = db.Pool.Exec(ctx, `INSERT INTO registration_recovery_evidence (
+id, organization_id, cluster_id, old_registration_id, new_registration_id, managed_cluster_id,
+cluster_uid, lease_resource_version, fencing_generation, node_maintenance_count,
+active_operation_count, pending_acknowledgement_count, active_reservation_count,
+operation_digest, evidence, observed_at, new_identity_key_id, new_identity_public_key,
+new_identity_signature)
+VALUES ($1,$2,$3,$4,$5,$3,$6,$7,$8,0,0,0,0,$9,$10::jsonb,$11,$12,$13,$14)`,
+		staleEvidenceID, org.ID, cluster.ID, staleEvidence.OldClusterID, staleEvidence.NewClusterID,
+		staleEvidence.ClusterUID, staleEvidence.LeaseResourceVersion, staleEvidence.FencingGeneration,
+		staleEvidence.OperationDigest, staleEvidenceJSON, staleEvidence.ObservedAt,
+		staleEvidence.NewIdentityKeyID, []byte(staleAgentPublic), staleEvidence.NewIdentitySignature)
+	if err != nil {
+		t.Fatalf("seed immutable stale evidence fixture: %v", err)
+	}
+	_, err = db.Pool.Exec(ctx, `INSERT INTO registration_recoveries
+(id, organization_id, cluster_id, evidence_id, mode, initiated_by, state)
+VALUES ($1,$2,$3,$4,'independent-evidence','oidc:owner','PendingApproval')`, staleRequestID, org.ID, cluster.ID, staleEvidenceID)
+	if err != nil {
+		t.Fatalf("seed stale pending recovery fixture: %v", err)
 	}
 	if _, err = db.SetRecoveryApprovalMode(ctx, org.ID, "owner", "oidc:owner", store.NewID(), store.RecoveryApprovalSingleOwner, store.RecoveryApprovalTwoPerson, "verify stale evidence does not block recovery-policy transition"); err != nil {
 		t.Fatalf("stale pending evidence blocked the policy transition: %v", err)

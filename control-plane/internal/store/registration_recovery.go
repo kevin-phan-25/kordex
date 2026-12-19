@@ -641,8 +641,11 @@ WHERE c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL 
 	return result, nil
 }
 
-func (s *Store) CompleteRegistrationRecovery(ctx context.Context, completion protocol.RegistrationRecoveryCompletion) error {
+func (s *Store) CompleteRegistrationRecovery(ctx context.Context, completion protocol.RegistrationRecoveryCompletion, authenticatedKeyID string) error {
 	if !completion.Validate() {
+		return ErrUnauthorized
+	}
+	if authenticatedKeyID == "" {
 		return ErrUnauthorized
 	}
 	tx, err := s.Pool.Begin(ctx)
@@ -725,10 +728,18 @@ WHERE id=$1 AND cluster_id=$2 AND organization_id=$3 FOR UPDATE`, completion.Rec
 	}
 	if state == "Applied" && generation == completion.FencingGeneration {
 		var activeRegistration, activeKey string
-		if err = tx.QueryRow(ctx, `SELECT registration_id::text,key_id FROM agent_identities WHERE cluster_id=$1`, completion.ManagedClusterID).Scan(&activeRegistration, &activeKey); err != nil {
+		if err = tx.QueryRow(ctx, `SELECT registration_id::text,key_id FROM agent_identities
+WHERE cluster_id=$1 AND revoked_at IS NULL AND expires_at>now()`, completion.ManagedClusterID).Scan(&activeRegistration, &activeKey); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrUnauthorized
+			}
 			return err
 		}
-		if activeRegistration != completion.NewClusterID || activeKey != completion.NewIdentityKeyID {
+		// Recovery evidence names the original replacement key, which may
+		// legitimately have rotated after completion. An idempotent retry is
+		// accepted only when signed by the currently active key for the same
+		// registration and when the exact original Operator receipt is recorded.
+		if activeRegistration != completion.NewClusterID || activeKey != authenticatedKeyID {
 			return ErrConflict
 		}
 		// An idempotent retry may only verify the receipt recorded by the
@@ -740,6 +751,9 @@ WHERE id=$1 AND cluster_id=$2 AND organization_id=$3 FOR UPDATE`, completion.Rec
 	}
 	if state != "Authorized" || generation != authorization.ExpectedFencingGeneration || oldRegistrationID != authorization.OldClusterID {
 		return ErrConflict
+	}
+	if authenticatedKeyID != completion.NewIdentityKeyID {
+		return ErrUnauthorized
 	}
 	if len(operatorPublic) != ed25519.PublicKeySize || protocol.VerifyRegistrationRecoveryTransfer(completion.TransferReceipt, ed25519.PublicKey(operatorPublic)) != nil {
 		return ErrUnauthorized

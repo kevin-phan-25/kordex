@@ -70,7 +70,7 @@ type MembershipListRepository interface {
 type RegistrationRecoveryAgentRepository interface {
 	RecordRegistrationRecoveryEvidence(context.Context, protocol.RegistrationRecoveryEvidence) error
 	RegistrationRecoveryAuthorization(context.Context, string, string) (store.RegistrationRecoveryBundle, error)
-	CompleteRegistrationRecovery(context.Context, protocol.RegistrationRecoveryCompletion) error
+	CompleteRegistrationRecovery(context.Context, protocol.RegistrationRecoveryCompletion, string) error
 }
 
 type RegistrationRecoveryRepository interface {

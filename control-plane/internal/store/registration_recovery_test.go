@@ -385,7 +385,7 @@ VALUES($1,$2,$3,$4,'Revoked',now(),'recovery approval race fixture')`, raceEvide
 		t.Fatalf("lost approval response was not idempotent: authorization=%+v record=%+v err=%v", retriedApproval, retriedRecord, retryErr)
 	}
 	completion := protocol.RegistrationRecoveryCompletion{RecoveryID: recoveryID, NewClusterID: replacementID, ManagedClusterID: cluster.ID, NewIdentityKeyID: evidence.NewIdentityKeyID, ClusterUID: "cluster-uid", LeaseResourceVersion: "resource-version-2", FencingGeneration: 1}
-	if err = db.CompleteRegistrationRecovery(ctx, completion); !errors.Is(err, store.ErrUnauthorized) {
+	if err = db.CompleteRegistrationRecovery(ctx, completion, evidence.NewIdentityKeyID); !errors.Is(err, store.ErrUnauthorized) {
 		t.Fatalf("completion without local operator transfer receipt was accepted: %v", err)
 	}
 	transfer := protocol.RegistrationRecoveryTransferReceipt{RecoveryID: recoveryID, OrganizationID: org.ID, ManagedClusterID: cluster.ID,
@@ -398,12 +398,15 @@ VALUES($1,$2,$3,$4,'Revoked',now(),'recovery approval race fixture')`, raceEvide
 		t.Fatal(err)
 	}
 	completion.TransferReceipt = forged
-	if err = db.CompleteRegistrationRecovery(ctx, completion); !errors.Is(err, store.ErrUnauthorized) {
+	if err = db.CompleteRegistrationRecovery(ctx, completion, evidence.NewIdentityKeyID); !errors.Is(err, store.ErrUnauthorized) {
 		t.Fatalf("replacement agent self-attested Lease transfer: %v", err)
 	}
 	completion.TransferReceipt, err = protocol.SignRegistrationRecoveryTransfer(transfer, recoveryOperatorPrivate)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if err = db.CompleteRegistrationRecovery(ctx, completion, store.NewID()); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("unapplied recovery accepted a different authenticated identity key: %v", err)
 	}
 	completeResults := make(chan error, 8)
 	completionStart := make(chan struct{})
@@ -412,7 +415,7 @@ VALUES($1,$2,$3,$4,'Revoked',now(),'recovery approval race fixture')`, raceEvide
 		go func() {
 			defer wg.Done()
 			<-completionStart
-			completeResults <- db.CompleteRegistrationRecovery(ctx, completion)
+			completeResults <- db.CompleteRegistrationRecovery(ctx, completion, evidence.NewIdentityKeyID)
 		}()
 	}
 	cancelRace := make(chan error, 1)
@@ -511,8 +514,23 @@ VALUES ($1,$2,$3,$4,1,$5,$6::jsonb)`, unappliedRecoveryID, org.ID, cluster.ID, p
 	if err != nil || verifiedHistoricalKey.Generation != 1 || verifiedHistoricalKey.State != "Revoked" {
 		t.Fatalf("receipt from actual completed recovery did not verify after key rotation: key=%+v err=%v", verifiedHistoricalKey, err)
 	}
-	if err = db.CompleteRegistrationRecovery(ctx, completion); err != nil {
-		t.Fatalf("idempotent completed recovery retry after key rotation failed: %v", err)
+	// Agent key rotation is independent of the already-applied Operator
+	// recovery. An authenticated retry with the active rotated identity must
+	// remain idempotent while retaining the original signed transfer receipt.
+	rotatedAgentPublic, rotatedAgentPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentRotation := protocol.Rotation{PublicKey: protocol.EncodeKey(rotatedAgentPublic)}
+	agentRotation.Proof = protocol.Proof(rotatedAgentPrivate, protocol.RotationMessage(replacementID, evidence.NewIdentityKeyID, agentRotation.PublicKey))
+	if _, err = db.RotateAgent(ctx, cluster.ID, replacementID, evidence.NewIdentityKeyID, store.NewID(), agentRotation, store.NewID()); err != nil {
+		t.Fatalf("rotate Agent identity after applied recovery: %v", err)
+	}
+	if err = db.CompleteRegistrationRecovery(ctx, completion, protocol.KeyID(rotatedAgentPublic)); err != nil {
+		t.Fatalf("idempotent completed recovery retry using active rotated Agent key failed: %v", err)
+	}
+	if err = db.CompleteRegistrationRecovery(ctx, completion, evidence.NewIdentityKeyID); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("revoked pre-rotation Agent key remained authorized for completion retry: %v", err)
 	}
 	var trustedReceiptCount int
 	if err = db.Pool.QueryRow(ctx, `SELECT count(*) FROM cluster_recovery_receipt_records WHERE recovery_id=$1`, recoveryID).Scan(&trustedReceiptCount); err != nil || trustedReceiptCount != 1 {

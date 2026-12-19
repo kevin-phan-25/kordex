@@ -128,6 +128,7 @@ type recoveryAgentHTTPRepository struct {
 	registrationID     string
 	keyID              string
 	completion         protocol.RegistrationRecoveryCompletion
+	completionKeyID    string
 }
 
 func (r *recoveryAgentHTTPRepository) AgentIdentity(context.Context, string) (store.AgentKey, error) {
@@ -144,8 +145,8 @@ func (r *recoveryAgentHTTPRepository) RegistrationRecoveryAuthorization(_ contex
 	return store.RegistrationRecoveryBundle{}, nil
 }
 
-func (r *recoveryAgentHTTPRepository) CompleteRegistrationRecovery(_ context.Context, completion protocol.RegistrationRecoveryCompletion) error {
-	r.completion = completion
+func (r *recoveryAgentHTTPRepository) CompleteRegistrationRecovery(_ context.Context, completion protocol.RegistrationRecoveryCompletion, authenticatedKeyID string) error {
+	r.completion, r.completionKeyID = completion, authenticatedKeyID
 	return nil
 }
 
@@ -173,7 +174,7 @@ func TestPendingRegistrationCanUseOnlyAuthenticatedRecoveryRoutes(t *testing.T) 
 	}
 	repository := &recoveryAgentHTTPRepository{}
 	handler := NewWithOptions(repository, "unit-test-bootstrap-token-with-sufficient-length", "Kordex", slog.Default(), Options{})
-	request := func(method, path string, payload any) *httptest.ResponseRecorder {
+	requestWithKey := func(method, path string, payload any, signingKey ed25519.PrivateKey) *httptest.ResponseRecorder {
 		t.Helper()
 		var body []byte
 		if payload != nil {
@@ -186,10 +187,13 @@ func TestPendingRegistrationCanUseOnlyAuthenticatedRecoveryRoutes(t *testing.T) 
 		if payload != nil {
 			r.Header.Set("Content-Type", "application/json")
 		}
-		protocol.Sign(r, newRegistration, private, body, time.Now())
+		protocol.Sign(r, newRegistration, signingKey, body, time.Now())
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)
 		return w
+	}
+	request := func(method, path string, payload any) *httptest.ResponseRecorder {
+		return requestWithKey(method, path, payload, private)
 	}
 	if response := request("POST", "/v1/agent/registration-recovery/evidence", evidence); response.Code != 202 {
 		t.Fatalf("pending identity could not submit signed recovery evidence: status=%d body=%s", response.Code, response.Body.String())
@@ -225,8 +229,18 @@ func TestPendingRegistrationCanUseOnlyAuthenticatedRecoveryRoutes(t *testing.T) 
 	if response := request("POST", "/v1/agent/registration-recovery/complete", completion); response.Code != 200 {
 		t.Fatalf("pending identity could not report authenticated transfer completion: status=%d body=%s", response.Code, response.Body.String())
 	}
-	if repository.completion != completion {
-		t.Fatal("completion handler changed the authenticated replacement identity")
+	if repository.completion != completion || repository.completionKeyID != completion.NewIdentityKeyID {
+		t.Fatal("completion handler changed the recovery identity or lost the authenticated request key")
+	}
+	rotatedPublic, rotatedPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response := requestWithKey("POST", "/v1/agent/registration-recovery/complete", completion, rotatedPrivate); response.Code != 200 {
+		t.Fatalf("idempotent completion retry with a rotated active identity was rejected by the route: status=%d body=%s", response.Code, response.Body.String())
+	}
+	if repository.completion != completion || repository.completionKeyID != protocol.KeyID(rotatedPublic) {
+		t.Fatal("completion retry did not preserve the original receipt while forwarding the currently authenticated key")
 	}
 	if response := request("GET", "/v1/agent/identity", nil); response.Code != 401 {
 		t.Fatalf("pending identity received ordinary agent authority: status=%d body=%s", response.Code, response.Body.String())

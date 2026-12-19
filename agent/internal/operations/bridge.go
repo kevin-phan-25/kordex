@@ -265,7 +265,7 @@ func (b *Bridge) completeRegistrationRecovery(ctx context.Context, key ed25519.P
 	}
 	var evidence protocol.RegistrationRecoveryEvidence
 	if err = json.Unmarshal([]byte(recovery.Spec.Evidence), &evidence); err != nil || evidence.NewClusterID != b.Remote.ClusterID || evidence.ClusterUID != clusterUID ||
-		(evidence.ManagedClusterID != "" && evidence.ManagedClusterID != b.ManagedClusterID) || !protocol.ValidUUID(b.ManagedClusterID) || evidence.NewIdentityKeyID != protocol.KeyID(key.Public().(ed25519.PublicKey)) ||
+		(evidence.ManagedClusterID != "" && evidence.ManagedClusterID != b.ManagedClusterID) || !protocol.ValidUUID(b.ManagedClusterID) ||
 		transferReceipt.Receipt.RecoveryID != recoveryID || transferReceipt.Receipt.ManagedClusterID != b.ManagedClusterID || transferReceipt.Receipt.OldRegistrationID != evidence.OldClusterID ||
 		transferReceipt.Receipt.NewRegistrationID != b.Remote.ClusterID || transferReceipt.Receipt.NewIdentityKeyID != evidence.NewIdentityKeyID || transferReceipt.Receipt.ClusterUID != clusterUID ||
 		transferReceipt.Receipt.ExpectedLeaseResourceVersion != evidence.LeaseResourceVersion || transferReceipt.Receipt.LeaseResourceVersion == "" ||
@@ -277,6 +277,11 @@ func (b *Bridge) completeRegistrationRecovery(ctx context.Context, key ed25519.P
 	// CAS. A later legitimate same-holder renewal advances the live Lease
 	// resourceVersion; it must not invalidate an already-applied transfer. The
 	// control plane verifies the signed receipt and current active identity.
+	// The completion identifies the key authorized by the recovery evidence.
+	// The HTTP request itself is signed using the current Agent identity. The
+	// Hub accepts this idempotent retry after key renewal only when that current
+	// identity is active for this registration and the exact transfer receipt
+	// has already been recorded.
 	completion := protocol.RegistrationRecoveryCompletion{RecoveryID: recoveryID, NewClusterID: b.Remote.ClusterID, ManagedClusterID: b.ManagedClusterID, NewIdentityKeyID: evidence.NewIdentityKeyID, ClusterUID: clusterUID, LeaseResourceVersion: transferReceipt.Receipt.LeaseResourceVersion, FencingGeneration: generation, TransferReceipt: transferReceipt}
 	if err = b.Remote.Call(ctx, "POST", "/v1/agent/registration-recovery/complete", completion, nil, key); err != nil {
 		return fmt.Errorf("record local registration recovery: %w", err)
