@@ -16,16 +16,23 @@ authorization fencing behavior. Existing recovery integration covers
 concurrent evidence/initiation/approval, lost-approval-response retry, and
 Operator receipt checks. Agent runner tests cover proactive renewal, bounded
 outage retry across restart, and consumed-candidate replacement. Dashboard
-tests passed 145/145 and TypeScript checking passed. The control-plane and
-Dashboard from this source were deployed to the existing local Hub; both
-deployments reached 1/1 Ready. The Agents remain unrecovered and no cluster
-Lease or identity changed. A separate audited retirement action for exposed
-unbound candidates is in progress and is not yet deployed. Incident logs do
-not establish whether either retained Agent attempted renewal before expiry;
-UPG-04/05/09/14/18 remain partial.
+tests passed 145/145 and TypeScript checking passed. The expiry and candidate-
+retirement API from `f46e2d7afa9278d792741bf40454df0609d5cea2` and Dashboard
+from `a3182f3c273788c085816d6b07da5503008678aa` are deployed to the existing
+local Hub; API and Dashboard each report 1/1 Ready. The current API Pod image
+ID is `sha256:c4ef6fc8d2310222355f1b00757e9340eb3b30d5c567ac734f55305ab4986885`
+(imported OCI manifest `sha256:70969735e4dd9995662a1bec96089b198d66fe348ac085c18458789d849d9531`);
+the Dashboard Pod image ID is `sha256:31bd96126ff35fe87eb32e2e6e4f3f78e0c872f9efe2decd53ac387a1cbdb8ae`
+(imported OCI manifest `sha256:58e693edcd4aaea0f01eb32d89beab66655cc82c05b7c2f567f7f5351917a6b8`).
+The Dashboard HTTPS endpoint returned 200 and `/api/session` returned 401;
+both had TLS verification result 0. The Agents remain unrecovered, and no
+cluster Lease or identity changed. Incident logs do not establish whether
+either retained Agent attempted renewal before expiry; UPG-04/05/09/14/18
+remain partial.
 
-Retiring exposed unbound recovery candidates — 2026-12-19 (source
-implemented and focused-tested; not yet deployed; partial UPG-04/UPG-14/UPG-18):
+Retiring exposed unbound recovery candidates — 2026-12-19 (implemented,
+focused-tested, and deployed; awaiting authenticated use; partial
+UPG-04/UPG-14/UPG-18):
 the recovery screen now offers an audited operator action to consume and retire
 only replacement evidence that is unbound to a request or active identity. The
 API requires a configured recent strong-authentication ACR before decoding or
@@ -33,14 +40,15 @@ mutating state, and refuses retirement while a recovery is pending or
 authorized. The Dashboard directs the operator to strong sign-in before
 enabling retirement, rather than requiring a failed request to reveal that
 requirement. It preserves the permanent cluster registration and cannot
-approve recovery, alter a Lease, or advance fencing. Retired candidates cannot replay;
-the existing Agent consumed-candidate path can generate fresh signed evidence.
+approve recovery, alter a Lease, or advance fencing. Retired candidates cannot
+replay; the existing Agent consumed-candidate path can generate fresh signed
+evidence.
 HTTP authorization regression tests, focused Go tests, Go vet, Dashboard tests
 (145/145), TypeScript checking, OpenAPI contract checks (92 operations), and a
-disposable PostgreSQL integration test passed. The exact candidate-retirement
-change has not yet been deployed or used against Alma; an existing exposed
-candidate remains unretired until an authenticated operator performs the
-supported action. No recovery approval or Lease transfer is implied.
+disposable PostgreSQL integration test passed. The API is deployed from
+`f46e2d7` and the MFA-guided Dashboard from `a3182f3`; the exposed Alma
+candidate has not yet been retired because no authenticated operator action
+has occurred. No recovery approval or Lease transfer is implied.
 
 Fleet freshness display correction — 2026-12-19 (partial UPG-04/UPG-14):
 the Overview previously labeled the summary-query timestamp (`now()`) as the
