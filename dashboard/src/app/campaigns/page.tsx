@@ -1,8 +1,8 @@
 import Link from 'next/link'
-import {AlertTriangle, ArrowRight, CheckCheck, Plus, ShieldAlert, Wrench} from 'lucide-react'
+import {Activity, AlertTriangle, ArrowRight, CheckCheck, Plus, Server, ShieldAlert, Wrench} from 'lucide-react'
 import {Shell} from '../../components/shell'
 import {Status} from '../../components/status'
-import {EmptyState, PageHeader, SafetyGateNotice} from '../../components/ui'
+import {EmptyState, PageHeader, SafetyGateNotice, StatTile} from '../../components/ui'
 import {api} from '../../lib/api'
 import {publicBrand, publicEdition, requireSession} from '../../lib/auth'
 import type {Campaign, Cluster, Page} from '../../lib/types'
@@ -112,6 +112,51 @@ export default async function CampaignList({
       <SafetyGateNotice>
         Blocked maintenance stops at local safety gates. Uncertain operations retain capacity reservations until terminal recovery is verified.
       </SafetyGateNotice>
+
+      <div className="metrics-grid" aria-label="Maintenance status">
+        <StatTile
+          label="Awaiting approval"
+          value={board.awaitingApproval}
+          detail="Independent authorization is required before execution."
+          icon={<CheckCheck size={14} />}
+          tone={board.awaitingApproval > 0 ? 'warning' : 'neutral'}
+          href="/campaigns?filter=approval"
+        />
+        <StatTile
+          label="Active runs"
+          value={board.activeCount}
+          detail="Runs executing or verifying their outcome."
+          icon={<Activity size={14} />}
+          tone={board.activeCount > 0 ? 'accent' : 'neutral'}
+          href="/campaigns"
+        />
+        <StatTile
+          label="Blocked or recovery"
+          value={board.blockedOrRecovery}
+          detail="Review safety blocks and unresolved outcomes."
+          icon={<ShieldAlert size={14} />}
+          tone={board.blockedOrRecovery > 0 ? 'critical' : 'neutral'}
+          href="/recovery"
+        />
+        <StatTile
+          label="Connected clusters"
+          value={`${board.connectedClusters} / ${board.totalClusters}`}
+          detail="Only fresh connected clusters can be selected for readiness."
+          icon={<Server size={14} />}
+          tone={board.connectedClusters === 0 && board.totalClusters > 0 ? 'critical' : 'neutral'}
+          href="/fleet?tab=clusters"
+        />
+      </div>
+
+      {!clusterInventoryUnavailable && board.totalClusters > 0 && board.connectedClusters === 0 && (
+        <div className="banner warning" role="status">
+          <AlertTriangle size={15} />
+          <span>
+            No clusters are reporting fresh inventory. Maintenance readiness is unknown; restore connectivity or use authorized identity recovery first.{' '}
+            <Link className="table-link" href="/fleet?tab=clusters">Open cluster recovery <ArrowRight size={12} /></Link>
+          </span>
+        </div>
+      )}
 
       <section className="card" aria-labelledby="supported-workflows-title">
         <div className="card-head">

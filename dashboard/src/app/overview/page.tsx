@@ -16,10 +16,12 @@ import {Status} from '../../components/status'
 import {EmptyState, PageHeader, StatTile} from '../../components/ui'
 import {api} from '../../lib/api'
 import {publicBrand, publicEdition, requireSession} from '../../lib/auth'
-import type {Campaign, Cluster, FleetWorkloadPage, Page, Summary} from '../../lib/types'
+import type {Campaign, Cluster, FleetPodObservation, FleetWorkloadPage, Page, Summary} from '../../lib/types'
 import {relative, shortID} from '../../lib/format'
 import {fleetConnectivity} from '../../lib/fleet-connectivity'
 import {hasCompleteCurrentWorkloadCoverage} from '../../lib/workload-scope'
+import {aggregateWorkloadIssues} from '../../lib/workload-aggregation'
+import {isFreshActivePodObservation} from '../../lib/workload-scope'
 
 export const dynamic = 'force-dynamic'
 export const metadata = {title: 'Overview'}
@@ -53,7 +55,7 @@ export default async function Overview() {
     load<Summary>(session, '/summary'),
     load<Page<Campaign>>(session, '/campaigns?limit=12'),
     load<Page<Cluster>>(session, '/dashboard/clusters?limit=8'),
-    load<FleetWorkloadPage>(session, '/workloads/pods?limit=1&offset=0&issueState=Active'),
+    load<FleetWorkloadPage>(session, '/workloads/pods?limit=100&offset=0&issueState=Active'),
   ])
 
   const summary = summaryLoad.value
@@ -66,6 +68,10 @@ export default async function Overview() {
   const workload = workloadLoad.value?.summary
   const workloadComplete = hasCompleteCurrentWorkloadCoverage(workload)
   const affectedPods = workload ? (workload.affectedPods ?? workload.unhealthyPods) : 0
+  const observedIssuePods = workloadLoad.value?.items ?? []
+  const currentIssuePods = observedIssuePods.filter(isFreshActivePodObservation)
+  const historicalIssuePods = observedIssuePods.filter(pod => !isFreshActivePodObservation(pod) && pod.issues.some(issue => issue.state === 'Active'))
+  const workloadIssueGroups = aggregateWorkloadIssues(currentIssuePods)
   const nodeIssues = summary ? summary.degradedNodes + summary.unhealthyNodes + summary.unknownNodes : 0
 
   const attentionQueue: AttentionItem[] = []
@@ -395,6 +401,59 @@ export default async function Overview() {
             />
           )}
         </div>
+      </section>
+
+      <section className="card" aria-labelledby="workload-summary-heading">
+        <div className="card-head">
+          <div>
+            <h2 id="workload-summary-heading" className="card-title">Current workload issues</h2>
+            <div className="card-description">Fresh issue observations grouped by cluster, namespace, controller, and Kubernetes identity.</div>
+          </div>
+          <Link className="table-link" href="/workloads?issueState=Active">Inspect workloads <ArrowRight size={12} /></Link>
+        </div>
+        {workloadLoad.failed ? (
+          <div className="card-body"><div className="banner warning">Workload detail is unavailable; no current issue groups are inferred.</div></div>
+        ) : workloadIssueGroups.length === 0 ? (
+          <div className="card-body">
+            <EmptyState
+              title={historicalIssuePods.length > 0 ? 'Current workload health is unknown' : workloadComplete ? 'No current workload issues observed' : 'Current workload health is unknown'}
+              description={historicalIssuePods.length > 0
+                ? `${historicalIssuePods.length} active issue record${historicalIssuePods.length === 1 ? '' : 's'} come from stale or disconnected observations and are historical context, not current failures.`
+                : workloadComplete ? 'Fresh connected reports contain no active workload issues.' : 'Fresh, complete reports are required before workload health can be confirmed.'}
+              icon={<ShieldAlert size={16} />}
+            />
+          </div>
+        ) : (
+          <div className="card-body">
+            {historicalIssuePods.length > 0 && (
+              <div className="banner warning" role="status">
+                {historicalIssuePods.length} active issue record{historicalIssuePods.length === 1 ? '' : 's'} from stale or disconnected clusters remain historical context and are excluded from current workload health.
+              </div>
+            )}
+            {workloadIssueGroups.slice(0, 6).map(group => (
+              <details className="event" key={group.id} style={{display: 'block', padding: '12px 0', borderBottom: '1px solid var(--border)'}}>
+                <summary style={{cursor: 'pointer', listStyle: 'none'}}>
+                  <span className="event-title"><Status value={group.impact === 'Available' ? 'Warning' : group.impact === 'Unavailable' ? 'Critical' : group.impact === 'Degraded' ? 'Warning' : 'Unknown'} /> {group.kind}/{group.name} · {group.podCount} affected pod{group.podCount === 1 ? '' : 's'}</span>
+                  <span className="event-meta">{group.clusterName} / {group.namespace} · {group.impact === 'Unknown' ? 'Current impact unknown' : group.impact} · {group.severity}{!group.identityComplete ? ' · owner UID unavailable' : ''}</span>
+                </summary>
+                <div style={{padding: '10px 0 0 24px'}}>
+                  <div className="event-meta">Issue classifications: {group.issueCodes.join(', ')}{group.nodes.length ? ` · Nodes: ${group.nodes.join(', ')}` : ''}</div>
+                  <ul style={{margin: '8px 0 0', paddingLeft: 18}}>
+                    {group.pods.map((pod: FleetPodObservation) => (
+                      <li key={`${pod.clusterId}/${pod.uid}`}>
+                        <Link className="table-link" href={`/workloads/pods/${encodeURIComponent(pod.uid)}?clusterId=${encodeURIComponent(pod.clusterId)}&namespace=${encodeURIComponent(pod.namespace)}&name=${encodeURIComponent(pod.name)}`}>{pod.name}</Link>
+                        {' · '}{pod.nodeName || 'unscheduled'} · {pod.phase}{pod.reason ? ` / ${pod.reason}` : ''}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              </details>
+            ))}
+            {(workloadLoad.value?.total ?? 0) > observedIssuePods.length && (
+              <div className="form-note">Showing {observedIssuePods.length} of {workloadLoad.value?.total} issue-bearing pod records; fleet summary counts remain server-side.</div>
+            )}
+          </div>
+        )}
       </section>
 
       <div className="grid-two">

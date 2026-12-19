@@ -36,6 +36,14 @@ test('overview labels the latest Agent report rather than the dashboard refresh 
   assert.doesNotMatch(page, /Last observation:.*summary\.observedAt/)
 })
 
+test('overview groups current workload issues by Kubernetes identity and keeps stale issues out of current health', () => {
+  const page = readFileSync(new URL('../src/app/overview/page.tsx', import.meta.url), 'utf8')
+  assert.match(page, /aggregateWorkloadIssues\(currentIssuePods\)/)
+  assert.match(page, /observedIssuePods\.filter\(isFreshActivePodObservation\)/)
+  assert.match(page, /stale or disconnected clusters remain historical context/)
+  assert.match(page, /Showing \{observedIssuePods\.length\} of \{workloadLoad\.value\?\.total\}/)
+})
+
 test('disconnected fleet observations are presented as historical, never current active health', () => {
   const res = summarizeWorkloadScope({
     summary: {
