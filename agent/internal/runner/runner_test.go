@@ -972,6 +972,26 @@ func TestRunCancellationStopsRetryLoopAfterCurrentFailedCycle(t *testing.T) {
 	}
 }
 
+func TestRegistrationRecoveryRetryDelayCapAppliesAfterJitter(t *testing.T) {
+	tests := []struct {
+		name           string
+		delay          time.Duration
+		recoveryFailed bool
+		want           time.Duration
+	}{
+		{name: "recovery retry capped after jitter", delay: 72 * time.Second, recoveryFailed: true, want: 60 * time.Second},
+		{name: "recovery retry below cap preserved", delay: 45 * time.Second, recoveryFailed: true, want: 45 * time.Second},
+		{name: "ordinary retry uses normal backoff", delay: 5 * time.Minute, recoveryFailed: false, want: 5 * time.Minute},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := capRegistrationRecoveryDelay(tt.delay, tt.recoveryFailed); got != tt.want {
+				t.Fatalf("capRegistrationRecoveryDelay(%s, %t) = %s, want %s", tt.delay, tt.recoveryFailed, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestRetryBackoffAndJitterStayBounded(t *testing.T) {
 	cases := []struct {
 		current time.Duration

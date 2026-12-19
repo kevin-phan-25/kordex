@@ -30,3 +30,12 @@ test('strong step-up, fresh independent evidence, and local Operator authority r
   assert.match(component,/The local Operator still decides whether Lease transfer is safe/)
   assert.doesNotMatch(component,/localStorage|sessionStorage/)
 })
+
+test('every recovery step-up link opens a protected tab so the original workflow state is retained',()=>{
+  const links=[...component.matchAll(/<a\b[^>]*href={stepUpHref}[^>]*>/g)].map(match=>match[0])
+  assert.ok(links.length>=3)
+  for(const link of links){
+    assert.match(link,/target="_blank"/)
+    assert.match(link,/rel="noopener noreferrer"/)
+  }
+})
