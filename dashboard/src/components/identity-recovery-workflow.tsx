@@ -155,6 +155,7 @@ export function IdentityRecoveryWorkflow({cluster,organizationID,role,subject,in
         {!mayApprove&&review.recovery.state==='PendingApproval'&&<p className="form-note">Approval requires an authorized approver. The active policy may require a different administrator; this page cannot change recovery governance.</p>}
       </>}
       {error&&<div className="banner error" role="alert">{error}</div>}
+      {stepUpRequired&&<p className="form-note" role="status">Complete the strong-authentication prompt from your identity provider in the new tab. Use a factor already enrolled there (for example, your existing OTP); KORDEX does not enroll or reset authentication factors here. When sign-in finishes, return to this tab and retry the action.</p>}
     </div>
   </section>
 }

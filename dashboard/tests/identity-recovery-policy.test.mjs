@@ -23,6 +23,9 @@ test('only an administrator can change the profile and enterprise two-person pol
 test('strong step-up, fresh independent evidence, and local Operator authority remain explicit',()=>{
   assert.match(component,/recent_strong_authentication_required/)
   assert.match(component,/\/api\/auth\/login\?step_up=1/)
+  assert.match(component,/factor already enrolled there \(for example, your existing OTP\)/)
+  assert.match(component,/KORDEX does not enroll or reset authentication factors here/)
+  assert.match(component,/return to this tab and retry the action/)
   assert.match(component,/independent cluster evidence/)
   assert.match(component,/The local Operator still decides whether Lease transfer is safe/)
   assert.doesNotMatch(component,/localStorage|sessionStorage/)
