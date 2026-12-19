@@ -61,6 +61,16 @@ spec:
               value: 127.0.0.1:9090
             - name: KORDEX_LISTEN_ADDRESS
               value: 127.0.0.1:8080
+            - name: KORDEX_REQUIRE_TWO_PERSON_RECOVERY
+              valueFrom:
+                configMapKeyRef:
+                  name: kordex-hub-settings
+                  key: requireTwoPersonRecovery
+            - name: KORDEX_RECOVERY_REQUIRED_ACR
+              valueFrom:
+                configMapKeyRef:
+                  name: kordex-hub-settings
+                  key: recoveryRequiredACR
             - name: KORDEX_OIDC_ISSUER
               valueFrom:
                 configMapKeyRef:
