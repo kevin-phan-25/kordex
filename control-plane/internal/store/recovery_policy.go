@@ -63,7 +63,10 @@ func (s *Store) SetRecoveryApprovalMode(ctx context.Context, organizationID, sub
 	if current != next {
 		var pending int
 		if err = tx.QueryRow(ctx, `SELECT
- (SELECT count(*) FROM registration_recoveries WHERE organization_id=$1 AND state IN ('PendingApproval','Authorized')) +
+ (SELECT count(*) FROM registration_recoveries r
+  JOIN registration_recovery_evidence e ON e.id=r.evidence_id
+  WHERE r.organization_id=$1 AND
+   (r.state='Authorized' OR (r.state='PendingApproval' AND e.observed_at >= now() - interval '5 minutes'))) +
  (SELECT count(*) FROM cluster_recovery_operator_key_rotations WHERE organization_id=$1 AND state='PendingApproval')`, organizationID).Scan(&pending); err != nil {
 			return "", err
 		}

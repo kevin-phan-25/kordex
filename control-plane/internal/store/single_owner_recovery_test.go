@@ -213,8 +213,45 @@ func TestSingleOwnerCompromisedKeyRotationAndRegistrationRecovery(t *testing.T) 
 	if err = db.CompleteRegistrationRecovery(ctx, completion); err != nil {
 		t.Fatalf("policy-authorized single-owner completion failed: %v", err)
 	}
+	staleAgentPublic, staleAgentPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleRegistration := store.NewID()
+	staleEvidence, err := protocol.SignRegistrationRecoveryNewIdentity(protocol.RegistrationRecoveryEvidence{
+		OldClusterID: replacementRegistration, NewClusterID: staleRegistration, ManagedClusterID: cluster.ID,
+		ClusterUID: evidence.ClusterUID, LeaseResourceVersion: completion.LeaseResourceVersion,
+		FencingGeneration: completion.FencingGeneration, OperationDigest: operationDigest,
+		ObservedAt: time.Now().UTC(), Operations: []protocol.RegistrationRecoveryOperation{},
+	}, staleAgentPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.RecordRegistrationRecoveryEvidence(ctx, staleEvidence); err != nil {
+		t.Fatalf("record evidence for stale-request policy test: %v", err)
+	}
+	staleRequest, err := db.InitiateRegistrationRecovery(ctx, org.ID, cluster.ID, "oidc:owner", protocol.RecoveryModeIndependent, store.NewID())
+	if err != nil {
+		t.Fatalf("create pending recovery for stale-evidence policy test: %v", err)
+	}
+	var staleEvidenceID string
+	if err = db.Pool.QueryRow(ctx, `SELECT evidence_id::text FROM registration_recoveries WHERE id=$1`, staleRequest.ID).Scan(&staleEvidenceID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Pool.Exec(ctx, `UPDATE registration_recovery_evidence SET observed_at=now()-interval '10 minutes' WHERE id=$1`, staleEvidenceID); err != nil {
+		t.Fatalf("age isolated stale test evidence: %v", err)
+	}
+	if _, err = db.SetRecoveryApprovalMode(ctx, org.ID, "owner", "oidc:owner", store.NewID(), store.RecoveryApprovalSingleOwner, store.RecoveryApprovalTwoPerson, "verify stale evidence does not block recovery-policy transition"); err != nil {
+		t.Fatalf("stale pending evidence blocked the policy transition: %v", err)
+	}
+	if got, err := db.RecoveryApprovalMode(ctx, org.ID); err != nil || got != store.RecoveryApprovalTwoPerson {
+		t.Fatalf("policy transition after stale evidence = %q, err=%v", got, err)
+	}
 	if protocol.KeyID(newAgentPublic) != evidence.NewIdentityKeyID {
 		t.Fatal("test replacement identity evidence mismatch")
+	}
+	if protocol.KeyID(staleAgentPublic) != staleEvidence.NewIdentityKeyID {
+		t.Fatal("stale test replacement identity evidence mismatch")
 	}
 	if !ed25519.PublicKey(newRecoveryPublic).Equal(ed25519.PublicKey(keys[1].PublicKey)) {
 		t.Fatal("replacement recovery key does not match active key history")

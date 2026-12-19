@@ -421,7 +421,7 @@ WHERE r.cluster_id=$1 AND r.state IN ('PendingApproval','Authorized') FOR UPDATE
 			}
 		}
 		metadata, _ := json.Marshal(map[string]string{"recoveryId": item.id, "reason": "RecoveryEvidenceOrAuthorizationExpired"})
-		if err = audit(ctx, tx, org, "control-plane", "registration_recovery.expired", cluster, "", metadata); err != nil {
+		if err = audit(ctx, tx, org, "control-plane", "registration_recovery.expired", cluster, NewID(), metadata); err != nil {
 			return err
 		}
 	}
