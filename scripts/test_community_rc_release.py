@@ -686,6 +686,11 @@ class CommunityReleaseContractTests(unittest.TestCase):
             self.assertIn("self-hosted-bootstrap", installation)
             self.assertIn("--from-file=admin-subject=", installation)
             self.assertNotIn("--from-literal=admin-subject=", installation)
+            self.assertNotIn("read -r -p", installation)
+            self.assertIn("printf 'Initial organization name: ' >&2", installation)
+            self.assertIn("IFS= read -r KORDEX_INITIAL_ORGANIZATION_NAME", installation)
+            self.assertIn("printf 'Exact OIDC subject for the first administrator: ' >&2", installation)
+            self.assertIn("IFS= read -r KORDEX_INITIAL_ADMIN_SUBJECT", installation)
             release_notes = (output / "RELEASE_NOTES.md").read_text()
             self.assertTrue(release_notes.startswith(f"# Kordex Community {release.RELEASE_TAG}\n"))
             candidate_number = release.RELEASE_TAG.rsplit(".", 1)[1]
@@ -714,6 +719,8 @@ class CommunityReleaseContractTests(unittest.TestCase):
             )
             hub_guide = (output / "docs/kustomize-hub.md").read_text()
             self.assertIn("tools/postgres-runtime-grants.sql", hub_guide)
+            self.assertNotIn("read -r -p", hub_guide)
+            self.assertIn("IFS= read -r KORDEX_INITIAL_ORGANIZATION_NAME", hub_guide)
             self.assertIn("Do not replace this procedure with broad ad hoc", hub_guide)
             for protected_table in (
                 "audit_events", "audit_chain_heads", "security_audit_events",
