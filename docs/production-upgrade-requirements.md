@@ -11,6 +11,18 @@ checks. A PostgreSQL-backed tenant-scoping integration case verified the
 timestamp comes from the organization’s cluster records, and the focused
 Dashboard regression plus TypeScript check passed. This corrects freshness
 presentation only; it does not reconnect Agents or change the Hub’s authority.
+The Dashboard suite passed 145/145. Source `fca17217a62f71180b14d65c948ce5785ac434c5`
+was built and deployed to the existing local `kubernetes-admin-cluster.local@cluster.local`
+Hub. API and Dashboard are Ready 1/1; runtime image IDs are
+`sha256:06520200af9b3e1a6922356d8d229e665582097757a2753d073de78758ff9e8e`
+and `sha256:961bb3faf08919a9d6709dd0b21b626bf3a75829bca0e1115ad8f4761f5e5497`,
+with OCI manifests `sha256:64f15b1b2fbbdca9dcb5b8bf15b9043a97e5b8b5fd7f3d4d6f7729154f78c634`
+and `sha256:29a49e0ce7b05069484ff823e9692303778637dedf8eb817aa2bd1f2c0f9e348`.
+The TLS-verified Dashboard session probe returned the expected unauthenticated
+401 with TLS verification result 0. The owner must reload the authenticated
+Dashboard to visually verify its latest-report label; local Agents remain
+disconnected pending authorized recovery, and multi-Hub centralization remains
+unqualified.
 
 Alma registration-recovery evidence freshness race — 2026-12-19 (partial
 UPG-04/UPG-14/UPG-18): source commit
