@@ -25,6 +25,10 @@ export function IdentityRecoveryWorkflow({cluster,organizationID,role,subject,in
   const [copied,setCopied]=useState(false)
   const [recoveryPolicy,setRecoveryPolicy]=useState<RecoveryPolicy|null>(null)
   const [policyUnavailable,setPolicyUnavailable]=useState(false)
+  const [policyBusy,setPolicyBusy]=useState(false)
+  const [policyReason,setPolicyReason]=useState('')
+  const [policyConfirmed,setPolicyConfirmed]=useState(false)
+  const [policyError,setPolicyError]=useState('')
   const [stepUpRequired,setStepUpRequired]=useState(false)
   const [mode,setMode]=useState<'old-identity'|'independent-evidence'>(cluster.agentIdentityStatus==='Expired'?'independent-evidence':'old-identity')
   const [referenceProvided,setReferenceProvided]=useState(hasRecoveryReference)
@@ -74,12 +78,44 @@ export function IdentityRecoveryWorkflow({cluster,organizationID,role,subject,in
     catch{setError('Clipboard access was denied. Copy the recovery reference from the address bar.')}
   }
 
+  async function changeRecoveryPolicy(){
+    if(!recoveryPolicy||policyUnavailable||role!=='administrator'||!policyConfirmed||!policyReason.trim())return
+    const nextMode=recoveryPolicy.mode==='two_person'?'single_owner':'two_person'
+    setPolicyBusy(true);setPolicyError('')
+    try{
+      const response=await fetch('/api/kordex/recovery-policy',{method:'PUT',headers:{'content-type':'application/json','x-kordex-expected-organization':organizationID},body:JSON.stringify({expectedMode:recoveryPolicy.mode,mode:nextMode,reason:policyReason.trim()}),cache:'no-store'})
+      const payload=await response.json().catch(()=>null) as {error?:string;mode?:string;auditRecorded?:boolean}|null
+      if(!response.ok){
+        if(payload?.error==='recent_strong_authentication_required')setStepUpRequired(true)
+        throw new Error(payload?.error==='recent_strong_authentication_required'?'A fresh recovery step-up is required. Sign in again with the recovery verification flow, then retry.':payload?.error?`Policy change rejected (${payload.error}). Check the current policy and pending recovery actions.`:`Policy change rejected (HTTP ${response.status}).`)
+      }
+      if(payload?.mode!==nextMode||payload.auditRecorded!==true)throw new Error('The Hub did not confirm the audited policy change. Refresh policy status before retrying.')
+      setRecoveryPolicy({...recoveryPolicy,mode:nextMode})
+      setPolicyReason('');setPolicyConfirmed(false);setStepUpRequired(false)
+    }catch(value){setPolicyError(value instanceof Error?value.message:'The recovery policy could not be changed. Check Hub connectivity and retry.')}
+    finally{setPolicyBusy(false)}
+  }
+
   const sameInitiator=review?.recovery.initiatedBy===`oidc:${subject}`
   const selfApprovalAllowed=sameInitiator&&recoveryPolicy?.mode==='single_owner'&&!policyUnavailable
   const mayApprove=canApprove&&recoveryPolicy!==null&&!policyUnavailable&&(!sameInitiator||selfApprovalAllowed)
   return <section className="card" aria-labelledby="identity-recovery-title">
     <div className="card-head"><div><h2 className="card-title" id="identity-recovery-title">Agent identity recovery</h2><div className="card-description">A guided view of the configured {recoveryPolicy?.mode==='single_owner'?'single-owner':'two-person'} recovery process. The local Operator still decides whether Lease transfer is safe.</div></div><ShieldAlert size={16}/></div>
     <div className="card-body">
+      <section aria-labelledby="recovery-policy-title" className="recovery-policy-panel">
+        <h3 id="recovery-policy-title">Recovery governance</h3>
+        {policyUnavailable||!recoveryPolicy?<p className="form-note" role="status">The current recovery policy cannot be verified. Policy changes and recovery approval remain unavailable.</p>:<>
+          <p className="form-note">Configured policy: <strong>{recoveryPolicy.mode==='single_owner'?'single administrator (personal/development)':'two distinct administrators'}</strong>. Account count does not prove that two accounts represent independent people.</p>
+          {recoveryPolicy.enterpriseTwoPersonEnforced?<div className="banner warning" role="status">This deployment enforces enterprise two-person recovery. The policy cannot be changed here.</div>:role!=='administrator'?<p className="form-note">Only an organization administrator can change recovery governance.</p>:<>
+            <p className="form-note">Changing this setting never accepts an expired Agent identity or skips independent cluster evidence, local Operator checks, Lease fencing, replay protection, or audit logging.</p>
+            <div className="form-field"><label className="form-label" htmlFor="recovery-policy-reason">Reason for the policy change</label><textarea id="recovery-policy-reason" className="form-textarea" maxLength={512} value={policyReason} onChange={event=>setPolicyReason(event.target.value)} placeholder="For example: owner-operated personal development environment" disabled={policyBusy}/></div>
+            <fieldset className="recovery-mode"><legend>Confirm this organization-level change</legend><label><input type="checkbox" checked={policyConfirmed} onChange={event=>setPolicyConfirmed(event.target.checked)} disabled={policyBusy}/> {recoveryPolicy.mode==='two_person'?'I confirm this is a personal or development organization and accept single-administrator recovery with strong step-up.':'I confirm that this organization should require a different administrator for recovery approval again.'} The change is audited and does not alter credentials or transfer a cluster Lease.</label></fieldset>
+            <button className="button" type="button" disabled={policyBusy||!policyConfirmed||!policyReason.trim()} onClick={()=>void changeRecoveryPolicy()}>{policyBusy?<LoaderCircle size={14}/>:null}{recoveryPolicy.mode==='two_person'?'Enable single-owner recovery':'Restore two-person recovery'}</button>
+            {stepUpRequired&&<div className="banner warning" role="status"><span>Fresh strong authentication is required for this change.</span> <a href="/api/auth/login?step_up=1" target="_blank" rel="noreferrer">Sign in with recovery verification</a></div>}
+            {policyError&&<div className="banner error" role="alert">{policyError}</div>}
+          </>}
+        </>}
+      </section>
       <div className="banner warning"><ShieldCheck size={15}/><span><strong>Recovery does not recreate the cluster registration.</strong> It preserves the permanent cluster record, audit history, and monotonic fencing. Never reuse an expired or compromised key. Relay authorization stays disabled until the replacement identity is verified.</span></div>
       {!review?<>
         <ol className="recovery-steps">

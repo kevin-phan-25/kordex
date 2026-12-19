@@ -1,0 +1,29 @@
+import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
+import {test} from 'node:test'
+
+const component=readFileSync(new URL('../src/components/identity-recovery-workflow.tsx',import.meta.url),'utf8')
+const proxy=readFileSync(new URL('../src/lib/proxy.ts',import.meta.url),'utf8')
+
+test('recovery policy changes use the existing audited organization API and compare-and-set mode',()=>{
+  assert.match(component,/fetch\('\/api\/kordex\/recovery-policy',\{method:'PUT'/)
+  assert.match(component,/expectedMode:recoveryPolicy\.mode,mode:nextMode,reason:policyReason\.trim\(\)/)
+  assert.match(component,/payload\.auditRecorded!==true/)
+  assert.match(component,/x-kordex-expected-organization/)
+  assert.match(proxy,/\[\/\^\(memberships\|concurrency-policy\|recovery-policy\)\$\/, \['GET', 'PUT'\]\]/)
+})
+
+test('only an administrator can change the profile and enterprise two-person policy stays locked',()=>{
+  assert.match(component,/role!=='administrator'/)
+  assert.match(component,/recoveryPolicy\.enterpriseTwoPersonEnforced/)
+  assert.match(component,/I confirm this is a personal or development organization/)
+  assert.match(component,/different administrator for recovery approval again/)
+})
+
+test('strong step-up, fresh independent evidence, and local Operator authority remain explicit',()=>{
+  assert.match(component,/recent_strong_authentication_required/)
+  assert.match(component,/\/api\/auth\/login\?step_up=1/)
+  assert.match(component,/independent cluster evidence/)
+  assert.match(component,/The local Operator still decides whether Lease transfer is safe/)
+  assert.doesNotMatch(component,/localStorage|sessionStorage/)
+})

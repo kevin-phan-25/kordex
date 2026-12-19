@@ -103,6 +103,13 @@ to the organization audit chain and issues a short-lived signed authorization.
 
 ## Dashboard workflow
 
+An organization administrator can change the recovery profile from the
+**Recovery governance** section on the guided recovery page. The page shows the
+currently configured profile, keeps enterprise-enforced two-person recovery
+locked, requires an explicit reason and confirmation, and uses the existing
+recovery step-up sign-in before the API records an audited change. Account
+count is not presented as evidence of independent human availability.
+
 From an expired Agent identity on Cluster details, open **Guided identity
 recovery**. An operator can start a review after the local Operator has
 submitted fresh signed recovery evidence. Choose `old-identity` only when the
