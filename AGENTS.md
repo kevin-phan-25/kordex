@@ -28,6 +28,19 @@ pushed to the public repository. Before destructive Git operations, preserve
 uncommitted work and verify its recovery artifacts. Any exception requiring
 another branch needs explicit owner authorization.
 
+### Permanent integration policy
+
+1. Do not create a new permanent branch for every task.
+2. Reuse the established Community and genuinely private Enterprise integration tracks.
+3. Assign one owner to each active implementation unit and avoid editing another agent's active worktree.
+4. Commit coherent, tested work as it is completed.
+5. Publish audited Community-safe checkpoints regularly through protected pull requests.
+6. Do not accumulate large unpublished commit backlogs.
+7. Resolve shared CI problems centrally and retain required security checks.
+8. Remove temporary branches only after their work is safely integrated or recoverably archived.
+9. Never publish private Enterprise source, secrets, or artifacts in the public repository.
+10. Never weaken branch protection, required reviews, or security gates to accelerate integration.
+
 ## Permanent product principles
 
 KORDEX must be safe yet powerful, simple yet sophisticated, and easy to use
