@@ -87,14 +87,15 @@ OpenPGP verification; Kubernetes documents Cosign verification for its client
 binaries ([Helm](https://helm.sh/docs/intro/install/),
 [Kubernetes](https://kubernetes.io/docs/tasks/administer-cluster/verify-signed-artifacts/)).
 
-Acquire and verify both tools for amd64 and arm64 with the repository script.
+Acquire and verify Helm, kubectl, and Cosign for amd64 and arm64 with the repository script.
 Provide a pre-reviewed Helm fingerprint allowlist and GnuPG keyring, plus a
 dedicated Ed25519 acquisition signing key. The acquisition key must be separate
 from the Kordex bundle release key. The script downloads the version-pinned
 official assets, checks published checksums, verifies Helm archive signatures
 against the allowlist, verifies kubectl Cosign signatures against the Kubernetes
-Release Engineering identity, calculates binary and upstream artifact hashes,
-and signs the resulting lock. It exits without publishing a partial staging
+Release Engineering identity, and verifies Cosign release binaries against
+Sigstore's KMS signature and pinned release key. It calculates binary and
+upstream artifact hashes, then signs the resulting lock. It exits without publishing a partial staging
 directory if any check fails.
 
 ```sh
@@ -105,14 +106,14 @@ export KORDEX_TOOLS_LOCK_PUBLIC_KEY=/release-trust/tools-acquisition-public.pem
 ./scripts/acquire-offline-tools.sh v3.16.4 v1.31.3 /release-inputs/kordex-tools
 ```
 
-The output directory contains `linux-amd64/{helm,kubectl}`,
-`linux-arm64/{helm,kubectl}`, `LICENSES/{helm.txt,kubernetes.txt}`, the signed
+The output directory contains `linux-amd64/{helm,kubectl,cosign}`,
+`linux-arm64/{helm,kubectl,cosign}`, `LICENSES/{helm.txt,kubernetes.txt}`, the signed
 `offline-tools.tsv` provenance lock, its detached signature, and the public
 trust files. The lock binds tool name, exact version, architecture, executable
 SHA-256, upstream artifact SHA-256, official artifact URL, verification method,
 and verified signer identity. For Helm, the upstream artifact is the signed
 tarball and the executable hash is calculated from the extracted binary; for
-kubectl, both hashes cover the binary itself. The builder performs no tool
+kubectl and Cosign, both hashes cover the binary itself. The builder performs no tool
 downloads and independently rechecks the signed lock and staged binary hashes.
 
 Keep both signing private keys outside the repository, build host image, and
@@ -353,7 +354,18 @@ esac
 export PATH="$BUNDLE/bin/tools/$KORDEX_TOOL_ARCH:$PATH"
 helm version --short
 kubectl version --client
+cosign version
 ```
+
+The Quickstart release-inventory verifier also requires the exact pinned
+Skopeo executable. For an isolated Rocky Linux 10 operator workstation, include
+both architecture-specific Skopeo RPMs in the signed tool lock with
+`KORDEX_OFFLINE_SKOPEO_RPM_DIR`; install the matching local RPM with the bundled
+`scripts/install-pinned-skopeo.sh`. This installs a CLI tool, not a service,
+does not enable network repositories, and fails if required local dependencies
+are missing. The current Skopeo package profile is qualified for Rocky Linux 10;
+do not claim offline OCI verification on another platform until its Skopeo
+binary has a separately verified platform pin.
 
 Image archives preserve OCI manifests and layers. The signature authenticates
 the bundle file manifest; use the recorded registry digests after mirroring
