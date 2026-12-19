@@ -1,5 +1,48 @@
 # Production upgrade requirements and delivery plan
 
+Recovery completion after Agent key rotation — 2026-12-19 (partial
+UPG-04/UPG-05/UPG-09/UPG-14/UPG-18): source revision
+`918f1a31ca58660da3d94cb975e6ce5bddad0cc5` fixes an idempotent recovery
+completion failure. The Agent had kept the recovery request identifier on its
+Operator Lease and retried completion on every synchronization, while the
+control plane compared the currently active Agent key with the original
+recovery-evidence key. A valid later key rotation therefore prevented all
+subsequent syncs. Completion now distinguishes the original authorized
+transfer from an already-applied retry: retries require the current active,
+unexpired, non-revoked Agent key and the exact previously recorded Operator
+transfer receipt; they cannot rewrite recovery state or receipt history.
+The initial completion still requires the evidence key, and revoked or
+incorrect keys remain rejected.
+
+The Agent suite passed, and disposable PostgreSQL-backed recovery store and
+HTTP API suites passed, including rotation, idempotent retry, old-key rejection,
+and invalid-key rejection. The exact source was built and privately deployed to
+the existing GCP Community P1 Hub and managed cluster on 2026-12-19. OCI archive
+SHA-256 values were `669d84641000f95b4b3c35125404a5b717ff8755a7802672745feae7c9b3148e`
+(Agent) and
+`19f79fb9415dc1d69a8272430c7a07e65120be050fd311c1aafce42d29a14f60`
+(control plane). The deployed Agent manifest is pinned to
+`sha256:1c2fc84bb6cb963789825c5a1f652598697cddaf7667e9f14e7910a51aaddf98`;
+the control-plane API manifest is pinned to
+`sha256:7727846acb4abdf4ecee06ac8b8065f7061e70f9e203bde825cea075515eb4c8`.
+Containerd reports the imported OCI archive index as each running pod's
+`imageID`, so that runtime index digest differs from the digest-pinned manifest.
+After rollout, the API and Agent became Ready, recovery completion and sync
+requests returned HTTP 200, the Agent repeatedly logged inventory
+synchronization, and the connection Lease renewed under the recovered
+registration at fencing generation 1. Hub PostgreSQL reported a fresh heartbeat
+and node/workload snapshots for all three managed nodes. Hub dashboard HTTPS
+and Keycloak OIDC discovery also succeeded over an IAP tunnel with the
+development CA explicitly trusted by the probe.
+
+This was a private development build without release signing, SBOM, provenance,
+or vulnerability-scan evidence. The existing successful signed
+`DrainAndVerify` operation
+`op-ae93b12f-4033-46ae-8f0e-8185649d30e1` predates this source change and is not
+claimed as a post-fix rerun. Authenticated browser login, a new maintenance
+operation, and independent review remain unverified; these items do not close
+UPG-04/05/09/14/18.
+
 Expired Agent identity candidate recovery and relay transport — 2026-12-19
 (source implemented and focused-tested; not yet deployed for live recovery):
 when the Agent's persisted identity is already expired, it now persists one
