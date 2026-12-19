@@ -30,8 +30,10 @@ the recovery screen now offers an audited operator action to consume and retire
 only replacement evidence that is unbound to a request or active identity. The
 API requires a configured recent strong-authentication ACR before decoding or
 mutating state, and refuses retirement while a recovery is pending or
-authorized. It preserves the permanent cluster registration and cannot approve
-recovery, alter a Lease, or advance fencing. Retired candidates cannot replay;
+authorized. The Dashboard directs the operator to strong sign-in before
+enabling retirement, rather than requiring a failed request to reveal that
+requirement. It preserves the permanent cluster registration and cannot
+approve recovery, alter a Lease, or advance fencing. Retired candidates cannot replay;
 the existing Agent consumed-candidate path can generate fresh signed evidence.
 HTTP authorization regression tests, focused Go tests, Go vet, Dashboard tests
 (145/145), TypeScript checking, OpenAPI contract checks (92 operations), and a
