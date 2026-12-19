@@ -44,6 +44,9 @@ func Routes() []Route {
 		{http.MethodPost, "/v1/agent/report"},
 		{http.MethodPost, "/v1/agent/operations/sync"},
 		{http.MethodPost, "/v1/agent/workload-logs/sync"},
+		{http.MethodGet, "/v1/agent/registration-recovery/authorization"},
+		{http.MethodPost, "/v1/agent/registration-recovery/evidence"},
+		{http.MethodPost, "/v1/agent/registration-recovery/complete"},
 	}
 }
 
@@ -51,9 +54,10 @@ func Routes() []Route {
 // registered Kordex cluster. Multiple distinct certificate identities may map
 // to a cluster during rotation; an identity may never map more than once.
 type Mapping struct {
-	Identity  string `json:"identity"`
-	ClusterID string `json:"clusterId"`
-	Enabled   bool   `json:"enabled"`
+	Identity     string `json:"identity"`
+	ClusterID    string `json:"clusterId"`
+	Enabled      bool   `json:"enabled"`
+	RecoveryOnly bool   `json:"recoveryOnly,omitempty"`
 }
 
 type MappingFile struct {
@@ -428,12 +432,16 @@ func newHandler(target *url.URL, byIdentity map[string]Mapping, opts Options, al
 			http.NotFound(w, r)
 			return
 		}
-		clusterID, status := mappedCluster(r, byIdentity)
+		mapping, status := mappedMapping(r, byIdentity)
 		if status != 0 {
 			http.Error(w, "client identity is not authorized", status)
 			return
 		}
-		if err := validateHeaders(r, route, clusterID); err != nil {
+		if mapping.RecoveryOnly && !isRegistrationRecoveryRoute(route.Path) {
+			http.Error(w, "client identity is not authorized", http.StatusForbidden)
+			return
+		}
+		if err := validateHeaders(r, route, mapping.ClusterID, mapping.RecoveryOnly); err != nil {
 			http.Error(w, "invalid agent request", http.StatusBadRequest)
 			return
 		}
@@ -460,10 +468,14 @@ func newHandler(target *url.URL, byIdentity map[string]Mapping, opts Options, al
 		}
 		if route.Path == "/v1/agent/enroll" {
 			bodyCluster, ok := enrollmentCluster(body)
-			if !ok || bodyCluster != clusterID {
+			if !ok || bodyCluster != mapping.ClusterID {
 				http.Error(w, "client identity is not authorized", http.StatusForbidden)
 				return
 			}
+		}
+		if mapping.RecoveryOnly && route.Method == http.MethodPost && !recoveryBodyMatchesMapping(route.Path, body, mapping.ClusterID, r.Header.Get("X-Kordex-Cluster"), r.Header.Get("X-Kordex-Key")) {
+			http.Error(w, "client identity is not authorized", http.StatusForbidden)
+			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), opts.RequestTimeout)
 		defer cancel()
@@ -539,28 +551,28 @@ func canonicalTarget(r *http.Request) bool {
 	return r.URL != nil && r.RequestURI == r.URL.Path && r.URL.RawQuery == "" && !r.URL.ForceQuery && r.URL.RawPath == "" && r.URL.Opaque == "" && r.URL.Scheme == "" && r.URL.Host == "" && r.URL.User == nil && r.URL.Fragment == "" && r.URL.EscapedPath() == r.URL.Path && !strings.Contains(r.URL.Path, "\\")
 }
 
-func mappedCluster(r *http.Request, mappings map[string]Mapping) (string, int) {
+func mappedMapping(r *http.Request, mappings map[string]Mapping) (Mapping, int) {
 	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 || len(r.TLS.VerifiedChains) == 0 {
-		return "", http.StatusUnauthorized
+		return Mapping{}, http.StatusUnauthorized
 	}
 	leaf := r.TLS.PeerCertificates[0]
 	now := time.Now()
 	if now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) || leaf.IsCA {
-		return "", http.StatusUnauthorized
+		return Mapping{}, http.StatusUnauthorized
 	}
 	var identity string
 	if len(leaf.URIs) != 1 || leaf.URIs[0] == nil {
-		return "", http.StatusForbidden
+		return Mapping{}, http.StatusForbidden
 	}
 	identity = leaf.URIs[0].String()
 	mapping, ok := mappings[identity]
 	if !ok || !mapping.Enabled {
-		return "", http.StatusForbidden
+		return Mapping{}, http.StatusForbidden
 	}
-	return mapping.ClusterID, 0
+	return mapping, 0
 }
 
-func validateHeaders(r *http.Request, route Route, clusterID string) error {
+func validateHeaders(r *http.Request, route Route, clusterID string, recoveryOnly bool) error {
 	for name := range r.Header {
 		lower := strings.ToLower(name)
 		if isUntrustedIdentityHeader(lower) {
@@ -591,10 +603,50 @@ func validateHeaders(r *http.Request, route Route, clusterID string) error {
 		}
 	}
 	values := r.Header.Values("X-Kordex-Cluster")
-	if len(values) != 1 || values[0] != clusterID {
+	if len(values) != 1 {
+		return fmt.Errorf("signed cluster header required")
+	}
+	if recoveryOnly {
+		if !isRegistrationRecoveryRoute(route.Path) || !validUUID(values[0]) || values[0] == clusterID {
+			return fmt.Errorf("recovery-only mapping cannot use this route or registration")
+		}
+	} else if values[0] != clusterID {
 		return fmt.Errorf("signed cluster differs from certificate mapping")
 	}
 	return nil
+}
+
+func isRegistrationRecoveryRoute(path string) bool {
+	switch path {
+	case "/v1/agent/registration-recovery/authorization", "/v1/agent/registration-recovery/evidence", "/v1/agent/registration-recovery/complete":
+		return true
+	default:
+		return false
+	}
+}
+
+func recoveryBodyMatchesMapping(path string, body []byte, mappedCluster, requestCluster, requestKey string) bool {
+	if rejectDuplicateJSON(body) != nil {
+		return false
+	}
+	var binding struct {
+		OldClusterID     string `json:"oldClusterId"`
+		NewClusterID     string `json:"newClusterId"`
+		NewIdentityKeyID string `json:"newIdentityKeyId"`
+		TransferReceipt  struct {
+			Receipt struct {
+				OldRegistrationID string `json:"oldRegistrationId"`
+			} `json:"receipt"`
+		} `json:"transferReceipt"`
+	}
+	if json.Unmarshal(body, &binding) != nil {
+		return false
+	}
+	oldClusterID := binding.OldClusterID
+	if path == "/v1/agent/registration-recovery/complete" {
+		oldClusterID = binding.TransferReceipt.Receipt.OldRegistrationID
+	}
+	return (path == "/v1/agent/registration-recovery/evidence" || path == "/v1/agent/registration-recovery/complete") && oldClusterID == mappedCluster && binding.NewClusterID == requestCluster && binding.NewIdentityKeyID == requestKey
 }
 
 func isUntrustedIdentityHeader(lower string) bool {

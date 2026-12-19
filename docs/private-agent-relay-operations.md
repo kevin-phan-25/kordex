@@ -54,6 +54,21 @@ The relay accepts only these method/path pairs:
 | `POST` | `/v1/agent/report` | Ed25519 request signature over exact request bytes |
 | `POST` | `/v1/agent/operations/sync` | Ed25519 request signature and API operation authorization |
 | `POST` | `/v1/agent/workload-logs/sync` | Ed25519 request signature; bounded, explicitly requested read-only pod logs |
+| `GET` | `/v1/agent/registration-recovery/authorization` | Candidate-key signature; returns only an approved recovery authorization for that exact candidate |
+| `POST` | `/v1/agent/registration-recovery/evidence` | Fresh candidate-key signature and signed local evidence; owner approval remains required |
+| `POST` | `/v1/agent/registration-recovery/complete` | Candidate-key signature and local Operator transfer receipt |
+
+A replacement client certificate may be mapped temporarily with
+`recoveryOnly: true` and the **old** registration ID. Such a mapping is
+restricted by the relay to the three registration-recovery routes, and the
+relay binds submitted evidence back to that old registration. It cannot call
+identity, enrollment, inventory, maintenance synchronization, or log routes.
+The candidate registration ID is carried in its signed request and must match
+the signed evidence. After the control plane and local Operator complete
+recovery, update the mapping to the new registration ID with `recoveryOnly:
+false` (or omit the field), then remove the temporary recovery-only entry.
+Issue the transport certificate through the customer PKI; never re-enable a
+known-compromised certificate just to reach the recovery API.
 
 Queries, escaped or noncanonical targets, path traversal, unsupported methods,
 unknown paths, invalid JSON enrollment identities, and oversized requests are

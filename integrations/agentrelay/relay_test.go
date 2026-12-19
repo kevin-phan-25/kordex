@@ -154,7 +154,7 @@ func testRequest(method, path, body string, leaf *x509.Certificate) *http.Reques
 	return r
 }
 
-func TestFiveAllowedRoutesPreserveSignedRequestBytesAndStripHeaders(t *testing.T) {
+func TestAllowedRoutesPreserveSignedRequestBytesAndStripHeaders(t *testing.T) {
 	pki := makePKI(t, testIdentity, time.Now().Add(time.Hour), []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
 	var calls atomic.Int32
 	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -218,6 +218,74 @@ func TestFiveAllowedRoutesPreserveSignedRequestBytesAndStripHeaders(t *testing.T
 	}
 	if got := calls.Load(); got != int32(len(routes)) {
 		t.Fatalf("upstream call count = %d", got)
+	}
+}
+
+func TestRecoveryOnlyMappingForwardsOnlyBoundRegistrationRecovery(t *testing.T) {
+	pki := makePKI(t, testIdentity, time.Now().Add(time.Hour), []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
+	var calls atomic.Int32
+	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+	})
+	recoveryMapping := validMapping()
+	recoveryMapping.RecoveryOnly = true
+	h := newTestHandler(t, api, []Mapping{recoveryMapping}, Options{})
+
+	// A pending replacement registration may use only the signed recovery
+	// routes. Evidence must identify the mapped old registration, the signed
+	// candidate registration, and the same candidate key as the request.
+	evidence := `{"oldClusterId":"` + testCluster + `","newClusterId":"` + otherCluster + `","newIdentityKeyId":"fixture-key"}`
+	request := testRequest(http.MethodPost, "/v1/agent/registration-recovery/evidence", evidence, pki.clientLeaf)
+	addSignedHeaders(request, otherCluster)
+	response := httptest.NewRecorder()
+	h.ServeHTTP(response, request)
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("bound recovery evidence status=%d body=%s", response.Code, response.Body.String())
+	}
+	getAuthorization := testRequest(http.MethodGet, "/v1/agent/registration-recovery/authorization", "", pki.clientLeaf)
+	addSignedHeaders(getAuthorization, otherCluster)
+	response = httptest.NewRecorder()
+	h.ServeHTTP(response, getAuthorization)
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("candidate-scoped authorization status=%d body=%s", response.Code, response.Body.String())
+	}
+	completion := `{"newClusterId":"` + otherCluster + `","newIdentityKeyId":"fixture-key","transferReceipt":{"receipt":{"oldRegistrationId":"` + testCluster + `"}}}`
+	completeRequest := testRequest(http.MethodPost, "/v1/agent/registration-recovery/complete", completion, pki.clientLeaf)
+	addSignedHeaders(completeRequest, otherCluster)
+	response = httptest.NewRecorder()
+	h.ServeHTTP(response, completeRequest)
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("bound recovery completion status=%d body=%s", response.Code, response.Body.String())
+	}
+
+	for _, test := range []struct {
+		name string
+		path string
+		body string
+	}{
+		{name: "normal identity", path: "/v1/agent/identity"},
+		{name: "inventory", path: "/v1/agent/report", body: `{"nodes":[]}`},
+		{name: "enrollment", path: "/v1/agent/enroll", body: `{"clusterId":"` + otherCluster + `"}`},
+		{name: "cross-cluster evidence", path: "/v1/agent/registration-recovery/evidence", body: `{"oldClusterId":"` + otherCluster + `","newClusterId":"` + testCluster + `","newIdentityKeyId":"fixture-key"}`},
+		{name: "wrong candidate key", path: "/v1/agent/registration-recovery/evidence", body: `{"oldClusterId":"` + testCluster + `","newClusterId":"` + otherCluster + `","newIdentityKeyId":"other-key"}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			method := http.MethodPost
+			if test.path == "/v1/agent/identity" {
+				method = http.MethodGet
+			}
+			req := testRequest(method, test.path, test.body, pki.clientLeaf)
+			addSignedHeaders(req, otherCluster)
+			res := httptest.NewRecorder()
+			h.ServeHTTP(res, req)
+			if res.Code != http.StatusForbidden {
+				t.Fatalf("recovery-only mapping status=%d, want 403", res.Code)
+			}
+		})
+	}
+	if got := calls.Load(); got != 3 {
+		t.Fatalf("upstream received %d requests; want the three scoped recovery routes", got)
 	}
 }
 

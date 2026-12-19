@@ -1,5 +1,25 @@
 # Production upgrade requirements and delivery plan
 
+Expired Agent identity candidate recovery and relay transport — 2026-12-19
+(source implemented and focused-tested; not yet deployed for live recovery):
+when the Agent's persisted identity is already expired, it now persists one
+fresh registration ID/key candidate before network activity and discards the
+expired private key from its active state. The candidate survives restart and
+cannot use the mounted bootstrap token. After trusted recovery completes, the
+Agent adopts the candidate ID from protected state while retaining the original
+deployment ID as a configuration-binding anchor. This lets recovery survive
+restarts without hand-editing identity settings. The relay now forwards the
+three existing signed registration-recovery routes. A temporary
+`recoveryOnly` client-certificate mapping can reach only those routes and
+binds evidence/completion payloads to the mapped old registration; normal
+Agent routes and mismatched cluster requests remain denied. Agent runner/state
+tests, relay route and scope tests, and Helm schema/lint validation passed.
+This is not live identity recovery: the current Mylab mapping is still
+disabled, its exposed mTLS credential must not be reused, fresh customer-PKI
+transport credentials must be installed, and owner step-up plus local
+Operator Lease/fencing checks remain required. No trust records or Leases
+were modified by this change.
+
 Agent outage and dashboard fleet-health handling — 2026-12-18 (partial
 UPG-04/UPG-05/UPG-09/UPG-13/UPG-14/UPG-18): registered Agent identities are
 valid for 24 hours; the Agent defaults to proactive rotation inside a 12-hour

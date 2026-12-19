@@ -26,12 +26,23 @@ import (
 type State struct {
 	// ClusterID is the active agent registration identity. ManagedClusterID is
 	// the permanent KORDEX cluster identity and survives registration recovery.
-	ClusterID                      string     `json:"clusterId"`
-	ManagedClusterID               string     `json:"managedClusterId,omitempty"`
-	ClusterUID                     string     `json:"clusterUid"`
-	PrivateKey                     []byte     `json:"privateKey"`
-	PendingKey                     []byte     `json:"pendingKey,omitempty"`
-	EnrollmentPending              bool       `json:"enrollmentPending,omitempty"`
+	ClusterID string `json:"clusterId"`
+	// ConfiguredRegistrationID binds local state to the registration initially
+	// selected by the deployment. After authorized recovery, the active
+	// ClusterID may advance while this deployment anchor remains stable.
+	ConfiguredRegistrationID string `json:"configuredRegistrationId,omitempty"`
+	ManagedClusterID         string `json:"managedClusterId,omitempty"`
+	ClusterUID               string `json:"clusterUid"`
+	PrivateKey               []byte `json:"privateKey"`
+	PendingKey               []byte `json:"pendingKey,omitempty"`
+	EnrollmentPending        bool   `json:"enrollmentPending,omitempty"`
+	// RecoveryPending means the expired registration was replaced locally by
+	// a fresh candidate key. The old registration remains recorded here only as
+	// a public identifier so the Operator can compare the protected Lease. The
+	// previous private key is discarded before any recovery network request.
+	RecoveryPending                bool       `json:"recoveryPending,omitempty"`
+	RecoveryOldRegistrationID      string     `json:"recoveryOldRegistrationId,omitempty"`
+	RecoveryStartedAt              *time.Time `json:"recoveryStartedAt,omitempty"`
 	Version                        int64      `json:"version"`
 	IdentityExpiresAt              *time.Time `json:"identityExpiresAt,omitempty"`
 	IdentityRenewalWindowSeconds   int64      `json:"identityRenewalWindowSeconds,omitempty"`
@@ -52,13 +63,16 @@ func (s State) Validate() error {
 		return fmt.Errorf("invalid inventory version")
 	}
 	if len(s.PrivateKey) == 0 {
-		if s.ClusterID != "" || s.ManagedClusterID != "" || s.ClusterUID != "" || len(s.PendingKey) != 0 || s.Version != 0 || s.IdentityExpiresAt != nil || s.IdentityRenewalWindowSeconds != 0 || s.IdentityLastRotatedAt != nil || s.IdentityLastRenewalFailureAt != nil || s.IdentityLastRenewalFailureCode != "" {
+		if s.ClusterID != "" || s.ConfiguredRegistrationID != "" || s.ManagedClusterID != "" || s.ClusterUID != "" || len(s.PendingKey) != 0 || s.EnrollmentPending || s.RecoveryPending || s.RecoveryOldRegistrationID != "" || s.RecoveryStartedAt != nil || s.Version != 0 || s.IdentityExpiresAt != nil || s.IdentityRenewalWindowSeconds != 0 || s.IdentityLastRotatedAt != nil || s.IdentityLastRenewalFailureAt != nil || s.IdentityLastRenewalFailureCode != "" {
 			return fmt.Errorf("incomplete stored agent identity")
 		}
 		return nil
 	}
 	if !protocol.ValidUUID(s.ClusterID) || strings.TrimSpace(s.ClusterUID) == "" || len(s.ClusterUID) > 128 {
 		return fmt.Errorf("stored agent identity is missing a valid cluster ID or UID")
+	}
+	if s.ConfiguredRegistrationID != "" && !protocol.ValidUUID(s.ConfiguredRegistrationID) {
+		return fmt.Errorf("stored deployment registration identity is invalid")
 	}
 	if s.ManagedClusterID != "" && !protocol.ValidUUID(s.ManagedClusterID) {
 		return fmt.Errorf("stored permanent managed-cluster identity is invalid")
@@ -69,7 +83,14 @@ func (s State) Validate() error {
 	if s.EnrollmentPending && (len(s.PrivateKey) == 0 || s.ClusterID == "" || s.ClusterUID == "") {
 		return fmt.Errorf("pending enrollment requires a persisted agent identity key and cluster identity")
 	}
-	for _, timestamp := range []*time.Time{s.IdentityExpiresAt, s.IdentityLastRotatedAt, s.IdentityLastRenewalFailureAt} {
+	if s.RecoveryPending {
+		if !protocol.ValidUUID(s.RecoveryOldRegistrationID) || s.RecoveryOldRegistrationID == s.ClusterID || s.RecoveryStartedAt == nil || s.EnrollmentPending || len(s.PendingKey) != 0 {
+			return fmt.Errorf("pending registration recovery state is inconsistent")
+		}
+	} else if s.RecoveryOldRegistrationID != "" || s.RecoveryStartedAt != nil {
+		return fmt.Errorf("registration recovery metadata requires a pending candidate")
+	}
+	for _, timestamp := range []*time.Time{s.IdentityExpiresAt, s.IdentityLastRotatedAt, s.IdentityLastRenewalFailureAt, s.RecoveryStartedAt} {
 		if timestamp != nil && (timestamp.IsZero() || timestamp.Location() == nil) {
 			return fmt.Errorf("invalid agent identity lifecycle timestamp")
 		}
