@@ -1,11 +1,32 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  currentActiveWorkloadIssues,
+  hasCompleteCurrentWorkloadCoverage,
   isFreshActivePodObservation,
   latestAgentReportTimestamp,
   summarizeOverviewFleetCoverage,
   summarizeWorkloadScope,
 } from '../src/lib/workload-scope.ts'
+
+test('stale active issue records are not presented as current workload failures', () => {
+  const stale = {
+    connected: false,
+    fresh: false,
+    complete: true,
+    state: 'Observed',
+    issues: [{ code: 'CrashLoopBackOff', severity: 'Critical', state: 'Active', message: 'last reported' }],
+  }
+  assert.deepEqual(currentActiveWorkloadIssues(stale), [])
+  assert.equal(currentActiveWorkloadIssues({ ...stale, connected: true, fresh: true }).length, 1)
+})
+
+test('incomplete workload coverage is not described as current health', () => {
+  assert.equal(hasCompleteCurrentWorkloadCoverage(undefined), false)
+  assert.equal(hasCompleteCurrentWorkloadCoverage({ staleClusters: 1, incompleteClusters: 0 }), false)
+  assert.equal(hasCompleteCurrentWorkloadCoverage({ staleClusters: 0, incompleteClusters: 1 }), false)
+  assert.equal(hasCompleteCurrentWorkloadCoverage({ staleClusters: 0, incompleteClusters: 0 }), true)
+})
 
 test('disconnected fleet observations are presented as historical, never current active health', () => {
   const res = summarizeWorkloadScope({

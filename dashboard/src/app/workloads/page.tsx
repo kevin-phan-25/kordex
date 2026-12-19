@@ -16,7 +16,7 @@ import type {
   WorkloadInventorySnapshot,
 } from '../../lib/types'
 import {relative} from '../../lib/format'
-import {summarizeWorkloadScope} from '../../lib/workload-scope'
+import {currentActiveWorkloadIssues, isFreshActivePodObservation, summarizeWorkloadScope} from '../../lib/workload-scope'
 
 export const dynamic = 'force-dynamic'
 export const metadata = {title: 'Workloads'}
@@ -367,10 +367,11 @@ export default async function WorkloadsPage({
                         </thead>
                         <tbody>
                           {rows.map(pod => {
-                            const active = pod.issues.filter(item => item.state === 'Active')
+                            const lastReportedActive = pod.issues.filter(item => item.state === 'Active')
+                            const active = currentActiveWorkloadIssues(pod)
                             const historical = pod.issues.filter(item => item.state === 'Historical')
                             const restarts = pod.containers.reduce((sum, container) => sum + container.restartCount, 0)
-                            const valid = pod.connected && pod.fresh && pod.complete && pod.state === 'Observed'
+                            const valid = isFreshActivePodObservation(pod)
                             const health = !valid ? 'Unknown' : active.some(item => item.severity === 'Critical') ? 'Critical' : active.length ? 'Warning' : pod.phase === 'Pending' ? 'Pending' : pod.phase === 'Succeeded' ? 'Succeeded' : pod.phase === 'Failed' ? 'Failed' : pod.phase === 'Running' && pod.ready ? 'Healthy' : 'Unknown'
                             return (
                               <tr key={`${pod.clusterId}/${pod.namespace}/${pod.uid}`}>
@@ -403,6 +404,8 @@ export default async function WorkloadsPage({
                                       ? active.map(item => (
                                           <Status key={item.code} value={item.severity === 'Critical' ? 'Critical' : item.severity === 'Warning' ? 'Warning' : 'Unknown'} label={item.code} />
                                         ))
+                                      : !valid && lastReportedActive.length > 0
+                                        ? lastReportedActive.map(item => <Status key={item.code} value="Unknown" label={`Last observed: ${item.code}`} />)
                                       : historical.length > 0
                                         ? historical.map(item => <Status key={item.code} value="Unknown" label={`Historical: ${item.code}`} />)
                                         : <span className="secondary-cell">None</span>}

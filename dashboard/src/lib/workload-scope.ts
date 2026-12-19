@@ -30,6 +30,17 @@ export function isFreshActivePodObservation(pod: Pick<FleetPodObservation, 'conn
   return Boolean(pod.connected && pod.fresh && pod.complete && pod.state === 'Observed')
 }
 
+export function currentActiveWorkloadIssues(
+  pod: Pick<FleetPodObservation, 'connected' | 'fresh' | 'complete' | 'state' | 'issues'>,
+): FleetPodObservation['issues'] {
+  if (!isFreshActivePodObservation(pod)) return []
+  return pod.issues.filter(issue => issue.state === 'Active')
+}
+
+export function hasCompleteCurrentWorkloadCoverage(summary: FleetWorkloadSummary | undefined): boolean {
+  return Boolean(summary && summary.staleClusters === 0 && summary.incompleteClusters === 0)
+}
+
 export function latestAgentReportTimestamp(
   clusters: ReadonlyArray<Pick<Cluster, 'observedAt' | 'lastHeartbeatAt'>>,
 ): string | null {

@@ -19,6 +19,7 @@ import {publicBrand, publicEdition, requireSession} from '../../lib/auth'
 import type {Campaign, Cluster, FleetWorkloadPage, Page, Summary} from '../../lib/types'
 import {relative, shortID} from '../../lib/format'
 import {fleetConnectivity} from '../../lib/fleet-connectivity'
+import {hasCompleteCurrentWorkloadCoverage} from '../../lib/workload-scope'
 
 export const dynamic = 'force-dynamic'
 export const metadata = {title: 'Overview'}
@@ -63,7 +64,7 @@ export default async function Overview() {
   const awaitingApproval = activeMaintenance.filter(item => item.phase === 'AwaitingApproval')
 
   const workload = workloadLoad.value?.summary
-  const workloadComplete = Boolean(workload && workload.staleClusters === 0 && workload.incompleteClusters === 0)
+  const workloadComplete = hasCompleteCurrentWorkloadCoverage(workload)
   const affectedPods = workload ? (workload.affectedPods ?? workload.unhealthyPods) : 0
   const nodeIssues = summary ? summary.degradedNodes + summary.unhealthyNodes + summary.unknownNodes : 0
 
@@ -121,11 +122,15 @@ export default async function Overview() {
   if (workload && affectedPods > 0) {
     attentionQueue.push({
       id: 'affected-workloads',
-      severity: 'danger',
-      title: `${workload.affectedWorkloads ?? 'Unknown'} affected workload${workload.affectedWorkloads === 1 ? '' : 's'} (${affectedPods} pods)`,
-      detail: 'Active CrashLoopBackOff, OOMKilled, or NotReady observations detected.',
+      severity: workloadComplete ? 'danger' : 'warning',
+      title: workloadComplete
+        ? `${workload.affectedWorkloads ?? 'Unknown'} affected workload${workload.affectedWorkloads === 1 ? '' : 's'} (${affectedPods} pods)`
+        : `${affectedPods} last-observed workload issue${affectedPods === 1 ? '' : 's'} (current health unknown)`,
+      detail: workloadComplete
+        ? 'Active CrashLoopBackOff, OOMKilled, or NotReady observations detected.'
+        : 'This count includes stale or incomplete cluster observations. It is historical context, not a verified current workload failure.',
       nextStep: 'Inspect workloads',
-      href: '/workloads?issueState=Active',
+      href: workloadComplete ? '/workloads?issueState=Active' : '/workloads?issueState=All',
     })
   }
   if (summary && nodeIssues > 0 && !connectivity?.allDisconnected) {
