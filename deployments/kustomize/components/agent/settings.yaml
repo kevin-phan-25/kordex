@@ -10,6 +10,7 @@ data:
   managedClusterID: REPLACE_WITH_REGISTERED_CLUSTER_UUID
   controlPlaneURL: https://REPLACE_WITH_MANAGEMENT_HOST
   maintenanceEnabled: "false"
+  identityRenewalWindow: 12h
   gatewayAuthRequired: "false"
   mtlsEnabled: "false"
   otelExporterOtlpEndpoint: ""

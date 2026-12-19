@@ -1,0 +1,96 @@
+import unittest
+
+from registration_smoke_diagnostics import summarize_agent_readiness, summarize_cluster_registration
+
+
+class RegistrationSmokeDiagnosticsTests(unittest.TestCase):
+    def test_agent_summary_is_allowlisted_and_bounds_status_values(self):
+        summarized = summarize_agent_readiness({
+            "ready": True,
+            "leader": True,
+            "consecutiveFailures": 4,
+            "lastFailureCode": "CycleFailed",
+            "identityStatus": "renewal_failed",
+            "privateKey": "synthetic-private-value",
+            "enrollmentToken": "synthetic-token-value",
+        })
+        self.assertEqual(summarized, {
+            "available": True,
+            "ready": True,
+            "leader": True,
+            "consecutiveFailures": 4,
+            "lastFailureCode": "CycleFailed",
+            "identityStatus": "renewal_failed",
+        })
+        self.assertNotIn("synthetic-private-value", repr(summarized))
+        self.assertNotIn("synthetic-token-value", repr(summarized))
+
+    def test_unknown_agent_status_values_are_not_reflected(self):
+        summarized = summarize_agent_readiness({
+            "ready": False,
+            "leader": False,
+            "consecutiveFailures": -1,
+            "lastFailureCode": ["untrusted payload"],
+            "identityStatus": ["private key material"],
+        })
+        self.assertEqual(summarized["consecutiveFailures"], None)
+        self.assertEqual(summarized["lastFailureCode"], "Unknown")
+        self.assertEqual(summarized["identityStatus"], "unknown")
+
+    def test_safe_failure_stage_is_reported_but_raw_error_is_not(self):
+        summarized = summarize_agent_readiness({
+            "ready": False,
+            "leader": True,
+            "consecutiveFailures": 2,
+            "lastFailureCode": "inventory_report_upload",
+            "identityStatus": "valid",
+            "error": "synthetic-private-token",
+        })
+        self.assertEqual(summarized["lastFailureCode"], "inventory_report_upload")
+        self.assertNotIn("synthetic-private-token", repr(summarized))
+
+    def test_safe_report_rejection_class_is_reported_without_response_text(self):
+        summarized = summarize_agent_readiness({
+            "ready": False,
+            "leader": True,
+            "consecutiveFailures": 2,
+            "lastFailureCode": "inventory_report_invalid",
+            "identityStatus": "valid",
+            "error": "synthetic-private-token",
+        })
+        self.assertEqual(summarized["lastFailureCode"], "inventory_report_invalid")
+        self.assertNotIn("synthetic-private-token", repr(summarized))
+
+    def test_safe_workload_rejection_category_is_reported(self):
+        summarized = summarize_agent_readiness({
+            "ready": False,
+            "leader": True,
+            "consecutiveFailures": 2,
+            "lastFailureCode": "inventory_report_invalid_workload_inventory_pods",
+            "identityStatus": "valid",
+        })
+        self.assertEqual(summarized["lastFailureCode"], "inventory_report_invalid_workload_inventory_pods")
+
+    def test_fixed_report_schema_category_is_reported(self):
+        summarized = summarize_agent_readiness({
+            "ready": False,
+            "leader": True,
+            "consecutiveFailures": 2,
+            "lastFailureCode": "inventory_report_invalid_node_labels",
+            "identityStatus": "valid",
+        })
+        self.assertEqual(summarized["lastFailureCode"], "inventory_report_invalid_node_labels")
+
+    def test_cluster_summary_exposes_only_connectivity_and_snapshot_version(self):
+        summarized = summarize_cluster_registration({
+            "connected": True,
+            "snapshotVersion": 7,
+            "agentPublicKey": "synthetic-public-key",
+            "credential": "synthetic-token-value",
+        })
+        self.assertEqual(summarized, {"available": True, "connected": True, "snapshotVersion": 7})
+        self.assertNotIn("synthetic-token-value", repr(summarized))
+
+
+if __name__ == "__main__":
+    unittest.main()

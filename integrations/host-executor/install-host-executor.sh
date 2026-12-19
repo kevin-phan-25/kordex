@@ -109,11 +109,11 @@ stage_artifact() {
     check_digest "$digest" "$source_deb"
     [ "$(stat -c '%u:%a' "$config")" = '0:600' ] || fail 'host executor configuration is missing or unsafe'
     validate_config "$config" || fail 'installed host executor configuration is invalid'
-    package_name=$(dpkg-deb --field "$source_deb" Package)
-    package_version=$(dpkg-deb --field "$source_deb" Version)
-package_arch=$(dpkg-deb --field "$source_deb" Architecture)
-case "$package_arch" in amd64|all) ;; *) fail 'only Debian amd64 or architecture-independent artifacts are supported' ;; esac
-python3 - "$config" "$package_name" "$package_version" "$package_arch" "$digest" <<'PY'
+    package_name=$(dpkg-deb --field -- "$source_deb" Package)
+    package_version=$(dpkg-deb --field -- "$source_deb" Version)
+    package_arch=$(dpkg-deb --field -- "$source_deb" Architecture)
+    case "$package_arch" in amd64|all) ;; *) fail 'only Debian amd64 or architecture-independent artifacts are supported' ;; esac
+    python3 - "$config" "$package_name" "$package_version" "$package_arch" "$digest" <<'PY'
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as f:
     c = json.load(f)

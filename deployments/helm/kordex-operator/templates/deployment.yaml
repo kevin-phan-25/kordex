@@ -85,6 +85,8 @@ spec:
               value: {{ .Values.k3sAdmission.sucNamespace | quote }}
             - name: KORDEX_SUC_JOB_CONTROLLER_PRINCIPAL
               value: {{ .Values.k3sAdmission.jobControllerPrincipal | quote }}
+            - name: KORDEX_SUC_TTL_AFTER_FINISHED_CONTROLLER_PRINCIPAL
+              value: {{ .Values.k3sAdmission.ttlAfterFinishedControllerPrincipal | quote }}
             {{- end }}
             {{- if .Values.rookMetrics.caConfigMap }}
             - name: KORDEX_ROOK_METRICS_CA_FILE

@@ -1,6 +1,8 @@
 package protocol
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"os"
 	"strings"
@@ -9,6 +11,39 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+func TestOperationReportAttestationBindsPermitAndReport(t *testing.T) {
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	permitDigest := strings.Repeat("a", 64)
+	report := OperationReport{OperationID: "123e4567-e89b-12d3-a456-426614174000", Sequence: 1, Phase: "Pending", Reason: "Accepted", Events: []PhaseEvent{{Sequence: 1, Phase: "Pending", Reason: "Accepted", Time: metav1.Now()}}}
+	signed, err := SignOperationReport(report, permitDigest, private)
+	if err != nil || !signed.Validate() || !VerifyOperationReportAttestation(signed, permitDigest, public) {
+		t.Fatalf("valid Agent attestation did not verify: %v", err)
+	}
+	mutated := signed
+	mutated.Reason = "Forged"
+	if VerifyOperationReportAttestation(mutated, permitDigest, public) {
+		t.Fatal("mutated report verified")
+	}
+	if VerifyOperationReportAttestation(signed, strings.Repeat("b", 64), public) {
+		t.Fatal("attestation verified against another operation permit")
+	}
+	otherPublic, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if VerifyOperationReportAttestation(signed, permitDigest, otherPublic) {
+		t.Fatal("attestation verified under an untrusted Agent identity")
+	}
+	malformed := signed
+	malformed.AgentAttestation = &OperationReportAttestation{KeyID: KeyID(public), PermitDigest: permitDigest, Signature: "not-a-signature"}
+	if malformed.Validate() {
+		t.Fatal("malformed detached signature passed report validation")
+	}
+}
 
 func TestGeneratedOfflineUpgradePolicyContract(t *testing.T) {
 	directory := os.Getenv("KORDEX_GENERATED_OFFLINE_POLICY_DIR")

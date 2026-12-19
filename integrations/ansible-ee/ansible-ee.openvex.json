@@ -1,0 +1,35 @@
+{
+  "@context": "https://openvex.dev/ns/v0.2.0",
+  "@id": "https://github.com/kevin-phan-25/kordex/security/vex/ansible-ee",
+  "author": "KORDEX Community maintainers",
+  "timestamp": "2026-12-17T18:57:20Z",
+  "version": 2,
+  "statements": [
+    {
+      "vulnerability": {
+        "name": "CVE-2026-119586"
+      },
+      "products": [
+        {
+          "@id": "pkg:apk/alpine/sqlite-libs"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The upstream SQLite advisory identifies this issue in the sqlite3 command-line shell .recover dot-command, not in the core SQLite library. The Ansible EE image contains sqlite-libs but does not install the sqlite CLI package or sqlite3 executable. The VEX is limited to this CVE and the sqlite-libs package; other SQLite findings and all other HIGH or CRITICAL findings remain gated by the scanner."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2025-47273"
+      },
+      "products": [
+        {
+          "@id": "pkg:pypi/setuptools@70.3.0"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "Trivy identifies this version only from the pinned Python image's pip/_vendor/vendor.txt metadata. The bundled pip payload contains its reduced pip/_vendor/pkg_resources code, not setuptools/package_index.py, which contains the affected PackageIndex.download implementation. The KORDEX image does not contain a setuptools 70.3.0 distribution. This statement is restricted to the exact pkg:pypi/setuptools@70.3.0 metadata finding; the image's actual installed Python packages and all other HIGH or CRITICAL findings remain subject to the normal scanner gate."
+    }
+  ]
+}

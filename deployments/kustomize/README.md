@@ -528,6 +528,13 @@ dedicated SUC namespace. Keep the native executor disabled until its topology,
 recovery, and real-host qualification requirements have passed. The current
 K3s execution limitations are tracked in
 [`production-upgrade-requirements.md`](../../docs/production-upgrade-requirements.md).
+Configure `k3sJobControllerPrincipal` and
+`k3sTTLAfterFinishedControllerPrincipal` in the operator settings to match the
+cluster's controller-manager identities. With per-controller ServiceAccount
+credentials enabled, the TTL controller has its own identity; otherwise both
+settings may use `system:kube-controller-manager`. TTL cleanup is denied until
+Kordex records durable workload recovery and remains bound to the exact
+operation Job UID.
 # Read-only agent onboarding
 
 `overlays/observe` installs only the Kordex inventory agent with read-only

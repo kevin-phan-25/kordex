@@ -15,7 +15,7 @@ const (
 	MaxWorkloadInventoryPVCs                = 512
 	MaxWorkloadInventoryNodePods            = 256
 	MaxWorkloadInventoryBlockers            = 128
-	MaxWorkloadInventoryResourceVersions    = 13
+	MaxWorkloadInventoryResourceVersions    = 14
 	MaxWorkloadInventoryStorageItems        = 256
 	MaxWorkloadInventoryPodObservations     = 2000
 	MaxWorkloadInventoryPodContainers       = 8192
@@ -75,6 +75,7 @@ type PodObservation struct {
 	DeletionAt         *time.Time             `json:"deletionAt,omitempty"`
 	QoSClass           string                 `json:"qosClass,omitempty"`
 	PriorityClass      string                 `json:"priorityClass,omitempty"`
+	Overhead           map[string]string      `json:"overhead,omitempty"`
 	Conditions         []PodConditionEvidence `json:"conditions,omitempty"`
 	Containers         []PodContainerEvidence `json:"containers"`
 	Issues             []PodIssueEvidence     `json:"issues"`
@@ -99,7 +100,8 @@ type PodConditionEvidence struct {
 
 type PodContainerEvidence struct {
 	Name                  string            `json:"name"`
-	Kind                  string            `json:"kind"` // init | container | ephemeral
+	Kind                  string            `json:"kind"`                    // init | container | ephemeral
+	RestartPolicy         string            `json:"restartPolicy,omitempty"` // Always for Kubernetes native sidecars (KEP-753)
 	Image                 string            `json:"image,omitempty"`
 	ImageID               string            `json:"imageId,omitempty"`
 	Ready                 bool              `json:"ready"`
@@ -426,7 +428,7 @@ func (w ClusterWorkloadInventory) Validate(now time.Time) error {
 	}
 	snapshotVersion := ""
 	for resource, version := range w.ResourceVersions {
-		if !slices.Contains([]string{"nodes", "pods", "deployments", "replicaSets", "statefulSets", "daemonSets", "podDisruptionBudgets", "persistentVolumes", "persistentVolumeClaims", "rookCephClusters", "longhornVolumes", "longhornNodes", "events"}, resource) || version == "0" || !validEvidenceText(version, 128) {
+		if !slices.Contains([]string{"nodes", "pods", "deployments", "replicaSets", "jobs", "statefulSets", "daemonSets", "podDisruptionBudgets", "persistentVolumes", "persistentVolumeClaims", "rookCephClusters", "longhornVolumes", "longhornNodes", "events"}, resource) || version == "0" || !validEvidenceText(version, 128) {
 			return fmt.Errorf("invalid workload inventory resource version")
 		}
 		if snapshotVersion == "" {

@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -70,6 +71,26 @@ func TestValidNodeDetailsBoundsKubernetesInventory(t *testing.T) {
 		t.Fatal("unknown taint effect accepted")
 	}
 }
+func TestValidNodeLabelsPreservesLargeCompleteSelectorEvidence(t *testing.T) {
+	labels := make(map[string]string, 414)
+	for i := 0; i < 414; i++ {
+		labels[fmt.Sprintf("node.labels.example.com/key-%03d", i)] = strings.Repeat("v", 15)
+	}
+	if !ValidNodeLabels(labels) {
+		t.Fatalf("valid complete node labels rejected: count=%d", len(labels))
+	}
+	for len(labels) <= MaxNodeLabels {
+		labels[fmt.Sprintf("node.labels.example.com/extra-%03d", len(labels))] = "v"
+	}
+	if ValidNodeLabels(labels) {
+		t.Fatalf("node labels above count bound accepted: count=%d", len(labels))
+	}
+	tooLarge := map[string]string{"node.labels.example.com/large": strings.Repeat("v", MaxNodeLabelBytes)}
+	if ValidNodeLabels(tooLarge) {
+		t.Fatal("node labels above byte bound accepted")
+	}
+}
+
 func TestUUIDValidation(t *testing.T) {
 	for _, s := range []string{"00000000-0000-0000-0000-00000000--00", "00000000000000000000000000000000", "gggggggg-0000-0000-0000-000000000000", ""} {
 		if ValidUUID(s) {

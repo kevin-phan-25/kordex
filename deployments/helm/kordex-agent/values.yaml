@@ -12,6 +12,9 @@ clusterID: ""
 managedClusterID: ""
 # Active agent registration identity. Defaults to clusterID for existing installs.
 registrationID: ""
+# Proactively rotate the Agent's short-lived Ed25519 management identity before
+# expiry. Must be from 1m to less than the server's 24h identity lifetime.
+identityRenewalWindow: 12h
 # Create this Secret separately; key: token. It is never rendered into Helm values.
 enrollmentSecretName: ""
 # Normal Helm installs create a missing identity Secret as a retained hook.

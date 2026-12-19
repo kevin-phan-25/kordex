@@ -66,6 +66,11 @@ spec:
             timeoutSeconds: 2
             failureThreshold: 2
           env:
+            - name: KORDEX_AGENT_IDENTITY_RENEWAL_WINDOW
+              valueFrom:
+                configMapKeyRef:
+                  name: kordex-agent-settings
+                  key: identityRenewalWindow
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               valueFrom:
                 configMapKeyRef:

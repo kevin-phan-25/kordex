@@ -109,13 +109,21 @@ func (s *Store) FleetWorkloadPods(ctx context.Context, org string, filter FleetP
 	if err := s.Pool.QueryRow(ctx, query, args...).Scan(&result.Total); err != nil {
 		return result, err
 	}
-	query = `SELECT p.cluster_id::text,c.name,c.site_id::text,s.name,c.fleet_id::text,f.name,c.provider,
+	query = `WITH page AS MATERIALIZED (
+	 SELECT p.* ` + fleetPodBase + fleetPodFilterSQL + ` ORDER BY c.name,p.namespace,p.pod_name,p.pod_uid LIMIT $15 OFFSET $16
+	)
+	SELECT p.cluster_id::text,c.name,c.site_id::text,s.name,c.fleet_id::text,f.name,c.provider,
  c.workload_inventory_observed_at,
  coalesce(c.workload_inventory_observed_at>now()-interval '90 seconds',false),
  coalesce(c.last_heartbeat_at>now()-interval '90 seconds' AND a.revoked_at IS NULL AND a.expires_at>now(),false),
  coalesce(c.workload_inventory->>'state','Unknown'),
  coalesce((c.workload_inventory->>'podObservationsComplete')::boolean,false),p.pod,controller.evidence
- ` + fleetPodBase + ` LEFT JOIN LATERAL (
+	 FROM page p
+	 JOIN clusters c ON c.id=p.cluster_id AND c.organization_id=p.organization_id
+	 LEFT JOIN agent_identities a ON a.cluster_id=c.id
+	 JOIN sites s ON s.id=c.site_id AND s.organization_id=c.organization_id
+	 JOIN fleets f ON f.id=c.fleet_id AND f.organization_id=c.organization_id
+	 LEFT JOIN LATERAL (
   SELECT item AS evidence
   FROM jsonb_array_elements(coalesce(c.workload_inventory->'workloads','[]'::jsonb)) AS workload(item)
   WHERE nullif(p.pod->>'ownerUid','') IS NOT NULL
@@ -124,7 +132,7 @@ func (s *Store) FleetWorkloadPods(ctx context.Context, org string, filter FleetP
     AND item->>'namespace'=p.namespace
     AND item->>'name'=p.pod->>'ownerName'
   LIMIT 1
- ) controller ON true ` + fleetPodFilterSQL + ` ORDER BY c.name,p.namespace,p.pod_name,p.pod_uid LIMIT $15 OFFSET $16`
+	 ) controller ON true ORDER BY c.name,p.namespace,p.pod_name,p.pod_uid`
 	args = append(args, filter.Limit, filter.Offset)
 	rows, err := s.Pool.Query(ctx, query, args...)
 	if err != nil {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"slices"
@@ -88,7 +89,7 @@ type RegistrationRetirementRepository interface {
 }
 
 func (s *Server) registerFleetRoutes(mux *http.ServeMux) {
-	for _, route := range []string{"GET /v1/organizations/{organizationID}/fleets", "POST /v1/organizations/{organizationID}/fleets", "GET /v1/organizations/{organizationID}/clusters", "POST /v1/organizations/{organizationID}/clusters", "GET /v1/organizations/{organizationID}/workloads/pods", "GET /v1/organizations/{organizationID}/workloads/events", "GET /v1/organizations/{organizationID}/workloads/incidents", "POST /v1/organizations/{organizationID}/workloads/log-requests", "GET /v1/organizations/{organizationID}/workloads/log-requests/{requestID}", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/revoke", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/nodes", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-policies", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads/pods", "GET /v1/organizations/{organizationID}/memberships", "PUT /v1/organizations/{organizationID}/memberships"} {
+	for _, route := range []string{"GET /v1/organizations/{organizationID}/fleets", "POST /v1/organizations/{organizationID}/fleets", "GET /v1/organizations/{organizationID}/clusters", "POST /v1/organizations/{organizationID}/clusters", "GET /v1/organizations/{organizationID}/maintenance-readiness", "POST /v1/organizations/{organizationID}/maintenance-plans/dry-run", "GET /v1/organizations/{organizationID}/workloads/pods", "GET /v1/organizations/{organizationID}/workloads/events", "GET /v1/organizations/{organizationID}/workloads/incidents", "POST /v1/organizations/{organizationID}/workloads/log-requests", "GET /v1/organizations/{organizationID}/workloads/log-requests/{requestID}", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/revoke", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/nodes", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-policies", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-readiness", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads/pods", "GET /v1/organizations/{organizationID}/memberships", "PUT /v1/organizations/{organizationID}/memberships"} {
 		mux.Handle(route, s.auth(http.HandlerFunc(s.fleetAdmin)))
 	}
 	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries", s.auth(http.HandlerFunc(s.registrationRecoveryAdmin)))
@@ -368,6 +369,12 @@ func (s *Server) fleetAdmin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		write(w, 200, catalog)
+	case "GET /v1/organizations/{organizationID}/maintenance-readiness":
+		s.handleFleetMaintenanceReadiness(w, r, repo, org)
+	case "POST /v1/organizations/{organizationID}/maintenance-plans/dry-run":
+		s.handleMaintenancePlanDryRun(w, r, repo, org)
+	case "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-readiness":
+		s.handleMaintenanceReadiness(w, r, repo, org, cluster)
 	case "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads":
 		wlRepo, ok := s.repo.(WorkloadInventoryRepository)
 		if !ok {
@@ -434,6 +441,313 @@ func (s *Server) fleetAdmin(w http.ResponseWriter, r *http.Request) {
 			"items": pageItems, "limit": limit, "offset": offset,
 		})
 	}
+}
+
+const (
+	readinessPageSize    = 500
+	maxReadinessClusters = 2000
+	maxReadinessNodes    = protocol.MaxNodes
+)
+
+var (
+	errReadinessClusterLimit = &readinessLimitError{code: "fleet_size_limit_exceeded"}
+	errReadinessNodeLimit    = &readinessLimitError{code: "cluster_node_limit_exceeded"}
+)
+
+type readinessLimitError struct{ code string }
+
+func (e *readinessLimitError) Error() string { return e.code }
+
+func listAllClusters(ctx context.Context, repo FleetRepository, org string) ([]store.Cluster, error) {
+	seen := map[string]struct{}{}
+	out := []store.Cluster{}
+	for offset := 0; ; offset += readinessPageSize {
+		page, err := repo.ListClusters(ctx, org, readinessPageSize, offset)
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range page {
+			if _, dup := seen[c.ID]; dup {
+				continue
+			}
+			seen[c.ID] = struct{}{}
+			out = append(out, c)
+			if len(out) > maxReadinessClusters {
+				return nil, errReadinessClusterLimit
+			}
+		}
+		if len(page) < readinessPageSize {
+			break
+		}
+	}
+	return out, nil
+}
+
+func listAllNodes(ctx context.Context, repo FleetRepository, org, clusterID string) ([]protocol.Node, error) {
+	seen := map[string]struct{}{}
+	out := []protocol.Node{}
+	for offset := 0; ; offset += readinessPageSize {
+		page, err := repo.ListNodes(ctx, org, clusterID, readinessPageSize, offset)
+		if err != nil {
+			return nil, err
+		}
+		for _, n := range page {
+			key := n.UID
+			if key == "" {
+				key = n.Name
+			}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, n)
+			if len(out) > maxReadinessNodes {
+				return nil, errReadinessNodeLimit
+			}
+		}
+		if len(page) < readinessPageSize {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (s *Server) buildReadinessInput(ctx context.Context, repo FleetRepository, org string, c store.Cluster, now time.Time) (protocol.ReadinessAssessmentInput, error) {
+	nodes, err := listAllNodes(ctx, repo, org, c.ID)
+	if err != nil {
+		return protocol.ReadinessAssessmentInput{}, err
+	}
+	catalogSnap, err := repo.MaintenancePolicyCatalog(ctx, org, c.ID)
+	if err != nil {
+		return protocol.ReadinessAssessmentInput{}, err
+	}
+	var catalog *protocol.MaintenancePolicyCatalog
+	if catalogSnap.ObservedAt != nil || len(catalogSnap.Items) > 0 || catalogSnap.Capabilities != nil {
+		catalog = &protocol.MaintenancePolicyCatalog{
+			Items:        catalogSnap.Items,
+			Capabilities: catalogSnap.Capabilities,
+		}
+		if catalogSnap.ObservedAt != nil {
+			catalog.ObservedAt = *catalogSnap.ObservedAt
+		}
+	}
+	var wlInv *protocol.ClusterWorkloadInventory
+	var wlObs *time.Time
+	wlFresh := false
+	if wlRepo, ok := s.repo.(WorkloadInventoryRepository); ok {
+		wlSnap, err := wlRepo.ClusterWorkloadInventory(ctx, org, c.ID)
+		if err != nil {
+			return protocol.ReadinessAssessmentInput{}, err
+		}
+		wlInv = wlSnap.Inventory
+		wlObs = wlSnap.ObservedAt
+		wlFresh = wlSnap.Fresh
+	}
+	invFresh := c.ObservedAt != nil && now.Sub(*c.ObservedAt) <= 90*time.Second
+	return protocol.ReadinessAssessmentInput{
+		ClusterID:                  c.ID,
+		ClusterName:                c.Name,
+		Connected:                  c.Connected,
+		RegistrationLifecycleState: c.RegistrationLifecycleState,
+		AgentIdentityStatus:        c.AgentIdentityStatus,
+		AgentIdentityExpiresAt:     c.AgentIdentityExpiresAt,
+		LastHeartbeatAt:            c.LastHeartbeatAt,
+		InventoryObservedAt:        c.ObservedAt,
+		InventoryFresh:             invFresh,
+		Nodes:                      nodes,
+		WorkloadInventory:          wlInv,
+		WorkloadInventoryObserved:  wlObs,
+		WorkloadInventoryFresh:     wlFresh,
+		PolicyCatalog:              catalog,
+		PolicyCatalogObserved:      catalogSnap.ObservedAt,
+		PolicyCatalogFresh:         catalogSnap.Fresh,
+	}, nil
+}
+
+type readinessSnapshotProvider interface {
+	ReadinessFleetSnapshot(ctx context.Context, org, clusterFilter string, maxClusters, maxNodesPerCluster int) ([]store.ReadinessClusterSnapshot, error)
+}
+
+func snapshotToReadinessInput(snap store.ReadinessClusterSnapshot, now time.Time) protocol.ReadinessAssessmentInput {
+	var catalog *protocol.MaintenancePolicyCatalog
+	if snap.PolicyCatalog.ObservedAt != nil || len(snap.PolicyCatalog.Items) > 0 || snap.PolicyCatalog.Capabilities != nil {
+		catalog = &protocol.MaintenancePolicyCatalog{
+			Items:        snap.PolicyCatalog.Items,
+			Capabilities: snap.PolicyCatalog.Capabilities,
+		}
+		if snap.PolicyCatalog.ObservedAt != nil {
+			catalog.ObservedAt = *snap.PolicyCatalog.ObservedAt
+		}
+	}
+	c := snap.Cluster
+	invFresh := c.ObservedAt != nil && now.Sub(*c.ObservedAt) <= 90*time.Second
+	return protocol.ReadinessAssessmentInput{
+		ClusterID:                  c.ID,
+		ClusterName:                c.Name,
+		Connected:                  c.Connected,
+		RegistrationLifecycleState: c.RegistrationLifecycleState,
+		AgentIdentityStatus:        c.AgentIdentityStatus,
+		AgentIdentityExpiresAt:     c.AgentIdentityExpiresAt,
+		LastHeartbeatAt:            c.LastHeartbeatAt,
+		InventoryObservedAt:        c.ObservedAt,
+		InventoryFresh:             invFresh,
+		Nodes:                      snap.Nodes,
+		WorkloadInventory:          snap.WorkloadInventory.Inventory,
+		WorkloadInventoryObserved:  snap.WorkloadInventory.ObservedAt,
+		WorkloadInventoryFresh:     snap.WorkloadInventory.Fresh,
+		PolicyCatalog:              catalog,
+		PolicyCatalogObserved:      snap.PolicyCatalog.ObservedAt,
+		PolicyCatalogFresh:         snap.PolicyCatalog.Fresh,
+		ReservedNodes:              snap.ReservedNodeUIDs,
+	}
+}
+
+func (s *Server) loadReadinessInputs(ctx context.Context, repo FleetRepository, org, clusterFilter string, now time.Time) ([]protocol.ReadinessAssessmentInput, error) {
+	if snapRepo, ok := repo.(readinessSnapshotProvider); ok {
+		snaps, err := snapRepo.ReadinessFleetSnapshot(ctx, org, clusterFilter, maxReadinessClusters, protocol.MaxNodes)
+		if err != nil {
+			if errors.Is(err, store.ErrFleetReadinessLimitExceeded) {
+				return nil, &readinessLimitError{code: "fleet_size_limit_exceeded"}
+			}
+			if errors.Is(err, store.ErrClusterNodeLimitExceeded) {
+				return nil, &readinessLimitError{code: "cluster_node_limit_exceeded"}
+			}
+			return nil, err
+		}
+		inputs := make([]protocol.ReadinessAssessmentInput, 0, len(snaps))
+		for _, snap := range snaps {
+			inputs = append(inputs, snapshotToReadinessInput(snap, now))
+		}
+		return inputs, nil
+	}
+	clusters, err := listAllClusters(ctx, repo, org)
+	if err != nil {
+		return nil, err
+	}
+	inputs := make([]protocol.ReadinessAssessmentInput, 0, len(clusters))
+	for _, c := range clusters {
+		if clusterFilter != "" && c.ID != clusterFilter {
+			continue
+		}
+		in, err := s.buildReadinessInput(ctx, repo, org, c, now)
+		if err != nil {
+			return nil, err
+		}
+		inputs = append(inputs, in)
+	}
+	return inputs, nil
+}
+
+func (s *Server) handleMaintenanceReadiness(w http.ResponseWriter, r *http.Request, repo FleetRepository, org, cluster string) {
+	var opsFilter []protocol.ReadinessOperation
+	for key, values := range r.URL.Query() {
+		if key != "operation" || len(values) != 1 {
+			problem(w, 400, "invalid_readiness_query")
+			return
+		}
+		op, ok := protocol.ParseReadinessOperation(values[0])
+		if !ok {
+			problem(w, 400, "invalid_readiness_operation")
+			return
+		}
+		opsFilter = []protocol.ReadinessOperation{op}
+	}
+	now := time.Now().UTC()
+	inputs, err := s.loadReadinessInputs(r.Context(), repo, org, cluster, now)
+	if err != nil {
+		if lim, ok := err.(*readinessLimitError); ok {
+			problem(w, 413, lim.code)
+			return
+		}
+		s.failure(w, r, err)
+		return
+	}
+	if len(inputs) == 0 {
+		problem(w, 404, "not_found")
+		return
+	}
+	input := inputs[0]
+	input.OperationsFilter = opsFilter
+	report := protocol.AssessMaintenanceReadiness(input, now)
+	if err := report.Validate(); err != nil {
+		problem(w, 500, "readiness_invariant_violation")
+		return
+	}
+	write(w, 200, report)
+}
+
+func (s *Server) handleFleetMaintenanceReadiness(w http.ResponseWriter, r *http.Request, repo FleetRepository, org string) {
+	op := protocol.OperationDrainAndVerify
+	for key, values := range r.URL.Query() {
+		if key != "operation" || len(values) != 1 {
+			problem(w, 400, "invalid_readiness_query")
+			return
+		}
+		parsed, ok := protocol.ParseReadinessOperation(values[0])
+		if !ok {
+			problem(w, 400, "invalid_readiness_operation")
+			return
+		}
+		op = parsed
+	}
+	now := time.Now().UTC()
+	inputs, err := s.loadReadinessInputs(r.Context(), repo, org, "", now)
+	if err != nil {
+		if lim, ok := err.(*readinessLimitError); ok {
+			problem(w, 413, lim.code)
+			return
+		}
+		s.failure(w, r, err)
+		return
+	}
+	summary := protocol.AssessFleetMaintenanceReadiness(org, inputs, op, now)
+	if err := summary.Validate(); err != nil {
+		problem(w, 500, "readiness_invariant_violation")
+		return
+	}
+	write(w, 200, summary)
+}
+
+func (s *Server) handleMaintenancePlanDryRun(w http.ResponseWriter, r *http.Request, repo FleetRepository, org string) {
+	var req protocol.MaintenancePlanRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	clusterFilter := map[string]bool{}
+	for _, cid := range req.ClusterIDs {
+		if !validID(cid) {
+			problem(w, 400, "invalid_cluster_id")
+			return
+		}
+		clusterFilter[cid] = true
+	}
+	if err := req.Validate(); err != nil {
+		problem(w, 400, "invalid_maintenance_plan_request")
+		return
+	}
+	now := time.Now().UTC()
+	allInputs, err := s.loadReadinessInputs(r.Context(), repo, org, "", now)
+	if err != nil {
+		if lim, ok := err.(*readinessLimitError); ok {
+			problem(w, 413, lim.code)
+			return
+		}
+		s.failure(w, r, err)
+		return
+	}
+	inputs := make([]protocol.ReadinessAssessmentInput, 0, len(allInputs))
+	for _, in := range allInputs {
+		if len(clusterFilter) > 0 && !clusterFilter[in.ClusterID] {
+			continue
+		}
+		inputs = append(inputs, in)
+	}
+	plan, err := protocol.PlanFleetMaintenance(org, inputs, req, now)
+	if err != nil {
+		problem(w, 400, "invalid_maintenance_plan_request")
+		return
+	}
+	write(w, 200, plan)
 }
 
 func fleetIssueIncidentFilter(w http.ResponseWriter, r *http.Request) (store.FleetIssueIncidentFilter, bool) {
@@ -842,8 +1156,12 @@ func (s *Server) agent(w http.ResponseWriter, r *http.Request) {
 	// Inventory has its own larger bound; decode() intentionally caps administrative bodies at 16 KiB.
 	d := json.NewDecoder(bytes.NewReader(body))
 	d.DisallowUnknownFields()
-	if r.Header.Get("Content-Type") != "application/json" || d.Decode(&report) != nil || d.Decode(new(any)) != io.EOF || !validReport(report, time.Now()) {
+	if r.Header.Get("Content-Type") != "application/json" || d.Decode(&report) != nil || d.Decode(new(any)) != io.EOF {
 		problem(w, 400, "invalid_report")
+		return
+	}
+	if reason := reportValidationReason(report, time.Now()); reason != "" {
+		write(w, http.StatusBadRequest, map[string]string{"error": "invalid_report", "reason": reason})
 		return
 	}
 	if err = repo.AcceptReport(r.Context(), cluster, key.KeyID, nonce, report); err != nil {
@@ -864,30 +1182,41 @@ func validText(s string, max int) bool {
 	return true
 }
 func validReport(v protocol.Report, now time.Time) bool {
+	return reportValidationReason(v, now) == ""
+}
+
+// reportValidationReason returns only a stable schema category. It never
+// reflects inventory values, which can contain customer-controlled metadata.
+func reportValidationReason(v protocol.Report, now time.Time) string {
 	if !validText(v.ClusterUID, 128) || v.Version < 1 || v.ObservedAt.Before(now.Add(-protocol.ClockSkew)) || v.ObservedAt.After(now.Add(protocol.ClockSkew)) || !validText(v.KubernetesVersion, 128) || v.Nodes == nil || len(v.Nodes) > protocol.MaxNodes {
-		return false
+		return "report_header"
 	}
 	if v.PolicyCatalog != nil && v.PolicyCatalog.Validate(now) != nil {
-		return false
+		return "policy_catalog"
 	}
 	if v.ClusterCapabilities != nil && v.ClusterCapabilities.Validate(now) != nil {
-		return false
+		return "cluster_capabilities"
 	}
-	if v.WorkloadInventory != nil && v.WorkloadInventory.Validate(now) != nil {
-		return false
+	if v.WorkloadInventory != nil {
+		if err := v.WorkloadInventory.Validate(now); err != nil {
+			return workloadInventoryValidationReason(err)
+		}
 	}
 	uids := map[string]bool{}
 	names := map[string]bool{}
 	metricBytes := 0
 	for _, node := range v.Nodes {
-		if !protocol.ValidNodeLabels(node.Labels) || !protocol.ValidNodeDetails(node, now) {
-			return false
+		if !protocol.ValidNodeLabels(node.Labels) {
+			return "node_labels"
+		}
+		if !protocol.ValidNodeDetails(node, now) {
+			return "node_details"
 		}
 		if node.Lifecycle != nil && node.Lifecycle.Validate() != nil {
-			return false
+			return "node_lifecycle"
 		}
 		if !validText(node.UID, 128) || !validText(node.Name, 253) || uids[node.UID] || names[node.Name] {
-			return false
+			return "node_identity"
 		}
 		uids[node.UID] = true
 		names[node.Name] = true
@@ -899,12 +1228,37 @@ func validReport(v protocol.Report, now time.Time) bool {
 			limit int
 		}{{node.OSImage, 256}, {node.KernelVersion, 256}, {node.KubeletVersion, 256}, {node.Architecture, 256}, {node.ContainerRuntime, 256}, {node.Zone, 256}, {node.ProviderID, 512}} {
 			if len(field.value) > field.limit || (!validText(field.value, field.limit) && field.value != "") {
-				return false
+				return "node_metadata"
 			}
 		}
 	}
 	if metricBytes > protocol.MaxWorkloadInventoryMetricUsageBytes {
-		return false
+		return "node_metric_usage"
 	}
-	return true
+	return ""
+}
+
+// Workload inventory validation errors are fixed protocol messages. Map them
+// to a closed set of diagnostic categories; never return an error or report
+// field that could contain customer-controlled inventory data.
+func workloadInventoryValidationReason(err error) string {
+	message := err.Error()
+	switch {
+	case strings.Contains(message, "event"):
+		return "workload_inventory_events"
+	case strings.Contains(message, "pod"):
+		return "workload_inventory_pods"
+	case strings.Contains(message, "metric"):
+		return "workload_inventory_metrics"
+	case strings.Contains(message, "resource version"):
+		return "workload_inventory_resource_versions"
+	case strings.Contains(message, "storage"):
+		return "workload_inventory_storage"
+	case strings.Contains(message, "node"):
+		return "workload_inventory_node_safety"
+	case strings.Contains(message, "workload inventory"):
+		return "workload_inventory_header"
+	default:
+		return "workload_inventory_other"
+	}
 }

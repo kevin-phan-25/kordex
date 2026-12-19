@@ -769,18 +769,18 @@ class DeploymentParityTests(unittest.TestCase):
             }
 
         read_only_profiles = (
-            ("helm-disabled", self.helm_objects["agent"], {"kordex-agent-agent", "kordex-hub-connection"}),
-            ("kustomize-observe", self.kustom_observe, {"kordex-agent", "kordex-hub-connection"}),
+            ("helm-disabled", self.helm_objects["agent"], {"kordex-agent-agent", "kordex-hub-connection", "kordex-operator-capabilities"}),
+            ("kustomize-observe", self.kustom_observe, {"kordex-agent", "kordex-hub-connection", "kordex-operator-capabilities"}),
             ("kustomize-observe-logs", self.kustom_observe_logs,
-             {"kordex-agent", "kordex-hub-connection"}),
+             {"kordex-agent", "kordex-hub-connection", "kordex-operator-capabilities"}),
             ("kustomize-self-managed", self.kustom_spoke,
-             {"kordex-agent", "kordex-hub-connection"}),
+             {"kordex-agent", "kordex-hub-connection", "kordex-operator-capabilities"}),
             ("kustomize-self-managed-private-ca", self.kustom_private_ca_spoke,
-             {"kordex-agent", "kordex-hub-connection"}),
+             {"kordex-agent", "kordex-hub-connection", "kordex-operator-capabilities"}),
             ("kustomize-production", self.kustom_gke_production,
-             {"kordex-agent", "kordex-hub-connection"}),
+             {"kordex-agent", "kordex-hub-connection", "kordex-operator-capabilities"}),
             ("kustomize-restricted-egress", self.kustom_gke_restricted_egress,
-             {"kordex-agent", "kordex-hub-connection"}),
+             {"kordex-agent", "kordex-hub-connection", "kordex-operator-capabilities"}),
         )
         for deployment, objects, expected_lease_names in read_only_profiles:
             with self.subTest(deployment=deployment):
@@ -809,12 +809,12 @@ class DeploymentParityTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     verbs_for(rules, "operations.kordex.local", "maintenancepolicies"),
-                    set(),
-                    "read-only enrollment must not include maintenance-only policy access",
+                    {"get", "list"},
+                    "maintenance-disabled profiles may read but not mutate policy catalog entries",
                 )
                 self.assertEqual(
                     verbs_for(rules, "coordination.k8s.io", "leases", "kordex-operator-capabilities"),
-                    set(), "maintenance-disabled profile must not read the operator capability Lease",
+                    {"get"}, "read-only capability reporting must only get the exact operator capability Lease",
                 )
                 ledger_rules = [rule for rule in rules
                                 if rule.get("__namespace") == "kordex-operations-ledger"

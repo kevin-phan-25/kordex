@@ -940,6 +940,99 @@ def check_cluster_readonly(
     return findings
 
 
+def check_agent_identity_state(state_path: Path, now: Optional[datetime.datetime] = None) -> List[DoctorFinding]:
+    """Read only non-secret lifecycle metadata from a protected Agent state file."""
+    if state_path.is_symlink() or any(parent.is_symlink() for parent in state_path.parents):
+        return [DoctorFinding("agent.identity.state", "cluster", "ERROR", "Agent identity state path must not traverse symlinks", remediation="Use the protected regular state file mounted for the Agent")]
+    try:
+        path_info = state_path.lstat()
+        if not stat.S_ISREG(path_info.st_mode) or path_info.st_mode & 0o077:
+            raise ValueError("state file must be a regular file inaccessible to group and other users")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(state_path), flags)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != (path_info.st_dev, path_info.st_ino) or info.st_mode & 0o077:
+                raise ValueError("state file changed or has unsafe permissions")
+            raw = os.read(fd, 8193)
+        finally:
+            os.close(fd)
+        if len(raw) > 8192:
+            raise ValueError("state file exceeds the supported size limit")
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("state file must contain a JSON object")
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        return [DoctorFinding("agent.identity.state", "cluster", "ERROR", "Could not safely read Agent identity lifecycle metadata", detail=str(exc), remediation="Check the protected state file path and permissions; do not print or copy its contents")]
+
+    findings: List[DoctorFinding] = []
+    expires: Optional[datetime.datetime] = None
+    expires_raw = data.get("identityExpiresAt")
+    if not isinstance(expires_raw, str):
+        findings.append(DoctorFinding("agent.identity.expiry", "cluster", "INCOMPLETE", "Agent identity expiry is not recorded", remediation="Run an Agent build with identity lifecycle reporting and preserve its protected state metadata"))
+    else:
+        try:
+            expires = datetime.datetime.fromisoformat(expires_raw.replace("Z", "+00:00"))
+            if expires.tzinfo is None:
+                raise ValueError("expiry timestamp has no timezone")
+            expires = expires.astimezone(datetime.timezone.utc)
+        except ValueError:
+            return [DoctorFinding("agent.identity.expiry", "cluster", "ERROR", "Agent identity expiry timestamp is invalid", remediation="Inspect Agent identity through the supported recovery workflow")]
+
+    observed = (now or datetime.datetime.now(datetime.timezone.utc)).astimezone(datetime.timezone.utc)
+    window_seconds = data.get("identityRenewalWindowSeconds", 12 * 60 * 60)
+    if not isinstance(window_seconds, int) or window_seconds < 60 or window_seconds >= 24 * 60 * 60:
+        findings.append(DoctorFinding("agent.identity.renewal_window", "cluster", "ERROR", "Configured Agent identity renewal window is invalid", remediation="Set KORDEX_AGENT_IDENTITY_RENEWAL_WINDOW to a duration from 1m to under 24h"))
+        return findings
+
+    failure_at = data.get("identityLastRenewalFailureAt")
+    failure_code = data.get("identityLastRenewalFailureCode", "")
+    allowed_failure_codes = {"hub_unavailable", "identity_expired", "identity_rejected", "rotation_rejected", "rotation_unavailable"}
+    rotated: Optional[datetime.datetime] = None
+    rotated_raw = data.get("identityLastRotatedAt")
+    if isinstance(rotated_raw, str):
+        try:
+            rotated = datetime.datetime.fromisoformat(rotated_raw.replace("Z", "+00:00"))
+            if rotated.tzinfo is None:
+                raise ValueError("rotation timestamp has no timezone")
+            rotated = rotated.astimezone(datetime.timezone.utc)
+        except ValueError:
+            findings.append(DoctorFinding("agent.identity.renewal_history", "cluster", "ERROR", "Agent rotation timestamp is invalid", remediation="Preserve this state and investigate with KORDEX Doctor"))
+            rotated = None
+    if rotated is not None and expires is not None:
+        alignment = (expires - rotated).total_seconds() - 24 * 60 * 60
+        if abs(alignment) > 300:
+            findings.append(DoctorFinding("agent.identity.clock", "cluster", "WARN", "Agent and Hub identity timestamps differ by more than five minutes", detail=f"estimatedClockAlignmentSeconds={int(alignment)}", remediation="Verify time synchronization on the Agent node and Hub before relying on expiry margins"))
+    if bool(failure_at) != bool(failure_code) or (failure_code and failure_code not in allowed_failure_codes):
+        findings.append(DoctorFinding("agent.identity.renewal_history", "cluster", "ERROR", "Agent renewal failure metadata is inconsistent", remediation="Preserve this state and use the supported identity recovery workflow"))
+    elif failure_code:
+        try:
+            failure_time = datetime.datetime.fromisoformat(str(failure_at).replace("Z", "+00:00"))
+            if failure_time.tzinfo is None:
+                raise ValueError("failure timestamp has no timezone")
+        except ValueError:
+            findings.append(DoctorFinding("agent.identity.renewal_history", "cluster", "ERROR", "Agent renewal failure timestamp is invalid", remediation="Preserve this state and use the supported identity recovery workflow"))
+        else:
+            findings.append(DoctorFinding("agent.identity.renewal_history", "cluster", "WARN", "A previous Agent identity renewal failure is recorded", detail=f"failureCode={failure_code}; failureAt={failure_time.astimezone(datetime.timezone.utc).isoformat()}", remediation="Verify Hub and relay reachability, then confirm a successful identity rotation before expiry"))
+    elif rotated is None and not isinstance(rotated_raw, str):
+        findings.append(DoctorFinding("agent.identity.renewal_history", "cluster", "INCOMPLETE", "No successful Agent identity rotation timestamp is recorded", remediation="Use an Agent build that records rotation status; do not infer renewal from connectivity alone"))
+    elif rotated is not None:
+        findings.append(DoctorFinding("agent.identity.renewal_history", "cluster", "PASS", "Last successful Agent identity rotation is recorded", detail=f"lastRotatedAt={rotated.isoformat()}"))
+
+    if expires is None:
+        return findings
+    remaining = int((expires - observed).total_seconds())
+    if remaining <= 0:
+        findings.append(DoctorFinding("agent.identity.expiry", "cluster", "ERROR", "Agent management identity is expired; normal rotation cannot authenticate", detail=f"expiresAt={expires.isoformat()}; remainingSeconds={remaining}", remediation="Use the authorized two-person registration recovery process; do not reuse the expired key or recreate the cluster registration"))
+        findings.append(DoctorFinding("agent.identity.recovery", "cluster", "INCOMPLETE", "Recovery eligibility cannot be established from Agent state alone", remediation="Check live recovery prerequisites, protected Lease and fencing through the supported read-only recovery assessment"))
+    elif remaining <= window_seconds:
+        status = "ERROR" if failure_code else "WARN"
+        summary = "Agent identity renewal is due and a renewal failure is recorded" if failure_code else "Agent identity is inside its configured renewal window"
+        findings.append(DoctorFinding("agent.identity.expiry", "cluster", status, summary, detail=f"expiresAt={expires.isoformat()}; remainingSeconds={remaining}; renewalWindowSeconds={window_seconds}", remediation="Restore Hub and relay reachability and verify proactive identity rotation before expiry"))
+    else:
+        findings.append(DoctorFinding("agent.identity.expiry", "cluster", "PASS", "Agent management identity is valid and outside its renewal window", detail=f"expiresAt={expires.isoformat()}; remainingSeconds={remaining}; renewalWindowSeconds={window_seconds}"))
+    return findings
+
 def check_cluster_metrics_coverage(target: Sequence[str]) -> List[DoctorFinding]:
     """Report resource-metrics coverage without treating it as cluster connectivity."""
     try:
@@ -1101,6 +1194,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--oidc-issuer", default=None, help="Live OIDC issuer URL (skipped under --offline)")
     p.add_argument("--postgres-endpoint", default=None, help="Live PostgreSQL host:port (skipped under --offline)")
     p.add_argument("--namespace", default="kordex-system", help="Kubernetes namespace for --cluster")
+    p.add_argument("--agent-identity-state", type=Path, default=None, help="Read non-secret lifecycle metadata from a protected Agent state file")
     p.add_argument("--kubeconfig", type=Path, default=None, help="Explicit kubeconfig for --cluster")
     p.add_argument("--context", default=None, help="Explicit Kubernetes context for --cluster")
     p.add_argument("--expected-cluster-uid", default=None, help="Expected kube-system namespace UID for --cluster")
@@ -1119,7 +1213,14 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    run_all = not (args.preflight or args.cluster or args.security or args.host_executor or args.recovery_readiness)
+    run_all = not (
+        args.preflight
+        or args.cluster
+        or args.security
+        or args.host_executor
+        or args.recovery_readiness
+        or args.agent_identity_state is not None
+    )
 
     findings: List[DoctorFinding] = []
     findings.extend(check_host_prerequisites())
@@ -1157,6 +1258,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.api_url, args.token_file, args.organization_id, args.cluster_id,
             args.api_ca, args.agent_cert, args.renewal_window_hours, args.offline,
         ))
+    if args.agent_identity_state is not None:
+        findings.extend(check_agent_identity_state(args.agent_identity_state))
 
     sanitized = [
         DoctorFinding(

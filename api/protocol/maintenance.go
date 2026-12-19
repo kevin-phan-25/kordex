@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -184,7 +185,63 @@ type OperationReport struct {
 	UpgradeCheckpoint         *UpgradeCheckpoint         `json:"upgradeCheckpoint,omitempty"`
 	K3sUpgradeCheckpoint      *K3sUpgradeCheckpoint      `json:"k3sUpgradeCheckpoint,omitempty"`
 	ProviderUpgradeCheckpoint *ProviderUpgradeCheckpoint `json:"providerUpgradeCheckpoint,omitempty"`
+	// AgentAttestation is a durable Ed25519 signature over this report and the
+	// digest of its exact signed maintenance permit. It authenticates the
+	// Agent's attestation of the Operator's accepted host evidence; it is not a
+	// host-held key or independent hardware attestation.
+	AgentAttestation *OperationReportAttestation `json:"agentAttestation,omitempty"`
 }
+
+// OperationReportAttestation makes a maintenance report independently
+// verifiable after the request's transport signature and nonce have expired.
+// The signing key is the existing short-lived Agent identity key.
+type OperationReportAttestation struct {
+	KeyID        string `json:"keyId"`
+	PermitDigest string `json:"permitDigest"`
+	Signature    string `json:"signature"`
+}
+
+const OperationReportAttestationDomain = "kordex.operation-report.v1\n"
+
+type operationReportSigningEnvelope struct {
+	PermitDigest string          `json:"permitDigest"`
+	KeyID        string          `json:"keyId"`
+	Report       OperationReport `json:"report"`
+}
+
+// SignOperationReport adds a detached signature using the Agent identity that
+// already authenticates management API requests.
+func SignOperationReport(report OperationReport, permitDigest string, key ed25519.PrivateKey) (OperationReport, error) {
+	if len(key) != ed25519.PrivateKeySize || !ValidSHA256Digest(permitDigest) {
+		return report, fmt.Errorf("invalid operation report signer or identity")
+	}
+	public := key.Public().(ed25519.PublicKey)
+	keyID := KeyID(public)
+	payload, err := operationReportSigningBytes(report, permitDigest, keyID)
+	if err != nil {
+		return report, err
+	}
+	report.AgentAttestation = &OperationReportAttestation{KeyID: keyID, PermitDigest: permitDigest, Signature: Proof(key, append([]byte(OperationReportAttestationDomain), payload...))}
+	return report, nil
+}
+
+// VerifyOperationReportAttestation checks the detached report signature using
+// the public key already registered for the authenticated Agent identity.
+func VerifyOperationReportAttestation(report OperationReport, permitDigest string, public ed25519.PublicKey) bool {
+	if report.AgentAttestation == nil || len(public) != ed25519.PublicKeySize || report.AgentAttestation.KeyID != KeyID(public) || report.AgentAttestation.PermitDigest != permitDigest {
+		return false
+	}
+	payload, err := operationReportSigningBytes(report, permitDigest, report.AgentAttestation.KeyID)
+	return err == nil && VerifyProof(public, append([]byte(OperationReportAttestationDomain), payload...), report.AgentAttestation.Signature)
+}
+
+func operationReportSigningBytes(report OperationReport, permitDigest, keyID string) ([]byte, error) {
+	if report.AgentAttestation != nil {
+		report.AgentAttestation = nil
+	}
+	return json.Marshal(operationReportSigningEnvelope{PermitDigest: permitDigest, KeyID: keyID, Report: report})
+}
+
 type OperationSync struct {
 	Reports []OperationReport `json:"reports"`
 }
@@ -332,6 +389,12 @@ func CanAdvanceMaintenancePhase(from, to, resume string) bool {
 func (r OperationReport) Validate() bool {
 	if !ValidUUID(r.OperationID) || r.OperationID != strings.ToLower(r.OperationID) || r.Sequence < 1 || !ValidPhase(r.Phase) || len(r.Reason) > 128 || len(r.Events) > 256 {
 		return false
+	}
+	if r.AgentAttestation != nil {
+		signature, err := base64.RawStdEncoding.DecodeString(r.AgentAttestation.Signature)
+		if !ValidSHA256Digest(r.AgentAttestation.KeyID) || !ValidSHA256Digest(r.AgentAttestation.PermitDigest) || err != nil || len(signature) != ed25519.SignatureSize {
+			return false
+		}
 	}
 	last := int64(0)
 	for i, e := range r.Events {

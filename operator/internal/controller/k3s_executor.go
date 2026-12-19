@@ -1039,6 +1039,14 @@ func (r *Reconciler) cleanupK3s(ctx context.Context, m *operations.NodeMaintenan
 	if !m.Status.K3sUpgradeCheckpoint.WorkloadsRecovered || !m.Status.K3sUpgradeCheckpoint.ControlPlaneHealthy || !m.Status.K3sUpgradeCheckpoint.NodeReady {
 		return errors.New("K3s resource cleanup is blocked until recovery evidence is durable")
 	}
+	checkpoint := m.Status.K3sUpgradeCheckpoint
+	if checkpoint.JobName != "" && checkpoint.JobUID != "" {
+		jobUID := types.UID(checkpoint.JobUID)
+		jobs := r.K3sDynamic.Resource(schema.GroupVersionResource{Group: "batch", Version: "v1", Resource: "jobs"}).Namespace(policy.Spec.K3sUpgrade.SUCNamespace)
+		if err := jobs.Delete(ctx, checkpoint.JobName, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &jobUID}}); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete verified operation SUC Job before its Plan: %w", err)
+		}
+	}
 	if plan != nil && plan.GetUID() != "" {
 		if string(plan.GetUID()) != m.Status.K3sUpgradeCheckpoint.PlanUID || plan.GetAnnotations()[lifecycle.KordexOperationAnnotation] != permit.OperationID {
 			return errors.New("refusing to delete a SUC Plan not owned by this Kordex operation")

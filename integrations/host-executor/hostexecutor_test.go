@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -29,6 +30,13 @@ const (
 
 func TestRootOwnedHelperAllowsOnlySignedPinnedPackageInstall(t *testing.T) {
 	fx := newFixture(t)
+	if err := os.MkdirAll(fx.engine.markerRoot(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	staleFinalPath := filepath.Join(fx.engine.markerRoot(), testOp+".json.final")
+	if err := os.WriteFile(staleFinalPath, []byte("stale temporary from an older helper"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	output, err := json.Marshal(fx.request)
 	if err != nil {
 		t.Fatal(err)
@@ -44,13 +52,13 @@ func TestRootOwnedHelperAllowsOnlySignedPinnedPackageInstall(t *testing.T) {
 		t.Fatalf("result lacks verified machine identity or durable marker evidence: %+v", result)
 	}
 	want := [][]string{
-		{"/usr/bin/dpkg-query", "--show", "--showformat=${Version}", "dbus-session-bus-common"},
+		{"/usr/bin/dpkg-query", "--show", "--showformat=${db:Status-Status}\t${Version}", "--", "dbus-session-bus-common"},
 		{"/usr/bin/dpkg", "--compare-versions", "1.16.2-2", "lt", "1.16.6-0+deb13u1"},
 		{"/usr/bin/dpkg-deb", "--field", filepath.Join(fx.artifacts, fx.digest+".deb"), "Package"},
 		{"/usr/bin/dpkg-deb", "--field", filepath.Join(fx.artifacts, fx.digest+".deb"), "Version"},
 		{"/usr/bin/dpkg-deb", "--field", filepath.Join(fx.artifacts, fx.digest+".deb"), "Architecture"},
 		{"/usr/bin/dpkg", "--install", filepath.Join(fx.artifacts, fx.digest+".deb")},
-		{"/usr/bin/dpkg-query", "--show", "--showformat=${Version}", "dbus-session-bus-common"},
+		{"/usr/bin/dpkg-query", "--show", "--showformat=${db:Status-Status}\t${Version}", "--", "dbus-session-bus-common"},
 	}
 	if !reflect.DeepEqual(fx.calls, want) {
 		t.Fatalf("privileged commands differ\n got: %#v\nwant: %#v", fx.calls, want)
@@ -64,6 +72,130 @@ func TestRootOwnedHelperAllowsOnlySignedPinnedPackageInstall(t *testing.T) {
 	if err != nil || result.ActionMarker.SHA256 != hex.EncodeToString(markerSum[:]) {
 		t.Fatal("durable action marker missing")
 	}
+	if err := os.Remove(staleFinalPath); err != nil {
+		t.Fatal(err)
+	}
+	leftovers, err := filepath.Glob(filepath.Join(fx.engine.markerRoot(), "."+testOp+".final-*"))
+	if err != nil || len(leftovers) != 0 {
+		t.Fatalf("atomic marker staging left temporary files behind: %v, %v", leftovers, err)
+	}
+}
+
+func TestRestrictedAnsiblePlaybookStdinContractRunsWithBoundBootID(t *testing.T) {
+	playbook, err := os.ReadFile(filepath.Join("..", "ansible-ee", "upgrade-debian-restricted.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(playbook), "'expectedBootId': kordex_request.node.bootId") {
+		t.Fatal("restricted Ansible helper request no longer forwards the observed boot identity")
+	}
+	fx := newFixture(t)
+	stdin, err := json.Marshal(fx.request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := fx.engine.RunContext(context.Background(), stdin)
+	if err != nil {
+		t.Fatalf("playbook-shaped helper stdin failed the restricted apply contract: %v", err)
+	}
+	if result.BootIDBefore != fx.request.ExpectedBootID || result.BootIDAfter != fx.request.ExpectedBootID {
+		t.Fatalf("execution receipt did not bind the operation's observed boot identity: %+v", result)
+	}
+}
+
+func TestHostExecutorSeparatesMaintenancePolicyNameFromUpgradePolicyID(t *testing.T) {
+	fx := newFixture(t)
+	permit, err := protocol.DecodeMaintenance(fx.request.Command, map[string]ed25519.PublicKey{
+		protocol.KeyID(fx.private.Public().(ed25519.PublicKey)): fx.private.Public().(ed25519.PublicKey),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	permit.Policy.Name = "debian13-maintenance"
+	fx.request.Command, err = protocol.SignMaintenance(permit, fx.private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(fx.request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := fx.engine.Run(encoded)
+	if err != nil {
+		t.Fatalf("valid signed campaign with distinct maintenance policy name and upgrade ID was rejected: %v", err)
+	}
+	if result.Outcome != "packages-installed" || result.PolicyName != "debian13-maintenance" {
+		t.Fatalf("execution result is not bound to the signed MaintenancePolicy: %+v", result)
+	}
+}
+
+func TestHostExecutorRejectsApplyWhenOperationBootIdentityIsStale(t *testing.T) {
+	fx := newFixture(t)
+	fx.request.ExpectedBootID = "44444444-4444-4444-8444-444444444444"
+	encoded, err := json.Marshal(fx.request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.engine.Run(encoded); err == nil || !strings.Contains(err.Error(), "boot identity differs") {
+		t.Fatalf("stale preflight boot identity was accepted for apply: %v", err)
+	}
+	if len(fx.calls) != 0 {
+		t.Fatalf("stale boot identity reached package commands: %#v", fx.calls)
+	}
+}
+
+func TestInstalledPackageVersionRequiresFullyInstalledDpkgState(t *testing.T) {
+	for _, state := range []string{"unpacked", "half-configured", "half-installed", "config-files", "not-installed"} {
+		t.Run(state, func(t *testing.T) {
+			engine := &Engine{Runner: func(name string, args ...string) ([]byte, error) {
+				if name != "/usr/bin/dpkg-query" || len(args) < 2 || !strings.Contains(args[1], "${db:Status-Status}") || !strings.Contains(args[1], "${Version}") {
+					t.Fatalf("unexpected package-state query: %q %#v", name, args)
+				}
+				return []byte(state + "\t1.16.6-0+deb13u1\n"), nil
+			}}
+			if _, err := engine.installedPackageVersion(context.Background(), "dbus-session-bus-common"); err == nil {
+				t.Fatalf("dpkg state %q was treated as installed", state)
+			}
+		})
+	}
+}
+
+func TestInterruptedHalfConfiguredPackageCannotBeAcceptedByRecoveryInspection(t *testing.T) {
+	fx := newFixture(t)
+	baseRunner := fx.engine.Runner
+	fx.engine.ContextRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "/usr/bin/dpkg" && len(args) > 0 && args[0] == "--install" {
+			fx.currentVersion = "1.16.6-0+deb13u1"
+			fx.packageStatus = "half-configured"
+			return nil, errors.New("synthetic interruption during package configuration")
+		}
+		return baseRunner(name, args...)
+	}
+	encoded, err := json.Marshal(fx.request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.engine.Run(encoded); err == nil {
+		t.Fatal("interrupted package configuration was reported as a successful installation")
+	}
+	fx.request.Phase = "inspect"
+	encoded, err = json.Marshal(fx.request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result, err := fx.engine.Run(encoded); err == nil || result.Outcome == "inspection-verified" {
+		t.Fatalf("half-configured package passed recovery verification: result=%+v error=%v", result, err)
+	}
+}
+
+func TestHostCommandEnvironmentDisablesInteractiveDebconf(t *testing.T) {
+	want := "DEBIAN_FRONTEND=noninteractive"
+	for _, value := range hostCommandEnvironment() {
+		if value == want {
+			return
+		}
+	}
+	t.Fatalf("host package command environment lacks %q", want)
 }
 
 func TestHostExecutorRejectsArgumentAndCommandInjectionBeforeExecution(t *testing.T) {
@@ -216,6 +348,21 @@ func TestHostExecutorRecoveryInspectionVerifiesTargetStateWithoutReapplying(t *t
 	}
 	if installCalls != 1 {
 		t.Fatalf("inspection repeated package mutation %d times", installCalls)
+	}
+	journalPath := filepath.Join(fx.state, "operations.jsonl")
+	before, err := os.Stat(journalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.engine.Run(encoded); err != nil {
+		t.Fatalf("repeated recovery inspection failed: %v", err)
+	}
+	after, err := os.Stat(journalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Size() != before.Size() {
+		t.Fatalf("repeated inspection grew the audit journal: %d -> %d", before.Size(), after.Size())
 	}
 }
 
@@ -435,6 +582,7 @@ type fixture struct {
 	calls                    [][]string
 	artifacts, state, digest string
 	currentVersion           string
+	packageStatus            string
 	private                  ed25519.PrivateKey
 }
 
@@ -490,14 +638,14 @@ func newFixture(t *testing.T) *fixture {
 	}
 	markerRoot := filepath.Join(dir, "operations")
 	rebootRequired := filepath.Join(dir, "reboot-required")
-	fx := &fixture{artifacts: artifacts, state: state, digest: digest, currentVersion: "1.16.2-2", private: priv}
+	fx := &fixture{artifacts: artifacts, state: state, digest: digest, currentVersion: "1.16.2-2", packageStatus: "installed", private: priv}
 	fx.engine = &Engine{Config: config, Now: func() time.Time { return point.Add(time.Minute) }, MachineIDPath: machine, OSReleasePath: osRelease, DebianVersionPath: debianVersion, BootIDPath: bootID, KernelVersionPath: kernelVersion, RebootRequiredPath: rebootRequired, ArtifactRoot: artifacts, StateRoot: state, MarkerRoot: markerRoot, RequiredOwnerID: uint32(os.Getuid())}
 	fx.engine.Runner = func(name string, args ...string) ([]byte, error) {
 		call := append([]string{name}, args...)
 		fx.calls = append(fx.calls, call)
 		switch name {
 		case "/usr/bin/dpkg-query":
-			return []byte(fx.currentVersion + "\n"), nil
+			return []byte(fx.packageStatus + "\t" + fx.currentVersion + "\n"), nil
 		case "/usr/bin/dpkg":
 			if len(args) > 0 && args[0] == "--compare-versions" {
 				if args[1] == "1.16.2-2" && args[3] == "1.16.6-0+deb13u1" {
@@ -523,7 +671,7 @@ func newFixture(t *testing.T) *fixture {
 			return nil, os.ErrNotExist
 		}
 	}
-	fx.request = Request{Phase: "apply", Command: command, Policy: policy}
+	fx.request = Request{Phase: "apply", ExpectedBootID: "33333333-3333-4333-8333-333333333333", Command: command, Policy: policy}
 	return fx
 }
 

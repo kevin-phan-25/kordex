@@ -22,8 +22,10 @@ for path, item in spec['paths'].items():
     for method, operation in item.items():
         if method == 'parameters':
             continue
-        assert operation['operationId'] not in identifiers
-        identifiers.add(operation['operationId'])
+        operation_id = operation.get('operationId')
+        assert isinstance(operation_id, str) and operation_id, f'{method.upper()} {path} is missing operationId'
+        assert operation_id not in identifiers, f'duplicate operationId: {operation_id}'
+        identifiers.add(operation_id)
         assert operation['responses']
         if path.startswith('/v1/organizations'):
             assert operation['security'] == [{'bootstrapBearer': []}, {'oidcBearer': []}]
@@ -37,7 +39,7 @@ for path, item in spec['paths'].items():
             phase = next(parameter for parameter in operation['parameters'] if parameter['name'] == 'phase')
             assert phase['required'] is True
             assert set(phase['schema']['enum']) == {'Blocked', 'RecoveryRequired', 'Failed'}
-assert len(identifiers) == 86
+assert len(identifiers) == 89
 cancel_tokens = spec['paths']['/v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens/cancel']
 assert cancel_tokens['post']['x-kordex-role'] == 'operator'
 abandon = spec['paths']['/v1/organizations/{organizationID}/clusters/{clusterID}/abandon']

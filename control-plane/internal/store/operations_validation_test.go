@@ -1,6 +1,8 @@
 package store
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -9,6 +11,96 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"kordex.local/api/protocol"
 )
+
+func TestValidateOperationReportAttestationBindsUpgradeEvidence(t *testing.T) {
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherPublic, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op := NodeOperation{Request: protocol.MaintenanceRequest{Action: protocol.UpgradePackages}, Command: protocol.MaintenanceCommand{Authorization: "issued-permit", Signature: "hub-signature"}}
+	report := protocol.OperationReport{
+		OperationID: "123e4567-e89b-12d3-a456-426614174000", Sequence: 1, Phase: "Executing", Reason: "PackageUpdate",
+		Events: []protocol.PhaseEvent{{Sequence: 1, Phase: "Executing", Reason: "PackageUpdate", Time: metav1.Now()}},
+		UpgradeCheckpoint: &protocol.UpgradeCheckpoint{PlanDigest: strings.Repeat("a", 64), NodeUID: "node-a", Receipts: []protocol.UpgradeReceiptEvidence{{
+			Phase: "apply", Reference: "receipt-apply", Digest: strings.Repeat("b", 64), MachineID: strings.Repeat("c", 32),
+			BootIDBefore: "33333333-3333-4333-8333-333333333333", BootIDAfter: "33333333-3333-4333-8333-333333333333",
+			Packages: map[string]string{"dbus-session-bus-common": "1.16.6-0+deb13u1"}, CompletedAt: metav1.Now(),
+		}}},
+	}
+	signed, err := protocol.SignOperationReport(report, op.Command.Digest(), private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = validateOperationReportAttestation(op, signed, public); err != nil {
+		t.Fatalf("valid upgrade evidence rejected: %v", err)
+	}
+	for name, mutate := range map[string]func(*protocol.OperationReport){
+		"operation": func(r *protocol.OperationReport) { r.OperationID = "123e4567-e89b-12d3-a456-426614174001" },
+		"node":      func(r *protocol.OperationReport) { r.UpgradeCheckpoint.NodeUID = "node-b" },
+		"artifact":  func(r *protocol.OperationReport) { r.UpgradeCheckpoint.Receipts[0].Digest = strings.Repeat("d", 64) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			mutated := signed
+			checkpoint := *signed.UpgradeCheckpoint
+			checkpoint.Receipts = append([]protocol.UpgradeReceiptEvidence(nil), signed.UpgradeCheckpoint.Receipts...)
+			mutated.UpgradeCheckpoint = &checkpoint
+			mutate(&mutated)
+			if err := validateOperationReportAttestation(op, mutated, public); err == nil {
+				t.Fatal("tampered operation evidence was accepted")
+			}
+		})
+	}
+	if err = validateOperationReportAttestation(op, signed, otherPublic); err == nil {
+		t.Fatal("untrusted Agent signer was accepted")
+	}
+	wrongPermit := op
+	wrongPermit.Command.Authorization = "permit-with-different-fence"
+	if err = validateOperationReportAttestation(wrongPermit, signed, public); err == nil {
+		t.Fatal("evidence was accepted under a different signed permit")
+	}
+	missing := report
+	if err = validateOperationReportAttestation(op, missing, public); err == nil {
+		t.Fatal("unsigned upgrade evidence was accepted")
+	}
+}
+
+func TestSameOperationReportAllowsReattestationAfterAgentKeyRotation(t *testing.T) {
+	oldPublic, oldPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newPublic, newPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op := NodeOperation{Request: protocol.MaintenanceRequest{Action: protocol.UpgradePackages}, Command: protocol.MaintenanceCommand{Authorization: "issued-permit", Signature: "hub-signature"}}
+	base := protocol.OperationReport{OperationID: "123e4567-e89b-12d3-a456-426614174000", Sequence: 1, Phase: "Pending", Reason: "Accepted", Events: []protocol.PhaseEvent{{Sequence: 1, Phase: "Pending", Reason: "Accepted", Time: metav1.Now()}}}
+	first, err := protocol.SignOperationReport(base, op.Command.Digest(), oldPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotated, err := protocol.SignOperationReport(base, op.Command.Digest(), newPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = validateOperationReportAttestation(op, first, oldPublic); err != nil {
+		t.Fatal(err)
+	}
+	if err = validateOperationReportAttestation(op, rotated, newPublic); err != nil {
+		t.Fatal(err)
+	}
+	if !sameOperationReportContent(rotated, &first) {
+		t.Fatal("same durable report was not idempotent after Agent key rotation")
+	}
+	rotated.Reason = "changed"
+	if sameOperationReportContent(rotated, &first) {
+		t.Fatal("report content change was hidden by attestation normalization")
+	}
+}
 
 func TestValidateOperationReportBindsLocalUpgradeCheckpoint(t *testing.T) {
 	request := protocol.MaintenanceRequest{Action: protocol.UpgradePackages, PlanDigest: strings.Repeat("a", 64), NodeUID: "node-uid"}

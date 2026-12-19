@@ -29,6 +29,7 @@ import (
 type APIError struct {
 	Status int
 	Code   string
+	Reason string
 }
 
 func (e *APIError) Error() string {
@@ -329,12 +330,13 @@ func (c *Client) Call(ctx context.Context, method, path string, input, output an
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		failureClass = "http_status"
 		var v struct {
-			Error string `json:"error"`
+			Error  string `json:"error"`
+			Reason string `json:"reason"`
 		}
 		if err := json.Unmarshal(data, &v); err != nil {
 			v.Error = "invalid_error_response"
 		}
-		return &APIError{Status: response.StatusCode, Code: v.Error}
+		return &APIError{Status: response.StatusCode, Code: v.Error, Reason: v.Reason}
 	}
 	if output != nil {
 		if err = json.Unmarshal(data, output); err != nil {

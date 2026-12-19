@@ -74,6 +74,8 @@ spec:
             timeoutSeconds: 2
             failureThreshold: 2
           env:
+            - name: KORDEX_AGENT_IDENTITY_RENEWAL_WINDOW
+              value: {{ .Values.identityRenewalWindow | quote }}
             - name: KORDEX_MTLS_ENABLED
               value: {{ .Values.mtls.enabled | quote }}
 {{- if .Values.mtls.enabled }}

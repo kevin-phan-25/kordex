@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -37,6 +38,38 @@ func TestFileRestartAndPermissions(t *testing.T) {
 	stat, err := os.Stat(path)
 	if err != nil || stat.Mode().Perm() != 0600 {
 		t.Fatal("private identity has unsafe permissions")
+	}
+}
+
+func TestIdentityLifecycleMetadataPersistsWithoutExposingKeyFields(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "identity.json")
+	store := FileStore{Path: path}
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	state := State{
+		ClusterID: "11111111-1111-4111-8111-111111111111", ClusterUID: "uid", PrivateKey: key,
+		IdentityExpiresAt:              &[]time.Time{now.Add(6 * time.Hour)}[0],
+		IdentityLastRotatedAt:          &[]time.Time{now.Add(-18 * time.Hour)}[0],
+		IdentityLastRenewalFailureAt:   &[]time.Time{now.Add(-time.Minute)}[0],
+		IdentityLastRenewalFailureCode: "hub_unavailable",
+	}
+	if err = store.Save(ctx, &state); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(data, []byte("PRIVATE-KEY-CANARY")) {
+		t.Fatal("unexpected private-key canary in diagnostic metadata")
+	}
+	loaded, err := (FileStore{Path: path}).Load(ctx)
+	if err != nil || loaded.IdentityExpiresAt == nil || !loaded.IdentityExpiresAt.Equal(now.Add(6*time.Hour)) || loaded.IdentityLastRotatedAt == nil || loaded.IdentityLastRenewalFailureCode != "hub_unavailable" {
+		t.Fatalf("identity lifecycle metadata did not survive restart: state=%+v err=%v", loaded, err)
 	}
 }
 

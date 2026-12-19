@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net"
+	"net/http"
 	"time"
 
 	"kordex.local/agent/internal/client"
@@ -28,6 +30,9 @@ type RegistrationRecoveryBridge interface {
 type CycleObserver interface {
 	RecordCycle(error)
 }
+type IdentityLifecycleObserver interface {
+	RecordIdentityLifecycle(expiresAt, lastRotatedAt, lastFailureAt *time.Time, failureCode string, renewalWindow time.Duration)
+}
 type Runner struct {
 	Operations      OperationBridge
 	Recovery        RegistrationRecoveryBridge
@@ -39,9 +44,31 @@ type Runner struct {
 	EnrollmentToken string
 	Logger          *slog.Logger
 	Interval        time.Duration
+	RenewalWindow   time.Duration
 }
 
 const maximumRetryBackoff = 5 * time.Minute
+const identityFailurePersistInterval = 15 * time.Minute
+
+func (r *Runner) renewalWindow() time.Duration {
+	if r.RenewalWindow <= 0 {
+		return protocol.KeyRotationInterval
+	}
+	return r.RenewalWindow
+}
+
+// ParseRenewalWindow accepts an optional operator override while ensuring a
+// rotation window cannot exceed the current 24-hour registration lifetime.
+func ParseRenewalWindow(value string) (time.Duration, error) {
+	if value == "" {
+		return protocol.KeyRotationInterval, nil
+	}
+	window, err := time.ParseDuration(value)
+	if err != nil || window < time.Minute || window >= 24*time.Hour {
+		return 0, fmt.Errorf("identity renewal window must be at least 1m and less than 24h")
+	}
+	return window, nil
+}
 
 func nextRetryBackoff(current time.Duration) time.Duration {
 	if current <= 0 {
@@ -60,7 +87,13 @@ func jitteredRetryDelay(backoff time.Duration, randomByte byte) time.Duration {
 	if backoff > maximumRetryBackoff {
 		backoff = maximumRetryBackoff
 	}
-	return backoff + time.Duration(randomByte)*backoff/1024
+	minimum := backoff * 3 / 4
+	span := backoff / 2
+	delay := minimum + time.Duration(randomByte)*span/255
+	if delay > maximumRetryBackoff {
+		return maximumRetryBackoff
+	}
+	return delay
 }
 
 func unauthorized(err error) bool {
@@ -68,16 +101,72 @@ func unauthorized(err error) bool {
 	return errors.As(err, &e) && e.Status == 401
 }
 
+type stepFailure struct {
+	code  string
+	cause error
+}
+
+func (e *stepFailure) Error() string       { return e.cause.Error() }
+func (e *stepFailure) Unwrap() error       { return e.cause }
+func (e *stepFailure) FailureCode() string { return e.code }
+
+func safeStepFailureCode(stage string, err error) string {
+	if stage != "inventory_report_upload" {
+		return stage
+	}
+	var apiErr *client.APIError
+	if !errors.As(err, &apiErr) {
+		return stage
+	}
+	if apiErr.Code == "invalid_report" {
+		switch apiErr.Reason {
+		case "report_header", "policy_catalog", "cluster_capabilities", "workload_inventory",
+			"workload_inventory_events", "workload_inventory_pods", "workload_inventory_metrics",
+			"workload_inventory_resource_versions", "workload_inventory_storage",
+			"workload_inventory_node_safety", "workload_inventory_header", "workload_inventory_other",
+			"node_labels", "node_details", "node_lifecycle", "node_identity", "node_metadata", "node_metric_usage":
+			return "inventory_report_invalid_" + apiErr.Reason
+		}
+	}
+	switch apiErr.Code {
+	case "invalid_report":
+		return "inventory_report_invalid"
+	case "stale_report":
+		return "inventory_report_stale"
+	case "report_too_large":
+		return "inventory_report_too_large"
+	case "unauthorized":
+		return "inventory_report_unauthorized"
+	}
+	switch {
+	case apiErr.Status == http.StatusTooManyRequests:
+		return "inventory_report_rate_limited"
+	case apiErr.Status >= 500:
+		return "inventory_report_server_error"
+	default:
+		return "inventory_report_rejected"
+	}
+}
+
 // Step is restart-safe: persist keys and monotonically increasing versions before sending.
-func (r *Runner) Step(ctx context.Context) error {
+func (r *Runner) Step(ctx context.Context) (stepErr error) {
+	stage := "agent_state_load"
+	defer func() {
+		if stepErr != nil {
+			stepErr = &stepFailure{code: safeStepFailureCode(stage, stepErr), cause: stepErr}
+		}
+	}()
 	s, err := r.Store.Load(ctx)
 	if err != nil {
 		return fmt.Errorf("load durable agent state: %w", err)
 	}
+	r.observeIdentity(&s)
+	stage = "cluster_identity_read"
 	uid, err := r.Collector.ClusterUID(ctx)
 	if err != nil {
 		return fmt.Errorf("read cluster identity: %w", err)
 	}
+	stage = "local_identity_validation"
 	if (s.ClusterID != "" && s.ClusterID != r.Client.ClusterID) || (s.ClusterUID != "" && s.ClusterUID != uid) {
 		return fmt.Errorf("stored identity belongs to a different cluster; explicit administrator recovery required")
 	}
@@ -89,23 +178,40 @@ func (r *Runner) Step(ctx context.Context) error {
 		s.PrivateKey = key
 		s.ClusterID = r.Client.ClusterID
 		s.ClusterUID = uid
+		s.EnrollmentPending = true
+		s.IdentityRenewalWindowSeconds = int64(r.renewalWindow().Seconds())
+		stage = "identity_state_write"
 		if err = r.Store.Save(ctx, &s); err != nil {
 			return err
+		}
+	} else if s.IdentityRenewalWindowSeconds != int64(r.renewalWindow().Seconds()) {
+		s.IdentityRenewalWindowSeconds = int64(r.renewalWindow().Seconds())
+		stage = "identity_state_write"
+		if err = r.Store.Save(ctx, &s); err != nil {
+			return fmt.Errorf("persist agent identity renewal window: %w", err)
 		}
 	}
 	// A rotation response may have been lost. Probe the pending key before falling back.
 	if len(s.PendingKey) > 0 {
-		if _, err = r.Client.Identity(ctx, ed25519.PrivateKey(s.PendingKey)); err == nil {
+		stage = "hub_identity_read"
+		if pendingIdentity, pendingErr := r.Client.Identity(ctx, ed25519.PrivateKey(s.PendingKey)); pendingErr == nil {
 			s.PrivateKey = s.PendingKey
 			s.PendingKey = nil
+			s.IdentityExpiresAt = timePtr(pendingIdentity.ExpiresAt.UTC())
+			rotatedAt := time.Now().UTC()
+			s.IdentityLastRotatedAt = &rotatedAt
+			s.IdentityLastRenewalFailureAt = nil
+			s.IdentityLastRenewalFailureCode = ""
+			stage = "identity_state_write"
 			if err = r.Store.Save(ctx, &s); err != nil {
 				return err
 			}
-		} else if !unauthorized(err) {
-			return err
+		} else if !unauthorized(pendingErr) {
+			return pendingErr
 		}
 	}
 	private := ed25519.PrivateKey(s.PrivateKey)
+	stage = "hub_identity_read"
 	identity, err := r.Client.Identity(ctx, private)
 	recoveryAttempted := false
 	if unauthorized(err) {
@@ -114,6 +220,7 @@ func (r *Runner) Step(ctx context.Context) error {
 			recovery, _ = r.Operations.(RegistrationRecoveryBridge)
 		}
 		if recovery != nil {
+			stage = "registration_recovery"
 			attempted, recoveryErr := recovery.RecoverRegistration(ctx, private)
 			if recoveryErr != nil {
 				return fmt.Errorf("registration recovery: %w", recoveryErr)
@@ -126,11 +233,18 @@ func (r *Runner) Step(ctx context.Context) error {
 	}
 	if unauthorized(err) {
 		if recoveryAttempted {
+			r.recordIdentityFailure(ctx, &s, identityRejectionCode(&s))
 			return fmt.Errorf("identity remains unauthorized after local registration recovery")
 		}
-		if r.EnrollmentToken == "" {
-			return fmt.Errorf("identity rejected; enrollment or administrator recovery required")
+		if !s.EnrollmentPending {
+			r.recordIdentityFailure(ctx, &s, identityRejectionCode(&s))
+			return fmt.Errorf("identity rejected; supported registration recovery required")
 		}
+		if r.EnrollmentToken == "" {
+			r.recordIdentityFailure(ctx, &s, identityRejectionCode(&s))
+			return fmt.Errorf("initial enrollment requires an enrollment token")
+		}
+		stage = "initial_enrollment"
 		identity, err = r.Client.Enroll(ctx, uid, r.EnrollmentToken, private)
 		if err != nil {
 			// Enrollment may have committed before its response was lost; never reuse a consumed token as a new identity.
@@ -141,8 +255,16 @@ func (r *Runner) Step(ctx context.Context) error {
 		}
 	}
 	if err != nil {
+		if s.IdentityExpiresAt != nil && !time.Now().Before(*s.IdentityExpiresAt) {
+			r.recordIdentityFailure(ctx, &s, "identity_expired")
+		} else if unauthorized(err) {
+			r.recordIdentityFailure(ctx, &s, "identity_rejected")
+		} else if len(s.PendingKey) > 0 || (s.IdentityExpiresAt != nil && time.Until(*s.IdentityExpiresAt) < r.renewalWindow()) {
+			r.recordIdentityFailure(ctx, &s, identityFailureCode(err, len(s.PendingKey) > 0))
+		}
 		return err
 	}
+	stage = "identity_contract_validation"
 	registrationID := identity.RegistrationID
 	if registrationID == "" {
 		registrationID = identity.ClusterID
@@ -150,32 +272,52 @@ func (r *Runner) Step(ctx context.Context) error {
 	if registrationID != s.ClusterID || identity.KeyID != protocol.KeyID(private.Public().(ed25519.PublicKey)) {
 		return fmt.Errorf("management identity response mismatch")
 	}
+	enrollmentCompleted := s.EnrollmentPending
+	s.EnrollmentPending = false
 	if identity.ManagedClusterID != "" {
 		if s.ManagedClusterID != "" && s.ManagedClusterID != identity.ManagedClusterID {
 			return fmt.Errorf("management identity belongs to a different permanent cluster")
 		}
 		s.ManagedClusterID = identity.ManagedClusterID
+		stage = "identity_state_write"
 		if err = r.Store.Save(ctx, &s); err != nil {
 			return err
 		}
 	}
+	identityChanged := s.IdentityExpiresAt == nil || !s.IdentityExpiresAt.Equal(identity.ExpiresAt)
+	s.IdentityExpiresAt = timePtr(identity.ExpiresAt.UTC())
+	clearFailure := s.IdentityLastRenewalFailureAt != nil && time.Until(identity.ExpiresAt) >= r.renewalWindow()
+	if clearFailure {
+		s.IdentityLastRenewalFailureAt = nil
+		s.IdentityLastRenewalFailureCode = ""
+	}
+	if identityChanged || clearFailure || enrollmentCompleted {
+		stage = "identity_state_write"
+		if err = r.Store.Save(ctx, &s); err != nil {
+			return fmt.Errorf("persist agent identity expiry: %w", err)
+		}
+	}
+	r.observeIdentity(&s)
 	// A replacement registration inherits the permanent cluster's inventory
 	// history, while its local identity file starts with a fresh sequence. Raise
 	// the durable checkpoint to the server's committed high-water mark before
 	// the next report so the first post-recovery snapshot is accepted.
 	if identity.SnapshotVersion > s.Version {
 		s.Version = identity.SnapshotVersion
+		stage = "identity_state_write"
 		if err = r.Store.Save(ctx, &s); err != nil {
 			return err
 		}
 	}
-	if time.Until(identity.ExpiresAt) < protocol.KeyRotationInterval {
+	if time.Until(identity.ExpiresAt) < r.renewalWindow() {
 		if len(s.PendingKey) == 0 {
+			stage = "identity_renewal"
 			_, next, err := ed25519.GenerateKey(rand.Reader)
 			if err != nil {
 				return err
 			}
 			s.PendingKey = next
+			stage = "identity_state_write"
 			if err = r.Store.Save(ctx, &s); err != nil {
 				return err
 			}
@@ -184,11 +326,17 @@ func (r *Runner) Step(ctx context.Context) error {
 		encoded := protocol.EncodeKey(next.Public().(ed25519.PublicKey))
 		input := protocol.Rotation{PublicKey: encoded, Proof: protocol.Proof(next, protocol.RotationMessage(s.ClusterID, identity.KeyID, encoded))}
 		var rotated protocol.Identity
+		stage = "identity_renewal"
 		if err = r.Client.Call(ctx, "POST", "/v1/agent/rotate", input, &rotated, private); err != nil {
+			r.recordIdentityFailure(ctx, &s, identityFailureCode(err, true))
 			return err
 		}
 		if rotated.KeyID != protocol.KeyID(next.Public().(ed25519.PublicKey)) {
 			return fmt.Errorf("rotated identity response mismatch")
+		}
+		if !rotated.ExpiresAt.After(time.Now()) {
+			r.recordIdentityFailure(ctx, &s, "rotation_rejected")
+			return fmt.Errorf("rotated identity response is expired")
 		}
 		if rotated.ManagedClusterID != "" {
 			if s.ManagedClusterID != "" && s.ManagedClusterID != rotated.ManagedClusterID {
@@ -198,9 +346,16 @@ func (r *Runner) Step(ctx context.Context) error {
 		}
 		s.PrivateKey = s.PendingKey
 		s.PendingKey = nil
+		s.IdentityExpiresAt = timePtr(rotated.ExpiresAt.UTC())
+		now := time.Now().UTC()
+		s.IdentityLastRotatedAt = &now
+		s.IdentityLastRenewalFailureAt = nil
+		s.IdentityLastRenewalFailureCode = ""
+		stage = "identity_state_write"
 		if err = r.Store.Save(ctx, &s); err != nil {
 			return err
 		}
+		r.observeIdentity(&s)
 		private = ed25519.PrivateKey(s.PrivateKey)
 	}
 	if r.Logs != nil {
@@ -212,10 +367,12 @@ func (r *Runner) Step(ctx context.Context) error {
 		}
 	}
 	if r.Operations != nil {
+		stage = "maintenance_sync"
 		if err = r.Operations.Sync(ctx, private); err != nil {
 			return fmt.Errorf("maintenance synchronization: %w", err)
 		}
 	}
+	stage = "inventory_collection"
 	report, err := r.Collector.Collect(ctx)
 	if err != nil {
 		return fmt.Errorf("collect inventory: %w", err)
@@ -228,10 +385,66 @@ func (r *Runner) Step(ctx context.Context) error {
 	}
 	s.Version++
 	report.Version = s.Version
+	stage = "inventory_checkpoint_write"
 	if err = r.Store.Save(ctx, &s); err != nil {
 		return err
 	}
+	stage = "inventory_report_upload"
 	return r.Client.Call(ctx, "POST", "/v1/agent/report", report, nil, private)
+}
+
+func timePtr(value time.Time) *time.Time { return &value }
+
+func identityRejectionCode(s *state.State) string {
+	if s != nil && s.IdentityExpiresAt != nil && !time.Now().Before(*s.IdentityExpiresAt) {
+		return "identity_expired"
+	}
+	return "identity_rejected"
+}
+
+func identityFailureCode(err error, rotation bool) string {
+	var apiErr *client.APIError
+	if errors.As(err, &apiErr) {
+		if apiErr.Status >= http.StatusInternalServerError || apiErr.Status == http.StatusTooManyRequests {
+			return "hub_unavailable"
+		}
+		if rotation {
+			return "rotation_rejected"
+		}
+		return "identity_rejected"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return "hub_unavailable"
+	}
+	if rotation {
+		return "rotation_rejected"
+	}
+	return "identity_rejected"
+}
+
+func (r *Runner) recordIdentityFailure(ctx context.Context, s *state.State, code string) {
+	now := time.Now().UTC()
+	if s.IdentityLastRenewalFailureAt != nil && s.IdentityLastRenewalFailureCode == code && now.Sub(*s.IdentityLastRenewalFailureAt) < identityFailurePersistInterval {
+		return
+	}
+	s.IdentityLastRenewalFailureAt = &now
+	s.IdentityLastRenewalFailureCode = code
+	if err := r.Store.Save(ctx, s); err != nil {
+		if r.Logger != nil {
+			r.Logger.Warn("agent identity lifecycle status could not be persisted", "reason", "state_write_failed")
+		}
+		return
+	}
+	r.observeIdentity(s)
+}
+
+func (r *Runner) observeIdentity(s *state.State) {
+	observer, ok := r.Observer.(IdentityLifecycleObserver)
+	if !ok || s == nil {
+		return
+	}
+	observer.RecordIdentityLifecycle(s.IdentityExpiresAt, s.IdentityLastRotatedAt, s.IdentityLastRenewalFailureAt, s.IdentityLastRenewalFailureCode, r.renewalWindow())
 }
 func (r *Runner) Run(ctx context.Context) error {
 	interval := r.Interval
