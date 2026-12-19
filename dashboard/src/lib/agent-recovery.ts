@@ -4,6 +4,7 @@ export type ClusterRecoveryCategory =
   | 'ExpiredIdentity'
   | 'RevokedIdentity'
   | 'Recovering'
+  | 'UnknownIdentity'
   | 'ExpiringSoon'
   | 'Disconnected'
   | 'NotEnrolled'
@@ -37,6 +38,7 @@ export interface FleetRecoverySummary {
   revokedCount: number
   recoveringCount: number
   expiringSoonCount: number
+  unknownIdentityCount: number
   disconnectedCount: number
   notEnrolledCount: number
   healthyCount: number
@@ -60,35 +62,17 @@ export function buildSafeRecoveryCliTemplate(
   }
   if (mode === 'verify') {
     return [
-      './scripts/kordex-recover-cluster verify-live \\',
-      '  --kubeconfig <spoke.kubeconfig> \\',
-      `  --cluster-id ${clusterId}`,
+      '# Verify live spoke Agent readiness and Hub Connection Lease:',
+      `kubectl -n kordex-system get deploy,pods,lease -l app.kubernetes.io/name=kordex-agent`,
+      `# Hub API status endpoint: GET /v1/organizations/${organizationId}/dashboard/clusters`,
     ].join('\n')
   }
   return [
-    '# 1. Administrator — initiate gen-2 recovery key rotation:',
-    './scripts/kordex-recover-cluster initiate-rotation \\',
-    '  --api-url https://<hub-api-host>:32444 \\',
-    '  --ca-cert <hub-ca.crt> \\',
-    `  --org-id ${organizationId} \\`,
-    `  --cluster-id ${clusterId} \\`,
-    '  --request-file <rotation-request.json> \\',
-    '  --request-id <request-id> \\',
-    '  --token-file <admin-token-0600>',
-    '',
-    '# 2. Independent human approver — approve rotation (distinct identity):',
-    './scripts/kordex-recover-cluster approve-rotation \\',
-    '  --api-url https://<hub-api-host>:32444 \\',
-    '  --ca-cert <hub-ca.crt> \\',
-    `  --org-id ${organizationId} \\`,
-    `  --cluster-id ${clusterId} \\`,
-    '  --rotation-id <rotation-id> \\',
-    '  --token-file <approver-token-0600>',
-    '',
-    '# 3. Administrator -> Independent approver — initiate-recovery / approve-recovery, then verify-live:',
-    './scripts/kordex-recover-cluster verify-live \\',
-    '  --kubeconfig <spoke.kubeconfig> \\',
-    `  --cluster-id ${clusterId}`,
+    '# Supported Hub recovery API endpoints (use /settings browser OIDC session or authenticated API):',
+    `# 1. Cancel unused enrollment tokens: POST /v1/organizations/${organizationId}/clusters/${clusterId}/enrollment-tokens/cancel`,
+    `# 2. Initiate gen-2 recovery key rotation (public key + PoP only): POST /v1/organizations/${organizationId}/clusters/${clusterId}/registration-recovery-operator-key-rotations`,
+    `# 3. Approve rotation (distinct authorized approver): POST /v1/organizations/${organizationId}/clusters/${clusterId}/registration-recovery-operator-key-rotations/<rotation-id>/approve`,
+    `# 4. Initiate & approve registration recovery: POST /v1/organizations/${organizationId}/clusters/${clusterId}/registration-recoveries`,
   ].join('\n')
 }
 
@@ -172,8 +156,8 @@ export function assessClusterRecovery(
         },
         {
           actor: 'administrator',
-          title: 'Re-enable relay mapping and verify Agent reconnection',
-          detail: 'Confirm the expired key is rejected, a fresh Agent identity is issued, Lease continuity holds, and signed inventory resumes.',
+          title: 'Verify replacement certificate fingerprint before lifting relay containment',
+          detail: 'Issue and verify the replacement Agent identity and certificate fingerprint first; confirm the old exposed identity is rejected; then enable only the verified replacement identity mapping while keeping compromised mappings disabled.',
         },
       ],
       safeCliTemplate: buildSafeRecoveryCliTemplate(cluster.organizationId, cluster.id, 'rotate-and-recover'),
@@ -272,27 +256,44 @@ export function assessClusterRecovery(
     }
   }
 
-  if (identityStatus === 'Valid' && Number.isFinite(expiresMs) && expiresMs - nowMs <= EXPIRING_SOON_MS) {
+  if (identityStatus === 'Valid' && Number.isFinite(expiresMs) && expiresMs > nowMs && lifecycle === 'Active') {
+    if (expiresMs - nowMs <= EXPIRING_SOON_MS) {
+      return {
+        clusterId: cluster.id,
+        clusterName: cluster.name,
+        organizationId: cluster.organizationId,
+        category: 'ExpiringSoon',
+        severity: 'warning',
+        requiresIndependentApprover: false,
+        prohibitReEnrollment: true,
+        summary: `Agent identity expires within 7 days (${Math.max(1, hoursUntilExpiry ?? 1)}h remaining). Verify proactive renewal completes before expiry.`,
+        identityStatus,
+        expiresAt,
+        hoursUntilExpiry,
+        steps: [
+          {
+            actor: 'operator',
+            title: 'Monitor proactive Agent identity renewal',
+            detail: 'Confirm the Agent renews its client certificate automatically before expiration; if renewal fails, inspect Agent logs and relay trust.',
+          },
+        ],
+        safeCliTemplate: buildSafeRecoveryCliTemplate(cluster.organizationId, cluster.id, 'verify'),
+      }
+    }
     return {
       clusterId: cluster.id,
       clusterName: cluster.name,
       organizationId: cluster.organizationId,
-      category: 'ExpiringSoon',
-      severity: 'warning',
+      category: 'Healthy',
+      severity: 'info',
       requiresIndependentApprover: false,
-      prohibitReEnrollment: true,
-      summary: `Agent identity expires within 7 days (${Math.max(1, hoursUntilExpiry ?? 1)}h remaining). Verify proactive renewal completes before expiry.`,
+      prohibitReEnrollment: false,
+      summary: 'Cluster is connected with a valid, active, non-expired Agent identity.',
       identityStatus,
       expiresAt,
       hoursUntilExpiry,
-      steps: [
-        {
-          actor: 'operator',
-          title: 'Monitor proactive Agent identity renewal',
-          detail: 'Confirm the Agent renews its client certificate automatically before expiration; if renewal fails, inspect Agent logs and relay trust.',
-        },
-      ],
-      safeCliTemplate: buildSafeRecoveryCliTemplate(cluster.organizationId, cluster.id, 'verify'),
+      steps: [],
+      safeCliTemplate: null,
     }
   }
 
@@ -300,16 +301,22 @@ export function assessClusterRecovery(
     clusterId: cluster.id,
     clusterName: cluster.name,
     organizationId: cluster.organizationId,
-    category: 'Healthy',
-    severity: 'info',
+    category: 'UnknownIdentity',
+    severity: 'warning',
     requiresIndependentApprover: false,
-    prohibitReEnrollment: false,
-    summary: 'Cluster is connected with a valid Agent identity.',
+    prohibitReEnrollment: true,
+    summary: 'Agent identity status or certificate expiry metadata is missing, malformed, or unknown. Unknown identity evidence is never treated as healthy.',
     identityStatus,
     expiresAt,
     hoursUntilExpiry,
-    steps: [],
-    safeCliTemplate: null,
+    steps: [
+      {
+        actor: 'operator',
+        title: 'Verify Agent identity status and certificate expiry on the Hub',
+        detail: 'Confirm the cluster has a Valid active Agent identity with a valid future expiration timestamp before treating fleet coverage as healthy.',
+      },
+    ],
+    safeCliTemplate: buildSafeRecoveryCliTemplate(cluster.organizationId, cluster.id, 'verify'),
   }
 }
 
@@ -317,10 +324,11 @@ const CATEGORY_ORDER: Record<ClusterRecoveryCategory, number> = {
   ExpiredIdentity: 0,
   RevokedIdentity: 1,
   Recovering: 2,
-  Disconnected: 3,
-  ExpiringSoon: 4,
-  NotEnrolled: 5,
-  Healthy: 6,
+  UnknownIdentity: 3,
+  Disconnected: 4,
+  ExpiringSoon: 5,
+  NotEnrolled: 6,
+  Healthy: 7,
 }
 
 export function summarizeFleetRecovery(
@@ -338,6 +346,7 @@ export function summarizeFleetRecovery(
     revokedCount: assessed.filter(item => item.category === 'RevokedIdentity').length,
     recoveringCount: assessed.filter(item => item.category === 'Recovering').length,
     expiringSoonCount: assessed.filter(item => item.category === 'ExpiringSoon').length,
+    unknownIdentityCount: assessed.filter(item => item.category === 'UnknownIdentity').length,
     disconnectedCount: assessed.filter(item => item.category === 'Disconnected').length,
     notEnrolledCount: assessed.filter(item => item.category === 'NotEnrolled').length,
     healthyCount: assessed.filter(item => item.category === 'Healthy').length,

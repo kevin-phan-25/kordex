@@ -46,12 +46,10 @@ test('expired Agent identity requires two-person guided recovery and prohibits r
   assert.equal(guidance.prohibitReEnrollment, true)
   assert.ok(guidance.steps.some(step => step.actor === 'administrator'))
   assert.ok(guidance.steps.some(step => step.actor === 'independent-approver'))
-  assert.ok(guidance.safeCliTemplate?.includes('./scripts/kordex-recover-cluster initiate-rotation'))
-  assert.ok(guidance.safeCliTemplate?.includes('./scripts/kordex-recover-cluster approve-rotation'))
-  assert.ok(guidance.safeCliTemplate?.includes('--api-url https://<hub-api-host>:32444'))
-  assert.ok(guidance.safeCliTemplate?.includes('--token-file <admin-token-0600>'))
-  assert.ok(guidance.safeCliTemplate?.includes('--token-file <approver-token-0600>'))
-  assert.ok(!guidance.safeCliTemplate?.includes('--admin-token-file'))
+  assert.ok(guidance.safeCliTemplate?.includes('/registration-recovery-operator-key-rotations'))
+  assert.ok(guidance.safeCliTemplate?.includes('/enrollment-tokens/cancel'))
+  assert.ok(guidance.safeCliTemplate?.includes('/registration-recoveries'))
+  assert.ok(guidance.steps.some(step => /replacement.*fingerprint/i.test(step.detail) && /old exposed identity is rejected/i.test(step.detail)))
 })
 
 test('valid identity expiring within 7 days triggers proactive renewal guidance', () => {
@@ -81,8 +79,7 @@ test('disconnected cluster with valid non-expired identity directs connectivity 
   )
   assert.equal(guidance.category, 'Disconnected')
   assert.equal(guidance.requiresIndependentApprover, false)
-  assert.ok(guidance.safeCliTemplate?.includes('./scripts/kordex-recover-cluster verify-live'))
-  assert.ok(guidance.safeCliTemplate?.includes('--kubeconfig <spoke.kubeconfig>'))
+  assert.ok(guidance.safeCliTemplate?.includes('kubectl -n kordex-system get deploy,pods,lease'))
 })
 
 test('revoked identity requires two-person approval and fresh recovery key', () => {
@@ -123,4 +120,25 @@ test('fleet summary counts and orders attention clusters by severity while exclu
     summary.attentionClusters.map(c => c.clusterName),
     ['alma-lab', 'branch-edge', 'staging-k3s'],
   )
+})
+
+test('connected cluster with unknown or missing identity or malformed expiry is never classified healthy', () => {
+  const unknownStatus = assessClusterRecovery(
+    makeCluster({ connected: true, agentIdentityStatus: undefined, agentIdentityExpiresAt: undefined }),
+    NOW,
+  )
+  assert.equal(unknownStatus.category, 'UnknownIdentity')
+  assert.equal(unknownStatus.severity, 'warning')
+
+  const missingExpiry = assessClusterRecovery(
+    makeCluster({ connected: true, agentIdentityStatus: 'Valid', agentIdentityExpiresAt: null }),
+    NOW,
+  )
+  assert.equal(missingExpiry.category, 'UnknownIdentity')
+
+  const malformedExpiry = assessClusterRecovery(
+    makeCluster({ connected: true, agentIdentityStatus: 'Valid', agentIdentityExpiresAt: 'not-a-date' }),
+    NOW,
+  )
+  assert.equal(malformedExpiry.category, 'UnknownIdentity')
 })

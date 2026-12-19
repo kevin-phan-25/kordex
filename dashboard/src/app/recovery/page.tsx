@@ -51,6 +51,7 @@ export default async function RecoveryPage({searchParams}:{searchParams:Promise<
           {fleetRecovery.expiredCount>0&&<span className="status red">{fleetRecovery.expiredCount} expired</span>}
           {fleetRecovery.revokedCount>0&&<span className="status red">{fleetRecovery.revokedCount} revoked</span>}
           {fleetRecovery.expiringSoonCount>0&&<span className="status amber">{fleetRecovery.expiringSoonCount} expiring soon</span>}
+          {fleetRecovery.unknownIdentityCount>0&&<span className="status amber">{fleetRecovery.unknownIdentityCount} unknown identity</span>}
           {fleetRecovery.disconnectedCount>0&&<span className="status amber">{fleetRecovery.disconnectedCount} disconnected</span>}
           <span className="status green">{fleetRecovery.healthyCount} / {fleetRecovery.totalClusters} healthy</span>
         </div>
