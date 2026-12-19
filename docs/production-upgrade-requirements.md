@@ -1,5 +1,37 @@
 # Production upgrade requirements and delivery plan
 
+Alma registration-recovery evidence freshness race — 2026-12-19 (partial
+UPG-04/UPG-14/UPG-18): source commit
+`abfc85417761e8a44d71fa1f69732a8f06e6b8bd` fixes a five-minute freshness race.
+The Agent submitted newer signed evidence with the same replacement ID,
+Lease resourceVersion, fencing generation, and operation digest. The partial
+unique index correctly treated those snapshots as duplicates, but the store
+only superseded a prior snapshot after it was already stale. The API therefore
+returned accepted while retaining the older observation, and recovery start
+later rejected it as stale. The store now marks every older unbound immutable
+snapshot superseded before inserting a newer one, protects evidence already
+bound to a pending/authorized recovery, and selects the newest signed
+observation rather than relying only on arrival order. The Dashboard now labels
+the API correlation value as a trace ID, not a recovery-request reference.
+
+Verification: the focused PostgreSQL-backed registration-recovery integration
+test passed, then the full `control-plane/internal/store` package passed against
+a disposable PostgreSQL 17 container. All 144 Dashboard tests and Dashboard
+TypeScript checking passed. The local Hub was privately updated from the same
+source commit. Runtime image identities reported by containerd are control
+plane `sha256:10aff21c8c4533760138ff7c569fa0cacf8d44acd29cc1f29e956f935cd43b8c`
+and Dashboard `sha256:a7011aed9ee4bea6f6749bf0635497bc68470c950390d4a63c43b380ac1c99b6`;
+OCI archive SHA-256 values are `cb1a678941bec0bfb0d06097ad8054abb2cf8223c0f422ef6877e99a08b852b7`
+and `9bc7692fb1ad44d303d72a5fe0724809f4de8f41dd148d0fda7b1394600343e1`
+respectively. Dashboard TLS verification succeeded and unauthenticated session
+lookup correctly returned 401. At 2026-12-19 16:18 UTC, Alma's latest signed
+evidence was fresh and unbound; the Agent remained pending authorization, as
+expected. No recovery was initiated or approved, no Lease/fencing or identity
+was changed, and no browser MFA was performed. These images are private
+development artifacts without release signatures, provenance, SBOM, or a
+vulnerability scan. UPG-04/14/18 remain partial; this does not qualify
+registration recovery end-to-end.
+
 Recovery completion after Agent key rotation — 2026-12-19 (partial
 UPG-04/UPG-05/UPG-09/UPG-14/UPG-18): source revision
 `918f1a31ca58660da3d94cb975e6ce5bddad0cc5` fixes an idempotent recovery
