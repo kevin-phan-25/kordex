@@ -5,6 +5,7 @@ import {useRouter} from 'next/navigation'
 import {Check,Clipboard,LoaderCircle,ShieldAlert,ShieldCheck} from 'lucide-react'
 import type {Cluster,Role} from '../lib/types'
 import {date,shortID} from '../lib/format'
+import {defaultRegistrationRecoveryMode,type RegistrationRecoveryMode} from '../lib/recovery-mode'
 
 type Recovery={id:string;clusterId:string;state:string;mode:string;initiatedBy:string;approvedBy?:string;createdAt:string}
 type Evidence={
@@ -34,7 +35,7 @@ export function IdentityRecoveryWorkflow({cluster,organizationID,role,subject,in
   const [verification,setVerification]=useState<RecoveryVerification|null>(null)
   const [discovering,setDiscovering]=useState(!initialReview&&!hasRecoveryReference)
   const [now,setNow]=useState(0)
-  const [mode,setMode]=useState<'old-identity'|'independent-evidence'>(cluster.agentIdentityStatus==='Expired'?'independent-evidence':'old-identity')
+  const [mode,setMode]=useState<RegistrationRecoveryMode>(()=>defaultRegistrationRecoveryMode(cluster.connected,cluster.agentIdentityStatus))
   const [referenceProvided,setReferenceProvided]=useState(hasRecoveryReference)
   const canInitiate=role==='operator'||role==='administrator'
   const canApprove=role==='approver'||role==='administrator'
