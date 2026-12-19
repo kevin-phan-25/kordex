@@ -50,6 +50,24 @@ disposable PostgreSQL integration test passed. The API is deployed from
 candidate has not yet been retired because no authenticated operator action
 has occurred. No recovery approval or Lease transfer is implied.
 
+Retained fleet check — 2026-12-19 18:38 UTC (runtime observation; recovery
+blocked on owner strong sign-in): both retained local cluster identities are
+expired; neither cluster has an active pending or authorized recovery. Each
+has one fresh unbound candidate. The Mylab and Alma Kubernetes nodes are Ready
+(six and one respectively); both Agents are 0/1 and both Operators are 1/1.
+Recorded fencing generations remain 0. Agent logs report HTTP 404 while
+awaiting independent recovery authorization, not a transport failure. No
+approval, identity change, or Lease/fencing transfer was performed. Source
+renewal tests cover proactive rotation and bounded retries across outage and
+restart, but retained pre-expiry logs do not establish why these two
+identities missed renewal.
+
+The existing GCP qualification Hub remains unchanged: its managed cluster has
+three Ready nodes, Agent and Operator each 1/1, and the Hub API is 2/2 Ready.
+The local Hub has no GCP cluster registration, and no cross-Hub authority
+transfer or secure route from the GCP Agent to the local Hub has been
+demonstrated. No duplicate execution authority was created.
+
 Fleet freshness display correction — 2026-12-19 (partial UPG-04/UPG-14):
 the Overview previously labeled the summary-query timestamp (`now()`) as the
 last Agent observation, making an all-stale fleet display “0 sec ago”. The
