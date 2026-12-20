@@ -894,7 +894,7 @@ jobs:
 
   quickstart-customer-journey:
     name: Exact-source Quickstart customer journey
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
       contents: read
@@ -1004,7 +1004,7 @@ jobs:
           for cluster in kordex-qs-spoke-b kordex-qs-spoke-a kordex-qs-hub; do
             "$RUNNER_TEMP/kind" delete cluster --name "$cluster"
           done
-          docker rm -f kind-registry
+          docker rm -f kind-registry >/dev/null 2>&1 || true
 
   alpine-busybox-arm64-source:
     if: github.event_name == 'workflow_dispatch' && inputs.publish_images == true && startsWith(github.ref, 'refs/tags/v')
