@@ -638,11 +638,22 @@ class OIDCBrowser:
         page = self._page(new=True)
         page.goto(dashboard_url + "/overview", wait_until="domcontentloaded", timeout=30000)
         page.get_by_role("button", name="Sign out").click()
+        page.wait_for_url(
+            re.compile(r".*/realms/kordex/protocol/openid-connect/logout(?:\?.*)?$"),
+            timeout=30000,
+        )
+        # KORDEX deliberately omits id_token_hint from the browser logout URL.
+        # Keycloak therefore requires the user to confirm RP-initiated logout;
+        # complete that real provider interaction instead of assuming an
+        # automatic redirect.
+        page.get_by_text("Do you want to log out?", exact=True).wait_for(state="visible", timeout=15000)
+        page.get_by_role("button", name="Logout", exact=True).click()
         page.wait_for_url(re.compile(r".*/login(?:\?.*)?$"), timeout=90000)
         session_status = self.api_get_with_browser_state(page, dashboard_url + "/api/session")
         if session_status != 401:
             raise RuntimeError(f"Dashboard logout left the local session active (HTTP {session_status})")
-        return {"result": "PASS", "loginRouteRestored": True, "sessionStatusAfterLogout": session_status,
+        return {"result": "PASS", "providerLogoutConfirmed": True,
+                "loginRouteRestored": True, "sessionStatusAfterLogout": session_status,
                 "sessionCookie": "cleared; value not recorded"}
 
     def close(self) -> None:
