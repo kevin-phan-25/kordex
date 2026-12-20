@@ -630,9 +630,28 @@ def verify_target_cluster_identity(
     runner_fn: Any = _run,
 ) -> str:
     """Verify target Kubernetes cluster kube-system UID before any mutation."""
-    actual_uid = runner_fn(kc + ["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"]).strip()
+    try:
+        actual_uid = runner_fn(kc + ["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"]).strip()
+    except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+        detail = str(exc).lower()
+        if (
+            any(marker in detail for marker in ("context does not exist", "context not found", "no context exists", "cannot find context"))
+            or ("context" in detail and "does not exist" in detail)
+        ):
+            raise RuntimeError("The selected kubeconfig context is missing. Use the existing kubeconfig that contains the intended context; no cluster changes were made.") from None
+        if any(marker in detail for marker in ("x509:", "certificate signed by unknown authority", "certificate has expired", "tls: failed to verify certificate", "certificate is valid for")):
+            raise RuntimeError("Kubernetes API TLS verification failed. Check the selected API hostname, certificate validity, and trusted CA; TLS verification remains enabled and no cluster changes were made.") from None
+        if isinstance(exc, subprocess.TimeoutExpired) or any(marker in detail for marker in (
+            "unable to connect to the server", "context deadline exceeded", "i/o timeout",
+            "connection refused", "no route to host", "network is unreachable", "dial tcp",
+            "connection timed out", "operation timed out",
+        )):
+            raise RuntimeError("Kubernetes API is unreachable from this execution environment. Check the existing private route, VPN, SSH/IAP tunnel, or API endpoint; no cluster changes were made.") from None
+        if any(marker in detail for marker in ("unauthorized", "forbidden", "authentication required", "you must be logged in")):
+            raise RuntimeError("Kubernetes API was reached but the selected identity lacks read permission for the cluster UID; use an authorized read-only context. No cluster changes were made.") from None
+        raise RuntimeError("Kubernetes target identity could not be verified; no cluster changes were made. Check the explicit kubeconfig, context, API reachability, and read-only permissions.") from None
     if not actual_uid:
-        raise RuntimeError("Target Kubernetes cluster identity (kube-system UID) could not be verified")
+        raise RuntimeError("Target Kubernetes cluster identity (kube-system UID) could not be verified; no cluster changes were made")
     if expected_uid and actual_uid != expected_uid:
         raise RuntimeError(f"Target cluster UID mismatch: expected {expected_uid}, got {actual_uid}")
     if forbidden_uid and actual_uid == forbidden_uid:

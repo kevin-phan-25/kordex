@@ -553,11 +553,10 @@ def _recovery_api_get(
     opener = urllib.request.build_opener(
         urllib.request.HTTPSHandler(context=context), _NoRedirect()
     )
-    request = urllib.request.Request(
-        api_url.rstrip("/") + path,
-        headers={"Authorization": "Bearer " + token, "Accept": "application/json"},
-        method="GET",
-    )
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    request = urllib.request.Request(api_url.rstrip("/") + path, headers=headers, method="GET")
     with opener.open(request, timeout=10) as response:
         raw = response.read(1024 * 1024 + 1)
     if len(raw) > 1024 * 1024:
@@ -640,6 +639,8 @@ def check_recovery_readiness(
     api_url: Optional[str], token_file: Optional[Path], organization_id: Optional[str],
     cluster_id: Optional[str], ca_file: Optional[Path], cert_path: Optional[Path],
     renewal_window_hours: int, offline: bool = False,
+    recovery_id: Optional[str] = None,
+    now: Optional[datetime.datetime] = None,
 ) -> List[DoctorFinding]:
     findings = check_agent_certificate(cert_path, renewal_window_hours)
     if offline:
@@ -663,8 +664,128 @@ def check_recovery_readiness(
     try:
         if not re.fullmatch(r"[0-9a-fA-F-]{36}", organization_id) or not re.fullmatch(r"[0-9a-fA-F-]{36}", cluster_id):
             raise ValueError("organization and cluster IDs must be UUIDs")
+        if recovery_id and not re.fullmatch(r"[0-9a-fA-F-]{36}", recovery_id):
+            raise ValueError("recovery ID must be a UUID")
         token = _read_bearer_token(token_file)
         base = f"/v1/organizations/{organization_id}/clusters/{cluster_id}"
+        health = _recovery_api_get(api_url, "/healthz", "", ca_file)
+        if health.get("status") != "ok":
+            raise ValueError("Hub health response schema is unsupported")
+        findings.append(DoctorFinding(
+            "recovery.hub.reachable", "recovery", "PASS",
+            "The selected Hub health endpoint is reachable over verified HTTPS from this execution environment",
+            remediation="This verifies only the selected Hub endpoint from this host; it does not prove the managed Agent can reach its relay.",
+        ))
+
+        cluster_record: Optional[dict[str, Any]] = None
+        page_size = 500
+        for offset in range(0, 10_000, page_size):
+            page = _recovery_api_get(
+                api_url,
+                f"/v1/organizations/{organization_id}/clusters?limit={page_size}&offset={offset}",
+                token, ca_file,
+            )
+            items = page.get("items")
+            if not isinstance(items, list):
+                raise ValueError("cluster inventory response schema is unsupported")
+            cluster_record = next((item for item in items if isinstance(item, dict) and item.get("id") == cluster_id), None)
+            if cluster_record is not None or len(items) < page_size:
+                break
+        if cluster_record is None:
+            findings.append(DoctorFinding(
+                "recovery.cluster.inventory", "recovery", "ERROR" if offset == 0 else "INCOMPLETE",
+                "The selected cluster was not found in the authorized Hub inventory page(s)",
+                remediation="Verify the organization and permanent cluster IDs; no registration or inventory data was modified.",
+            ))
+        else:
+            identity_status = cluster_record.get("agentIdentityStatus", "Unknown")
+            if identity_status in {"Expired", "Revoked", "NotEnrolled"}:
+                findings.append(DoctorFinding(
+                    "recovery.agent_identity", "recovery", "ERROR",
+                    f"Hub reports the Agent identity as {identity_status.lower()}",
+                    detail=f"identityStatus={identity_status}; identity expiry and current connectivity are reported separately.",
+                    remediation="Use the configured identity renewal or audited registration-recovery workflow; never reuse an expired or revoked key.",
+                ))
+            elif identity_status == "Valid":
+                findings.append(DoctorFinding(
+                    "recovery.agent_identity", "recovery", "PASS",
+                    "Hub reports a currently valid Agent identity",
+                ))
+            else:
+                findings.append(DoctorFinding(
+                    "recovery.agent_identity", "recovery", "INCOMPLETE",
+                    "Hub cannot determine the Agent identity status",
+                    remediation="Inspect Agent registration through the supported recovery view.",
+                ))
+
+            observed_at = _parse_doctor_time(cluster_record.get("observedAt"))
+            heartbeat_at = _parse_doctor_time(cluster_record.get("lastHeartbeatAt"))
+            clock = (now or datetime.datetime.now(datetime.timezone.utc)).astimezone(datetime.timezone.utc)
+            inventory_fresh = observed_at is not None and 0 <= (clock - observed_at).total_seconds() <= 90
+            connected = cluster_record.get("connected") is True
+            if connected and inventory_fresh:
+                findings.append(DoctorFinding(
+                    "recovery.inventory", "recovery", "PASS",
+                    "Hub has a fresh cluster observation and a currently authenticated Agent heartbeat",
+                    detail=f"observedAt={observed_at.isoformat()}; lastHeartbeatAt={heartbeat_at.isoformat() if heartbeat_at else 'unknown'}",
+                ))
+                findings.append(DoctorFinding(
+                    "recovery.agent_transport", "recovery", "PASS",
+                    "The Agent-to-Hub reporting path is currently authenticated and fresh",
+                ))
+            else:
+                observed_text = observed_at.isoformat() if observed_at else "never"
+                findings.append(DoctorFinding(
+                    "recovery.inventory", "recovery", "WARN" if observed_at else "INCOMPLETE",
+                    "Hub inventory is stale or absent; retained observations are not current health",
+                    detail=f"observedAt={observed_text}; connected={str(connected).lower()}; identityStatus={identity_status}",
+                    remediation="Check the Agent's local readiness and configured relay path, restore authenticated reporting, then wait for a fresh inventory. Do not infer healthy nodes from retained history.",
+                ))
+                findings.append(DoctorFinding(
+                    "recovery.agent_transport", "recovery", "INCOMPLETE",
+                    "A current Agent-to-Hub report is not available, so relay reachability is unverified",
+                    detail="The Hub endpoint is reachable from this host; this check cannot attribute an absent Agent report to its relay, local Agent, or identity without cluster-local Agent diagnostics.",
+                    remediation="Use Doctor against the registered cluster or inspect its Agent readiness and relay connection from that cluster's existing administration path.",
+                ))
+
+            if cluster_record.get("registrationLifecycleState") == "Recovering" and not recovery_id:
+                findings.append(DoctorFinding(
+                    "recovery.authorization", "recovery", "INCOMPLETE",
+                    "A recovery is pending or authorized, but no recovery ID was supplied for status verification",
+                    remediation="Pass --recovery-id from the guided Dashboard review; this check is read-only and cannot approve or execute recovery.",
+                ))
+            if recovery_id:
+                review = _recovery_api_get(
+                    api_url,
+                    base + "/registration-recoveries/" + recovery_id,
+                    token, ca_file,
+                )
+                recovery = review.get("recovery")
+                if not isinstance(recovery, dict) or recovery.get("id") != recovery_id:
+                    raise ValueError("recovery review response schema is unsupported")
+                state = recovery.get("state")
+                state_status = {
+                    "PendingApproval": "INCOMPLETE",
+                    "Authorized": "WARN",
+                    "Applied": "PASS",
+                    "Expired": "ERROR",
+                    "Rejected": "ERROR",
+                    "Cancelled": "ERROR",
+                }.get(state, "INCOMPLETE")
+                state_summary = {
+                    "PendingApproval": "Recovery is waiting for the configured authorized approver",
+                    "Authorized": "Recovery is authorized and awaits the cluster-local Operator transfer checks",
+                    "Applied": "Recovery is recorded as applied; verify the fresh Agent heartbeat and fencing through live inventory",
+                    "Expired": "Recovery authorization expired and cannot be reused",
+                    "Rejected": "Recovery was rejected and cannot be reused",
+                    "Cancelled": "Recovery was cancelled and cannot be reused",
+                }.get(state, "Recovery state is unknown")
+                findings.append(DoctorFinding(
+                    "recovery.authorization", "recovery", state_status, state_summary,
+                    detail=f"state={state}; approval is not inferred from account count or stale evidence.",
+                    remediation="Continue only through the guided, audited recovery workflow; fresh evidence and local Operator fencing checks remain mandatory.",
+                ))
+
         key_doc = _recovery_api_get(api_url, base + "/registration-recovery-operator-keys", token, ca_file)
         keys = key_doc.get("items")
         if not isinstance(keys, list):
@@ -736,13 +857,52 @@ def check_recovery_readiness(
             or invalid_input
             or local_prerequisite_error
         ) else "INCOMPLETE"
+        check_id, summary, remediation = _classify_recovery_failure(exc, tls_verification_error)
         findings.append(DoctorFinding(
-            "recovery.hub-prerequisites", "recovery", status,
-            "Could not verify Hub recovery prerequisites using the supported read-only API",
+            check_id, "recovery", status, summary,
             detail=f"Failure type: {type(exc).__name__}; response bodies and credentials were suppressed.",
-            remediation="Check HTTPS trust, administrator read permissions, API version, and the private token file without sharing credential contents.",
+            remediation=remediation,
         ))
     return findings
+
+
+def _parse_doctor_time(value: Any) -> Optional[datetime.datetime]:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(datetime.timezone.utc)
+
+
+def _classify_recovery_failure(exc: Exception, tls_verification_error: bool) -> tuple[str, str, str]:
+    if tls_verification_error:
+        return (
+            "recovery.hub.tls", "Hub TLS verification failed",
+            "Verify the Hub hostname, certificate validity, and configured CA. Never disable TLS verification.",
+        )
+    if isinstance(exc, urllib.error.HTTPError):
+        if exc.code == 401:
+            return "recovery.hub.authentication", "Hub rejected the administrator authentication", "Complete the genuine OIDC/MFA sign-in and provide an authorized short-lived diagnostic token."
+        if exc.code == 403:
+            return "recovery.hub.authorization", "The authenticated user lacks permission to inspect recovery state", "Use an organization-authorized viewer or administrator; do not broaden roles for diagnostics."
+        if exc.code == 503:
+            return "recovery.hub.unavailable", "The Hub API is reachable but not ready", "Restore Hub API and storage readiness before checking Agent recovery."
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, ssl.SSLError):
+            return "recovery.hub.tls", "Hub TLS verification failed", "Verify the Hub hostname, certificate validity, and configured CA. Never disable TLS verification."
+        if isinstance(reason, (TimeoutError, ConnectionError, OSError)):
+            return "recovery.hub.unreachable", "The selected Hub endpoint is unreachable from this execution environment", "Check the existing private route, DNS, proxy, or approved tunnel from the Agent environment; do not expose administrative services publicly."
+    if isinstance(exc, (TimeoutError, ConnectionError, http.client.HTTPException)):
+        return "recovery.hub.unreachable", "The selected Hub endpoint is unreachable or closed the connection", "Check the existing private route, DNS, proxy, or approved tunnel from the Agent environment."
+    return (
+        "recovery.hub-prerequisites", "Could not verify Hub recovery prerequisites using the supported read-only API",
+        "Check HTTPS trust, administrator read permissions, API version, and the private token file without sharing credential contents.",
+    )
 
 
 def check_preflight_section(
@@ -881,22 +1041,61 @@ def check_cluster_readonly(
         return findings
 
     target = ["kubectl", "--kubeconfig", str(kubeconfig), "--context", context]
-    identity = subprocess.run(
-        target + ["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"],
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
+    # Check the selected name before any API request. This avoids presenting a
+    # laptop-local missing context as a cluster outage and never prints kubeconfig
+    # contents or credential material.
+    try:
+        contexts = subprocess.run(
+            ["kubectl", "--kubeconfig", str(kubeconfig), "config", "get-contexts", "-o", "name"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        findings.append(DoctorFinding("cluster.kubeconfig", "cluster", "ERROR", "kubectl timed out while reading kubeconfig context names", remediation="Check the local kubeconfig file and kubectl process; no Kubernetes API request was made."))
+        return findings
+    except OSError as exc:
+        findings.append(DoctorFinding("cluster.kubectl", "cluster", "ERROR", "kubectl could not read the selected kubeconfig", detail=f"Failure type: {type(exc).__name__}", remediation="Verify kubectl installation and the selected kubeconfig path."))
+        return findings
+    if contexts.returncode != 0:
+        findings.append(DoctorFinding(
+            "cluster.kubeconfig", "cluster", "ERROR",
+            "The selected kubeconfig could not be read safely by kubectl",
+            detail=_redact(contexts.stderr.strip()),
+            remediation="Verify the explicit kubeconfig file and permissions; do not copy credentials into support output.",
+        ))
+        return findings
+    if context not in {line.strip() for line in contexts.stdout.splitlines() if line.strip()}:
+        findings.append(DoctorFinding(
+            "cluster.context_missing", "cluster", "ERROR",
+            f"Kubeconfig context {context!r} is not present in the selected file",
+            remediation="Select the kubeconfig that owns this context or specify its exact context name. This does not indicate that the remote cluster or its Agent is down.",
+        ))
+        return findings
+
+    try:
+        identity = subprocess.run(
+            target + ["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        identity = subprocess.CompletedProcess(target, 1, stdout="", stderr="context deadline exceeded")
+    except OSError as exc:
+        identity = subprocess.CompletedProcess(target, 127, stdout="", stderr=f"kubectl could not start ({type(exc).__name__})")
     if identity.returncode != 0:
+        check_id, summary, remediation = _classify_kubectl_failure(identity.stderr, "identity")
         findings.append(
             DoctorFinding(
-                "cluster.identity",
+                check_id,
                 "cluster",
                 "ERROR",
-                "Could not verify the selected Kubernetes cluster identity",
+                summary,
                 detail=_redact(identity.stderr.strip()),
-                remediation="Verify the explicit kubeconfig and context and retry before using cluster-specific instructions",
+                remediation=remediation,
             )
         )
         return findings
@@ -914,22 +1113,28 @@ def check_cluster_readonly(
         )
         return findings
 
-    proc = subprocess.run(
-        target + ["get", "pods,leases,networkpolicies", "-n", namespace, "-o", "name"],
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            target + ["get", "pods,leases,networkpolicies", "-n", namespace, "-o", "name"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        proc = subprocess.CompletedProcess(target, 1, stdout="", stderr="context deadline exceeded")
+    except OSError as exc:
+        proc = subprocess.CompletedProcess(target, 127, stdout="", stderr=f"kubectl could not start ({type(exc).__name__})")
     if proc.returncode != 0:
+        check_id, summary, remediation = _classify_kubectl_failure(proc.stderr, "namespace")
         findings.append(
             DoctorFinding(
-                "cluster.api",
+                check_id,
                 "cluster",
                 "ERROR",
-                f"Could not query namespace {namespace} via kubectl",
+                summary.format(namespace=namespace),
                 detail=_redact(proc.stderr.strip()),
-                remediation="Verify KUBECONFIG context and read-only RBAC permissions",
+                remediation=remediation,
             )
         )
     else:
@@ -944,6 +1149,61 @@ def check_cluster_readonly(
         )
         findings.extend(check_cluster_metrics_coverage(target))
     return findings
+
+
+def _classify_kubectl_failure(stderr: str, stage: str) -> tuple[str, str, str]:
+    """Map common kubectl failures to actionable categories without echoing secrets."""
+    message = stderr.lower()
+    if any(marker in message for marker in (
+        "context does not exist", "context not found", "no context exists",
+        "cannot find context",
+    )) or ("context" in message and "does not exist" in message):
+        return (
+            "cluster.context_missing",
+            "The requested kubeconfig context is missing",
+            "Use the existing kubeconfig file that contains the exact context name, or select an existing context. Do not infer cluster health from a laptop context lookup.",
+        )
+    if any(marker in message for marker in (
+        "x509:", "certificate signed by unknown authority", "certificate has expired",
+        "certificate is valid for", "tls: failed to verify certificate", "remote error: tls",
+    )):
+        return (
+            "cluster.api.tls",
+            "Kubernetes API TLS verification failed",
+            "Verify the API server certificate hostname, validity, and trusted CA in the selected kubeconfig; keep TLS verification enabled.",
+        )
+    if any(marker in message for marker in (
+        "unable to connect to the server", "context deadline exceeded", "i/o timeout",
+        "connection refused", "no route to host", "network is unreachable", "dial tcp",
+        "connection timed out", "operation timed out",
+    )):
+        return (
+            "cluster.api.unreachable",
+            "Kubernetes API is unreachable from this execution environment",
+            "Check the existing private route, VPN, SSH/IAP tunnel, firewall, or API endpoint from the Agent environment. A missing laptop route does not establish that the registered Agent is disconnected.",
+        )
+    if any(marker in message for marker in (
+        "unauthorized", "forbidden", "authentication required", "you must be logged in",
+    )):
+        return (
+            "cluster.api.authorization",
+            "Kubernetes API was reached but the selected identity lacks the required read permission",
+            "Use an authorized read-only Kubernetes identity for the selected context; do not broaden KORDEX Agent RBAC to fix an administrator kubeconfig issue.",
+        )
+    if "kubectl could not start" in message:
+        return (
+            "cluster.kubectl", "kubectl could not start the selected cluster check",
+            "Verify the kubectl executable and local permissions; no Kubernetes API response was received.",
+        )
+    if stage == "namespace":
+        return (
+            "cluster.api", "Could not inspect the requested namespace through Kubernetes",
+            "Verify the namespace name and read-only RBAC permissions for the selected context.",
+        )
+    return (
+        "cluster.identity", "Could not verify the selected Kubernetes cluster identity",
+        "Verify the explicit kubeconfig and context and retry before using cluster-specific instructions.",
+    )
 
 
 def check_agent_identity_state(state_path: Path, now: Optional[datetime.datetime] = None) -> List[DoctorFinding]:
@@ -1212,6 +1472,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--api-ca", type=Path, default=None, help="Optional CA bundle for private Hub PKI under --recovery-readiness")
     p.add_argument("--organization-id", default=None, help="Organization UUID for --recovery-readiness")
     p.add_argument("--cluster-id", default=None, help="Cluster UUID for --recovery-readiness")
+    p.add_argument("--recovery-id", default=None, help="Optional recovery UUID whose approval/transfer state should be read under --recovery-readiness")
     p.add_argument("--bundle-dir", type=Path, default=None, help="Fresh directory path for sanitized 0700 support bundle")
     return p
 
@@ -1225,6 +1486,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         or args.security
         or args.host_executor
         or args.recovery_readiness
+        or args.recovery_id
         or args.agent_identity_state is not None
     )
 
@@ -1263,9 +1525,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         findings.extend(check_recovery_readiness(
             args.api_url, args.token_file, args.organization_id, args.cluster_id,
             args.api_ca, args.agent_cert, args.renewal_window_hours, args.offline,
+            recovery_id=args.recovery_id,
         ))
     if args.agent_identity_state is not None:
         findings.extend(check_agent_identity_state(args.agent_identity_state))
+    if args.recovery_id and not args.recovery_readiness:
+        parser.error("--recovery-id requires --recovery-readiness")
 
     sanitized = [
         DoctorFinding(

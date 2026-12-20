@@ -194,9 +194,17 @@ class TestKordexDoctor(unittest.TestCase):
 
     def test_recovery_readiness_counts_accounts_without_claiming_human_independence(self) -> None:
         token = "synthetic-never-valid-token"
+        cluster_id = "22222222-2222-4222-8222-222222222222"
         key_path = "/v1/organizations/11111111-1111-4111-8111-111111111111/clusters/22222222-2222-4222-8222-222222222222/registration-recovery-operator-keys"
         membership_path = "/v1/organizations/11111111-1111-4111-8111-111111111111/memberships?limit=100&offset=0"
+        observed = doctor.datetime.datetime.now(doctor.datetime.timezone.utc).isoformat()
         responses = {
+            "/healthz": {"status": "ok"},
+            "/v1/organizations/11111111-1111-4111-8111-111111111111/clusters?limit=500&offset=0": {
+                "items": [{"id": cluster_id, "connected": True, "observedAt": observed,
+                           "lastHeartbeatAt": observed, "agentIdentityStatus": "Valid",
+                           "registrationLifecycleState": "Active"}],
+            },
             key_path: {"items": [{"state": "Revoked", "generation": 1}, {"state": "Active", "generation": 2, "keyId": "not-rendered"}]},
             membership_path: {"items": [
                 {"subject": "admin-a", "role": "administrator"},
@@ -205,7 +213,7 @@ class TestKordexDoctor(unittest.TestCase):
             ]},
         }
         def fake_get(api_url, path, actual_token, ca_file):
-            self.assertEqual(actual_token, token)
+            self.assertEqual(actual_token, "" if path == "/healthz" else token)
             return responses[path]
 
         with tempfile.TemporaryDirectory() as td:
@@ -222,12 +230,51 @@ class TestKordexDoctor(unittest.TestCase):
                 )
         by_id = {finding.check_id: finding for finding in findings}
         self.assertEqual(by_id["recovery.operator-key"].status, "PASS")
+        self.assertEqual(by_id["recovery.hub.reachable"].status, "PASS")
+        self.assertEqual(by_id["recovery.inventory"].status, "PASS")
+        self.assertEqual(by_id["recovery.agent_transport"].status, "PASS")
         self.assertEqual(by_id["recovery.admin-quorum"].status, "WARN")
         self.assertIn("human independence is unverified", by_id["recovery.admin-quorum"].summary)
         self.assertIn("does not replace", by_id["recovery.separate-approver"].detail)
         rendered = json.dumps([finding.__dict__ for finding in findings])
         for sensitive_or_internal in (token, "admin-a", "admin-b", "approver-a", "not-rendered"):
             self.assertNotIn(sensitive_or_internal, rendered)
+
+    def test_recovery_readiness_distinguishes_stale_inventory_expired_identity_and_pending_approval(self) -> None:
+        token = "synthetic-never-valid-token"
+        org = "11111111-1111-4111-8111-111111111111"
+        cluster = "22222222-2222-4222-8222-222222222222"
+        recovery = "33333333-3333-4333-8333-333333333333"
+        base = f"/v1/organizations/{org}/clusters/{cluster}"
+        now = doctor.datetime.datetime(2026, 12, 20, 1, 0, tzinfo=doctor.datetime.timezone.utc)
+        paths = {
+            "/healthz": {"status": "ok"},
+            f"/v1/organizations/{org}/clusters?limit=500&offset=0": {"items": [{
+                "id": cluster, "connected": False, "observedAt": "2026-12-20T00:57:00Z",
+                "lastHeartbeatAt": "2026-12-20T00:57:00Z", "agentIdentityStatus": "Expired",
+                "registrationLifecycleState": "Recovering",
+            }]},
+            base + f"/registration-recoveries/{recovery}": {"recovery": {"id": recovery, "state": "PendingApproval"}},
+            base + "/registration-recovery-operator-keys": {"items": [{"state": "Active"}]},
+            f"/v1/organizations/{org}/memberships?limit=100&offset=0": {"items": []},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            token_file = Path(td) / "token"
+            token_file.write_text(token, encoding="utf-8")
+            token_file.chmod(0o600)
+            with patch.object(doctor, "_recovery_api_get", side_effect=lambda _u, path, _t, _ca: paths[path]), patch.object(
+                doctor, "_read_bearer_token", return_value=token
+            ):
+                findings = doctor.check_recovery_readiness(
+                    f"https://hub.example", token_file, org, cluster, None, None, 168,
+                    recovery_id=recovery, now=now,
+                )
+        by_id = {item.check_id: item for item in findings}
+        self.assertEqual(by_id["recovery.agent_identity"].status, "ERROR")
+        self.assertEqual(by_id["recovery.inventory"].status, "WARN")
+        self.assertEqual(by_id["recovery.agent_transport"].status, "INCOMPLETE")
+        self.assertEqual(by_id["recovery.authorization"].status, "INCOMPLETE")
+        self.assertIn("waiting for the configured authorized approver", by_id["recovery.authorization"].summary)
 
     def test_recovery_token_file_requires_private_user_owned_regular_file(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -271,34 +318,39 @@ class TestKordexDoctor(unittest.TestCase):
             token_file.chmod(0o600)
             wrapped_tls = doctor.urllib.error.URLError(doctor.ssl.SSLCertVerificationError("synthetic certificate failure"))
             cases = [
-                (wrapped_tls, "ERROR", "synthetic certificate failure"),
+                (wrapped_tls, "ERROR", "synthetic certificate failure", "recovery.hub.tls"),
                 (
                     doctor.ssl.SSLError("synthetic direct TLS failure"),
                     "ERROR",
                     "synthetic direct TLS failure",
+                    "recovery.hub.tls",
                 ),
                 (
                     ValueError("synthetic invalid HTTPS origin"),
                     "ERROR",
                     "synthetic invalid HTTPS origin",
+                    "recovery.hub-prerequisites",
                 ),
                 (
                     doctor.urllib.error.URLError(ConnectionRefusedError("synthetic unavailable Hub")),
                     "INCOMPLETE",
                     "synthetic unavailable Hub",
+                    "recovery.hub.unreachable",
                 ),
                 (
                     ConnectionResetError("synthetic response-body reset"),
                     "INCOMPLETE",
                     "synthetic response-body reset",
+                    "recovery.hub.unreachable",
                 ),
                 (
                     doctor.http.client.RemoteDisconnected("synthetic truncated HTTP response"),
                     "INCOMPLETE",
                     "synthetic truncated HTTP response",
+                    "recovery.hub.unreachable",
                 ),
             ]
-            for failure, expected_status, secret_text in cases:
+            for failure, expected_status, secret_text, expected_id in cases:
                 with self.subTest(expected_status=expected_status), patch.object(
                     doctor, "_recovery_api_get", side_effect=failure
                 ):
@@ -307,7 +359,7 @@ class TestKordexDoctor(unittest.TestCase):
                         "11111111-1111-4111-8111-111111111111",
                         "22222222-2222-4222-8222-222222222222", None, None, 168,
                     )
-                    finding = next(f for f in findings if f.check_id == "recovery.hub-prerequisites")
+                    finding = next(f for f in findings if f.check_id == expected_id)
                     self.assertEqual(finding.status, expected_status)
                     rendered = json.dumps(finding.__dict__)
                     self.assertNotIn(token, rendered)
@@ -548,7 +600,10 @@ class TestKordexDoctor(unittest.TestCase):
             with patch.object(doctor.shutil, "which", return_value="/usr/bin/kubectl"), patch.object(
                 doctor.subprocess,
                 "run",
-                return_value=subprocess.CompletedProcess([], 0, stdout="alma-uid", stderr=""),
+                side_effect=[
+                    subprocess.CompletedProcess([], 0, stdout="main\n", stderr=""),
+                    subprocess.CompletedProcess([], 0, stdout="alma-uid", stderr=""),
+                ],
             ) as run:
                 findings = doctor.check_cluster_readonly(
                     "kordex-system", False, kubeconfig, "main", "mylab-uid"
@@ -558,9 +613,9 @@ class TestKordexDoctor(unittest.TestCase):
             self.assertEqual(findings[0].status, "ERROR")
             self.assertIn("mylab-uid", findings[0].detail)
             self.assertIn("alma-uid", findings[0].detail)
-            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_count, 2)
             self.assertEqual(
-                run.call_args.args[0],
+                run.call_args_list[1].args[0],
                 [
                     "kubectl",
                     "--kubeconfig",
@@ -580,6 +635,7 @@ class TestKordexDoctor(unittest.TestCase):
             kubeconfig = Path(td) / "config"
             kubeconfig.write_text("test-only", encoding="utf-8")
             responses = [
+                subprocess.CompletedProcess([], 0, stdout="main\n", stderr=""),
                 subprocess.CompletedProcess([], 0, stdout="mylab-uid", stderr=""),
                 subprocess.CompletedProcess([], 0, stdout="pod/agent-123\n", stderr=""),
                 subprocess.CompletedProcess([], 0, stdout=json.dumps({"items": [{"metadata": {"name": "main-w1"}}]}), stderr=""),
@@ -593,12 +649,52 @@ class TestKordexDoctor(unittest.TestCase):
                 )
             self.assertEqual(findings[0].check_id, "cluster.api")
             self.assertEqual(findings[0].status, "PASS")
-            self.assertEqual(run.call_count, 4)
-            self.assertEqual(run.call_args_list[1].args[0][:5], [
+            self.assertEqual(run.call_count, 5)
+            self.assertEqual(run.call_args_list[2].args[0][:5], [
                 "kubectl", "--kubeconfig", str(kubeconfig), "--context", "main"
             ])
-            self.assertEqual(run.call_args_list[2].args[0][-3:], ["nodes", "-o", "json"])
-            self.assertEqual(run.call_args_list[3].args[0][-3:], ["top", "nodes", "--no-headers"])
+            self.assertEqual(run.call_args_list[3].args[0][-3:], ["nodes", "-o", "json"])
+            self.assertEqual(run.call_args_list[4].args[0][-3:], ["top", "nodes", "--no-headers"])
+
+    def test_cluster_check_reports_missing_kubeconfig_context_before_api_access(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            kubeconfig = Path(td) / "config"
+            kubeconfig.write_text("test-only", encoding="utf-8")
+            with patch.object(doctor.shutil, "which", return_value="/usr/bin/kubectl"), patch.object(
+                doctor.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess([], 0, stdout="default\n", stderr=""),
+            ) as run:
+                findings = doctor.check_cluster_readonly(
+                    "kordex-system", False, kubeconfig, "main", "mylab-uid"
+                )
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0].check_id, "cluster.context_missing")
+            self.assertEqual(findings[0].status, "ERROR")
+            self.assertIn("does not indicate", findings[0].remediation)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0][-4:], ["config", "get-contexts", "-o", "name"])
+
+    def test_cluster_check_distinguishes_api_route_and_tls_failures(self) -> None:
+        for stderr, expected in (
+            ("Unable to connect to the server: dial tcp 10.0.0.1:6443: i/o timeout", "cluster.api.unreachable"),
+            ("tls: failed to verify certificate: x509: certificate signed by unknown authority", "cluster.api.tls"),
+        ):
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as td:
+                kubeconfig = Path(td) / "config"
+                kubeconfig.write_text("test-only", encoding="utf-8")
+                responses = [
+                    subprocess.CompletedProcess([], 0, stdout="main\n", stderr=""),
+                    subprocess.CompletedProcess([], 1, stdout="", stderr=stderr),
+                ]
+                with patch.object(doctor.shutil, "which", return_value="/usr/bin/kubectl"), patch.object(
+                    doctor.subprocess, "run", side_effect=responses
+                ):
+                    findings = doctor.check_cluster_readonly(
+                        "kordex-system", False, kubeconfig, "main", "mylab-uid"
+                    )
+                self.assertEqual(findings[0].check_id, expected)
+                self.assertEqual(findings[0].status, "ERROR")
 
     def test_metrics_coverage_reports_missing_node_without_failing_cluster_connectivity(self) -> None:
         responses = [

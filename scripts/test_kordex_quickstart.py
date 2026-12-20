@@ -7,6 +7,7 @@ import argparse
 import io
 import json
 import os
+import subprocess
 import stat
 import tempfile
 import threading
@@ -260,6 +261,21 @@ class TestKordexQuickstart(unittest.TestCase):
             qs.verify_target_cluster_identity(["kubectl"], expected_uid="uid-1", runner_fn=lambda _: "uid-WRONG\n")
         with self.assertRaises(RuntimeError):
             qs.verify_target_cluster_identity(["kubectl"], forbidden_uid="uid-hub", runner_fn=lambda _: "uid-hub\n")
+
+    def test_target_cluster_identity_reports_context_api_and_tls_failures(self) -> None:
+        cases = (
+            (RuntimeError('error: context "main" does not exist'), "kubeconfig context is missing"),
+            (RuntimeError("Unable to connect to the server: dial tcp 10.0.0.1:6443: i/o timeout"), "Kubernetes API is unreachable"),
+            (RuntimeError("tls: failed to verify certificate: x509: certificate signed by unknown authority"), "TLS verification failed"),
+            (subprocess.TimeoutExpired("kubectl", timeout=10), "Kubernetes API is unreachable"),
+        )
+        for error, expected in cases:
+            with self.subTest(expected=expected), self.assertRaisesRegex(RuntimeError, expected) as caught:
+                qs.verify_target_cluster_identity(
+                    ["kubectl", "--context", "main"],
+                    runner_fn=lambda _cmd, error=error: (_ for _ in ()).throw(error),
+                )
+            self.assertIn("no cluster changes were made", str(caught.exception))
 
     def test_noninteractive_target_requires_expected_cluster_identity(self) -> None:
         with mock.patch.object(qs.sys.stdin, "isatty", return_value=False):
