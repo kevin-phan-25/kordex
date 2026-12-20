@@ -240,9 +240,103 @@ class TestKordexQuickstart(unittest.TestCase):
 
     def test_quickstart_supporting_images_are_immutable_multiarch_references(self) -> None:
         self.assertEqual(set(qs.QUICKSTART_IMAGES), {"postgres", "keycloak", "edge"})
+        lock = json.loads((Path(qs.ROOT) / "scripts/quickstart-images.lock.json").read_text())
         for name, reference in qs.QUICKSTART_IMAGES.items():
             with self.subTest(name=name):
                 self.assertRegex(reference, r"^[a-z0-9./:-]+@sha256:[0-9a-f]{64}$")
+                entry = lock["images"][name]
+                chain = qs._verify_quickstart_image_lock_entry(entry)
+                self.assertEqual(chain["indexDigest"], reference.rsplit("@", 1)[1])
+                self.assertEqual(set(chain["platforms"]), {"linux/amd64", "linux/arm64"})
+                for platform, resolved in chain["platforms"].items():
+                    with self.subTest(name=name, platform=platform):
+                        self.assertRegex(resolved["manifestDigest"], r"^sha256:[0-9a-f]{64}$")
+                        self.assertRegex(resolved["configDigest"], r"^sha256:[0-9a-f]{64}$")
+
+    def test_supporting_image_runtime_identity_binds_imported_alias_to_locked_oci_chain(self) -> None:
+        lock = json.loads((Path(qs.ROOT) / "scripts/quickstart-images.lock.json").read_text())
+        for name, entry in lock["images"].items():
+            with self.subTest(image=name):
+                expected = qs._verify_quickstart_image_lock_entry(entry)["platforms"]["linux/amd64"]
+                imported_digest = "sha256:" + ("a" if name == "postgres" else "b" if name == "keycloak" else "c") * 64
+                imported_ref = f"docker.io/library/import-2026-12-20@{imported_digest}"
+                config = expected["configDigest"]
+                repo_digests = [imported_ref, entry["reference"]]
+                result = qs.verify_quickstart_supporting_image_runtime(
+                    entry, declared_image=entry["reference"], node_architecture="amd64",
+                    runtime_image_ref=imported_ref, kubernetes_image_id=imported_ref,
+                    image_config_digest=config, repo_digests=repo_digests,
+                )
+                self.assertEqual(result["indexDigest"], entry["reference"].rsplit("@", 1)[1])
+                self.assertEqual(result["manifestDigest"], expected["manifestDigest"])
+                self.assertEqual(result["configDigest"], config)
+
+                with self.subTest(image=name, rejection="wrong config"):
+                    with self.assertRaisesRegex(RuntimeError, "config digest"):
+                        qs.verify_quickstart_supporting_image_runtime(
+                            entry, declared_image=entry["reference"], node_architecture="amd64",
+                            runtime_image_ref=imported_ref, kubernetes_image_id=imported_ref,
+                            image_config_digest="sha256:" + "f" * 64, repo_digests=repo_digests,
+                        )
+                with self.subTest(image=name, rejection="wrong platform config"):
+                    with self.assertRaisesRegex(RuntimeError, "config digest"):
+                        qs.verify_quickstart_supporting_image_runtime(
+                            entry, declared_image=entry["reference"], node_architecture="arm64",
+                            runtime_image_ref=imported_ref, kubernetes_image_id=imported_ref,
+                            image_config_digest=config, repo_digests=repo_digests,
+                        )
+                with self.subTest(image=name, rejection="mutable PodSpec image"):
+                    with self.assertRaisesRegex(RuntimeError, "exactly match"):
+                        qs.verify_quickstart_supporting_image_runtime(
+                            entry, declared_image=entry["reference"].split("@", 1)[0] + ":latest",
+                            node_architecture="amd64", runtime_image_ref=imported_ref,
+                            kubernetes_image_id=imported_ref, image_config_digest=config,
+                            repo_digests=repo_digests,
+                        )
+                with self.subTest(image=name, rejection="different Kubernetes runtime digest"):
+                    with self.assertRaisesRegex(RuntimeError, "same immutable runtime image"):
+                        qs.verify_quickstart_supporting_image_runtime(
+                            entry, declared_image=entry["reference"], node_architecture="amd64",
+                            runtime_image_ref=imported_ref,
+                            kubernetes_image_id="docker.io/library/import@sha256:" + "d" * 64,
+                            image_config_digest=config, repo_digests=repo_digests,
+                        )
+                with self.subTest(image=name, rejection="missing locked digest ancestry"):
+                    with self.assertRaisesRegex(RuntimeError, "no immutable digest linked"):
+                        qs.verify_quickstart_supporting_image_runtime(
+                            entry, declared_image=entry["reference"], node_architecture="amd64",
+                            runtime_image_ref=imported_ref, kubernetes_image_id=imported_ref,
+                            image_config_digest=config, repo_digests=[imported_ref],
+                        )
+
+    def test_supporting_image_lock_rejects_tampered_index_and_platform_manifest(self) -> None:
+        lock = json.loads((Path(qs.ROOT) / "scripts/quickstart-images.lock.json").read_text())
+        source = lock["images"]["edge"]
+        tampered_index = json.loads(json.dumps(source))
+        index_document = json.loads(base64.b64decode(tampered_index["indexManifestBase64"]))
+        index_document["mediaType"] = "application/vnd.oci.image.index.v1+json;tampered"
+        tampered_index["indexManifestBase64"] = base64.b64encode(
+            json.dumps(index_document, separators=(",", ":")).encode()
+        ).decode()
+        with self.assertRaisesRegex(ValueError, "index bytes do not match"):
+            qs._verify_quickstart_image_lock_entry(tampered_index)
+        tampered_manifest = json.loads(json.dumps(source))
+        platform_entry = tampered_manifest["platforms"]["linux/amd64"]
+        manifest_document = json.loads(base64.b64decode(platform_entry["manifestBase64"]))
+        manifest_document["mediaType"] = "application/vnd.oci.image.manifest.v1+json;tampered"
+        platform_entry["manifestBase64"] = base64.b64encode(
+            json.dumps(manifest_document, separators=(",", ":")).encode()
+        ).decode()
+        with self.assertRaisesRegex(ValueError, "manifest bytes do not match"):
+            qs._verify_quickstart_image_lock_entry(tampered_manifest)
+
+    def test_crictl_inspecti_runtime_platform_is_extracted(self) -> None:
+        parsed = qs.parse_crictl_inspecti_output(json.dumps({
+            "status": {"id": "a" * 64},
+            "info": {"imageSpec": {"os": "linux", "architecture": "arm64"}},
+        }))
+        self.assertEqual(parsed["imageConfigDigest"], "sha256:" + "a" * 64)
+        self.assertEqual((parsed["imageOS"], parsed["imageArchitecture"]), ("linux", "arm64"))
 
     def test_quickstart_oidc_client_allows_only_its_dashboard_logout_return(self) -> None:
         dashboard_url = "https://127.0.0.1:31443"

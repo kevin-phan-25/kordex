@@ -739,7 +739,15 @@ def collect_bootstrap_job_status(context: str, namespace: str, job_name: str) ->
 def collect_runtime_images(context: str, cluster: str, namespace: str) -> list[dict[str, Any]]:
     payload = json.loads(run(["kubectl", "--context", context, "-n", namespace, "get", "pods", "-o", "json"]).stdout)
     records: list[dict[str, Any]] = []
-    node_names = set(run(["kind", "get", "nodes", "--name", cluster]).stdout.split())
+    kind_nodes = set(run(["kind", "get", "nodes", "--name", cluster]).stdout.split())
+    node_payload = json.loads(run(["kubectl", "--context", context, "get", "nodes", "-o", "json"]).stdout)
+    k8s_nodes = {
+        str(node.get("metadata", {}).get("name", "")): {
+            "uid": str(node.get("metadata", {}).get("uid", "")),
+            "architecture": str(node.get("status", {}).get("nodeInfo", {}).get("architecture", "")).lower(),
+        }
+        for node in node_payload.get("items", [])
+    }
     cri_images_by_node: dict[str, dict[str, Any]] = {}
     for pod in payload.get("items", []):
         status = pod.get("status", {})
@@ -751,7 +759,10 @@ def collect_runtime_images(context: str, cluster: str, namespace: str) -> list[d
             for item in status.get(kind, []):
                 cid = str(item.get("containerID", ""))
                 node = str(pod.get("spec", {}).get("nodeName", ""))
-                if not cid.startswith("containerd://") or node not in node_names:
+                node_identity = k8s_nodes.get(node, {})
+                if (not cid.startswith("containerd://") or node not in kind_nodes
+                        or not node_identity.get("uid")
+                        or node_identity.get("architecture") not in {"amd64", "arm64"}):
                     raise RuntimeError(f"Kubernetes runtime identity is incomplete for Pod {pod_uid}")
                 state = item.get("state", {})
                 state_name = next((name for name, value in state.items() if value), "unknown")
@@ -798,13 +809,22 @@ def collect_runtime_images(context: str, cluster: str, namespace: str) -> list[d
                 parsed_image = quickstart.parse_crictl_inspecti_output(json.dumps(image_spec))
                 if quickstart._normalize_sha256_digest(parsed_image.get("imageConfigDigest", "")) != cri_image_id:
                     raise RuntimeError(f"CRI image config digest differs from its node-local image ID for {pod_uid}/{item.get('name')}")
+                if (parsed_image.get("imageOS") != "linux"
+                        or parsed_image.get("imageArchitecture") != node_identity["architecture"]):
+                    raise RuntimeError(
+                        f"CRI image platform does not match the Kubernetes node for {pod_uid}/{item.get('name')} "
+                        f"(image={parsed_image.get('imageOS')}/{parsed_image.get('imageArchitecture')}, "
+                        f"node=linux/{node_identity['architecture']})"
+                    )
                 if not quickstart._cri_image_metadata_matches_refs(
                     parsed_image, runtime_image_ref=image_ref, pod_image_id=image_id,
                 ):
                     raise RuntimeError(f"CRI image metadata does not retain the immutable image identity for {pod_uid}/{item.get('name')}")
                 labels_config = image_spec.get("info", {}).get("imageSpec", {}).get("config", {}).get("Labels", {}) or {}
                 records.append({"clusterUid": context_uid(context), "podUid": pod_uid,
-                                "node": node, "container": item.get("name"), "containerId": cid,
+                                "node": node, "nodeUid": node_identity["uid"],
+                                "nodeArchitecture": node_identity["architecture"],
+                                "container": item.get("name"), "containerId": cid,
                                 "podOwnerKind": status_record["podOwnerKind"],
                                 "podOwnerName": str(owner.get("name", "")),
                                 "podPhase": status_record["phase"],
@@ -812,9 +832,12 @@ def collect_runtime_images(context: str, cluster: str, namespace: str) -> list[d
                                 "containerState": state_name,
                                 "containerExitCode": terminated.get("exitCode"),
                                 "declaredImage": declared_image, "imageRef": image_ref,
+                                "kubernetesImageID": image_id,
                                 "criImageID": cri_image_id,
                                 "imageDigest": re.findall(r"sha256:[0-9a-f]{64}", image_ref)[-1],
                                 "imageConfigDigest": parsed_image.get("imageConfigDigest", ""),
+                                "imageOS": parsed_image.get("imageOS", ""),
+                                "imageArchitecture": parsed_image.get("imageArchitecture", ""),
                                 "repoDigests": parsed_image.get("repoDigests", []),
                                 "sourceRevision": labels_config.get("org.opencontainers.image.revision", "")})
     if not records:
@@ -986,8 +1009,7 @@ def main() -> int:
             "containerExitCode": bootstrap_containers[0]["containerExitCode"],
         }
         all_runtime = [record for cluster_records in runtime.values() for record in cluster_records]
-        support_image_digests = {row["reference"].rsplit("@", 1)[1]
-                                 for row in QUICKSTART_LOCK["images"].values()}
+        supporting_locks = {row["reference"]: row for row in QUICKSTART_LOCK["images"].values()}
         source_image_configs: dict[str, str] = {}
         for record in all_runtime:
             declared = record["declaredImage"]
@@ -998,10 +1020,14 @@ def main() -> int:
                     raise RuntimeError(f"Runtime image configuration changed for {declared}")
                 source_image_configs[declared] = record["imageConfigDigest"]
             elif declared in {row["reference"] for row in QUICKSTART_LOCK["images"].values()}:
-                if declared.rsplit("@", 1)[1] not in support_image_digests:
-                    raise RuntimeError(f"Quickstart dependency image is not pinned: {declared}")
-                if not quickstart._image_ids_refer_to_same_digest(declared, record["imageRef"]):
-                    raise RuntimeError(f"Running supporting image does not match its locked digest: {declared}")
+                quickstart.verify_quickstart_supporting_image_runtime(
+                    supporting_locks[declared], declared_image=declared,
+                    node_architecture=record["nodeArchitecture"],
+                    runtime_image_ref=record["imageRef"],
+                    kubernetes_image_id=record["kubernetesImageID"],
+                    image_config_digest=record["imageConfigDigest"],
+                    repo_digests=record["repoDigests"],
+                )
             else:
                 raise RuntimeError(f"Unexpected image in the Quickstart workload: {declared}")
         if set(source_image_configs) != set(IMAGE_REPOSITORIES.values()):

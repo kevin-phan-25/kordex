@@ -75,8 +75,104 @@ def _load_quickstart_images() -> Dict[str, str]:
         if (not re.fullmatch(r"[a-z0-9./:-]+@sha256:[0-9a-f]{64}", reference)
                 or not isinstance(architectures, list) or not {"amd64", "arm64"}.issubset(architectures)):
             raise ValueError(f"Quickstart {name} supporting image is not digest-pinned for amd64 and arm64")
+        _verify_quickstart_image_lock_entry(row)
         result[name] = reference
     return result
+
+
+def _verify_quickstart_image_lock_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """Verify the embedded OCI index -> platform manifest -> config digest chain."""
+    def normalize(value: str) -> str:
+        value = value.strip().lower()
+        return f"sha256:{value}" if re.fullmatch(r"[0-9a-f]{64}", value) else value
+
+    reference = str(entry.get("reference", ""))
+    match = re.fullmatch(r"[a-z0-9./:-]+@(sha256:[0-9a-f]{64})", reference)
+    if match is None:
+        raise ValueError("Quickstart supporting image reference is not digest-pinned")
+    architectures = entry.get("architectures")
+    if (not isinstance(architectures, list) or not architectures
+            or any(arch not in {"amd64", "arm64"} for arch in architectures)
+            or len(set(architectures)) != len(architectures)):
+        raise ValueError("Quickstart supporting image architecture list is invalid")
+
+    def decode_manifest(encoded: Any, description: str) -> Tuple[bytes, Dict[str, Any]]:
+        if not isinstance(encoded, str) or len(encoded) > 2_000_000:
+            raise ValueError(f"Quickstart {description} metadata is missing or oversized")
+        try:
+            raw = base64.b64decode(encoded, validate=True)
+            document = json.loads(raw)
+        except (ValueError, json.JSONDecodeError, TypeError):
+            raise ValueError(f"Quickstart {description} metadata is invalid") from None
+        if not isinstance(document, dict):
+            raise ValueError(f"Quickstart {description} is not a JSON object")
+        return raw, document
+
+    index_raw, index_document = decode_manifest(entry.get("indexManifestBase64"), "OCI index")
+    index_digest = f"sha256:{hashlib.sha256(index_raw).hexdigest()}"
+    if index_digest != match.group(1):
+        raise ValueError("Quickstart OCI index bytes do not match the locked index digest")
+    descriptors = index_document.get("manifests")
+    platform_locks = entry.get("platforms")
+    expected_platforms = {f"linux/{arch}" for arch in architectures}
+    if not isinstance(descriptors, list) or not isinstance(platform_locks, dict) or set(platform_locks) != expected_platforms:
+        raise ValueError("Quickstart OCI index platform metadata is incomplete")
+
+    verified: Dict[str, Dict[str, str]] = {}
+    for platform_id in sorted(expected_platforms):
+        arch = platform_id.split("/", 1)[1]
+        matches = [descriptor for descriptor in descriptors
+                   if isinstance(descriptor, dict)
+                   and descriptor.get("platform", {}).get("os") == "linux"
+                   and descriptor.get("platform", {}).get("architecture") == arch]
+        platform_lock = platform_locks[platform_id]
+        if len(matches) != 1 or not isinstance(platform_lock, dict):
+            raise ValueError(f"Quickstart OCI index does not contain one {platform_id} manifest")
+        descriptor_digest = normalize(str(matches[0].get("digest", "")))
+        manifest_digest = normalize(str(platform_lock.get("manifestDigest", "")))
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", descriptor_digest) or manifest_digest != descriptor_digest:
+            raise ValueError(f"Quickstart {platform_id} manifest is not bound by the locked OCI index")
+        manifest_raw, manifest_document = decode_manifest(platform_lock.get("manifestBase64"), f"{platform_id} manifest")
+        if f"sha256:{hashlib.sha256(manifest_raw).hexdigest()}" != descriptor_digest:
+            raise ValueError(f"Quickstart {platform_id} manifest bytes do not match the index descriptor")
+        config_digest = normalize(str(manifest_document.get("config", {}).get("digest", "")))
+        locked_config = normalize(str(platform_lock.get("configDigest", "")))
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", config_digest) or locked_config != config_digest:
+            raise ValueError(f"Quickstart {platform_id} config digest is not bound by its platform manifest")
+        verified[platform_id] = {"manifestDigest": descriptor_digest, "configDigest": config_digest}
+    return {"indexDigest": index_digest, "platforms": verified}
+
+
+def verify_quickstart_supporting_image_runtime(
+    entry: Dict[str, Any], *, declared_image: str, node_architecture: str,
+    runtime_image_ref: str, kubernetes_image_id: str, image_config_digest: str,
+    repo_digests: Sequence[str],
+) -> Dict[str, str]:
+    """Bind a running CRI image config to its locked index and selected platform manifest."""
+    if declared_image != str(entry.get("reference", "")):
+        raise RuntimeError("PodSpec supporting image does not exactly match its digest-pinned lock reference")
+    chain = _verify_quickstart_image_lock_entry(entry)
+    platform_id = f"linux/{node_architecture}"
+    expected = chain["platforms"].get(platform_id)
+    if expected is None:
+        raise RuntimeError(f"Quickstart supporting image has no locked platform for {platform_id}")
+    if not _image_ids_refer_to_same_digest(runtime_image_ref, kubernetes_image_id):
+        raise RuntimeError("Kubernetes and CRI do not report the same immutable runtime image identity")
+    if not _cri_image_metadata_matches_refs(
+        {"imageConfigDigest": image_config_digest, "repoDigests": list(repo_digests)},
+        runtime_image_ref=runtime_image_ref, pod_image_id=kubernetes_image_id,
+    ):
+        raise RuntimeError("Node-local CRI metadata is not bound to the Kubernetes runtime image identity")
+    if _normalize_sha256_digest(image_config_digest) != expected["configDigest"]:
+        raise RuntimeError(f"Runtime image config digest does not match locked {platform_id} manifest")
+    observed_digests = {
+        digest.lower()
+        for reference in [runtime_image_ref, kubernetes_image_id, *(str(value) for value in repo_digests)]
+        for digest in re.findall(r"sha256:[0-9a-f]{64}", reference, re.IGNORECASE)
+    }
+    if not observed_digests.intersection({chain["indexDigest"], expected["manifestDigest"], expected["configDigest"]}):
+        raise RuntimeError("CRI image references have no immutable digest linked to the locked OCI chain")
+    return {"indexDigest": chain["indexDigest"], **expected}
 
 
 QUICKSTART_IMAGES = _load_quickstart_images()
@@ -1632,6 +1728,8 @@ def parse_crictl_inspecti_output(raw: str) -> Dict[str, Any]:
     diff_ids = [str(d).strip() for d in rootfs.get("diff_ids", []) if str(d).strip()]
     return {
         "imageConfigDigest": config_id,
+        "imageOS": str(image_spec.get("os", "")).strip().lower(),
+        "imageArchitecture": str(image_spec.get("architecture", "")).strip().lower(),
         "layerDiffIDs": diff_ids,
         "sourceRevision": str(labels.get("org.opencontainers.image.revision", "")).strip(),
         "repoDigests": [str(d).strip() for d in status.get("repoDigests", []) if str(d).strip()],
