@@ -703,6 +703,22 @@ def collect_runtime_images(context: str, cluster: str, namespace: str) -> list[d
     return records
 
 
+def get_spoke_agent_deployment(context: str) -> dict[str, Any]:
+    """Find the one Agent Deployment by its pod-template labels, not Helm's generated name."""
+    listing = json.loads(run([
+        "kubectl", "--context", context, "-n", "kordex-system", "get", "deployments", "-o", "json",
+    ]).stdout)
+    candidates = []
+    for item in listing.get("items", []):
+        labels = item.get("spec", {}).get("template", {}).get("metadata", {}).get("labels", {})
+        if (labels.get("app.kubernetes.io/instance") == "kordex-agent"
+                and labels.get("app.kubernetes.io/name") == "kordex-agent"):
+            candidates.append(item)
+    if len(candidates) != 1:
+        raise RuntimeError(f"Expected one KORDEX Agent Deployment in {context}, found {len(candidates)}")
+    return candidates[0]
+
+
 def main() -> int:
     OUT.mkdir(mode=0o700, parents=True, exist_ok=False)
     STATE.mkdir(mode=0o700, parents=True)
@@ -772,15 +788,13 @@ def main() -> int:
                 raise RuntimeError(f"Spoke {index} did not enroll and report fresh authenticated inventory")
             if result.get("manualTokenCopy") is not False or elapsed >= 300:
                 raise RuntimeError(f"Spoke {index} exceeded the enrollment target or required a copied token")
-            deployment = json.loads(run([
-                "kubectl", "--context", contexts[spoke], "-n", "kordex-system",
-                "get", "deployment", "kordex-agent", "-o", "json",
-            ]).stdout)
+            deployment = get_spoke_agent_deployment(contexts[spoke])
             ready_replicas = deployment.get("status", {}).get("readyReplicas", 0)
             desired_replicas = deployment.get("spec", {}).get("replicas", 0)
             if desired_replicas != 1 or ready_replicas != 1:
                 raise RuntimeError(f"Spoke {index} Agent Deployment is not Ready 1/1")
             result["agentReadiness"] = {"readyReplicas": ready_replicas, "desiredReplicas": desired_replicas}
+            result["agentDeploymentName"] = deployment["metadata"]["name"]
             spokes.append(result)
             connect_elapsed[spoke] = elapsed
 
@@ -814,16 +828,14 @@ def main() -> int:
 
         run(["kubectl", "--context", contexts[HUB], "-n", NAMESPACE, "rollout", "restart", "deployment/kordex-api"])
         run(["kubectl", "--context", contexts[HUB], "-n", NAMESPACE, "rollout", "status", "deployment/kordex-api", "--timeout=180s"], timeout=240)
-        run(["kubectl", "--context", contexts[SPOKES[0]], "-n", "kordex-system", "rollout", "restart", "deployment/kordex-agent"])
-        run(["kubectl", "--context", contexts[SPOKES[0]], "-n", "kordex-system", "rollout", "status", "deployment/kordex-agent", "--timeout=180s"], timeout=240)
+        first_agent_name = spokes[0]["agentDeploymentName"]
+        run(["kubectl", "--context", contexts[SPOKES[0]], "-n", "kordex-system", "rollout", "restart", f"deployment/{first_agent_name}"])
+        run(["kubectl", "--context", contexts[SPOKES[0]], "-n", "kordex-system", "rollout", "status", f"deployment/{first_agent_name}", "--timeout=180s"], timeout=240)
         reconnected, reconnect_elapsed = browser.run_cli([str(tools), "status", "--state-dir", str(STATE)])
         if len(reconnected.get("clusters", [])) != 2 or not all(row.get("connected") for row in reconnected["clusters"]):
             raise RuntimeError("Agent did not reconnect with fresh inventory after Hub and Agent restarts")
         for spoke in SPOKES:
-            deployment = json.loads(run([
-                "kubectl", "--context", contexts[spoke], "-n", "kordex-system",
-                "get", "deployment", "kordex-agent", "-o", "json",
-            ]).stdout)
+            deployment = get_spoke_agent_deployment(contexts[spoke])
             if deployment.get("status", {}).get("readyReplicas") != 1:
                 raise RuntimeError(f"Agent in {spoke} did not return to Ready 1/1 after restart")
         dashboard_fleet = browser.capture_fleet_dashboard(
