@@ -509,6 +509,44 @@ def _run(cmd: List[str], *, input_text: Optional[str] = None, timeout: int = 300
     return proc.stdout
 
 
+def summarize_postgres_startup_state(pods: Dict[str, Any], pvcs: Dict[str, Any], events: Dict[str, Any]) -> str:
+    """Return bounded readiness facts without including pod logs, environment, or secret data."""
+    pod_rows = []
+    for pod in pods.get("items", [])[:10]:
+        status = pod.get("status", {})
+        containers = []
+        for kind in ("initContainerStatuses", "containerStatuses"):
+            for container in status.get(kind, [])[:10]:
+                state = container.get("state", {})
+                waiting = state.get("waiting", {})
+                terminated = state.get("terminated", {})
+                containers.append({
+                    "name": container.get("name", "unknown"),
+                    "ready": bool(container.get("ready", False)),
+                    "waitingReason": waiting.get("reason", ""),
+                    "terminatedReason": terminated.get("reason", ""),
+                    "exitCode": terminated.get("exitCode"),
+                })
+        pod_rows.append({
+            "name": pod.get("metadata", {}).get("name", "unknown"),
+            "phase": status.get("phase", "Unknown"),
+            "containers": containers,
+        })
+    pvc_rows = [{
+        "name": claim.get("metadata", {}).get("name", "unknown"),
+        "phase": claim.get("status", {}).get("phase", "Unknown"),
+    } for claim in pvcs.get("items", [])[:10]]
+    related_names = {row["name"] for row in pod_rows}
+    event_reasons: Dict[str, int] = {}
+    for event in events.get("items", []):
+        if (event.get("type") == "Warning"
+                and event.get("involvedObject", {}).get("name") in related_names):
+            reason = event.get("reason", "Warning")
+            event_reasons[reason] = min(event_reasons.get(reason, 0) + 1, 100)
+    return json.dumps({"pods": pod_rows, "persistentVolumeClaims": pvc_rows,
+                       "warningEventReasons": event_reasons}, sort_keys=True, separators=(",", ":"))
+
+
 def _kapply(kc: List[str], obj: Dict[str, Any]) -> None:
     _run(kc + ["apply", "-f", "-"], input_text=json.dumps(obj))
 
@@ -1934,8 +1972,31 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
         "spec": {"type": "NodePort", "selector": {"app": "kordex-keycloak"}, "ports": [{"port": 28443, "targetPort": 8443, "nodePort": 30443}]},
     })
 
-    # Wait for PostgreSQL & Keycloak (verified via short-lived port-forward on 28443)
-    run_hub(kc + ["-n", ns, "rollout", "status", "deploy/kordex-postgres", "--timeout=90s"])
+    # Wait for PostgreSQL & Keycloak (verified via short-lived port-forward on 28443).
+    # Initial database creation on a cold, single-node cluster can take several minutes;
+    # keep the wait bounded while preserving the overall ten-minute install target.
+    try:
+        run_hub(kc + ["-n", ns, "rollout", "status", "deploy/kordex-postgres", "--timeout=240s"], timeout=270)
+    except RuntimeError as readiness_error:
+        # Include only lifecycle states and warning reasons. Never emit container logs,
+        # environment variables, Secret data, or database connection strings.
+        snapshots: Dict[str, Dict[str, Any]] = {}
+        for name, args in (
+            ("pods", ["get", "pods", "-l", "app=kordex-postgres", "-o", "json"]),
+            ("persistentVolumeClaims", ["get", "pvc", "-o", "json"]),
+            ("events", ["get", "events", "--field-selector=type=Warning", "-o", "json"]),
+        ):
+            try:
+                snapshots[name] = json.loads(run_hub(kc + ["-n", ns] + args, timeout=15))
+            except Exception:
+                snapshots[name] = {}
+        state = summarize_postgres_startup_state(
+            snapshots.get("pods", {}), snapshots.get("persistentVolumeClaims", {}), snapshots.get("events", {}),
+        )
+        raise RuntimeError(
+            f"Bundled PostgreSQL did not become Ready within 240 seconds. "
+            f"Check storage provisioning, node capacity, and the reported pod state: {state}"
+        ) from readiness_error
     run_hub(kc + ["-n", ns, "rollout", "status", "deploy/kordex-keycloak", "--timeout=180s"])
     pf_kc = subprocess.Popen(kc + ["-n", ns, "port-forward", "--address", "127.0.0.1,::1", "svc/keycloak", "28443:28443"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:

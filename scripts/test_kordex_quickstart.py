@@ -26,6 +26,34 @@ import scripts.kordex_recover_cluster as qsrec
 
 
 class TestKordexQuickstart(unittest.TestCase):
+    def test_postgres_startup_diagnostic_is_actionable_and_excludes_secret_fields(self) -> None:
+        rendered = qs.summarize_postgres_startup_state(
+            {
+                "items": [{
+                    "metadata": {"name": "kordex-postgres-abc"},
+                    "spec": {"containers": [{"env": [{"name": "POSTGRES_PASSWORD", "value": "never-print"}]}]},
+                    "status": {
+                        "phase": "Pending",
+                        "initContainerStatuses": [{"name": "copy-tls", "ready": False,
+                                                    "state": {"waiting": {"reason": "ContainerCreating"}}}],
+                        "containerStatuses": [{"name": "postgres", "ready": False,
+                                               "state": {"waiting": {"reason": "PodInitializing"}}}],
+                    },
+                }],
+            },
+            {"items": [{"metadata": {"name": "kordex-postgres-data"}, "status": {"phase": "Pending"}}]},
+            {"items": [{"type": "Warning", "reason": "FailedScheduling",
+                         "involvedObject": {"name": "kordex-postgres-abc"},
+                         "message": "must not be emitted"}]},
+        )
+        state = json.loads(rendered)
+        self.assertEqual(state["pods"][0]["phase"], "Pending")
+        self.assertEqual(state["pods"][0]["containers"][0]["waitingReason"], "ContainerCreating")
+        self.assertEqual(state["persistentVolumeClaims"][0]["phase"], "Pending")
+        self.assertEqual(state["warningEventReasons"], {"FailedScheduling": 1})
+        self.assertNotIn("never-print", rendered)
+        self.assertNotIn("must not be emitted", rendered)
+
     def test_customer_commands_accept_common_context_flag(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             common = Path(td)
