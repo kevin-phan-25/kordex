@@ -23,6 +23,7 @@ from playwright.sync_api import Browser, Page, sync_playwright
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from scripts import kordex_quickstart as quickstart  # noqa: E402
+from scripts.quickstart_browser_launcher import browser_launcher_script  # noqa: E402
 
 SOURCE_SHA = os.environ["GITHUB_SHA"]
 OUT = Path(os.environ["RUNNER_TEMP"]) / "kordex-quickstart-e2e"
@@ -75,15 +76,7 @@ class OIDCBrowser:
         chrome = os.environ["PLAYWRIGHT_CHROMIUM"]
         nss_db = self.browser_home / ".pki/nssdb"
         self.launcher.write_text(
-            "#!/usr/bin/env bash\nset -euo pipefail\n"
-            f"mkdir -p {json.dumps(str(nss_db))} {json.dumps(str(self.profile))}\n"
-            f"if [[ ! -f {json.dumps(str(nss_db / 'pkcs11.txt'))} ]]; then certutil -N -d sql:{nss_db} --empty-password; fi\n"
-            f"if ! certutil -L -d sql:{nss_db} -n 'KORDEX Quickstart ephemeral CA' >/dev/null 2>&1; then\n"
-            f"  certutil -A -d sql:{nss_db} -n 'KORDEX Quickstart ephemeral CA' -t 'C,,' -i {json.dumps(str(state_dir / 'pki/ca.crt'))}\n"
-            "fi\n"
-            f"exec {json.dumps(chrome)} --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage "
-            "--remote-allow-origins=* --remote-debugging-address=127.0.0.1 "
-            f"--remote-debugging-port=9222 --user-data-dir={json.dumps(str(self.profile))} \"$1\" >/dev/null 2>&1\n",
+            browser_launcher_script(chrome, nss_db, self.profile, state_dir / "pki/ca.crt"),
             encoding="utf-8",
         )
         self.launcher.chmod(0o700)

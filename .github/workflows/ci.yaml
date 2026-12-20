@@ -930,6 +930,8 @@ jobs:
           with sync_playwright() as playwright:
               print(f"PLAYWRIGHT_CHROMIUM={playwright.chromium.executable_path}")
           PY
+      - name: Verify browser survives Quickstart CLI pseudo-terminal cleanup
+        run: python3 -m unittest tests.integration.test_quickstart_browser_launcher -v
       - name: Set isolated Kubernetes client config
         run: echo "KUBECONFIG=$RUNNER_TEMP/kordex-quickstart.kubeconfig" >> "$GITHUB_ENV"
       - name: Create three isolated Kubernetes clusters
