@@ -239,6 +239,14 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         self.assertNotIn("image: postgres:17-alpine", workflow)
         self.assertNotIn("image: registry:2", workflow)
 
+    def test_quickstart_kind_preload_preserves_supporting_image_digest_references(self) -> None:
+        quickstart = self.workflow.split("  quickstart-customer-journey:\n", maxsplit=1)[1].split(
+            "\n  kind-registration:\n", maxsplit=1,
+        )[0]
+        self.assertIn('docker tag "$image" "$tag"', quickstart)
+        self.assertIn('ctr --namespace k8s.io images tag --force "$tag" "$image"', quickstart)
+        self.assertIn('crictl inspecti "$image" >/dev/null', quickstart)
+
     def test_ansible_ee_base_build_arg_is_redeclared_after_from(self) -> None:
         containerfile = (ROOT / "integrations/ansible-ee/Containerfile").read_text(encoding="utf-8")
         lines = [line.strip() for line in containerfile.splitlines()]

@@ -954,10 +954,32 @@ jobs:
             test "$(docker image inspect "localhost:5000/kordex-$component:ci" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$GITHUB_SHA"
             docker push "localhost:5000/kordex-$component:ci"
           done
-          while IFS= read -r image; do
+          while IFS=$'\t' read -r image version; do
+            tag="${image%@*}:$version"
             docker pull "$image"
-            "$RUNNER_TEMP/kind" load docker-image "$image" --name kordex-qs-hub
-          done < <(python3 -c 'import json; print("\n".join(row["reference"] for row in json.load(open("scripts/quickstart-images.lock.json"))["images"].values()))')
+            docker tag "$image" "$tag"
+            "$RUNNER_TEMP/kind" load docker-image "$tag" --name kordex-qs-hub
+          done < <(python3 - <<'PY'
+          import json
+          with open("scripts/quickstart-images.lock.json", encoding="utf-8") as source:
+              images = json.load(source)["images"]
+          for item in images.values():
+              print(f"{item['reference']}\t{item['version']}")
+          PY
+          )
+          hub_node="$("$RUNNER_TEMP/kind" get nodes --name kordex-qs-hub | head -n1)"
+          while IFS=$'\t' read -r image version; do
+            tag="${image%@*}:$version"
+            docker exec "$hub_node" ctr --namespace k8s.io images tag --force "$tag" "$image"
+            docker exec "$hub_node" crictl inspecti "$image" >/dev/null
+          done < <(python3 - <<'PY'
+          import json
+          with open("scripts/quickstart-images.lock.json", encoding="utf-8") as source:
+              images = json.load(source)["images"]
+          for item in images.values():
+              print(f"{item['reference']}\t{item['version']}")
+          PY
+          )
           python3 - <<'PY'
           import json
           import subprocess
