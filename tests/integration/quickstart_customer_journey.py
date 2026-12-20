@@ -323,10 +323,15 @@ def main() -> int:
             raise RuntimeError(f"Quickstart Hub installation exceeded the 10-minute target: {install_elapsed}s")
         if not all(install.get(field) for field in ("orgId", "siteId", "fleetId")):
             raise RuntimeError("Quickstart did not create or verify its default organization, site, and fleet")
-        protected_files = [path for directory in (STATE / "secrets", STATE / "pki")
-                           for path in directory.iterdir() if path.is_file()]
-        if not protected_files or any(path.stat().st_mode & 0o077 for path in protected_files):
-            raise RuntimeError("Quickstart generated credential or signing material without owner-only file permissions")
+        secret_dir = STATE / "secrets"
+        pki_dir = STATE / "pki"
+        private_files = [path for path in secret_dir.iterdir() if path.is_file()]
+        private_files.extend(path for path in pki_dir.glob("*.key") if path.is_file())
+        protected_directories = (STATE, secret_dir, pki_dir)
+        if (not private_files
+                or any(path.is_symlink() or path.stat().st_mode & 0o077 for path in private_files)
+                or any(path.is_symlink() or path.stat().st_mode & 0o077 for path in protected_directories)):
+            raise RuntimeError("Quickstart generated credential or signing material without owner-only permissions")
         database_roles = run([
             "kubectl", "--context", contexts[HUB], "-n", NAMESPACE, "exec", "deploy/kordex-postgres", "--",
             "psql", "-U", "postgres", "-d", "postgres", "-At", "-c",
@@ -494,7 +499,8 @@ def main() -> int:
             "postgresInitialization": {"result": "PASS", "isolatedRoles": database_roles,
                                         "restrictedRuntimeConnectAndSchemaUsage": True,
                                         "manualDatabaseGrant": False},
-            "generatedCredentialPermissions": {"result": "PASS", "checkedFiles": len(protected_files), "mode": "owner-only"},
+            "generatedCredentialPermissions": {"result": "PASS", "checkedFiles": len(private_files),
+                                                "protectedDirectories": len(protected_directories), "mode": "owner-only"},
             "dashboardOidc": dashboard,
             "dashboardFleet": dashboard_fleet,
             "dashboardLogout": dashboard_logout,
