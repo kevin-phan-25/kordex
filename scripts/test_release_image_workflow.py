@@ -230,7 +230,12 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         self.assertIn("image: mirror.gcr.io/library/registry@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373", workflow)
         self.assertGreaterEqual(workflow.count("image: mirror.gcr.io/library/postgres@sha256:af0fdbc877fc571fd90e131fc083cd84b6ab35e2123a34192592c016cffb8428"), 4)
         self.assertIn("mirror.gcr.io/kindest/node@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5", workflow)
-        self.assertEqual(workflow.count('mirrors = ["mirror.gcr.io"]'), 3)
+        quickstart = workflow.split("  quickstart-customer-journey:\n", maxsplit=1)[1].split(
+            "\n  alpine-busybox-arm64-source:", maxsplit=1,
+        )[0]
+        self.assertIn('[registry."docker.io"]', quickstart)
+        self.assertIn('mirrors = ["mirror.gcr.io"]', quickstart)
+        self.assertEqual(workflow.count('mirrors = ["mirror.gcr.io"]'), 4)
         self.assertNotIn("image: postgres:17-alpine", workflow)
         self.assertNotIn("image: registry:2", workflow)
 
