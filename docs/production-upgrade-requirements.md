@@ -18,8 +18,12 @@ Alpine's GitLab host, so the source-fetch step now uses Alpine's public GitHub
 aports mirror at the same pinned commit. The exact commit is present on the
 mirror's 3.25-stable branch; its APKBUILD and patch hashes were checked against
 the pinned values. The first hosted run also found and fixed missing interactive
-stdin on the Docker source-build wrapper. The current source-mirror revision has
-not yet completed hosted package construction or image qualification.
+stdin on the Docker source-build wrapper. The mirror clone succeeded and
+BusyBox compilation reached package signing, but Alpine's builder could not
+trust the generated packages while creating its temporary repository index.
+The signing key is now installed inside the disposable builder as well as
+exporting only its public key. The updated hosted run has not yet completed
+package construction or image qualification.
 `python3 -m unittest scripts.test_release_image_workflow
 scripts.test_container_base_lock scripts.test_offline_bundle_snapshot
 scripts.test_offline_package_artifacts` passed 65 tests;
