@@ -68,6 +68,14 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         self.assertIn("format: cyclonedx", evaluation)
         self.assertIn("output: kordex-${{ matrix.component }}-${{ matrix.arch }}.cdx.json", evaluation)
         self.assertNotIn("matrix.platform }}.cdx.json", evaluation)
+        self.assertIn(
+            "python3 -m pip install --disable-pip-version-check jsonschema==4.23.0 referencing==0.35.1",
+            evaluation,
+        )
+        self.assertLess(
+            evaluation.index("Install pinned SBOM schema validator dependencies"),
+            evaluation.index("Validate SBOM and bind it to the source and platform image"),
+        )
         self.assertIn("scripts/test_postgres_runtime_image.py", evaluation)
         self.assertIn("scripts/test_ansible_ee_runtime_container.py", evaluation)
         self.assertIn("--arch \"${{ matrix.platform == 'linux/arm64' && 'arm64' || 'amd64' }}\"", evaluation)
