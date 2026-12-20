@@ -61,6 +61,34 @@ class TestKordexQuickstart(unittest.TestCase):
         self.assertNotIn("never-print", rendered)
         self.assertNotIn("must not be emitted", rendered)
 
+    def test_workload_startup_diagnostic_reports_pod_conditions_without_secrets_or_logs(self) -> None:
+        rendered = qs.summarize_workload_startup_state(
+            {
+                "items": [{
+                    "metadata": {"name": "kordex-keycloak-abc"},
+                    "spec": {"containers": [{"env": [{"name": "KC_DB_PASSWORD", "value": "never-print"}]}]},
+                    "status": {
+                        "phase": "Running",
+                        "containerStatuses": [{"name": "keycloak", "ready": False,
+                                               "state": {"running": {"startedAt": "2026-12-20T12:00:00Z"}},
+                                               "lastState": {"terminated": {"reason": "Error", "exitCode": 1}}}],
+                        "conditions": [{"type": "Ready", "status": "False", "reason": "ContainersNotReady",
+                                        "message": "password=hunter2"}],
+                    },
+                }],
+            },
+            {"items": [{"type": "Warning", "reason": "BackOff",
+                         "involvedObject": {"name": "kordex-keycloak-abc"},
+                         "message": "must not be emitted"}]},
+        )
+        state = json.loads(rendered)
+        self.assertEqual(state["pods"][0]["phase"], "Running")
+        self.assertEqual(state["pods"][0]["conditions"][0]["reason"], "ContainersNotReady")
+        self.assertNotIn("hunter2", rendered)
+        self.assertNotIn("never-print", rendered)
+        self.assertNotIn("must not be emitted", rendered)
+        self.assertEqual(state["warningEventReasons"], {"BackOff": 1})
+
     def test_customer_commands_accept_common_context_flag(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             common = Path(td)

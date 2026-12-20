@@ -550,8 +550,8 @@ def _safe_kubernetes_status_message(value: Any) -> str:
     return message[:500]
 
 
-def summarize_postgres_startup_state(pods: Dict[str, Any], pvcs: Dict[str, Any], events: Dict[str, Any]) -> str:
-    """Return bounded readiness facts without including pod logs, environment, or secret data."""
+def summarize_workload_startup_state(pods: Dict[str, Any], events: Dict[str, Any]) -> str:
+    """Return bounded pod readiness facts without logs, environment, or secret data."""
     pod_rows = []
     for pod in pods.get("items", [])[:10]:
         status = pod.get("status", {})
@@ -561,6 +561,8 @@ def summarize_postgres_startup_state(pods: Dict[str, Any], pvcs: Dict[str, Any],
                 state = container.get("state", {})
                 waiting = state.get("waiting", {})
                 terminated = state.get("terminated", {})
+                last_terminated = container.get("lastState", {}).get("terminated", {})
+                running = state.get("running", {})
                 containers.append({
                     "name": container.get("name", "unknown"),
                     "ready": bool(container.get("ready", False)),
@@ -568,16 +570,21 @@ def summarize_postgres_startup_state(pods: Dict[str, Any], pvcs: Dict[str, Any],
                     "waitingMessage": _safe_kubernetes_status_message(waiting.get("message", "")),
                     "terminatedReason": terminated.get("reason", ""),
                     "exitCode": terminated.get("exitCode"),
+                    "lastTerminationReason": last_terminated.get("reason", ""),
+                    "lastTerminationExitCode": last_terminated.get("exitCode"),
+                    "startedAt": running.get("startedAt", ""),
                 })
         pod_rows.append({
             "name": pod.get("metadata", {}).get("name", "unknown"),
             "phase": status.get("phase", "Unknown"),
             "containers": containers,
+            "conditions": [{
+                "type": condition.get("type", "unknown"),
+                "status": condition.get("status", "Unknown"),
+                "reason": condition.get("reason", ""),
+                "message": _safe_kubernetes_status_message(condition.get("message", "")),
+            } for condition in status.get("conditions", [])[:10]],
         })
-    pvc_rows = [{
-        "name": claim.get("metadata", {}).get("name", "unknown"),
-        "phase": claim.get("status", {}).get("phase", "Unknown"),
-    } for claim in pvcs.get("items", [])[:10]]
     related_names = {row["name"] for row in pod_rows}
     event_reasons: Dict[str, int] = {}
     for event in events.get("items", []):
@@ -585,8 +592,18 @@ def summarize_postgres_startup_state(pods: Dict[str, Any], pvcs: Dict[str, Any],
                 and event.get("involvedObject", {}).get("name") in related_names):
             reason = event.get("reason", "Warning")
             event_reasons[reason] = min(event_reasons.get(reason, 0) + 1, 100)
-    return json.dumps({"pods": pod_rows, "persistentVolumeClaims": pvc_rows,
-                       "warningEventReasons": event_reasons}, sort_keys=True, separators=(",", ":"))
+    return json.dumps({"pods": pod_rows, "warningEventReasons": event_reasons},
+                      sort_keys=True, separators=(",", ":"))
+
+
+def summarize_postgres_startup_state(pods: Dict[str, Any], pvcs: Dict[str, Any], events: Dict[str, Any]) -> str:
+    """Return bounded PostgreSQL readiness facts without including secret data."""
+    state = json.loads(summarize_workload_startup_state(pods, events))
+    state["persistentVolumeClaims"] = [{
+        "name": claim.get("metadata", {}).get("name", "unknown"),
+        "phase": claim.get("status", {}).get("phase", "Unknown"),
+    } for claim in pvcs.get("items", [])[:10]]
+    return json.dumps(state, sort_keys=True, separators=(",", ":"))
 
 
 def _kapply(kc: List[str], obj: Dict[str, Any]) -> None:
@@ -2025,7 +2042,27 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
             f"Bundled PostgreSQL did not become Ready within 240 seconds. "
             f"Check storage provisioning, node capacity, and the reported pod state: {state}"
         ) from readiness_error
-    run_hub(kc + ["-n", ns, "rollout", "status", "deploy/kordex-keycloak", "--timeout=180s"])
+    try:
+        run_hub(kc + ["-n", ns, "rollout", "status", "deploy/kordex-keycloak", "--timeout=180s"])
+    except RuntimeError as readiness_error:
+        # Capture only bounded Pod status and warning reasons; never emit logs,
+        # environment values, Secret data, or database connection strings.
+        snapshots: Dict[str, Dict[str, Any]] = {}
+        for name, args in (
+            ("pods", ["get", "pods", "-l", "app=kordex-keycloak", "-o", "json"]),
+            ("events", ["get", "events", "--field-selector=type=Warning", "-o", "json"]),
+        ):
+            try:
+                snapshots[name] = json.loads(run_hub(kc + ["-n", ns] + args, timeout=15))
+            except Exception:
+                snapshots[name] = {}
+        state = summarize_workload_startup_state(
+            snapshots.get("pods", {}), snapshots.get("events", {}),
+        )
+        raise RuntimeError(
+            f"Bundled Keycloak did not become Ready within 180 seconds. "
+            f"Check node capacity, image availability, and the reported pod state: {state}"
+        ) from readiness_error
     _wait_tcp("127.0.0.1", KEYCLOAK_NODE_PORT, timeout=120)
     deadline = time.monotonic() + 120
     while True:
