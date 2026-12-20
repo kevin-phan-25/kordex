@@ -1458,6 +1458,7 @@ def collect_live_runtime_identities(
         raise RuntimeError("Pod inventory cluster UID does not match the selected and expected Kubernetes cluster")
     collected: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
     runtime_by_node: Dict[str, Tuple[str, List[str]]] = {}
+    image_inventory_by_node: Dict[str, Dict[str, Any]] = {}
     seen: set[Tuple[str, str, str, str, str]] = set()
     for item in kordex_items:
         iid = item.get("imageID", "")
@@ -1506,8 +1507,21 @@ def collect_live_runtime_identities(
         image_ref = str(container_status.get("imageRef", "")).strip()
         if not image_ref or not _image_ids_refer_to_same_digest(image_ref, iid):
             raise RuntimeError(f"CRI image reference does not match the image reported for Pod {item.get('pod', 'unknown')}")
-        image_raw = runner_fn(runtime_prefix + ["exec", node_name, "crictl", "inspecti", "--output", "json", image_ref])
+        if node_name not in image_inventory_by_node:
+            image_inventory_by_node[node_name] = json.loads(
+                runner_fn(runtime_prefix + ["exec", node_name, "crictl", "images", "--output=json"])
+            )
+        cri_image_id = _resolve_cri_image_id(
+            image_inventory_by_node[node_name], runtime_image_ref=image_ref, pod_image_id=iid,
+        )
+        image_raw = runner_fn(
+            runtime_prefix + ["exec", node_name, "crictl", "inspecti", "--output", "json", cri_image_id]
+        )
         parsed = parse_crictl_inspecti_output(image_raw)
+        if _normalize_sha256_digest(parsed.get("imageConfigDigest", "")) != cri_image_id:
+            raise RuntimeError(f"CRI image config digest did not match the node-local image ID for Pod {pod_name}")
+        if not _cri_image_metadata_matches_refs(parsed, runtime_image_ref=image_ref, pod_image_id=iid):
+            raise RuntimeError(f"CRI image metadata did not retain the immutable image identity for Pod {pod_name}")
         collected[(node_name, pod_uid, cid, iid)] = {
             **parsed,
             "clusterUID": expected_cluster_uid,
@@ -1521,6 +1535,7 @@ def collect_live_runtime_identities(
             "containerID": cid,
             "imageID": iid,
             "runtimeImageRef": image_ref,
+            "criImageID": cri_image_id,
             "runtimeProvider": runtime_provider,
             "runtimeExecutable": runtime_prefix[0],
         }
@@ -1532,6 +1547,52 @@ def _image_ids_refer_to_same_digest(left: str, right: str) -> bool:
     left_digests = {d.lower() for d in digest_re.findall(left)}
     right_digests = {d.lower() for d in digest_re.findall(right)}
     return bool(left_digests and right_digests and left_digests.intersection(right_digests))
+
+
+def _resolve_cri_image_id(image_inventory: Any, *, runtime_image_ref: str, pod_image_id: str) -> str:
+    """Resolve an immutable CRI reference to its node-local config ID, never by mutable tag."""
+    digest_re = re.compile(r"sha256:[0-9a-f]{64}", re.IGNORECASE)
+    runtime_digests = {value.lower() for value in digest_re.findall(runtime_image_ref)}
+    pod_digests = {value.lower() for value in digest_re.findall(pod_image_id)}
+    shared_digests = runtime_digests & pod_digests
+    if not shared_digests:
+        raise RuntimeError("Kubernetes and CRI do not report a shared immutable image digest")
+    images = image_inventory.get("images", []) if isinstance(image_inventory, dict) else []
+    if not isinstance(images, list):
+        raise RuntimeError("CRI node image inventory has an invalid format")
+    matches: Dict[str, Dict[str, Any]] = {}
+    for image in images:
+        if not isinstance(image, dict):
+            continue
+        image_id = str(image.get("id", "")).strip().lower()
+        if re.fullmatch(r"[0-9a-f]{64}", image_id):
+            image_id = f"sha256:{image_id}"
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+            continue
+        image_digests = {image_id}
+        repo_digests = image.get("repoDigests", [])
+        if isinstance(repo_digests, list):
+            image_digests.update(
+                value.lower() for ref in repo_digests for value in digest_re.findall(str(ref))
+            )
+        if image_digests & shared_digests:
+            matches[image_id] = image
+    if len(matches) != 1:
+        reason = "missing" if not matches else "ambiguous"
+        raise RuntimeError(f"CRI node image inventory has {reason} immutable image identity")
+    return next(iter(matches))
+
+
+def _cri_image_metadata_matches_refs(image_metadata: Dict[str, Any], *, runtime_image_ref: str, pod_image_id: str) -> bool:
+    """Require inspecti metadata to retain the same immutable identity seen by CRI and Kubernetes."""
+    digest_re = re.compile(r"sha256:[0-9a-f]{64}", re.IGNORECASE)
+    shared_refs = ({value.lower() for value in digest_re.findall(runtime_image_ref)}
+                   & {value.lower() for value in digest_re.findall(pod_image_id)})
+    inspected = {value.lower() for value in digest_re.findall(str(image_metadata.get("imageConfigDigest", "")))}
+    repo_digests = image_metadata.get("repoDigests", [])
+    if isinstance(repo_digests, list):
+        inspected.update(value.lower() for ref in repo_digests for value in digest_re.findall(str(ref)))
+    return bool(shared_refs and shared_refs & inspected)
 
 
 def parse_crictl_inspecti_output(raw: str) -> Dict[str, Any]:
@@ -1686,10 +1747,17 @@ def bind_running_images_to_manifest(
             rt_cfg = _normalize_sha256_digest(str(rt_record.get("imageConfigDigest", "")))
             rt_diffs = [str(d).strip().lower() for d in rt_record.get("layerDiffIDs", []) if str(d).strip()]
             rt_rev = str(rt_record.get("sourceRevision", "")).strip()
+            runtime_manifest_digests = {
+                value.lower()
+                for reference in [str(rt_record.get("runtimeImageRef", "")),
+                                  *(str(value) for value in rt_record.get("repoDigests", []))]
+                for value in re.findall(r"sha256:[0-9a-f]{64}", reference, re.IGNORECASE)
+            }
             cfg_ok = bool(rt_cfg) and rt_cfg == expected_config
             diffs_ok = (not exp_diffs) or (rt_diffs == exp_diffs)
             rev_ok = (not exp_rev) or (rt_rev == exp_rev)
-            if cfg_ok and diffs_ok and rev_ok:
+            manifest_ok = expected_manifest.lower() in runtime_manifest_digests
+            if cfg_ok and diffs_ok and rev_ok and manifest_ok:
                 matches.append({
                     "image": image,
                     "imageID": image_id,
@@ -1704,6 +1772,7 @@ def bind_running_images_to_manifest(
                     "runtimeProvider": rt_record["runtimeProvider"],
                     "runtimeExecutable": rt_record["runtimeExecutable"],
                     "bindingMode": "verified-runtime-config-digest",
+                    "verifiedManifestDigest": expected_manifest,
                     "verifiedConfigDigest": rt_cfg,
                     "layerCount": len(rt_diffs),
                     "sourceRevision": rt_rev,
@@ -1719,6 +1788,8 @@ def bind_running_images_to_manifest(
                 reasons.append("layerDiffIDs mismatch")
             if not rev_ok:
                 reasons.append("sourceRevision mismatch")
+            if not manifest_ok:
+                reasons.append("OCI manifest digest is absent from node-local CRI metadata")
             digest_mismatches.append({"image": image, "imageID": image_id, "nodeName": node_name, "reason": "; ".join(reasons)})
             continue
         digest_mismatches.append({"image": image, "imageID": image_id, "nodeName": node_name, "reason": "imageID digest does not match inventory and no verified node runtime identity matched"})

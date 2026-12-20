@@ -52,6 +52,60 @@ class TestKordexQuickstart(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(qs._is_collectable_runtime_image_container(item), expected)
 
+    def test_cri_image_resolution_uses_node_local_immutable_digests(self) -> None:
+        imported_manifest = "sha256:" + "a" * 64
+        imported_config = "sha256:" + "b" * 64
+        imported_ref = f"docker.io/library/import-2026-12-20@{imported_manifest}"
+        imported_inventory = {"images": [{
+            "id": imported_config,
+            "repoTags": ["registry.local/kordex-control-plane:ci"],
+            "repoDigests": [imported_ref],
+        }]}
+        self.assertEqual(
+            qs._resolve_cri_image_id(
+                imported_inventory, runtime_image_ref=imported_ref, pod_image_id=imported_ref,
+            ),
+            imported_config,
+        )
+        self.assertTrue(qs._cri_image_metadata_matches_refs(
+            {"imageConfigDigest": imported_config, "repoDigests": [imported_ref]},
+            runtime_image_ref=imported_ref, pod_image_id=imported_ref,
+        ))
+        self.assertFalse(qs._cri_image_metadata_matches_refs(
+            {"imageConfigDigest": imported_config, "repoDigests": [f"docker.io/library/import@{'sha256:' + 'e' * 64}"]},
+            runtime_image_ref=imported_ref, pod_image_id=imported_ref,
+        ))
+
+        registry_manifest = "sha256:" + "c" * 64
+        registry_config = "sha256:" + "d" * 64
+        registry_ref = f"quay.io/example/agent@{registry_manifest}"
+        registry_inventory = {"images": [{
+            "id": registry_config, "repoTags": ["quay.io/example/agent:stable"],
+            "repoDigests": [registry_ref],
+        }]}
+        self.assertEqual(
+            qs._resolve_cri_image_id(
+                registry_inventory, runtime_image_ref=registry_ref, pod_image_id=registry_ref,
+            ),
+            registry_config,
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "missing immutable image identity"):
+            qs._resolve_cri_image_id(
+                {"images": []}, runtime_image_ref=imported_ref, pod_image_id=imported_ref,
+            )
+        with self.assertRaisesRegex(RuntimeError, "shared immutable image digest"):
+            qs._resolve_cri_image_id(
+                imported_inventory, runtime_image_ref=imported_ref,
+                pod_image_id=f"registry.local/kordex-control-plane@{'sha256:' + 'e' * 64}",
+            )
+        with self.assertRaisesRegex(RuntimeError, "shared immutable image digest"):
+            qs._resolve_cri_image_id(
+                {"images": [{"id": imported_config, "repoTags": ["registry.local/kordex-control-plane:ci"]}]},
+                runtime_image_ref="registry.local/kordex-control-plane:ci",
+                pod_image_id="registry.local/kordex-control-plane:ci",
+            )
+
     def test_postgres_startup_diagnostic_is_actionable_and_excludes_secret_fields(self) -> None:
         rendered = qs.summarize_postgres_startup_state(
             {
@@ -622,7 +676,7 @@ class TestKordexQuickstart(unittest.TestCase):
             bundle = cand_dir / "release-inventory.json.cosign.bundle.json"
             bundle.write_text('{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json"}', encoding="utf-8")
 
-            image_ref = "docker.io/library/kordex@sha256:" + "9" * 64
+            image_ref = "docker.io/library/import-2026-12-20@" + manifest_digest
             container_id = "c" * 64
             pod = {
                 "pod": "kordex-api-1", "podUID": "pod-123", "podNamespace": "kordex-system", "clusterUID": "cluster-456",
@@ -636,6 +690,7 @@ class TestKordexQuickstart(unittest.TestCase):
                 "podUID": "pod-123", "containerID": container_id, "containerName": "api", "runtimeImageRef": image_ref,
                 "runtimeProvider": "podman", "runtimeExecutable": "/usr/bin/podman",
                 "imageConfigDigest": config_digest, "layerDiffIDs": [layer_diff], "sourceRevision": revision,
+                "repoDigests": [image_ref],
             }
             staged_seen: list[Path] = []
             skopeo_calls: list[list[str]] = []
@@ -707,11 +762,17 @@ class TestKordexQuickstart(unittest.TestCase):
             self.assertEqual(verified["matches"][0]["podUID"], "pod-123")
             self.assertEqual(verified["matches"][0]["nodeUID"], "node-789")
             self.assertEqual(verified["matches"][0]["containerID"], container_id)
+            self.assertEqual(verified["matches"][0]["verifiedManifestDigest"], manifest_digest)
             self.assertEqual(verified["matches"][0]["containerName"], "api")
             self.assertEqual(verified["matches"][0]["runtimeProvider"], "podman")
             self.assertEqual(verified["nonInventoryImages"], [])
             self.assertTrue(staged_seen)
             self.assertFalse(staged_seen[-1].exists(), "staged archive must be removed after verification")
+            mismatched_manifest_runtime = dict(runtime_record, runtimeImageRef="docker.io/library/import@sha256:" + "e" * 64,
+                                              repoDigests=["docker.io/library/import@sha256:" + "e" * 64])
+            mismatched_manifest = bind(runtime={rt_key: mismatched_manifest_runtime})
+            self.assertFalse(mismatched_manifest["matched"])
+            self.assertIn("OCI manifest digest is absent", mismatched_manifest["digestMismatches"][0]["reason"])
             self.assertLess(skopeo_calls.index(next(call for call in skopeo_calls if call[1:3] == ["inspect", "--raw"])),
                             skopeo_calls.index(next(call for call in skopeo_calls if call[1] == "copy")),
                             "source archive manifest is inspected before Skopeo platform resolution")
@@ -864,6 +925,7 @@ class TestKordexQuickstart(unittest.TestCase):
             "info": {"imageSpec": {"rootfs": {"diff_ids": ["sha256:" + "1" * 64]},
                 "config": {"Labels": {"org.opencontainers.image.revision": "058cbe720bb2bdd1d5cc0526556c4967ae387f69"}}}},
         })
+        crictl_images = json.dumps({"images": [{"id": config_id, "repoDigests": [image_ref]}]})
         crictl_container = json.dumps({"status": {
             "id": container_id, "imageRef": image_ref, "metadata": {"name": "api"},
             "labels": {
@@ -894,10 +956,12 @@ class TestKordexQuickstart(unittest.TestCase):
 
         def fake_runner(cmd: list[str]) -> str:
             seen.append(cmd)
+            if cmd[-2:] == ["images", "--output=json"]:
+                return crictl_images
             if len(cmd) >= 2 and cmd[-2] == "inspect" and "inspecti" not in cmd:
                 return crictl_container
             if "inspecti" in cmd:
-                self.assertEqual(cmd[-1], image_ref)
+                self.assertEqual(cmd[-1], config_id)
                 return crictl_image
             raise AssertionError(cmd)
 
@@ -935,6 +999,7 @@ class TestKordexQuickstart(unittest.TestCase):
             )
             record = identities[("eval-worker", "pod-uid", container_id, image_ref)]
             self.assertEqual(record["imageConfigDigest"], config_id)
+            self.assertEqual(record["criImageID"], config_id)
             self.assertEqual(record["nodeUID"], "node-uid")
             self.assertEqual(record["podUID"], "pod-uid")
             self.assertEqual(record["containerID"], container_id)

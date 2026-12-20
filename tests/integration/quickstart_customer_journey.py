@@ -740,6 +740,7 @@ def collect_runtime_images(context: str, cluster: str, namespace: str) -> list[d
     payload = json.loads(run(["kubectl", "--context", context, "-n", namespace, "get", "pods", "-o", "json"]).stdout)
     records: list[dict[str, Any]] = []
     node_names = set(run(["kind", "get", "nodes", "--name", cluster]).stdout.split())
+    cri_images_by_node: dict[str, dict[str, Any]] = {}
     for pod in payload.get("items", []):
         status = pod.get("status", {})
         metadata = pod.get("metadata", {})
@@ -775,15 +776,32 @@ def collect_runtime_images(context: str, cluster: str, namespace: str) -> list[d
                 if str(runtime_status.get("id", "")).lower() != cid.split("//", 1)[1].lower():
                     raise RuntimeError(f"CRI container ID differs from Kubernetes for {pod_uid}")
                 if (labels.get("io.kubernetes.pod.uid") != pod_uid
+                        or labels.get("io.kubernetes.pod.name") != metadata.get("name")
+                        or labels.get("io.kubernetes.pod.namespace") != metadata.get("namespace")
                         or labels.get("io.kubernetes.container.name") != item.get("name")):
                     raise RuntimeError(f"CRI labels do not bind the live container to Pod {pod_uid}")
                 image_ref = str(runtime_status.get("imageRef", ""))
                 image_id = str(item.get("imageID", ""))
                 if not quickstart._image_ids_refer_to_same_digest(image_ref, image_id):
                     raise RuntimeError(f"Kubernetes and CRI image identity differs for {pod_uid}/{item.get('name')}")
-                image_spec = json.loads(run(["docker", "exec", node, "crictl", "inspecti", "--output", "json", image_ref]).stdout)
-                labels_config = image_spec.get("info", {}).get("imageSpec", {}).get("config", {}).get("Labels", {}) or {}
+                if node not in cri_images_by_node:
+                    cri_images_by_node[node] = json.loads(
+                        run(["docker", "exec", node, "crictl", "images", "--output=json"]).stdout
+                    )
+                cri_image_id = quickstart._resolve_cri_image_id(
+                    cri_images_by_node[node], runtime_image_ref=image_ref, pod_image_id=image_id,
+                )
+                image_spec = json.loads(run([
+                    "docker", "exec", node, "crictl", "inspecti", "--output", "json", cri_image_id,
+                ]).stdout)
                 parsed_image = quickstart.parse_crictl_inspecti_output(json.dumps(image_spec))
+                if quickstart._normalize_sha256_digest(parsed_image.get("imageConfigDigest", "")) != cri_image_id:
+                    raise RuntimeError(f"CRI image config digest differs from its node-local image ID for {pod_uid}/{item.get('name')}")
+                if not quickstart._cri_image_metadata_matches_refs(
+                    parsed_image, runtime_image_ref=image_ref, pod_image_id=image_id,
+                ):
+                    raise RuntimeError(f"CRI image metadata does not retain the immutable image identity for {pod_uid}/{item.get('name')}")
+                labels_config = image_spec.get("info", {}).get("imageSpec", {}).get("config", {}).get("Labels", {}) or {}
                 records.append({"clusterUid": context_uid(context), "podUid": pod_uid,
                                 "node": node, "container": item.get("name"), "containerId": cid,
                                 "podOwnerKind": status_record["podOwnerKind"],
@@ -793,8 +811,10 @@ def collect_runtime_images(context: str, cluster: str, namespace: str) -> list[d
                                 "containerState": state_name,
                                 "containerExitCode": terminated.get("exitCode"),
                                 "declaredImage": item.get("image", ""), "imageRef": image_ref,
+                                "criImageID": cri_image_id,
                                 "imageDigest": re.findall(r"sha256:[0-9a-f]{64}", image_ref)[-1],
                                 "imageConfigDigest": parsed_image.get("imageConfigDigest", ""),
+                                "repoDigests": parsed_image.get("repoDigests", []),
                                 "sourceRevision": labels_config.get("org.opencontainers.image.revision", "")})
     if not records:
         raise RuntimeError(f"No live KORDEX container runtime identities found in {namespace}")
