@@ -710,13 +710,42 @@ def context_uid(context: str) -> str:
     return run(["kubectl", "--context", context, "get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"]).stdout.strip()
 
 
+def collect_bootstrap_job_status(context: str, namespace: str, job_name: str) -> dict[str, Any]:
+    if not re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", job_name):
+        raise RuntimeError("Quickstart did not report a valid audited bootstrap Job name")
+    job = json.loads(run([
+        "kubectl", "--context", context, "-n", namespace, "get", "job", job_name, "-o", "json",
+    ]).stdout)
+    status = job.get("status", {})
+    complete = any(
+        condition.get("type") == "Complete" and condition.get("status") == "True"
+        for condition in status.get("conditions", [])
+    )
+    failed_condition = any(
+        condition.get("type") == "Failed" and condition.get("status") == "True"
+        for condition in status.get("conditions", [])
+    )
+    succeeded = int(status.get("succeeded", 0) or 0)
+    failed = int(status.get("failed", 0) or 0)
+    if not complete or failed_condition or succeeded != 1:
+        raise RuntimeError(
+            f"Audited bootstrap Job is not successfully complete (complete={complete}, "
+            f"failedCondition={failed_condition}, succeeded={succeeded}, failedAttempts={failed})"
+        )
+    return {"result": "PASS", "jobName": job_name, "complete": complete,
+            "failedCondition": failed_condition, "succeeded": succeeded, "failedAttempts": failed}
+
+
 def collect_runtime_images(context: str, cluster: str, namespace: str) -> list[dict[str, Any]]:
     payload = json.loads(run(["kubectl", "--context", context, "-n", namespace, "get", "pods", "-o", "json"]).stdout)
     records: list[dict[str, Any]] = []
     node_names = set(run(["kind", "get", "nodes", "--name", cluster]).stdout.split())
     for pod in payload.get("items", []):
         status = pod.get("status", {})
-        pod_uid = pod.get("metadata", {}).get("uid", "")
+        metadata = pod.get("metadata", {})
+        pod_uid = metadata.get("uid", "")
+        owner_refs = metadata.get("ownerReferences", [])
+        owner = next((ref for ref in owner_refs if ref.get("controller")), owner_refs[0] if owner_refs else {})
         for kind in ("initContainerStatuses", "containerStatuses", "ephemeralContainerStatuses"):
             for item in status.get(kind, []):
                 cid = str(item.get("containerID", ""))
@@ -724,8 +753,22 @@ def collect_runtime_images(context: str, cluster: str, namespace: str) -> list[d
                 if not cid.startswith("containerd://") or node not in node_names:
                     raise RuntimeError(f"Kubernetes runtime identity is incomplete for Pod {pod_uid}")
                 state = item.get("state", {})
-                if not state.get("running") and not (kind == "initContainerStatuses" and state.get("terminated", {}).get("exitCode") == 0):
-                    raise RuntimeError(f"KORDEX container is not running or a successful init container: {pod_uid}/{item.get('name')}")
+                state_name = next((name for name, value in state.items() if value), "unknown")
+                terminated = state.get("terminated", {}) or {}
+                status_record = {
+                    "podOwnerKind": str(owner.get("kind", "")),
+                    "phase": str(status.get("phase", "")),
+                    "containerType": "initContainer" if kind == "initContainerStatuses" else kind,
+                    "containerState": state_name,
+                    "containerExitCode": terminated.get("exitCode"),
+                }
+                if not quickstart._is_collectable_runtime_image_container(status_record):
+                    raise RuntimeError(
+                        "KORDEX container is not running, a successful init container, or a successful completed Job: "
+                        f"{pod_uid}/{item.get('name')} (ownerKind={status_record['podOwnerKind'] or 'unknown'}, "
+                        f"podPhase={status_record['phase'] or 'unknown'}, state={state_name}, "
+                        f"exitCode={terminated.get('exitCode', 'unknown')})"
+                    )
                 runtime = json.loads(run(["docker", "exec", node, "crictl", "inspect", cid.split("//", 1)[1]]).stdout)
                 runtime_status = runtime.get("status", {})
                 labels = runtime_status.get("labels", {}) or {}
@@ -743,6 +786,12 @@ def collect_runtime_images(context: str, cluster: str, namespace: str) -> list[d
                 parsed_image = quickstart.parse_crictl_inspecti_output(json.dumps(image_spec))
                 records.append({"clusterUid": context_uid(context), "podUid": pod_uid,
                                 "node": node, "container": item.get("name"), "containerId": cid,
+                                "podOwnerKind": status_record["podOwnerKind"],
+                                "podOwnerName": str(owner.get("name", "")),
+                                "podPhase": status_record["phase"],
+                                "containerType": status_record["containerType"],
+                                "containerState": state_name,
+                                "containerExitCode": terminated.get("exitCode"),
                                 "declaredImage": item.get("image", ""), "imageRef": image_ref,
                                 "imageDigest": re.findall(r"sha256:[0-9a-f]{64}", image_ref)[-1],
                                 "imageConfigDigest": parsed_image.get("imageConfigDigest", ""),
@@ -897,6 +946,24 @@ def main() -> int:
             SPOKES[0]: collect_runtime_images(contexts[SPOKES[0]], SPOKES[0], "kordex-system"),
             SPOKES[1]: collect_runtime_images(contexts[SPOKES[1]], SPOKES[1], "kordex-system"),
         }
+        bootstrap_job_name = str(install.get("auditedBootstrapJob", ""))
+        bootstrap_job_status = collect_bootstrap_job_status(contexts[HUB], NAMESPACE, bootstrap_job_name)
+        bootstrap_containers = [
+            record for record in runtime[HUB]
+            if (record.get("container") == "bootstrap" and record.get("podOwnerKind") == "Job"
+                and record.get("podOwnerName") == bootstrap_job_name)
+        ]
+        if (len(bootstrap_containers) != 1
+                or bootstrap_containers[0].get("podPhase") != "Succeeded"
+                or bootstrap_containers[0].get("containerState") != "terminated"
+                or str(bootstrap_containers[0].get("containerExitCode")) != "0"):
+            raise RuntimeError("Quickstart bootstrap Job did not have one verified Succeeded container with exit code 0")
+        bootstrap_job_evidence = {
+            **bootstrap_job_status, "ownerKind": bootstrap_containers[0]["podOwnerKind"],
+            "podPhase": bootstrap_containers[0]["podPhase"],
+            "containerState": bootstrap_containers[0]["containerState"],
+            "containerExitCode": bootstrap_containers[0]["containerExitCode"],
+        }
         all_runtime = [record for cluster_records in runtime.values() for record in cluster_records]
         support_image_digests = {row["reference"].rsplit("@", 1)[1]
                                  for row in QUICKSTART_LOCK["images"].values()}
@@ -985,6 +1052,7 @@ def main() -> int:
             "restartReconnect": {"result": "PASS", "elapsedSeconds": reconnect_elapsed,
                                  "hubApiRestarted": True, "agentRestarted": True},
             "runtimeContainerIdentities": runtime,
+            "bootstrapJobVerification": bootstrap_job_evidence,
             "supportingImageLocks": QUICKSTART_LOCK["images"],
             "sourceImageBuilds": IMAGE_BUILD_EVIDENCE,
             "oidcPkceBrowserFlows": browser.login_count,

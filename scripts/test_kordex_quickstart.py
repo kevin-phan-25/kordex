@@ -26,6 +26,32 @@ import scripts.kordex_recover_cluster as qsrec
 
 
 class TestKordexQuickstart(unittest.TestCase):
+    def test_runtime_image_container_state_contract(self) -> None:
+        cases = (
+            ("running application container", {
+                "phase": "Running", "containerType": "container", "containerState": "running",
+            }, True),
+            ("successful init container", {
+                "phase": "Running", "containerType": "initContainer", "containerState": "terminated",
+                "containerExitCode": 0,
+            }, True),
+            ("successful completed bootstrap Job", {
+                "podOwnerKind": "Job", "phase": "Succeeded", "containerType": "container",
+                "containerState": "terminated", "containerExitCode": 0,
+            }, True),
+            ("failed Job", {
+                "podOwnerKind": "Job", "phase": "Failed", "containerType": "container",
+                "containerState": "terminated", "containerExitCode": 1,
+            }, False),
+            ("unexpectedly terminated application container", {
+                "phase": "Running", "containerType": "container", "containerState": "terminated",
+                "containerExitCode": 0,
+            }, False),
+        )
+        for name, item, expected in cases:
+            with self.subTest(name=name):
+                self.assertEqual(qs._is_collectable_runtime_image_container(item), expected)
+
     def test_postgres_startup_diagnostic_is_actionable_and_excludes_secret_fields(self) -> None:
         rendered = qs.summarize_postgres_startup_state(
             {

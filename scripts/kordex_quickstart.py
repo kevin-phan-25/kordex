@@ -1412,6 +1412,11 @@ def _is_verifiable_container_state(item: Dict[str, Any]) -> bool:
     )
 
 
+def _is_collectable_runtime_image_container(item: Dict[str, Any]) -> bool:
+    """Allow active workloads, successful init containers, and successful completed Jobs."""
+    return _is_verifiable_container_state(item) or _is_completed_job_container(item)
+
+
 def collect_live_runtime_identities(
     kube_context: str,
     kubectl_command: List[str],
