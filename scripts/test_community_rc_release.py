@@ -135,6 +135,40 @@ class CommunityReleaseContractTests(unittest.TestCase):
             with self.subTest(tag=tag, sha=sha), self.assertRaises(release.ReleaseError):
                 release.validate_release(tag, sha)
 
+    def test_development_source_requires_exact_full_sha_and_checkout(self) -> None:
+        observed = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD^{commit}"],
+            cwd=SOURCE_ROOT, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        release.validate_development_candidate(f"development-{observed}", observed, SOURCE_ROOT)
+        for tag, sha in ((f"development-{observed[:12]}", observed),
+                         (f"development-{observed}", observed.upper()),
+                         (f"development-{'0' * 40}", observed)):
+            with self.subTest(tag=tag, sha=sha), self.assertRaises(release.ReleaseError):
+                release.validate_development_candidate(tag, sha, SOURCE_ROOT)
+
+    def test_development_candidate_cannot_enter_release_evidence_or_package_paths(self) -> None:
+        source_sha = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD^{commit}"],
+            cwd=SOURCE_ROOT, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        development_tag = f"development-{source_sha}"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with self.assertRaises(release.ReleaseError):
+                release.write_candidate_evidence(
+                    "agent", development_tag, source_sha, release.IMAGE_PREFIX + "agent",
+                    "sha256:" + "a" * 64, root / "missing-sbom.json", root / "missing-scan.json",
+                    root / "candidate.json",
+                )
+            with self.assertRaises(release.ReleaseError):
+                release.verify_candidate_set(root, development_tag, source_sha)
+            with self.assertRaises(release.ReleaseError):
+                release.build_release_package(
+                    SOURCE_ROOT, ROOT, root / "evidence", root / "package", development_tag, source_sha,
+                    candidate=True,
+                )
+
     def test_release_notes_are_bound_to_the_exact_candidate(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "notes.md"
@@ -865,6 +899,8 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
     def test_dispatch_is_manual_and_publication_defaults_off(self) -> None:
         self.assertEqual(set(self.workflow["on"]), {"workflow_dispatch"})
         inputs = self.workflow["on"]["workflow_dispatch"]["inputs"]
+        self.assertEqual(inputs["source_commit"]["required"], "true")
+        self.assertIn("immutable source SHA", inputs["source_commit"]["description"])
         self.assertEqual(inputs["publish_images"]["default"], "false")
         self.assertEqual(inputs["confirm_public_visibility"]["default"], "false")
         self.assertEqual(self.workflow["jobs"]["publication-approval"]["environment"]["name"],
@@ -899,6 +935,9 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(release_job["strategy"]["matrix"]["component"],
                          ["control-plane", "dashboard", "agent", "agent-relay", "operator"])
         self.assertIn("1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4", workflow_text)
+        self.assertIn("ref: ${{ inputs.source_commit }}", workflow_text)
+        self.assertIn("SOURCE_SHA: ${{ inputs.source_commit }}", workflow_text)
+        self.assertIn("validate-development-source", workflow_text)
         self.assertIn("platforms: linux/amd64", workflow_text)
         for forbidden in ("ansible-ee", "postgres", "trust-state", "replay-registry"):
             self.assertNotIn(forbidden, release_job["strategy"]["matrix"]["component"])
@@ -922,6 +961,25 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("gh attestation verify", workflow_text)
         self.assertIn("--certificate-identity \"$identity\"", workflow_text)
         self.assertIn("community-release-publication", workflow_text)
+        development = jobs["validate-development-community-images"]
+        self.assertEqual(development["needs"], ["preflight"])
+        self.assertEqual(development["permissions"], {"contents": "read"})
+        self.assertEqual(development["strategy"]["matrix"]["component"], list(release.COMPONENTS))
+        self.assertIn("inputs.publish_images == false", development["if"])
+        self.assertIn("inputs.confirm_public_visibility == false", development["if"])
+        self.assertNotIn("id-token", development["permissions"])
+        self.assertNotIn("attestations", development["permissions"])
+        self.assertNotIn("packages", development["permissions"])
+        self.assertNotIn("actions/upload-artifact@", yaml.safe_dump(development))
+        self.assertNotIn("cosign", yaml.safe_dump(development))
+        development_steps = development["steps"]
+        build = next(step for step in development_steps if step.get("name", "").startswith("Build AMD64"))
+        self.assertEqual(build["with"]["push"], "false")
+        self.assertTrue(any("validate-scan" in step.get("run", "") for step in development_steps))
+        self.assertTrue(any("validate_image_sbom.py" in step.get("run", "") for step in development_steps))
+        summary = next(step for step in development_steps
+                       if step.get("name") == "Record non-publishing candidate validation result")
+        self.assertIn("publication, package creation, signatures, and release evidence: not run", summary["run"])
         for job_name in ("validate-community-images", "publish-validated-images"):
             with self.subTest(job=job_name):
                 self.assertTrue(any(
