@@ -232,6 +232,37 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         self.assertIn('https://dl-cdn.alpinelinux.org/alpine/v3.25/main/', containerfile)
         self.assertIn("USER 1000:1000", containerfile)
 
+    def test_arm64_busybox_uses_a_signed_pinned_source_build(self) -> None:
+        source_lock = (ROOT / "integrations/alpine-busybox/source.lock").read_text(encoding="utf-8")
+        builder = (ROOT / "scripts/build_alpine_busybox_arm64.sh").read_text(encoding="utf-8")
+        self.assertIn("APORTS_COMMIT=6237f7c2daa1e39a746a51cc3901a4545d61e3a5", source_lock)
+        self.assertIn("APKBUILD_SHA256=2e0465297d357519f43ce1ee3466eb9c94a96ae7a0c082c457ab8d3c35490e41", source_lock)
+        self.assertIn("BUILDER_IMAGE=docker.io/alpinelinux/build-base@sha256:1690349cce6b2336080dc06516ecc148d24b5104861c20f999fdc4e78879ddda", source_lock)
+        self.assertIn("abuild-keygen -a -n", builder)
+        self.assertIn("abuild -r", builder)
+        self.assertIn("sha256sum -c SHA256SUMS", builder)
+        self.assertIn("native AArch64 host", builder)
+        self.assertIn("busybox-binsh) printf '%s\\n' \"$metadata\" | grep -Fx 'arch = noarch'", builder)
+        for component in ("postgres", "ansible-ee"):
+            lock = (ROOT / f"integrations/{component}/apk-packages-arm64.lock").read_text(encoding="utf-8")
+            for package in ("busybox ", "busybox-binsh ", "ssl_client "):
+                self.assertNotIn(package, lock)
+            containerfile = (ROOT / f"integrations/{component}/Containerfile").read_text(encoding="utf-8")
+            self.assertIn("COPY arm64-apks/ /tmp/kordex-arm64-apks/", containerfile)
+            self.assertIn("busybox-1.38.0-r13.apk", containerfile)
+            self.assertIn("apk add --no-network", containerfile)
+        evaluation = self.workflow.split("  multiarch-runtime-evaluation:\n", maxsplit=1)[1].split("\n  release-images:\n", maxsplit=1)[0]
+        release = self.release
+        source_job = self.workflow.split("  alpine-busybox-arm64-source:\n", maxsplit=1)[1].split("\n  release-images:\n", maxsplit=1)[0]
+        self.assertIn("matrix.arch == 'arm64' && 'ubuntu-24.04-arm'", evaluation)
+        self.assertIn("scripts/build_alpine_busybox_arm64.sh", evaluation)
+        self.assertIn("matrix.component == 'postgres' || matrix.component == 'ansible-ee'", release)
+        self.assertIn("scripts/build_alpine_busybox_arm64.sh", source_job)
+        self.assertIn("contents: read", source_job)
+        self.assertIn("packages: write", release)
+        self.assertIn("actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093", release)
+        self.assertIn("alpine-busybox-arm64-source", release)
+
     def test_x86_64_busybox_runtime_locks_include_the_security_fixed_release(self) -> None:
         for path in (
             ROOT / "integrations/ansible-ee/apk-packages-amd64.lock",

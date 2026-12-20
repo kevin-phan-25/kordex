@@ -108,6 +108,7 @@ for relative in README.md images.txt images/platforms.txt images/image-metadata.
   ansible-ee/upgrade.py ansible-ee/upgrade-debian.yml ansible-ee/upgrade-rhel.yml ansible-ee/upgrade_test.py \
   ansible-ee/collections.lock ansible-ee/requirements.lock \
   ansible-ee/apk-packages-amd64.lock ansible-ee/apk-packages-arm64.lock \
+  ansible-ee/arm64-apks/.gitkeep \
   manifests/kustomize/overlays/self-managed/kustomization.yaml \
   manifests/kustomize/overlays/self-managed-private-ca/kustomization.yaml \
   manifests/kustomize/components/private-management-ca/kustomization.yaml \

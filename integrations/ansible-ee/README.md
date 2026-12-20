@@ -56,6 +56,15 @@ This checks non-root SSH, host-key pinning, EE catalog validation, Podman `--pas
 
 The build verifies and embeds the base image reference, Ansible runtime version, Python requirements lock, playbook digests, and collections-lock digest in image metadata and the fixed catalog. At runtime, the entrypoint rechecks the catalog files and installed Ansible version. Do not use a mutable base tag or treat a local image scan as release provenance.
 
+The AArch64 runtime packages are built from the pinned Alpine aports source
+recipe in `../../integrations/alpine-busybox/source.lock` on a native ARM64
+runner, then signature-verified by APK during the image build. CI and release
+image workflows perform this automatically. A local multi-architecture build
+must first run `scripts/build_alpine_busybox_arm64.sh` on a native AArch64 host
+and place its output in `integrations/ansible-ee/arm64-apks/`; x86 QEMU package
+builds are intentionally rejected. The signed offline bundle ships prebuilt,
+digest-pinned runtime images and does not need to rebuild these packages.
+
 ```bash
 export KORDEX_ANSIBLE_EE_BASE='registry.example/ansible-ee-base@sha256:REPLACE_WITH_64_HEX_DIGEST'
 export KORDEX_ANSIBLE_EE_TAG='registry.example/kordex/ansible-ee:build-1'

@@ -18,6 +18,7 @@ LABEL org.opencontainers.image.title="Kordex fixed-catalog Linux upgrade executi
 USER 0
 COPY requirements.lock /usr/share/kordex/requirements.lock
 COPY apk-packages-amd64.lock apk-packages-arm64.lock /usr/share/kordex/
+COPY arm64-apks/ /tmp/kordex-arm64-apks/
 RUN set -eux; \
     case "$(python3 -c 'import platform; print(platform.machine())')" in \
       x86_64) target_arch=amd64; alpine_arch=x86_64 ;; \
@@ -27,6 +28,21 @@ RUN set -eux; \
     test "$(sha256sum /usr/share/kordex/requirements.lock | cut -d' ' -f1)" = "${KORDEX_REQUIREMENTS_SHA256}"; \
     mkdir -p /tmp/kordex-apks; \
     cp "/usr/share/kordex/apk-packages-${target_arch}.lock" /tmp/kordex-apks/lock.tsv; \
+    if [ "${target_arch}" = arm64 ]; then \
+      (cd /tmp/kordex-arm64-apks && sha256sum -c SHA256SUMS); \
+      grep -Fx 'aports_commit=6237f7c2daa1e39a746a51cc3901a4545d61e3a5' /tmp/kordex-arm64-apks/BUILD-METADATA; \
+      grep -Fx 'apkbuild_sha256=2e0465297d357519f43ce1ee3466eb9c94a96ae7a0c082c457ab8d3c35490e41' /tmp/kordex-arm64-apks/BUILD-METADATA; \
+      grep -Fx 'busybox_version=1.38.0-r13' /tmp/kordex-arm64-apks/BUILD-METADATA; \
+      grep -Fx 'busybox_patch_sha512=4e275bc981a168e2d408d5bf04425ac43c403c285585cc8645dcfdc678fc2d43dad7d82e06a988ecd43a070395d1c61b82ffe5ab6be3c07054458a2b36e83c25' /tmp/kordex-arm64-apks/BUILD-METADATA; \
+      grep -Fx 'builder_image=docker.io/alpinelinux/build-base@sha256:1690349cce6b2336080dc06516ecc148d24b5104861c20f999fdc4e78879ddda' /tmp/kordex-arm64-apks/BUILD-METADATA; \
+      build_key="$(find /tmp/kordex-arm64-apks -maxdepth 1 -type f -name '*.rsa.pub' -print -quit)"; \
+      test -n "${build_key}"; \
+      test "$(find /tmp/kordex-arm64-apks -maxdepth 1 -type f -name '*.rsa.pub' | wc -l)" = 1; \
+      cp "${build_key}" /etc/apk/keys/; \
+      cp /tmp/kordex-arm64-apks/busybox-1.38.0-r13.apk /tmp/kordex-apks/; \
+      cp /tmp/kordex-arm64-apks/busybox-binsh-1.38.0-r13.apk /tmp/kordex-apks/; \
+      cp /tmp/kordex-arm64-apks/ssl_client-1.38.0-r13.apk /tmp/kordex-apks/; \
+    fi; \
     while read -r name version digest; do \
       file="${name}-${version}.apk"; \
       wget -q -O "/tmp/kordex-apks/${file}" "https://dl-cdn.alpinelinux.org/alpine/v3.25/main/${alpine_arch}/${file}"; \
@@ -37,6 +53,12 @@ RUN set -eux; \
     while read -r name version digest; do \
       test "$(apk list --installed "${name}" | cut -d' ' -f1)" = "${name}-${version}"; \
     done < /tmp/kordex-apks/lock.tsv; \
+    if [ "${target_arch}" = arm64 ]; then \
+      for name in busybox busybox-binsh ssl_client; do \
+        test "$(apk list --installed "${name}" | cut -d' ' -f1)" = "${name}-1.38.0-r13"; \
+      done; \
+      rm -f "/etc/apk/keys/$(basename "${build_key}")"; \
+    fi; \
     ! command -v sqlite3; \
     test "$(apk list --installed openssh-client-default | cut -d' ' -f1)" = "openssh-client-default-10.6_p2-r0"; \
     python3 -c 'import locale, ssl; assert locale.setlocale(locale.LC_ALL, "C.UTF-8"); assert locale.getpreferredencoding(False).upper() == "UTF-8"; ssl.create_default_context()'; \
@@ -65,7 +87,8 @@ RUN addgroup -S -g 1000 kordex \
     && ANSIBLE_VERSION="$(ansible-playbook --version | sed -n '1p')" \
     && test "${KORDEX_ACTION_MARKER_VERSION}" = 1 \
     && printf '{"schemaVersion":1,"actionMarkerVersion":%s,"collectionsDigest":"%s","baseImage":"%s","ansibleVersion":"%s","catalogs":{"kordex.os-upgrade.debian.v2":{"osFamily":"debian","osReleases":[{"osId":"ubuntu","major":"24","minor":"04"},{"osId":"debian","major":"13","minor":""}],"playbook":"upgrade-debian.yml","playbookDigest":"%s","collectionsDigest":"%s"},"kordex.os-upgrade.debian.restricted.v1":{"osFamily":"debian","osReleases":[{"osId":"debian","major":"13","minor":""}],"playbook":"upgrade-debian-restricted.yml","playbookDigest":"%s","collectionsDigest":"%s"},"kordex.os-upgrade.debian.restricted-kernel.v1":{"osFamily":"debian","osReleases":[{"osId":"debian","major":"13","minor":""}],"playbook":"upgrade-debian-restricted.yml","playbookDigest":"%s","collectionsDigest":"%s"},"kordex.os-upgrade.rhel.v1":{"osFamily":"rhel","osReleases":[{"osId":"rhel","major":"9","minor":"8"},{"osId":"amzn","major":"2023","minor":""}],"minimumMinor":"8","playbook":"upgrade-rhel.yml","playbookDigest":"%s","collectionsDigest":"%s"}}}\n' "${KORDEX_ACTION_MARKER_VERSION}" "${KORDEX_COLLECTIONS_SHA256}" "${KORDEX_EE_BASE}" "${ANSIBLE_VERSION}" "${KORDEX_DEBIAN_PLAYBOOK_SHA256}" "${KORDEX_COLLECTIONS_SHA256}" "${KORDEX_DEBIAN_RESTRICTED_PLAYBOOK_SHA256}" "${KORDEX_COLLECTIONS_SHA256}" "${KORDEX_DEBIAN_RESTRICTED_PLAYBOOK_SHA256}" "${KORDEX_COLLECTIONS_SHA256}" "${KORDEX_RHEL_PLAYBOOK_SHA256}" "${KORDEX_COLLECTIONS_SHA256}" > /usr/share/kordex/catalog.json \
-    && chmod 0444 /usr/share/kordex/catalog.json /usr/share/kordex/requirements.lock /usr/share/kordex/upgrade-debian.yml /usr/share/kordex/upgrade-debian-restricted.yml /usr/share/kordex/upgrade-rhel.yml /usr/share/kordex/collections.lock
+    && chmod 0444 /usr/share/kordex/catalog.json /usr/share/kordex/requirements.lock /usr/share/kordex/upgrade-debian.yml /usr/share/kordex/upgrade-debian-restricted.yml /usr/share/kordex/upgrade-rhel.yml /usr/share/kordex/collections.lock \
+    && rm -rf /tmp/kordex-apks /tmp/kordex-arm64-apks
 
 ENV HOME=/var/run/kordex/home \
     ANSIBLE_HOME=/var/run/kordex/ansible \

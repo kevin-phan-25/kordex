@@ -73,6 +73,7 @@ cp "$ROOT/integrations/ansible-ee/Containerfile" \
   "$ROOT/integrations/ansible-ee/requirements.lock" \
   "$ROOT/integrations/ansible-ee/apk-packages-amd64.lock" \
   "$ROOT/integrations/ansible-ee/apk-packages-arm64.lock" "$OUT/ansible-ee/"
+cp -a "$ROOT/integrations/ansible-ee/arm64-apks" "$OUT/ansible-ee/"
 
 # The identity Secret bootstrap writes only the public empty JSON CAS seed and
 # uses a Kubernetes resourceVersion test. Keep it available in offline installs.

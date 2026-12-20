@@ -1,5 +1,28 @@
 # Production upgrade requirements and delivery plan
 
+AArch64 BusyBox source-build remediation — 2026-12-20 (partial UPG-19/UPG-25;
+workflow-contract tested, hosted build and image qualification pending): the
+pinned Alpine v3.25 AArch64 repository still serves BusyBox 1.38.0-r9 for
+CVE-2026-124747. The PR candidate adds native ARM64 construction of
+BusyBox 1.38.0-r13 from Alpine aports commit
+`6237f7c2daa1e39a746a51cc3901a4545d61e3a5`. Its `APKBUILD` SHA-256 is
+`2e0465297d357519f43ce1ee3466eb9c94a96ae7a0c082c457ab8d3c35490e41`; the
+fixed wget patch SHA-512 and Alpine `build-base` image digest are pinned in
+`integrations/alpine-busybox/source.lock`. CI creates and signs APKs with a
+temporary key; runtime image builds check the package hashes and source
+metadata, then let APK verify signatures before installation. Release source
+construction runs in a separate contents-read-only job; the publishing job
+downloads those same-run artifacts. Existing Trivy severity, SBOM, and runtime
+checks are unchanged. `python3 -m unittest scripts.test_release_image_workflow
+scripts.test_container_base_lock scripts.test_offline_bundle_snapshot
+scripts.test_offline_package_artifacts` passed 65 tests;
+`bash scripts/test-stage-offline-assets.sh` and
+`bash scripts/test-offline-bundle-integrity.sh` passed; workflow YAML parsing,
+shell syntax, and `git diff --check` passed. The native package build has not
+run yet, so no AArch64 APK, resulting runtime image scan, SBOM, or runtime test
+is accepted. Until hosted CI succeeds, the two ARM64 image evaluations remain
+blocked and UPG-19/UPG-25 remain partial.
+
 Pending registration-recovery evidence expiration — 2026-12-19 (UPG-04/UPG-05/
 UPG-09/UPG-14/UPG-18, partial): source `3248c8a7735e6056e869397a5b62b24a412fef7b`
 adds audited server-side expiry for stale unapproved requests. They transition

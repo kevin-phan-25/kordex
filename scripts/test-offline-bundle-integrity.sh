@@ -178,6 +178,8 @@ printf 'apiVersion: kustomize.config.k8s.io/v1alpha1\nkind: Component\n' > "$BUN
 for crd in maintenancecampaigns maintenancepolicies nodemaintenances; do
   printf 'apiVersion: apiextensions.k8s.io/v1\n' > "$BUNDLE/manifests/kustomize/base/crds/operations.kordex.local_$crd.yaml"
 done
+mkdir -p "$BUNDLE/ansible-ee/arm64-apks"
+touch "$BUNDLE/ansible-ee/arm64-apks/.gitkeep"
 for asset in Containerfile README.md build-ee.sh upgrade.py upgrade-debian.yml upgrade-rhel.yml upgrade_test.py collections.lock requirements.lock apk-packages-amd64.lock apk-packages-arm64.lock; do
   printf 'test Ansible EE asset\n' > "$BUNDLE/ansible-ee/$asset"
 done

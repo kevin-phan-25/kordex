@@ -368,7 +368,7 @@ jobs:
 
   multiarch-runtime-evaluation:
     name: runtime image evaluation (${{ matrix.component }}, ${{ matrix.platform }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     permissions:
       contents: read
     strategy:
@@ -391,12 +391,13 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Require checked-out source to match the workflow event
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-      - name: Install pinned QEMU for ARM64 runtime execution
-        if: matrix.platform == 'linux/arm64'
-        uses: docker/setup-qemu-action@06116385d9baf250c9f4dcb4858b16962ea869c3 # v4.1.0
-        with:
-          image: mirror.gcr.io/tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
-          platforms: arm64
+      - name: Build BusyBox packages from pinned Alpine source for ARM64
+        if: matrix.arch == 'arm64'
+        run: |
+          set -euo pipefail
+          context="${{ matrix.component == 'ansible-ee' && 'integrations/ansible-ee' || 'integrations/postgres' }}"
+          rm -f "$context/arm64-apks/.gitkeep"
+          scripts/build_alpine_busybox_arm64.sh "$context/arm64-apks"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver-opts: |
@@ -887,6 +888,28 @@ jobs:
         if: always()
         run: /tmp/kordex-kind delete cluster --name kordex-registration
 
+  alpine-busybox-arm64-source:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_images == true && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout the exact tagged Community source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.release_tag }}
+      - name: Require the tag checkout to match the workflow event
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Build and sign BusyBox APKs from pinned Alpine source
+        run: scripts/build_alpine_busybox_arm64.sh "$RUNNER_TEMP/kordex-arm64-apks"
+      - name: Retain only signed APKs, their public key, and source hashes
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kordex-alpine-busybox-arm64-${{ github.sha }}
+          path: ${{ runner.temp }}/kordex-arm64-apks/*
+          if-no-files-found: error
+          retention-days: 1
+
   release-images:
     if: github.event_name == 'workflow_dispatch' && inputs.publish_images == true && startsWith(github.ref, 'refs/tags/v')
     needs:
@@ -902,7 +925,8 @@ jobs:
       - kustomize
       - kind-registration
       - trust-state-postgres-integration
-    runs-on: ubuntu-latest
+      - alpine-busybox-arm64-source
+    runs-on: ${{ (matrix.component == 'postgres' || matrix.component == 'ansible-ee') && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     concurrency:
       group: kordex-image-release-${{ inputs.release_tag }}
       cancel-in-progress: false
@@ -942,7 +966,7 @@ jobs:
         uses: docker/setup-qemu-action@06116385d9baf250c9f4dcb4858b16962ea869c3 # v4.1.0
         with:
           image: mirror.gcr.io/tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
-          platforms: arm64
+          platforms: amd64,arm64
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
@@ -957,6 +981,12 @@ jobs:
           KORDEX_ANSIBLE_EE_BASE: ${{ vars.KORDEX_ANSIBLE_EE_BASE }}
           KORDEX_POSTGRES_BASE: ${{ vars.KORDEX_POSTGRES_BASE }}
         run: bash scripts/prepare-release-image-build-args.sh "${{ matrix.component }}"
+      - name: Download verified source-built BusyBox packages for ARM64
+        if: matrix.component == 'postgres' || matrix.component == 'ansible-ee'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: kordex-alpine-busybox-arm64-${{ github.sha }}
+          path: ${{ matrix.component == 'ansible-ee' && 'integrations/ansible-ee/arm64-apks' || 'integrations/postgres/arm64-apks' }}
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@c99871dec2022cc055c062a10cc1a1310835ceb4 # v4.3.0
         with:

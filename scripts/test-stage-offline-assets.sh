@@ -43,6 +43,8 @@ cat > "$FIXTURE/scripts/seed_agent_identity_secret.py" <<'EOF_SEED'
 #!/usr/bin/env python3
 print('fixture only')
 EOF_SEED
+mkdir -p "$FIXTURE/integrations/ansible-ee/arm64-apks"
+touch "$FIXTURE/integrations/ansible-ee/arm64-apks/.gitkeep"
 for file in Containerfile README.md build-ee.sh upgrade.py upgrade-debian.yml upgrade-rhel.yml upgrade_test.py collections.lock requirements.lock apk-packages-amd64.lock apk-packages-arm64.lock; do
   printf '%s\n' "$file" > "$FIXTURE/integrations/ansible-ee/$file"
 done
@@ -120,6 +122,7 @@ grep -Fq 'newTag: "1.2.3"' "$OUT/manifests/kustomize/hub/overlays/self-hosted/ku
 for file in Containerfile README.md build-ee.sh upgrade.py upgrade-debian.yml upgrade-rhel.yml upgrade_test.py collections.lock requirements.lock apk-packages-amd64.lock apk-packages-arm64.lock; do
   [[ -f "$OUT/ansible-ee/$file" ]]
 done
+[[ -f "$OUT/ansible-ee/arm64-apks/.gitkeep" ]]
 if find "$OUT/ansible-ee" -type f | grep -Eq '__pycache__|\.py[co]$'; then
   echo 'Python cache artifact was copied into the bundle' >&2
   exit 1
