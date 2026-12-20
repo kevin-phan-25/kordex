@@ -40,7 +40,7 @@ grep -Fq "0045-wget-fix-heap-overflow-on-FTP-resume-past-reported-file-size.patc
 grep -Fq "$BUSYBOX_PATCH_SHA512" "$apkbuild"
 export PACKAGER='KORDEX CI source build <build@kordex.invalid>'
 cd "$repo/main/busybox"
-abuild-keygen -a -i
+abuild-keygen -a -i -n
 abuild -r
 packages="$HOME/packages"
 for name in busybox busybox-binsh ssl_client; do

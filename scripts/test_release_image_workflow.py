@@ -239,7 +239,7 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         self.assertIn("APORTS_REPOSITORY=https://github.com/alpinelinux/aports.git", source_lock)
         self.assertIn("APKBUILD_SHA256=2e0465297d357519f43ce1ee3466eb9c94a96ae7a0c082c457ab8d3c35490e41", source_lock)
         self.assertIn("BUILDER_IMAGE=docker.io/alpinelinux/build-base@sha256:1690349cce6b2336080dc06516ecc148d24b5104861c20f999fdc4e78879ddda", source_lock)
-        self.assertIn("abuild-keygen -a -i", builder)
+        self.assertIn("abuild-keygen -a -i -n", builder)
         self.assertIn("abuild -r", builder)
         self.assertIn("sha256sum -c SHA256SUMS", builder)
         self.assertIn("native AArch64 host", builder)
