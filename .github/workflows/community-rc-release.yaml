@@ -8,6 +8,10 @@ on:
         type: string
         required: true
         default: v0.7.0-rc.8
+      source_commit:
+        description: Full immutable source SHA to validate; publication still requires a frozen tag-to-SHA mapping
+        type: string
+        required: true
       publish_images:
         description: Publish the fully validated five-image set to GHCR
         type: boolean
@@ -28,7 +32,9 @@ concurrency:
 
 jobs:
   preflight:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -38,24 +44,37 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: workflow-source
+          fetch-depth: 0
           persist-credentials: false
       - name: Check out frozen Community source
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
-          ref: 1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4
+          ref: ${{ inputs.source_commit }}
           path: release-source
+          fetch-depth: 0
           persist-credentials: false
       - name: Install pinned release validation dependencies
         run: python3 -m pip install --disable-pip-version-check PyYAML==6.0.2 jsonschema==4.23.0
       - name: Verify release contract and digest-pinned build materials
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
-          SOURCE_SHA: 1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4
+          SOURCE_SHA: ${{ inputs.source_commit }}
+          PUBLISH_IMAGES: ${{ inputs.publish_images }}
+          CONFIRM_PUBLIC_VISIBILITY: ${{ inputs.confirm_public_visibility }}
         run: |
           set -euo pipefail
-          [[ "$RELEASE_TAG" == v0.7.0-rc.8 && "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
           [[ "$(git -C release-source rev-parse HEAD)" == "$SOURCE_SHA" ]]
-          python3 workflow-source/scripts/community_rc_release.py validate --release-tag "$RELEASE_TAG" --source-commit "$SOURCE_SHA"
+          git -C workflow-source fetch --no-tags origin refs/heads/develop:refs/remotes/origin/develop
+          git -C workflow-source merge-base --is-ancestor "$SOURCE_SHA" refs/remotes/origin/develop
+          if [[ "$PUBLISH_IMAGES" == true ]]; then
+            [[ "$GITHUB_REF" == refs/heads/main && "$CONFIRM_PUBLIC_VISIBILITY" == true ]]
+            python3 workflow-source/scripts/community_rc_release.py validate --release-tag "$RELEASE_TAG" --source-commit "$SOURCE_SHA"
+          else
+            [[ "$GITHUB_REF" == refs/heads/develop && "$CONFIRM_PUBLIC_VISIBILITY" == false ]]
+            python3 workflow-source/scripts/community_rc_release.py validate-development-source \
+              --source-commit "$SOURCE_SHA" --source-root release-source
+          fi
           python3 release-source/scripts/verify_container_base_lock.py
       - uses: azure/setup-helm@b9e51907a09c216f16ebe8536097933489208112 # v4.3.0
         with:
@@ -87,6 +106,12 @@ jobs:
           echo 'Public candidate artifact staging is explicitly approved for the frozen RC8 workflow.'
 
   validate-community-images:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.publish_images == true &&
+      inputs.confirm_public_visibility == true &&
+      inputs.release_tag == 'v0.7.0-rc.8'
     needs: [preflight, candidate-artifact-exposure-approval]
     runs-on: ubuntu-latest
     permissions:
@@ -100,7 +125,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       RELEASE_TAG: ${{ inputs.release_tag }}
-      SOURCE_SHA: 1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4
+      SOURCE_SHA: ${{ inputs.source_commit }}
       IMAGE: ghcr.io/${{ github.repository_owner }}/kordex-${{ matrix.component }}
       ARCHIVE_NAME: kordex-${{ matrix.component }}.oci.tar
     steps:
@@ -112,7 +137,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
-          ref: 1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4
+          ref: ${{ inputs.source_commit }}
           path: release-source
           persist-credentials: false
       - name: Install pinned SBOM schema validator dependencies
@@ -137,7 +162,7 @@ jobs:
           provenance: false
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4
+            org.opencontainers.image.revision=${{ inputs.source_commit }}
             org.opencontainers.image.version=${{ inputs.release_tag }}
       - name: Derive digest from the OCI manifest in the local archive
         id: candidate
@@ -273,6 +298,115 @@ jobs:
           path: ${{ runner.temp }}/candidate/${{ matrix.component }}/
           if-no-files-found: error
           retention-days: 90
+
+  validate-development-community-images:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/develop' &&
+      inputs.publish_images == false &&
+      inputs.confirm_public_visibility == false
+    needs: [preflight]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [control-plane, dashboard, agent, agent-relay, operator]
+    env:
+      SOURCE_SHA: ${{ inputs.source_commit }}
+      CANDIDATE_TAG: ${{ format('development-{0}', inputs.source_commit) }}
+      IMAGE: ghcr.io/${{ github.repository_owner }}/kordex-${{ matrix.component }}
+      ARCHIVE_NAME: kordex-${{ matrix.component }}.oci.tar
+    steps:
+      - name: Check out workflow tooling
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          ref: ${{ github.sha }}
+          path: workflow-source
+          persist-credentials: false
+      - name: Check out the explicit Community source
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          ref: ${{ inputs.source_commit }}
+          path: release-source
+          persist-credentials: false
+      - name: Install pinned SBOM schema validator dependencies
+        run: python3 -m pip install --disable-pip-version-check jsonschema==4.23.0 referencing==0.35.1
+      - name: Set up pinned BuildKit with Docker Hub cache mirror
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: |
+            image=mirror.gcr.io/moby/buildkit@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
+      - name: Build AMD64 development candidate into a local OCI archive
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: release-source
+          file: ${{ matrix.component == 'agent-relay' && 'release-source/integrations/Containerfile.agent-relay' || format('release-source/{0}/Dockerfile', matrix.component) }}
+          platforms: linux/amd64
+          push: false
+          outputs: type=oci,dest=${{ runner.temp }}/kordex-${{ matrix.component }}.oci.tar
+          provenance: false
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ inputs.source_commit }}
+            org.opencontainers.image.version=${{ format('development-{0}', inputs.source_commit) }}
+      - name: Derive digest from local OCI archive
+        id: candidate
+        run: |
+          set -euo pipefail
+          digest="$(python3 workflow-source/scripts/community_rc_release.py archive-digest "$RUNNER_TEMP/$ARCHIVE_NAME")"
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Extract OCI layout for local scanning
+        run: |
+          set -euo pipefail
+          layout="$RUNNER_TEMP/${{ matrix.component }}-oci-layout"
+          mkdir -p "$layout"
+          tar -xf "$RUNNER_TEMP/$ARCHIVE_NAME" -C "$layout"
+          test -s "$layout/index.json"
+      - name: Scan exact candidate for HIGH and CRITICAL vulnerabilities
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
+        with:
+          input: ${{ runner.temp }}/${{ matrix.component }}-oci-layout
+          format: json
+          output: ${{ runner.temp }}/trivy.json
+          exit-code: '1'
+          severity: HIGH,CRITICAL
+          vuln-type: os,library
+      - name: Generate CycloneDX SBOM from exact candidate archive
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
+        with:
+          input: ${{ runner.temp }}/${{ matrix.component }}-oci-layout
+          format: cyclonedx
+          output: ${{ runner.temp }}/${{ matrix.component }}.cdx.json
+          exit-code: '0'
+      - name: Enforce scan policy and validate SBOM schema
+        run: |
+          set -euo pipefail
+          python3 workflow-source/scripts/community_rc_release.py validate-scan \
+            "$RUNNER_TEMP/trivy.json" --archive "$RUNNER_TEMP/$ARCHIVE_NAME"
+          python3 workflow-source/scripts/validate_image_sbom.py \
+            "$RUNNER_TEMP/${{ matrix.component }}.cdx.json"
+      - name: Record non-publishing candidate validation result
+        env:
+          COMPONENT: ${{ matrix.component }}
+          CANDIDATE_DIGEST: ${{ steps.candidate.outputs.digest }}
+        run: |
+          {
+            echo "## Development image validation"
+            echo
+            echo "- Source SHA: `$SOURCE_SHA`"
+            echo "- Candidate label: `$CANDIDATE_TAG`"
+            echo "- Component: `$COMPONENT`"
+            echo "- Local OCI digest: `$CANDIDATE_DIGEST`"
+            echo "- HIGH/CRITICAL scan and CycloneDX schema: passed"
+            echo "- Registry publication, package creation, signatures, and release evidence: not run"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   verify-five-candidates:
     if: >-

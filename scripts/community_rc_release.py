@@ -31,6 +31,7 @@ COMPONENTS = ("control-plane", "dashboard", "agent", "agent-relay", "operator")
 ARCHITECTURE = "linux/amd64"
 IMAGE_PREFIX = "ghcr.io/kevin-phan-25/kordex-"
 DIGEST_RE = re.compile(r"sha256:[a-f0-9]{64}\Z")
+COMMIT_RE = re.compile(r"[a-f0-9]{40}\Z")
 
 
 class ReleaseError(ValueError):
@@ -43,6 +44,22 @@ def validate_release(tag: str, source_commit: str) -> None:
         raise ReleaseError("release tag is not an explicitly pinned Community release candidate")
     if source_commit != RELEASE_SOURCE_COMMITS[tag]:
         raise ReleaseError("release source commit does not match the pinned Community candidate")
+
+
+def validate_development_candidate(tag: str, source_commit: str, source_root: Path | None = None) -> None:
+    """Validate an exact-source development build without making it publishable."""
+    if not COMMIT_RE.fullmatch(source_commit) or tag != f"development-{source_commit}":
+        raise ReleaseError("development candidate must bind its generated label to a full source commit SHA")
+    if source_root is not None:
+        try:
+            observed = subprocess.run(
+                ["git", "rev-parse", "--verify", "HEAD^{commit}"], cwd=source_root,
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ReleaseError("development source checkout is not a valid Git commit") from exc
+        if observed != source_commit:
+            raise ReleaseError("development source checkout does not match the explicit commit SHA")
 
 
 def source_ref(source_commit: str) -> str:
@@ -1137,6 +1154,11 @@ def main(argv: list[str] | None = None) -> int:
     validate = sub.add_parser("validate", help="validate the fixed release source and tag")
     validate.add_argument("--release-tag", required=True)
     validate.add_argument("--source-commit", required=True)
+    development_source = sub.add_parser(
+        "validate-development-source", help="validate an exact-source non-publishing development candidate"
+    )
+    development_source.add_argument("--source-commit", required=True)
+    development_source.add_argument("--source-root", type=Path, required=True)
     package = sub.add_parser("package", help="assemble installers from verified image evidence")
     package.add_argument("--release-tag", required=True)
     package.add_argument("--source-commit", required=True)
@@ -1211,6 +1233,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "validate":
             validate_release(args.release_tag, args.source_commit)
             print("Community RC source/tag contract: PASS")
+        elif args.command == "validate-development-source":
+            validate_development_candidate(f"development-{args.source_commit}", args.source_commit, args.source_root)
+            print("exact-source non-publishing development candidate: PASS")
         elif args.command == "package":
             manifest = build_release_package(args.source_root, args.docs_root, args.evidence_dir, args.output_dir,
                                              args.release_tag, args.source_commit)
