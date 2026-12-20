@@ -898,8 +898,6 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
-    env:
-      KUBECONFIG: ${{ runner.temp }}/kordex-quickstart.kubeconfig
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -932,6 +930,8 @@ jobs:
           with sync_playwright() as playwright:
               print(f"PLAYWRIGHT_CHROMIUM={playwright.chromium.executable_path}")
           PY
+      - name: Set isolated Kubernetes client config
+        run: echo "KUBECONFIG=$RUNNER_TEMP/kordex-quickstart.kubeconfig" >> "$GITHUB_ENV"
       - name: Create three isolated Kubernetes clusters
         run: |
           set -euo pipefail
