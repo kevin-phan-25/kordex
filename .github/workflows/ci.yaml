@@ -984,7 +984,7 @@ jobs:
               json.dumps(records, sort_keys=True, indent=2) + "\n", encoding="utf-8",
           )
           PY
-      - name: "Exercise exact-source source-free CLI fixture: install, OIDC, enrollment, reconnect, uninstall"
+      - name: "Exercise exact-source browser journey: install, OIDC login/logout, enrollment, reconnect, uninstall"
         run: python3 tests/integration/quickstart_customer_journey.py
       - name: Retain sanitized exact-source customer journey evidence
         if: always()

@@ -228,6 +228,17 @@ class OIDCBrowser:
         return {"result": "PASS", "clustersVisible": list(clusters), "sessionStatus": response.status,
                 "screenshot": "dashboard-authenticated.png"}
 
+    def dashboard_logout(self, dashboard_url: str) -> dict[str, Any]:
+        page = self._page(new=True)
+        page.goto(dashboard_url + "/overview", wait_until="domcontentloaded", timeout=30000)
+        page.get_by_role("button", name="Sign out").click()
+        page.wait_for_url(re.compile(r".*/login(?:\?.*)?$"), timeout=90000)
+        response = page.request.get(dashboard_url + "/api/session", timeout=15000)
+        if response.status != 401:
+            raise RuntimeError(f"Dashboard logout left the local session active (HTTP {response.status})")
+        return {"result": "PASS", "loginRouteRestored": True, "sessionStatusAfterLogout": response.status,
+                "sessionCookie": "cleared; value not recorded"}
+
     def close(self) -> None:
         try:
             if self.browser:
@@ -401,6 +412,7 @@ def main() -> int:
         dashboard_fleet = browser.capture_fleet_dashboard(
             install["dashboardUrl"], ("quickstart-spoke-1", "quickstart-spoke-2"),
         )
+        dashboard_logout = browser.dashboard_logout(install["dashboardUrl"])
 
         runtime = {
             HUB: collect_runtime_images(contexts[HUB], HUB, NAMESPACE),
@@ -485,6 +497,7 @@ def main() -> int:
             "generatedCredentialPermissions": {"result": "PASS", "checkedFiles": len(protected_files), "mode": "owner-only"},
             "dashboardOidc": dashboard,
             "dashboardFleet": dashboard_fleet,
+            "dashboardLogout": dashboard_logout,
             "managedClusters": spokes,
             "connectElapsedSeconds": connect_elapsed,
             "status": {"result": "PASS", "elapsedSeconds": status_elapsed, "clusters": cluster_rows},
