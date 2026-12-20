@@ -52,6 +52,20 @@ class TestKordexQuickstart(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(qs._is_collectable_runtime_image_container(item), expected)
 
+    def test_runtime_image_classification_uses_podspec_digest_not_normalized_status_tag(self) -> None:
+        pinned_image = "docker.io/nginxinc/nginx-unprivileged@sha256:" + "a" * 64
+        pod = {
+            "spec": {"containers": [{"name": "nginx", "image": pinned_image}]},
+            "status": {"containerStatuses": [{
+                "name": "nginx", "image": "docker.io/nginxinc/nginx-unprivileged:1.29.8-alpine",
+            }]},
+        }
+        self.assertEqual(qs._declared_pod_container_image(pod, "containerStatuses", "nginx"), pinned_image)
+        with self.assertRaisesRegex(RuntimeError, "does not identify exactly one"):
+            qs._declared_pod_container_image(pod, "containerStatuses", "missing")
+        with self.assertRaisesRegex(RuntimeError, "Unsupported Kubernetes container status"):
+            qs._declared_pod_container_image(pod, "unknownStatuses", "nginx")
+
     def test_cri_image_resolution_uses_node_local_immutable_digests(self) -> None:
         imported_manifest = "sha256:" + "a" * 64
         imported_config = "sha256:" + "b" * 64

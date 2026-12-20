@@ -1417,6 +1417,28 @@ def _is_collectable_runtime_image_container(item: Dict[str, Any]) -> bool:
     return _is_verifiable_container_state(item) or _is_completed_job_container(item)
 
 
+def _declared_pod_container_image(pod: Dict[str, Any], status_kind: str, container_name: str) -> str:
+    """Read the declared image from PodSpec, not the CRI-normalized status image name."""
+    spec_key = {
+        "initContainerStatuses": "initContainers",
+        "containerStatuses": "containers",
+        "ephemeralContainerStatuses": "ephemeralContainers",
+    }.get(status_kind)
+    if spec_key is None:
+        raise RuntimeError(f"Unsupported Kubernetes container status collection: {status_kind}")
+    spec = pod.get("spec", {}) if isinstance(pod, dict) else {}
+    containers = spec.get(spec_key, []) if isinstance(spec, dict) else []
+    if not isinstance(containers, list):
+        raise RuntimeError(f"PodSpec {spec_key} is not a valid container list")
+    matches = [item for item in containers if isinstance(item, dict) and item.get("name") == container_name]
+    if len(matches) != 1:
+        raise RuntimeError(f"PodSpec does not identify exactly one {spec_key} entry for container {container_name}")
+    image = str(matches[0].get("image", "")).strip()
+    if not image:
+        raise RuntimeError(f"PodSpec has no declared image for container {container_name}")
+    return image
+
+
 def collect_live_runtime_identities(
     kube_context: str,
     kubectl_command: List[str],

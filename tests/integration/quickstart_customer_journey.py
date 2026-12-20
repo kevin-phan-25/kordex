@@ -770,6 +770,7 @@ def collect_runtime_images(context: str, cluster: str, namespace: str) -> list[d
                         f"podPhase={status_record['phase'] or 'unknown'}, state={state_name}, "
                         f"exitCode={terminated.get('exitCode', 'unknown')})"
                     )
+                declared_image = quickstart._declared_pod_container_image(pod, kind, str(item.get("name", "")))
                 runtime = json.loads(run(["docker", "exec", node, "crictl", "inspect", cid.split("//", 1)[1]]).stdout)
                 runtime_status = runtime.get("status", {})
                 labels = runtime_status.get("labels", {}) or {}
@@ -810,7 +811,7 @@ def collect_runtime_images(context: str, cluster: str, namespace: str) -> list[d
                                 "containerType": status_record["containerType"],
                                 "containerState": state_name,
                                 "containerExitCode": terminated.get("exitCode"),
-                                "declaredImage": item.get("image", ""), "imageRef": image_ref,
+                                "declaredImage": declared_image, "imageRef": image_ref,
                                 "criImageID": cri_image_id,
                                 "imageDigest": re.findall(r"sha256:[0-9a-f]{64}", image_ref)[-1],
                                 "imageConfigDigest": parsed_image.get("imageConfigDigest", ""),
