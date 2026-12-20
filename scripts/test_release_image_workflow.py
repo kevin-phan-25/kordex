@@ -262,6 +262,9 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         self.assertIn("packages: write", release)
         self.assertIn("actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093", release)
         self.assertIn("alpine-busybox-arm64-source", release)
+        builder = (ROOT / "scripts/build_alpine_busybox_arm64.sh").read_text(encoding="utf-8")
+        self.assertIn("docker run --rm --interactive --pull=always --platform linux/arm64", builder)
+        self.assertIn("<<'BUILDER'", builder)
 
     def test_x86_64_busybox_runtime_locks_include_the_security_fixed_release(self) -> None:
         for path in (

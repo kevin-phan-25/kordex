@@ -17,7 +17,7 @@ source "$ROOT/integrations/alpine-busybox/source.lock"
 OUTPUT="$(mkdir -p "$1" && cd "$1" && pwd -P)"
 chmod 0777 "$OUTPUT"
 
-docker run --rm --pull=always --platform linux/arm64 \
+docker run --rm --interactive --pull=always --platform linux/arm64 \
   --volume "$OUTPUT:/out" \
   --env APORTS_COMMIT="$APORTS_COMMIT" \
   --env APKBUILD_SHA256="$APKBUILD_SHA256" \
