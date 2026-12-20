@@ -3,7 +3,28 @@
 from __future__ import annotations
 
 import shlex
+import re
 from pathlib import Path
+from urllib.parse import urlsplit
+
+
+def safe_browser_route(url: str) -> str:
+    """Keep only a URL's scheme, host, port and path for test diagnostics."""
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname or "unknown"
+        if ":" in host:
+            host = f"[{host}]"
+        port = f":{parsed.port}" if parsed.port is not None else ""
+        return f"{parsed.scheme}://{host}{port}{parsed.path}"
+    except ValueError:
+        return "invalid-url"
+
+
+def chromium_network_error_code(failure: str | None) -> str:
+    """Return only Chromium's stable network error symbol, never free-form text."""
+    match = re.search(r"(?:net::)?(ERR_[A-Z0-9_]+)", failure or "")
+    return f"net::{match.group(1)}" if match else "unknown"
 
 
 def browser_launcher_script(chrome: str, nss_db: Path, profile: Path, ca_file: Path) -> str:

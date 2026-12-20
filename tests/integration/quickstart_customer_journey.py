@@ -12,11 +12,15 @@ import pexpect
 import re
 import secrets
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import time
 from typing import Any
+from urllib.error import URLError
 from urllib.parse import parse_qs, urlsplit
+from urllib.request import urlopen
 
 from playwright.sync_api import Browser, Page, sync_playwright
 
@@ -24,7 +28,11 @@ from playwright.sync_api import Browser, Page, sync_playwright
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from scripts import kordex_quickstart as quickstart  # noqa: E402
-from scripts.quickstart_browser_launcher import browser_launcher_script  # noqa: E402
+from scripts.quickstart_browser_launcher import (  # noqa: E402
+    browser_launcher_script,
+    chromium_network_error_code,
+    safe_browser_route,
+)
 
 SOURCE_SHA = os.environ["GITHUB_SHA"]
 OUT = Path(os.environ["RUNNER_TEMP"]) / "kordex-quickstart-e2e"
@@ -178,17 +186,37 @@ class OIDCBrowser:
             raise RuntimeError(f"Quickstart command returned no machine-readable result: {output[-1000:]}") from exc
         return payload, round(time.monotonic() - started, 2)
 
-    def dashboard_login(self, dashboard_url: str) -> dict[str, Any]:
+    def dashboard_login(self, dashboard_url: str, oidc_issuer: str, ca_cert: Path) -> dict[str, Any]:
         started = time.monotonic()
         page = self._page(new=True)
         page.goto(dashboard_url, wait_until="domcontentloaded", timeout=30000)
         if "/login" not in page.url:
             page.goto(dashboard_url + "/login", wait_until="domcontentloaded", timeout=30000)
-        page.get_by_role("link", name="Continue with organization SSO").click()
         deadline = time.monotonic() + 120
         submitted = False
         provider_form_seen = False
         interaction_error = ""
+        navigation_routes: list[str] = []
+        network_failures: list[dict[str, str]] = []
+
+        def record_navigation(frame: Any) -> None:
+            if frame == page.main_frame and len(navigation_routes) < 20:
+                route = safe_browser_route(frame.url)
+                if not navigation_routes or navigation_routes[-1] != route:
+                    navigation_routes.append(route)
+
+        def record_request_failure(request: Any) -> None:
+            if len(network_failures) >= 20:
+                return
+            network_failures.append({
+                "route": safe_browser_route(request.url),
+                "chromiumErrorCode": chromium_network_error_code(request.failure),
+            })
+
+        page.on("framenavigated", record_navigation)
+        page.on("requestfailed", record_request_failure)
+        navigation_routes.append(safe_browser_route(page.url))
+        page.get_by_role("link", name="Continue with organization SSO").click()
         while time.monotonic() < deadline:
             if page.url.startswith(dashboard_url + "/overview"):
                 break
@@ -214,20 +242,46 @@ class OIDCBrowser:
                 "session_expired", "configuration", "oidc_unavailable", "session_revocation_failed",
                 "provider_logout_unavailable", "invalid_return_path",
             }
-            safe_host = current.hostname or "unknown"
-            if ":" in safe_host:
-                safe_host = f"[{safe_host}]"
-            safe_port = f":{current.port}" if current.port is not None else ""
+            issuer = urlsplit(oidc_issuer)
+            endpoint_probe: dict[str, Any] = {"scheme": issuer.scheme, "host": issuer.hostname or "unknown", "port": issuer.port}
+            try:
+                addresses = sorted({item[4][0] for item in socket.getaddrinfo(
+                    issuer.hostname, issuer.port or 443, type=socket.SOCK_STREAM,
+                )})
+                endpoint_probe["dnsAddresses"] = addresses
+            except OSError as exc:
+                addresses = []
+                endpoint_probe["dnsErrorType"] = type(exc).__name__
+            try:
+                with socket.create_connection((issuer.hostname, issuer.port or 443), timeout=2):
+                    endpoint_probe["tcp"] = "connected"
+                context = ssl.create_default_context(cafile=str(ca_cert))
+                with socket.create_connection((issuer.hostname, issuer.port or 443), timeout=2) as raw:
+                    with context.wrap_socket(raw, server_hostname=issuer.hostname):
+                        endpoint_probe["tlsVerified"] = True
+                request = f"{oidc_issuer.rstrip('/')}/.well-known/openid-configuration"
+                with urlopen(request, context=context, timeout=3) as response:
+                    endpoint_probe["discoveryStatus"] = response.status
+            except ssl.SSLCertVerificationError as exc:
+                endpoint_probe["tlsVerified"] = False
+                endpoint_probe["tlsErrorType"] = "CERTIFICATE_VERIFY_FAILED"
+            except (OSError, URLError) as exc:
+                reason = getattr(exc, "reason", exc)
+                endpoint_probe["endpointErrorType"] = type(reason).__name__
+                endpoint_probe["endpointErrno"] = getattr(reason, "errno", None)
             diagnostic = {
                 "schemaVersion": 1,
                 "result": "FAIL",
                 "stage": "dashboard-oidc-login",
                 "sourceCommit": SOURCE_SHA,
-                "route": f"{current.scheme}://{safe_host}{safe_port}{current.path}",
+                "route": safe_browser_route(page.url),
                 "dashboardErrorCategory": query_error if query_error in safe_errors else ("other" if query_error else "none"),
                 "keycloakUsernameFormSeen": provider_form_seen,
                 "credentialsSubmitted": submitted,
                 "browserInteractionErrorType": interaction_error or "none",
+                "navigationRoutes": navigation_routes,
+                "chromiumNetworkFailures": network_failures,
+                "oidcEndpointProbe": endpoint_probe,
             }
             (OUT / "dashboard-login-failure.json").write_text(
                 json.dumps(diagnostic, indent=2, sort_keys=True) + "\n", encoding="utf-8",
@@ -236,7 +290,8 @@ class OIDCBrowser:
                 "Real dashboard OIDC login did not return to the authenticated Overview "
                 f"(route={diagnostic['route']}, category={diagnostic['dashboardErrorCategory']}, "
                 f"providerFormSeen={provider_form_seen}, credentialsSubmitted={submitted}, "
-                f"interactionError={diagnostic['browserInteractionErrorType']})"
+                f"interactionError={diagnostic['browserInteractionErrorType']}, "
+                f"networkErrors={','.join(item['chromiumErrorCode'] for item in network_failures) or 'none'})"
             )
         response = page.request.get(dashboard_url + "/api/session", timeout=15000)
         if response.status != 200:
@@ -375,7 +430,9 @@ def main() -> int:
         ]).stdout.strip()
         if grants != "t":
             raise RuntimeError("Quickstart did not initialize the restricted runtime database grants automatically")
-        dashboard = browser.dashboard_login(install["dashboardUrl"])
+        dashboard = browser.dashboard_login(
+            install["dashboardUrl"], install["oidcIssuer"], STATE / "pki/ca.crt",
+        )
 
         spokes: list[dict[str, Any]] = []
         connect_elapsed: dict[str, float] = {}

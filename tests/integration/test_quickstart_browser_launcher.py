@@ -9,7 +9,22 @@ import time
 import unittest
 from pathlib import Path
 
-from scripts.quickstart_browser_launcher import browser_launcher_script
+from scripts.quickstart_browser_launcher import (
+    browser_launcher_script,
+    chromium_network_error_code,
+    safe_browser_route,
+)
+
+
+class BrowserDiagnosticTests(unittest.TestCase):
+    def test_route_and_network_diagnostics_drop_query_secrets(self) -> None:
+        self.assertEqual(
+            safe_browser_route("https://idp.example:28443/realms/kordex?code=secret&state=private"),
+            "https://idp.example:28443/realms/kordex",
+        )
+        self.assertEqual(safe_browser_route("chrome-error://chromewebdata/"), "chrome-error://chromewebdata/")
+        self.assertEqual(chromium_network_error_code("net::ERR_CONNECTION_REFUSED"), "net::ERR_CONNECTION_REFUSED")
+        self.assertEqual(chromium_network_error_code("sensitive free form error text"), "unknown")
 
 
 @unittest.skipUnless(
