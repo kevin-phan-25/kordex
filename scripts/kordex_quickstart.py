@@ -509,6 +509,20 @@ def _run(cmd: List[str], *, input_text: Optional[str] = None, timeout: int = 300
     return proc.stdout
 
 
+def _safe_kubernetes_status_message(value: Any) -> str:
+    """Keep a short runtime diagnosis while stripping credential-shaped data."""
+    if not isinstance(value, str):
+        return ""
+    message = re.sub(r"[\x00-\x1f\x7f]+", " ", value)
+    message = re.sub(r"(?i)\b(bearer|basic)\s+[^\s,;]+", r"\1 [REDACTED]", message)
+    message = re.sub(r"(?i)\b(password|passwd|token|secret|credential|authorization|api[_-]?key)\s*[=:]\s*[^\s,;]+",
+                     r"\1=[REDACTED]", message)
+    message = re.sub(r"(?i)(https?://)[^/\s@]+@", r"\1[REDACTED]@", message)
+    message = re.sub(r"eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", "[JWT REDACTED]", message)
+    message = re.sub(r"(?<![A-Za-z0-9])[A-Za-z0-9_-]{48,}(?![A-Za-z0-9])", "[LONG VALUE REDACTED]", message)
+    return message[:500]
+
+
 def summarize_postgres_startup_state(pods: Dict[str, Any], pvcs: Dict[str, Any], events: Dict[str, Any]) -> str:
     """Return bounded readiness facts without including pod logs, environment, or secret data."""
     pod_rows = []
@@ -524,6 +538,7 @@ def summarize_postgres_startup_state(pods: Dict[str, Any], pvcs: Dict[str, Any],
                     "name": container.get("name", "unknown"),
                     "ready": bool(container.get("ready", False)),
                     "waitingReason": waiting.get("reason", ""),
+                    "waitingMessage": _safe_kubernetes_status_message(waiting.get("message", "")),
                     "terminatedReason": terminated.get("reason", ""),
                     "exitCode": terminated.get("exitCode"),
                 })

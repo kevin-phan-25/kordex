@@ -35,7 +35,10 @@ class TestKordexQuickstart(unittest.TestCase):
                     "status": {
                         "phase": "Pending",
                         "initContainerStatuses": [{"name": "copy-tls", "ready": False,
-                                                    "state": {"waiting": {"reason": "ContainerCreating"}}}],
+                                                    "state": {"waiting": {
+                                                        "reason": "CreateContainerError",
+                                                        "message": "runtime denied Bearer abcdef password=hunter2 https://ci-user:ci-pass@registry.example " + "z" * 64,
+                                                    }} }],
                         "containerStatuses": [{"name": "postgres", "ready": False,
                                                "state": {"waiting": {"reason": "PodInitializing"}}}],
                     },
@@ -48,7 +51,11 @@ class TestKordexQuickstart(unittest.TestCase):
         )
         state = json.loads(rendered)
         self.assertEqual(state["pods"][0]["phase"], "Pending")
-        self.assertEqual(state["pods"][0]["containers"][0]["waitingReason"], "ContainerCreating")
+        self.assertEqual(state["pods"][0]["containers"][0]["waitingReason"], "CreateContainerError")
+        message = state["pods"][0]["containers"][0]["waitingMessage"]
+        self.assertIn("runtime denied", message)
+        for secret in ("abcdef", "hunter2", "ci-user", "ci-pass", "z" * 64):
+            self.assertNotIn(secret, message)
         self.assertEqual(state["persistentVolumeClaims"][0]["phase"], "Pending")
         self.assertEqual(state["warningEventReasons"], {"FailedScheduling": 1})
         self.assertNotIn("never-print", rendered)
