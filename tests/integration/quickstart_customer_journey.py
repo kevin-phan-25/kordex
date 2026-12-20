@@ -1,0 +1,523 @@
+#!/usr/bin/env python3
+"""Exact-source, non-publishing Quickstart journey on three disposable Kind clusters."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import pexpect
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any
+
+from playwright.sync_api import Browser, Page, sync_playwright
+
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from scripts import kordex_quickstart as quickstart  # noqa: E402
+
+SOURCE_SHA = os.environ["GITHUB_SHA"]
+OUT = Path(os.environ["RUNNER_TEMP"]) / "kordex-quickstart-e2e"
+STATE = OUT / "quickstart-state"
+PACKAGE = OUT / "source-free-cli-fixture"
+PASSWORD = secrets.token_urlsafe(32) + "Aa1!"
+HUB = "kordex-qs-hub"
+SPOKES = ("kordex-qs-spoke-a", "kordex-qs-spoke-b")
+NAMESPACE = "kordex-qs"
+IMAGE_REPOSITORIES = {
+    "control-plane": "localhost:5000/kordex-control-plane:ci",
+    "dashboard": "localhost:5000/kordex-dashboard:ci",
+    "agent": "localhost:5000/kordex-agent:ci",
+}
+QUICKSTART_LOCK = json.loads((ROOT / "scripts/quickstart-images.lock.json").read_text())
+IMAGE_BUILD_EVIDENCE = json.loads((Path(os.environ["RUNNER_TEMP"]) / "kordex-quickstart-image-lock.json").read_text())
+
+
+def run(args: list[str], *, timeout: int = 300, check: bool = True) -> subprocess.CompletedProcess[str]:
+    result = subprocess.run(args, text=True, capture_output=True, timeout=timeout, check=False)
+    if check and result.returncode:
+        raise RuntimeError(f"{Path(args[0]).name} failed ({result.returncode}): {result.stderr[-2000:]}")
+    return result
+
+
+def copy_cli_fixture() -> Path:
+    """Exercise the source-free CLI layout without claiming a signed release bundle."""
+    for relative in (
+        "scripts/kordex", "scripts/kordex-quickstart", "scripts/kordex_quickstart.py",
+        "scripts/quickstart-images.lock.json",
+    ):
+        source = ROOT / relative
+        destination = PACKAGE / relative.replace("scripts/", "tools/", 1) if relative.startswith("scripts/kordex") else PACKAGE / relative
+        destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        shutil.copyfile(source, destination)
+        destination.chmod(0o755)
+    for component in ("kordex-control-plane", "kordex-dashboard", "kordex-agent"):
+        shutil.copytree(ROOT / "deployments/helm" / component, PACKAGE / "deployments/helm" / component)
+    from scripts.community_rc_release import _copy_customer_diagnostic_tools
+    _copy_customer_diagnostic_tools(ROOT, PACKAGE / "tools")
+    return PACKAGE / "tools/kordex"
+
+
+class OIDCBrowser:
+    def __init__(self, state_dir: Path):
+        self.state_dir = state_dir
+        self.launcher = OUT / "launch-browser"
+        self.profile = OUT / "chromium-profile"
+        self.browser_home = OUT / "browser-home"
+        chrome = os.environ["PLAYWRIGHT_CHROMIUM"]
+        nss_db = self.browser_home / ".pki/nssdb"
+        self.launcher.write_text(
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            f"mkdir -p {json.dumps(str(nss_db))} {json.dumps(str(self.profile))}\n"
+            f"if [[ ! -f {json.dumps(str(nss_db / 'pkcs11.txt'))} ]]; then certutil -N -d sql:{nss_db} --empty-password; fi\n"
+            f"if ! certutil -L -d sql:{nss_db} -n 'KORDEX Quickstart ephemeral CA' >/dev/null 2>&1; then\n"
+            f"  certutil -A -d sql:{nss_db} -n 'KORDEX Quickstart ephemeral CA' -t 'C,,' -i {json.dumps(str(state_dir / 'pki/ca.crt'))}\n"
+            "fi\n"
+            f"exec {json.dumps(chrome)} --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage "
+            "--remote-allow-origins=* --remote-debugging-address=127.0.0.1 "
+            f"--remote-debugging-port=9222 --user-data-dir={json.dumps(str(self.profile))} \"$1\" >/dev/null 2>&1\n",
+            encoding="utf-8",
+        )
+        self.launcher.chmod(0o700)
+        self.env = os.environ.copy()
+        self.env.update({"HOME": str(self.browser_home), "BROWSER": str(self.launcher), "KORDEX_QA_BROWSER": "1"})
+        self.pw = sync_playwright().start()
+        self.browser: Browser | None = None
+        self.login_count = 0
+
+    def _connect(self) -> Browser:
+        if self.browser:
+            return self.browser
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            try:
+                self.browser = self.pw.chromium.connect_over_cdp("http://127.0.0.1:9222", timeout=3000)
+                return self.browser
+            except Exception:
+                time.sleep(0.25)
+        raise RuntimeError("The Quickstart-launched Chromium browser did not expose its local test-control port")
+
+    def _page(self, *, new: bool = False) -> Page:
+        browser = self._connect()
+        if not browser.contexts:
+            raise RuntimeError("The real browser has no persistent context")
+        context = browser.contexts[0]
+        if new:
+            return context.new_page()
+        pages = context.pages
+        if not pages:
+            return context.new_page()
+        return pages[-1]
+
+    def complete_pkce(self, timeout: int = 120) -> None:
+        page = self._page()
+        deadline = time.monotonic() + timeout
+        login_submitted = False
+        while time.monotonic() < deadline:
+            url = page.url
+            if url.startswith("http://127.0.0.1:8765/callback"):
+                return
+            if "chrome-error://" in url or "ERR_CERT" in (page.title() if page.url else ""):
+                raise RuntimeError("Chromium could not validate the Quickstart private CA")
+            try:
+                if "keycloak.localhost" in url and page.locator("#username").is_visible(timeout=500):
+                    if not login_submitted:
+                        page.locator("#username").fill("kordex-admin")
+                        page.locator("#password").fill(PASSWORD)
+                        page.locator("#kc-login").click()
+                        login_submitted = True
+                        self.login_count += 1
+                if page.locator("body").inner_text(timeout=300).find("Sign-in failed") >= 0:
+                    raise RuntimeError("The isolated OIDC test identity was rejected by Keycloak")
+            except Exception as exc:
+                if isinstance(exc, RuntimeError):
+                    raise
+            time.sleep(0.2)
+        raise RuntimeError(f"Real browser OIDC/PKCE flow did not reach the loopback callback (host={page.url.split('/')[2] if '://' in page.url else 'unknown'})")
+
+    def run_cli(self, command: list[str], *, setup_admin: bool = False, timeout: int = 1800) -> tuple[dict[str, Any], float]:
+        output_buffer = io.StringIO()
+        child = pexpect.spawn(str(command[0]), command[1:], cwd=str(PACKAGE), env=self.env,
+                              encoding="utf-8", timeout=1, echo=False)
+        child.logfile_read = output_buffer
+        started = time.monotonic()
+        admin_prompted = False
+        while child.isalive():
+            index = child.expect([
+                "Choose the initial KORDEX administrator password",
+                "Confirm the initial KORDEX administrator password",
+                "Waiting for browser sign-in on 127.0.0.1:8765",
+                pexpect.EOF,
+                pexpect.TIMEOUT,
+            ], timeout=1)
+            if index == 0:
+                if not setup_admin or admin_prompted:
+                    child.close(force=True)
+                    raise RuntimeError("Quickstart unexpectedly requested initial administrator setup")
+                child.sendline(PASSWORD)
+                admin_prompted = True
+            elif index == 1:
+                child.sendline(PASSWORD)
+            elif index == 2:
+                self.complete_pkce()
+            elif index == 3:
+                break
+            elif time.monotonic() - started > timeout:
+                child.close(force=True)
+                raise TimeoutError(f"Quickstart command timed out: {Path(command[0]).name} {command[1]}")
+        output = output_buffer.getvalue()
+        child.close()
+        if child.exitstatus != 0:
+            raise RuntimeError(f"Quickstart command failed ({child.exitstatus}): {output[-2000:]}")
+        try:
+            start = output.rfind("\n{")
+            payload = json.loads(output[start + 1:] if start >= 0 else output)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Quickstart command returned no machine-readable result: {output[-1000:]}") from exc
+        return payload, round(time.monotonic() - started, 2)
+
+    def dashboard_login(self, dashboard_url: str) -> dict[str, Any]:
+        started = time.monotonic()
+        page = self._page(new=True)
+        page.goto(dashboard_url, wait_until="domcontentloaded", timeout=30000)
+        if "/login" not in page.url:
+            page.goto(dashboard_url + "/login", wait_until="domcontentloaded", timeout=30000)
+        page.get_by_role("link", name="Continue with organization SSO").click()
+        deadline = time.monotonic() + 120
+        submitted = False
+        while time.monotonic() < deadline:
+            if page.url.startswith(dashboard_url + "/overview"):
+                break
+            if "keycloak.localhost" in page.url:
+                try:
+                    if not submitted and page.locator("#username").is_visible(timeout=500):
+                        page.locator("#username").fill("kordex-admin")
+                        page.locator("#password").fill(PASSWORD)
+                        page.locator("#kc-login").click()
+                        submitted = True
+                        self.login_count += 1
+                except Exception:
+                    pass
+            time.sleep(0.2)
+        if not page.url.startswith(dashboard_url + "/overview"):
+            raise RuntimeError("Real dashboard OIDC login did not return to the authenticated Overview")
+        response = page.request.get(dashboard_url + "/api/session", timeout=15000)
+        if response.status != 200:
+            raise RuntimeError(f"Dashboard browser session was not established (HTTP {response.status})")
+        return {"result": "PASS", "sessionStatus": response.status, "authenticatedRoute": "/overview",
+                "loginFormSubmitted": submitted, "elapsedSeconds": round(time.monotonic() - started, 2),
+                "sessionCookie": "HTTP-only session established; value not recorded"}
+
+    def capture_fleet_dashboard(self, dashboard_url: str, clusters: tuple[str, str]) -> dict[str, Any]:
+        page = self._page(new=True)
+        page.goto(dashboard_url + "/fleet?tab=clusters", wait_until="domcontentloaded", timeout=30000)
+        for name in clusters:
+            page.get_by_text(name, exact=True).wait_for(timeout=60000)
+        response = page.request.get(dashboard_url + "/api/session", timeout=15000)
+        if response.status != 200:
+            raise RuntimeError("Dashboard lost its authenticated session before fleet verification")
+        page.screenshot(path=str(OUT / "dashboard-authenticated.png"), full_page=True)
+        return {"result": "PASS", "clustersVisible": list(clusters), "sessionStatus": response.status,
+                "screenshot": "dashboard-authenticated.png"}
+
+    def close(self) -> None:
+        try:
+            if self.browser:
+                self.browser.close()
+        finally:
+            self.pw.stop()
+
+
+def context_uid(context: str) -> str:
+    return run(["kubectl", "--context", context, "get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"]).stdout.strip()
+
+
+def collect_runtime_images(context: str, cluster: str, namespace: str) -> list[dict[str, Any]]:
+    payload = json.loads(run(["kubectl", "--context", context, "-n", namespace, "get", "pods", "-o", "json"]).stdout)
+    records: list[dict[str, Any]] = []
+    node_names = set(run(["kind", "get", "nodes", "--name", cluster]).stdout.split())
+    for pod in payload.get("items", []):
+        status = pod.get("status", {})
+        pod_uid = pod.get("metadata", {}).get("uid", "")
+        for kind in ("initContainerStatuses", "containerStatuses", "ephemeralContainerStatuses"):
+            for item in status.get(kind, []):
+                cid = str(item.get("containerID", ""))
+                node = str(pod.get("spec", {}).get("nodeName", ""))
+                if not cid.startswith("containerd://") or node not in node_names:
+                    raise RuntimeError(f"Kubernetes runtime identity is incomplete for Pod {pod_uid}")
+                state = item.get("state", {})
+                if not state.get("running") and not (kind == "initContainerStatuses" and state.get("terminated", {}).get("exitCode") == 0):
+                    raise RuntimeError(f"KORDEX container is not running or a successful init container: {pod_uid}/{item.get('name')}")
+                runtime = json.loads(run(["docker", "exec", node, "crictl", "inspect", cid.split("//", 1)[1]]).stdout)
+                runtime_status = runtime.get("status", {})
+                labels = runtime_status.get("labels", {}) or {}
+                if str(runtime_status.get("id", "")).lower() != cid.split("//", 1)[1].lower():
+                    raise RuntimeError(f"CRI container ID differs from Kubernetes for {pod_uid}")
+                if (labels.get("io.kubernetes.pod.uid") != pod_uid
+                        or labels.get("io.kubernetes.container.name") != item.get("name")):
+                    raise RuntimeError(f"CRI labels do not bind the live container to Pod {pod_uid}")
+                image_ref = str(runtime_status.get("imageRef", ""))
+                image_id = str(item.get("imageID", ""))
+                if not quickstart._image_ids_refer_to_same_digest(image_ref, image_id):
+                    raise RuntimeError(f"Kubernetes and CRI image identity differs for {pod_uid}/{item.get('name')}")
+                image_spec = json.loads(run(["docker", "exec", node, "crictl", "inspecti", "--output", "json", image_ref]).stdout)
+                labels_config = image_spec.get("info", {}).get("imageSpec", {}).get("config", {}).get("Labels", {}) or {}
+                parsed_image = quickstart.parse_crictl_inspecti_output(json.dumps(image_spec))
+                records.append({"clusterUid": context_uid(context), "podUid": pod_uid,
+                                "node": node, "container": item.get("name"), "containerId": cid,
+                                "declaredImage": item.get("image", ""), "imageRef": image_ref,
+                                "imageDigest": re.findall(r"sha256:[0-9a-f]{64}", image_ref)[-1],
+                                "imageConfigDigest": parsed_image.get("imageConfigDigest", ""),
+                                "sourceRevision": labels_config.get("org.opencontainers.image.revision", "")})
+    if not records:
+        raise RuntimeError(f"No live KORDEX container runtime identities found in {namespace}")
+    return records
+
+
+def main() -> int:
+    OUT.mkdir(mode=0o700, parents=True, exist_ok=False)
+    STATE.mkdir(mode=0o700, parents=True)
+    tools = copy_cli_fixture()
+    contexts = {name: f"kind-{name}" for name in (HUB, *SPOKES)}
+    uids = {name: context_uid(contexts[name]) for name in contexts}
+    if len(set(uids.values())) != 3:
+        raise RuntimeError("Hub and managed Kind clusters do not have three distinct Kubernetes identities")
+
+    # Wrong target must fail before namespace, state, or credentials are written.
+    wrong = run([str(tools), "install", "--context", contexts[HUB], "--expected-kube-system-uid", uids[SPOKES[0]],
+                 "--namespace", "kordex-wrong-target", "--state-dir", str(OUT / "wrong-target-state")], check=False)
+    if wrong.returncode == 0 or "Target cluster UID mismatch" not in (wrong.stderr + wrong.stdout):
+        raise RuntimeError("Wrong-context installation was not rejected with the immutable cluster UID check")
+    if run(["kubectl", "--context", contexts[HUB], "get", "namespace", "kordex-wrong-target"], check=False).returncode == 0:
+        raise RuntimeError("Wrong-context rejection created resources in the target cluster")
+
+    browser = OIDCBrowser(STATE)
+    try:
+        install_cmd = [str(tools), "install", "--profile", "quickstart", "--context", contexts[HUB],
+                       "--expected-kube-system-uid", uids[HUB], "--namespace", NAMESPACE, "--state-dir", str(STATE),
+                       "--cp-image-repo", "localhost:5000/kordex-control-plane", "--cp-image-tag", "ci",
+                       "--dash-image-repo", "localhost:5000/kordex-dashboard", "--dash-image-tag", "ci"]
+        install, install_elapsed = browser.run_cli(install_cmd, setup_admin=True)
+        if install.get("maintenanceEnabled") is not False or install.get("manualCredentialsHandled") != 1:
+            raise RuntimeError("Quickstart did not finish guided admin setup in observe-only mode")
+        if install_elapsed >= 600 or install.get("elapsedSeconds", install_elapsed) >= 600:
+            raise RuntimeError(f"Quickstart Hub installation exceeded the 10-minute target: {install_elapsed}s")
+        if not all(install.get(field) for field in ("orgId", "siteId", "fleetId")):
+            raise RuntimeError("Quickstart did not create or verify its default organization, site, and fleet")
+        protected_files = [path for directory in (STATE / "secrets", STATE / "pki")
+                           for path in directory.iterdir() if path.is_file()]
+        if not protected_files or any(path.stat().st_mode & 0o077 for path in protected_files):
+            raise RuntimeError("Quickstart generated credential or signing material without owner-only file permissions")
+        database_roles = run([
+            "kubectl", "--context", contexts[HUB], "-n", NAMESPACE, "exec", "deploy/kordex-postgres", "--",
+            "psql", "-U", "postgres", "-d", "postgres", "-At", "-c",
+            "SELECT rolname FROM pg_roles WHERE rolname IN ('kordex_migrator','kordex_runtime','kordex_keycloak') ORDER BY rolname",
+        ]).stdout.splitlines()
+        if database_roles != ["kordex_keycloak", "kordex_migrator", "kordex_runtime"]:
+            raise RuntimeError("Quickstart did not initialize its isolated PostgreSQL roles automatically")
+        grants = run([
+            "kubectl", "--context", contexts[HUB], "-n", NAMESPACE, "exec", "deploy/kordex-postgres", "--",
+            "psql", "-U", "postgres", "-d", "kordex", "-At", "-c",
+            "SELECT has_database_privilege('kordex_runtime','kordex','CONNECT') AND has_schema_privilege('kordex_runtime','public','USAGE')",
+        ]).stdout.strip()
+        if grants != "t":
+            raise RuntimeError("Quickstart did not initialize the restricted runtime database grants automatically")
+        dashboard = browser.dashboard_login(install["dashboardUrl"])
+
+        spokes: list[dict[str, Any]] = []
+        connect_elapsed: dict[str, float] = {}
+        for index, spoke in enumerate(SPOKES, start=1):
+            result, elapsed = browser.run_cli([
+                str(tools), "connect", "--profile", "observer", "--context", contexts[spoke],
+                "--expected-spoke-kube-system-uid", uids[spoke], "--cluster-name", f"quickstart-spoke-{index}",
+                "--state-dir", str(STATE), "--agent-image-repo", "localhost:5000/kordex-agent", "--agent-image-tag", "ci",
+            ])
+            if result.get("connected") is not True or result.get("spokeClusterUid") != uids[spoke]:
+                raise RuntimeError(f"Spoke {index} did not enroll and report fresh authenticated inventory")
+            if result.get("manualTokenCopy") is not False or elapsed >= 300:
+                raise RuntimeError(f"Spoke {index} exceeded the enrollment target or required a copied token")
+            deployment = json.loads(run([
+                "kubectl", "--context", contexts[spoke], "-n", "kordex-system",
+                "get", "deployment", "kordex-agent", "-o", "json",
+            ]).stdout)
+            ready_replicas = deployment.get("status", {}).get("readyReplicas", 0)
+            desired_replicas = deployment.get("spec", {}).get("replicas", 0)
+            if desired_replicas != 1 or ready_replicas != 1:
+                raise RuntimeError(f"Spoke {index} Agent Deployment is not Ready 1/1")
+            result["agentReadiness"] = {"readyReplicas": ready_replicas, "desiredReplicas": desired_replicas}
+            spokes.append(result)
+            connect_elapsed[spoke] = elapsed
+
+        first_inventory_seconds = install_elapsed + sum(connect_elapsed.values())
+        if first_inventory_seconds >= 900:
+            raise RuntimeError(f"Two-cluster first useful inventory exceeded 15 minutes: {first_inventory_seconds}s")
+
+        status, status_elapsed = browser.run_cli([str(tools), "status", "--state-dir", str(STATE)])
+        cluster_rows = status.get("clusters", [])
+        if len(cluster_rows) != 2 or any(row.get("connected") is not True for row in cluster_rows):
+            raise RuntimeError("Quickstart status did not show both managed clusters connected and fresh")
+        status_by_name = {row.get("name"): row for row in cluster_rows}
+        if (set(status_by_name) != {"quickstart-spoke-1", "quickstart-spoke-2"}
+                or any(status_by_name[item["clusterName"]]["id"] != item["clusterId"] for item in spokes)
+                or len({item["spokeClusterUid"] for item in spokes}) != 2):
+            raise RuntimeError("Status did not preserve two independently identified managed clusters")
+        status_ids = {row.get("id") for row in cluster_rows}
+
+        doctor = run([str(tools), "doctor", "--offline", "--output", "json"], timeout=120)
+        doctor_json = json.loads(doctor.stdout)
+        if doctor_json.get("readOnly") is not True:
+            raise RuntimeError("Doctor was not read-only")
+
+        # A repeated install is idempotent; verify the same organization and two registrations remain.
+        repeated, repeated_elapsed = browser.run_cli(install_cmd)
+        if repeated.get("orgId") != install.get("orgId"):
+            raise RuntimeError("Repeated install changed the bootstrapped organization")
+        repeated_status, _ = browser.run_cli([str(tools), "status", "--state-dir", str(STATE)])
+        if {row.get("id") for row in repeated_status.get("clusters", [])} != status_ids:
+            raise RuntimeError("Repeated install changed or duplicated managed-cluster registrations")
+
+        run(["kubectl", "--context", contexts[HUB], "-n", NAMESPACE, "rollout", "restart", "deployment/kordex-api"])
+        run(["kubectl", "--context", contexts[HUB], "-n", NAMESPACE, "rollout", "status", "deployment/kordex-api", "--timeout=180s"], timeout=240)
+        run(["kubectl", "--context", contexts[SPOKES[0]], "-n", "kordex-system", "rollout", "restart", "deployment/kordex-agent"])
+        run(["kubectl", "--context", contexts[SPOKES[0]], "-n", "kordex-system", "rollout", "status", "deployment/kordex-agent", "--timeout=180s"], timeout=240)
+        reconnected, reconnect_elapsed = browser.run_cli([str(tools), "status", "--state-dir", str(STATE)])
+        if len(reconnected.get("clusters", [])) != 2 or not all(row.get("connected") for row in reconnected["clusters"]):
+            raise RuntimeError("Agent did not reconnect with fresh inventory after Hub and Agent restarts")
+        for spoke in SPOKES:
+            deployment = json.loads(run([
+                "kubectl", "--context", contexts[spoke], "-n", "kordex-system",
+                "get", "deployment", "kordex-agent", "-o", "json",
+            ]).stdout)
+            if deployment.get("status", {}).get("readyReplicas") != 1:
+                raise RuntimeError(f"Agent in {spoke} did not return to Ready 1/1 after restart")
+        dashboard_fleet = browser.capture_fleet_dashboard(
+            install["dashboardUrl"], ("quickstart-spoke-1", "quickstart-spoke-2"),
+        )
+
+        runtime = {
+            HUB: collect_runtime_images(contexts[HUB], HUB, NAMESPACE),
+            SPOKES[0]: collect_runtime_images(contexts[SPOKES[0]], SPOKES[0], "kordex-system"),
+            SPOKES[1]: collect_runtime_images(contexts[SPOKES[1]], SPOKES[1], "kordex-system"),
+        }
+        all_runtime = [record for cluster_records in runtime.values() for record in cluster_records]
+        support_image_digests = {row["reference"].rsplit("@", 1)[1]
+                                 for row in QUICKSTART_LOCK["images"].values()}
+        source_image_configs: dict[str, str] = {}
+        for record in all_runtime:
+            declared = record["declaredImage"]
+            if declared in IMAGE_REPOSITORIES.values():
+                if record["sourceRevision"] != SOURCE_SHA:
+                    raise RuntimeError(f"Running image {declared} is not labelled with the exact source SHA")
+                if declared in source_image_configs and source_image_configs[declared] != record["imageConfigDigest"]:
+                    raise RuntimeError(f"Runtime image configuration changed for {declared}")
+                source_image_configs[declared] = record["imageConfigDigest"]
+            elif declared in {row["reference"] for row in QUICKSTART_LOCK["images"].values()}:
+                if declared.rsplit("@", 1)[1] not in support_image_digests:
+                    raise RuntimeError(f"Quickstart dependency image is not pinned: {declared}")
+                if not quickstart._image_ids_refer_to_same_digest(declared, record["imageRef"]):
+                    raise RuntimeError(f"Running supporting image does not match its locked digest: {declared}")
+            else:
+                raise RuntimeError(f"Unexpected image in the Quickstart workload: {declared}")
+        if set(source_image_configs) != set(IMAGE_REPOSITORIES.values()):
+            raise RuntimeError("Runtime evidence does not cover all exact-source control-plane, dashboard, and Agent images")
+        supporting_in_runtime = {record["declaredImage"] for record in all_runtime
+                                 if record["declaredImage"] not in IMAGE_REPOSITORIES.values()}
+        locked_supporting = {row["reference"] for row in QUICKSTART_LOCK["images"].values()}
+        if supporting_in_runtime != locked_supporting:
+            raise RuntimeError("Runtime image verification did not cover exactly the three digest-pinned Quickstart dependencies")
+        expected_build_revisions = {record["sourceRevision"] for record in all_runtime
+                                    if record["declaredImage"] in IMAGE_REPOSITORIES.values()}
+        if expected_build_revisions != {SOURCE_SHA}:
+            raise RuntimeError(f"Running KORDEX image labels do not all match exact source {SOURCE_SHA}")
+        for component, image in IMAGE_REPOSITORIES.items():
+            inspect = json.loads(run(["docker", "image", "inspect", image]).stdout)[0]
+            labels = inspect.get("Config", {}).get("Labels", {}) or {}
+            if labels.get("org.opencontainers.image.revision") != SOURCE_SHA:
+                raise RuntimeError(f"Built {component} image is not labelled with the tested source SHA")
+            if source_image_configs.get(image) != inspect.get("Id"):
+                raise RuntimeError(f"Running {component} container config digest differs from the exact-source build")
+            build_record = IMAGE_BUILD_EVIDENCE.get(component, {})
+            if (build_record.get("repository") != image
+                    or build_record.get("configDigest") != inspect.get("Id")
+                    or build_record.get("sourceCommit") != SOURCE_SHA
+                    or not any(record["imageRef"].endswith("@" + build_record.get("manifestDigest", ""))
+                               for record in all_runtime if record["declaredImage"] == image)):
+                raise RuntimeError(f"Runtime {component} image does not match its exact-source local-registry manifest")
+
+        uninstall, uninstall_elapsed = browser.run_cli([
+            str(tools), "uninstall", "--context", contexts[HUB], "--expected-kube-system-uid", uids[HUB],
+            "--namespace", NAMESPACE, "--state-dir", str(STATE),
+        ])
+        if uninstall.get("uninstalled") is not True or uninstall.get("preservesCRDs") is not True:
+            raise RuntimeError("Quickstart uninstall did not report the safe removal contract")
+        releases = run(["helm", "list", "--kube-context", contexts[HUB], "-n", NAMESPACE, "-o", "json"]).stdout
+        if json.loads(releases):
+            raise RuntimeError("Quickstart uninstall left Helm releases installed")
+        preserved_pvc = run(["kubectl", "--context", contexts[HUB], "-n", NAMESPACE,
+                             "get", "pvc", "kordex-postgres-data", "-o", "json"])
+        preserved_state = STATE / "quickstart-state.json"
+        preserved_secrets = [STATE / "secrets/kordex-admin-password", STATE / "pki/ca.key"]
+        if not preserved_state.is_file() or any(not path.is_file() or path.stat().st_mode & 0o077 for path in preserved_secrets):
+            raise RuntimeError("Safe uninstall did not preserve the protected local state and credentials")
+        if not preserved_pvc.stdout.strip():
+            raise RuntimeError("Safe uninstall did not preserve the PostgreSQL PVC")
+
+        report = {
+            "schemaVersion": 1,
+            "scope": "non-publishing exact-source Community Preview Quickstart qualification; not a signed release qualification",
+            "sourceCommit": SOURCE_SHA,
+            "clusterUids": uids,
+            "wrongContextRejected": True,
+            "install": {"result": "PASS", "elapsedSeconds": install_elapsed,
+                        "elapsedReportedByInstaller": install.get("elapsedSeconds"),
+                        "cacheState": "fresh Kind cluster with cold exact-source KORDEX image cache; digest-pinned supporting images preloaded"},
+            "postgresInitialization": {"result": "PASS", "isolatedRoles": database_roles,
+                                        "restrictedRuntimeConnectAndSchemaUsage": True,
+                                        "manualDatabaseGrant": False},
+            "generatedCredentialPermissions": {"result": "PASS", "checkedFiles": len(protected_files), "mode": "owner-only"},
+            "dashboardOidc": dashboard,
+            "dashboardFleet": dashboard_fleet,
+            "managedClusters": spokes,
+            "connectElapsedSeconds": connect_elapsed,
+            "status": {"result": "PASS", "elapsedSeconds": status_elapsed, "clusters": cluster_rows},
+            "doctor": {"result": "PASS", "verdict": doctor_json.get("verdict"), "counts": doctor_json.get("counts")},
+            "repeatInstall": {"result": "PASS", "elapsedSeconds": repeated_elapsed, "cacheState": "repeat install with existing cluster, images, and state"},
+            "restartReconnect": {"result": "PASS", "elapsedSeconds": reconnect_elapsed,
+                                 "hubApiRestarted": True, "agentRestarted": True},
+            "runtimeContainerIdentities": runtime,
+            "supportingImageLocks": QUICKSTART_LOCK["images"],
+            "sourceImageBuilds": IMAGE_BUILD_EVIDENCE,
+            "oidcPkceBrowserFlows": browser.login_count,
+            "uninstall": {"result": "PASS", "elapsedSeconds": uninstall_elapsed, **uninstall},
+            "limitations": ["Signed release inventory, release signatures, SBOM attestations, and public artifact publication are outside this non-publishing source journey."],
+        }
+        report_path = OUT / "customer-journey.json"
+        report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        evidence_files = [report_path, OUT / "dashboard-authenticated.png"]
+        checksum_rows = "".join(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
+                                 for path in evidence_files)
+        (OUT / "SHA256SUMS").write_text(checksum_rows, encoding="ascii")
+        print(json.dumps({"result": "PASS", "sourceCommit": SOURCE_SHA, "evidence": str(report_path),
+                          "installSeconds": install_elapsed, "connectSeconds": connect_elapsed,
+                          "firstInventorySeconds": first_inventory_seconds,
+                          "dashboardOidc": dashboard["result"], "runtimeClusters": len(runtime),
+                          "uninstall": "PASS"}, sort_keys=True))
+        return 0
+    finally:
+        browser.close()
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as exc:
+        print(f"Quickstart customer journey failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        raise SystemExit(1)

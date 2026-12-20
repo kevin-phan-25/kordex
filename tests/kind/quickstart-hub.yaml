@@ -1,0 +1,17 @@
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+containerdConfigPatches:
+  - |-
+    [plugins."io.containerd.grpc.v1.cri".registry.mirrors."localhost:5000"]
+      endpoint = ["http://kind-registry:5000"]
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - containerPort: 31443
+        hostPort: 31443
+        listenAddress: 127.0.0.1
+        protocol: TCP
+      - containerPort: 31444
+        hostPort: 31444
+        listenAddress: 127.0.0.1
+        protocol: TCP
