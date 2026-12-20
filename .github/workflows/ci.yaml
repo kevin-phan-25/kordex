@@ -342,6 +342,8 @@ jobs:
           format: cyclonedx
           output: kordex-${{ matrix.component }}.cdx.json
           exit-code: '0'
+      - name: Install pinned SBOM schema validator dependencies
+        run: python3 -m pip install --disable-pip-version-check jsonschema==4.23.0 referencing==0.35.1
       - name: Validate SBOM structure and package inventory
         run: python3 scripts/validate_image_sbom.py kordex-${{ matrix.component }}.cdx.json
       - name: Bind SBOM to source revision and built image
@@ -1037,6 +1039,8 @@ jobs:
           format: cyclonedx
           output: kordex-${{ matrix.component }}-${{ inputs.release_tag }}.cdx.json
           exit-code: '0'
+      - name: Install pinned SBOM schema validator dependencies
+        run: python3 -m pip install --disable-pip-version-check jsonschema==4.23.0 referencing==0.35.1
       - name: Validate release SBOM
         run: python3 scripts/validate_image_sbom.py kordex-${{ matrix.component }}-${{ inputs.release_tag }}.cdx.json
       - name: Attest release image provenance

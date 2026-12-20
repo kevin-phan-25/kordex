@@ -922,6 +922,13 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("gh attestation verify", workflow_text)
         self.assertIn("--certificate-identity \"$identity\"", workflow_text)
         self.assertIn("community-release-publication", workflow_text)
+        for job_name in ("validate-community-images", "publish-validated-images"):
+            with self.subTest(job=job_name):
+                self.assertTrue(any(
+                    step.get("name") == "Install pinned SBOM schema validator dependencies"
+                    and "jsonschema==4.23.0 referencing==0.35.1" in step.get("run", "")
+                    for step in jobs[job_name]["steps"]
+                ))
 
         build_at = workflow_text.index("name: Build AMD64 candidate into local OCI archive; do not upload")
         layout_at = workflow_text.index("name: Extract OCI layout for local scanning")

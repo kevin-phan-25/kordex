@@ -82,6 +82,21 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         self.assertIn("docker save", evaluation)
         self.assertIn("docker load", evaluation)
 
+    def test_all_ci_jobs_install_pinned_sbom_validator_dependencies(self) -> None:
+        for job, next_job, validator in (
+            ("container", "multiarch-runtime-evaluation", "Validate SBOM structure and package inventory"),
+            ("multiarch-runtime-evaluation", "release-images", "Validate SBOM and bind it to the source and platform image"),
+            ("release-images", "assemble-m3-release-evidence", "Validate release SBOM"),
+        ):
+            section = self.workflow.split(f"  {job}:\n", maxsplit=1)[1].split(f"\n  {next_job}:\n", maxsplit=1)[0]
+            with self.subTest(job=job):
+                self.assertIn("Install pinned SBOM schema validator dependencies", section)
+                self.assertIn(
+                    "python3 -m pip install --disable-pip-version-check jsonschema==4.23.0 referencing==0.35.1",
+                    section,
+                )
+                self.assertLess(section.index("Install pinned SBOM schema validator dependencies"), section.index(validator))
+
     def test_release_waits_for_all_current_ci_jobs(self) -> None:
         required = (
             "terraform-self-managed-lab",
