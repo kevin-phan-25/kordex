@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import Browser, Page, sync_playwright
 
@@ -186,22 +187,57 @@ class OIDCBrowser:
         page.get_by_role("link", name="Continue with organization SSO").click()
         deadline = time.monotonic() + 120
         submitted = False
+        provider_form_seen = False
+        interaction_error = ""
         while time.monotonic() < deadline:
             if page.url.startswith(dashboard_url + "/overview"):
                 break
             if "keycloak.localhost" in page.url:
                 try:
                     if not submitted and page.locator("#username").is_visible(timeout=500):
+                        provider_form_seen = True
                         page.locator("#username").fill("kordex-admin")
                         page.locator("#password").fill(PASSWORD)
                         page.locator("#kc-login").click()
                         submitted = True
                         self.login_count += 1
-                except Exception:
-                    pass
+                except Exception as exc:
+                    interaction_error = type(exc).__name__
             time.sleep(0.2)
         if not page.url.startswith(dashboard_url + "/overview"):
-            raise RuntimeError("Real dashboard OIDC login did not return to the authenticated Overview")
+            current = urlsplit(page.url)
+            query_error = parse_qs(current.query).get("error", [""])[0]
+            safe_errors = {
+                "access_denied", "organization_access_denied", "api_auth_rejected", "api_unavailable",
+                "identity_mismatch", "oidc_response_rejected", "transaction_cookie_missing",
+                "token_response_invalid", "provider_returned_error", "session_creation_failed",
+                "session_expired", "configuration", "oidc_unavailable", "session_revocation_failed",
+                "provider_logout_unavailable", "invalid_return_path",
+            }
+            safe_host = current.hostname or "unknown"
+            if ":" in safe_host:
+                safe_host = f"[{safe_host}]"
+            safe_port = f":{current.port}" if current.port is not None else ""
+            diagnostic = {
+                "schemaVersion": 1,
+                "result": "FAIL",
+                "stage": "dashboard-oidc-login",
+                "sourceCommit": SOURCE_SHA,
+                "route": f"{current.scheme}://{safe_host}{safe_port}{current.path}",
+                "dashboardErrorCategory": query_error if query_error in safe_errors else ("other" if query_error else "none"),
+                "keycloakUsernameFormSeen": provider_form_seen,
+                "credentialsSubmitted": submitted,
+                "browserInteractionErrorType": interaction_error or "none",
+            }
+            (OUT / "dashboard-login-failure.json").write_text(
+                json.dumps(diagnostic, indent=2, sort_keys=True) + "\n", encoding="utf-8",
+            )
+            raise RuntimeError(
+                "Real dashboard OIDC login did not return to the authenticated Overview "
+                f"(route={diagnostic['route']}, category={diagnostic['dashboardErrorCategory']}, "
+                f"providerFormSeen={provider_form_seen}, credentialsSubmitted={submitted}, "
+                f"interactionError={diagnostic['browserInteractionErrorType']})"
+            )
         response = page.request.get(dashboard_url + "/api/session", timeout=15000)
         if response.status != 200:
             raise RuntimeError(f"Dashboard browser session was not established (HTTP {response.status})")

@@ -1017,6 +1017,7 @@ jobs:
           name: kordex-quickstart-journey-${{ github.sha }}
           path: |
             ${{ runner.temp }}/kordex-quickstart-e2e/customer-journey.json
+            ${{ runner.temp }}/kordex-quickstart-e2e/dashboard-login-failure.json
             ${{ runner.temp }}/kordex-quickstart-e2e/dashboard-authenticated.png
             ${{ runner.temp }}/kordex-quickstart-e2e/SHA256SUMS
           if-no-files-found: ignore
