@@ -2,8 +2,9 @@
 
 The pinned Alpine v3.25 AArch64 repository has not published the fix for
 CVE-2026-124747. The PR candidate adds a native ARM64 source-build path for
-BusyBox 1.38.0-r13 from Alpine's pinned `3.25-stable` aports commit, using
-Alpine's digest-pinned v3.25 AArch64 `build-base` image. The package recipe's
+BusyBox 1.38.0-r13 from the exact commit in Alpine's public GitHub aports
+mirror, using Alpine's digest-pinned v3.25 AArch64 `build-base` image. The
+mirror commit is verified to match the Alpine 3.25 stable source revision. The package recipe's
 source archive and patch checksums are enforced by `abuild`; the exact
 `APKBUILD` and fix patch hashes are also recorded in `source.lock`. This path
 is not accepted until hosted package construction, image scans, SBOM checks,

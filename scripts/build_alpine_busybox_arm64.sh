@@ -19,6 +19,7 @@ chmod 0777 "$OUTPUT"
 
 docker run --rm --interactive --pull=always --platform linux/arm64 \
   --volume "$OUTPUT:/out" \
+  --env APORTS_REPOSITORY="$APORTS_REPOSITORY" \
   --env APORTS_COMMIT="$APORTS_COMMIT" \
   --env APKBUILD_SHA256="$APKBUILD_SHA256" \
   --env BUSYBOX_VERSION="$BUSYBOX_VERSION" \
@@ -28,7 +29,7 @@ docker run --rm --interactive --pull=always --platform linux/arm64 \
 set -eu
 test "$(uname -m)" = aarch64
 repo="$HOME/aports"
-git clone --filter=blob:none --no-checkout https://gitlab.alpinelinux.org/alpine/aports.git "$repo"
+git clone --filter=blob:none --no-checkout "$APORTS_REPOSITORY" "$repo"
 git -C "$repo" fetch --depth=1 origin "$APORTS_COMMIT"
 git -C "$repo" checkout --detach "$APORTS_COMMIT"
 test "$(git -C "$repo" rev-parse HEAD)" = "$APORTS_COMMIT"

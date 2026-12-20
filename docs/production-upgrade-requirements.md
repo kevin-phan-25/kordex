@@ -13,7 +13,14 @@ temporary key; runtime image builds check the package hashes and source
 metadata, then let APK verify signatures before installation. Release source
 construction runs in a separate contents-read-only job; the publishing job
 downloads those same-run artifacts. Existing Trivy severity, SBOM, and runtime
-checks are unchanged. `python3 -m unittest scripts.test_release_image_workflow
+checks are unchanged. GitHub-hosted ARM runners received HTTP 418 when cloning
+Alpine's GitLab host, so the source-fetch step now uses Alpine's public GitHub
+aports mirror at the same pinned commit. The exact commit is present on the
+mirror's 3.25-stable branch; its APKBUILD and patch hashes were checked against
+the pinned values. The first hosted run also found and fixed missing interactive
+stdin on the Docker source-build wrapper. The current source-mirror revision has
+not yet completed hosted package construction or image qualification.
+`python3 -m unittest scripts.test_release_image_workflow
 scripts.test_container_base_lock scripts.test_offline_bundle_snapshot
 scripts.test_offline_package_artifacts` passed 65 tests;
 `bash scripts/test-stage-offline-assets.sh` and
