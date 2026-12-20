@@ -108,13 +108,12 @@ class OIDCBrowser:
         self.env = os.environ.copy()
         self.env.update({"HOME": str(self.browser_home), "BROWSER": str(self.launcher), "KORDEX_QA_BROWSER": "1"})
         self.pw = sync_playwright().start()
-        self.api_pw = None
         self.node_ca_bundle: Path | None = None
         self.browser: Browser | None = None
         self.login_count = 0
 
-    def _start_api_client_with_ca(self, ca_cert: Path) -> None:
-        """Start Playwright's Node driver with the generated Quickstart CA trusted."""
+    def _prepare_node_ca_bundle(self, ca_cert: Path) -> None:
+        """Prepare a protected bundle for the isolated async Playwright worker."""
         if os.environ.get("NODE_TLS_REJECT_UNAUTHORIZED") == "0":
             raise RuntimeError("Playwright API TLS verification is disabled by the environment")
         if ca_cert.is_symlink() or not ca_cert.is_file() or ca_cert.stat().st_size > 65536:
@@ -127,10 +126,9 @@ class OIDCBrowser:
         except (OSError, ssl.SSLError):
             raise RuntimeError("Generated Quickstart CA could not be loaded for TLS verification") from None
 
-        # Node reads NODE_EXTRA_CA_CERTS only when its process starts. The first
-        # Playwright driver must start earlier to control the installer-launched
-        # browser, before Quickstart has generated this CA. A second driver keeps
-        # browser control intact and supplies the same CA to APIRequestContext.
+        # Node reads NODE_EXTRA_CA_CERTS only when its process starts. The sync
+        # browser controller started before Quickstart generated this CA, so API
+        # requests run in a separate async worker with this startup environment.
         bundle_parts: list[bytes] = []
         existing_bundle = os.environ.get("NODE_EXTRA_CA_CERTS")
         if existing_bundle:
@@ -145,15 +143,6 @@ class OIDCBrowser:
             os.fchmod(fd, 0o600)
             with os.fdopen(fd, "wb") as bundle_file:
                 bundle_file.write(b"\n".join(bundle_parts))
-            old_value = os.environ.get("NODE_EXTRA_CA_CERTS")
-            os.environ["NODE_EXTRA_CA_CERTS"] = str(self.node_ca_bundle)
-            try:
-                self.api_pw = sync_playwright().start()
-            finally:
-                if old_value is None:
-                    os.environ.pop("NODE_EXTRA_CA_CERTS", None)
-                else:
-                    os.environ["NODE_EXTRA_CA_CERTS"] = old_value
         except Exception:
             self.node_ca_bundle.unlink(missing_ok=True)
             self.node_ca_bundle = None
@@ -197,53 +186,48 @@ class OIDCBrowser:
         return server, thread, fixture_dir, url
 
     def verify_api_client_ca_trust(self, dashboard_url: str) -> dict[str, Any]:
-        if self.api_pw is None:
-            raise RuntimeError("Playwright API client was not initialized with the Quickstart CA")
-        client = self.api_pw.request.new_context()
+        if self.node_ca_bundle is None:
+            raise RuntimeError("Playwright API CA bundle was not prepared")
+        server, thread, fixture_dir, unrelated_url = self._unrelated_ca_server()
         try:
-            try:
-                trusted_response = client.get(dashboard_url + "/api/session", timeout=15000)
-            except Exception:
-                raise RuntimeError("Playwright API client did not trust the generated Quickstart CA") from None
-            if trusted_response.status != 401:
-                raise RuntimeError("Unauthenticated Quickstart session probe returned an unexpected status")
-
-            server, thread, fixture_dir, unrelated_url = self._unrelated_ca_server()
-            try:
-                try:
-                    client.get(unrelated_url, timeout=10000)
-                except Exception as exc:
-                    error = str(exc).lower()
-                    certificate_failure = any(marker in error for marker in (
-                        "unable to verify the first certificate", "self-signed certificate",
-                        "unable to get local issuer certificate", "unable_to_verify_leaf_signature",
-                        "self_signed_cert_in_chain", "unable_to_get_issuer_cert_locally",
-                    ))
-                    if not certificate_failure:
-                        raise RuntimeError("Unrelated-CA probe failed for a reason other than certificate rejection") from None
-                else:
-                    raise RuntimeError("Playwright API client accepted a certificate signed by an unrelated CA")
-            finally:
-                server.shutdown()
-                server.server_close()
-                thread.join(timeout=5)
-                shutil.rmtree(fixture_dir, ignore_errors=True)
+            return self._run_api_client({
+                "action": "verify-ca",
+                "trustedUrl": dashboard_url + "/api/session",
+                "unrelatedCaUrl": unrelated_url,
+            })
         finally:
-            client.dispose()
-        return {"quickstartCaAccepted": True, "unrelatedCaRejected": True,
-                "tlsVerificationBypass": False, "unauthenticatedSessionStatus": trusted_response.status}
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+            shutil.rmtree(fixture_dir, ignore_errors=True)
 
-    def api_get_with_browser_state(self, page: Page, url: str) -> Any:
-        if self.api_pw is None:
-            raise RuntimeError("Playwright API client was not initialized with the Quickstart CA")
-        api_context = self.api_pw.request.new_context(storage_state=page.context.storage_state())
+    def _run_api_client(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.node_ca_bundle is None or not self.node_ca_bundle.is_file():
+            raise RuntimeError("Playwright API CA bundle is unavailable")
+        env = os.environ.copy()
+        env["NODE_EXTRA_CA_CERTS"] = str(self.node_ca_bundle)
+        if env.get("NODE_TLS_REJECT_UNAUTHORIZED") == "0":
+            raise RuntimeError("Playwright API TLS verification is disabled by the environment")
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tests/integration/quickstart_api_request_client.py")],
+            input=json.dumps(payload), text=True, capture_output=True, env=env, timeout=45, check=False,
+        )
         try:
-            try:
-                return api_context.get(url, timeout=15000)
-            except Exception:
-                raise RuntimeError("Playwright API request failed with the trusted Quickstart CA") from None
-        finally:
-            api_context.dispose()
+            response = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            raise RuntimeError("Isolated asynchronous Playwright API client returned no structured result") from None
+        if result.returncode != 0 or response.get("result") != "PASS":
+            reason = response.get("error", "api_client_failed")
+            raise RuntimeError(f"Isolated asynchronous Playwright API client failed ({reason})")
+        return response
+
+    def api_get_with_browser_state(self, page: Page, url: str) -> int:
+        cookies = [cookie for cookie in page.context.cookies(url) if cookie.get("name") == "__Host-kordex_session"]
+        response = self._run_api_client({
+            "action": "get", "url": url,
+            "storageState": {"cookies": cookies, "origins": []},
+        })
+        return int(response["status"])
 
     def _connect(self) -> Browser:
         if self.browser:
@@ -338,7 +322,7 @@ class OIDCBrowser:
 
     def dashboard_login(self, dashboard_url: str, oidc_issuer: str, ca_cert: Path) -> dict[str, Any]:
         started = time.monotonic()
-        self._start_api_client_with_ca(ca_cert)
+        self._prepare_node_ca_bundle(ca_cert)
         api_ca_trust = self.verify_api_client_ca_trust(dashboard_url)
         page = self._page(new=True)
         page.goto(dashboard_url, wait_until="domcontentloaded", timeout=30000)
@@ -445,10 +429,10 @@ class OIDCBrowser:
                 f"interactionError={diagnostic['browserInteractionErrorType']}, "
                 f"networkErrors={','.join(item['chromiumErrorCode'] for item in network_failures) or 'none'})"
             )
-        response = self.api_get_with_browser_state(page, dashboard_url + "/api/session")
-        if response.status != 200:
-            raise RuntimeError(f"Dashboard browser session was not established (HTTP {response.status})")
-        return {"result": "PASS", "sessionStatus": response.status, "authenticatedRoute": "/overview",
+        session_status = self.api_get_with_browser_state(page, dashboard_url + "/api/session")
+        if session_status != 200:
+            raise RuntimeError(f"Dashboard browser session was not established (HTTP {session_status})")
+        return {"result": "PASS", "sessionStatus": session_status, "authenticatedRoute": "/overview",
                 "loginFormSubmitted": submitted, "apiClientCaTrust": api_ca_trust,
                 "elapsedSeconds": round(time.monotonic() - started, 2),
                 "sessionCookie": "HTTP-only session established; value not recorded"}
@@ -458,11 +442,11 @@ class OIDCBrowser:
         page.goto(dashboard_url + "/fleet?tab=clusters", wait_until="domcontentloaded", timeout=30000)
         for name in clusters:
             page.get_by_text(name, exact=True).wait_for(timeout=60000)
-        response = self.api_get_with_browser_state(page, dashboard_url + "/api/session")
-        if response.status != 200:
+        session_status = self.api_get_with_browser_state(page, dashboard_url + "/api/session")
+        if session_status != 200:
             raise RuntimeError("Dashboard lost its authenticated session before fleet verification")
         page.screenshot(path=str(OUT / "dashboard-authenticated.png"), full_page=True)
-        return {"result": "PASS", "clustersVisible": list(clusters), "sessionStatus": response.status,
+        return {"result": "PASS", "clustersVisible": list(clusters), "sessionStatus": session_status,
                 "screenshot": "dashboard-authenticated.png"}
 
     def dashboard_logout(self, dashboard_url: str) -> dict[str, Any]:
@@ -470,10 +454,10 @@ class OIDCBrowser:
         page.goto(dashboard_url + "/overview", wait_until="domcontentloaded", timeout=30000)
         page.get_by_role("button", name="Sign out").click()
         page.wait_for_url(re.compile(r".*/login(?:\?.*)?$"), timeout=90000)
-        response = self.api_get_with_browser_state(page, dashboard_url + "/api/session")
-        if response.status != 401:
-            raise RuntimeError(f"Dashboard logout left the local session active (HTTP {response.status})")
-        return {"result": "PASS", "loginRouteRestored": True, "sessionStatusAfterLogout": response.status,
+        session_status = self.api_get_with_browser_state(page, dashboard_url + "/api/session")
+        if session_status != 401:
+            raise RuntimeError(f"Dashboard logout left the local session active (HTTP {session_status})")
+        return {"result": "PASS", "loginRouteRestored": True, "sessionStatusAfterLogout": session_status,
                 "sessionCookie": "cleared; value not recorded"}
 
     def close(self) -> None:
@@ -482,10 +466,8 @@ class OIDCBrowser:
                 self.browser.close()
         finally:
             try:
-                if self.api_pw is not None:
-                    self.api_pw.stop()
-            finally:
                 self.pw.stop()
+            finally:
                 if self.node_ca_bundle is not None:
                     self.node_ca_bundle.unlink(missing_ok=True)
 

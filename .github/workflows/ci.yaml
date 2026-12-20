@@ -932,6 +932,8 @@ jobs:
           PY
       - name: Verify browser survives Quickstart CLI pseudo-terminal cleanup
         run: python3 -m unittest tests.integration.test_quickstart_browser_launcher -v
+      - name: Verify isolated async Playwright API TLS trust and rejection
+        run: python3 -m unittest tests.integration.test_quickstart_api_request_client -v
       - name: Set isolated Kubernetes client config
         run: echo "KUBECONFIG=$RUNNER_TEMP/kordex-quickstart.kubeconfig" >> "$GITHUB_ENV"
       - name: Create three isolated Kubernetes clusters
