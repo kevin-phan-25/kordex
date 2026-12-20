@@ -62,7 +62,9 @@ def browser_launcher_script(chrome: str, nss_db: Path, profile: Path, ca_file: P
     The CLI invokes ``BROWSER`` from a pexpect-owned PTY. Keeping Chromium in
     that process group makes it receive SIGHUP when pexpect closes the CLI PTY.
     ``setsid --fork --wait`` gives Chromium a separate session and waits in the
-    short-lived launcher, preserving webbrowser's successful-open result.
+    short-lived launcher. Later OIDC invocations create a tab through the
+    existing loopback-only DevTools endpoint instead of starting a second
+    Chromium process with a profile and debugging port already in use.
     """
     q = shlex.quote
     chrome_command = " ".join(q(value) for value in (
@@ -83,6 +85,21 @@ def browser_launcher_script(chrome: str, nss_db: Path, profile: Path, ca_file: P
         f"if [[ ! -f {q(str(nss_db / 'pkcs11.txt'))} ]]; then certutil -N -d {q('sql:' + str(nss_db))} --empty-password; fi\n"
         f"if ! certutil -L -d {q('sql:' + str(nss_db))} -n 'KORDEX Quickstart ephemeral CA' >/dev/null 2>&1; then\n"
         f"  certutil -A -d {q('sql:' + str(nss_db))} -n 'KORDEX Quickstart ephemeral CA' -t 'C,,' -i {q(str(ca_file))}\n"
+        "fi\n"
+        "if python3 - \"$1\" >/dev/null 2>&1 <<'PY'\n"
+        "import json, sys, urllib.parse, urllib.request\n"
+        "target = sys.argv[1]\n"
+        "base = 'http://127.0.0.1:9222'\n"
+        "with urllib.request.urlopen(base + '/json/version', timeout=0.5):\n"
+        "    pass\n"
+        "request = urllib.request.Request(base + '/json/new?' + urllib.parse.quote(target, safe=''), method='PUT')\n"
+        "with urllib.request.urlopen(request, timeout=3) as response:\n"
+        "    page = json.load(response)\n"
+        "if page.get('type') != 'page' or page.get('url') != target:\n"
+        "    raise SystemExit(1)\n"
+        "PY\n"
+        "then\n"
+        "  exit 0\n"
         "fi\n"
         f"exec setsid --fork --wait {chrome_command} \"$1\" </dev/null >/dev/null 2>&1\n"
     )
