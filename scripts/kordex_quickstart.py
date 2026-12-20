@@ -344,6 +344,31 @@ def build_quickstart_postgres_init_sql(migrator_password: str, runtime_password:
     )
 
 
+def build_quickstart_keycloak_realm(dashboard_url: str, admin_password: str) -> Dict[str, Any]:
+    """Build the isolated PKCE client and its fixed Dashboard post-logout return path."""
+    return {
+        "realm": "kordex", "enabled": True, "sslRequired": "external",
+        "clients": [{
+            "clientId": "kordex-dashboard", "enabled": True, "publicClient": True,
+            "standardFlowEnabled": True, "directAccessGrantsEnabled": False,
+            "redirectUris": [f"{dashboard_url}/*", f"{dashboard_url}/api/auth/callback", OIDC_CALLBACK_URI],
+            "webOrigins": [dashboard_url],
+            "attributes": {
+                "pkce.code.challenge.method": "S256",
+                "post.logout.redirect.uris": " ".join((
+                    f"{dashboard_url}/login",
+                    f"{dashboard_url}/login?error=session_revocation_failed",
+                )),
+            },
+        }],
+        "users": [{
+            "username": "kordex-admin", "enabled": True, "emailVerified": True,
+            "email": "admin@kordex.local", "firstName": "Kordex", "lastName": "Admin",
+            "credentials": [{"type": "password", "value": admin_password, "temporary": False}],
+        }],
+    }
+
+
 def _ensure_initial_admin_password(state_dir: Path) -> Tuple[str, bool]:
     """Prompt once for the initial administrator password; never display or log it."""
     path = state_dir / "secrets" / "kordex-admin-password"
@@ -1937,21 +1962,7 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
     })
 
     # 3. Bundled Keycloak OIDC (strict Authorization Code + PKCE S256 ONLY; directAccessGrantsEnabled=False)
-    realm_json = {
-        "realm": "kordex", "enabled": True, "sslRequired": "external",
-        "clients": [{
-            "clientId": "kordex-dashboard", "enabled": True, "publicClient": True,
-            "standardFlowEnabled": True, "directAccessGrantsEnabled": False,
-            "redirectUris": [f"{dashboard_url}/*", f"{dashboard_url}/api/auth/callback", OIDC_CALLBACK_URI],
-            "webOrigins": [dashboard_url],
-            "attributes": {"pkce.code.challenge.method": "S256"},
-        }],
-        "users": [{
-            "username": "kordex-admin", "enabled": True, "emailVerified": True,
-            "email": "admin@kordex.local", "firstName": "Kordex", "lastName": "Admin",
-            "credentials": [{"type": "password", "value": kordex_admin_pw, "temporary": False}],
-        }],
-    }
+    realm_json = build_quickstart_keycloak_realm(dashboard_url, kordex_admin_pw)
     apply_hub({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "kordex-keycloak-realm", "namespace": ns}, "stringData": {"kordex-realm.json": json.dumps(realm_json)}})
     apply_hub({
         "apiVersion": "apps/v1", "kind": "Deployment",

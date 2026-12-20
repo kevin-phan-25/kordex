@@ -122,6 +122,21 @@ class TestKordexQuickstart(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertRegex(reference, r"^[a-z0-9./:-]+@sha256:[0-9a-f]{64}$")
 
+    def test_quickstart_oidc_client_allows_only_its_dashboard_logout_return(self) -> None:
+        dashboard_url = "https://127.0.0.1:31443"
+        realm = qs.build_quickstart_keycloak_realm(dashboard_url, "synthetic-test-password")
+        client = realm["clients"][0]
+        self.assertFalse(client["directAccessGrantsEnabled"])
+        self.assertEqual(client["attributes"]["pkce.code.challenge.method"], "S256")
+        self.assertEqual(
+            client["attributes"]["post.logout.redirect.uris"].split(),
+            [
+                f"{dashboard_url}/login",
+                f"{dashboard_url}/login?error=session_revocation_failed",
+            ],
+        )
+        self.assertEqual(client["redirectUris"][-1], qs.OIDC_CALLBACK_URI)
+
     def test_postgres_quickstart_bootstrap_creates_separate_idp_database(self) -> None:
         sql = qs.build_quickstart_postgres_init_sql("a" * 48, "b" * 48, "c" * 48)
         self.assertIn("CREATE ROLE kordex_migrator LOGIN PASSWORD", sql)
