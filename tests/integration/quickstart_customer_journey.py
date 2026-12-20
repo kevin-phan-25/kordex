@@ -35,6 +35,7 @@ from scripts.quickstart_browser_launcher import (  # noqa: E402
     browser_launcher_script,
     chromium_network_error_code,
     safe_browser_route,
+    select_oidc_flow_page,
 )
 
 SOURCE_SHA = os.environ["GITHUB_SHA"]
@@ -254,44 +255,61 @@ class OIDCBrowser:
         return pages[-1]
 
     def complete_pkce(self, timeout: int = 120) -> None:
-        page = self._page()
+        browser = self._connect()
+        context = browser.contexts[0]
+        initial_pages = list(context.pages)
+        initial_callback_pages = set()
+        for candidate in initial_pages:
+            try:
+                parsed = urlsplit(candidate.url)
+            except Exception:
+                continue
+            if parsed.hostname == "127.0.0.1" and parsed.path == "/callback":
+                initial_callback_pages.add(id(candidate))
         deadline = time.monotonic() + timeout
         login_submitted = False
         provider_form_seen = False
         interaction_error = "none"
-        browser_closed = False
-        page_closed = False
         navigation_routes: list[str] = []
         network_failures: list[dict[str, str]] = []
+        tracked_pages: set[int] = set()
+        listeners: list[tuple[Any, str, Any]] = []
 
-        def record_navigation(frame: Any) -> None:
-            if frame == page.main_frame and len(navigation_routes) < 20:
-                route = safe_browser_route(frame.url)
-                if not navigation_routes or navigation_routes[-1] != route:
-                    navigation_routes.append(route)
+        def attach_page(candidate: Page) -> None:
+            if id(candidate) in tracked_pages:
+                return
+            tracked_pages.add(id(candidate))
 
-        def record_request_failure(request: Any) -> None:
-            if len(network_failures) < 20:
-                network_failures.append({
-                    "route": safe_browser_route(request.url),
-                    "chromiumErrorCode": chromium_network_error_code(request.failure),
-                })
+            def record_navigation(frame: Any) -> None:
+                if frame == candidate.main_frame and len(navigation_routes) < 20:
+                    route = safe_browser_route(frame.url)
+                    if not navigation_routes or navigation_routes[-1] != route:
+                        navigation_routes.append(route)
 
-        def record_page_close(_page: Any) -> None:
-            nonlocal page_closed
-            page_closed = True
+            def record_request_failure(request: Any) -> None:
+                if len(network_failures) < 20:
+                    network_failures.append({
+                        "route": safe_browser_route(request.url),
+                        "chromiumErrorCode": chromium_network_error_code(request.failure),
+                    })
 
-        def record_browser_disconnect(_browser: Any) -> None:
-            nonlocal browser_closed
-            browser_closed = True
+            for event, handler in (("framenavigated", record_navigation), ("requestfailed", record_request_failure)):
+                candidate.on(event, handler)
+                listeners.append((candidate, event, handler))
 
-        page.on("framenavigated", record_navigation)
-        page.on("requestfailed", record_request_failure)
-        page.on("close", record_page_close)
-        if self.browser is not None:
-            self.browser.on("disconnected", record_browser_disconnect)
-        if page.url:
-            navigation_routes.append(safe_browser_route(page.url))
+        def current_page() -> Page | None:
+            try:
+                pages = list(context.pages)
+            except Exception:
+                return None
+            for candidate in pages:
+                attach_page(candidate)
+            # A completed callback page from an earlier CLI invocation remains
+            # open in this persistent browser. Ignore it until this command
+            # reaches its own provider page or callback.
+            return select_oidc_flow_page(
+                pages, ignore_callback_page_ids=initial_callback_pages,
+            )  # type: ignore[return-value]
 
         def endpoint_probe() -> dict[str, Any]:
             issuer = urlsplit(quickstart.QUICKSTART_OIDC_ISSUER)
@@ -333,26 +351,43 @@ class OIDCBrowser:
                         continue
                     for line in table.read_text(encoding="ascii").splitlines()[1:]:
                         fields = line.split()
-                        if len(fields) > 3 and fields[1].rsplit(":", 1)[-1].upper() == "2229" and fields[3] == "0A":
+                        if (len(fields) > 3 and fields[1].upper() == "0100007F:223D"
+                                and fields[3] == "0A"):
                             listener = True
                             break
                     if listener:
                         break
                 probe["callbackPortListener"] = bool(listener)
             except OSError:
-                probe["loopbackCallbackListener"] = "unknown"
+                probe["callbackPortListener"] = "unknown"
             return probe
 
         def fail(reason: str) -> None:
+            nonlocal interaction_error
+            page = current_page()
             current_url = ""
             try:
-                current_url = page.url
+                current_url = page.url if page is not None else ""
             except Exception as exc:
-                nonlocal interaction_error
                 interaction_error = type(exc).__name__
             current = urlsplit(current_url)
             query_error = parse_qs(current.query).get("error", [""])[0]
             safe_errors = {"access_denied", "login_required", "interaction_required", "temporarily_unavailable", "server_error"}
+            page_routes = []
+            try:
+                current_pages = list(context.pages)
+            except Exception:
+                current_pages = []
+            for candidate in current_pages:
+                try:
+                    page_routes.append(safe_browser_route(candidate.url))
+                except Exception:
+                    page_routes.append("unavailable")
+            try:
+                page_closed = page.is_closed() if page is not None else True
+            except Exception:
+                page_closed = True
+            browser_closed = not browser.is_connected()
             diagnostic = {
                 "schemaVersion": 1,
                 "result": "FAIL",
@@ -366,6 +401,8 @@ class OIDCBrowser:
                 "browserInteractionErrorType": interaction_error,
                 "browserClosed": browser_closed,
                 "pageClosed": page_closed,
+                "pageCount": len(page_routes),
+                "pageRoutes": page_routes[:20],
                 "navigationRoutes": navigation_routes,
                 "chromiumNetworkFailures": network_failures,
                 "oidcEndpointProbe": endpoint_probe(),
@@ -381,40 +418,51 @@ class OIDCBrowser:
                 f"networkErrors={','.join(item['chromiumErrorCode'] for item in network_failures) or 'none'})"
             )
 
-        while time.monotonic() < deadline:
-            if browser_closed or page_closed:
-                fail("browser_or_page_closed")
-            try:
-                url = page.url
-            except Exception as exc:
-                interaction_error = type(exc).__name__
-                fail("browser_target_unavailable")
-            if url.startswith("http://127.0.0.1:8765/callback"):
-                return
-            try:
-                title = page.title() if url else ""
-            except Exception as exc:
-                interaction_error = type(exc).__name__
-                fail("browser_target_unavailable")
-            if "chrome-error://" in url or "ERR_CERT" in title:
-                fail("browser_certificate_or_navigation_error")
-            try:
-                if "keycloak.localhost" in url and page.locator("#username").is_visible(timeout=500):
-                    provider_form_seen = True
-                    if not login_submitted:
-                        page.locator("#username").fill("kordex-admin")
-                        page.locator("#password").fill(PASSWORD)
-                        page.locator("#kc-login").click()
-                        login_submitted = True
-                        self.login_count += 1
-                if page.locator("body").inner_text(timeout=300).find("Sign-in failed") >= 0:
-                    fail("provider_rejected_test_identity")
-            except Exception as exc:
-                if isinstance(exc, RuntimeError):
-                    raise
-                interaction_error = type(exc).__name__
-            time.sleep(0.2)
-        fail("callback_timeout")
+        try:
+            while time.monotonic() < deadline:
+                if not browser.is_connected():
+                    fail("browser_disconnected")
+                page = current_page()
+                if page is None or page.is_closed():
+                    time.sleep(0.2)
+                    continue
+                try:
+                    url = page.url
+                except Exception as exc:
+                    interaction_error = type(exc).__name__
+                    fail("browser_target_unavailable")
+                if url.startswith("http://127.0.0.1:8765/callback"):
+                    return
+                try:
+                    title = page.title() if url else ""
+                except Exception as exc:
+                    interaction_error = type(exc).__name__
+                    fail("browser_target_unavailable")
+                if "chrome-error://" in url or "ERR_CERT" in title:
+                    fail("browser_certificate_or_navigation_error")
+                try:
+                    if "keycloak.localhost" in url and page.locator("#username").is_visible(timeout=500):
+                        provider_form_seen = True
+                        if not login_submitted:
+                            page.locator("#username").fill("kordex-admin")
+                            page.locator("#password").fill(PASSWORD)
+                            page.locator("#kc-login").click()
+                            login_submitted = True
+                            self.login_count += 1
+                    if page.locator("body").inner_text(timeout=300).find("Sign-in failed") >= 0:
+                        fail("provider_rejected_test_identity")
+                except Exception as exc:
+                    if isinstance(exc, RuntimeError):
+                        raise
+                    interaction_error = type(exc).__name__
+                time.sleep(0.2)
+            fail("callback_timeout")
+        finally:
+            for target, event, handler in listeners:
+                try:
+                    target.remove_listener(event, handler)
+                except Exception:
+                    pass
 
     def run_cli(self, command: list[str], *, setup_admin: bool = False, timeout: int = 1800) -> tuple[dict[str, Any], float]:
         output_buffer = io.StringIO()

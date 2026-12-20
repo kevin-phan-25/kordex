@@ -13,6 +13,7 @@ from scripts.quickstart_browser_launcher import (
     browser_launcher_script,
     chromium_network_error_code,
     safe_browser_route,
+    select_oidc_flow_page,
 )
 
 
@@ -25,6 +26,23 @@ class BrowserDiagnosticTests(unittest.TestCase):
         self.assertEqual(safe_browser_route("chrome-error://chromewebdata/"), "chrome-error://chromewebdata/")
         self.assertEqual(chromium_network_error_code("net::ERR_CONNECTION_REFUSED"), "net::ERR_CONNECTION_REFUSED")
         self.assertEqual(chromium_network_error_code("sensitive free form error text"), "unknown")
+
+    def test_oidc_flow_selects_provider_or_callback_page_over_stale_dashboard(self) -> None:
+        class Page:
+            def __init__(self, url: str):
+                self.url = url
+
+        dashboard = Page("https://127.0.0.1:31443/overview")
+        provider = Page("https://keycloak.localhost:30443/realms/kordex/protocol/openid-connect/auth")
+        callback = Page("http://127.0.0.1:8765/callback?code=private&state=private")
+
+        self.assertIs(select_oidc_flow_page([dashboard, provider]), provider)
+        self.assertIs(select_oidc_flow_page([dashboard, provider, callback]), callback)
+        self.assertIs(select_oidc_flow_page([dashboard]), dashboard)
+        self.assertIs(
+            select_oidc_flow_page([dashboard, callback], ignore_callback_page_ids={id(callback)}),
+            dashboard,
+        )
 
 
 @unittest.skipUnless(

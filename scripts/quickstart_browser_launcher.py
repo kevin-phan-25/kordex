@@ -27,6 +27,35 @@ def chromium_network_error_code(failure: str | None) -> str:
     return f"net::{match.group(1)}" if match else "unknown"
 
 
+def select_oidc_flow_page(pages: list[object], *, ignore_callback_page_ids: set[int] | None = None) -> object | None:
+    """Prefer the active Quickstart provider/callback tab over stale Dashboard tabs."""
+    for page in reversed(pages):
+        try:
+            parsed = urlsplit(page.url)  # type: ignore[attr-defined]
+        except Exception:
+            continue
+        if (
+            id(page) in (ignore_callback_page_ids or set())
+            and parsed.hostname == "127.0.0.1" and parsed.path == "/callback"
+        ):
+            continue
+        if parsed.hostname == "keycloak.localhost" or (
+            parsed.hostname == "127.0.0.1" and parsed.path == "/callback"
+        ):
+            return page
+    for page in reversed(pages):
+        try:
+            parsed = urlsplit(page.url)  # type: ignore[attr-defined]
+        except Exception:
+            return page
+        if not (
+            id(page) in (ignore_callback_page_ids or set())
+            and parsed.hostname == "127.0.0.1" and parsed.path == "/callback"
+        ):
+            return page
+    return None
+
+
 def browser_launcher_script(chrome: str, nss_db: Path, profile: Path, ca_file: Path) -> str:
     """Return a launcher that survives the CLI's pseudo-terminal teardown.
 
