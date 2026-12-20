@@ -156,13 +156,7 @@ class TestKordexQuickstart(unittest.TestCase):
         client = realm["clients"][0]
         self.assertFalse(client["directAccessGrantsEnabled"])
         self.assertEqual(client["attributes"]["pkce.code.challenge.method"], "S256")
-        self.assertEqual(
-            client["attributes"]["post.logout.redirect.uris"].split(),
-            [
-                f"{dashboard_url}/login",
-                f"{dashboard_url}/login?error=session_revocation_failed",
-            ],
-        )
+        self.assertEqual(client["attributes"]["post.logout.redirect.uris"], f"{dashboard_url}/login*")
         self.assertEqual(client["redirectUris"][-1], qs.OIDC_CALLBACK_URI)
 
     def test_postgres_quickstart_bootstrap_creates_separate_idp_database(self) -> None:

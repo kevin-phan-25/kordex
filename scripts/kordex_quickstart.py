@@ -355,10 +355,11 @@ def build_quickstart_keycloak_realm(dashboard_url: str, admin_password: str) -> 
             "webOrigins": [dashboard_url],
             "attributes": {
                 "pkce.code.challenge.method": "S256",
-                "post.logout.redirect.uris": " ".join((
-                    f"{dashboard_url}/login",
-                    f"{dashboard_url}/login?error=session_revocation_failed",
-                )),
+                # Keycloak's post-logout URI validator rejects query strings.
+                # The Dashboard itself restricts the return to /login and its
+                # single approved status query; keep the provider wildcard on
+                # that path only.
+                "post.logout.redirect.uris": f"{dashboard_url}/login*",
             },
         }],
         "users": [{
