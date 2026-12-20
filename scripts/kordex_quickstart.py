@@ -52,6 +52,8 @@ SOURCE_CHARTS = {
 
 ALLOWED_PROFILES = ("quickstart",)
 OIDC_CALLBACK_URI = "http://127.0.0.1:8765/callback"
+KEYCLOAK_NODE_PORT = 30443
+QUICKSTART_OIDC_ISSUER = f"https://keycloak.localhost:{KEYCLOAK_NODE_PORT}/realms/kordex"
 
 
 def _load_quickstart_images() -> Dict[str, str]:
@@ -411,7 +413,7 @@ def build_quickstart_up_plan(
                 "--wait", "--timeout", "10m",
                 "--set", "credentialsSecretName=kordex-hub-credentials",
                 "--set", "caSecretName=kordex-ca",
-                "--set", "oidc.issuer=https://keycloak.localhost:28443/realms/kordex",
+                "--set", f"oidc.issuer={QUICKSTART_OIDC_ISSUER}",
                 "--set", "oidc.audience=kordex-dashboard",
                 "--set", "maintenance.enabled=false",
             ] + (["--set", f"global.imageRegistry={image_registry}"] if image_registry else []),
@@ -1847,7 +1849,7 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
 
     pki = _ensure_pki(state_dir, hub_ip, ns)
     ca_pem = read_owner_private_file(pki["ca_crt"], maximum_bytes=65536).decode("utf-8")
-    oidc_issuer = "https://keycloak.localhost:28443/realms/kordex"
+    oidc_issuer = QUICKSTART_OIDC_ISSUER
     dashboard_url = "https://127.0.0.1:31443"
     api_url = "https://127.0.0.1:31444"
     spoke_api_url = f"https://{hub_ip}:31444"
@@ -1961,7 +1963,7 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
                 "spec": {
                     "containers": [{
                         "name": "keycloak", "image": QUICKSTART_IMAGES["keycloak"], "imagePullPolicy": "IfNotPresent",
-                        "args": ["start-dev", "--db=postgres", "--import-realm", "--https-certificate-file=/tls/tls.crt", "--https-certificate-key-file=/tls/tls.key", "--https-port=8443", "--http-enabled=false", "--hostname=https://keycloak.localhost:28443"],
+                        "args": ["start-dev", "--db=postgres", "--import-realm", "--https-certificate-file=/tls/tls.crt", "--https-certificate-key-file=/tls/tls.key", "--https-port=8443", "--http-enabled=false", f"--hostname=https://keycloak.localhost:{KEYCLOAK_NODE_PORT}"],
                         "envFrom": [{"secretRef": {"name": "kordex-keycloak-admin"}}, {"secretRef": {"name": "kordex-keycloak-db"}}],
                         "env": [{"name": "KC_DB_URL", "value": f"jdbc:postgresql://kordex-postgres.{ns}.svc.cluster.local:5432/keycloak?sslmode=verify-full&sslrootcert=/var/run/kordex-ca/ca.crt"}],
                         "ports": [{"containerPort": 8443}],
@@ -1984,10 +1986,10 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
     apply_hub({
         "apiVersion": "v1", "kind": "Service",
         "metadata": {"name": "keycloak", "namespace": ns},
-        "spec": {"type": "NodePort", "selector": {"app": "kordex-keycloak"}, "ports": [{"port": 28443, "targetPort": 8443, "nodePort": 30443}]},
+        "spec": {"type": "NodePort", "selector": {"app": "kordex-keycloak"}, "ports": [{"port": KEYCLOAK_NODE_PORT, "targetPort": 8443, "nodePort": KEYCLOAK_NODE_PORT}]},
     })
 
-    # Wait for PostgreSQL & Keycloak (verified via short-lived port-forward on 28443).
+    # Wait for PostgreSQL and verify Keycloak through its persistent client-reachable NodePort.
     # Initial database creation on a cold, single-node cluster can take several minutes;
     # keep the wait bounded while preserving the overall ten-minute install target.
     try:
@@ -2013,22 +2015,18 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
             f"Check storage provisioning, node capacity, and the reported pod state: {state}"
         ) from readiness_error
     run_hub(kc + ["-n", ns, "rollout", "status", "deploy/kordex-keycloak", "--timeout=180s"])
-    pf_kc = subprocess.Popen(kc + ["-n", ns, "port-forward", "--address", "127.0.0.1,::1", "svc/keycloak", "28443:28443"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    try:
-        deadline = time.monotonic() + 120
-        while True:
-            try:
-                st, _ = _http_json("GET", f"{oidc_issuer}/.well-known/openid-configuration", pki["ca_crt"], timeout=5)
-                if st == 200:
-                    break
-            except Exception:
-                pass
-            if time.monotonic() > deadline:
-                raise RuntimeError("Timed out waiting for bundled Keycloak OIDC discovery")
-            time.sleep(2)
-    finally:
-        pf_kc.terminate()
-        pf_kc.wait(timeout=5)
+    _wait_tcp("127.0.0.1", KEYCLOAK_NODE_PORT, timeout=120)
+    deadline = time.monotonic() + 120
+    while True:
+        try:
+            st, _ = _http_json("GET", f"{oidc_issuer}/.well-known/openid-configuration", pki["ca_crt"], timeout=5)
+            if st == 200:
+                break
+        except Exception:
+            pass
+        if time.monotonic() > deadline:
+            raise RuntimeError("Timed out waiting for bundled Keycloak OIDC discovery on its exposed NodePort")
+        time.sleep(2)
 
     # 4. Install KORDEX Control Plane & Dashboard via existing Helm charts (idempotent)
     verify_target_cluster_identity(kc, expected_uid=target_cluster_uid)
@@ -2123,16 +2121,13 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
     # Authenticate to the local Hub first, then rely on the Hub's JWT verifier to
     # validate the Keycloak signature/issuer/audience before using the exact sub.
     run_hub(kc + ["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"])
-    pf_kc_bootstrap = subprocess.Popen(kc + ["-n", ns, "port-forward", "--address", "127.0.0.1,::1", "svc/keycloak", "28443:28443"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     pf_edge_bootstrap = subprocess.Popen(kc + ["-n", ns, "port-forward", "--address", "127.0.0.1,::1", "svc/kordex-edge", "31444:9443"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        _wait_tcp("127.0.0.1", 28443)
+        _wait_tcp("127.0.0.1", KEYCLOAK_NODE_PORT)
         _wait_tcp("127.0.0.1", 31444)
         id_token, admin_sub = _get_admin_id_token_via_pkce(oidc_issuer, pki["ca_crt"])
         _, existing_orgs = _http_json("GET", f"{api_url}/v1/organizations?limit=10", pki["ca_crt"], token=id_token)
     finally:
-        pf_kc_bootstrap.terminate()
-        pf_kc_bootstrap.wait(timeout=5)
         pf_edge_bootstrap.terminate()
         pf_edge_bootstrap.wait(timeout=5)
     existing_org_items = existing_orgs.get("items", [])
@@ -2266,10 +2261,9 @@ def execute_connect(args: argparse.Namespace) -> Dict[str, Any]:
         verify_target_cluster_identity(spoke_kc, expected_uid=spoke_uid)
         _kapply(spoke_kc, obj)
 
-    pf_kc = subprocess.Popen(hub_kc + ["-n", ns, "port-forward", "--address", "127.0.0.1,::1", "svc/keycloak", "28443:28443"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     pf_edge = subprocess.Popen(hub_kc + ["-n", ns, "port-forward", "--address", "127.0.0.1,::1", "svc/kordex-edge", "31444:9443"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        _wait_tcp("127.0.0.1", 28443)
+        _wait_tcp("127.0.0.1", KEYCLOAK_NODE_PORT)
         _wait_tcp("127.0.0.1", 31444)
         id_token, authenticated_sub = _get_admin_id_token_via_pkce(meta["oidcIssuer"], ca_crt)
         if not authenticated_sub:
@@ -2343,9 +2337,7 @@ def execute_connect(args: argparse.Namespace) -> Dict[str, Any]:
                 break
             time.sleep(3)
     finally:
-        pf_kc.terminate()
         pf_edge.terminate()
-        pf_kc.wait(timeout=5)
         pf_edge.wait(timeout=5)
 
     if not connected:
@@ -2382,10 +2374,9 @@ def execute_status(args: argparse.Namespace) -> Dict[str, Any]:
     hub_kc = _kc_base(Path(meta["hubKubeconfig"]) if meta.get("hubKubeconfig") else None, meta.get("hubContext", ""))
     verify_target_cluster_identity(hub_kc, expected_uid=meta.get("hubClusterUid", ""))
     ns = meta["namespace"]
-    pf_kc = subprocess.Popen(hub_kc + ["-n", ns, "port-forward", "--address", "127.0.0.1,::1", "svc/keycloak", "28443:28443"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     pf_edge = subprocess.Popen(hub_kc + ["-n", ns, "port-forward", "--address", "127.0.0.1,::1", "svc/kordex-edge", "31444:9443"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        _wait_tcp("127.0.0.1", 28443)
+        _wait_tcp("127.0.0.1", KEYCLOAK_NODE_PORT)
         _wait_tcp("127.0.0.1", 31444)
         id_token, _ = _get_admin_id_token_via_pkce(meta["oidcIssuer"], ca_crt)
         _, hz = _http_json("GET", f"{meta['apiUrl']}/healthz", ca_crt)
@@ -2393,9 +2384,7 @@ def execute_status(args: argparse.Namespace) -> Dict[str, Any]:
         _, cl = _http_json("GET", f"{meta['apiUrl']}/v1/organizations/{meta['orgId']}/dashboard/clusters?limit=200", ca_crt, token=id_token)
         clusters = [quickstart_status_cluster(c) for c in cl.get("items", []) if isinstance(c, dict)]
     finally:
-        pf_kc.terminate()
         pf_edge.terminate()
-        pf_kc.wait(timeout=5)
         pf_edge.wait(timeout=5)
     artifact_manifest = getattr(args, "artifact_manifest", None) or (Path(meta["artifactManifest"]) if meta.get("artifactManifest") else None)
     artifact_dir = getattr(args, "artifact_dir", None) or (Path(meta["artifactDir"]) if meta.get("artifactDir") else None)

@@ -222,6 +222,10 @@ class TestKordexQuickstart(unittest.TestCase):
             helm_step = [s for s in plan.steps if s["id"] == "qs-04-helm-hub-install"][0]
             self.assertIn("credentialsSecretName=kordex-hub-credentials", helm_step["command"])
             self.assertIn("maintenance.enabled=false", helm_step["command"])
+            self.assertIn(f"oidc.issuer={qs.QUICKSTART_OIDC_ISSUER}", helm_step["command"])
+            self.assertEqual(qs.KEYCLOAK_NODE_PORT, 30443)
+            kind_hub = (qs.ROOT / "tests/kind/quickstart-hub.yaml").read_text(encoding="utf-8")
+            self.assertRegex(kind_hub, r"containerPort: 30443\n\s+hostPort: 30443")
             with self.assertRaisesRegex(ValueError, "Unsupported profile"):
                 qs.build_quickstart_up_plan(
                     kube_context="kind-eval", namespace="kordex-management", release_name="kordex",
