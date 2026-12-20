@@ -54,8 +54,8 @@ class BrowserDiagnosticTests(unittest.TestCase):
     "requires Linux PTYs, /proc, and setsid",
 )
 class QuickstartBrowserLauncherTests(unittest.TestCase):
-    def test_repeated_oidc_launch_opens_new_tab_in_existing_chromium(self) -> None:
-        """A later CLI sign-in must reuse the persistent CDP browser, not relaunch Chrome."""
+    def test_repeated_oidc_launch_stages_navigation_for_instrumented_browser(self) -> None:
+        """A later CLI sign-in must reuse Chrome and defer navigation until observation."""
         chrome = os.environ.get("PLAYWRIGHT_CHROMIUM") or shutil.which("google-chrome")
         if not chrome or not Path(chrome).is_file():
             self.skipTest("requires an installed Chromium browser")
@@ -84,11 +84,12 @@ class QuickstartBrowserLauncherTests(unittest.TestCase):
             fake_certutil.chmod(0o700)
             profile = root / "chromium-profile"
             nss_db = root / "browser-home/.pki/nssdb"
+            pending_url = root / "browser-pending-url"
             ca_file = root / "ca.crt"
             ca_file.write_text("test-only CA fixture\n", encoding="ascii")
             launcher = root / "launch-browser"
             launcher.write_text(
-                browser_launcher_script(str(fake_chrome), nss_db, profile, ca_file),
+                browser_launcher_script(str(fake_chrome), nss_db, profile, ca_file, pending_url),
                 encoding="utf-8",
             )
             launcher.chmod(0o700)
@@ -121,14 +122,11 @@ class QuickstartBrowserLauncherTests(unittest.TestCase):
                     capture_output=True, text=True, timeout=10, check=False,
                 )
                 self.assertEqual(launched.returncode, 0, launched.stderr)
-                deadline = time.monotonic() + 5
-                while time.monotonic() < deadline:
-                    with urlopen(base + "/json/list", timeout=1) as response:
-                        pages = [item.get("url", "") for item in json.load(response) if item.get("type") == "page"]
-                    if "data:text/html,second" in pages:
-                        break
-                    time.sleep(0.1)
-                self.assertIn("data:text/html,second", pages, "second sign-in URL was not opened in the existing browser")
+                with urlopen(base + "/json/list", timeout=1) as response:
+                    pages = [item.get("url", "") for item in json.load(response) if item.get("type") == "page"]
+                self.assertEqual(pages, ["data:text/html,first"], "launcher must defer navigation to the instrumented controller")
+                self.assertEqual(pending_url.read_text(encoding="utf-8"), "data:text/html,second")
+                self.assertEqual(pending_url.stat().st_mode & 0o777, 0o600)
             finally:
                 try:
                     os.killpg(browser.pid, signal.SIGTERM)
@@ -150,11 +148,13 @@ class QuickstartBrowserLauncherTests(unittest.TestCase):
             binary_dir = root / "bin"
             binary_dir.mkdir()
             pid_file = root / "browser.pid"
+            args_file = root / "browser.args"
             fake_chrome = binary_dir / "fake-chrome"
             fake_chrome.write_text(
                 "#!/usr/bin/env bash\n"
                 "set -euo pipefail\n"
                 "printf '%s' \"$$\" > \"$KORDEX_FAKE_BROWSER_PID_FILE\"\n"
+                "printf '%s\\n' \"$@\" > \"$KORDEX_FAKE_BROWSER_ARGS_FILE\"\n"
                 "exec sleep 60\n",
                 encoding="utf-8",
             )
@@ -177,13 +177,14 @@ class QuickstartBrowserLauncherTests(unittest.TestCase):
             profile = root / "chromium-profile"
             launcher = root / "launch-browser"
             launcher.write_text(
-                browser_launcher_script(str(fake_chrome), nss_db, profile, ca_file),
+                browser_launcher_script(str(fake_chrome), nss_db, profile, ca_file, root / "browser-pending-url"),
                 encoding="utf-8",
             )
             launcher.chmod(0o700)
             env = os.environ.copy()
             env["PATH"] = f"{binary_dir}:{env['PATH']}"
             env["KORDEX_FAKE_BROWSER_PID_FILE"] = str(pid_file)
+            env["KORDEX_FAKE_BROWSER_ARGS_FILE"] = str(args_file)
 
             cli_pid, master_fd = pty.fork()
             if cli_pid == 0:
@@ -198,6 +199,8 @@ class QuickstartBrowserLauncherTests(unittest.TestCase):
                         break
                     time.sleep(0.02)
                 self.assertIsNotNone(browser_pid, "detached browser process did not start")
+                self.assertEqual(args_file.read_text(encoding="utf-8").splitlines()[-1], "about:blank")
+                self.assertEqual((root / "browser-pending-url").read_text(encoding="utf-8"), "https://idp.invalid/auth")
 
                 # pexpect closes its PTY when the CLI returns; that must not
                 # signal Chromium in its independent session.

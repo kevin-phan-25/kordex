@@ -99,10 +99,13 @@ class OIDCBrowser:
         self.launcher = OUT / "launch-browser"
         self.profile = OUT / "chromium-profile"
         self.browser_home = OUT / "browser-home"
+        self.pending_browser_url = OUT / "browser-pending-url"
         chrome = os.environ["PLAYWRIGHT_CHROMIUM"]
         nss_db = self.browser_home / ".pki/nssdb"
         self.launcher.write_text(
-            browser_launcher_script(chrome, nss_db, self.profile, state_dir / "pki/ca.crt"),
+            browser_launcher_script(
+                chrome, nss_db, self.profile, state_dir / "pki/ca.crt", self.pending_browser_url,
+            ),
             encoding="utf-8",
         )
         self.launcher.chmod(0o700)
@@ -417,6 +420,41 @@ class OIDCBrowser:
                 f"pageClosed={page_closed}, interactionError={interaction_error}, "
                 f"networkErrors={','.join(item['chromiumErrorCode'] for item in network_failures) or 'none'})"
             )
+
+        # The CLI supplied this URL to BROWSER. Navigate only after this test
+        # controller has attached listeners, so Chromium failures during the
+        # first request are captured just like later redirects.
+        pending_deadline = time.monotonic() + 10
+        authorization_url = ""
+        while time.monotonic() < pending_deadline:
+            try:
+                if self.pending_browser_url.is_file() and not self.pending_browser_url.is_symlink():
+                    metadata = self.pending_browser_url.stat()
+                    if metadata.st_size > 16384 or metadata.st_mode & 0o077:
+                        raise RuntimeError("Staged Quickstart browser navigation file is unsafe")
+                    authorization_url = self.pending_browser_url.read_text(encoding="utf-8")
+                    self.pending_browser_url.unlink()
+                    break
+            except RuntimeError:
+                raise
+            except OSError:
+                pass
+            time.sleep(0.05)
+        issuer = urlsplit(quickstart.QUICKSTART_OIDC_ISSUER)
+        authorization = urlsplit(authorization_url)
+        expected_path = f"{issuer.path.rstrip('/')}/protocol/openid-connect/auth"
+        if (authorization.scheme != "https" or authorization.hostname != issuer.hostname
+                or authorization.port != issuer.port or authorization.path != expected_path
+                or authorization.username is not None or authorization.password is not None
+                or not authorization.query or not context.pages):
+            raise RuntimeError("CLI did not provide a valid Quickstart OIDC authorization navigation")
+
+        page = context.new_page()
+        attach_page(page)
+        try:
+            page.goto(authorization_url, wait_until="commit", timeout=30000)
+        except Exception as exc:
+            interaction_error = type(exc).__name__
 
         try:
             while time.monotonic() < deadline:

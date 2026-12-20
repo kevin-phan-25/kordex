@@ -56,17 +56,22 @@ def select_oidc_flow_page(pages: list[object], *, ignore_callback_page_ids: set[
     return None
 
 
-def browser_launcher_script(chrome: str, nss_db: Path, profile: Path, ca_file: Path) -> str:
-    """Return a launcher that survives the CLI's pseudo-terminal teardown.
+def browser_launcher_script(
+    chrome: str, nss_db: Path, profile: Path, ca_file: Path,
+    pending_url_file: Path | None = None,
+) -> str:
+    """Return a launcher that survives PTY teardown and stages real navigation.
 
     The CLI invokes ``BROWSER`` from a pexpect-owned PTY. Keeping Chromium in
     that process group makes it receive SIGHUP when pexpect closes the CLI PTY.
     ``setsid --fork --wait`` gives Chromium a separate session and waits in the
-    short-lived launcher. Later OIDC invocations create a tab through the
-    existing loopback-only DevTools endpoint instead of starting a second
-    Chromium process with a profile and debugging port already in use.
+    short-lived launcher. Authorization URLs are staged in a private file so
+    the test controller can attach browser network listeners before navigation.
+    This preserves the CLI-generated PKCE request while avoiding a race where a
+    fast browser failure happens before Playwright can record its network error.
     """
     q = shlex.quote
+    pending_url_file = pending_url_file or profile.parent / "browser-pending-url"
     chrome_command = " ".join(q(value) for value in (
         chrome,
         "--headless=new",
@@ -82,24 +87,31 @@ def browser_launcher_script(chrome: str, nss_db: Path, profile: Path, ca_file: P
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
         f"mkdir -p {q(str(nss_db))} {q(str(profile))}\n"
+        f"mkdir -p {q(str(pending_url_file.parent))}\n"
         f"if [[ ! -f {q(str(nss_db / 'pkcs11.txt'))} ]]; then certutil -N -d {q('sql:' + str(nss_db))} --empty-password; fi\n"
         f"if ! certutil -L -d {q('sql:' + str(nss_db))} -n 'KORDEX Quickstart ephemeral CA' >/dev/null 2>&1; then\n"
         f"  certutil -A -d {q('sql:' + str(nss_db))} -n 'KORDEX Quickstart ephemeral CA' -t 'C,,' -i {q(str(ca_file))}\n"
         "fi\n"
-        "if python3 - \"$1\" >/dev/null 2>&1 <<'PY'\n"
-        "import json, sys, urllib.parse, urllib.request\n"
+        "python3 - \"$1\" " + q(str(pending_url_file)) + " <<'PY'\n"
+        "import os, pathlib, sys\n"
         "target = sys.argv[1]\n"
-        "base = 'http://127.0.0.1:9222'\n"
-        "with urllib.request.urlopen(base + '/json/version', timeout=0.5):\n"
-        "    pass\n"
-        "request = urllib.request.Request(base + '/json/new?' + urllib.parse.quote(target, safe=''), method='PUT')\n"
-        "with urllib.request.urlopen(request, timeout=3) as response:\n"
-        "    page = json.load(response)\n"
-        "if page.get('type') != 'page' or page.get('url') != target:\n"
-        "    raise SystemExit(1)\n"
+        "destination = pathlib.Path(sys.argv[2])\n"
+        "temporary = destination.with_name(destination.name + '.' + str(os.getpid()) + '.tmp')\n"
+        "fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)\n"
+        "try:\n"
+        "    with os.fdopen(fd, 'w', encoding='utf-8') as output:\n"
+        "        output.write(target)\n"
+        "        output.flush()\n"
+        "        os.fsync(output.fileno())\n"
+        "    os.replace(temporary, destination)\n"
+        "finally:\n"
+        "    temporary.unlink(missing_ok=True)\n"
         "PY\n"
-        "then\n"
-        "  exit 0\n"
-        "fi\n"
-        f"exec setsid --fork --wait {chrome_command} \"$1\" </dev/null >/dev/null 2>&1\n"
+        "if python3 - >/dev/null 2>&1 <<'PY'\n"
+        "import urllib.request\n"
+        "with urllib.request.urlopen('http://127.0.0.1:9222/json/version', timeout=0.5):\n"
+        "    pass\n"
+        "PY\n"
+        "then exit 0; fi\n"
+        f"exec setsid --fork --wait {chrome_command} about:blank </dev/null >/dev/null 2>&1\n"
     )
