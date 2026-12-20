@@ -257,14 +257,150 @@ class OIDCBrowser:
         page = self._page()
         deadline = time.monotonic() + timeout
         login_submitted = False
+        provider_form_seen = False
+        interaction_error = "none"
+        browser_closed = False
+        page_closed = False
+        navigation_routes: list[str] = []
+        network_failures: list[dict[str, str]] = []
+
+        def record_navigation(frame: Any) -> None:
+            if frame == page.main_frame and len(navigation_routes) < 20:
+                route = safe_browser_route(frame.url)
+                if not navigation_routes or navigation_routes[-1] != route:
+                    navigation_routes.append(route)
+
+        def record_request_failure(request: Any) -> None:
+            if len(network_failures) < 20:
+                network_failures.append({
+                    "route": safe_browser_route(request.url),
+                    "chromiumErrorCode": chromium_network_error_code(request.failure),
+                })
+
+        def record_page_close(_page: Any) -> None:
+            nonlocal page_closed
+            page_closed = True
+
+        def record_browser_disconnect(_browser: Any) -> None:
+            nonlocal browser_closed
+            browser_closed = True
+
+        page.on("framenavigated", record_navigation)
+        page.on("requestfailed", record_request_failure)
+        page.on("close", record_page_close)
+        if self.browser is not None:
+            self.browser.on("disconnected", record_browser_disconnect)
+        if page.url:
+            navigation_routes.append(safe_browser_route(page.url))
+
+        def endpoint_probe() -> dict[str, Any]:
+            issuer = urlsplit(quickstart.QUICKSTART_OIDC_ISSUER)
+            host = issuer.hostname or "unknown"
+            port = issuer.port or (443 if issuer.scheme == "https" else 80)
+            probe: dict[str, Any] = {"scheme": issuer.scheme, "host": host, "port": port}
+            try:
+                probe["dnsAddresses"] = sorted({item[4][0] for item in socket.getaddrinfo(
+                    host, port, type=socket.SOCK_STREAM,
+                )})
+            except OSError as exc:
+                probe["dnsErrorType"] = type(exc).__name__
+            try:
+                with socket.create_connection((host, port), timeout=2):
+                    probe["tcp"] = "connected"
+                if issuer.scheme == "https":
+                    ca_cert = self.state_dir / "pki/ca.crt"
+                    context = ssl.create_default_context(cafile=str(ca_cert))
+                    with socket.create_connection((host, port), timeout=2) as raw:
+                        with context.wrap_socket(raw, server_hostname=host):
+                            probe["tlsVerified"] = True
+                    request = f"{quickstart.QUICKSTART_OIDC_ISSUER.rstrip('/')}/.well-known/openid-configuration"
+                    with urlopen(request, context=context, timeout=3) as response:
+                        probe["discoveryStatus"] = response.status
+            except ssl.SSLCertVerificationError:
+                probe["tlsVerified"] = False
+                probe["tlsErrorType"] = "CERTIFICATE_VERIFY_FAILED"
+            except (OSError, URLError) as exc:
+                reason = getattr(exc, "reason", exc)
+                probe["endpointErrorType"] = type(reason).__name__
+                probe["endpointErrno"] = getattr(reason, "errno", None)
+
+            # Probe the callback port without connecting: the single-use PKCE
+            # callback server would consume a diagnostic TCP connection.
+            listener = None
+            try:
+                for table in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")):
+                    if not table.is_file():
+                        continue
+                    for line in table.read_text(encoding="ascii").splitlines()[1:]:
+                        fields = line.split()
+                        if len(fields) > 3 and fields[1].rsplit(":", 1)[-1].upper() == "2229" and fields[3] == "0A":
+                            listener = True
+                            break
+                    if listener:
+                        break
+                probe["callbackPortListener"] = bool(listener)
+            except OSError:
+                probe["loopbackCallbackListener"] = "unknown"
+            return probe
+
+        def fail(reason: str) -> None:
+            current_url = ""
+            try:
+                current_url = page.url
+            except Exception as exc:
+                nonlocal interaction_error
+                interaction_error = type(exc).__name__
+            current = urlsplit(current_url)
+            query_error = parse_qs(current.query).get("error", [""])[0]
+            safe_errors = {"access_denied", "login_required", "interaction_required", "temporarily_unavailable", "server_error"}
+            diagnostic = {
+                "schemaVersion": 1,
+                "result": "FAIL",
+                "stage": "cli-oidc-pkce-callback",
+                "sourceCommit": SOURCE_SHA,
+                "reason": reason,
+                "route": safe_browser_route(current_url),
+                "oauthErrorCategory": query_error if query_error in safe_errors else ("other" if query_error else "none"),
+                "providerFormSeen": provider_form_seen,
+                "credentialsSubmitted": login_submitted,
+                "browserInteractionErrorType": interaction_error,
+                "browserClosed": browser_closed,
+                "pageClosed": page_closed,
+                "navigationRoutes": navigation_routes,
+                "chromiumNetworkFailures": network_failures,
+                "oidcEndpointProbe": endpoint_probe(),
+            }
+            (OUT / "cli-oidc-failure.json").write_text(
+                json.dumps(diagnostic, indent=2, sort_keys=True) + "\n", encoding="utf-8",
+            )
+            raise RuntimeError(
+                "Real browser OIDC/PKCE flow did not reach the loopback callback "
+                f"(reason={reason}, route={diagnostic['route']}, providerFormSeen={provider_form_seen}, "
+                f"credentialsSubmitted={login_submitted}, browserClosed={browser_closed}, "
+                f"pageClosed={page_closed}, interactionError={interaction_error}, "
+                f"networkErrors={','.join(item['chromiumErrorCode'] for item in network_failures) or 'none'})"
+            )
+
         while time.monotonic() < deadline:
-            url = page.url
+            if browser_closed or page_closed:
+                fail("browser_or_page_closed")
+            try:
+                url = page.url
+            except Exception as exc:
+                interaction_error = type(exc).__name__
+                fail("browser_target_unavailable")
             if url.startswith("http://127.0.0.1:8765/callback"):
                 return
-            if "chrome-error://" in url or "ERR_CERT" in (page.title() if page.url else ""):
-                raise RuntimeError("Chromium could not validate the Quickstart private CA")
+            try:
+                title = page.title() if url else ""
+            except Exception as exc:
+                interaction_error = type(exc).__name__
+                fail("browser_target_unavailable")
+            if "chrome-error://" in url or "ERR_CERT" in title:
+                fail("browser_certificate_or_navigation_error")
             try:
                 if "keycloak.localhost" in url and page.locator("#username").is_visible(timeout=500):
+                    provider_form_seen = True
                     if not login_submitted:
                         page.locator("#username").fill("kordex-admin")
                         page.locator("#password").fill(PASSWORD)
@@ -272,12 +408,13 @@ class OIDCBrowser:
                         login_submitted = True
                         self.login_count += 1
                 if page.locator("body").inner_text(timeout=300).find("Sign-in failed") >= 0:
-                    raise RuntimeError("The isolated OIDC test identity was rejected by Keycloak")
+                    fail("provider_rejected_test_identity")
             except Exception as exc:
                 if isinstance(exc, RuntimeError):
                     raise
+                interaction_error = type(exc).__name__
             time.sleep(0.2)
-        raise RuntimeError(f"Real browser OIDC/PKCE flow did not reach the loopback callback (host={page.url.split('/')[2] if '://' in page.url else 'unknown'})")
+        fail("callback_timeout")
 
     def run_cli(self, command: list[str], *, setup_admin: bool = False, timeout: int = 1800) -> tuple[dict[str, Any], float]:
         output_buffer = io.StringIO()
