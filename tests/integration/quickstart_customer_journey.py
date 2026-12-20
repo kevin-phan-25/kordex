@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
@@ -16,6 +17,8 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from typing import Any
 from urllib.error import URLError
@@ -49,6 +52,19 @@ IMAGE_REPOSITORIES = {
 }
 QUICKSTART_LOCK = json.loads((ROOT / "scripts/quickstart-images.lock.json").read_text())
 IMAGE_BUILD_EVIDENCE = json.loads((Path(os.environ["RUNNER_TEMP"]) / "kordex-quickstart-image-lock.json").read_text())
+
+
+class _TLSProbeHandler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        self.send_response(204)
+        self.end_headers()
+
+    def log_message(self, _format: str, *_args: Any) -> None:
+        return
+
+
+class _TLSProbeServer(ThreadingHTTPServer):
+    daemon_threads = True
 
 
 def run(args: list[str], *, timeout: int = 300, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -92,8 +108,142 @@ class OIDCBrowser:
         self.env = os.environ.copy()
         self.env.update({"HOME": str(self.browser_home), "BROWSER": str(self.launcher), "KORDEX_QA_BROWSER": "1"})
         self.pw = sync_playwright().start()
+        self.api_pw = None
+        self.node_ca_bundle: Path | None = None
         self.browser: Browser | None = None
         self.login_count = 0
+
+    def _start_api_client_with_ca(self, ca_cert: Path) -> None:
+        """Start Playwright's Node driver with the generated Quickstart CA trusted."""
+        if os.environ.get("NODE_TLS_REJECT_UNAUTHORIZED") == "0":
+            raise RuntimeError("Playwright API TLS verification is disabled by the environment")
+        if ca_cert.is_symlink() or not ca_cert.is_file() or ca_cert.stat().st_size > 65536:
+            raise RuntimeError("Generated Quickstart CA is missing or unsafe for API-client trust setup")
+        ca_bytes = ca_cert.read_bytes()
+        if b"-----BEGIN CERTIFICATE-----" not in ca_bytes or b"-----END CERTIFICATE-----" not in ca_bytes:
+            raise RuntimeError("Generated Quickstart CA is not a PEM certificate")
+        try:
+            ssl.create_default_context(cafile=str(ca_cert))
+        except (OSError, ssl.SSLError):
+            raise RuntimeError("Generated Quickstart CA could not be loaded for TLS verification") from None
+
+        # Node reads NODE_EXTRA_CA_CERTS only when its process starts. The first
+        # Playwright driver must start earlier to control the installer-launched
+        # browser, before Quickstart has generated this CA. A second driver keeps
+        # browser control intact and supplies the same CA to APIRequestContext.
+        bundle_parts: list[bytes] = []
+        existing_bundle = os.environ.get("NODE_EXTRA_CA_CERTS")
+        if existing_bundle:
+            existing_path = Path(existing_bundle)
+            if existing_path.is_symlink() or not existing_path.is_file() or existing_path.stat().st_size > 1024 * 1024:
+                raise RuntimeError("Existing Node extra-CA configuration cannot be safely preserved")
+            bundle_parts.append(existing_path.read_bytes())
+        bundle_parts.append(ca_bytes)
+        fd, bundle_name = tempfile.mkstemp(prefix="playwright-extra-ca-", suffix=".pem", dir=OUT)
+        self.node_ca_bundle = Path(bundle_name)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as bundle_file:
+                bundle_file.write(b"\n".join(bundle_parts))
+            old_value = os.environ.get("NODE_EXTRA_CA_CERTS")
+            os.environ["NODE_EXTRA_CA_CERTS"] = str(self.node_ca_bundle)
+            try:
+                self.api_pw = sync_playwright().start()
+            finally:
+                if old_value is None:
+                    os.environ.pop("NODE_EXTRA_CA_CERTS", None)
+                else:
+                    os.environ["NODE_EXTRA_CA_CERTS"] = old_value
+        except Exception:
+            self.node_ca_bundle.unlink(missing_ok=True)
+            self.node_ca_bundle = None
+            raise
+
+    @staticmethod
+    def _unrelated_ca_server() -> tuple[_TLSProbeServer, threading.Thread, Path, str]:
+        fixture_dir = Path(tempfile.mkdtemp(prefix="unrelated-ca-", dir=OUT))
+        ca_key = fixture_dir / "ca.key"
+        ca_crt = fixture_dir / "ca.crt"
+        leaf_key = fixture_dir / "server.key"
+        leaf_csr = fixture_dir / "server.csr"
+        leaf_crt = fixture_dir / "server.crt"
+        extensions = fixture_dir / "server.ext"
+        commands = [
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(ca_key),
+             "-out", str(ca_crt), "-days", "2", "-subj", "/CN=KORDEX unrelated test CA",
+             "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign"],
+            ["openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", str(leaf_key),
+             "-out", str(leaf_csr), "-subj", "/CN=127.0.0.1"],
+        ]
+        for command in commands:
+            subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30)
+        extensions.write_text(
+            "subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\n"
+            "keyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n",
+            encoding="ascii",
+        )
+        subprocess.run(
+            ["openssl", "x509", "-req", "-in", str(leaf_csr), "-CA", str(ca_crt), "-CAkey", str(ca_key),
+             "-CAcreateserial", "-out", str(leaf_crt), "-days", "2", "-extfile", str(extensions)],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30,
+        )
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(str(leaf_crt), str(leaf_key))
+        server = _TLSProbeServer(("127.0.0.1", 0), _TLSProbeHandler)
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        url = f"https://127.0.0.1:{server.server_address[1]}/trust-probe"
+        return server, thread, fixture_dir, url
+
+    def verify_api_client_ca_trust(self, dashboard_url: str) -> dict[str, Any]:
+        if self.api_pw is None:
+            raise RuntimeError("Playwright API client was not initialized with the Quickstart CA")
+        client = self.api_pw.request.new_context()
+        try:
+            try:
+                trusted_response = client.get(dashboard_url + "/api/session", timeout=15000)
+            except Exception:
+                raise RuntimeError("Playwright API client did not trust the generated Quickstart CA") from None
+            if trusted_response.status != 401:
+                raise RuntimeError("Unauthenticated Quickstart session probe returned an unexpected status")
+
+            server, thread, fixture_dir, unrelated_url = self._unrelated_ca_server()
+            try:
+                try:
+                    client.get(unrelated_url, timeout=10000)
+                except Exception as exc:
+                    error = str(exc).lower()
+                    certificate_failure = any(marker in error for marker in (
+                        "unable to verify the first certificate", "self-signed certificate",
+                        "unable to get local issuer certificate", "unable_to_verify_leaf_signature",
+                        "self_signed_cert_in_chain", "unable_to_get_issuer_cert_locally",
+                    ))
+                    if not certificate_failure:
+                        raise RuntimeError("Unrelated-CA probe failed for a reason other than certificate rejection") from None
+                else:
+                    raise RuntimeError("Playwright API client accepted a certificate signed by an unrelated CA")
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+                shutil.rmtree(fixture_dir, ignore_errors=True)
+        finally:
+            client.dispose()
+        return {"quickstartCaAccepted": True, "unrelatedCaRejected": True,
+                "tlsVerificationBypass": False, "unauthenticatedSessionStatus": trusted_response.status}
+
+    def api_get_with_browser_state(self, page: Page, url: str) -> Any:
+        if self.api_pw is None:
+            raise RuntimeError("Playwright API client was not initialized with the Quickstart CA")
+        api_context = self.api_pw.request.new_context(storage_state=page.context.storage_state())
+        try:
+            try:
+                return api_context.get(url, timeout=15000)
+            except Exception:
+                raise RuntimeError("Playwright API request failed with the trusted Quickstart CA") from None
+        finally:
+            api_context.dispose()
 
     def _connect(self) -> Browser:
         if self.browser:
@@ -188,6 +338,8 @@ class OIDCBrowser:
 
     def dashboard_login(self, dashboard_url: str, oidc_issuer: str, ca_cert: Path) -> dict[str, Any]:
         started = time.monotonic()
+        self._start_api_client_with_ca(ca_cert)
+        api_ca_trust = self.verify_api_client_ca_trust(dashboard_url)
         page = self._page(new=True)
         page.goto(dashboard_url, wait_until="domcontentloaded", timeout=30000)
         if "/login" not in page.url:
@@ -293,11 +445,12 @@ class OIDCBrowser:
                 f"interactionError={diagnostic['browserInteractionErrorType']}, "
                 f"networkErrors={','.join(item['chromiumErrorCode'] for item in network_failures) or 'none'})"
             )
-        response = page.request.get(dashboard_url + "/api/session", timeout=15000)
+        response = self.api_get_with_browser_state(page, dashboard_url + "/api/session")
         if response.status != 200:
             raise RuntimeError(f"Dashboard browser session was not established (HTTP {response.status})")
         return {"result": "PASS", "sessionStatus": response.status, "authenticatedRoute": "/overview",
-                "loginFormSubmitted": submitted, "elapsedSeconds": round(time.monotonic() - started, 2),
+                "loginFormSubmitted": submitted, "apiClientCaTrust": api_ca_trust,
+                "elapsedSeconds": round(time.monotonic() - started, 2),
                 "sessionCookie": "HTTP-only session established; value not recorded"}
 
     def capture_fleet_dashboard(self, dashboard_url: str, clusters: tuple[str, str]) -> dict[str, Any]:
@@ -305,7 +458,7 @@ class OIDCBrowser:
         page.goto(dashboard_url + "/fleet?tab=clusters", wait_until="domcontentloaded", timeout=30000)
         for name in clusters:
             page.get_by_text(name, exact=True).wait_for(timeout=60000)
-        response = page.request.get(dashboard_url + "/api/session", timeout=15000)
+        response = self.api_get_with_browser_state(page, dashboard_url + "/api/session")
         if response.status != 200:
             raise RuntimeError("Dashboard lost its authenticated session before fleet verification")
         page.screenshot(path=str(OUT / "dashboard-authenticated.png"), full_page=True)
@@ -317,7 +470,7 @@ class OIDCBrowser:
         page.goto(dashboard_url + "/overview", wait_until="domcontentloaded", timeout=30000)
         page.get_by_role("button", name="Sign out").click()
         page.wait_for_url(re.compile(r".*/login(?:\?.*)?$"), timeout=90000)
-        response = page.request.get(dashboard_url + "/api/session", timeout=15000)
+        response = self.api_get_with_browser_state(page, dashboard_url + "/api/session")
         if response.status != 401:
             raise RuntimeError(f"Dashboard logout left the local session active (HTTP {response.status})")
         return {"result": "PASS", "loginRouteRestored": True, "sessionStatusAfterLogout": response.status,
@@ -328,7 +481,13 @@ class OIDCBrowser:
             if self.browser:
                 self.browser.close()
         finally:
-            self.pw.stop()
+            try:
+                if self.api_pw is not None:
+                    self.api_pw.stop()
+            finally:
+                self.pw.stop()
+                if self.node_ca_bundle is not None:
+                    self.node_ca_bundle.unlink(missing_ok=True)
 
 
 def context_uid(context: str) -> str:
