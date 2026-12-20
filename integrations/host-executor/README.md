@@ -94,16 +94,42 @@ Removing the config is a separate explicit option. Do not remove or restore
 host replay state while that node identity or an operation may still be
 authoritative.
 
-The profile currently supports only offline Debian 13 `UpgradePackages`; it
-does not support RHEL, reboot, kernel changes, arbitrary dependency resolution,
-or datastore/VM recovery. The local journal is replay protection on the current
+The baseline `kordex.os-upgrade.debian.restricted.v1` profile supports only
+offline Debian 13 `UpgradePackages` with `Reboot: Never`. A second, separate
+`kordex.os-upgrade.debian.restricted-kernel.v1` profile composes exact-kernel
+package maintenance through the same `UpgradePackages` operation. It requires
+the digest-pinned `linux-image-<ExpectedKernelVersion>` artifact, a required
+reboot policy, systemd as PID 1, protected GRUB configuration passing
+`grub-script-check`, and verified current and target kernel/initramfs files.
+BIOS and UEFI with Secure Boot disabled are supported; enabled or unreadable
+UEFI Secure Boot state is rejected until the target image signing chain is
+qualified.
+Only the exact versioned target kernel package may be absent before apply;
+other packages must be fully installed and strictly upgraded. A durable
+`packages-verified` marker must exist before the Operator-authorized reboot
+phase. The helper persists reboot intent before calling fixed
+`systemctl reboot --no-block`, then verifies the same machine ID, changed boot
+ID, exact running kernel, package state, and GRUB artifacts before it records
+`reboot-verified`. The entrypoint still accepts no caller-selected command or
+reboot executable.
+
+The restricted kernel profile is source-tested but not VM runtime-qualified.
+It does not support non-GRUB Debian boot setups, RHEL, arbitrary dependency
+resolution, or datastore/VM recovery. The local journal is replay protection on the current
 host filesystem, not anti-rollback protection against privileged disk or VM
 snapshot restoration. Kordex cluster fencing and authority recovery remain
-required. Recovery inspection requires a fresh Hub-signed authorization for
+required. Recovery inspection requires a valid Hub-signed authorization for
 the same campaign snapshot, operation, policy revision, node, plan and fencing
-generation; it verifies package state without repeating `dpkg`. It cannot
-repair an incomplete package transaction. An ambiguous or partial operation
-must remain fenced for the existing intervention/replacement recovery path.
+generation; it verifies package state without repeating `dpkg`. Kernel reboot
+continuation additionally requires the exact original signed command and the
+Operator's durable reboot authorization derived from its verified apply
+checkpoint. The helper itself does not independently attest with a host-held
+key: Ansible receives its result over SSH authenticated by the pinned host key,
+and the Agent signs the resulting KORDEX report. This authenticates the
+Agent's report and the SSH peer in that session, not hardware-backed host
+attestation. The helper cannot repair an incomplete package transaction. An
+ambiguous or partial operation must remain fenced for the existing
+intervention/replacement recovery path.
 
 ## Tests
 

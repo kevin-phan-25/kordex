@@ -85,6 +85,7 @@ func buildOrganizationRouteAccess() map[string]routeAccess {
 	}
 	add(routeViewer,
 		"GET /v1/organizations/{organizationID}",
+		"GET /v1/organizations/{organizationID}/recovery-policy",
 		"GET /v1/organizations/{organizationID}/sites",
 		"GET /v1/organizations/{organizationID}/fleets",
 		"GET /v1/organizations/{organizationID}/clusters",
@@ -94,6 +95,7 @@ func buildOrganizationRouteAccess() map[string]routeAccess {
 		"GET /v1/organizations/{organizationID}/maintenance-readiness",
 		"POST /v1/organizations/{organizationID}/maintenance-plans/dry-run",
 		"GET /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}",
+		"GET /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries",
 		"GET /v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements/{retirementID}",
 		"GET /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-keys",
 		"GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads",
@@ -126,6 +128,7 @@ func buildOrganizationRouteAccess() map[string]routeAccess {
 	add(routeOperator,
 		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens/cancel",
 		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}/cancel",
+		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-candidates/retire",
 		"POST /v1/organizations/{organizationID}/workloads/log-requests",
 		"GET /v1/organizations/{organizationID}/workloads/log-requests/{requestID}",
 		"POST /v1/organizations/{organizationID}/sites",
@@ -153,6 +156,7 @@ func buildOrganizationRouteAccess() map[string]routeAccess {
 	)
 	add(routeOperatorOrApprover, "POST /v1/organizations/{organizationID}/campaigns/{campaignID}/resume")
 	add(routeAdministrator,
+		"PUT /v1/organizations/{organizationID}/recovery-policy",
 		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/abandon",
 		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements",
 		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-key-rotations",

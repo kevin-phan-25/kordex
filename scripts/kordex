@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
+tool_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ "${1:-}" == "doctor" ]]; then
+  shift
+  exec "$tool_dir/kordex-doctor" "$@"
+fi
+exec python3 "$tool_dir/kordex_quickstart.py" "$@"

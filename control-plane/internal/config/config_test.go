@@ -7,8 +7,14 @@ func TestSecureDefaults(t *testing.T) {
 	t.Setenv("KORDEX_ADMIN_TOKEN", "a-long-test-token-with-32-characters")
 	t.Setenv("KORDEX_LISTEN_ADDRESS", "")
 	t.Setenv("KORDEX_LOCAL_DEVELOPMENT", "")
+	t.Setenv("KORDEX_REQUIRE_TWO_PERSON_RECOVERY", "")
+	t.Setenv("KORDEX_RECOVERY_REQUIRED_ACR", "")
 	if _, err := Load(); err != nil {
 		t.Fatal(err)
+	}
+	defaults, err := Load()
+	if err != nil || !defaults.RequireTwoPersonRecovery {
+		t.Fatalf("two-person recovery is not the secure default: enabled=%v err=%v", defaults.RequireTwoPersonRecovery, err)
 	}
 	t.Setenv("KORDEX_LISTEN_ADDRESS", ":8080")
 	if _, err := Load(); err == nil {
@@ -21,6 +27,32 @@ func TestSecureDefaults(t *testing.T) {
 	t.Setenv("KORDEX_ADMIN_TOKEN", "short")
 	if _, err := Load(); err == nil {
 		t.Fatal("accepted weak token")
+	}
+}
+
+func TestSingleOwnerRecoveryRequiresOIDCAndConfiguredStepUp(t *testing.T) {
+	for _, name := range []string{"DATABASE_URL", "KORDEX_ADMIN_TOKEN", "KORDEX_LOCAL_DEVELOPMENT", "KORDEX_LISTEN_ADDRESS", "KORDEX_OIDC_ISSUER", "KORDEX_OIDC_AUDIENCE", "KORDEX_RECOVERY_REQUIRED_ACR", "KORDEX_REQUIRE_TWO_PERSON_RECOVERY", "KORDEX_OIDC_TOKEN_MODE", "KORDEX_OIDC_ACCESS_CLIENT_ID", "KORDEX_OIDC_ACCESS_REQUIRED_SCOPES", "PORT"} {
+		t.Setenv(name, "")
+	}
+	t.Setenv("DATABASE_URL", "postgres://db/kordex?sslmode=verify-full")
+	t.Setenv("KORDEX_LISTEN_ADDRESS", ":8080")
+	t.Setenv("KORDEX_REQUIRE_TWO_PERSON_RECOVERY", "false")
+	if _, err := Load(); err == nil {
+		t.Fatal("single-owner recovery was accepted without OIDC and ACR step-up")
+	}
+	t.Setenv("KORDEX_OIDC_ISSUER", "https://identity.example/realms/kordex")
+	t.Setenv("KORDEX_OIDC_AUDIENCE", "kordex-api")
+	if _, err := Load(); err == nil {
+		t.Fatal("single-owner recovery was accepted without configured strong-authentication ACR")
+	}
+	t.Setenv("KORDEX_RECOVERY_REQUIRED_ACR", "urn:kordex:recovery:mfa")
+	cfg, err := Load()
+	if err != nil || cfg.RequireTwoPersonRecovery || cfg.AllowBootstrap || cfg.RecoveryRequiredACR != "urn:kordex:recovery:mfa" {
+		t.Fatalf("personal recovery configuration is not OIDC-only and step-up bound: %+v err=%v", cfg, err)
+	}
+	t.Setenv("KORDEX_REQUIRE_TWO_PERSON_RECOVERY", "sometimes")
+	if _, err = Load(); err == nil {
+		t.Fatal("accepted ambiguous recovery governance configuration")
 	}
 }
 func TestDatabaseTLS(t *testing.T) {

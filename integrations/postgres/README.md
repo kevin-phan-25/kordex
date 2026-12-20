@@ -1,5 +1,11 @@
 # PostgreSQL 17 image candidate
 
+The PR candidate adds a native ARM64 BusyBox source-build path from the pinned
+Alpine aports recipe in `../alpine-busybox/source.lock`. Before release, the
+image must verify package hashes and the ephemeral APK signature, then pass
+the existing image scan, SBOM, and runtime checks. The signing private key is
+confined to the disposable builder; the final image must not retain that key.
+
 The current GKE private-lab overlay pins PostgreSQL image index
 `sha256:526f86d93c6ea08fd3f1fe5605650cacc781b2c6013169a0ad8f42c7d3d84f32`.
 The candidate base is

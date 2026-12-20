@@ -32,6 +32,22 @@ type APIError struct {
 	Reason string
 }
 
+const ErrorRecoveryCandidateConsumed = "recovery_candidate_consumed"
+
+// RecoveryCandidateConsumedError carries the authenticated old registration
+// from the cluster Lease so Runner can replace a replayed candidate while
+// preserving the permanent registration and recovery audit chain.
+type RecoveryCandidateConsumedError struct {
+	OldRegistrationID string
+	Cause             error
+}
+
+func (e *RecoveryCandidateConsumedError) Error() string {
+	return "registration recovery candidate was consumed"
+}
+
+func (e *RecoveryCandidateConsumedError) Unwrap() error { return e.Cause }
+
 func (e *APIError) Error() string {
 	return fmt.Sprintf("management API status %d (%s)", e.Status, e.Code)
 }

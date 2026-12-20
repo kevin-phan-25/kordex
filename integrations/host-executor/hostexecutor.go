@@ -62,10 +62,11 @@ type Config struct {
 }
 
 type Request struct {
-	Phase          string                      `json:"phase"`
-	ExpectedBootID string                      `json:"expectedBootId,omitempty"`
-	Command        protocol.MaintenanceCommand `json:"command"`
-	Policy         protocol.UpgradePolicy      `json:"policy"`
+	Phase            string                      `json:"phase"`
+	ExpectedBootID   string                      `json:"expectedBootId,omitempty"`
+	RebootAuthorized bool                        `json:"rebootAuthorized,omitempty"`
+	Command          protocol.MaintenanceCommand `json:"command"`
+	Policy           protocol.UpgradePolicy      `json:"policy"`
 }
 
 type Result struct {
@@ -93,6 +94,9 @@ type Result struct {
 	BootIDBefore           string                         `json:"bootIdBefore,omitempty"`
 	BootIDAfter            string                         `json:"bootIdAfter,omitempty"`
 	KernelVersion          string                         `json:"kernelVersion,omitempty"`
+	ExpectedKernelVersion  string                         `json:"expectedKernelVersion,omitempty"`
+	RebootRequired         bool                           `json:"rebootRequired,omitempty"`
+	Rebooted               bool                           `json:"rebooted,omitempty"`
 	Outcome                string                         `json:"outcome"`
 	Packages               map[string]string              `json:"packages,omitempty"`
 	ActionMarker           *protocol.ActionMarkerEvidence `json:"actionMarker,omitempty"`
@@ -115,6 +119,13 @@ type Engine struct {
 	BootIDPath         string
 	KernelVersionPath  string
 	RebootRequiredPath string
+	BootDirectory      string
+	GrubConfigPath     string
+	GrubCheckPath      string
+	PID1CommPath       string
+	EFIDirectoryPath   string
+	SecureBootVarPath  string
+	SystemctlPath      string
 	ArtifactRoot       string
 	StateRoot          string
 	MarkerRoot         string
@@ -148,16 +159,19 @@ type auditEvent struct {
 }
 
 type durableActionMarker struct {
-	Version      int                   `json:"version"`
-	OperationID  string                `json:"operationId"`
-	ActionDigest string                `json:"actionDigest"`
-	NodeUID      string                `json:"nodeUid"`
-	MachineID    string                `json:"machineId"`
-	BootID       string                `json:"bootId"`
-	Phase        string                `json:"phase"`
-	Sequence     int64                 `json:"sequence"`
-	Packages     []protocol.PackagePin `json:"packages"`
-	UpdatedAt    time.Time             `json:"updatedAt"`
+	Version               int                   `json:"version"`
+	OperationID           string                `json:"operationId"`
+	ActionDigest          string                `json:"actionDigest"`
+	NodeUID               string                `json:"nodeUid"`
+	MachineID             string                `json:"machineId"`
+	BootID                string                `json:"bootId"`
+	BootIDAfter           string                `json:"bootIdAfter,omitempty"`
+	ExpectedKernelVersion string                `json:"expectedKernelVersion,omitempty"`
+	RebootRequired        bool                  `json:"rebootRequired,omitempty"`
+	Phase                 string                `json:"phase"`
+	Sequence              int64                 `json:"sequence"`
+	Packages              []protocol.PackagePin `json:"packages"`
+	UpdatedAt             time.Time             `json:"updatedAt"`
 }
 
 func (r Result) auditEvent(outcome string, at time.Time) auditEvent {
@@ -253,8 +267,12 @@ func (e *Engine) RunContext(parent context.Context, input []byte) (Result, error
 		return result, err
 	}
 	permit, err := protocol.DecodeMaintenance(req.Command, keys)
-	if err != nil || !permit.Fresh(e.now()) {
-		return result, errors.New("maintenance authorization is invalid or expired")
+	if err != nil {
+		return result, errors.New("maintenance authorization is invalid")
+	}
+	now := e.now()
+	if now.Before(permit.NotBefore) || permit.IssuedAt.After(now.Add(5*time.Second)) {
+		return result, errors.New("maintenance authorization is not yet valid")
 	}
 	// Host execution is campaign-only. This preserves Kordex's existing
 	// campaign authorization and separation-of-duties boundary; the helper
@@ -268,18 +286,32 @@ func (e *Engine) RunContext(parent context.Context, input []byte) (Result, error
 		permit.Action != protocol.UpgradePackages {
 		return result, errors.New("maintenance authorization is outside this host profile")
 	}
+	kernelProfile := req.Policy.PlaybookCatalogID == protocol.DebianRestrictedKernelCatalogID
 	if err := req.Policy.Validate(); err != nil || req.Policy.OSFamily != "debian" || req.Policy.OSID != "debian" ||
 		req.Policy.OSMajor != "13" || req.Policy.SchemaVersion != 2 || req.Policy.ArtifactMode != "OfflineArtifacts" ||
-		req.Policy.PlaybookCatalogID != "kordex.os-upgrade.debian.restricted.v1" {
+		(req.Policy.PlaybookCatalogID != protocol.DebianRestrictedCatalogID && !kernelProfile) {
 		return result, errors.New("host profile accepts only digest-pinned offline Debian 13 packages")
 	}
-	if (req.Phase != "apply" && req.Phase != "inspect") || !protocol.ValidUUID(req.ExpectedBootID) {
-		return result, errors.New("host profile requires an apply or recovery-inspection phase bound to the observed boot identity")
+	validPhase := req.Phase == "apply" || req.Phase == "inspect"
+	if kernelProfile {
+		validPhase = validPhase || req.Phase == "reboot" || req.Phase == "verify-reboot"
 	}
-	if req.Policy.Reboot != protocol.RebootNever {
-		return result, errors.New("restricted Debian host profile does not authorize reboot operations")
+	if !validPhase || !protocol.ValidUUID(req.ExpectedBootID) {
+		return result, errors.New("host profile requires a supported phase bound to the observed boot identity")
 	}
-	ctx, cancel := context.WithTimeout(parent, req.Policy.ExecutionTimeout)
+	if (!kernelProfile && req.Policy.Reboot != protocol.RebootNever) ||
+		(kernelProfile && (req.Policy.Reboot != protocol.RebootRequired || !req.RebootAuthorized && (req.Phase == "reboot" || req.Phase == "verify-reboot"))) {
+		return result, errors.New("restricted Debian host profile reboot policy or authorization is invalid")
+	}
+	continuation := kernelProfile && (req.Phase == "reboot" || req.Phase == "verify-reboot")
+	if !permit.Fresh(now) && !continuation {
+		return result, errors.New("maintenance authorization expired")
+	}
+	timeout := req.Policy.ExecutionTimeout
+	if continuation {
+		timeout = req.Policy.RebootTimeout
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	planDigest, err := req.Policy.Digest()
 	if err != nil || planDigest != permit.PlanDigest {
@@ -296,28 +328,50 @@ func (e *Engine) RunContext(parent context.Context, input []byte) (Result, error
 	if err != nil || !protocol.ValidUUID(strings.TrimSpace(string(bootID))) {
 		return result, errors.New("host boot identity unavailable")
 	}
-	if strings.TrimSpace(string(bootID)) != req.ExpectedBootID {
+	actualBootID := strings.TrimSpace(string(bootID))
+	if req.Phase == "verify-reboot" {
+		if actualBootID == req.ExpectedBootID {
+			return result, errors.New("host has not advanced its boot identity after the authorized reboot")
+		}
+	} else if actualBootID != req.ExpectedBootID {
 		return result, errors.New("host boot identity differs from the operation checkpoint")
 	}
 	kernel, err := os.ReadFile(e.kernelVersionPath())
 	if err != nil || strings.TrimSpace(string(kernel)) == "" {
 		return result, errors.New("host kernel identity unavailable")
 	}
-	result = Result{OperationID: permit.OperationID, OrganizationID: permit.OrganizationID, ClusterID: permit.ClusterID, ClusterUID: permit.ClusterUID, CampaignID: permit.CampaignID, CampaignStage: permit.CampaignStage, CampaignPlanGeneration: permit.CampaignPlanGeneration, SnapshotDigest: permit.SnapshotDigest, Attempt: permit.Attempt, PolicyName: permit.Policy.Name, PolicyUID: permit.Policy.UID, PolicyGeneration: permit.Policy.Generation, PlanDigest: planDigest, NodeUID: permit.NodeUID, FencingGeneration: permit.FencingGeneration, IssuedAt: permit.IssuedAt.UTC(), NotBefore: permit.NotBefore.UTC(), ExpiresAt: permit.ExpiresAt.UTC(), AuthorizationKeyID: permit.KeyID, SignedCommandDigest: req.Command.Digest(), MachineID: c.MachineID, BootIDBefore: strings.TrimSpace(string(bootID)), BootIDAfter: strings.TrimSpace(string(bootID)), KernelVersion: strings.TrimSpace(string(kernel)), Outcome: "reserved", Packages: map[string]string{}}
+	result = Result{OperationID: permit.OperationID, OrganizationID: permit.OrganizationID, ClusterID: permit.ClusterID, ClusterUID: permit.ClusterUID, CampaignID: permit.CampaignID, CampaignStage: permit.CampaignStage, CampaignPlanGeneration: permit.CampaignPlanGeneration, SnapshotDigest: permit.SnapshotDigest, Attempt: permit.Attempt, PolicyName: permit.Policy.Name, PolicyUID: permit.Policy.UID, PolicyGeneration: permit.Policy.Generation, PlanDigest: planDigest, NodeUID: permit.NodeUID, FencingGeneration: permit.FencingGeneration, IssuedAt: permit.IssuedAt.UTC(), NotBefore: permit.NotBefore.UTC(), ExpiresAt: permit.ExpiresAt.UTC(), AuthorizationKeyID: permit.KeyID, SignedCommandDigest: req.Command.Digest(), MachineID: c.MachineID, BootIDBefore: req.ExpectedBootID, BootIDAfter: actualBootID, KernelVersion: strings.TrimSpace(string(kernel)), ExpectedKernelVersion: req.Policy.ExpectedKernelVersion, Outcome: "reserved", Packages: map[string]string{}}
 	unlock, err := e.lockExecution(ctx)
 	if err != nil {
 		return result, err
 	}
 	defer unlock()
 	currentBootID, err := os.ReadFile(e.bootIDPath())
-	if err != nil || strings.TrimSpace(string(currentBootID)) != req.ExpectedBootID {
-		return result, errors.New("host boot identity changed before restricted execution")
+	if err != nil || (req.Phase != "verify-reboot" && strings.TrimSpace(string(currentBootID)) != req.ExpectedBootID) || (req.Phase == "verify-reboot" && strings.TrimSpace(string(currentBootID)) == req.ExpectedBootID) {
+		return result, errors.New("host boot identity changed unexpectedly before restricted execution")
 	}
 	if req.Phase == "inspect" {
 		if result.BootIDBefore != req.ExpectedBootID {
 			return result, errors.New("host boot identity differs from the recovery checkpoint")
 		}
 		return e.inspectAppliedPackage(ctx, result, req.Policy.Packages)
+	}
+	if req.Phase == "reboot" {
+		return e.beginKernelReboot(ctx, result, req.Policy)
+	}
+	if req.Phase == "verify-reboot" {
+		return e.verifyKernelReboot(ctx, result, req.Policy)
+	}
+	if !permit.Fresh(now) {
+		return result, errors.New("expired authorization cannot start package installation")
+	}
+	if kernelProfile {
+		if err := e.verifySystemdRebootProfile(); err != nil {
+			return e.reject(result, "systemd-reboot-unavailable")
+		}
+		if err := e.verifyKernelBootProfile(ctx, result.KernelVersion); err != nil {
+			return e.reject(result, "current-kernel-boot-profile-invalid")
+		}
 	}
 	if err := e.reserveBound(result); err != nil {
 		return result, err
@@ -337,15 +391,20 @@ func (e *Engine) RunContext(parent context.Context, input []byte) (Result, error
 		if err := e.verifyArtifact(path, pin.ArtifactSHA256); err != nil {
 			return e.reject(result, "artifact-invalid")
 		}
-		installed, err := e.installedPackageVersion(ctx, baseName)
-		if err != nil {
+		installed, absent, err := e.packageVersionState(ctx, baseName)
+		kernelPackageAbsent := kernelProfile && pin.Name == "linux-image-"+req.Policy.ExpectedKernelVersion && absent
+		if err != nil || absent && !kernelPackageAbsent {
 			return e.reject(result, "installed-version-unavailable")
 		}
 		// Only a strict forward upgrade is accepted by this profile. This is
 		// defense in depth; the campaign policy continues to enforce the same
-		// invariant before the request reaches the host.
-		if _, err := e.run(ctx, "/usr/bin/dpkg", "--compare-versions", installed, "lt", pin.Version); err != nil {
-			return e.reject(result, "downgrade-or-noop-rejected")
+		// invariant before the request reaches the host. The exact versioned
+		// kernel package is the sole exception: a new Debian kernel release
+		// uses a new package name that is normally absent before installation.
+		if !kernelPackageAbsent {
+			if _, err := e.run(ctx, "/usr/bin/dpkg", "--compare-versions", installed, "lt", pin.Version); err != nil {
+				return e.reject(result, "downgrade-or-noop-rejected")
+			}
 		}
 		packageValue, err := e.run(ctx, "/usr/bin/dpkg-deb", "--field", path, "Package")
 		if err != nil {
@@ -374,7 +433,10 @@ func (e *Engine) RunContext(parent context.Context, input []byte) (Result, error
 	if len(paths) == 0 {
 		return e.reject(result, "empty-package-set")
 	}
-	if _, err := e.writeActionMarker(result.OperationID, planDigest, result.NodeUID, result.MachineID, result.BootIDBefore, req.Policy.Packages, e.now(), "apply-intent", 1); err != nil {
+	if kernelProfile && result.KernelVersion == req.Policy.ExpectedKernelVersion {
+		return e.reject(result, "expected-kernel-already-running")
+	}
+	if _, err := e.writeActionMarker(result.OperationID, planDigest, result.NodeUID, result.MachineID, result.BootIDBefore, req.Policy.Packages, e.now(), "apply-intent", 1, req.Policy.ExpectedKernelVersion, kernelProfile, ""); err != nil {
 		return e.reject(result, "action-intent-persistence-failed")
 	}
 	args := append([]string{"--install"}, paths...)
@@ -400,14 +462,24 @@ func (e *Engine) RunContext(parent context.Context, input []byte) (Result, error
 	if err != nil || strings.TrimSpace(string(kernelAfter)) != result.KernelVersion {
 		return e.reject(result, "kernel-changed-during-package-operation")
 	}
-	if _, err := os.Lstat(e.rebootRequiredPath()); err == nil {
-		return e.reject(result, "reboot-required-but-not-authorized-by-host-profile")
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return e.reject(result, "reboot-requirement-unavailable")
+	if kernelProfile {
+		if err := e.verifyKernelBootProfile(ctx, req.Policy.ExpectedKernelVersion); err != nil {
+			return e.reject(result, "kernel-boot-artifacts-invalid")
+		}
+		if err := e.verifySystemdRebootProfile(); err != nil {
+			return e.reject(result, "systemd-reboot-unavailable")
+		}
+		result.RebootRequired = true
+	} else {
+		if _, err := os.Lstat(e.rebootRequiredPath()); err == nil {
+			return e.reject(result, "reboot-required-but-not-authorized-by-host-profile")
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return e.reject(result, "reboot-requirement-unavailable")
+		}
 	}
 	result.Outcome = "packages-installed"
 	result.CompletedAt = e.now().UTC()
-	marker, err := e.writeActionMarker(result.OperationID, planDigest, result.NodeUID, result.MachineID, result.BootIDBefore, req.Policy.Packages, result.CompletedAt, "packages-verified", 2)
+	marker, err := e.writeActionMarker(result.OperationID, planDigest, result.NodeUID, result.MachineID, result.BootIDBefore, req.Policy.Packages, result.CompletedAt, "packages-verified", 2, req.Policy.ExpectedKernelVersion, result.RebootRequired, "")
 	if err != nil {
 		return e.reject(result, "action-marker-persistence-failed")
 	}
@@ -419,19 +491,34 @@ func (e *Engine) RunContext(parent context.Context, input []byte) (Result, error
 }
 
 func (e *Engine) installedPackageVersion(ctx context.Context, packageName string) (string, error) {
+	installed, absent, err := e.packageVersionState(ctx, packageName)
+	if err != nil {
+		return "", err
+	}
+	if absent {
+		return "", errors.New("package is absent")
+	}
+	return installed, nil
+}
+
+func (e *Engine) packageVersionState(ctx context.Context, packageName string) (string, bool, error) {
 	output, err := e.run(ctx, "/usr/bin/dpkg-query", "--show", "--showformat=${db:Status-Status}\t${Version}", "--", packageName)
 	if err != nil {
-		return "", errors.New("dpkg package state query failed")
+		var exitError interface{ ExitCode() int }
+		if len(bytes.TrimSpace(output)) == 0 && errors.As(err, &exitError) && exitError.ExitCode() == 1 {
+			return "", true, nil
+		}
+		return "", false, errors.New("dpkg package state query failed")
 	}
 	fields := strings.Split(strings.TrimSuffix(string(output), "\n"), "\t")
 	if len(fields) != 2 || fields[0] != "installed" || !version.MatchString(fields[1]) {
-		return "", errors.New("package is not in the fully installed state")
+		return "", false, errors.New("package is not in the fully installed state")
 	}
-	return fields[1], nil
+	return fields[1], false, nil
 }
 
 func (e *Engine) inspectAppliedPackage(ctx context.Context, result Result, packages []protocol.PackagePin) (Result, error) {
-	if err := e.verifyAcceptedIntent(result); err != nil {
+	if err := e.verifyAcceptedIntent(result, false); err != nil {
 		return result, err
 	}
 	path := filepath.Join(e.markerRoot(), result.OperationID+".json")
@@ -457,13 +544,19 @@ func (e *Engine) inspectAppliedPackage(ctx context.Context, result Result, packa
 		}
 		result.Packages[pin.Name] = pin.Version
 	}
-	if _, err := os.Lstat(e.rebootRequiredPath()); err == nil {
+	if marker.RebootRequired {
+		if marker.ExpectedKernelVersion == "" || e.verifyKernelBootProfile(ctx, marker.ExpectedKernelVersion) != nil {
+			return result, errors.New("expected kernel boot artifacts are not verified; keep node fenced")
+		}
+		result.RebootRequired = true
+		result.ExpectedKernelVersion = marker.ExpectedKernelVersion
+	} else if _, err := os.Lstat(e.rebootRequiredPath()); err == nil {
 		return result, errors.New("package state requires an unauthorized reboot; keep node fenced")
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return result, errors.New("reboot requirement cannot be inspected; keep node fenced")
 	}
 	if marker.Phase == "apply-intent" {
-		evidence, err := e.writeActionMarker(marker.OperationID, marker.ActionDigest, marker.NodeUID, marker.MachineID, marker.BootID, packages, e.now(), "packages-verified", 2)
+		evidence, err := e.writeActionMarker(marker.OperationID, marker.ActionDigest, marker.NodeUID, marker.MachineID, marker.BootID, packages, e.now(), "packages-verified", 2, result.ExpectedKernelVersion, marker.RebootRequired, "")
 		if err != nil {
 			return result, errors.New("recovery marker could not be finalized; keep node fenced")
 		}
@@ -483,7 +576,200 @@ func (e *Engine) inspectAppliedPackage(ctx context.Context, result Result, packa
 	return result, nil
 }
 
-func (e *Engine) verifyAcceptedIntent(result Result) error {
+func (e *Engine) beginKernelReboot(ctx context.Context, result Result, policy protocol.UpgradePolicy) (Result, error) {
+	if policy.PlaybookCatalogID != protocol.DebianRestrictedKernelCatalogID || policy.Reboot != protocol.RebootRequired || !protocol.ValidKernelVersion(policy.ExpectedKernelVersion) {
+		return result, errors.New("host profile does not authorize a kernel reboot")
+	}
+	if err := e.verifyAcceptedIntent(result, true); err != nil {
+		return result, err
+	}
+	marker, err := e.readActionMarker(result.OperationID)
+	if err != nil || marker.ActionDigest != result.PlanDigest || marker.NodeUID != result.NodeUID || marker.MachineID != result.MachineID || marker.BootID != result.BootIDBefore || marker.Phase != "packages-verified" || marker.Sequence != 2 || !marker.RebootRequired || marker.ExpectedKernelVersion != policy.ExpectedKernelVersion || !samePackagePins(marker.Packages, policy.Packages) {
+		return result, errors.New("kernel reboot requires the exact durable package checkpoint; keep node fenced")
+	}
+	if result.KernelVersion == policy.ExpectedKernelVersion {
+		return result, errors.New("kernel reboot checkpoint unexpectedly already runs the target kernel")
+	}
+	if err := e.verifyInstalledPins(ctx, policy.Packages); err != nil {
+		return result, err
+	}
+	if err := e.verifyKernelBootProfile(ctx, policy.ExpectedKernelVersion); err != nil {
+		return result, errors.New("target kernel or bootloader configuration is not bootable; keep node fenced")
+	}
+	if err := e.verifySystemdRebootProfile(); err != nil {
+		return result, err
+	}
+	intent, err := e.writeActionMarker(result.OperationID, result.PlanDigest, result.NodeUID, result.MachineID, result.BootIDBefore, policy.Packages, e.now(), "reboot-intent", 3, policy.ExpectedKernelVersion, true, "")
+	if err != nil {
+		return result, errors.New("durable reboot intent could not be written; keep node fenced")
+	}
+	result.ActionMarker = intent
+	result.RebootRequired = true
+	if err := e.appendAudit(result.auditEvent("kernel-reboot-intent", e.now().UTC())); err != nil {
+		return result, errors.New("reboot intent was written but audit persistence failed; keep node fenced")
+	}
+	if _, err := e.run(ctx, e.systemctlPath(), "reboot", "--no-block"); err != nil {
+		_ = e.appendAudit(result.auditEvent("kernel-reboot-request-failed", e.now().UTC()))
+		return result, errors.New("authorized reboot request failed; durable reboot intent remains and node must stay fenced")
+	}
+	result.Outcome = "kernel-reboot-requested"
+	result.CompletedAt = e.now().UTC()
+	if err := e.appendAudit(result.auditEvent(result.Outcome, result.CompletedAt)); err != nil {
+		return result, errors.New("reboot was requested but audit persistence failed; keep node fenced")
+	}
+	return result, nil
+}
+
+func (e *Engine) verifyKernelReboot(ctx context.Context, result Result, policy protocol.UpgradePolicy) (Result, error) {
+	if policy.PlaybookCatalogID != protocol.DebianRestrictedKernelCatalogID || policy.Reboot != protocol.RebootRequired || !result.RebootAuthorizedForKernel(policy) {
+		return result, errors.New("host profile does not authorize kernel reboot verification")
+	}
+	if err := e.verifyAcceptedIntent(result, true); err != nil {
+		return result, err
+	}
+	marker, err := e.readActionMarker(result.OperationID)
+	if err != nil || marker.ActionDigest != result.PlanDigest || marker.NodeUID != result.NodeUID || marker.MachineID != result.MachineID || marker.BootID != result.BootIDBefore || marker.ExpectedKernelVersion != policy.ExpectedKernelVersion || !marker.RebootRequired || !samePackagePins(marker.Packages, policy.Packages) {
+		return result, errors.New("kernel reboot verification lacks its exact durable checkpoint; keep node fenced")
+	}
+	if marker.Phase != "reboot-intent" && marker.Phase != "reboot-verified" || marker.Sequence != 3 && marker.Sequence != 4 {
+		return result, errors.New("kernel reboot checkpoint has an invalid phase; keep node fenced")
+	}
+	if marker.Phase == "reboot-verified" && marker.BootIDAfter != result.BootIDAfter {
+		return result, errors.New("verified reboot identity differs from the durable checkpoint; keep node fenced")
+	}
+	if result.BootIDAfter == result.BootIDBefore || result.KernelVersion != policy.ExpectedKernelVersion {
+		return result, errors.New("host did not return with the expected new boot identity and kernel; keep node fenced")
+	}
+	if err := e.verifyInstalledPins(ctx, policy.Packages); err != nil {
+		return result, err
+	}
+	if err := e.verifyKernelBootProfile(ctx, policy.ExpectedKernelVersion); err != nil {
+		return result, errors.New("running kernel boot artifacts or bootloader verification failed; keep node fenced")
+	}
+	if marker.Phase == "reboot-intent" {
+		result.ActionMarker, err = e.writeActionMarker(result.OperationID, result.PlanDigest, result.NodeUID, result.MachineID, result.BootIDBefore, policy.Packages, e.now(), "reboot-verified", 4, policy.ExpectedKernelVersion, true, result.BootIDAfter)
+		if err != nil {
+			return result, errors.New("durable post-reboot evidence could not be written; keep node fenced")
+		}
+	} else {
+		markerData, readErr := os.ReadFile(filepath.Join(e.markerRoot(), result.OperationID+".json"))
+		if readErr != nil {
+			return result, errors.New("verified reboot marker cannot be read; keep node fenced")
+		}
+		digest := sha256.Sum256(markerData)
+		result.ActionMarker = &protocol.ActionMarkerEvidence{Version: 1, OperationID: marker.OperationID, ActionDigest: marker.ActionDigest, NodeUID: marker.NodeUID, MachineID: marker.MachineID, BootID: marker.BootIDAfter, Phase: marker.Phase, Sequence: marker.Sequence, SHA256: hex.EncodeToString(digest[:])}
+	}
+	if result.ActionMarker == nil || result.ActionMarker.Validate() != nil {
+		return result, errors.New("post-reboot action marker failed validation; keep node fenced")
+	}
+	result.Outcome = "kernel-reboot-verified"
+	result.RebootRequired = true
+	result.Rebooted = true
+	result.CompletedAt = e.now().UTC()
+	if err := e.appendAudit(result.auditEvent(result.Outcome, result.CompletedAt)); err != nil {
+		return result, errors.New("kernel reboot verified but audit persistence failed; keep node fenced")
+	}
+	return result, nil
+}
+
+func (r Result) RebootAuthorizedForKernel(policy protocol.UpgradePolicy) bool {
+	return policy.Reboot == protocol.RebootRequired && policy.ExpectedKernelVersion != "" && r.ExpectedKernelVersion == policy.ExpectedKernelVersion
+}
+
+func (e *Engine) verifyInstalledPins(ctx context.Context, packages []protocol.PackagePin) error {
+	for _, pin := range packages {
+		installed, err := e.installedPackageVersion(ctx, strings.SplitN(pin.Name, ":", 2)[0])
+		if err != nil || installed != pin.Version {
+			return errors.New("installed package state differs from the signed operation; keep node fenced")
+		}
+	}
+	return nil
+}
+
+func (e *Engine) verifyKernelBootProfile(ctx context.Context, version string) error {
+	if !protocol.ValidKernelVersion(version) {
+		return errors.New("expected kernel version is invalid")
+	}
+	if err := e.verifySecureBootProfile(); err != nil {
+		return err
+	}
+	bootDir := e.bootDirectory()
+	for _, directory := range []string{bootDir, filepath.Dir(e.grubConfigPath())} {
+		info, err := os.Lstat(directory)
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || !trustedOwner(info, e.ownerID()) {
+			return errors.New("boot directory is not a protected root-owned directory")
+		}
+	}
+	vmlinuz := filepath.Join(bootDir, "vmlinuz-"+version)
+	initrd := filepath.Join(bootDir, "initrd.img-"+version)
+	for _, path := range []string{vmlinuz, initrd} {
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Size() == 0 || !trustedOwner(info, e.ownerID()) {
+			return errors.New("expected kernel or initramfs file is absent or unsafe")
+		}
+	}
+	config, err := os.OpenFile(e.grubConfigPath(), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return errors.New("GRUB configuration unavailable")
+	}
+	configInfo, statErr := config.Stat()
+	if statErr != nil {
+		_ = config.Close()
+		return errors.New("GRUB configuration ownership is unsafe")
+	}
+	configOwner, ownerOK := configInfo.Sys().(*syscall.Stat_t)
+	if !ownerOK || configOwner.Uid != e.ownerID() || !configInfo.Mode().IsRegular() || configInfo.Mode().Perm()&0022 != 0 {
+		_ = config.Close()
+		return errors.New("GRUB configuration ownership is unsafe")
+	}
+	configBytes, readErr := io.ReadAll(io.LimitReader(config, 4<<20))
+	_ = config.Close()
+	if readErr != nil || len(configBytes) == 0 || !bytes.Contains(configBytes, []byte("vmlinuz-"+version)) || !bytes.Contains(configBytes, []byte("initrd.img-"+version)) {
+		return errors.New("GRUB does not contain the exact kernel and initramfs boot entry")
+	}
+	if _, err := e.run(ctx, e.grubCheckPath(), e.grubConfigPath()); err != nil {
+		return errors.New("GRUB configuration syntax check failed")
+	}
+	return nil
+}
+
+func trustedOwner(info os.FileInfo, ownerID uint32) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && stat.Uid == ownerID && info.Mode().Perm()&0022 == 0
+}
+
+func (e *Engine) verifySystemdRebootProfile() error {
+	data, err := os.ReadFile(e.pid1CommPath())
+	if err != nil || strings.TrimSpace(string(data)) != "systemd" {
+		return errors.New("restricted kernel reboot requires systemd as PID 1")
+	}
+	return nil
+}
+
+// Secure Boot is accepted only when disabled. UEFI Secure Boot enabled is
+// unsupported until the exact Debian image signing chain is verified.
+func (e *Engine) verifySecureBootProfile() error {
+	directory := e.efiDirectoryPath()
+	info, err := os.Lstat(directory)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("UEFI state is unavailable or unsafe")
+	}
+	f, err := os.OpenFile(e.secureBootVarPath(), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return errors.New("UEFI Secure Boot state cannot be verified")
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 16))
+	if err != nil || len(data) != 5 || data[4] != 0 {
+		return errors.New("UEFI Secure Boot is enabled or its state is unknown; restricted kernel profile does not support this boot configuration")
+	}
+	return nil
+}
+
+func (e *Engine) verifyAcceptedIntent(result Result, requireExactAuthorization bool) error {
 	path := filepath.Join(e.stateRoot(), "operations.jsonl")
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
@@ -493,34 +779,56 @@ func (e *Engine) verifyAcceptedIntent(result Result) error {
 	if err := checkOwnerMode(f, e.ownerID(), 0600); err != nil {
 		return errors.New("host operation journal permissions are unsafe")
 	}
-	stat, err := f.Stat()
-	if err != nil || stat.Size() > 4<<20 {
-		return errors.New("host operation journal exceeds its safe verification bound")
-	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
 		return errors.New("host operation journal cannot be locked")
 	}
 	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	stat, err := f.Stat()
+	if err != nil || stat.Size() > 4<<20 {
+		return errors.New("host operation journal exceeds its safe verification bound")
+	}
 	scanner := bufio.NewScanner(io.LimitReader(f, 4<<20))
 	scanner.Buffer(make([]byte, 1024), 16<<10)
 	accepted := false
+	highestFencingGeneration := e.Config.MinimumFencingGeneration
 	for scanner.Scan() {
 		var event auditEvent
 		if json.Unmarshal(scanner.Bytes(), &event) != nil {
 			return errors.New("host operation journal is corrupt; keep node fenced")
 		}
-		if event.OperationID == result.OperationID && event.OrganizationID == result.OrganizationID && event.ClusterID == result.ClusterID && event.ClusterUID == result.ClusterUID &&
+		if event.FencingGeneration > highestFencingGeneration {
+			highestFencingGeneration = event.FencingGeneration
+		}
+		authorizationMatches := !requireExactAuthorization || event.SignedCommandDigest == result.SignedCommandDigest && event.AuthorizationKeyID == result.AuthorizationKeyID && event.IssuedAt.Equal(result.IssuedAt) && event.NotBefore.Equal(result.NotBefore) && event.ExpiresAt.Equal(result.ExpiresAt)
+		if authorizationMatches && event.OperationID == result.OperationID && event.OrganizationID == result.OrganizationID && event.ClusterID == result.ClusterID && event.ClusterUID == result.ClusterUID &&
 			event.CampaignID == result.CampaignID && event.CampaignStage == result.CampaignStage && event.CampaignPlanGeneration == result.CampaignPlanGeneration && event.SnapshotDigest == result.SnapshotDigest && event.Attempt == result.Attempt &&
 			event.PolicyName == result.PolicyName && event.PolicyUID == result.PolicyUID && event.PolicyGeneration == result.PolicyGeneration &&
-			event.PlanDigest == result.PlanDigest && event.NodeUID == result.NodeUID && event.FencingGeneration == result.FencingGeneration &&
-			event.Outcome == "accepted-intent" {
+			event.PlanDigest == result.PlanDigest && event.NodeUID == result.NodeUID && event.FencingGeneration == result.FencingGeneration && event.Outcome == "accepted-intent" {
 			accepted = true
 		}
 	}
-	if scanner.Err() != nil || !accepted {
-		return errors.New("host operation lacks a durable accepted intent; keep node fenced")
+	if scanner.Err() != nil || !accepted || highestFencingGeneration > result.FencingGeneration {
+		return errors.New("host operation is unaccepted, fenced by newer state, or lacks current identity binding")
 	}
 	return nil
+}
+
+func (e *Engine) readActionMarker(operationID string) (durableActionMarker, error) {
+	var marker durableActionMarker
+	path := filepath.Join(e.markerRoot(), operationID+".json")
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return marker, errors.New("durable host operation marker unavailable")
+	}
+	defer f.Close()
+	if err := checkOwnerMode(f, e.ownerID(), 0600); err != nil {
+		return marker, errors.New("durable host operation marker permissions are unsafe")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, 64<<10))
+	if err != nil || json.Unmarshal(data, &marker) != nil || marker.OperationID != operationID {
+		return durableActionMarker{}, errors.New("durable host operation marker is invalid")
+	}
+	return marker, nil
 }
 
 func (e *Engine) run(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -689,7 +997,7 @@ func (e *Engine) appendAudit(event auditEvent) error {
 	if err != nil || stat.Size() > 4<<20 {
 		return errors.New("host replay journal exceeds its safe verification bound")
 	}
-	if event.Outcome == "inspection-verified" {
+	if event.Outcome == "inspection-verified" || event.Outcome == "kernel-reboot-verified" {
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
 			return errors.New("host replay journal unreadable")
 		}
@@ -718,7 +1026,7 @@ func (e *Engine) appendAudit(event auditEvent) error {
 	return f.Sync()
 }
 
-func (e *Engine) writeActionMarker(operationID, planDigest, nodeUID, hostMachineID, bootID string, packages []protocol.PackagePin, at time.Time, phase string, sequence int64) (*protocol.ActionMarkerEvidence, error) {
+func (e *Engine) writeActionMarker(operationID, planDigest, nodeUID, hostMachineID, bootID string, packages []protocol.PackagePin, at time.Time, phase string, sequence int64, expectedKernel string, rebootRequired bool, bootIDAfter string) (*protocol.ActionMarkerEvidence, error) {
 	directory := e.markerRoot()
 	if err := os.MkdirAll(directory, 0700); err != nil {
 		return nil, errors.New("host action marker directory unavailable")
@@ -727,7 +1035,7 @@ func (e *Engine) writeActionMarker(operationID, planDigest, nodeUID, hostMachine
 	if err != nil || !dirInfo.IsDir() || dirInfo.Mode()&os.ModeSymlink != 0 || checkInfoOwnerMode(dirInfo, e.ownerID(), 0700) != nil {
 		return nil, errors.New("host action marker directory permissions are unsafe")
 	}
-	marker := durableActionMarker{Version: 1, OperationID: operationID, ActionDigest: planDigest, NodeUID: nodeUID, MachineID: hostMachineID, BootID: bootID, Phase: phase, Sequence: sequence, Packages: packages, UpdatedAt: at.UTC()}
+	marker := durableActionMarker{Version: 1, OperationID: operationID, ActionDigest: planDigest, NodeUID: nodeUID, MachineID: hostMachineID, BootID: bootID, BootIDAfter: bootIDAfter, ExpectedKernelVersion: expectedKernel, RebootRequired: rebootRequired, Phase: phase, Sequence: sequence, Packages: packages, UpdatedAt: at.UTC()}
 	data, err := json.Marshal(marker)
 	if err != nil {
 		return nil, errors.New("host action marker encoding failed")
@@ -768,7 +1076,11 @@ func (e *Engine) writeActionMarker(operationID, planDigest, nodeUID, hostMachine
 		return nil, errors.New("host action marker directory flush failed; keep node fenced")
 	}
 	digest := sha256.Sum256(data)
-	evidence := &protocol.ActionMarkerEvidence{Version: 1, OperationID: operationID, ActionDigest: planDigest, NodeUID: nodeUID, MachineID: hostMachineID, BootID: bootID, Phase: marker.Phase, Sequence: marker.Sequence, SHA256: hex.EncodeToString(digest[:])}
+	evidenceBootID := bootID
+	if phase == "reboot-verified" && bootIDAfter != "" {
+		evidenceBootID = bootIDAfter
+	}
+	evidence := &protocol.ActionMarkerEvidence{Version: 1, OperationID: operationID, ActionDigest: planDigest, NodeUID: nodeUID, MachineID: hostMachineID, BootID: evidenceBootID, Phase: marker.Phase, Sequence: marker.Sequence, SHA256: hex.EncodeToString(digest[:])}
 	if evidence.Validate() != nil {
 		return nil, errors.New("host action marker evidence failed validation")
 	}
@@ -787,8 +1099,14 @@ func (e *Engine) replaceVerifiedIntent(path string, final durableActionMarker) e
 	data, readErr := io.ReadAll(io.LimitReader(currentFile, 64<<10))
 	_ = currentFile.Close()
 	var intent durableActionMarker
-	if readErr != nil || json.Unmarshal(data, &intent) != nil || intent.OperationID != final.OperationID || intent.ActionDigest != final.ActionDigest || intent.NodeUID != final.NodeUID || intent.MachineID != final.MachineID || intent.BootID != final.BootID || intent.Phase != "apply-intent" || intent.Sequence != 1 || !samePackagePins(intent.Packages, final.Packages) {
+	if readErr != nil || json.Unmarshal(data, &intent) != nil || intent.OperationID != final.OperationID || intent.ActionDigest != final.ActionDigest || intent.NodeUID != final.NodeUID || intent.MachineID != final.MachineID || intent.ExpectedKernelVersion != final.ExpectedKernelVersion || intent.RebootRequired != final.RebootRequired || !samePackagePins(intent.Packages, final.Packages) {
 		return errors.New("host apply-intent marker identity is invalid")
+	}
+	validTransition := intent.BootID == final.BootID && intent.BootIDAfter == final.BootIDAfter && intent.Phase == "apply-intent" && intent.Sequence == 1 && final.Phase == "packages-verified" && final.Sequence == 2
+	validTransition = validTransition || intent.BootID == final.BootID && intent.BootIDAfter == "" && intent.Phase == "packages-verified" && intent.Sequence == 2 && final.Phase == "reboot-intent" && final.Sequence == 3
+	validTransition = validTransition || intent.BootID == final.BootID && intent.Phase == "reboot-intent" && intent.Sequence == 3 && final.Phase == "reboot-verified" && final.Sequence == 4 && protocol.ValidUUID(final.BootIDAfter) && final.BootIDAfter != intent.BootID
+	if !validTransition {
+		return errors.New("host action marker transition is invalid")
 	}
 	encoded, err := json.Marshal(final)
 	if err != nil {
@@ -958,6 +1276,48 @@ func (e *Engine) rebootRequiredPath() string {
 		return e.RebootRequiredPath
 	}
 	return "/var/run/reboot-required"
+}
+func (e *Engine) bootDirectory() string {
+	if e.BootDirectory != "" {
+		return e.BootDirectory
+	}
+	return "/boot"
+}
+func (e *Engine) grubConfigPath() string {
+	if e.GrubConfigPath != "" {
+		return e.GrubConfigPath
+	}
+	return "/boot/grub/grub.cfg"
+}
+func (e *Engine) grubCheckPath() string {
+	if e.GrubCheckPath != "" {
+		return e.GrubCheckPath
+	}
+	return "/usr/bin/grub-script-check"
+}
+func (e *Engine) pid1CommPath() string {
+	if e.PID1CommPath != "" {
+		return e.PID1CommPath
+	}
+	return "/proc/1/comm"
+}
+func (e *Engine) efiDirectoryPath() string {
+	if e.EFIDirectoryPath != "" {
+		return e.EFIDirectoryPath
+	}
+	return "/sys/firmware/efi"
+}
+func (e *Engine) secureBootVarPath() string {
+	if e.SecureBootVarPath != "" {
+		return e.SecureBootVarPath
+	}
+	return "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+}
+func (e *Engine) systemctlPath() string {
+	if e.SystemctlPath != "" {
+		return e.SystemctlPath
+	}
+	return "/usr/bin/systemctl"
 }
 func (e *Engine) artifactRoot() string {
 	if e.ArtifactRoot != "" {

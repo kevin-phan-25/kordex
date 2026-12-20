@@ -22,6 +22,7 @@ LABEL org.opencontainers.image.title="Kordex PostgreSQL 17 runtime candidate wit
       io.kordex.gosu.source.sha256="207a2045e890d3ca3326027c5f585733085960b401a49dbc00e3bb628c054cf8" \
       io.kordex.gosu.builder="${KORDEX_GOSU_BUILD_BASE}"
 COPY apk-packages-amd64.lock apk-packages-arm64.lock /usr/share/kordex/
+COPY arm64-apks/ /tmp/kordex-arm64-apks/
 COPY --from=gosu-build --chown=0:0 --chmod=0555 /out/gosu /usr/local/bin/gosu
 RUN set -eux; \
     case "$(apk --print-arch)" in \
@@ -31,6 +32,21 @@ RUN set -eux; \
     esac; \
     mkdir -p /tmp/kordex-apks; \
     cp "/usr/share/kordex/apk-packages-${target_arch}.lock" /tmp/kordex-apks/lock.tsv; \
+    if [ "${target_arch}" = arm64 ]; then \
+      (cd /tmp/kordex-arm64-apks && sha256sum -c SHA256SUMS); \
+      grep -Fx 'aports_commit=6237f7c2daa1e39a746a51cc3901a4545d61e3a5' /tmp/kordex-arm64-apks/BUILD-METADATA; \
+      grep -Fx 'apkbuild_sha256=2e0465297d357519f43ce1ee3466eb9c94a96ae7a0c082c457ab8d3c35490e41' /tmp/kordex-arm64-apks/BUILD-METADATA; \
+      grep -Fx 'busybox_version=1.38.0-r13' /tmp/kordex-arm64-apks/BUILD-METADATA; \
+      grep -Fx 'busybox_patch_sha512=4e275bc981a168e2d408d5bf04425ac43c403c285585cc8645dcfdc678fc2d43dad7d82e06a988ecd43a070395d1c61b82ffe5ab6be3c07054458a2b36e83c25' /tmp/kordex-arm64-apks/BUILD-METADATA; \
+      grep -Fx 'builder_image=docker.io/alpinelinux/build-base@sha256:1690349cce6b2336080dc06516ecc148d24b5104861c20f999fdc4e78879ddda' /tmp/kordex-arm64-apks/BUILD-METADATA; \
+      build_key="$(find /tmp/kordex-arm64-apks -maxdepth 1 -type f -name '*.rsa.pub' -print -quit)"; \
+      test -n "${build_key}"; \
+      test "$(find /tmp/kordex-arm64-apks -maxdepth 1 -type f -name '*.rsa.pub' | wc -l)" = 1; \
+      cp "${build_key}" /etc/apk/keys/; \
+      cp /tmp/kordex-arm64-apks/busybox-1.38.0-r13.apk /tmp/kordex-apks/; \
+      cp /tmp/kordex-arm64-apks/busybox-binsh-1.38.0-r13.apk /tmp/kordex-apks/; \
+      cp /tmp/kordex-arm64-apks/ssl_client-1.38.0-r13.apk /tmp/kordex-apks/; \
+    fi; \
     while read -r name version digest; do \
       file="${name}-${version}.apk"; \
       wget -q -O "/tmp/kordex-apks/${file}" "https://dl-cdn.alpinelinux.org/alpine/v3.25/main/${alpine_arch}/${file}"; \
@@ -40,6 +56,12 @@ RUN set -eux; \
     while read -r name version digest; do \
       test "$(apk list --installed "${name}" | cut -d' ' -f1)" = "${name}-${version}"; \
     done < /tmp/kordex-apks/lock.tsv; \
+    if [ "${target_arch}" = arm64 ]; then \
+      for name in busybox busybox-binsh ssl_client; do \
+        test "$(apk list --installed "${name}" | cut -d' ' -f1)" = "${name}-1.38.0-r13"; \
+      done; \
+      rm -f "/etc/apk/keys/$(basename "${build_key}")"; \
+    fi; \
     gosu --version | grep -F 'go1.27.5'; \
     postgres --version | grep -F '17.12'; \
-    rm -rf /tmp/kordex-apks
+    rm -rf /tmp/kordex-apks /tmp/kordex-arm64-apks

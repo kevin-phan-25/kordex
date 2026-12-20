@@ -108,6 +108,7 @@ for relative in README.md images.txt images/platforms.txt images/image-metadata.
   ansible-ee/upgrade.py ansible-ee/upgrade-debian.yml ansible-ee/upgrade-rhel.yml ansible-ee/upgrade_test.py \
   ansible-ee/collections.lock ansible-ee/requirements.lock \
   ansible-ee/apk-packages-amd64.lock ansible-ee/apk-packages-arm64.lock \
+  ansible-ee/arm64-apks/.gitkeep \
   manifests/kustomize/overlays/self-managed/kustomization.yaml \
   manifests/kustomize/overlays/self-managed-private-ca/kustomization.yaml \
   manifests/kustomize/components/private-management-ca/kustomization.yaml \
@@ -323,7 +324,7 @@ bash "$SCRIPT_DIR/verify-offline-tools-lock.sh" \
   "$BUNDLE/bin/tools/offline-tools.signer.pub" \
   "$BUNDLE/bin/tools/offline-tools.helm-signers.txt" >/dev/null
 while IFS=$'\t' read -r name version architecture digest artifact_digest artifact_url verification signer extra || [[ -n "${name:-}" ]]; do
-  [[ -n "${name:-}" && -z "${extra:-}" && ( "$name" == helm || "$name" == kubectl || "$name" == skopeo ) ]] || { echo "malformed offline tools inventory" >&2; exit 1; }
+  [[ -n "${name:-}" && -z "${extra:-}" && ( "$name" == helm || "$name" == kubectl || "$name" == cosign || "$name" == skopeo ) ]] || { echo "malformed offline tools inventory" >&2; exit 1; }
   [[ "$version" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.-]+)?$ ]] || { echo "invalid offline tool version: $version" >&2; exit 1; }
   [[ "$architecture" == linux-amd64 || "$architecture" == linux-arm64 ]] || { echo "invalid offline tool architecture: $architecture" >&2; exit 1; }
   [[ "$digest" =~ ^[a-f0-9]{64}$ ]] || { echo "invalid offline tool checksum: $name/$architecture" >&2; exit 1; }
@@ -350,22 +351,22 @@ while IFS=$'\t' read -r name version architecture digest artifact_digest artifac
   [[ "$actual" == "$digest" ]] || { echo "offline tool checksum mismatch: $key" >&2; exit 1; }
   offline_tools[$key]="$version"
 done < "$BUNDLE/bin/tools/offline-tools.tsv"
-[[ "${#offline_tools[@]}" -eq 4 || "${#offline_tools[@]}" -eq 6 ]] || { echo "offline tools inventory must have four base entries and optional paired Skopeo RPMs" >&2; exit 1; }
+[[ "${#offline_tools[@]}" -eq 6 || "${#offline_tools[@]}" -eq 8 ]] || { echo "offline tools inventory must have Helm, kubectl, and Cosign for both architectures, plus optional paired Skopeo RPMs" >&2; exit 1; }
 for architecture in linux-amd64 linux-arm64; do
-  for name in helm kubectl; do
+  for name in helm kubectl cosign; do
     [[ -n "${offline_tools[$name/$architecture]:-}" ]] || { echo "offline tools inventory is missing $name/$architecture" >&2; exit 1; }
   done
 done
 if [[ -n "${offline_tools[skopeo/linux-amd64]:-}" || -n "${offline_tools[skopeo/linux-arm64]:-}" ]]; then
-  [[ -n "${offline_tools[skopeo/linux-amd64]:-}" && -n "${offline_tools[skopeo/linux-arm64]:-}" ]] || {
+  [[ -n "${offline_tools[skopeo/linux-amd64]:-}" && -n "${offline_tools[skopeo/linux-arm64]:-}" && "${#offline_tools[@]}" -eq 8 ]] || {
     echo "offline tools inventory must include both Skopeo architectures" >&2
     exit 1
   }
 fi
 
 for arch in amd64 arm64; do
-  for binary in kordex kordex-scheduler kordex-agent kordex-operator kordex-keygen kordex-audit-verify kordex-audit-sign kordex-security-audit-export helm kubectl; do
-    if [[ "$binary" == helm || "$binary" == kubectl ]]; then
+  for binary in kordex kordex-scheduler kordex-agent kordex-operator kordex-keygen kordex-audit-verify kordex-audit-sign kordex-security-audit-export helm kubectl cosign; do
+    if [[ "$binary" == helm || "$binary" == kubectl || "$binary" == cosign ]]; then
       relative="bin/tools/linux-$arch/$binary"
     else
       relative="bin/linux-$arch/$binary"

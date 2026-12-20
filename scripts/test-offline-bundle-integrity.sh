@@ -110,7 +110,7 @@ pathlib.Path(path).write_bytes(header)
 PY
     chmod 0755 "$BUNDLE/bin/linux-$arch/$binary"
   done
-  for tool in helm kubectl; do
+  for tool in helm kubectl cosign; do
     python3 - "$BUNDLE/bin/tools/linux-$arch/$tool" "$arch" <<'PY'
 import pathlib
 import struct
@@ -133,13 +133,16 @@ openssl pkey -in "$TMP/tools-private.pem" -pubout -out "$BUNDLE/bin/tools/offlin
 printf '%s\n' 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' > "$BUNDLE/bin/tools/offline-tools.helm-signers.txt"
 : > "$BUNDLE/bin/tools/offline-tools.tsv"
 for arch in linux-amd64 linux-arm64; do
-  for tool in helm kubectl; do
+  for tool in helm kubectl cosign; do
     digest="$(sha256sum "$BUNDLE/bin/tools/$arch/$tool" | awk '{print $1}')"
     if [[ "$tool" == helm ]]; then
       printf '%s\tv1.0.0\t%s\t%s\t%s\thttps://get.helm.sh/helm-v1.0.0-%s.tar.gz\topenpgp\t%s\n' "$tool" "$arch" "$digest" "$digest" "$arch" 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' >> "$BUNDLE/bin/tools/offline-tools.tsv"
-    else
+    elif [[ "$tool" == kubectl ]]; then
       tool_arch="${arch#linux-}"
       printf '%s\tv1.0.0\t%s\t%s\t%s\thttps://dl.k8s.io/release/v1.0.0/bin/linux/%s/kubectl\tcosign-keyless\t%s\n' "$tool" "$arch" "$digest" "$digest" "$tool_arch" 'krel-staging@k8s-releng-prod.iam.gserviceaccount.com|https://accounts.google.com' >> "$BUNDLE/bin/tools/offline-tools.tsv"
+    else
+      printf '%s\tv3.1.4\t%s\t%s\t%s\thttps://github.com/sigstore/cosign/releases/download/v3.1.4/cosign-%s\tcosign-kms\t%s\n' \
+        "$tool" "$arch" "$digest" "$digest" "$arch" 'f4cea466e5e887a45da5031757fa1d32655d83420639dc1758749b744179f126' >> "$BUNDLE/bin/tools/offline-tools.tsv"
     fi
   done
 done
@@ -175,6 +178,8 @@ printf 'apiVersion: kustomize.config.k8s.io/v1alpha1\nkind: Component\n' > "$BUN
 for crd in maintenancecampaigns maintenancepolicies nodemaintenances; do
   printf 'apiVersion: apiextensions.k8s.io/v1\n' > "$BUNDLE/manifests/kustomize/base/crds/operations.kordex.local_$crd.yaml"
 done
+mkdir -p "$BUNDLE/ansible-ee/arm64-apks"
+touch "$BUNDLE/ansible-ee/arm64-apks/.gitkeep"
 for asset in Containerfile README.md build-ee.sh upgrade.py upgrade-debian.yml upgrade-rhel.yml upgrade_test.py collections.lock requirements.lock apk-packages-amd64.lock apk-packages-arm64.lock; do
   printf 'test Ansible EE asset\n' > "$BUNDLE/ansible-ee/$asset"
 done
@@ -708,6 +713,18 @@ openssl pkeyutl -sign -rawin -inkey "$TMP/private.pem" \
   -in "$WITHOUT_KUBECTL/SHA256SUMS" -out "$WITHOUT_KUBECTL/SHA256SUMS.sig"
 if "$ROOT/scripts/verify-offline-bundle.sh" "$WITHOUT_KUBECTL" "$TMP/public.pem" >/dev/null 2>&1; then
   echo "signed bundle without the arm64 kubectl binary was accepted" >&2
+  exit 1
+fi
+
+# The packaged Cosign verifier is a required part of both architecture bundles.
+WITHOUT_COSIGN="$TMP/without-cosign"
+cp -a "$BUNDLE" "$WITHOUT_COSIGN"
+rm "$WITHOUT_COSIGN/bin/tools/linux-arm64/cosign"
+sed -i '\|bin/tools/linux-arm64/cosign|d' "$WITHOUT_COSIGN/SHA256SUMS"
+openssl pkeyutl -sign -rawin -inkey "$TMP/private.pem" \
+  -in "$WITHOUT_COSIGN/SHA256SUMS" -out "$WITHOUT_COSIGN/SHA256SUMS.sig"
+if "$ROOT/scripts/verify-offline-bundle.sh" "$WITHOUT_COSIGN" "$TMP/public.pem" >/dev/null 2>&1; then
+  echo "signed bundle without the arm64 Cosign binary was accepted" >&2
   exit 1
 fi
 

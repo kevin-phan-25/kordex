@@ -12341,6 +12341,335 @@
           }
         }
       }
+    },
+    "/v1/organizations/{organizationID}/recovery-policy": {
+      "parameters": [
+        {
+          "name": "organizationID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getRecoveryApprovalPolicy",
+        "summary": "Read the organization recovery approval mode and prerequisites",
+        "x-kordex-role": "viewer",
+        "security": [
+          {
+            "bootstrapBearer": []
+          },
+          {
+            "oidcBearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Recovery approval policy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecoveryApprovalPolicy"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Request denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Request denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Request denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Request denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "updateRecoveryApprovalPolicy",
+        "summary": "Change recovery governance with recent strong OIDC authentication",
+        "x-kordex-role": "administrator",
+        "x-kordex-requires-recent-oidc-step-up": true,
+        "security": [
+          {
+            "bootstrapBearer": []
+          },
+          {
+            "oidcBearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecoveryApprovalPolicyUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Audited recovery policy update",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "mode",
+                    "auditRecorded"
+                  ],
+                  "properties": {
+                    "mode": {
+                      "type": "string",
+                      "enum": [
+                        "two_person",
+                        "single_owner"
+                      ]
+                    },
+                    "auditRecorded": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Request denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Request denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Request denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Request denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Request denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Request denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-candidates/retire": {
+      "parameters": [
+        {
+          "name": "organizationID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        {
+          "name": "clusterID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      ],
+      "post": {
+        "operationId": "retireUnboundRegistrationRecoveryCandidates",
+        "summary": "Retire unbound replacement Agent candidates",
+        "description": "Consumes pending candidate evidence and records an audit event. Does not approve recovery, change Lease ownership, or alter the permanent cluster registration.",
+        "security": [
+          {
+            "bootstrapBearer": []
+          },
+          {
+            "oidcBearer": []
+          }
+        ],
+        "x-kordex-role": "operator",
+        "x-kordex-requires-recent-oidc-step-up": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "reason"
+                ],
+                "properties": {
+                  "reason": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Unbound candidates were retired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "retiredCandidates"
+                  ],
+                  "properties": {
+                    "retiredCandidates": {
+                      "type": "integer",
+                      "minimum": 1
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid retirement reason",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Membership, role, or recovery assurance denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "An active recovery decision prevents candidate retirement",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No unbound candidate was found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Recovery candidate retirement unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -15069,6 +15398,10 @@
           "clusters": {
             "type": "integer"
           },
+          "connectedClusters": {
+            "type": "integer",
+            "description": "Registered clusters with a valid Agent identity and fresh heartbeat and inventory evidence."
+          },
           "nodes": {
             "type": "integer"
           },
@@ -15086,6 +15419,14 @@
           },
           "disconnectedClusters": {
             "type": "integer"
+          },
+          "expiredIdentities": {
+            "type": "integer",
+            "description": "Active registered clusters whose Agent identity has expired; normal authenticated renewal cannot use an expired identity."
+          },
+          "expiringIdentities": {
+            "type": "integer",
+            "description": "Active registered clusters whose Agent identity expires within 24 hours. This is an early warning and does not represent each Agent's configured renewal window."
           },
           "activeCampaigns": {
             "type": "integer"
@@ -15123,6 +15464,8 @@
           "unhealthyNodes",
           "unknownNodes",
           "disconnectedClusters",
+          "expiredIdentities",
+          "expiringIdentities",
           "activeCampaigns",
           "failedOperations",
           "pendingOperations",
@@ -19575,6 +19918,62 @@
             "items": {
               "type": "string"
             }
+          }
+        }
+      },
+      "RecoveryApprovalPolicy": {
+        "type": "object",
+        "required": [
+          "mode",
+          "singleOwnerRequires",
+          "enterpriseTwoPersonEnforced"
+        ],
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "two_person",
+              "single_owner"
+            ]
+          },
+          "singleOwnerRequires": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Recent configured OIDC ACR step-up, independent local recovery evidence, and Lease/fencing checks."
+          },
+          "enterpriseTwoPersonEnforced": {
+            "type": "boolean"
+          }
+        }
+      },
+      "RecoveryApprovalPolicyUpdate": {
+        "type": "object",
+        "required": [
+          "expectedMode",
+          "mode",
+          "reason"
+        ],
+        "properties": {
+          "expectedMode": {
+            "type": "string",
+            "enum": [
+              "two_person",
+              "single_owner"
+            ]
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "two_person",
+              "single_owner"
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
           }
         }
       }

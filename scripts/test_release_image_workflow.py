@@ -68,11 +68,34 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         self.assertIn("format: cyclonedx", evaluation)
         self.assertIn("output: kordex-${{ matrix.component }}-${{ matrix.arch }}.cdx.json", evaluation)
         self.assertNotIn("matrix.platform }}.cdx.json", evaluation)
+        self.assertIn(
+            "python3 -m pip install --disable-pip-version-check jsonschema==4.23.0 referencing==0.35.1",
+            evaluation,
+        )
+        self.assertLess(
+            evaluation.index("Install pinned SBOM schema validator dependencies"),
+            evaluation.index("Validate SBOM and bind it to the source and platform image"),
+        )
         self.assertIn("scripts/test_postgres_runtime_image.py", evaluation)
         self.assertIn("scripts/test_ansible_ee_runtime_container.py", evaluation)
         self.assertIn("--arch \"${{ matrix.platform == 'linux/arm64' && 'arm64' || 'amd64' }}\"", evaluation)
         self.assertIn("docker save", evaluation)
         self.assertIn("docker load", evaluation)
+
+    def test_all_ci_jobs_install_pinned_sbom_validator_dependencies(self) -> None:
+        for job, next_job, validator in (
+            ("container", "multiarch-runtime-evaluation", "Validate SBOM structure and package inventory"),
+            ("multiarch-runtime-evaluation", "release-images", "Validate SBOM and bind it to the source and platform image"),
+            ("release-images", "assemble-m3-release-evidence", "Validate release SBOM"),
+        ):
+            section = self.workflow.split(f"  {job}:\n", maxsplit=1)[1].split(f"\n  {next_job}:\n", maxsplit=1)[0]
+            with self.subTest(job=job):
+                self.assertIn("Install pinned SBOM schema validator dependencies", section)
+                self.assertIn(
+                    "python3 -m pip install --disable-pip-version-check jsonschema==4.23.0 referencing==0.35.1",
+                    section,
+                )
+                self.assertLess(section.index("Install pinned SBOM schema validator dependencies"), section.index(validator))
 
     def test_release_waits_for_all_current_ci_jobs(self) -> None:
         required = (
@@ -231,6 +254,56 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         self.assertIn('done < /tmp/kordex-apks/lock.tsv;', containerfile)
         self.assertIn('https://dl-cdn.alpinelinux.org/alpine/v3.25/main/', containerfile)
         self.assertIn("USER 1000:1000", containerfile)
+
+    def test_arm64_busybox_uses_a_signed_pinned_source_build(self) -> None:
+        source_lock = (ROOT / "integrations/alpine-busybox/source.lock").read_text(encoding="utf-8")
+        builder = (ROOT / "scripts/build_alpine_busybox_arm64.sh").read_text(encoding="utf-8")
+        self.assertIn("APORTS_COMMIT=6237f7c2daa1e39a746a51cc3901a4545d61e3a5", source_lock)
+        self.assertIn("APORTS_REPOSITORY=https://github.com/alpinelinux/aports.git", source_lock)
+        self.assertIn("APKBUILD_SHA256=2e0465297d357519f43ce1ee3466eb9c94a96ae7a0c082c457ab8d3c35490e41", source_lock)
+        self.assertIn("BUILDER_IMAGE=docker.io/alpinelinux/build-base@sha256:1690349cce6b2336080dc06516ecc148d24b5104861c20f999fdc4e78879ddda", source_lock)
+        self.assertIn("abuild-keygen -a -i -n", builder)
+        self.assertIn("abuild -r", builder)
+        self.assertIn("sha256sum -c SHA256SUMS", builder)
+        self.assertIn("native AArch64 host", builder)
+        self.assertIn("busybox-binsh) printf '%s\\n' \"$metadata\" | grep -Fx 'arch = noarch'", builder)
+        for component in ("postgres", "ansible-ee"):
+            lock = (ROOT / f"integrations/{component}/apk-packages-arm64.lock").read_text(encoding="utf-8")
+            for package in ("busybox ", "busybox-binsh ", "ssl_client "):
+                self.assertNotIn(package, lock)
+            containerfile = (ROOT / f"integrations/{component}/Containerfile").read_text(encoding="utf-8")
+            self.assertIn("COPY arm64-apks/ /tmp/kordex-arm64-apks/", containerfile)
+            self.assertIn("busybox-1.38.0-r13.apk", containerfile)
+            self.assertIn("apk add --no-network", containerfile)
+        evaluation = self.workflow.split("  multiarch-runtime-evaluation:\n", maxsplit=1)[1].split("\n  release-images:\n", maxsplit=1)[0]
+        release = self.release
+        source_job = self.workflow.split("  alpine-busybox-arm64-source:\n", maxsplit=1)[1].split("\n  release-images:\n", maxsplit=1)[0]
+        self.assertIn("matrix.arch == 'arm64' && 'ubuntu-24.04-arm'", evaluation)
+        self.assertIn("scripts/build_alpine_busybox_arm64.sh", evaluation)
+        self.assertIn("matrix.component == 'postgres' || matrix.component == 'ansible-ee'", release)
+        self.assertIn("scripts/build_alpine_busybox_arm64.sh", source_job)
+        self.assertIn('git clone --filter=blob:none --no-checkout "$APORTS_REPOSITORY"', builder)
+        self.assertIn("contents: read", source_job)
+        self.assertIn("packages: write", release)
+        self.assertIn("actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093", release)
+        self.assertIn("alpine-busybox-arm64-source", release)
+        builder = (ROOT / "scripts/build_alpine_busybox_arm64.sh").read_text(encoding="utf-8")
+        self.assertIn("docker run --rm --interactive --pull=always --platform linux/arm64", builder)
+        self.assertIn("<<'BUILDER'", builder)
+
+    def test_x86_64_busybox_runtime_locks_include_the_security_fixed_release(self) -> None:
+        for path in (
+            ROOT / "integrations/ansible-ee/apk-packages-amd64.lock",
+            ROOT / "integrations/postgres/apk-packages-amd64.lock",
+        ):
+            entries = {
+                fields[0]: fields[1]
+                for line in path.read_text(encoding="utf-8").splitlines()
+                if (fields := line.split())
+            }
+            with self.subTest(path=path):
+                for package in ("busybox", "busybox-binsh", "ssl_client"):
+                    self.assertEqual(entries[package], "1.38.0-r13")
 
     def test_ansible_ee_vex_is_limited_to_the_pip_vendor_metadata_finding(self) -> None:
         vex = json.loads((ROOT / "integrations/ansible-ee/ansible-ee.openvex.json").read_text(encoding="utf-8"))

@@ -70,7 +70,7 @@ type MembershipListRepository interface {
 type RegistrationRecoveryAgentRepository interface {
 	RecordRegistrationRecoveryEvidence(context.Context, protocol.RegistrationRecoveryEvidence) error
 	RegistrationRecoveryAuthorization(context.Context, string, string) (store.RegistrationRecoveryBundle, error)
-	CompleteRegistrationRecovery(context.Context, protocol.RegistrationRecoveryCompletion) error
+	CompleteRegistrationRecovery(context.Context, protocol.RegistrationRecoveryCompletion, string) error
 }
 
 type RegistrationRecoveryRepository interface {
@@ -78,7 +78,12 @@ type RegistrationRecoveryRepository interface {
 	InitiateRegistrationRecovery(context.Context, string, string, string, string, string) (store.RegistrationRecovery, error)
 	CancelRegistrationRecovery(context.Context, string, string, string, string, string, *protocol.SignedRegistrationRecoveryCancellationReceipt) error
 	GetRegistrationRecovery(context.Context, string, string, string) (store.RegistrationRecoveryReview, error)
+	GetActiveRegistrationRecovery(context.Context, string, string) (store.RegistrationRecoveryReview, bool, error)
 	ApproveRegistrationRecovery(context.Context, string, string, string, string, string, ed25519.PrivateKey) (protocol.SignedRegistrationRecoveryAuthorization, store.RegistrationRecovery, error)
+}
+
+type RegistrationRecoveryCandidateRetirementRepository interface {
+	RetireUnboundRegistrationRecoveryCandidates(context.Context, string, string, string, string, string) (int, error)
 }
 
 type RegistrationRetirementRepository interface {
@@ -89,10 +94,14 @@ type RegistrationRetirementRepository interface {
 }
 
 func (s *Server) registerFleetRoutes(mux *http.ServeMux) {
+	mux.Handle("GET /v1/organizations/{organizationID}/recovery-policy", s.auth(http.HandlerFunc(s.recoveryPolicyAdmin)))
+	mux.Handle("PUT /v1/organizations/{organizationID}/recovery-policy", s.auth(http.HandlerFunc(s.recoveryPolicyAdmin)))
 	for _, route := range []string{"GET /v1/organizations/{organizationID}/fleets", "POST /v1/organizations/{organizationID}/fleets", "GET /v1/organizations/{organizationID}/clusters", "POST /v1/organizations/{organizationID}/clusters", "GET /v1/organizations/{organizationID}/maintenance-readiness", "POST /v1/organizations/{organizationID}/maintenance-plans/dry-run", "GET /v1/organizations/{organizationID}/workloads/pods", "GET /v1/organizations/{organizationID}/workloads/events", "GET /v1/organizations/{organizationID}/workloads/incidents", "POST /v1/organizations/{organizationID}/workloads/log-requests", "GET /v1/organizations/{organizationID}/workloads/log-requests/{requestID}", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/revoke", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/nodes", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-policies", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-readiness", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads/pods", "GET /v1/organizations/{organizationID}/memberships", "PUT /v1/organizations/{organizationID}/memberships"} {
 		mux.Handle(route, s.auth(http.HandlerFunc(s.fleetAdmin)))
 	}
 	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries", s.auth(http.HandlerFunc(s.registrationRecoveryAdmin)))
+	mux.Handle("GET /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries", s.auth(http.HandlerFunc(s.registrationRecoveryAdmin)))
+	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-candidates/retire", s.auth(http.HandlerFunc(s.registrationRecoveryAdmin)))
 	mux.Handle("PUT /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-key", s.auth(http.HandlerFunc(s.registrationRecoveryAdmin)))
 	mux.Handle("GET /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-keys", s.auth(http.HandlerFunc(s.recoveryOperatorKeyAdmin)))
 	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-key-rotations", s.auth(http.HandlerFunc(s.recoveryOperatorKeyAdmin)))

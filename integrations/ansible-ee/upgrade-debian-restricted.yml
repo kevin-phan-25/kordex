@@ -6,6 +6,7 @@
   vars:
     kordex_request: "{{ lookup('file', '/etc/kordex/request.json') | from_json }}"
     kordex_policy: "{{ kordex_request.policy }}"
+    kordex_kernel_profile: "{{ kordex_policy.playbookCatalogId == 'kordex.os-upgrade.debian.restricted-kernel.v1' }}"
     kordex_expected_artifact_root: /var/cache/kordex/artifacts
   tasks:
     - name: Require the non-root Debian restricted profile
@@ -20,12 +21,12 @@
           - kordex_policy.osFamily == 'debian'
           - kordex_policy.osId == 'debian'
           - kordex_policy.osMajor == '13'
-          - kordex_policy.reboot == 'Never'
-          - kordex_policy.playbookCatalogId == 'kordex.os-upgrade.debian.restricted.v1'
+          - (not (kordex_kernel_profile | bool) and kordex_policy.reboot == 'Never' and kordex_policy.playbookCatalogId == 'kordex.os-upgrade.debian.restricted.v1') or ((kordex_kernel_profile | bool) and kordex_policy.reboot == 'Required' and kordex_policy.expectedKernelVersion is defined and kordex_policy.expectedKernelVersion | length > 0)
           - kordex_policy.actionMarkerVersion == 1
-          - kordex_request.phase in ['preflight', 'apply', 'inspect']
+          - kordex_request.phase in ['preflight', 'apply', 'inspect'] or ((kordex_kernel_profile | bool) and kordex_request.phase == 'reboot')
+          - not (kordex_kernel_profile | bool) or (kordex_policy.packages | selectattr('name', 'equalto', 'linux-image-' ~ kordex_policy.expectedKernelVersion) | list | length == 1)
           - ansible_facts.user_uid != 0
-        fail_msg: restricted execution accepts only Debian 13 offline package plans without reboot
+        fail_msg: restricted execution accepts only its fixed Debian 13 offline no-reboot profile or the separately pinned kernel reboot profile
 
     - name: Read exact Debian point release
       ansible.builtin.command:
@@ -83,7 +84,83 @@
           - kordex_machine_id.stdout | trim == kordex_request.node.machineId
           - kordex_boot_id.stdout | trim == kordex_request.node.bootId
         fail_msg: Debian host identity differs from the KORDEX operation checkpoint
-      when: kordex_request.phase in ['apply', 'inspect']
+      when: kordex_request.phase in ['apply', 'inspect', 'reboot']
+
+    - name: Verify the baseline GRUB profile before authorizing kernel package work
+      ansible.builtin.command:
+        argv: [grub-script-check, /boot/grub/grub.cfg]
+      changed_when: false
+      when: kordex_kernel_profile | bool and kordex_request.phase == 'preflight'
+
+    - name: Read baseline kernel and initramfs file metadata
+      ansible.builtin.stat:
+        path: "/boot/{{ item }}-{{ ansible_facts.kernel }}"
+        follow: false
+      loop: [vmlinuz, initrd.img]
+      register: kordex_baseline_boot_files
+      when: kordex_kernel_profile | bool and kordex_request.phase == 'preflight'
+
+    - name: Measure free space for a restricted kernel transaction
+      ansible.builtin.command:
+        argv: [df, -Pk, /boot]
+      register: kordex_boot_space
+      changed_when: false
+      when: kordex_kernel_profile | bool and kordex_request.phase == 'preflight'
+
+    - name: Require a bootable current kernel and bounded boot-space reserve
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.kernel != kordex_policy.expectedKernelVersion
+          - kordex_policy.packages | selectattr('name', 'equalto', 'linux-image-' ~ kordex_policy.expectedKernelVersion) | list | length == 1
+          - kordex_baseline_boot_files.results | map(attribute='stat.isreg') | list | min
+          - kordex_baseline_boot_files.results | map(attribute='stat.islnk') | select('equalto', true) | list | length == 0
+          - kordex_boot_space.stdout_lines | length >= 2
+          - kordex_boot_space.stdout_lines[1].split()[3] | int >= 1048576
+        fail_msg: restricted kernel execution requires an exact different target, regular current GRUB boot files, and at least 1 GiB free in /boot
+      when: kordex_kernel_profile | bool and kordex_request.phase == 'preflight'
+
+    - name: Verify systemd is PID 1 for the restricted reboot profile
+      ansible.builtin.command:
+        argv: [cat, /proc/1/comm]
+      register: kordex_pid1_comm
+      changed_when: false
+      when: kordex_kernel_profile | bool and kordex_request.phase == 'preflight'
+
+    - name: Require systemd as PID 1
+      ansible.builtin.assert:
+        that: kordex_pid1_comm.stdout | trim == 'systemd'
+        fail_msg: restricted kernel reboot requires systemd as PID 1
+      when: kordex_kernel_profile | bool and kordex_request.phase == 'preflight'
+
+    - name: Detect UEFI for the restricted kernel profile
+      ansible.builtin.stat:
+        path: /sys/firmware/efi
+        follow: false
+      register: kordex_efi_directory
+      when: kordex_kernel_profile | bool and kordex_request.phase == 'preflight'
+
+    - name: Require a real UEFI directory when firmware exposes one
+      ansible.builtin.assert:
+        that:
+          - kordex_efi_directory.stat.isdir | default(false)
+          - not (kordex_efi_directory.stat.islnk | default(false))
+        fail_msg: UEFI firmware state is exposed through an unsafe path
+      when: kordex_kernel_profile | bool and kordex_request.phase == 'preflight' and kordex_efi_directory.stat.exists | default(false)
+
+    - name: Read UEFI Secure Boot state when firmware exposes it
+      ansible.builtin.command:
+        argv: [od, -An, -tu1, -j, "4", -N, "1", /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c]
+      register: kordex_secure_boot_state
+      changed_when: false
+      when: kordex_kernel_profile | bool and kordex_request.phase == 'preflight' and kordex_efi_directory.stat.exists | default(false)
+
+    - name: Reject enabled or unreadable UEFI Secure Boot state
+      ansible.builtin.assert:
+        that:
+          - kordex_secure_boot_state.rc == 0
+          - kordex_secure_boot_state.stdout | trim == '0'
+        fail_msg: restricted kernel execution supports BIOS or UEFI with Secure Boot disabled and rejects unknown firmware state
+      when: kordex_kernel_profile | bool and kordex_request.phase == 'preflight' and kordex_efi_directory.stat.exists | default(false)
 
     - name: Read requested installed package versions without privilege escalation
       ansible.builtin.command:
@@ -97,7 +174,7 @@
       loop: "{{ kordex_policy.packages }}"
       register: kordex_baseline_queries
       changed_when: false
-      failed_when: kordex_baseline_queries.rc not in [0, 1]
+      failed_when: item.rc not in [0, 1]
       when: kordex_request.phase == 'preflight'
 
     - name: Inspect the package artifact directory without following links
@@ -116,14 +193,11 @@
         fail_msg: package artifact directory is missing or unsafe
       when: kordex_request.phase in ['preflight', 'apply']
 
-    - name: Require each package to be installed before the upgrade
+    - name: Require installed packages except the exact new kernel release package
       ansible.builtin.assert:
         that:
-          - item.rc == 0
-          - item.stdout.split() | length == 2
-          - item.stdout.split()[0] == 'installed'
-          - item.stdout.split()[1] is match('^([0-9]+:)?[0-9][A-Za-z0-9.+:~_-]{0,127}$')
-        fail_msg: restricted host execution upgrades installed packages only
+          - (item.rc == 0 and item.stdout.split() | length == 2 and item.stdout.split()[0] == 'installed' and item.stdout.split()[1] is match('^([0-9]+:)?[0-9][A-Za-z0-9.+:~_-]{0,127}$')) or ((kordex_kernel_profile | bool) and item.item.name == 'linux-image-' ~ kordex_policy.expectedKernelVersion and item.rc == 1 and item.stdout | default('') | trim == '')
+        fail_msg: restricted host execution requires a fully installed package or the exact absent versioned kernel package
       loop: "{{ kordex_baseline_queries.results | default([]) }}"
       when: kordex_request.phase == 'preflight'
 
@@ -193,22 +267,27 @@
       loop: "{{ range(0, kordex_policy.packages | length) | zip(kordex_policy.packages) | list }}"
       register: kordex_version_comparisons
       changed_when: false
-      when: kordex_request.phase == 'preflight'
+      when: kordex_request.phase == 'preflight' and kordex_baseline_queries.results[item.0].rc == 0
 
     - name: Require every package to be a strict upgrade
       ansible.builtin.assert:
-        that: item.rc == 0
+        that: item.skipped | default(false) or item.rc == 0
         fail_msg: target package version is not a strict forward upgrade
       loop: "{{ kordex_version_comparisons.results | default([]) }}"
+      when: kordex_request.phase == 'preflight'
+
+    - name: Initialize the read-only baseline package map
+      ansible.builtin.set_fact:
+        kordex_baseline_packages: {}
       when: kordex_request.phase == 'preflight'
 
     - name: Build read-only baseline package map
       ansible.builtin.set_fact:
         kordex_baseline_packages: "{{ kordex_baseline_packages | default({}) | combine({item.item.name: item.stdout.split()[1]}) }}"
       loop: "{{ kordex_baseline_queries.results | default([]) }}"
-      when: kordex_request.phase == 'preflight'
+      when: kordex_request.phase == 'preflight' and item.rc == 0
 
-    - name: Run the signed campaign through the root-owned restricted helper
+    - name: Run the signed package campaign through the root-owned restricted helper
       ansible.builtin.command:
         argv: [sudo, -n, /usr/local/libexec/kordex-host-executor]
         stdin: "{{ {'phase': kordex_request.phase, 'expectedBootId': kordex_request.node.bootId | default(''), 'command': kordex_request.command, 'policy': kordex_policy} | to_json }}"
@@ -263,6 +342,104 @@
         fail_msg: restricted helper result does not match the signed KORDEX operation
       when: kordex_request.phase in ['apply', 'inspect']
 
+    - name: Request the exact checkpointed kernel reboot through the restricted helper
+      ansible.builtin.command:
+        argv: [sudo, -n, /usr/local/libexec/kordex-host-executor]
+        stdin: "{{ {'phase': 'reboot', 'expectedBootId': kordex_request.node.bootId, 'rebootAuthorized': true, 'command': kordex_request.command, 'policy': kordex_policy} | to_json }}"
+        stdin_add_newline: true
+      register: kordex_reboot_request
+      changed_when: true
+      failed_when: false
+      ignore_unreachable: true
+      when: kordex_request.phase == 'reboot'
+
+    - name: Clear SSH host failure state after the authorized reboot request
+      ansible.builtin.meta: clear_host_errors
+      when: kordex_request.phase == 'reboot'
+
+    - name: Require SSH to stop before accepting reboot recovery
+      ansible.builtin.wait_for:
+        host: "{{ kordex_request.node.address }}"
+        port: 22
+        state: stopped
+        delay: 1
+        timeout: 120
+      delegate_to: localhost
+      when: kordex_request.phase == 'reboot'
+
+    - name: Wait for the same SSH host to return after the authorized reboot
+      ansible.builtin.wait_for_connection:
+        connect_timeout: 10
+        sleep: 3
+        timeout: "{{ kordex_policy.rebootTimeout | int // 1000000000 }}"
+      when: kordex_request.phase == 'reboot'
+
+    - name: Refresh host facts after the authorized reboot
+      ansible.builtin.setup:
+        gather_subset: [min]
+      when: kordex_request.phase == 'reboot'
+
+    - name: Verify the signed reboot operation through the root-owned helper
+      ansible.builtin.command:
+        argv: [sudo, -n, /usr/local/libexec/kordex-host-executor]
+        stdin: "{{ {'phase': 'verify-reboot', 'expectedBootId': kordex_request.node.bootId, 'rebootAuthorized': true, 'command': kordex_request.command, 'policy': kordex_policy} | to_json }}"
+        stdin_add_newline: true
+      register: kordex_verified_reboot
+      changed_when: false
+      when: kordex_request.phase == 'reboot'
+
+    - name: Decode the host reboot receipt
+      ansible.builtin.set_fact:
+        kordex_host_result: "{{ kordex_verified_reboot.stdout | from_json }}"
+        kordex_permit: "{{ kordex_request.command.authorization | from_json }}"
+      when: kordex_request.phase == 'reboot'
+
+    - name: Verify the post-reboot helper receipt against the signed operation
+      ansible.builtin.assert:
+        that:
+          - kordex_host_result.operationId == kordex_request.operationId
+          - kordex_host_result.organizationId == kordex_permit.organizationId
+          - kordex_host_result.clusterId == kordex_permit.clusterId
+          - kordex_host_result.clusterUid == kordex_permit.clusterUid
+          - kordex_host_result.campaignId == kordex_permit.campaignId
+          - kordex_host_result.campaignStage == kordex_permit.campaignStage
+          - kordex_host_result.campaignPlanGeneration == kordex_permit.campaignPlanGeneration
+          - kordex_host_result.snapshotDigest == kordex_permit.snapshotDigest
+          - kordex_host_result.attempt == kordex_permit.attempt
+          - kordex_host_result.policyName == kordex_permit.policy.name
+          - kordex_host_result.policyUid == kordex_permit.policy.uid
+          - kordex_host_result.policyGeneration == kordex_permit.policy.generation
+          - kordex_host_result.nodeUid == kordex_request.node.uid
+          - kordex_host_result.fencingGeneration == kordex_permit.fencingGeneration
+          - kordex_host_result.planDigest == kordex_request.planDigest
+          - kordex_permit.operationId == kordex_request.operationId
+          - kordex_permit.clusterId == kordex_request.clusterId
+          - kordex_permit.clusterUid == kordex_request.clusterUid
+          - kordex_permit.nodeName == kordex_request.node.name
+          - kordex_permit.nodeUid == kordex_request.node.uid
+          - kordex_permit.action == 'UpgradePackages'
+          - kordex_permit.planDigest == kordex_request.planDigest
+          - kordex_host_result.authorizationKeyId == kordex_permit.keyId
+          - kordex_host_result.signedCommandDigest == ((kordex_request.command.authorization ~ '\n' ~ kordex_request.command.signature) | hash('sha256'))
+          - kordex_host_result.machineId == kordex_machine_id.stdout | trim
+          - kordex_host_result.bootIdBefore == kordex_request.node.bootId
+          - kordex_host_result.bootIdAfter != kordex_request.node.bootId
+          - kordex_host_result.kernelVersion == kordex_policy.expectedKernelVersion
+          - kordex_host_result.expectedKernelVersion == kordex_policy.expectedKernelVersion
+          - kordex_host_result.rebooted | bool
+          - kordex_host_result.rebootRequired | bool
+          - kordex_host_result.actionMarker.phase == 'reboot-verified'
+          - kordex_host_result.actionMarker.sequence == 4
+          - kordex_host_result.actionMarker.operationId == kordex_request.operationId
+          - kordex_host_result.actionMarker.actionDigest == kordex_request.planDigest
+          - kordex_host_result.actionMarker.nodeUid == kordex_request.node.uid
+          - kordex_host_result.actionMarker.machineId == kordex_host_result.machineId
+          - kordex_host_result.actionMarker.bootId == kordex_host_result.bootIdAfter
+          - kordex_host_result.actionMarker.sha256 is match('^[a-f0-9]{64}$')
+          - kordex_host_result.packages == dict(kordex_policy.packages | map(attribute='name') | zip(kordex_policy.packages | map(attribute='version')))
+        fail_msg: restricted helper reboot receipt does not prove the signed target kernel and changed boot identity
+      when: kordex_request.phase == 'reboot'
+
     - name: Construct the standard KORDEX read-only preflight receipt
       ansible.builtin.set_fact:
         kordex_receipt:
@@ -310,12 +487,12 @@
           firewallState: not-applicable
           kernelVersion: "{{ kordex_host_result.kernelVersion }}"
           expectedKernelVersion: "{{ kordex_policy.expectedKernelVersion | default('') }}"
-          rebooted: false
-          rebootRequired: false
+          rebooted: "{{ kordex_host_result.rebooted | default(false) | bool }}"
+          rebootRequired: "{{ kordex_host_result.rebootRequired | default(false) | bool }}"
           packages: "{{ kordex_host_result.packages }}"
           actionMarker: "{{ kordex_host_result.actionMarker }}"
           completedAt: "{{ kordex_host_result.completedAt }}"
-      when: kordex_request.phase in ['apply', 'inspect']
+      when: kordex_request.phase in ['apply', 'inspect', 'reboot']
 
     - name: Write the standard KORDEX receipt on the EE controller
       ansible.builtin.copy:

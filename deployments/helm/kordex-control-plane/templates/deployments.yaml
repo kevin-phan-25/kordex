@@ -2,6 +2,11 @@
 {{- $issuer := required "oidc.issuer is required" .Values.oidc.issuer -}}
 {{- $audience := required "oidc.audience is required" .Values.oidc.audience -}}
 {{- $tokenMode := .Values.oidc.tokenMode | default "id_token" -}}
+{{- $requireTwoPersonRecovery := true -}}
+{{- if hasKey .Values.recovery "requireTwoPerson" -}}
+  {{- $requireTwoPersonRecovery = .Values.recovery.requireTwoPerson -}}
+{{- end -}}
+{{- if and (not $requireTwoPersonRecovery) (not .Values.recovery.requiredACR) }}{{ fail "recovery.requiredACR is required when recovery.requireTwoPerson is false" }}{{- end }}
 {{- if not (has $tokenMode (list "id_token" "access_token")) }}{{ fail "oidc.tokenMode must be id_token or access_token" }}{{- end }}
 {{- if eq $tokenMode "access_token" -}}
   {{- $accessClientID := required "oidc.accessClientID is required for access_token mode" .Values.oidc.accessClientID -}}
@@ -96,6 +101,10 @@ spec:
               value: {{ $.Values.oidc.accessClientID | quote }}
             - name: KORDEX_OIDC_ACCESS_REQUIRED_SCOPES
               value: {{ $.Values.oidc.accessRequiredScopes | quote }}
+            - name: KORDEX_REQUIRE_TWO_PERSON_RECOVERY
+              value: {{ $requireTwoPersonRecovery | quote }}
+            - name: KORDEX_RECOVERY_REQUIRED_ACR
+              value: {{ $.Values.recovery.requiredACR | quote }}
             - name: KORDEX_API_RATE_LIMIT_RPS
               value: {{ $.Values.apiRateLimitRPS | quote }}
             - name: KORDEX_API_RATE_LIMIT_BURST

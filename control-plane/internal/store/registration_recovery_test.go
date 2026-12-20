@@ -145,7 +145,7 @@ has_column_privilege('kordex_runtime','agent_identities','registration_id','UPDA
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = db.RecordRegistrationRecoveryEvidence(ctx, previouslyUsedEvidence); !errors.Is(err, store.ErrConflict) {
+	if err = db.RecordRegistrationRecoveryEvidence(ctx, previouslyUsedEvidence); !errors.Is(err, store.ErrConflict) || !errors.Is(err, store.ErrRecoveryCandidateConsumed) {
 		t.Fatalf("recovery evidence reused a previously active agent identity key: %v", err)
 	}
 	wrongUID := evidence
@@ -242,6 +242,14 @@ VALUES($1,$2,$3,$4,'Revoked',now(),'recovery approval race fixture')`, raceEvide
 	if err != nil {
 		t.Fatalf("could not prepare reused-key approval regression: %v", err)
 	}
+	retriedRecovery, err := db.InitiateRegistrationRecovery(ctx, org.ID, raceCluster.ID, "oidc:reused-key-initiator", protocol.RecoveryModeIndependent, store.NewID())
+	if err != nil || retriedRecovery.ID != raceRecovery.ID || !retriedRecovery.Resumed {
+		t.Fatalf("retry did not resume the existing recovery: first=%+v retry=%+v err=%v", raceRecovery, retriedRecovery, err)
+	}
+	activeReview, found, err := db.GetActiveRegistrationRecovery(ctx, org.ID, raceCluster.ID)
+	if err != nil || !found || activeReview.Recovery.ID != raceRecovery.ID {
+		t.Fatalf("active recovery lookup failed: review=%+v found=%t err=%v", activeReview, found, err)
+	}
 	if _, _, err = db.ApproveRegistrationRecovery(ctx, org.ID, raceCluster.ID, raceRecovery.ID, "oidc:reused-key-approver", store.NewID(), private); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("approval issued authorization for a key added to used-key history: %v", err)
 	}
@@ -291,30 +299,68 @@ VALUES($1,$2,$3,$4,'Revoked',now(),'recovery approval race fixture')`, raceEvide
 	if err = db.Pool.QueryRow(ctx, `SELECT superseded_at FROM registration_recovery_evidence WHERE id=$1`, staleEvidenceID).Scan(&storedSupersededAt); err != nil || storedSupersededAt.IsZero() {
 		t.Fatalf("stale proof lifecycle marker was not persisted: superseded_at=%v err=%v", storedSupersededAt, err)
 	}
+	// Refresh again before the five-minute boundary with the same Lease and
+	// operation snapshot. The immutable prior row must be superseded rather than
+	// silently winning the partial unique index and leaving stale evidence active.
+	var priorFreshEvidenceID string
+	if err = db.Pool.QueryRow(ctx, `SELECT id::text FROM registration_recovery_evidence WHERE cluster_id=$1 AND consumed_at IS NULL AND superseded_at IS NULL`, cluster.ID).Scan(&priorFreshEvidenceID); err != nil {
+		t.Fatal(err)
+	}
+	boundaryObservedAt := recoveryNow.Add(4 * time.Minute).Truncate(time.Microsecond)
+	evidence.ObservedAt = boundaryObservedAt
+	evidence, err = protocol.SignRegistrationRecoveryNewIdentity(evidence, replacementPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Clock = func() time.Time { return boundaryObservedAt }
+	if err = db.RecordRegistrationRecoveryEvidence(ctx, evidence); err != nil {
+		t.Fatalf("fresh evidence before the previous snapshot expires was rejected: %v", err)
+	}
+	var priorFreshWasSuperseded bool
+	if err = db.Pool.QueryRow(ctx, `SELECT superseded_at IS NOT NULL FROM registration_recovery_evidence WHERE id=$1`, priorFreshEvidenceID).Scan(&priorFreshWasSuperseded); err != nil || !priorFreshWasSuperseded {
+		t.Fatalf("newer evidence did not supersede the still-fresh immutable proof: superseded=%t err=%v", priorFreshWasSuperseded, err)
+	}
+	var latestObservedAt time.Time
+	if err = db.Pool.QueryRow(ctx, `SELECT observed_at FROM registration_recovery_evidence WHERE cluster_id=$1 AND consumed_at IS NULL AND superseded_at IS NULL ORDER BY observed_at DESC,received_at DESC LIMIT 1`, cluster.ID).Scan(&latestObservedAt); err != nil || !latestObservedAt.Equal(boundaryObservedAt) {
+		t.Fatalf("fresh recovery evidence was not retained as current: observed_at=%s want=%s err=%v", latestObservedAt, boundaryObservedAt, err)
+	}
+	recoveryNow = boundaryObservedAt
+	if err = db.Pool.QueryRow(ctx, `SELECT count(*),count(*) FILTER (WHERE superseded_at IS NULL AND consumed_at IS NULL),count(*) FILTER (WHERE superseded_at IS NOT NULL) FROM registration_recovery_evidence WHERE cluster_id=$1`, cluster.ID).Scan(&evidenceTotal, &activeEvidence, &supersededEvidence); err != nil || evidenceTotal != 3 || activeEvidence != 1 || supersededEvidence != 2 {
+		t.Fatalf("newer immutable evidence did not supersede the prior proof: total=%d active=%d superseded=%d err=%v", evidenceTotal, activeEvidence, supersededEvidence, err)
+	}
 	initiators := []string{"oidc:first", "oidc:second"}
 	var wg sync.WaitGroup
-	results := make(chan error, len(initiators))
+	type initiateResult struct {
+		recovery store.RegistrationRecovery
+		err      error
+	}
+	results := make(chan initiateResult, len(initiators))
 	for _, actor := range initiators {
 		wg.Add(1)
 		go func(actor string) {
 			defer wg.Done()
-			_, initiateErr := db.InitiateRegistrationRecovery(ctx, org.ID, cluster.ID, actor, protocol.RecoveryModeIndependent, store.NewID())
-			results <- initiateErr
+			recovery, initiateErr := db.InitiateRegistrationRecovery(ctx, org.ID, cluster.ID, actor, protocol.RecoveryModeIndependent, store.NewID())
+			results <- initiateResult{recovery: recovery, err: initiateErr}
 		}(actor)
 	}
 	wg.Wait()
 	close(results)
 	var initiatedBy string
 	successes := 0
+	var concurrentRecoveryID string
 	for result := range results {
-		if result == nil {
+		if result.err == nil {
 			successes++
-		} else if !errors.Is(result, store.ErrConflict) {
-			t.Fatalf("concurrent recovery initiation error = %v", result)
+			if concurrentRecoveryID != "" && concurrentRecoveryID != result.recovery.ID {
+				t.Fatalf("concurrent retry created a second recovery: %s != %s", concurrentRecoveryID, result.recovery.ID)
+			}
+			concurrentRecoveryID = result.recovery.ID
+		} else {
+			t.Fatalf("concurrent recovery initiation error = %v", result.err)
 		}
 	}
-	if successes != 1 {
-		t.Fatalf("simultaneous recovery initiations succeeded %d times; want exactly one", successes)
+	if successes != len(initiators) {
+		t.Fatalf("simultaneous recovery retries succeeded %d times; want all %d to resume", successes, len(initiators))
 	}
 	var recoveryID string
 	var initiator string
@@ -368,7 +414,7 @@ VALUES($1,$2,$3,$4,'Revoked',now(),'recovery approval race fixture')`, raceEvide
 		t.Fatalf("lost approval response was not idempotent: authorization=%+v record=%+v err=%v", retriedApproval, retriedRecord, retryErr)
 	}
 	completion := protocol.RegistrationRecoveryCompletion{RecoveryID: recoveryID, NewClusterID: replacementID, ManagedClusterID: cluster.ID, NewIdentityKeyID: evidence.NewIdentityKeyID, ClusterUID: "cluster-uid", LeaseResourceVersion: "resource-version-2", FencingGeneration: 1}
-	if err = db.CompleteRegistrationRecovery(ctx, completion); !errors.Is(err, store.ErrUnauthorized) {
+	if err = db.CompleteRegistrationRecovery(ctx, completion, evidence.NewIdentityKeyID); !errors.Is(err, store.ErrUnauthorized) {
 		t.Fatalf("completion without local operator transfer receipt was accepted: %v", err)
 	}
 	transfer := protocol.RegistrationRecoveryTransferReceipt{RecoveryID: recoveryID, OrganizationID: org.ID, ManagedClusterID: cluster.ID,
@@ -381,12 +427,15 @@ VALUES($1,$2,$3,$4,'Revoked',now(),'recovery approval race fixture')`, raceEvide
 		t.Fatal(err)
 	}
 	completion.TransferReceipt = forged
-	if err = db.CompleteRegistrationRecovery(ctx, completion); !errors.Is(err, store.ErrUnauthorized) {
+	if err = db.CompleteRegistrationRecovery(ctx, completion, evidence.NewIdentityKeyID); !errors.Is(err, store.ErrUnauthorized) {
 		t.Fatalf("replacement agent self-attested Lease transfer: %v", err)
 	}
 	completion.TransferReceipt, err = protocol.SignRegistrationRecoveryTransfer(transfer, recoveryOperatorPrivate)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if err = db.CompleteRegistrationRecovery(ctx, completion, store.NewID()); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("unapplied recovery accepted a different authenticated identity key: %v", err)
 	}
 	completeResults := make(chan error, 8)
 	completionStart := make(chan struct{})
@@ -395,7 +444,7 @@ VALUES($1,$2,$3,$4,'Revoked',now(),'recovery approval race fixture')`, raceEvide
 		go func() {
 			defer wg.Done()
 			<-completionStart
-			completeResults <- db.CompleteRegistrationRecovery(ctx, completion)
+			completeResults <- db.CompleteRegistrationRecovery(ctx, completion, evidence.NewIdentityKeyID)
 		}()
 	}
 	cancelRace := make(chan error, 1)
@@ -494,8 +543,23 @@ VALUES ($1,$2,$3,$4,1,$5,$6::jsonb)`, unappliedRecoveryID, org.ID, cluster.ID, p
 	if err != nil || verifiedHistoricalKey.Generation != 1 || verifiedHistoricalKey.State != "Revoked" {
 		t.Fatalf("receipt from actual completed recovery did not verify after key rotation: key=%+v err=%v", verifiedHistoricalKey, err)
 	}
-	if err = db.CompleteRegistrationRecovery(ctx, completion); err != nil {
-		t.Fatalf("idempotent completed recovery retry after key rotation failed: %v", err)
+	// Agent key rotation is independent of the already-applied Operator
+	// recovery. An authenticated retry with the active rotated identity must
+	// remain idempotent while retaining the original signed transfer receipt.
+	rotatedAgentPublic, rotatedAgentPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentRotation := protocol.Rotation{PublicKey: protocol.EncodeKey(rotatedAgentPublic)}
+	agentRotation.Proof = protocol.Proof(rotatedAgentPrivate, protocol.RotationMessage(replacementID, evidence.NewIdentityKeyID, agentRotation.PublicKey))
+	if _, err = db.RotateAgent(ctx, cluster.ID, replacementID, evidence.NewIdentityKeyID, store.NewID(), agentRotation, store.NewID()); err != nil {
+		t.Fatalf("rotate Agent identity after applied recovery: %v", err)
+	}
+	if err = db.CompleteRegistrationRecovery(ctx, completion, protocol.KeyID(rotatedAgentPublic)); err != nil {
+		t.Fatalf("idempotent completed recovery retry using active rotated Agent key failed: %v", err)
+	}
+	if err = db.CompleteRegistrationRecovery(ctx, completion, evidence.NewIdentityKeyID); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("revoked pre-rotation Agent key remained authorized for completion retry: %v", err)
 	}
 	var trustedReceiptCount int
 	if err = db.Pool.QueryRow(ctx, `SELECT count(*) FROM cluster_recovery_receipt_records WHERE recovery_id=$1`, recoveryID).Scan(&trustedReceiptCount); err != nil || trustedReceiptCount != 1 {
@@ -503,7 +567,7 @@ VALUES ($1,$2,$3,$4,1,$5,$6::jsonb)`, unappliedRecoveryID, org.ID, cluster.ID, p
 	}
 	verifyRuntimeRecoveryStateGuards(t, ctx, db, org.ID, permanentClusterID, recoveryID, cluster.ID, staleEvidenceID)
 	var recoveryAuditEvents int
-	if err = db.Pool.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE organization_id=$1 AND resource_id=$2 AND action LIKE 'registration_recovery.%'`, org.ID, cluster.ID).Scan(&recoveryAuditEvents); err != nil || recoveryAuditEvents != 7 {
+	if err = db.Pool.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE organization_id=$1 AND resource_id=$2 AND action LIKE 'registration_recovery.%'`, org.ID, cluster.ID).Scan(&recoveryAuditEvents); err != nil || recoveryAuditEvents != 8 {
 		t.Fatalf("recovery and operator-key decisions were not recorded exactly once in audit history: events=%d err=%v", recoveryAuditEvents, err)
 	}
 	var clusterCount int
@@ -574,7 +638,7 @@ VALUES ($1,$2,$3,$4,1,$5,$6::jsonb)`, unappliedRecoveryID, org.ID, cluster.ID, p
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = db.RecordRegistrationRecoveryEvidence(ctx, replayedCancellationEvidence); !errors.Is(err, store.ErrConflict) {
+	if err = db.RecordRegistrationRecoveryEvidence(ctx, replayedCancellationEvidence); !errors.Is(err, store.ErrConflict) || !errors.Is(err, store.ErrRecoveryCandidateConsumed) {
 		t.Fatalf("cancelled replacement registration was reusable for new recovery evidence: %v", err)
 	}
 	// Two distinct candidate IDs contend on the same permanent cluster. Evidence
@@ -603,43 +667,48 @@ VALUES ($1,$2,$3,$4,1,$5,$6::jsonb)`, unappliedRecoveryID, org.ID, cluster.ID, p
 		}
 		candidates[i] = item
 	}
-	results = make(chan error, len(candidates))
+	evidenceResults = make(chan error, len(candidates))
 	for _, item := range candidates {
 		wg.Add(1)
 		go func(item candidate) {
 			defer wg.Done()
-			results <- db.RecordRegistrationRecoveryEvidence(ctx, item.evidence)
+			evidenceResults <- db.RecordRegistrationRecoveryEvidence(ctx, item.evidence)
 		}(item)
 	}
 	wg.Wait()
-	close(results)
-	for result := range results {
+	close(evidenceResults)
+	for result := range evidenceResults {
 		if result != nil {
 			t.Fatalf("simultaneous competing candidate evidence failed: %v", result)
 		}
 	}
 	initiators = []string{"oidc:recovery-operator-a", "oidc:recovery-operator-b"}
-	results = make(chan error, len(initiators))
+	results = make(chan initiateResult, len(initiators))
 	for _, actor := range initiators {
 		wg.Add(1)
 		go func(actor string) {
 			defer wg.Done()
-			_, initiateErr := db.InitiateRegistrationRecovery(ctx, org.ID, permanentClusterID, actor, protocol.RecoveryModeIndependent, store.NewID())
-			results <- initiateErr
+			recovery, initiateErr := db.InitiateRegistrationRecovery(ctx, org.ID, permanentClusterID, actor, protocol.RecoveryModeIndependent, store.NewID())
+			results <- initiateResult{recovery: recovery, err: initiateErr}
 		}(actor)
 	}
 	wg.Wait()
 	close(results)
 	initiationWinners := 0
+	var competingRecovery string
 	for result := range results {
-		if result == nil {
+		if result.err == nil {
 			initiationWinners++
-		} else if !errors.Is(result, store.ErrConflict) {
-			t.Fatalf("competing registration recovery initiation failed unexpectedly: %v", result)
+			if competingRecovery != "" && competingRecovery != result.recovery.ID {
+				t.Fatalf("competing retry created a second recovery: %s != %s", competingRecovery, result.recovery.ID)
+			}
+			competingRecovery = result.recovery.ID
+		} else {
+			t.Fatalf("competing registration recovery initiation failed unexpectedly: %v", result.err)
 		}
 	}
-	if initiationWinners != 1 {
-		t.Fatalf("competing candidate recoveries initiated %d times; want one", initiationWinners)
+	if initiationWinners != len(initiators) {
+		t.Fatalf("competing candidate recovery retries returned %d results; want %d existing request references", initiationWinners, len(initiators))
 	}
 	var competingRecoveryID, competingInitiator, competingCandidate string
 	if err = db.Pool.QueryRow(ctx, `SELECT r.id::text,r.initiated_by,e.new_registration_id::text FROM registration_recoveries r JOIN registration_recovery_evidence e ON e.id=r.evidence_id WHERE r.cluster_id=$1 AND r.state='PendingApproval'`, permanentClusterID).Scan(&competingRecoveryID, &competingInitiator, &competingCandidate); err != nil {
@@ -823,6 +892,184 @@ $role$`); err != nil {
 		}
 	})
 	return db, nil
+}
+
+func TestStalePendingRegistrationRecoveryExpiresWithoutRewritingEvidence(t *testing.T) {
+	dsn := os.Getenv("KORDEX_TEST_DATABASE_URL")
+	if dsn == "" {
+		if os.Getenv("CI") == "true" {
+			t.Fatal("disposable database required in CI")
+		}
+		t.Skip("set KORDEX_TEST_DATABASE_URL to a disposable PostgreSQL database")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	db, err := openIsolatedRecoveryDatabase(t, ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	db.Clock = func() time.Time { return now }
+	request := store.NewID()
+	org, err := db.CreateOrganization(ctx, "expiry-"+store.NewID(), "test", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	site, err := db.CreateSite(ctx, org.ID, "site", "region", "test", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fleet, err := db.CreateFleet(ctx, org.ID, "fleet", "test", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cluster, err := db.CreateCluster(ctx, store.Cluster{OrganizationID: org.ID, FleetID: fleet.ID, SiteID: site.ID, Name: "expiry-test", Provider: "self-managed"}, "test", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.SetMembership(ctx, org.ID, "oidc:initiator", "administrator", "test", request); err != nil {
+		t.Fatal(err)
+	}
+	recoveryOperatorPublic, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.RegisterRegistrationRecoveryOperatorKey(ctx, org.ID, cluster.ID, "oidc:initiator", "oidc:initiator", request, recoveryOperatorPublic); err != nil {
+		t.Fatal(err)
+	}
+	oldPublic, oldPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := db.IssueEnrollment(ctx, org.ID, cluster.ID, "test", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enrollment := protocol.Enrollment{ClusterID: cluster.ID, ClusterUID: "expiry-test-uid", Token: token.Token, PublicKey: protocol.EncodeKey(oldPublic)}
+	enrollment.Proof = protocol.Proof(oldPrivate, protocol.EnrollmentMessage(enrollment))
+	if _, err = db.EnrollAgent(ctx, enrollment, request); err != nil {
+		t.Fatal(err)
+	}
+	operationDigest, err := protocol.RegistrationRecoveryOperationDigest(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newEvidence := func(observed time.Time) (protocol.RegistrationRecoveryEvidence, ed25519.PrivateKey, error) {
+		_, replacementPrivate, keyErr := ed25519.GenerateKey(rand.Reader)
+		if keyErr != nil {
+			return protocol.RegistrationRecoveryEvidence{}, nil, keyErr
+		}
+		evidence := protocol.RegistrationRecoveryEvidence{OldClusterID: cluster.ID, NewClusterID: store.NewID(), ManagedClusterID: cluster.ID, ClusterUID: "expiry-test-uid", LeaseResourceVersion: "lease-rv-1", FencingGeneration: 0, OperationDigest: operationDigest, ObservedAt: observed}
+		signed, signErr := protocol.SignRegistrationRecoveryNewIdentity(evidence, replacementPrivate)
+		return signed, replacementPrivate, signErr
+	}
+	compromised, compromisedPrivate, err := newEvidence(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.RecordRegistrationRecoveryEvidence(ctx, compromised); err != nil {
+		t.Fatal(err)
+	}
+	retired, err := db.RetireUnboundRegistrationRecoveryCandidates(ctx, org.ID, cluster.ID, "oidc:initiator", store.NewID(), "Owner-directed suspected exposure")
+	if err != nil || retired != 1 {
+		t.Fatalf("authorized unbound candidate retirement failed: count=%d err=%v", retired, err)
+	}
+	var candidateConsumed bool
+	if err = db.Pool.QueryRow(ctx, `SELECT consumed_at IS NOT NULL FROM registration_recovery_evidence WHERE new_registration_id=$1`, compromised.NewClusterID).Scan(&candidateConsumed); err != nil || !candidateConsumed {
+		t.Fatalf("retired candidate evidence remains reusable: consumed=%t err=%v", candidateConsumed, err)
+	}
+	var retirementAudit int
+	if err = db.Pool.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE organization_id=$1 AND resource_id=$2 AND action='registration_recovery.candidate_retired' AND metadata->>'reason'='Owner-directed suspected exposure'`, org.ID, cluster.ID).Scan(&retirementAudit); err != nil || retirementAudit != 1 {
+		t.Fatalf("candidate retirement audit missing: count=%d err=%v", retirementAudit, err)
+	}
+	compromised.ObservedAt = now
+	compromised, err = protocol.SignRegistrationRecoveryNewIdentity(compromised, compromisedPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.RecordRegistrationRecoveryEvidence(ctx, compromised); !errors.Is(err, store.ErrRecoveryCandidateConsumed) {
+		t.Fatalf("retired candidate could be replayed: %v", err)
+	}
+	stale, stalePrivate, err := newEvidence(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.RecordRegistrationRecoveryEvidence(ctx, stale); err != nil {
+		t.Fatal(err)
+	}
+	first, err := db.InitiateRegistrationRecovery(ctx, org.ID, cluster.ID, "oidc:initiator", protocol.RecoveryModeIndependent, store.NewID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var evidenceID, evidenceBefore string
+	if err = db.Pool.QueryRow(ctx, `SELECT e.id::text,e.evidence::text FROM registration_recoveries r JOIN registration_recovery_evidence e ON e.id=r.evidence_id WHERE r.id=$1`, first.ID).Scan(&evidenceID, &evidenceBefore); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(6 * time.Minute)
+	staleReview, err := db.GetRegistrationRecovery(ctx, org.ID, cluster.ID, first.ID)
+	if err != nil || staleReview.Recovery.State != "Expired" {
+		t.Fatalf("direct recovery review did not expire stale pending request: review=%+v err=%v", staleReview, err)
+	}
+	var evidenceAfter string
+	var consumed bool
+	if err = db.Pool.QueryRow(ctx, `SELECT e.evidence::text,e.consumed_at IS NOT NULL FROM registration_recovery_evidence e WHERE e.id=$1`, evidenceID).Scan(&evidenceAfter, &consumed); err != nil || evidenceAfter != evidenceBefore || !consumed {
+		t.Fatalf("expiry rewrote evidence or left it reusable: unchanged=%t consumed=%t err=%v", evidenceAfter == evidenceBefore, consumed, err)
+	}
+	var expiryAudit int
+	if err = db.Pool.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE organization_id=$1 AND resource_id=$2 AND action='registration_recovery.expired' AND metadata->>'recoveryId'=$3 AND metadata->>'reason'='PendingEvidenceExpired'`, org.ID, cluster.ID, first.ID).Scan(&expiryAudit); err != nil || expiryAudit != 1 {
+		t.Fatalf("stale request expiry audit missing or duplicated: count=%d err=%v", expiryAudit, err)
+	}
+	if _, found, getErr := db.GetActiveRegistrationRecovery(ctx, org.ID, cluster.ID); getErr != nil || found {
+		t.Fatalf("expired request still blocks active recovery lookup: found=%t err=%v", found, getErr)
+	}
+	if _, initiateErr := db.InitiateRegistrationRecovery(ctx, org.ID, cluster.ID, "oidc:initiator", protocol.RecoveryModeIndependent, store.NewID()); !errors.Is(initiateErr, store.ErrRecoveryEvidenceUnavailable) {
+		t.Fatalf("new request bypassed requirement for fresh evidence: %v", initiateErr)
+	}
+	stale.ObservedAt = now
+	stale, err = protocol.SignRegistrationRecoveryNewIdentity(stale, stalePrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.RecordRegistrationRecoveryEvidence(ctx, stale); !errors.Is(err, store.ErrRecoveryCandidateConsumed) {
+		t.Fatalf("expired replacement candidate was replayed instead of retired: %v", err)
+	}
+	fresh, _, err := newEvidence(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.RecordRegistrationRecoveryEvidence(ctx, fresh); err != nil {
+		t.Fatalf("fresh replacement candidate rejected after expiry: %v", err)
+	}
+	second, err := db.InitiateRegistrationRecovery(ctx, org.ID, cluster.ID, "oidc:initiator", protocol.RecoveryModeIndependent, store.NewID())
+	if err != nil || second.ID == first.ID || second.State != "PendingApproval" {
+		t.Fatalf("fresh candidate did not create an independent review: first=%+v second=%+v err=%v", first, second, err)
+	}
+	if _, err = db.RetireUnboundRegistrationRecoveryCandidates(ctx, org.ID, cluster.ID, "oidc:initiator", store.NewID(), "retire during review"); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("candidate retirement bypassed an active approval decision: %v", err)
+	}
+	hubPublic, hubPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed, authorized, err := db.ApproveRegistrationRecovery(ctx, org.ID, cluster.ID, second.ID, "oidc:independent-approver", store.NewID(), hubPrivate)
+	if err != nil || authorized.State != "Authorized" {
+		t.Fatalf("fresh candidate approval failed: result=%+v err=%v", authorized, err)
+	}
+	now = now.Add(3 * time.Minute)
+	active, found, err := db.GetActiveRegistrationRecovery(ctx, org.ID, cluster.ID)
+	if err != nil || !found || active.Recovery.ID != second.ID || active.Recovery.State != "Authorized" {
+		t.Fatalf("expired authorization was discarded before local reconciliation: active=%+v found=%t err=%v", active, found, err)
+	}
+	if _, verifyErr := protocol.VerifyRegistrationRecovery(signed, map[string]ed25519.PublicKey{protocol.KeyID(hubPublic): hubPublic}, now); verifyErr == nil {
+		t.Fatal("expired signed authorization remained valid for local Lease transfer")
+	}
+	var fencing int64
+	if err = db.Pool.QueryRow(ctx, `SELECT fencing_generation FROM clusters WHERE id=$1`, cluster.ID).Scan(&fencing); err != nil || fencing != 0 {
+		t.Fatalf("expiry or approval changed Lease fencing without local completion: generation=%d err=%v", fencing, err)
+	}
 }
 
 func TestPermanentIdentityMigrationPreservesRC10ClusterAndRecoveryEvidence(t *testing.T) {

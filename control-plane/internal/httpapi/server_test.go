@@ -135,6 +135,31 @@ func TestAPIValidationAndAuthentication(t *testing.T) {
 		})
 	}
 }
+
+func TestDashboardRequestIDIsSafelyPropagatedAcrossProxy(t *testing.T) {
+	valid := "c32c27c0-f2b8-4e33-8c09-4fbd39c71944"
+	for _, tc := range []struct {
+		name, header string
+		wantEcho     bool
+	}{{"valid correlation id", valid, true}, {"invalid correlation id", "not-a-request-id", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/v1/organizations", nil)
+			req.Header.Set("Authorization", "Bearer "+token)
+			req.Header.Set("X-Request-ID", tc.header)
+			response := httptest.NewRecorder()
+			handler(&fakeRepo{}).ServeHTTP(response, req)
+			if !validID(response.Header().Get("X-Request-ID")) {
+				t.Fatalf("invalid response correlation ID %q", response.Header().Get("X-Request-ID"))
+			}
+			if tc.wantEcho && response.Header().Get("X-Request-ID") != tc.header {
+				t.Fatalf("correlation ID was not propagated: %q", response.Header().Get("X-Request-ID"))
+			}
+			if !tc.wantEcho && response.Header().Get("X-Request-ID") == tc.header {
+				t.Fatal("invalid caller correlation ID was trusted")
+			}
+		})
+	}
+}
 func TestFailureResponsesDoNotLeak(t *testing.T) {
 	for _, tc := range []struct {
 		err  error
@@ -143,6 +168,21 @@ func TestFailureResponsesDoNotLeak(t *testing.T) {
 		w := request(handler(&fakeRepo{err: tc.err}), "POST", "/v1/organizations", `{"name":"acme"}`, token)
 		if w.Code != tc.code || strings.Contains(w.Body.String(), "secret") {
 			t.Fatalf("unexpected response: %d %s", w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestRecoveryPreconditionErrorsHaveDistinctSafeCodes(t *testing.T) {
+	s := &Server{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	for _, tc := range []struct {
+		err  error
+		code string
+	}{{store.ErrRecoveryEvidenceUnavailable, "recovery_evidence_unavailable"}, {store.ErrRecoveryEvidenceStale, "recovery_evidence_stale"}, {store.ErrRecoveryEvidenceInvalid, "recovery_evidence_invalid"}, {store.ErrRecoveryModeMismatch, "recovery_mode_mismatch"}, {store.ErrRecoverySafetyBlocked, "recovery_safety_blocked"}, {store.ErrRecoveryActionsPending, "recovery_actions_pending"}} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "/", nil)
+		s.failure(w, r, tc.err)
+		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), tc.code) {
+			t.Fatalf("error=%v status=%d body=%s want code=%s", tc.err, w.Code, w.Body.String(), tc.code)
 		}
 	}
 }

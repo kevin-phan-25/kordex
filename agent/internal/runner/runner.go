@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"time"
 
+	k8sutiluuid "k8s.io/apimachinery/pkg/util/uuid"
+
 	"kordex.local/agent/internal/client"
 	"kordex.local/agent/internal/state"
 	"kordex.local/api/protocol"
@@ -21,6 +23,9 @@ type Collector interface {
 	ClusterUID(context.Context) (string, error)
 	Collect(context.Context) (protocol.Report, error)
 }
+
+var errRegistrationRecovery = errors.New("registration recovery")
+
 type OperationBridge interface {
 	Sync(context.Context, ed25519.PrivateKey) error
 }
@@ -96,9 +101,21 @@ func jitteredRetryDelay(backoff time.Duration, randomByte byte) time.Duration {
 	return delay
 }
 
-func unauthorized(err error) bool {
+func capRegistrationRecoveryDelay(delay time.Duration, recoveryFailure bool) time.Duration {
+	if recoveryFailure && delay > 60*time.Second {
+		return 60 * time.Second
+	}
+	return delay
+}
+
+func authorizationDenied(err error) bool {
 	var e *client.APIError
-	return errors.As(err, &e) && e.Status == 401
+	return errors.As(err, &e) && (e.Status == http.StatusUnauthorized || e.Status == http.StatusForbidden)
+}
+
+func forbidden(err error) bool {
+	var e *client.APIError
+	return errors.As(err, &e) && e.Status == http.StatusForbidden
 }
 
 type stepFailure struct {
@@ -167,7 +184,29 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 		return fmt.Errorf("read cluster identity: %w", err)
 	}
 	stage = "local_identity_validation"
-	if (s.ClusterID != "" && s.ClusterID != r.Client.ClusterID) || (s.ClusterUID != "" && s.ClusterUID != uid) {
+	configuredID := r.Client.ClusterID
+	if s.ClusterID != "" {
+		if s.ConfiguredRegistrationID == "" {
+			// Upgrade existing protected state once while its deployment ID still
+			// matches. The anchor lets a recovered identity survive restart without
+			// requiring operators to edit an identity field in the manifest.
+			if s.ClusterID != configuredID {
+				return fmt.Errorf("stored identity belongs to a different cluster; explicit administrator recovery required")
+			}
+			s.ConfiguredRegistrationID = configuredID
+			stage = "identity_state_write"
+			if err = r.Store.Save(ctx, &s); err != nil {
+				return fmt.Errorf("persist deployment identity binding: %w", err)
+			}
+		}
+		if configuredID != s.ConfiguredRegistrationID && configuredID != s.ClusterID {
+			return fmt.Errorf("stored identity belongs to a different cluster; explicit administrator recovery required")
+		}
+		// After recovery, the durable Agent state selects the active registration;
+		// the deployment ID remains the stable comparison anchor.
+		r.Client.ClusterID = s.ClusterID
+	}
+	if s.ClusterUID != "" && s.ClusterUID != uid {
 		return fmt.Errorf("stored identity belongs to a different cluster; explicit administrator recovery required")
 	}
 	if len(s.PrivateKey) == 0 {
@@ -177,6 +216,7 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 		}
 		s.PrivateKey = key
 		s.ClusterID = r.Client.ClusterID
+		s.ConfiguredRegistrationID = r.Client.ClusterID
 		s.ClusterUID = uid
 		s.EnrollmentPending = true
 		s.IdentityRenewalWindowSeconds = int64(r.renewalWindow().Seconds())
@@ -189,6 +229,41 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 		stage = "identity_state_write"
 		if err = r.Store.Save(ctx, &s); err != nil {
 			return fmt.Errorf("persist agent identity renewal window: %w", err)
+		}
+	}
+	if !s.RecoveryPending && !s.EnrollmentPending && s.IdentityExpiresAt != nil && time.Now().After(s.IdentityExpiresAt.Add(protocol.ClockSkew)) {
+		recovery := r.registrationRecovery()
+		if recovery != nil {
+			// A known-expired registration cannot authenticate normal renewal. Save
+			// a one-time new registration ID and key before network activity, and
+			// discard the expired private key rather than trying it on recovery
+			// endpoints. The local Operator still verifies Lease, fencing,
+			// quiescence, and the human-authorized recovery envelope.
+			oldID := s.ClusterID
+			_, nextKey, keyErr := ed25519.GenerateKey(rand.Reader)
+			if keyErr != nil {
+				return keyErr
+			}
+			candidateID := string(k8sutiluuid.NewUUID())
+			if !protocol.ValidUUID(candidateID) || candidateID == oldID {
+				return fmt.Errorf("could not create a distinct recovery registration identity")
+			}
+			now := time.Now().UTC()
+			s.ClusterID = candidateID
+			s.PrivateKey = nextKey
+			s.PendingKey = nil
+			s.IdentityExpiresAt = nil
+			s.EnrollmentPending = false
+			s.RecoveryPending = true
+			s.RecoveryOldRegistrationID = oldID
+			s.RecoveryStartedAt = &now
+			s.IdentityLastRenewalFailureAt = &now
+			s.IdentityLastRenewalFailureCode = "identity_expired"
+			stage = "identity_state_write"
+			if err = r.Store.Save(ctx, &s); err != nil {
+				return fmt.Errorf("persist registration recovery candidate: %w", err)
+			}
+			r.Client.ClusterID = candidateID
 		}
 	}
 	// A rotation response may have been lost. Probe the pending key before falling back.
@@ -206,7 +281,7 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 			if err = r.Store.Save(ctx, &s); err != nil {
 				return err
 			}
-		} else if !unauthorized(pendingErr) {
+		} else if !authorizationDenied(pendingErr) {
 			return pendingErr
 		}
 	}
@@ -214,16 +289,29 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 	stage = "hub_identity_read"
 	identity, err := r.Client.Identity(ctx, private)
 	recoveryAttempted := false
-	if unauthorized(err) {
-		recovery := r.Recovery
-		if recovery == nil {
-			recovery, _ = r.Operations.(RegistrationRecoveryBridge)
-		}
+	if authorizationDenied(err) || s.RecoveryPending {
+		recovery := r.registrationRecovery()
 		if recovery != nil {
 			stage = "registration_recovery"
 			attempted, recoveryErr := recovery.RecoverRegistration(ctx, private)
+			if attempted {
+				consumed, consumedCandidate := recoveryCandidateConsumed(recoveryErr)
+				if consumedCandidate {
+					// A supported cancellation consumes the pending candidate to prevent
+					// replay. Older state may still call this pending enrollment; the
+					// typed bridge response proves the local Lease and Hub both recognize
+					// this as recovery and supplies the old registration anchor.
+					previousCandidateID := s.ClusterID
+					if err = r.rotateConsumedRecoveryCandidate(ctx, &s, previousCandidateID, consumed.OldRegistrationID); err != nil {
+						return fmt.Errorf("persist replacement recovery candidate: %w", err)
+					}
+					private = ed25519.PrivateKey(s.PrivateKey)
+					stage = "registration_recovery"
+					attempted, recoveryErr = recovery.RecoverRegistration(ctx, private)
+				}
+			}
 			if recoveryErr != nil {
-				return fmt.Errorf("registration recovery: %w", recoveryErr)
+				return fmt.Errorf("%w: %w", errRegistrationRecovery, recoveryErr)
 			}
 			if attempted {
 				recoveryAttempted = true
@@ -231,10 +319,17 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 			}
 		}
 	}
-	if unauthorized(err) {
+	if authorizationDenied(err) {
 		if recoveryAttempted {
 			r.recordIdentityFailure(ctx, &s, identityRejectionCode(&s))
 			return fmt.Errorf("identity remains unauthorized after local registration recovery")
+		}
+		// A relay recovery-only mapping deliberately returns 403 for ordinary
+		// identity and enrollment routes. Never send a mounted bootstrap token
+		// after that explicit denial; recovery must use the signed, scoped routes.
+		if forbidden(err) {
+			r.recordIdentityFailure(ctx, &s, identityRejectionCode(&s))
+			return fmt.Errorf("identity access forbidden; bootstrap enrollment is not attempted")
 		}
 		if !s.EnrollmentPending {
 			r.recordIdentityFailure(ctx, &s, identityRejectionCode(&s))
@@ -257,7 +352,7 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 	if err != nil {
 		if s.IdentityExpiresAt != nil && !time.Now().Before(*s.IdentityExpiresAt) {
 			r.recordIdentityFailure(ctx, &s, "identity_expired")
-		} else if unauthorized(err) {
+		} else if authorizationDenied(err) {
 			r.recordIdentityFailure(ctx, &s, "identity_rejected")
 		} else if len(s.PendingKey) > 0 || (s.IdentityExpiresAt != nil && time.Until(*s.IdentityExpiresAt) < r.renewalWindow()) {
 			r.recordIdentityFailure(ctx, &s, identityFailureCode(err, len(s.PendingKey) > 0))
@@ -271,6 +366,17 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 	}
 	if registrationID != s.ClusterID || identity.KeyID != protocol.KeyID(private.Public().(ed25519.PublicKey)) {
 		return fmt.Errorf("management identity response mismatch")
+	}
+	if s.RecoveryPending {
+		s.RecoveryPending = false
+		s.RecoveryOldRegistrationID = ""
+		s.RecoveryStartedAt = nil
+		now := time.Now().UTC()
+		s.IdentityLastRotatedAt = &now
+		stage = "identity_state_write"
+		if err = r.Store.Save(ctx, &s); err != nil {
+			return fmt.Errorf("persist completed registration recovery: %w", err)
+		}
 	}
 	enrollmentCompleted := s.EnrollmentPending
 	s.EnrollmentPending = false
@@ -393,6 +499,60 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 	return r.Client.Call(ctx, "POST", "/v1/agent/report", report, nil, private)
 }
 
+func recoveryCandidateConsumed(err error) (*client.RecoveryCandidateConsumedError, bool) {
+	var consumed *client.RecoveryCandidateConsumedError
+	var apiErr *client.APIError
+	if !errors.As(err, &consumed) || !protocol.ValidUUID(consumed.OldRegistrationID) || !errors.As(err, &apiErr) {
+		return nil, false
+	}
+	return consumed, apiErr.Status == http.StatusConflict && apiErr.Code == client.ErrorRecoveryCandidateConsumed
+}
+
+func (r *Runner) rotateConsumedRecoveryCandidate(ctx context.Context, s *state.State, previousCandidateID, oldRegistrationID string) error {
+	if s.RecoveryPending && s.RecoveryOldRegistrationID != oldRegistrationID {
+		return fmt.Errorf("recovery Lease registration does not match the persisted recovery anchor")
+	}
+	var candidateID string
+	for i := 0; i < 4; i++ {
+		candidateID = string(k8sutiluuid.NewUUID())
+		if protocol.ValidUUID(candidateID) && candidateID != previousCandidateID && candidateID != oldRegistrationID && candidateID != s.RecoveryOldRegistrationID && candidateID != s.ConfiguredRegistrationID && candidateID != s.ManagedClusterID {
+			break
+		}
+		candidateID = ""
+	}
+	if candidateID == "" {
+		return fmt.Errorf("could not create a distinct recovery registration identity")
+	}
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	s.ClusterID = candidateID
+	s.PrivateKey = key
+	s.PendingKey = nil
+	s.IdentityExpiresAt = nil
+	s.EnrollmentPending = false
+	s.RecoveryPending = true
+	s.RecoveryOldRegistrationID = oldRegistrationID
+	s.RecoveryStartedAt = &now
+	if err = r.Store.Save(ctx, s); err != nil {
+		return err
+	}
+	r.Client.ClusterID = candidateID
+	return nil
+}
+
+func (r *Runner) registrationRecovery() RegistrationRecoveryBridge {
+	if r.Recovery != nil {
+		return r.Recovery
+	}
+	if recovery, ok := r.Operations.(RegistrationRecoveryBridge); ok {
+		return recovery
+	}
+	return nil
+}
+
 func timePtr(value time.Time) *time.Time { return &value }
 
 func identityRejectionCode(s *state.State) string {
@@ -455,6 +615,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	for {
 		step, cancel := context.WithTimeout(ctx, 60*time.Second)
 		err := r.Step(step)
+		recoveryFailure := errors.Is(err, errRegistrationRecovery)
 		cancel()
 		if r.Observer != nil {
 			r.Observer.RecordCycle(err)
@@ -475,6 +636,7 @@ func (r *Runner) Run(ctx context.Context) error {
 			return err
 		}
 		delay := jitteredRetryDelay(backoff, b[0])
+		delay = capRegistrationRecoveryDelay(delay, recoveryFailure)
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():

@@ -101,7 +101,7 @@ export KORDEX_TEST_PROVENANCE_STATEMENT="$TMP/supporting-fixture/provenance-stat
 export KORDEX_TEST_RAW_MANIFEST="$TMP/supporting-fixture/raw-manifest.json"
 mkdir -p "$TMP/offline-tools/linux-amd64" "$TMP/offline-tools/linux-arm64" "$TMP/offline-tools/LICENSES"
 for arch in amd64 arm64; do
-  for tool in helm kubectl; do
+  for tool in helm kubectl cosign; do
     python3 - "$TMP/offline-tools/linux-$arch/$tool" "$arch" <<'PY'
 import pathlib
 import struct
@@ -124,13 +124,16 @@ openssl pkey -in "$TMP/tools-private.pem" -pubout -out "$TMP/tools-public.pem"
 printf '%s\n' 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' > "$TMP/approved-helm-signers.txt"
 : > "$TMP/offline-tools.tsv"
 for arch in linux-amd64 linux-arm64; do
-  for tool in helm kubectl; do
+  for tool in helm kubectl cosign; do
     digest="$(sha256sum "$TMP/offline-tools/$arch/$tool" | awk '{print $1}')"
     if [[ "$tool" == helm ]]; then
       printf '%s\t%s\t%s\t%s\t%s\thttps://get.helm.sh/helm-v1.0.0-%s.tar.gz\topenpgp\t%s\n' "$tool" v1.0.0 "$arch" "$digest" "$digest" "$arch" 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' >> "$TMP/offline-tools.tsv"
-    else
+    elif [[ "$tool" == kubectl ]]; then
       tool_arch="${arch#linux-}"
       printf '%s\t%s\t%s\t%s\t%s\thttps://dl.k8s.io/release/v1.0.0/bin/linux/%s/kubectl\tcosign-keyless\t%s\n' "$tool" v1.0.0 "$arch" "$digest" "$digest" "$tool_arch" 'krel-staging@k8s-releng-prod.iam.gserviceaccount.com|https://accounts.google.com' >> "$TMP/offline-tools.tsv"
+    else
+      printf '%s\t%s\t%s\t%s\t%s\thttps://github.com/sigstore/cosign/releases/download/v3.1.4/cosign-%s\tcosign-kms\t%s\n' \
+        "$tool" v3.1.4 "$arch" "$digest" "$digest" "$arch" 'f4cea466e5e887a45da5031757fa1d32655d83420639dc1758749b744179f126' >> "$TMP/offline-tools.tsv"
     fi
   done
 done
@@ -155,7 +158,7 @@ grep -Fq 'manifest push --all --format oci --digestfile ' "$TMP/podman.log"
 grep -Fxq 'linux/amd64,linux/arm64' "$TMP/bundle/images/platforms.txt"
 [[ "$(wc -l < "$TMP/bundle/images/image-metadata.tsv")" -eq 6 ]]
 [[ "$(awk -F '\t' '$5 != "linux/amd64,linux/arm64" { bad=1 } END { print bad+0 }' "$TMP/bundle/images/image-metadata.tsv")" -eq 0 ]]
-[[ "$(wc -l < "$TMP/bundle/bin/tools/offline-tools.tsv")" -eq 4 ]]
+[[ "$(wc -l < "$TMP/bundle/bin/tools/offline-tools.tsv")" -eq 6 ]]
 [[ "$(wc -l < "$TMP/bundle/supporting-images.tsv")" -eq 1 ]]
 grep -Fq $'trust-state\tghcr.io/kevin-phan-25/kordex-trust-state@sha256:' "$TMP/bundle/supporting-images.tsv"
 [[ -s "$TMP/bundle/images/supporting/trust-state/trust-state.oci.tar" ]]
@@ -167,8 +170,10 @@ cmp -s "$TMP/offline-tools.tsv.sig" "$TMP/bundle/bin/tools/offline-tools.tsv.sig
 cmp -s "$TMP/tools-public.pem" "$TMP/bundle/bin/tools/offline-tools.signer.pub"
 cmp -s "$TMP/approved-helm-signers.txt" "$TMP/bundle/bin/tools/offline-tools.helm-signers.txt"
 for arch in linux-amd64 linux-arm64; do
-  for tool in helm kubectl; do
-    grep -Fq "$tool"$'\t'"v1.0.0"$'\t'"$arch" "$TMP/bundle/bin/tools/offline-tools.tsv"
+  for tool in helm kubectl cosign; do
+    expected_version=v1.0.0
+    [[ "$tool" != cosign ]] || expected_version=v3.1.4
+    grep -Fq "$tool"$'\t'"$expected_version"$'\t'"$arch" "$TMP/bundle/bin/tools/offline-tools.tsv"
     [[ -x "$TMP/bundle/bin/tools/$arch/$tool" ]]
   done
 done

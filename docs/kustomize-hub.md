@@ -159,8 +159,10 @@ commands are:
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    read -r -p "Initial organization name: " KORDEX_INITIAL_ORGANIZATION_NAME
-    read -r -p "Exact OIDC subject for the first administrator: " KORDEX_INITIAL_ADMIN_SUBJECT
+    printf 'Initial organization name: ' >&2
+    IFS= read -r KORDEX_INITIAL_ORGANIZATION_NAME
+    printf 'Exact OIDC subject for the first administrator: ' >&2
+    IFS= read -r KORDEX_INITIAL_ADMIN_SUBJECT
     printf '%s' "$KORDEX_INITIAL_ORGANIZATION_NAME" > "$bootstrap_input_dir/organization-name"
     printf '%s' "$KORDEX_INITIAL_ADMIN_SUBJECT" > "$bootstrap_input_dir/admin-subject"
     kubectl create secret generic kordex-first-organization -n kordex-management --from-file=organization-name="$bootstrap_input_dir/organization-name" --from-file=admin-subject="$bootstrap_input_dir/admin-subject"

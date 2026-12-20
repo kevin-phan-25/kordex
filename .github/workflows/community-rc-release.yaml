@@ -115,6 +115,8 @@ jobs:
           ref: 1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4
           path: release-source
           persist-credentials: false
+      - name: Install pinned SBOM schema validator dependencies
+        run: python3 -m pip install --disable-pip-version-check jsonschema==4.23.0 referencing==0.35.1
       - name: Set up pinned BuildKit with Docker Hub cache mirror
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
@@ -360,6 +362,8 @@ jobs:
           ref: 1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4
           path: release-source
           persist-credentials: false
+      - name: Install pinned SBOM schema validator dependencies
+        run: python3 -m pip install --disable-pip-version-check jsonschema==4.23.0 referencing==0.35.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: kordex-community-candidate-${{ matrix.component }}-${{ github.run_id }}-${{ github.run_attempt }}

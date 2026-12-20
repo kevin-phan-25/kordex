@@ -54,7 +54,7 @@ type RecoveryOperatorKeyRotation struct {
 	CreatedAt      time.Time  `json:"createdAt"`
 }
 
-// InitiateRecoveryOperatorKeyRotation starts a two-person rotation of a cluster's
+// InitiateRecoveryOperatorKeyRotation starts a policy-governed rotation of a cluster's
 // pinned recovery receipt verification key. Requires an organization administrator;
 // a compromised old key or non-admin cannot initiate or approve rotation.
 // Retrying with the exact same (cluster, requestID, newPublic, reason) is idempotent.
@@ -242,7 +242,7 @@ FROM cluster_recovery_operator_key_rotations WHERE cluster_id=$1 AND request_id=
 	return rot, nil
 }
 
-// ApproveRecoveryOperatorKeyRotation independently approves and atomically executes
+// ApproveRecoveryOperatorKeyRotation authorizes and atomically executes
 // a pending recovery receipt key rotation: revokes the old key, activates the new
 // key generation, updates clusters.recovery_operator_public_key, and records audit.
 func (s *Store) ApproveRecoveryOperatorKeyRotation(
@@ -312,8 +312,9 @@ FROM cluster_recovery_operator_key_rotations WHERE id=$1 AND cluster_id=$2 AND o
 	if rot.State != "PendingApproval" {
 		return RecoveryOperatorKeyRotation{}, ErrConflict
 	}
-	if rot.InitiatedBy == actor {
-		return RecoveryOperatorKeyRotation{}, ErrUnauthorized
+	var approvalMode RecoveryApprovalMode
+	if err = tx.QueryRow(ctx, `SELECT recovery_approval_mode FROM organizations WHERE id=$1`, org).Scan(&approvalMode); err != nil {
+		return RecoveryOperatorKeyRotation{}, err
 	}
 	// Compare the expiry against the same PostgreSQL transaction clock used to
 	// mint the deadline and to record key revocation. Host clock skew must not
@@ -321,6 +322,14 @@ FROM cluster_recovery_operator_key_rotations WHERE id=$1 AND cluster_id=$2 AND o
 	var now time.Time
 	if err = tx.QueryRow(ctx, `SELECT transaction_timestamp()`).Scan(&now); err != nil {
 		return RecoveryOperatorKeyRotation{}, err
+	}
+	if rot.InitiatedBy == actor {
+		if s.RequireTwoPersonRecovery || approvalMode != RecoveryApprovalSingleOwner {
+			return RecoveryOperatorKeyRotation{}, ErrUnauthorized
+		}
+		if err = requireFreshIndependentRecoveryEvidence(ctx, tx, cluster, now); err != nil {
+			return RecoveryOperatorKeyRotation{}, err
+		}
 	}
 	if !now.Before(rot.ExpiresAt) {
 		if _, expErr := tx.Exec(ctx, `UPDATE cluster_recovery_operator_key_rotations SET state='Expired' WHERE id=$1 AND state='PendingApproval'`, rot.ID); expErr != nil {
@@ -360,18 +369,21 @@ WHERE cluster_id=$1 AND generation=$2 AND key_id=$6 AND state='Active'`,
 		return RecoveryOperatorKeyRotation{}, ErrConflict
 	}
 
-	// 2. Activate new generation.
-	if _, err = tx.Exec(ctx, `INSERT INTO cluster_recovery_operator_keys (
-  cluster_id,organization_id,generation,key_id,public_key,state,registered_by,registered_at,rotation_id
-) VALUES ($1,$2,$3,$4,$5,'Active',$6,$7,$8)`,
-		cluster, org, rot.NewGeneration, rot.NewKeyID, newPub, actor, now, rot.ID,
+	// 2. Record the authenticated approval before inserting the replacement key.
+	// The database insert guard requires a committed-in-transaction Rotated
+	// record; the deferred constraint and transaction rollback keep the whole
+	// generation swap atomic.
+	if _, err = tx.Exec(ctx, `UPDATE cluster_recovery_operator_key_rotations SET state='Rotated',approved_by=$2,approved_at=$3 WHERE id=$1 AND state='PendingApproval'`,
+		rot.ID, actor, now,
 	); err != nil {
 		return RecoveryOperatorKeyRotation{}, classify(err)
 	}
 
-	// 3. Mark rotation record Rotated (must happen before or in same tx as cluster update; deferrable trigger validates at commit).
-	if _, err = tx.Exec(ctx, `UPDATE cluster_recovery_operator_key_rotations SET state='Rotated',approved_by=$2,approved_at=$3 WHERE id=$1 AND state='PendingApproval'`,
-		rot.ID, actor, now,
+	// 3. Activate new generation.
+	if _, err = tx.Exec(ctx, `INSERT INTO cluster_recovery_operator_keys (
+  cluster_id,organization_id,generation,key_id,public_key,state,registered_by,registered_at,rotation_id
+) VALUES ($1,$2,$3,$4,$5,'Active',$6,$7,$8)`,
+		cluster, org, rot.NewGeneration, rot.NewKeyID, newPub, actor, now, rot.ID,
 	); err != nil {
 		return RecoveryOperatorKeyRotation{}, classify(err)
 	}

@@ -69,6 +69,9 @@ func (r *authorizationRepo) RecordSecurityDenial(_ context.Context, denial store
 func (r *authorizationRepo) SetMembership(context.Context, string, string, string, string, string) error {
 	return r.membershipError
 }
+func (r *authorizationRepo) RecoveryApprovalMode(context.Context, string) (store.RecoveryApprovalMode, error) {
+	return store.RecoveryApprovalTwoPerson, nil
+}
 func TestOrganizationEndpointsDenyCrossTenantAccessBeforeRepositoryCalls(t *testing.T) {
 	org := store.NewID()
 	id := store.NewID()

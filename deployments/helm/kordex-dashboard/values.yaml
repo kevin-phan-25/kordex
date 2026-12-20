@@ -18,6 +18,8 @@ oidc:
   clientID: ""
   apiTokenMode: id_token
   apiScopes: ""
+  # Must match the API recovery.requiredACR for personal single-owner step-up.
+  recoveryRequiredACR: ""
   # Secret must contain key session-secret with at least 32 random bytes.
   secretName: kordex-dashboard-identity
 # Optional Secret containing the customer trust bundle at key ca.crt.

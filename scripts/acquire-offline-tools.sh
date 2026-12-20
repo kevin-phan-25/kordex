@@ -24,7 +24,7 @@ HELM_VERSION="${HELM_VERSION#v}"
 [[ -f "$KORDEX_OFFLINE_TOOLS_HELM_SIGNERS_FILE" && ! -L "$KORDEX_OFFLINE_TOOLS_HELM_SIGNERS_FILE" ]] || { echo "Helm signer allowlist must be a regular file" >&2; exit 2; }
 [[ -f "$KORDEX_TOOLS_LOCK_PRIVATE_KEY" && ! -L "$KORDEX_TOOLS_LOCK_PRIVATE_KEY" ]] || { echo "tool-lock private key must be a regular file" >&2; exit 2; }
 [[ -f "$KORDEX_TOOLS_LOCK_PUBLIC_KEY" && ! -L "$KORDEX_TOOLS_LOCK_PUBLIC_KEY" ]] || { echo "tool-lock public key must be a regular file" >&2; exit 2; }
-for tool in curl gpg cosign sha256sum openssl awk find install tail python3; do
+for tool in curl gpg sha256sum openssl awk find install tail python3; do
   command -v "$tool" >/dev/null || { echo "$tool is required for upstream artifact verification" >&2; exit 2; }
 done
 "$ROOT/scripts/verify-offline-tools-lock.sh" --check-helm-signers "$KORDEX_OFFLINE_TOOLS_HELM_SIGNERS_FILE"
@@ -54,6 +54,31 @@ mkdir -p "$stage/linux-amd64" "$stage/linux-arm64" "$stage/LICENSES"
 download() {
   curl -fsSL --retry 3 --retry-delay 2 --output "$2" "$1"
 }
+
+# Use a digest-pinned Cosign binary for this host architecture to verify every
+# downloaded Cosign release binary and kubectl certificate. Do not trust PATH.
+case "$(uname -m)" in
+  x86_64) host_cosign_arch=linux-amd64 ;;
+  aarch64|arm64) host_cosign_arch=linux-arm64 ;;
+  *) echo "unsupported host architecture for offline-tool acquisition" >&2; exit 2 ;;
+esac
+read -r COSIGN_BOOTSTRAP_VERSION COSIGN_BOOTSTRAP_SHA256 < <(python3 - "$ROOT/scripts/community-local-build-tools.json" "$host_cosign_arch" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+pin = data["quickstartVerifier"]["cosign"][sys.argv[2]]
+print(pin["version"], pin["sha256"])
+PY
+)
+[[ "$COSIGN_BOOTSTRAP_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$COSIGN_BOOTSTRAP_SHA256" =~ ^[a-f0-9]{64}$ ]] || {
+  echo "pinned Cosign bootstrap identity is malformed" >&2; exit 2;
+}
+COSIGN_BOOTSTRAP="$tmp/cosign-bootstrap"
+download "https://github.com/sigstore/cosign/releases/download/${COSIGN_BOOTSTRAP_VERSION}/cosign-${host_cosign_arch}" "$COSIGN_BOOTSTRAP"
+[[ "$(sha256sum "$COSIGN_BOOTSTRAP" | awk '{print $1}')" == "$COSIGN_BOOTSTRAP_SHA256" ]] || {
+  echo "Cosign bootstrap binary SHA-256 mismatch" >&2; exit 1;
+}
+chmod 0700 "$COSIGN_BOOTSTRAP"
+
 is_approved_helm_fingerprint() {
   local candidate="${1^^}" line
   while IFS= read -r line || [[ -n "$line" ]]; do
@@ -147,7 +172,7 @@ PY
   kubectl_expected="$(awk 'NR==1 {print $1}' "$kubectl_work/kubectl.sha256")"
   kubectl_actual="$(sha256sum "$kubectl_work/kubectl" | awk '{print $1}')"
   [[ "$kubectl_expected" =~ ^[a-fA-F0-9]{64}$ && "${kubectl_expected,,}" == "$kubectl_actual" ]] || { echo "kubectl upstream checksum mismatch: linux/$arch" >&2; exit 1; }
-  cosign verify-blob "$kubectl_work/kubectl" \
+  "$COSIGN_BOOTSTRAP" verify-blob "$kubectl_work/kubectl" \
     --signature "$kubectl_work/kubectl.sig" \
     --certificate "$kubectl_work/kubectl.cert" \
     --certificate-identity krel-staging@k8s-releng-prod.iam.gserviceaccount.com \
@@ -156,6 +181,49 @@ PY
   printf 'kubectl\t%s\t%s\t%s\t%s\t%s\tcosign-keyless\t%s\n' \
     "$KUBECTL_VERSION" "$architecture" "$kubectl_actual" "$kubectl_actual" "$kubectl_url" \
     'krel-staging@k8s-releng-prod.iam.gserviceaccount.com|https://accounts.google.com' >> "$tmp/offline-tools.tsv"
+done
+
+# Package the exact Cosign binaries used by air-gapped artifact verification.
+# Their upstream KMS release signatures are verified before adding the binary
+# digest to the independently signed offline tool lock.
+COSIGN_VERSION="$(python3 - "$ROOT/scripts/community-local-build-tools.json" <<'PY'
+import json, sys
+print(json.load(open(sys.argv[1], encoding="utf-8"))["quickstartVerifier"]["cosign"]["linux-amd64"]["version"])
+PY
+)"
+[[ "$COSIGN_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "invalid pinned Cosign version" >&2; exit 2; }
+COSIGN_RELEASE_KEY_SHA256="$(python3 - "$ROOT/scripts/community-local-build-tools.json" <<'PY'
+import json, sys
+print(json.load(open(sys.argv[1], encoding="utf-8"))["quickstartVerifier"]["cosignReleaseKeySha256"])
+PY
+)"
+[[ "$COSIGN_RELEASE_KEY_SHA256" =~ ^[a-f0-9]{64}$ ]] || { echo "Cosign release-key pin is malformed" >&2; exit 2; }
+COSIGN_RELEASE_KEY="$tmp/cosign-release.pub"
+download "https://raw.githubusercontent.com/sigstore/cosign/${COSIGN_VERSION}/release/release-cosign.pub" "$COSIGN_RELEASE_KEY"
+[[ "$(sha256sum "$COSIGN_RELEASE_KEY" | awk '{print $1}')" == "$COSIGN_RELEASE_KEY_SHA256" ]] || {
+  echo "Cosign release public-key fingerprint mismatch" >&2; exit 1;
+}
+for arch in amd64 arm64; do
+  architecture="linux-$arch"
+  expected_digest="$(python3 - "$ROOT/scripts/community-local-build-tools.json" "$architecture" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+print(data["quickstartVerifier"]["cosign"][sys.argv[2]]["sha256"])
+PY
+)"
+  [[ "$expected_digest" =~ ^[a-f0-9]{64}$ ]] || { echo "Cosign binary pin is missing: $architecture" >&2; exit 2; }
+  cosign_url="https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-${architecture}"
+  cosign_binary="$stage/$architecture/cosign"
+  cosign_bundle="$tmp/cosign-${arch}.kms.sigstore.json"
+  download "$cosign_url" "$cosign_binary"
+  download "${cosign_url}-kms.sigstore.json" "$cosign_bundle"
+  "$COSIGN_BOOTSTRAP" verify-blob --key "$COSIGN_RELEASE_KEY" --bundle "$cosign_bundle" "$cosign_binary" >/dev/null
+  actual_digest="$(sha256sum "$cosign_binary" | awk '{print $1}')"
+  [[ "$actual_digest" == "$expected_digest" ]] || { echo "Cosign binary SHA-256 mismatch: $architecture" >&2; exit 1; }
+  chmod 0555 "$cosign_binary"
+  printf 'cosign\t%s\t%s\t%s\t%s\t%s\tcosign-kms\t%s\n' \
+    "$COSIGN_VERSION" "$architecture" "$actual_digest" "$actual_digest" "$cosign_url" \
+    "$COSIGN_RELEASE_KEY_SHA256" >> "$tmp/offline-tools.tsv"
 done
 
 # Skopeo is an optional addition for M3 operator bundles. When supplied, both
@@ -198,7 +266,7 @@ if [[ -e "$out_final" ]]; then rmdir "$out_final"; fi
 mv "$stage" "$out_final"
 rm -rf -- "$tmp"
 tmp=""
-printf 'Verified Helm %s and kubectl %s artifacts staged at %s\n' "$HELM_VERSION" "$KUBECTL_VERSION" "$out_final"
+printf 'Verified Helm %s, kubectl %s, and Cosign %s artifacts staged at %s\n' "$HELM_VERSION" "$KUBECTL_VERSION" "$COSIGN_VERSION" "$out_final"
 printf 'Set KORDEX_OFFLINE_TOOLS_DIR=%s\n' "$out_final"
 printf 'Set KORDEX_OFFLINE_TOOLS_LOCK=%s/offline-tools.tsv\n' "$out_final"
 printf 'Set KORDEX_OFFLINE_TOOLS_LOCK_SIGNATURE=%s/offline-tools.tsv.sig\n' "$out_final"

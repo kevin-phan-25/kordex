@@ -53,6 +53,7 @@ spec:
             {{- end }}
             - {name: KORDEX_OIDC_API_TOKEN_MODE, value: {{ $apiTokenMode | quote }}}
             - {name: KORDEX_OIDC_API_SCOPES, value: {{ .Values.oidc.apiScopes | quote }}}
+            - {name: KORDEX_RECOVERY_REQUIRED_ACR, value: {{ .Values.oidc.recoveryRequiredACR | quote }}}
             - name: KORDEX_SESSION_SECRET
               valueFrom:
                 secretKeyRef:

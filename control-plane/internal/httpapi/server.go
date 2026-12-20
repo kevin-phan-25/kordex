@@ -33,18 +33,20 @@ type Repository interface {
 	ListSites(context.Context, string, int, int) ([]store.Site, error)
 }
 type Server struct {
-	repo           Repository
-	tokenHash      [32]byte
-	logger         *slog.Logger
-	product        string
-	verifier       SubjectVerifier
-	allowBootstrap bool
-	Role           string
-	maintenanceKey ed25519.PrivateKey
-	auditKey       ed25519.PrivateKey
-	metrics        *httpMetrics
-	limiter        *subjectLimiter
-	tracer         trace.Tracer
+	repo                     Repository
+	tokenHash                [32]byte
+	logger                   *slog.Logger
+	product                  string
+	verifier                 SubjectVerifier
+	allowBootstrap           bool
+	Role                     string
+	recoveryRequiredACR      string
+	requireTwoPersonRecovery bool
+	maintenanceKey           ed25519.PrivateKey
+	auditKey                 ed25519.PrivateKey
+	metrics                  *httpMetrics
+	limiter                  *subjectLimiter
+	tracer                   trace.Tracer
 }
 
 type SubjectVerifier interface {
@@ -53,23 +55,30 @@ type SubjectVerifier interface {
 type SubjectExpiryVerifier interface {
 	VerifyWithExpiry(context.Context, string) (string, time.Time, error)
 }
+type SubjectAuthenticationContextVerifier interface {
+	VerifyWithAuthenticationContext(context.Context, string) (string, time.Time, string, time.Time, error)
+}
 type TokenRevocationRepository interface {
 	IsTokenRevoked(context.Context, []byte) (bool, error)
 	RevokeToken(context.Context, []byte, time.Time, string, string) error
 }
 type Options struct {
-	MaintenanceKey ed25519.PrivateKey
-	AuditKey       ed25519.PrivateKey
-	Verifier       SubjectVerifier
-	AllowBootstrap bool
-	Role           string
-	RateLimitRPS   float64
-	RateLimitBurst int
+	MaintenanceKey           ed25519.PrivateKey
+	AuditKey                 ed25519.PrivateKey
+	Verifier                 SubjectVerifier
+	AllowBootstrap           bool
+	Role                     string
+	RecoveryRequiredACR      string
+	AllowSingleOwnerRecovery bool
+	RateLimitRPS             float64
+	RateLimitBurst           int
 }
 type Principal struct {
 	Subject   string
 	Bootstrap bool
 	Role      string
+	ACR       string
+	AuthTime  time.Time
 	tokenHash [sha256.Size]byte
 	expiresAt time.Time
 }
@@ -96,7 +105,7 @@ func NewWithOptions(repo Repository, token, product string, logger *slog.Logger,
 	if options.RateLimitBurst <= 0 {
 		options.RateLimitBurst = 600
 	}
-	s := &Server{repo: repo, tokenHash: sha256.Sum256([]byte(token)), logger: logger, product: product, maintenanceKey: options.MaintenanceKey, auditKey: options.AuditKey, verifier: options.Verifier, allowBootstrap: options.Verifier == nil && options.AllowBootstrap && len(token) >= 32, metrics: newHTTPMetrics(), limiter: newSubjectLimiter(options.RateLimitRPS, options.RateLimitBurst), tracer: otel.Tracer("kordex.http")}
+	s := &Server{repo: repo, tokenHash: sha256.Sum256([]byte(token)), logger: logger, product: product, maintenanceKey: options.MaintenanceKey, auditKey: options.AuditKey, verifier: options.Verifier, allowBootstrap: options.Verifier == nil && options.AllowBootstrap && len(token) >= 32, recoveryRequiredACR: options.RecoveryRequiredACR, requireTwoPersonRecovery: !options.AllowSingleOwnerRecovery, metrics: newHTTPMetrics(), limiter: newSubjectLimiter(options.RateLimitRPS, options.RateLimitBurst), tracer: otel.Tracer("kordex.http")}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { write(w, 200, map[string]string{"status": "ok"}) })
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
@@ -165,6 +174,9 @@ type requestKey struct{}
 func (s *Server) observe(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		request := store.NewID()
+		if candidate := r.Header.Get("X-Request-ID"); validID(candidate) {
+			request = candidate
+		}
 		ctx := otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header))
 		tracer := s.tracer
 		if tracer == nil {
@@ -264,8 +276,15 @@ func (s *Server) auth(next http.Handler) http.Handler {
 			}
 			var subject string
 			var expiresAt time.Time
+			var acr string
+			var authTime time.Time
 			var err error
-			if verifier, ok := s.verifier.(SubjectExpiryVerifier); ok {
+			if verifier, ok := s.verifier.(SubjectAuthenticationContextVerifier); ok && isRecoveryAuthorizationRoute(r.Pattern) {
+				subject, expiresAt, acr, authTime, err = verifier.VerifyWithAuthenticationContext(r.Context(), token)
+				if err == nil && (expiresAt.IsZero() || !expiresAt.After(time.Now())) {
+					err = errors.New("invalid credential expiry")
+				}
+			} else if verifier, ok := s.verifier.(SubjectExpiryVerifier); ok {
 				subject, expiresAt, err = verifier.VerifyWithExpiry(r.Context(), token)
 				if err == nil && (expiresAt.IsZero() || !expiresAt.After(time.Now())) {
 					err = errors.New("invalid credential expiry")
@@ -278,7 +297,7 @@ func (s *Server) auth(next http.Handler) http.Handler {
 				problem(w, 401, "unauthorized")
 				return
 			}
-			p.Subject, p.expiresAt = subject, expiresAt
+			p.Subject, p.expiresAt, p.ACR, p.AuthTime = subject, expiresAt, acr, authTime
 			copy(p.tokenHash[:], hash[:])
 			revocations, ok := s.repo.(TokenRevocationRepository)
 			if !ok {
@@ -583,6 +602,23 @@ func (s *Server) failure(w http.ResponseWriter, r *http.Request, err error) {
 		w.Header().Set("Retry-After", "60")
 		problem(w, http.StatusTooManyRequests, "pod_log_rate_limited")
 		return
+	}
+	for _, diagnostic := range []struct {
+		err  error
+		code string
+	}{
+		{store.ErrRecoveryCandidateConsumed, "recovery_candidate_consumed"},
+		{store.ErrRecoveryEvidenceUnavailable, "recovery_evidence_unavailable"},
+		{store.ErrRecoveryEvidenceStale, "recovery_evidence_stale"},
+		{store.ErrRecoveryEvidenceInvalid, "recovery_evidence_invalid"},
+		{store.ErrRecoveryModeMismatch, "recovery_mode_mismatch"},
+		{store.ErrRecoverySafetyBlocked, "recovery_safety_blocked"},
+		{store.ErrRecoveryActionsPending, "recovery_actions_pending"},
+	} {
+		if errors.Is(err, diagnostic.err) {
+			problem(w, http.StatusConflict, diagnostic.code)
+			return
+		}
 	}
 	if errors.Is(err, store.ErrUnauthorized) {
 		problem(w, 401, "unauthorized")

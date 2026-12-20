@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import base64
 import io
 import json
 import os
@@ -472,6 +473,58 @@ class CommunityReleaseContractTests(unittest.TestCase):
                                                     release.RELEASE_TAG, release.SOURCE_COMMIT)
             self.assertEqual({item["component"] for item in manifest["components"]}, set(release.COMPONENTS))
             self.assertEqual(manifest["architecture"], "linux/amd64")
+            self.assertEqual(manifest["installers"]["startHere"], "START-HERE.md")
+            self.assertEqual(manifest["installers"]["quickstartCommand"], "tools/kordex")
+            quickstart = manifest["tools"]["quickstart"]
+            self.assertEqual(quickstart["sourceRevision"], release.SOURCE_COMMIT)
+            self.assertFalse(quickstart["maintenanceEnabledByDefault"])
+            self.assertEqual(set(quickstart["supportingImages"]), {"postgres", "keycloak", "edge"})
+            self.assertEqual(
+                hashlib.sha256((output / "tools/quickstart-images.lock.json").read_bytes()).hexdigest(),
+                quickstart["supportingImagesSha256"],
+            )
+            self.assertEqual(
+                hashlib.sha256((output / quickstart["path"]).read_bytes()).hexdigest(),
+                quickstart["sha256"],
+            )
+            self.assertTrue((output / "START-HERE.md").is_file())
+            start_here = (output / "START-HERE.md").read_text(encoding="utf-8")
+            self.assertIn("sha256sum -c SHA256SUMS", start_here)
+            self.assertIn("does not identify who produced the archive", " ".join(start_here.split()))
+            self.assertTrue((output / "docs/community-release-supply-chain.md").is_file())
+            self.assertIn("--cluster-name eval-cluster-2", start_here)
+            self.assertNotIn("Within ~30 seconds", start_here)
+            for relative in ("tools/kordex", "tools/kordex-quickstart", "tools/kordex_quickstart.py"):
+                self.assertTrue((output / relative).is_file(), relative)
+            self.assertTrue((output / "tools/kordex").stat().st_mode & 0o111)
+            for command in (
+                ["--help"], ["install", "--help"], ["connect", "--help"],
+                ["status", "--help"], ["uninstall", "--help"], ["doctor", "--help"],
+            ):
+                invocation = subprocess.run(
+                    [str(output / "tools/kordex"), *command], capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(invocation.returncode, 0, invocation.stderr)
+            install_dry_run = subprocess.run(
+                [str(output / "tools/kordex"), "install", "--kube-context", "kind-eval", "--dry-run"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(install_dry_run.returncode, 0, install_dry_run.stderr)
+            install_plan = json.loads(install_dry_run.stdout)["plan"]
+            hub_step = next(step for step in install_plan["steps"] if step["id"] == "qs-04-helm-hub-install")
+            self.assertEqual(hub_step["command"][4], str(output / manifest["components"][0]["helmChart"]))
+            self.assertFalse(any("image.tag=" in argument for argument in hub_step["command"]))
+            connect_dry_run = subprocess.run(
+                [str(output / "tools/kordex"), "connect", "--spoke-context", "kind-spoke",
+                 "--cluster-name", "eval-spoke", "--dry-run"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(connect_dry_run.returncode, 0, connect_dry_run.stderr)
+            connect_plan = json.loads(connect_dry_run.stdout)["plan"]["command"]
+            agent_chart = next(row["helmChart"] for row in manifest["components"] if row["component"] == "agent")
+            self.assertEqual(connect_plan[4], str(output / agent_chart))
+            self.assertFalse((output / "docs" / "START-HERE.md").exists())
+            self.assertFalse(any(output.rglob("__pycache__")), "packaged commands must not mutate the verified bundle")
             artifact_results = install_preflight.check_artifact_integrity(output, "linux/amd64")
             artifact_errors = [item for item in artifact_results if item.status == "ERROR"]
             self.assertEqual(artifact_errors, [], "\n".join(
@@ -508,6 +561,44 @@ class CommunityReleaseContractTests(unittest.TestCase):
                 invocation = subprocess.run([str(output / "tools" / tool), "--help"],
                                             capture_output=True, text=True, check=False)
                 self.assertEqual(invocation.returncode, 0, invocation.stderr)
+            doctor_host = subprocess.run(
+                [str(output / "tools" / "kordex-doctor"), "--offline", "--host-executor", "--output", "json"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(doctor_host.returncode, 3, doctor_host.stderr)
+            self.assertIn('"host.executor.installation"', doctor_host.stdout)
+            installer_help = subprocess.run(
+                [str(output / "tools" / "host-executor" / "install-host-executor.sh"), "--help"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(installer_help.returncode, 0, installer_help.stderr)
+            installer_check = output / "tools" / "host-executor" / "sudoers" / "kordex-host-executor"
+            self.assertTrue(installer_check.is_file())
+            self.assertIn("tools/kordex_host_executor_config.py", manifest["tools"]["doctor"]["support"])
+            self.assertFalse(manifest["tools"]["restrictedHostExecutorInstaller"]["executionEnabledByDefault"])
+            fixture_public_key = bytes(range(32))
+            fixture_key_id = hashlib.sha256(fixture_public_key).hexdigest()
+            fixture_profile = {
+                "schemaVersion": 1,
+                "organizationId": "22222222-2222-4222-8222-222222222222",
+                "clusterId": "11111111-1111-4111-8111-111111111111",
+                "clusterUid": "fixture-cluster-uid",
+                "nodeName": "debian-worker-01",
+                "nodeUid": "fixture-node-uid",
+                "machineId": "a" * 32,
+                "minimumFencingGeneration": 4,
+                "allowedDebianArtifacts": [{"name": "dbus-session-bus-common", "version": "1.16.6-0+deb13u1", "artifactSHA256": "b" * 64}],
+                "trustedKeys": {fixture_key_id: base64.b64encode(fixture_public_key).decode("ascii")},
+            }
+            with tempfile.TemporaryDirectory() as fixture_dir:
+                profile_path = Path(fixture_dir) / "profile.json"
+                profile_path.write_text(json.dumps(fixture_profile), encoding="utf-8")
+                packaged_config_check = subprocess.run(
+                    [str(output / "tools" / "host-executor" / "install-host-executor.sh"), "check-config", str(profile_path)],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(packaged_config_check.returncode, 0, packaged_config_check.stderr)
+                self.assertNotIn(fixture_profile["organizationId"], packaged_config_check.stdout)
             helper_syntax = subprocess.run(["bash", "-n"],
                                           input=(output / "tools/lib/safe-diag.sh").read_text(),
                                           capture_output=True, text=True, check=False)
@@ -686,6 +777,11 @@ class CommunityReleaseContractTests(unittest.TestCase):
             self.assertIn("self-hosted-bootstrap", installation)
             self.assertIn("--from-file=admin-subject=", installation)
             self.assertNotIn("--from-literal=admin-subject=", installation)
+            self.assertNotIn("read -r -p", installation)
+            self.assertIn("printf 'Initial organization name: ' >&2", installation)
+            self.assertIn("IFS= read -r KORDEX_INITIAL_ORGANIZATION_NAME", installation)
+            self.assertIn("printf 'Exact OIDC subject for the first administrator: ' >&2", installation)
+            self.assertIn("IFS= read -r KORDEX_INITIAL_ADMIN_SUBJECT", installation)
             release_notes = (output / "RELEASE_NOTES.md").read_text()
             self.assertTrue(release_notes.startswith(f"# Kordex Community {release.RELEASE_TAG}\n"))
             candidate_number = release.RELEASE_TAG.rsplit(".", 1)[1]
@@ -714,6 +810,8 @@ class CommunityReleaseContractTests(unittest.TestCase):
             )
             hub_guide = (output / "docs/kustomize-hub.md").read_text()
             self.assertIn("tools/postgres-runtime-grants.sql", hub_guide)
+            self.assertNotIn("read -r -p", hub_guide)
+            self.assertIn("IFS= read -r KORDEX_INITIAL_ORGANIZATION_NAME", hub_guide)
             self.assertIn("Do not replace this procedure with broad ad hoc", hub_guide)
             for protected_table in (
                 "audit_events", "audit_chain_heads", "security_audit_events",
@@ -824,6 +922,13 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("gh attestation verify", workflow_text)
         self.assertIn("--certificate-identity \"$identity\"", workflow_text)
         self.assertIn("community-release-publication", workflow_text)
+        for job_name in ("validate-community-images", "publish-validated-images"):
+            with self.subTest(job=job_name):
+                self.assertTrue(any(
+                    step.get("name") == "Install pinned SBOM schema validator dependencies"
+                    and "jsonschema==4.23.0 referencing==0.35.1" in step.get("run", "")
+                    for step in jobs[job_name]["steps"]
+                ))
 
         build_at = workflow_text.index("name: Build AMD64 candidate into local OCI archive; do not upload")
         layout_at = workflow_text.index("name: Extract OCI layout for local scanning")

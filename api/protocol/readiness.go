@@ -532,7 +532,7 @@ func assessOperation(in ReadinessAssessmentInput, op ReadinessOperation, appSign
 			EvidenceSource:            "cluster.registration",
 			EvidenceFreshness:         "Fresh",
 			ObservedAt:                &now,
-			Remediation:               "Use the supported two-person registration recovery workflow or register a replacement cluster.",
+			Remediation:               "Use the supported recovery workflow for the organization's configured governance policy, or register a replacement cluster.",
 			HumanInterventionRequired: true,
 			AutoReassessable:          true,
 		}

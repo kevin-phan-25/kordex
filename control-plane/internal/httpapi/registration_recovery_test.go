@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -33,9 +34,12 @@ type registrationRecoveryIdentityRepository struct {
 	Repository
 	FleetRepository
 	RegistrationRecoveryRepository
-	roles      map[string]string
-	gotSubject string
-	gotActor   string
+	roles           map[string]string
+	gotSubject      string
+	gotActor        string
+	activeRecovery  store.RegistrationRecoveryReview
+	hasActive       bool
+	retirementCalls int
 }
 
 func (r *registrationRecoveryIdentityRepository) Membership(_ context.Context, _, subject string) (string, error) {
@@ -54,6 +58,56 @@ func (r *registrationRecoveryIdentityRepository) RevokeToken(context.Context, []
 func (r *registrationRecoveryIdentityRepository) RegisterRegistrationRecoveryOperatorKey(_ context.Context, _, _, subject, actor, _ string, _ ed25519.PublicKey) error {
 	r.gotSubject, r.gotActor = subject, actor
 	return nil
+}
+
+func (r *registrationRecoveryIdentityRepository) GetActiveRegistrationRecovery(context.Context, string, string) (store.RegistrationRecoveryReview, bool, error) {
+	return r.activeRecovery, r.hasActive, nil
+}
+
+func (r *registrationRecoveryIdentityRepository) RetireUnboundRegistrationRecoveryCandidates(context.Context, string, string, string, string, string) (int, error) {
+	r.retirementCalls++
+	return 1, nil
+}
+
+func TestRegistrationRecoveryCandidateRetirementRequiresStrongStepUpBeforeMutation(t *testing.T) {
+	const subject = "verified-operator"
+	const organization = "55555555-5555-4555-8555-555555555555"
+	const cluster = "a9fa8677-6480-4581-8cde-949b6577eb5c"
+	repo := &registrationRecoveryIdentityRepository{roles: map[string]string{subject: "operator"}}
+	handler := NewWithOptions(repo, "", "Kordex", slog.New(slog.NewTextHandler(io.Discard, nil)), Options{
+		Verifier:            registrationRecoveryIdentityVerifier{"operator-token": subject},
+		RecoveryRequiredACR: "urn:kordex:recovery:mfa",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/organizations/"+organization+"/clusters/"+cluster+"/registration-recovery-candidates/retire", strings.NewReader(`{"reason":"suspected exposure"}`))
+	req.Header.Set("Authorization", "Bearer operator-token")
+	req.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, req)
+	if response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), "recovery_acr_missing") {
+		t.Fatalf("candidate retirement without strong step-up returned status=%d body=%s", response.Code, response.Body.String())
+	}
+	if repo.retirementCalls != 0 {
+		t.Fatalf("candidate retirement mutated state before strong step-up: calls=%d", repo.retirementCalls)
+	}
+}
+
+func TestRegistrationRecoveryCollectionResumesExistingRequestForViewer(t *testing.T) {
+	const subject = "verified-viewer"
+	const organization = "55555555-5555-4555-8555-555555555555"
+	const cluster = "a9fa8677-6480-4581-8cde-949b6577eb5c"
+	const recoveryID = "b597ba54-6730-4ca4-add3-5ab7374fb1ed"
+	repo := &registrationRecoveryIdentityRepository{
+		roles: map[string]string{subject: "viewer"}, hasActive: true,
+		activeRecovery: store.RegistrationRecoveryReview{Recovery: store.RegistrationRecovery{ID: recoveryID, ClusterID: cluster, State: "PendingApproval", Mode: protocol.RecoveryModeIndependent, InitiatedBy: "oidc:operator", CreatedAt: time.Now().UTC()}},
+	}
+	handler := NewWithOptions(repo, "", "Kordex", slog.New(slog.NewTextHandler(io.Discard, nil)), Options{Verifier: registrationRecoveryIdentityVerifier{"viewer-token": subject}})
+	req := httptest.NewRequest(http.MethodGet, "/v1/organizations/"+organization+"/clusters/"+cluster+"/registration-recoveries", nil)
+	req.Header.Set("Authorization", "Bearer viewer-token")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, req)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), recoveryID) {
+		t.Fatalf("viewer could not discover active recovery: status=%d body=%s", response.Code, response.Body.String())
+	}
 }
 
 func TestRegistrationRecoveryOperatorKeyUsesVerifiedSubjectAndPrefixedAuditActor(t *testing.T) {
@@ -102,6 +156,8 @@ type recoveryAgentHTTPRepository struct {
 	registrationID     string
 	keyID              string
 	completion         protocol.RegistrationRecoveryCompletion
+	completionKeyID    string
+	recordEvidenceErr  error
 }
 
 func (r *recoveryAgentHTTPRepository) AgentIdentity(context.Context, string) (store.AgentKey, error) {
@@ -109,6 +165,9 @@ func (r *recoveryAgentHTTPRepository) AgentIdentity(context.Context, string) (st
 }
 
 func (r *recoveryAgentHTTPRepository) RecordRegistrationRecoveryEvidence(_ context.Context, evidence protocol.RegistrationRecoveryEvidence) error {
+	if r.recordEvidenceErr != nil {
+		return r.recordEvidenceErr
+	}
 	r.registeredEvidence = evidence
 	return nil
 }
@@ -118,8 +177,8 @@ func (r *recoveryAgentHTTPRepository) RegistrationRecoveryAuthorization(_ contex
 	return store.RegistrationRecoveryBundle{}, nil
 }
 
-func (r *recoveryAgentHTTPRepository) CompleteRegistrationRecovery(_ context.Context, completion protocol.RegistrationRecoveryCompletion) error {
-	r.completion = completion
+func (r *recoveryAgentHTTPRepository) CompleteRegistrationRecovery(_ context.Context, completion protocol.RegistrationRecoveryCompletion, authenticatedKeyID string) error {
+	r.completion, r.completionKeyID = completion, authenticatedKeyID
 	return nil
 }
 
@@ -147,7 +206,7 @@ func TestPendingRegistrationCanUseOnlyAuthenticatedRecoveryRoutes(t *testing.T) 
 	}
 	repository := &recoveryAgentHTTPRepository{}
 	handler := NewWithOptions(repository, "unit-test-bootstrap-token-with-sufficient-length", "Kordex", slog.Default(), Options{})
-	request := func(method, path string, payload any) *httptest.ResponseRecorder {
+	requestWithKey := func(method, path string, payload any, signingKey ed25519.PrivateKey) *httptest.ResponseRecorder {
 		t.Helper()
 		var body []byte
 		if payload != nil {
@@ -160,10 +219,13 @@ func TestPendingRegistrationCanUseOnlyAuthenticatedRecoveryRoutes(t *testing.T) 
 		if payload != nil {
 			r.Header.Set("Content-Type", "application/json")
 		}
-		protocol.Sign(r, newRegistration, private, body, time.Now())
+		protocol.Sign(r, newRegistration, signingKey, body, time.Now())
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)
 		return w
+	}
+	request := func(method, path string, payload any) *httptest.ResponseRecorder {
+		return requestWithKey(method, path, payload, private)
 	}
 	if response := request("POST", "/v1/agent/registration-recovery/evidence", evidence); response.Code != 202 {
 		t.Fatalf("pending identity could not submit signed recovery evidence: status=%d body=%s", response.Code, response.Body.String())
@@ -171,6 +233,11 @@ func TestPendingRegistrationCanUseOnlyAuthenticatedRecoveryRoutes(t *testing.T) 
 	if repository.registeredEvidence.NewIdentityKeyID != protocol.KeyID(public) || repository.registeredEvidence.ManagedClusterID != managedID {
 		t.Fatal("recovery evidence handler did not preserve the pending key and permanent cluster binding")
 	}
+	repository.recordEvidenceErr = errors.Join(store.ErrConflict, store.ErrRecoveryCandidateConsumed)
+	if response := request("POST", "/v1/agent/registration-recovery/evidence", evidence); response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), `"error":"recovery_candidate_consumed"`) {
+		t.Fatalf("consumed candidate did not receive its specific conflict code: status=%d body=%s", response.Code, response.Body.String())
+	}
+	repository.recordEvidenceErr = nil
 	if response := request("GET", "/v1/agent/registration-recovery/authorization", nil); response.Code != 200 {
 		t.Fatalf("pending identity could not retrieve recovery authorization: status=%d body=%s", response.Code, response.Body.String())
 	}
@@ -199,8 +266,18 @@ func TestPendingRegistrationCanUseOnlyAuthenticatedRecoveryRoutes(t *testing.T) 
 	if response := request("POST", "/v1/agent/registration-recovery/complete", completion); response.Code != 200 {
 		t.Fatalf("pending identity could not report authenticated transfer completion: status=%d body=%s", response.Code, response.Body.String())
 	}
-	if repository.completion != completion {
-		t.Fatal("completion handler changed the authenticated replacement identity")
+	if repository.completion != completion || repository.completionKeyID != completion.NewIdentityKeyID {
+		t.Fatal("completion handler changed the recovery identity or lost the authenticated request key")
+	}
+	rotatedPublic, rotatedPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response := requestWithKey("POST", "/v1/agent/registration-recovery/complete", completion, rotatedPrivate); response.Code != 200 {
+		t.Fatalf("idempotent completion retry with a rotated active identity was rejected by the route: status=%d body=%s", response.Code, response.Body.String())
+	}
+	if repository.completion != completion || repository.completionKeyID != protocol.KeyID(rotatedPublic) {
+		t.Fatal("completion retry did not preserve the original receipt while forwarding the currently authenticated key")
 	}
 	if response := request("GET", "/v1/agent/identity", nil); response.Code != 401 {
 		t.Fatalf("pending identity received ordinary agent authority: status=%d body=%s", response.Code, response.Body.String())

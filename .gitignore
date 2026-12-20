@@ -22,3 +22,6 @@ __pycache__/
 *.tsbuildinfo
 .worktrees/
 qualification/evidence/
+
+# Chrome/Chromium process core dumps are large and may contain process memory.
+/core.[0-9]*

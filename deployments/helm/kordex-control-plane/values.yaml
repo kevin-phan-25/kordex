@@ -25,6 +25,11 @@ oidc:
   tokenMode: id_token
   accessClientID: ""
   accessRequiredScopes: ""
+recovery:
+  # Existing organizations remain two-person unless an administrator changes
+  # their audited policy. Enterprise deployments keep this enforcement locked.
+  requireTwoPerson: true
+  requiredACR: ""
 resources:
   requests:
     cpu: 100m

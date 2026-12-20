@@ -21,7 +21,10 @@ exponential backoff capped at five minutes and jitter. Kubernetes workloads
 continue independently. The Agent reports failed management synchronization
 and does not start new Hub-authorized maintenance. If connectivity returns
 while the identity is valid, ordinary identity rotation and synchronization
-resume automatically. If the identity has expired, routine rotation is
+resume automatically without new enrollment or manual identity action. A lost
+rotation response is resolved by probing the persisted pending identity after
+restart; if the rotation did not commit, the Agent retries that same key with
+the still-valid identity. If the identity has expired, routine rotation is
 rejected. The Agent must remain fail-closed until the supported, separately
 authorized registration recovery process issues a replacement identity and
 advances fencing. This is not offline maintenance authorization.
@@ -36,7 +39,11 @@ organization-scoped cluster inventory independently reports the Hub's
 credential status (`Valid`, `Expired`, `Revoked`, `NotEnrolled`, or `Unknown`)
 and the Hub-recorded identity expiry. Heartbeat connection is a separate
 field; the dashboard keeps both separate from node health and inventory
-freshness.
+freshness. Its summary counts expired identities and identities expiring within
+24 hours. That is an early warning only: an Agent may have a custom renewal
+window, which Doctor reports from the Agent's protected state. If every
+registered cluster is disconnected or stale, fleet health remains unknown even
+when retained workload history contains no active issue record.
 
 ## Doctor
 
@@ -45,7 +52,7 @@ non-secret lifecycle fields from a protected Agent state file. It refuses
 symlinks and files accessible to group or other users, never prints the file,
 and reports expiry, remaining validity, renewal window, last rotation, and
 bounded renewal failure code. An expired identity is an error and recommends
-the two-person registration recovery workflow. The state file alone cannot
+the configured registration recovery workflow. The state file alone cannot
 prove recovery eligibility, protected Lease ownership, Hub/relay reachability,
 or trust-chain validity; those require separate live checks. Use
 `--security --cert PATH` for the configured X.509 certificate checks.
@@ -54,9 +61,17 @@ or trust-chain validity; those require separate live checks. Use
 
 Routine rotation uses the still-valid Agent identity and does not require
 manual approval. Expired identity replacement is a separate privileged
-registration recovery, requiring the registered recovery authority, distinct
-operator and approver, local Lease validation, and a monotonic fencing
-advance. Never restore or reuse an expired private key to avoid that workflow.
+registration recovery, requiring the registered recovery authority, local
+Lease validation, and a monotonic fencing advance. The default `two_person`
+profile requires a distinct eligible human approver. A personal/development
+deployment can explicitly configure `single_owner` only with OIDC, a strong
+ACR step-up, and fresh independent evidence signed by a newly generated Agent
+identity. Enterprise deployments remain locked to `two_person`. Account
+presence does not establish that two people are available. Never lower a
+saved policy during an incident unless an administrator explicitly changes it
+through the audited, strongly authenticated configuration API before a
+recovery request is pending. Never restore or reuse an
+expired private key to avoid that workflow.
 An unavailable Hub does not stop workloads, but a disconnection longer than
 the remaining identity lifetime will require authorized recovery before
 management synchronization resumes.

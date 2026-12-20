@@ -45,6 +45,15 @@ test('allowlist constrains method and organization while preserving queries', as
     `/v1/organizations/${org}/operations`)
   assert.equal(scopedProxyTarget('https://hub.example', org, ['kubernetes-compatibility'], 'GET', '').pathname,
     `/v1/organizations/${org}/kubernetes-compatibility`)
+  const retirement = dependencies()
+  assert.equal((await proxyManagementRequest(request('POST', JSON.stringify({reason:'suspected exposure'})),
+    ['clusters', id, 'registration-recovery-candidates', 'retire'], retirement)).status, 200)
+  assert.equal(retirement.calls[0].url.pathname,
+    `/v1/organizations/${org}/clusters/${id}/registration-recovery-candidates/retire`)
+  const deniedRetirementRead = dependencies()
+  assert.equal((await proxyManagementRequest(request('GET'),
+    ['clusters', id, 'registration-recovery-candidates', 'retire'], deniedRetirementRead)).status, 405)
+  assert.equal(deniedRetirementRead.calls.length, 0)
   const attention = dependencies()
   assert.equal((await proxyManagementRequest(new Request(`${origin}/api/kordex/operations?phase=RecoveryRequired`), ['operations'], attention)).status, 200)
   assert.equal(attention.calls[0].url.search, '?phase=RecoveryRequired')
@@ -70,23 +79,79 @@ test('registration recovery routes are narrowly method-scoped and organization-s
   assert.equal(deps.calls[0].url.pathname, `/v1/organizations/${org}/clusters/${id}/registration-recoveries`)
   assert.equal(deps.calls[0].options.method, 'POST')
 
+  const active={recovery:{id:'a0bd80f9-f097-4474-86f4-b80986fd5423',clusterId:id,state:'PendingApproval',mode:'independent-evidence',initiatedBy:'oidc:owner',createdAt:'2026-12-18T12:00:00Z'},evidence:{managedClusterId:id,clusterUid:'uid',newIdentityKeyId:'a'.repeat(64),fencingGeneration:2,nodeMaintenanceCount:0,activeOperationCount:0,pendingAcknowledgementCount:0,activeReservationCount:0,observedAt:'2026-12-18T12:00:00Z',newIdentitySignature:'must-not-leak'}}
+  deps.fetch=async(url,options)=>{deps.calls.push({url,options});return Response.json(active)}
+  const currentPath=['clusters',id,'registration-recoveries']
+  assert.equal(scopedProxyTarget('https://hub.example',org,currentPath,'GET','').pathname,`/v1/organizations/${org}/clusters/${id}/registration-recoveries`)
+  const current=await proxyManagementRequest(request('GET'),currentPath,deps)
+  assert.equal(current.status,200)
+  const currentBody=await current.json()
+  assert.equal(currentBody.recovery.id,active.recovery.id)
+  assert.equal('newIdentitySignature' in currentBody.evidence,false)
+  assert.equal(current.headers.get('x-request-id')!==null,true)
+  assert.equal(deps.calls.at(-1).options.headers.get('x-request-id'),current.headers.get('x-request-id'))
+  const empty=dependencies()
+  empty.fetch=async()=>Response.json({recovery:null})
+  assert.deepEqual(await (await proxyManagementRequest(request('GET'),currentPath,empty)).json(),{recovery:null})
+
   const recoveryID = 'a0bd80f9-f097-4474-86f4-b80986fd5423'
   const detail = [...recovery, recoveryID]
   assert.equal(scopedProxyTarget('https://hub.example', org, detail, 'GET', '').pathname,
     `/v1/organizations/${org}/clusters/${id}/registration-recoveries/${recoveryID}`)
   const approved = [...detail, 'approve']
+  deps.fetch = async (url, options) => {
+    deps.calls.push({url, options})
+    return Response.json({recovery:{id:recoveryID,clusterId:id,state:'Authorized',mode:'independent-evidence',initiatedBy:'oidc:operator',approvedBy:'oidc:approver',createdAt:'2026-12-18T12:00:00Z',authorization:'unexpected-nested-data'},authorization:{signed:'sensitive-short-lived-authorization'}})
+  }
   const approval = await proxyManagementRequest(request('POST', '{}'), approved, deps)
   assert.equal(approval.status, 200)
-  assert.equal(deps.calls[1].url.pathname, `/v1/organizations/${org}/clusters/${id}/registration-recoveries/${recoveryID}/approve`)
+  assert.equal(deps.calls.at(-1).url.pathname, `/v1/organizations/${org}/clusters/${id}/registration-recoveries/${recoveryID}/approve`)
+  const approvalBody = await approval.json()
+  assert.equal(approvalBody.recovery.state, 'Authorized')
+  assert.equal('authorization' in approvalBody, false)
+  assert.equal(JSON.stringify(approvalBody).includes('sensitive-short-lived-authorization'), false)
+  assert.equal(JSON.stringify(approvalBody).includes('unexpected-nested-data'), false)
   const operatorKey = ['clusters', id, 'registration-recovery-operator-key']
   assert.equal(scopedProxyTarget('https://hub.example', org, operatorKey, 'PUT', '').pathname,
     `/v1/organizations/${org}/clusters/${id}/registration-recovery-operator-key`)
 
-  for (const method of ['GET', 'PUT', 'DELETE']) assert.throws(() => scopedProxyTarget('https://hub.example', org, recovery, method, ''))
+  for (const method of ['PUT', 'DELETE']) assert.throws(() => scopedProxyTarget('https://hub.example', org, recovery, method, ''))
   for (const method of ['POST', 'PUT', 'DELETE']) assert.throws(() => scopedProxyTarget('https://hub.example', org, detail, method, ''))
   for (const method of ['GET', 'PUT', 'DELETE']) assert.throws(() => scopedProxyTarget('https://hub.example', org, approved, method, ''))
   assert.throws(() => scopedProxyTarget('https://hub.example', org,
     ['clusters', id, 'registration-recoveries', recoveryID, 'unapproved-action'], 'POST', ''))
+})
+test('malformed recovery approval response fails closed instead of reaching the browser', async () => {
+  const deps=dependencies()
+  deps.fetch=async(url,options)=>{
+    deps.calls.push({url,options})
+    return Response.json({recovery:{id,clusterId:id,state:'Authorized'},authorization:{signed:'sensitive'}})
+  }
+  const path=['clusters',id,'registration-recoveries','a0bd80f9-f097-4474-86f4-b80986fd5423','approve']
+  const result=await proxyManagementRequest(request('POST','{}'),path,deps)
+  assert.equal(result.status,502)
+  assert.equal((await result.json()).error,'invalid_recovery_approval_response')
+})
+test('recovery review returns only the comparison fields needed by the approver', async () => {
+  const deps=dependencies()
+  const recoveryID='a0bd80f9-f097-4474-86f4-b80986fd5423'
+  deps.fetch=async(url,options)=>{
+    deps.calls.push({url,options})
+    return Response.json({
+      recovery:{id:recoveryID,clusterId:id,state:'PendingApproval',mode:'independent-evidence',initiatedBy:'oidc:operator',createdAt:'2026-12-18T12:00:00Z',internal:'must-not-leak'},
+      evidence:{managedClusterId:id,clusterUid:'cluster-uid',newIdentityKeyId:'a'.repeat(64),fencingGeneration:7,nodeMaintenanceCount:2,activeOperationCount:0,pendingAcknowledgementCount:0,activeReservationCount:0,observedAt:'2026-12-18T12:00:00Z',newIdentityPublicKey:'public-material',newIdentitySignature:'signed-material',operations:[{name:'internal-operation'}]},
+    })
+  }
+  const path=['clusters',id,'registration-recoveries',recoveryID]
+  const result=await proxyManagementRequest(new Request(`${origin}/api/kordex/${path.join('/')}`),path,deps)
+  assert.equal(result.status,200)
+  const review=await result.json()
+  assert.equal(review.recovery.id,recoveryID)
+  assert.equal(review.evidence.fencingGeneration,7)
+  assert.equal('newIdentityPublicKey' in review.evidence,false)
+  assert.equal('newIdentitySignature' in review.evidence,false)
+  assert.equal('operations' in review.evidence,false)
+  assert.equal('internal' in review.recovery,false)
 })
 test('registration retirement exposes only the approved two-person lifecycle routes', async () => {
   const deps = dependencies()
@@ -125,6 +190,21 @@ test('concurrency policy reads and revision-checked updates stay under the activ
   assert.equal((await staleResponse.json()).error, 'organization_changed')
   assert.equal(stale.calls.length, 0)
 })
+test('recovery governance read and explicit update use the organization-scoped management proxy', async () => {
+  const deps = dependencies()
+  const target = scopedProxyTarget('https://hub.example', org, ['recovery-policy'], 'GET', '')
+  assert.equal(target.pathname, `/v1/organizations/${org}/recovery-policy`)
+  assert.equal((await proxyManagementRequest(request('GET'), ['recovery-policy'], deps)).status, 200)
+  assert.equal(deps.calls[0].url.pathname, `/v1/organizations/${org}/recovery-policy`)
+  assert.equal((await proxyManagementRequest(request('PUT', JSON.stringify({expectedMode:'two_person',mode:'single_owner',reason:'personal recovery profile'}), {'x-kordex-expected-organization':org}), ['recovery-policy'], deps)).status, 200)
+  assert.equal(deps.calls[1].options.method, 'PUT')
+  for (const method of ['POST','DELETE']) assert.throws(() => scopedProxyTarget('https://hub.example', org, ['recovery-policy'], method, ''))
+  const stale = dependencies()
+  const changedOrganization = 'a0bd80f9-f097-4474-86f4-b80986fd5423'
+  const response = await proxyManagementRequest(request('PUT', JSON.stringify({expectedMode:'two_person',mode:'single_owner',reason:'profile'}), {'x-kordex-expected-organization':changedOrganization}), ['recovery-policy'], stale)
+  assert.equal(response.status, 409)
+  assert.equal(stale.calls.length, 0)
+})
 test('mutations require same origin and a session; API authorization errors propagate', async () => {
   const deps = dependencies(403)
   assert.equal((await proxyManagementRequest(request('POST', '{}', {origin: 'https://other.example'}), ['campaigns'], deps)).status, 403)
@@ -134,6 +214,18 @@ test('mutations require same origin and a session; API authorization errors prop
   assert.equal(deps.calls.length, 0)
   const denied = dependencies(403)
   assert.equal((await proxyManagementRequest(request('POST', '{}'), ['campaigns'], denied)).status, 403)
+})
+test('management connection failures return a traceable fixed diagnostic without leaking fetch errors', async () => {
+  const deps=dependencies()
+  deps.fetch=async()=>{throw new Error('https://user:password@hub.example/path?token=secret')}
+  const response=await proxyManagementRequest(request('GET'),['recovery-policy'],deps)
+  const body=await response.json()
+  assert.equal(response.status,503)
+  assert.equal(body.error,'management_api_unavailable')
+  assert.match(body.requestId,/^[0-9a-f-]{36}$/i)
+  assert.equal(response.headers.get('x-request-id'),body.requestId)
+  assert.equal(JSON.stringify(body).includes('password'),false)
+  assert.equal(JSON.stringify(body).includes('secret'),false)
 })
 test('chunked input is cancelled as soon as its byte limit is exceeded', async () => {
   for (const headers of [{}, {'content-length': '1'}]) {

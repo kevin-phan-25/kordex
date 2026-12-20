@@ -56,6 +56,7 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return errors.New("database connection failed; verify configuration and availability")
 	}
+	db.RequireTwoPersonRecovery = cfg.RequireTwoPersonRecovery
 	defer db.Close()
 	if *migrate {
 		if err := db.Migrate(startup); err != nil {
@@ -90,7 +91,7 @@ func run(logger *slog.Logger) error {
 			return errors.New("invalid audit signing key file")
 		}
 	}
-	options := httpapi.Options{AllowBootstrap: cfg.AllowBootstrap, MaintenanceKey: maintenanceKey, AuditKey: auditKey, RateLimitRPS: cfg.APIRateLimitRPS, RateLimitBurst: cfg.APIRateLimitBurst}
+	options := httpapi.Options{AllowBootstrap: cfg.AllowBootstrap, MaintenanceKey: maintenanceKey, AuditKey: auditKey, RateLimitRPS: cfg.APIRateLimitRPS, RateLimitBurst: cfg.APIRateLimitBurst, RecoveryRequiredACR: cfg.RecoveryRequiredACR, AllowSingleOwnerRecovery: !cfg.RequireTwoPersonRecovery}
 	if cfg.OIDCIssuer != "" {
 		verifier, err := identity.NewWithContract(startup, cfg.OIDCIssuer, cfg.OIDCAudience, identity.TokenContract{
 			Mode:                 identity.TokenMode(cfg.OIDCTokenMode),

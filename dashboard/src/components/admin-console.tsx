@@ -1,7 +1,7 @@
 'use client'
 import Link from 'next/link'
 import {useRouter} from 'next/navigation'
-import {useState, type FormEvent} from 'react'
+import {useState, type ChangeEvent, type FormEvent} from 'react'
 import {
   Activity,
   CalendarClock,
@@ -21,6 +21,7 @@ import {ConcurrencyPolicyForm} from './concurrency-policy-form'
 import {Status} from './status'
 import type {ConcurrencyLimits} from '../lib/concurrency-policy'
 import {date,shortID} from '../lib/format'
+import {parseRecoveryKeyRotationRequest} from '../lib/recovery-key-rotation'
 import {
   classifyClusterLifecycle,
   classifyConnectionHealth,
@@ -129,6 +130,7 @@ export function AdminConsole({
   const [retireRecoveryKeyId, setRetireRecoveryKeyId] = useState('')
   const [retireReason, setRetireReason] = useState('')
   const [rotateTarget, setRotateTarget] = useState<Cluster | null>(null)
+  const [rotateRequestId, setRotateRequestId] = useState('')
   const [rotatePublicKey, setRotatePublicKey] = useState('')
   const [rotatePopSignature, setRotatePopSignature] = useState('')
   const [rotateReason, setRotateReason] = useState('')
@@ -407,7 +409,7 @@ export function AdminConsole({
 
   async function confirmInitiateKeyRotation(event: FormEvent) {
     event.preventDefault()
-    if (!canEdit || !rotateTarget || !rotatePublicKey.trim() || !rotatePopSignature.trim() || !rotateReason.trim()) return
+    if (!canEdit || !rotateTarget || !rotateRequestId || !rotatePublicKey.trim() || !rotatePopSignature.trim() || !rotateReason.trim()) return
     setAgentBusyId(rotateTarget.id)
     setAgentMessage(null)
     try {
@@ -415,6 +417,7 @@ export function AdminConsole({
         method: 'POST',
         headers,
         body: JSON.stringify({
+          requestId: rotateRequestId,
           publicKeyPem: rotatePublicKey.trim(),
           proofOfPossessionSignature: rotatePopSignature.trim(),
           reason: rotateReason.trim(),
@@ -428,6 +431,7 @@ export function AdminConsole({
       const created = await response.json() as {id?: string}
       const targetName = rotateTarget.name
       setRotateTarget(null)
+      setRotateRequestId('')
       setRotatePublicKey('')
       setRotatePopSignature('')
       setRotateReason('')
@@ -437,6 +441,23 @@ export function AdminConsole({
       setAgentMessage({kind: 'error', text: `Failed to initiate recovery key rotation for ${rotateTarget.name}.`})
     } finally {
       setAgentBusyId(null)
+    }
+  }
+
+  async function importRecoveryKeyRotationRequest(event: ChangeEvent<HTMLInputElement>) {
+    const file=event.currentTarget.files?.[0]
+    event.currentTarget.value=''
+    if(!file)return
+    try{
+      const request=parseRecoveryKeyRotationRequest(await file.text())
+      if(request.organizationId!==organizationID||request.clusterId!==rotateTarget?.id)throw new Error('Prepared recovery rotation request belongs to a different organization or cluster.')
+      setRotateRequestId(request.requestId)
+      setRotatePublicKey(request.publicKeyPem)
+      setRotatePopSignature(request.proofOfPossessionSignature)
+      setRotateReason(request.reason)
+      setAgentMessage({kind:'success',text:'Signed recovery-key rotation request loaded. Private key material is not accepted or uploaded.'})
+    }catch(error){
+      setAgentMessage({kind:'error',text:error instanceof Error?error.message:'Recovery rotation request could not be loaded.'})
     }
   }
 
@@ -576,13 +597,17 @@ export function AdminConsole({
             </div>
           </form>}
           {rotateTarget && <form className="banner info" onSubmit={confirmInitiateKeyRotation} style={{flexDirection: 'column', gap: 10}}>
-            <div><strong>Initiate recovery receipt key rotation for {rotateTarget.name}</strong>. Submit only the replacement Ed25519 <strong>public key</strong> and its Proof of Possession signature generated offline. Never paste private keys into the dashboard.</div>
+            <div><strong>Initiate recovery receipt key rotation for {rotateTarget.name}</strong>. Import the prepared, signed request for organization <code>{shortID(organizationID)}</code> and cluster <code>{shortID(rotateTarget.id)}</code>. The request ID is part of the Proof of Possession; private keys are never accepted or uploaded.</div>
+            <label className="form-note">Prepared signed request (JSON)<input className="text-input" type="file" accept="application/json,.json" aria-label="Import signed recovery key rotation request" onChange={event=>void importRecoveryKeyRotationRequest(event)} style={{display:'block',marginTop:8}}/></label>
             <div style={{display: 'flex', gap: 8, flexWrap: 'wrap', width: '100%'}}>
-              <input className="text-input" required value={rotatePublicKey} onChange={e => setRotatePublicKey(e.target.value)} placeholder="PKIX PEM replacement Ed25519 public key" aria-label="Replacement public key PEM" style={{flex: 1, minWidth: 220}}/>
-              <input className="text-input" required value={rotatePopSignature} onChange={e => setRotatePopSignature(e.target.value)} placeholder="Base64url Proof of Possession signature" aria-label="Proof of possession signature" style={{flex: 1, minWidth: 220}}/>
+              <input className="text-input" required value={rotateRequestId} readOnly placeholder="Request ID bound to proof" aria-label="Proof-bound rotation request ID" style={{flex: 1, minWidth: 220}}/>
+              <input className="text-input" required value={rotateRequestId ? organizationID : ''} readOnly placeholder="Organization scope" aria-label="Rotation request organization scope" style={{flex: 1, minWidth: 220}}/>
+              <input className="text-input" required value={rotateRequestId ? rotateTarget.id : ''} readOnly placeholder="Cluster scope" aria-label="Rotation request cluster scope" style={{flex: 1, minWidth: 220}}/>
+              <input className="text-input" required value={rotatePublicKey} readOnly placeholder="PKIX PEM replacement Ed25519 public key" aria-label="Replacement public key PEM" style={{flex: 1, minWidth: 220}}/>
+              <input className="text-input" required value={rotatePopSignature} readOnly placeholder="Base64 Proof of Possession signature" aria-label="Proof of possession signature" style={{flex: 1, minWidth: 220}}/>
               <input className="text-input" required value={rotateReason} onChange={e => setRotateReason(e.target.value)} placeholder="Rotation reason" aria-label="Key rotation reason" style={{flex: 1, minWidth: 180}}/>
-              <button type="submit" className="button primary" disabled={agentBusyId === rotateTarget.id || !rotatePublicKey.trim() || !rotatePopSignature.trim() || !rotateReason.trim()}>Initiate rotation</button>
-              <button type="button" className="button" onClick={() => { setRotateTarget(null); setRotatePublicKey(''); setRotatePopSignature(''); setRotateReason('') }}>Cancel</button>
+              <button type="submit" className="button primary" disabled={agentBusyId === rotateTarget.id || !rotateRequestId || !rotatePublicKey.trim() || !rotatePopSignature.trim() || !rotateReason.trim()}>Initiate rotation</button>
+              <button type="button" className="button" onClick={() => { setRotateTarget(null); setRotateRequestId(''); setRotatePublicKey(''); setRotatePopSignature(''); setRotateReason('') }}>Cancel</button>
             </div>
           </form>}
         </div>
@@ -633,7 +658,7 @@ export function AdminConsole({
                     <button type="button" className="button small danger" title={revokeAvail.allowed ? revokeAvail.nextStep : `${revokeAvail.why} Next: ${revokeAvail.nextStep}`} disabled={!revokeAvail.allowed || agentBusyId === c.id} onClick={() => { setRevokeTarget(c); setRevokeConfirmName('') }}>Revoke agent</button>
                     {lifecycle === 'NeverEnrolled' && <button type="button" className="button small danger" title={abandonAvail.allowed ? abandonAvail.nextStep : `${abandonAvail.why} Next: ${abandonAvail.nextStep}`} disabled={!abandonAvail.allowed || agentBusyId === c.id} onClick={() => { setAbandonTarget(c); setAbandonReason('') }}>Abandon</button>}
                     {lifecycle !== 'NeverEnrolled' && <button type="button" className="button small danger" title={retireAvail.allowed ? retireAvail.nextStep : `${retireAvail.why} Next: ${retireAvail.nextStep}`} disabled={!retireAvail.allowed || agentBusyId === c.id} onClick={() => { setRetireTarget(c); setRetireRecoveryKeyId(''); setRetireReason('') }}>Retire</button>}
-                    {lifecycle !== 'NeverEnrolled' && <button type="button" className="button small" title={rotateAvail.allowed ? rotateAvail.nextStep : `${rotateAvail.why} Next: ${rotateAvail.nextStep}`} disabled={!rotateAvail.allowed || agentBusyId === c.id} onClick={() => { setRotateTarget(c); setRotatePublicKey(''); setRotatePopSignature(''); setRotateReason('') }}>Rotate recovery key</button>}
+                    {lifecycle !== 'NeverEnrolled' && <button type="button" className="button small" title={rotateAvail.allowed ? rotateAvail.nextStep : `${rotateAvail.why} Next: ${rotateAvail.nextStep}`} disabled={!rotateAvail.allowed || agentBusyId === c.id} onClick={() => { setRotateTarget(c); setRotateRequestId(''); setRotatePublicKey(''); setRotatePopSignature(''); setRotateReason('') }}>Rotate recovery key</button>}
                     <Link className="button small" href={`/fleet/clusters/${encodeURIComponent(c.id)}`}>Inspect</Link>
                   </div>
                 </td>

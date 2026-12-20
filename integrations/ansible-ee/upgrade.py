@@ -23,11 +23,13 @@ RHEL_PLAYBOOK_PATH = Path("/usr/share/kordex/upgrade-rhel.yml")
 PLAYBOOK_PATHS = {
     "kordex.os-upgrade.debian.v2": "debian",
     "kordex.os-upgrade.debian.restricted.v1": "debian",
+    "kordex.os-upgrade.debian.restricted-kernel.v1": "debian",
     "kordex.os-upgrade.rhel.v1": "rhel",
 }
 PLAYBOOK_FILE_KEYS = {
     "kordex.os-upgrade.debian.v2": "debian",
     "kordex.os-upgrade.debian.restricted.v1": "debian-restricted",
+    "kordex.os-upgrade.debian.restricted-kernel.v1": "debian-restricted",
     "kordex.os-upgrade.rhel.v1": "rhel",
 }
 SUPPORTED_OS_RELEASES = {
@@ -361,7 +363,12 @@ def read_request(path: Path) -> dict:
             or policy.get("osMajor") != "13" or policy.get("reboot") != "Never"
             or request["phase"] == "reboot"):
         fail("RestrictedDebianProfileMismatch")
-    if catalog_id == "kordex.os-upgrade.debian.restricted.v1":
+    if catalog_id == "kordex.os-upgrade.debian.restricted-kernel.v1" and (
+            policy.get("schemaVersion") != 2 or policy.get("osId") != "debian"
+            or policy.get("osMajor") != "13" or policy.get("reboot") != "Required"
+            or not policy.get("expectedKernelVersion") or request["phase"] not in ("preflight", "apply", "reboot", "inspect")):
+        fail("RestrictedDebianKernelProfileMismatch")
+    if catalog_id in ("kordex.os-upgrade.debian.restricted.v1", "kordex.os-upgrade.debian.restricted-kernel.v1"):
         command = request.get("command")
         if (not isinstance(command, dict) or not isinstance(command.get("authorization"), str)
                 or not 1 <= len(command["authorization"]) <= 8192
@@ -431,6 +438,10 @@ def read_request(path: Path) -> dict:
     expected_kernel = policy.get("expectedKernelVersion", "")
     if has_kernel_package != bool(expected_kernel) or expected_kernel and not KERNEL_VERSION.fullmatch(str(expected_kernel)):
         fail("ExpectedKernelVersionRequired")
+    if catalog_id == "kordex.os-upgrade.debian.restricted-kernel.v1" and (
+            not has_kernel_package or policy.get("reboot") != "Required"
+            or "linux-image-" + str(expected_kernel) not in seen_packages):
+        fail("RestrictedDebianKernelPackageMismatch")
     if request["phase"] in ("apply", "reboot", "inspect") and (not node.get("machineId") or not node.get("bootId")):
         fail("PreflightIdentityRequired")
     if request["phase"] == "reboot" and policy.get("reboot") == "Never":
@@ -461,6 +472,11 @@ def validate_catalog(policy: dict) -> Path:
             policy.get("schemaVersion") != 2 or policy.get("osId") != "debian"
             or policy.get("osMajor") != "13" or policy.get("reboot") != "Never"):
         fail("RestrictedDebianProfileMismatch")
+    if policy.get("playbookCatalogId") == "kordex.os-upgrade.debian.restricted-kernel.v1" and (
+            policy.get("schemaVersion") != 2 or policy.get("osId") != "debian"
+            or policy.get("osMajor") != "13" or policy.get("reboot") != "Required"
+            or not policy.get("expectedKernelVersion")):
+        fail("RestrictedDebianKernelProfileMismatch")
     identity = (policy.get("osId"), policy.get("osMajor"), policy.get("osMinor", ""))
     if any(not isinstance(value, str) for value in identity) or not supported_os_release(identity, expected_family):
         fail("UnsupportedOSIdentity")
