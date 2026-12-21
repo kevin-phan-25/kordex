@@ -24,3 +24,10 @@ export function evaluateRecoveryVerification(token: string, requiredAcr: string,
     return {status: 'required'}
   }
 }
+
+// OIDC validation must run before this helper is called. It enforces the
+// callback contract for a requested step-up and prevents an ordinary session
+// from being retained after a recovery authentication attempt.
+export function recoveryStepUpCallbackAccepted(stepUpRequested:boolean, token:string, requiredAcr:string, now=Date.now()):boolean {
+  return !stepUpRequested || evaluateRecoveryVerification(token,requiredAcr,now).status==='active'
+}

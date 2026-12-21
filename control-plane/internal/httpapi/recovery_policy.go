@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"net/http"
+	"strings"
 	"time"
 
 	"kordex.local/control-plane/internal/store"
@@ -54,11 +55,35 @@ func (s *Server) requireRecoveryStepUp(w http.ResponseWriter, r *http.Request) b
 		code = "recovery_auth_time_stale"
 	}
 	if code != "" {
+		if strings.HasPrefix(code, "recovery_acr_") || strings.HasPrefix(code, "recovery_auth_time_") {
+			receivedACR := boundedRecoveryClaim(p.ACR)
+			authTime := "missing"
+			if !p.AuthTime.IsZero() {
+				authTime = p.AuthTime.UTC().Format(time.RFC3339)
+			}
+			s.logger.WarnContext(r.Context(), "recovery authentication context rejected",
+				"request_id", requestID(r), "reason", code,
+				"required_acr", boundedRecoveryClaim(s.recoveryRequiredACR),
+				"received_acr", receivedACR, "auth_time_utc", authTime)
+		}
 		s.authorizationDenied(r, code)
 		problem(w, http.StatusForbidden, code)
 		return false
 	}
 	return true
+}
+
+// ACR is a signed identity-provider claim, but bound it before structured
+// logging so a malformed or unexpectedly large value cannot inflate logs.
+func boundedRecoveryClaim(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "missing"
+	}
+	if len(value) > 256 {
+		value = value[:256]
+	}
+	return value
 }
 
 func (s *Server) recoveryPolicyAdmin(w http.ResponseWriter, r *http.Request) {

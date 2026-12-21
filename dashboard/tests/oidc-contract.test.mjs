@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { callbackAuthorizationOptions, canonicalCallbackURL, canonicalLoginRedirect, pkceAuthorizationParameters, recoveryStepUpAuthorizationParameters, resolveApiTokenContract, safeOidcErrorDetails, safeRecoveryReturnTo, selectApiBearerToken, sessionCookieOptions } from '../src/lib/oidc-contract.ts'
+import { callbackAuthorizationOptions, canonicalCallbackURL, canonicalLoginRedirect, isRecoveryStepUpTransaction, pkceAuthorizationParameters, recoveryStepUpAuthorizationParameters, resolveApiTokenContract, safeOidcErrorDetails, safeRecoveryReturnTo, selectApiBearerToken, sessionCookieOptions } from '../src/lib/oidc-contract.ts'
 
 test('authorization requests explicitly require S256 PKCE', () => {
   assert.deepEqual(pkceAuthorizationParameters('challenge'), {
@@ -15,6 +15,11 @@ test('recovery step-up requires the configured ACR as an essential signed ID-tok
   })
   assert.deepEqual(JSON.parse(parameters.claims),{id_token:{acr:{essential:true,values:['urn:kordex:recovery:mfa']}}})
   for (const value of ['', undefined, 'urn:bad acr', 'urn:bad\nacr']) assert.throws(() => recoveryStepUpAuthorizationParameters(value))
+})
+
+test('recovery step-up callback intent is explicit and fail-closed',()=>{
+  assert.equal(isRecoveryStepUpTransaction('1'),true)
+  for(const value of [undefined,'0','true',''])assert.equal(isRecoveryStepUpTransaction(value),false)
 })
 
 test('step-up return path is restricted to the matching recovery workflow',()=>{

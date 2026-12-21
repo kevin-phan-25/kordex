@@ -55,13 +55,18 @@ export function sessionCookieOptions(appUrl: string, nodeEnv: string | undefined
   return { httpOnly: true, secure, sameSite: 'lax' as const, path: '/', maxAge }
 }
 
-export type AuthCookieKind='session'|'state'|'pkce'|'nonce'|'returnTo'
+export type AuthCookieKind='session'|'state'|'pkce'|'nonce'|'returnTo'|'stepUp'
 type AuthCookieStore={set:(name:string,value:string,options:ReturnType<typeof sessionCookieOptions>&{expires:Date})=>unknown}
 
 export function expireAuthCookies(store:AuthCookieStore,appUrl:string,nodeEnv:string|undefined,nameFor:(kind:AuthCookieKind)=>string){
   const options={...sessionCookieOptions(appUrl,nodeEnv,0),expires:new Date(0)}
-  for(const kind of ['session','state','pkce','nonce','returnTo'] as const)store.set(nameFor(kind),'',options)
+  for(const kind of ['session','state','pkce','nonce','returnTo','stepUp'] as const)store.set(nameFor(kind),'',options)
 }
+
+// Recovery assurance is checked again after the signed OIDC callback. This
+// transaction marker prevents a failed step-up from silently leaving the
+// previous ordinary Dashboard session in place.
+export function isRecoveryStepUpTransaction(value:string|undefined):boolean{return value==='1'}
 
 export function pkceAuthorizationParameters(codeChallenge: string): { code_challenge: string; code_challenge_method: 'S256' } {
   return { code_challenge: codeChallenge, code_challenge_method: 'S256' }
