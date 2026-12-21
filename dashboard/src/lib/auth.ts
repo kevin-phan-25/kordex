@@ -7,7 +7,7 @@ import { discoverOIDC } from './oidc-provider'
 import { decryptSession, encryptSession, type EncryptedSession } from './session-contract'
 import { fetchManagementNoRedirect } from './proxy'
 import { validateEndSessionMetadata } from './logout-contract'
-import { recoveryStepUpCallbackAccepted } from './recovery-verification'
+import { recoveryStepUpCallbackAccepted, recoveryVerificationDiagnostics } from './recovery-verification'
 
 const ttl = 8 * 60 * 60
 let configPromise: Promise<Configuration> | undefined
@@ -125,7 +125,11 @@ export async function callbackURL(url:URL) {
   try{tokens=await authorizationCodeGrant(await oidc(),grantURL,callbackAuthorizationOptions(state,nonce,verifier))}catch(error){const details=safeOidcErrorDetails(error);console.error(`[auth] oidc_grant_rejected type=${details.type} status=${details.status} oauth_code=${details.oauthCode}`);throw new OidcFlowFailure('oidc_response_rejected')}
   let selected
   try{selected=selectApiBearerToken(mode,tokens)}catch{throw new OidcFlowFailure('token_response_invalid')}
-  if(!recoveryStepUpCallbackAccepted(recoveryStepUp,selected.token,process.env.KORDEX_RECOVERY_REQUIRED_ACR??''))throw new OidcFlowFailure('recovery_step_up_invalid')
+  const requiredAcr=process.env.KORDEX_RECOVERY_REQUIRED_ACR??''
+  if(recoveryStepUp&&!recoveryStepUpCallbackAccepted(true,selected.token,requiredAcr)){
+    console.warn('[auth] recovery_step_up_rejected',recoveryVerificationDiagnostics(selected.identityToken,requiredAcr))
+    throw new OidcFlowFailure('recovery_step_up_invalid')
+  }
   try{return await establishSession(selected.token,selected.identityToken)}catch(error){if(error instanceof OidcFlowFailure)throw error;throw new OidcFlowFailure('api_unavailable')}
 }
 export async function hasRecoveryStepUpIntent():Promise<boolean>{return isRecoveryStepUpTransaction((await cookies()).get(cookieName('stepUp'))?.value)}

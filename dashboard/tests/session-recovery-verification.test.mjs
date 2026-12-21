@@ -1,6 +1,6 @@
 import {strict as assert} from 'node:assert'
 import {test} from 'node:test'
-import {evaluateRecoveryVerification,recoveryStepUpCallbackAccepted} from '../src/lib/recovery-verification.ts'
+import {evaluateRecoveryVerification,recoveryStepUpCallbackAccepted,recoveryVerificationDiagnostics} from '../src/lib/recovery-verification.ts'
 
 const requiredAcr='urn:kordex:recovery:mfa'
 const now=1_900_000_000_000
@@ -43,4 +43,11 @@ test('recovery callback accepts only fresh matching assurance and rejects ordina
   assert.equal(recoveryStepUpCallbackAccepted(true,stale,requiredAcr,now),false)
   assert.equal(recoveryStepUpCallbackAccepted(true,'not-a-token',requiredAcr,now),false)
   assert.equal(recoveryStepUpCallbackAccepted(false,ordinary,requiredAcr,now),true)
+})
+
+test('step-up rejection diagnostics expose only bounded ACR and UTC auth_time claims',()=>{
+  const diagnostic=recoveryVerificationDiagnostics(token({acr:'urn:basic',auth_time:Math.floor(now/1000)-30}),requiredAcr)
+  assert.deepEqual(diagnostic,{requiredAcr,receivedAcr:'urn:basic',authTimeUtc:new Date((Math.floor(now/1000)-30)*1000).toISOString()})
+  assert.deepEqual(recoveryVerificationDiagnostics('not-a-token',requiredAcr),{requiredAcr,receivedAcr:'unavailable',authTimeUtc:'unavailable'})
+  assert.equal(recoveryVerificationDiagnostics(token({acr:'x'.repeat(257)}),requiredAcr).receivedAcr,'invalid')
 })

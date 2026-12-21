@@ -22,10 +22,14 @@
 # creating a replacement session and clears the previous session. The API now
 # records only bounded required/received ACR values and UTC `auth_time` on
 # recovery-assurance rejection; raw tokens are never logged. Focused Dashboard
-# tests (166/166), typecheck, Go HTTP API tests, and `git diff --check` passed.
-# Live deployment, hosted CI, one owner step-up, candidate retirement, local
-# cluster recovery, and seven-node inventory remain pending; no MFA, identity,
-# Lease, fencing, recovery policy, or cluster state was changed.
+# tests (167/167), typecheck, Go HTTP API tests, and `git diff --check` passed.
+# A validly signed but mismatched or stale step-up now emits bounded
+# required/received ACR and UTC `auth_time` diagnostics at the Dashboard
+# callback and shows an actionable recovery login error; no token or session
+# material is logged. Live deployment of this diagnostic increment, hosted CI,
+# one owner step-up, candidate retirement, local cluster recovery, and
+# seven-node inventory remain pending; no MFA, identity, Lease, fencing,
+# recovery policy, or cluster state was changed.
 
 # Single-owner cross-Hub transfer governance — 2026-12-21 (implemented and
 # focused source-tested; disposable PostgreSQL runtime and deployment
