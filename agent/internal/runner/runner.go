@@ -44,6 +44,7 @@ type Runner struct {
 	Logs            OperationBridge
 	Observer        CycleObserver
 	Client          *client.Client
+	TransferClient  *client.Client
 	Store           state.Store
 	Collector       Collector
 	EnrollmentToken string
@@ -176,6 +177,9 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 	s, err := r.Store.Load(ctx)
 	if err != nil {
 		return fmt.Errorf("load durable agent state: %w", err)
+	}
+	if err = restorePersistedHubTransferTransport(r.Client, r.TransferClient, s); err != nil {
+		return err
 	}
 	r.observeIdentity(&s)
 	stage = "cluster_identity_read"
@@ -510,6 +514,23 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 	}
 	stage = "inventory_report_upload"
 	return r.Client.Call(ctx, "POST", "/v1/agent/report", report, nil, private)
+}
+
+func restorePersistedHubTransferTransport(remote, transferRemote *client.Client, saved state.State) error {
+	if !saved.HubTransferTransport {
+		return nil
+	}
+	if remote == nil || transferRemote == nil || !protocol.ValidUUID(saved.ClusterID) ||
+		!protocol.ValidUUID(saved.ManagedClusterID) ||
+		(remote.ClusterID != saved.ConfiguredRegistrationID && remote.ClusterID != saved.ClusterID) {
+		return fmt.Errorf("persisted Hub transfer transport is inconsistent; refusing source Hub fallback")
+	}
+	remote.ClusterID = saved.ClusterID
+	transferRemote.ClusterID = saved.ClusterID
+	if err := remote.AdoptTransport(transferRemote); err != nil {
+		return fmt.Errorf("restore persisted destination Hub transport: %w", err)
+	}
+	return nil
 }
 
 func recoveryCandidateConsumed(err error) (*client.RecoveryCandidateConsumedError, bool) {

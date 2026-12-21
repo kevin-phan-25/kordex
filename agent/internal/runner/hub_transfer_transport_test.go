@@ -1,4 +1,4 @@
-package main
+package runner
 
 import (
 	"context"
@@ -11,7 +11,7 @@ import (
 	"kordex.local/agent/internal/state"
 )
 
-func TestRestartRestoresOnlyPersistedDestinationTransport(t *testing.T) {
+func TestSyncCycleRestoresPersistedDestinationTransportAfterRetry(t *testing.T) {
 	const oldRegistrationID = "4c946960-872b-49ed-bbff-53c24217c591"
 	const registrationID = "5b455813-b34a-4e34-8f96-f04edc9d14ab"
 	const managedClusterID = "53348880-0478-4a9a-b20b-429097df0a5a"
@@ -28,11 +28,7 @@ func TestRestartRestoresOnlyPersistedDestinationTransport(t *testing.T) {
 	if err = store.Save(context.Background(), &saved); err != nil {
 		t.Fatal(err)
 	}
-	restarted, err := store.Load(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	source, err := client.New("https://source-hub.example:443", oldRegistrationID, false, nil)
+	remote, err := client.New("https://source-hub.example:443", oldRegistrationID, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,26 +36,35 @@ func TestRestartRestoresOnlyPersistedDestinationTransport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = adoptPersistedHubTransferTransport(source, destination, restarted); err != nil {
-		t.Fatal(err)
-	}
-	if source.BaseURL != destination.BaseURL || source.ClusterID != registrationID {
-		t.Fatalf("restart did not restore the destination transport: url=%q registration=%q", source.BaseURL, source.ClusterID)
+	for attempt := 0; attempt < 2; attempt++ {
+		stored, loadErr := store.Load(context.Background())
+		if loadErr != nil {
+			t.Fatal(loadErr)
+		}
+		if err = restorePersistedHubTransferTransport(remote, destination, stored); err != nil {
+			t.Fatal(err)
+		}
+		if remote.BaseURL != destination.BaseURL || remote.ClusterID != registrationID {
+			t.Fatalf("retry %d did not restore destination transport: url=%q registration=%q", attempt+1, remote.BaseURL, remote.ClusterID)
+		}
+		// A failed network completion can leave the current process using its
+		// prior handle; each new sync cycle must reapply the durable decision.
+		remote.BaseURL = "https://source-hub.example:443"
 	}
 }
 
-func TestRestartFailsClosedWhenPersistedTransferTransportIsUnavailable(t *testing.T) {
+func TestPersistedHubTransferTransportFailsClosedWhenUnavailable(t *testing.T) {
 	const registrationID = "5b455813-b34a-4e34-8f96-f04edc9d14ab"
 	const managedClusterID = "53348880-0478-4a9a-b20b-429097df0a5a"
-	source, err := client.New("https://source-hub.example:443", registrationID, false, nil)
+	remote, err := client.New("https://source-hub.example:443", registrationID, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	saved := state.State{ClusterID: registrationID, ConfiguredRegistrationID: registrationID, ManagedClusterID: managedClusterID, HubTransferTransport: true}
-	if err = adoptPersistedHubTransferTransport(source, nil, saved); err == nil {
-		t.Fatal("restart fell back to the source Hub when the approved destination transport was unavailable")
+	if err = restorePersistedHubTransferTransport(remote, nil, saved); err == nil {
+		t.Fatal("Agent accepted a missing destination transport after transfer")
 	}
-	if source.BaseURL != "https://source-hub.example:443" {
+	if remote.BaseURL != "https://source-hub.example:443" {
 		t.Fatal("failed destination restore modified the source transport")
 	}
 }

@@ -169,9 +169,16 @@ func (f FileStore) Load(context.Context) (State, error) {
 	}
 	return s, s.Validate()
 }
-func (f FileStore) Save(_ context.Context, s *State) error {
+func (f FileStore) Save(ctx context.Context, s *State) error {
 	if err := s.Validate(); err != nil {
 		return err
+	}
+	current, err := f.Load(ctx)
+	if err != nil {
+		return err
+	}
+	if current.HubTransferTransport && !s.HubTransferTransport {
+		return fmt.Errorf("persisted destination Hub transport cannot be cleared")
 	}
 	dir := filepath.Dir(f.Path)
 	if err := os.MkdirAll(dir, 0700); err != nil {

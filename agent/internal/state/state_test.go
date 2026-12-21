@@ -203,6 +203,34 @@ func TestFileStoreRejectsPartiallyInitializedStateOnRestart(t *testing.T) {
 		t.Fatal("treated partial persisted identity as a fresh installation")
 	}
 }
+
+func TestFileStoreDoesNotClearAppliedHubTransferTransport(t *testing.T) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := FileStore{Path: filepath.Join(t.TempDir(), "identity.json")}
+	current := State{
+		ClusterID: "5b455813-b34a-4e34-8f96-f04edc9d14ab", ConfiguredRegistrationID: "4c946960-872b-49ed-bbff-53c24217c591",
+		ManagedClusterID: "53348880-0478-4a9a-b20b-429097df0a5a", ClusterUID: "immutable-kubernetes-uid",
+		PrivateKey: key, HubTransferTransport: true,
+	}
+	if err = store.Save(context.Background(), &current); err != nil {
+		t.Fatal(err)
+	}
+	stale := current
+	stale.HubTransferTransport = false
+	if err = store.Save(context.Background(), &stale); err == nil {
+		t.Fatal("stale state cleared the applied destination Hub transport")
+	}
+	reloaded, err := store.Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reloaded.HubTransferTransport {
+		t.Fatal("applied destination Hub transport was not durable")
+	}
+}
 func TestProjectedSecretStoreLoadsAuthoritativeSecretAndPatchesWithCAS(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
