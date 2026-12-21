@@ -4,8 +4,6 @@
 from __future__ import annotations
 
 import hashlib
-import base64
-import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
@@ -18,7 +16,6 @@ import shutil
 import socket
 import ssl
 import subprocess
-import struct
 import sys
 import tempfile
 import threading
@@ -41,6 +38,7 @@ from scripts.quickstart_browser_launcher import (  # noqa: E402
     safe_browser_route,
     select_oidc_flow_page,
 )
+from tests.integration.keycloak_totp import keycloak_totp  # noqa: E402
 
 SOURCE_SHA = os.environ["GITHUB_SHA"]
 OUT = Path(os.environ["RUNNER_TEMP"]) / "kordex-quickstart-e2e"
@@ -57,15 +55,6 @@ IMAGE_REPOSITORIES = {
 }
 QUICKSTART_LOCK = json.loads((ROOT / "scripts/quickstart-images.lock.json").read_text())
 IMAGE_BUILD_EVIDENCE = json.loads((Path(os.environ["RUNNER_TEMP"]) / "kordex-quickstart-image-lock.json").read_text())
-
-
-def _totp(seed: str, timestamp: int | None = None) -> str:
-    key = base64.b32decode(seed + "=" * ((8 - len(seed) % 8) % 8))
-    counter = int(time.time() if timestamp is None else timestamp) // 30
-    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
-    offset = digest[-1] & 0x0F
-    value = (int.from_bytes(digest[offset:offset + 4], "big") & 0x7FFFFFFF) % 1_000_000
-    return f"{value:06d}"
 
 
 def prepare_ci_recovery_otp_enrollment(state_dir: Path, issuer: str) -> tuple[KeycloakAdmin, str]:
@@ -378,11 +367,13 @@ class OIDCBrowser:
                     # never place it in logs or journey evidence.
                     otp_seed = totp_secret.input_value()
                     try:
-                        base64.b32decode(otp_seed + "=" * ((8 - len(otp_seed) % 8) % 8))
+                        # Keycloak 26.8's hidden `totpSecret` value is raw ASCII.
+                        # The separately displayed `totpSecretEncoded` is Base32.
+                        keycloak_totp(otp_seed, timestamp=0)
                     except Exception:
                         raise RuntimeError("Keycloak rendered an invalid disposable OTP enrollment secret") from None
                     code_field = page.locator("#totp, input[name='totp']")
-                    code_field.first.fill(_totp(otp_seed))
+                    code_field.first.fill(keycloak_totp(otp_seed))
                     label_field = page.locator("#userLabel, input[name='userLabel']")
                     if label_field.count() and label_field.first.is_visible():
                         label_field.first.fill("kordex-ci-recovery-stepup")
@@ -401,7 +392,7 @@ class OIDCBrowser:
                     # enrollment form and is not persisted or returned.
                     if not otp_seed:
                         raise RuntimeError("Disposable OTP seed was unavailable for the live Keycloak challenge")
-                    otp.first.fill(_totp(otp_seed))
+                    otp.first.fill(keycloak_totp(otp_seed))
                     page.locator("#kc-login").click()
                     otp_submitted = True
                     continue
