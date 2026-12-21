@@ -22,6 +22,12 @@
       "redirectUris": ["http://127.0.0.1:3000/api/auth/callback"],
       "postLogoutRedirectUris": ["http://127.0.0.1:3000/*"]
     },
+    "recoveryStepUp": {
+      "acr": "urn:kordex:recovery:mfa",
+      "levelOfAuthentication": 2,
+      "method": "totp",
+      "maxAgeSeconds": 300
+    },
     "tls": {
       "required": true,
       "verification": "system_or_explicit_customer_ca",

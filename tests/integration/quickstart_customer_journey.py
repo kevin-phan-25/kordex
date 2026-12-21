@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import hashlib
+import base64
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
@@ -16,13 +18,14 @@ import shutil
 import socket
 import ssl
 import subprocess
+import struct
 import sys
 import tempfile
 import threading
 import time
 from typing import Any
 from urllib.error import URLError
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlsplit, urlencode, quote
 from urllib.request import urlopen
 
 from playwright.sync_api import Browser, Page, sync_playwright
@@ -31,6 +34,7 @@ from playwright.sync_api import Browser, Page, sync_playwright
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from scripts import kordex_quickstart as quickstart  # noqa: E402
+from scripts.local_oidc_common import KeycloakAdmin, ensure_recovery_acr_configuration  # noqa: E402
 from scripts.quickstart_browser_launcher import (  # noqa: E402
     browser_launcher_script,
     chromium_network_error_code,
@@ -53,6 +57,63 @@ IMAGE_REPOSITORIES = {
 }
 QUICKSTART_LOCK = json.loads((ROOT / "scripts/quickstart-images.lock.json").read_text())
 IMAGE_BUILD_EVIDENCE = json.loads((Path(os.environ["RUNNER_TEMP"]) / "kordex-quickstart-image-lock.json").read_text())
+
+
+def _totp(seed: str, timestamp: int | None = None) -> str:
+    key = base64.b32decode(seed + "=" * ((8 - len(seed) % 8) % 8))
+    counter = int(time.time() if timestamp is None else timestamp) // 30
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    value = (int.from_bytes(digest[offset:offset + 4], "big") & 0x7FFFFFFF) % 1_000_000
+    return f"{value:06d}"
+
+
+def prepare_ci_recovery_otp_enrollment(state_dir: Path, issuer: str) -> tuple[KeycloakAdmin, str]:
+    """Require real browser TOTP enrollment for the disposable Quickstart admin."""
+    secret_path = state_dir / "secrets/keycloak-admin-password"
+    password = quickstart.read_owner_private_file(secret_path, maximum_bytes=4096).decode("utf-8").strip()
+    parsed_issuer = urlsplit(issuer)
+    if parsed_issuer.scheme != "https" or not parsed_issuer.hostname or not parsed_issuer.port:
+        raise RuntimeError("Quickstart Keycloak issuer is not a verified HTTPS endpoint")
+    admin = KeycloakAdmin(
+        username="admin", password=password, ca_file=state_dir / "pki/ca.crt",
+        base_url=f"https://{parsed_issuer.netloc}",
+    )
+    ensure_recovery_acr_configuration(admin)
+    users = admin.exact_user("kordex-admin")
+    if len(users) != 1 or not isinstance(users[0].get("id"), str):
+        raise RuntimeError("Quickstart disposable administrator identity could not be verified")
+    subject = users[0]["id"]
+    _, _, credentials = admin.request("GET", f"/admin/realms/kordex/users/{quote(subject, safe='')}/credentials")
+    if not isinstance(credentials, list) or any(item.get("type") == "otp" for item in credentials if isinstance(item, dict)):
+        raise RuntimeError("Quickstart disposable administrator already has OTP credentials")
+    _, _, user = admin.request("GET", f"/admin/realms/kordex/users/{quote(subject, safe='')}")
+    if not isinstance(user, dict) or user.get("id") != subject or user.get("username") != "kordex-admin":
+        raise RuntimeError("Quickstart disposable administrator details could not be verified")
+    actions = user.get("requiredActions", [])
+    if not isinstance(actions, list) or "CONFIGURE_TOTP" in actions:
+        raise RuntimeError("Quickstart disposable administrator has invalid required-action state")
+    user["requiredActions"] = list(dict.fromkeys([*actions, "CONFIGURE_TOTP"]))
+    admin.request("PUT", f"/admin/realms/kordex/users/{quote(subject, safe='')}", user, allowed=(204,))
+    return admin, subject
+
+
+def cleanup_ci_recovery_otp_enrollment(admin: KeycloakAdmin, subject: str) -> None:
+    user_path = f"/admin/realms/kordex/users/{quote(subject, safe='')}"
+    _, _, credentials = admin.request("GET", user_path + "/credentials")
+    for item in credentials:
+        if isinstance(item, dict) and item.get("type") == "otp" and item.get("userLabel") == "kordex-ci-recovery-stepup":
+            credential_id = item.get("id")
+            if not isinstance(credential_id, str) or not credential_id:
+                raise RuntimeError("Temporary Keycloak OTP credential has no safe cleanup identity")
+            admin.request("DELETE", user_path + f"/credentials/{quote(credential_id, safe='')}", allowed=(204,))
+    _, _, user = admin.request("GET", user_path)
+    if not isinstance(user, dict) or user.get("id") != subject:
+        raise RuntimeError("Quickstart disposable administrator could not be verified during OTP cleanup")
+    actions = user.get("requiredActions", [])
+    if isinstance(actions, list) and "CONFIGURE_TOTP" in actions:
+        user["requiredActions"] = [action for action in actions if action != "CONFIGURE_TOTP"]
+        admin.request("PUT", user_path, user, allowed=(204,))
 
 
 class _TLSProbeHandler(BaseHTTPRequestHandler):
@@ -232,6 +293,152 @@ class OIDCBrowser:
             "storageState": {"cookies": cookies, "origins": []},
         })
         return int(response["status"])
+
+    @staticmethod
+    def _dashboard_api(page: Page, path: str, method: str = "GET", body: dict[str, Any] | None = None,
+                       organization_id: str | None = None) -> dict[str, Any]:
+        return page.evaluate("""async ({path, method, body, organizationID}) => {
+          const headers = {}
+          if (body !== null) headers['content-type'] = 'application/json'
+          if (organizationID) headers['x-kordex-expected-organization'] = organizationID
+          const response = await fetch(path, {
+            method, headers, cache: 'no-store',
+            ...(body === null ? {} : {body: JSON.stringify(body)}),
+          })
+          const payload = await response.json().catch(() => ({}))
+          return {status: response.status, payload}
+        }""", {"path": path, "method": method, "body": body, "organizationID": organization_id})
+
+    def verify_real_recovery_stepup(self, dashboard_url: str, issuer: str, cluster_id: str,
+                                    organization_id: str, state_dir: Path) -> dict[str, Any]:
+        """Exercise the imported Keycloak OTP flow and Management API with a disposable CI identity."""
+        admin, subject = prepare_ci_recovery_otp_enrollment(state_dir, issuer)
+        try:
+            page = self._page(new=True)
+            before = self._dashboard_api(page, "/api/session")
+            if before.get("status") != 200 or before.get("payload", {}).get("recoveryVerification", {}).get("status") != "required":
+                raise RuntimeError("Ordinary Quickstart login was not distinguished from recovery step-up")
+            cookies_before = page.context.cookies(dashboard_url)
+            session_before = next((cookie.get("value") for cookie in cookies_before
+                                   if cookie.get("name") == "__Host-kordex_session"), None)
+            if not session_before:
+                raise RuntimeError("Ordinary authenticated Dashboard session cookie was not established")
+
+            retirement_path = f"/api/kordex/clusters/{cluster_id}/registration-recovery-candidates/retire"
+            retirement_body = {"reason": "Disposable integration verification of recovery assurance enforcement."}
+            ordinary = self._dashboard_api(page, retirement_path, "POST", retirement_body, organization_id)
+            ordinary_code = ordinary.get("payload", {}).get("error")
+            if ordinary.get("status") != 403 or ordinary_code not in {
+                    "recovery_acr_missing", "recovery_acr_mismatch", "recovery_auth_time_stale"}:
+                raise RuntimeError("Management API did not reject recovery candidate retirement without recovery MFA")
+
+            auth_requests: list[str] = []
+            auth_endpoint = issuer.rstrip("/") + "/protocol/openid-connect/auth"
+            page.on("request", lambda request: auth_requests.append(request.url)
+                    if request.url.startswith(auth_endpoint + "?") else None)
+            return_to = f"/recovery/identity?clusterId={cluster_id}"
+            login_url = dashboard_url.rstrip("/") + "/api/auth/login?" + urlencode({
+                "step_up": "1", "return_to": return_to,
+            })
+            try:
+                page.goto(login_url, wait_until="domcontentloaded", timeout=30000)
+            except Exception as exc:
+                raise RuntimeError(f"Recovery step-up navigation failed ({type(exc).__name__})") from None
+
+            deadline = time.monotonic() + 90
+            password_submitted = False
+            otp_submitted = False
+            otp_enrollment_submitted = False
+            otp_seed = ""
+            while time.monotonic() < deadline:
+                current_url = page.url
+                current = urlsplit(current_url)
+                if current.scheme in {"http", "https"} and current.netloc == urlsplit(dashboard_url).netloc \
+                        and current.path == "/recovery/identity":
+                    break
+                username = page.locator("#username")
+                password = page.locator("#password")
+                if password.count() and password.is_visible() and not password_submitted:
+                    if username.count() and username.is_visible():
+                        username.fill("kordex-admin")
+                    password.fill(PASSWORD)
+                    page.locator("#kc-login").click()
+                    password_submitted = True
+                    continue
+                totp_secret = page.locator("#totpSecret")
+                if totp_secret.count() and not otp_enrollment_submitted:
+                    # This is the disposable CI user's real Keycloak enrollment
+                    # page. Keep its generated secret in process memory only;
+                    # never place it in logs or journey evidence.
+                    otp_seed = totp_secret.input_value()
+                    try:
+                        base64.b32decode(otp_seed + "=" * ((8 - len(otp_seed) % 8) % 8))
+                    except Exception:
+                        raise RuntimeError("Keycloak rendered an invalid disposable OTP enrollment secret") from None
+                    code_field = page.locator("#totp, input[name='totp']")
+                    code_field.first.fill(_totp(otp_seed))
+                    label_field = page.locator("#userLabel, input[name='userLabel']")
+                    if label_field.count() and label_field.first.is_visible():
+                        label_field.first.fill("kordex-ci-recovery-stepup")
+                    save = page.locator("#saveTOTPBtn")
+                    if save.count():
+                        save.click()
+                    else:
+                        page.locator("#kc-totp-settings-form").locator("button[type='submit'], input[type='submit']").first.click()
+                    otp_enrollment_submitted = True
+                    continue
+                otp = page.locator("#otp, input[name='otp']")
+                if otp.count() and otp.first.is_visible() and not otp_submitted:
+                    if not otp_enrollment_submitted:
+                        raise RuntimeError("Keycloak requested OTP before the disposable account enrolled its factor")
+                    # The TOTP seed is recovered only from this page's in-memory
+                    # enrollment form and is not persisted or returned.
+                    if not otp_seed:
+                        raise RuntimeError("Disposable OTP seed was unavailable for the live Keycloak challenge")
+                    otp.first.fill(_totp(otp_seed))
+                    page.locator("#kc-login").click()
+                    otp_submitted = True
+                    continue
+                if current.path == "/login" and current.netloc == urlsplit(dashboard_url).netloc:
+                    raise RuntimeError("Recovery step-up callback returned the Dashboard to login")
+                time.sleep(0.1)
+            else:
+                raise RuntimeError("Recovery step-up did not return to the guided recovery page")
+
+            if not password_submitted or not otp_enrollment_submitted or not otp_submitted or len(auth_requests) != 1:
+                raise RuntimeError("Quickstart did not complete one real password, OTP enrollment, and OTP step-up")
+            requested = parse_qs(urlsplit(auth_requests[0]).query)
+            if (requested.get("acr_values") != [quickstart.RECOVERY_REQUIRED_ACR]
+                    or requested.get("prompt") != ["login"] or requested.get("max_age") != ["0"]):
+                raise RuntimeError("Dashboard OIDC request did not require the configured fresh recovery ACR")
+            try:
+                claims = json.loads(requested.get("claims", [""])[0])
+            except json.JSONDecodeError:
+                raise RuntimeError("Dashboard OIDC request did not require a signed ID-token ACR claim") from None
+            if claims != {"id_token": {"acr": {"essential": True, "values": [quickstart.RECOVERY_REQUIRED_ACR]}}}:
+                raise RuntimeError("Dashboard OIDC request did not mark the recovery ACR as essential")
+
+            after = self._dashboard_api(page, "/api/session")
+            verification = after.get("payload", {}).get("recoveryVerification", {})
+            cookies_after = page.context.cookies(dashboard_url)
+            session_after = next((cookie.get("value") for cookie in cookies_after
+                                  if cookie.get("name") == "__Host-kordex_session"), None)
+            if (after.get("status") != 200 or verification.get("status") != "active"
+                    or not verification.get("expiresAt") or not session_after or session_after == session_before):
+                raise RuntimeError("Fresh Keycloak OTP authentication did not replace the Dashboard session with active recovery assurance")
+
+            strong = self._dashboard_api(page, retirement_path, "POST", retirement_body, organization_id)
+            if strong.get("status") != 200 or strong.get("payload", {}).get("retiredCandidates") != 0:
+                raise RuntimeError("Management API rejected fresh signed Keycloak recovery assurance")
+            return {
+                "result": "PASS", "provider": "Quickstart Keycloak", "managementAPI": "fresh recovery ACR accepted",
+                "ordinarySessionRejected": True, "requiredAcrRequested": True,
+                "essentialSignedClaimRequested": True, "freshAuthTimeAccepted": True,
+                "sessionVerification": "active", "otpValueRecorded": False, "tokenOrCookieRecorded": False,
+            }
+        finally:
+            otp_seed = ""
+            cleanup_ci_recovery_otp_enrollment(admin, subject)
 
     def _connect(self) -> Browser:
         if self.browser:
@@ -940,6 +1147,11 @@ def main() -> int:
             spokes.append(result)
             connect_elapsed[spoke] = elapsed
 
+        recovery_stepup = browser.verify_real_recovery_stepup(
+            install["dashboardUrl"], install["oidcIssuer"], spokes[0]["clusterId"],
+            install["orgId"], STATE,
+        )
+
         first_inventory_seconds = install_elapsed + sum(connect_elapsed.values())
         if first_inventory_seconds >= 900:
             raise RuntimeError(f"Two-cluster first useful inventory exceeded 15 minutes: {first_inventory_seconds}s")
@@ -1089,6 +1301,7 @@ def main() -> int:
             "generatedCredentialPermissions": {"result": "PASS", "checkedFiles": len(private_files),
                                                 "protectedDirectories": len(protected_directories), "mode": "owner-only"},
             "dashboardOidc": dashboard,
+            "recoveryStepUp": recovery_stepup,
             "dashboardFleet": dashboard_fleet,
             "dashboardLogout": dashboard_logout,
             "managedClusters": spokes,

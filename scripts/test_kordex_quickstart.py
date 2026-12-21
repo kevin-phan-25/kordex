@@ -346,6 +346,13 @@ class TestKordexQuickstart(unittest.TestCase):
         self.assertEqual(client["attributes"]["pkce.code.challenge.method"], "S256")
         self.assertEqual(client["attributes"]["post.logout.redirect.uris"], f"{dashboard_url}/login*")
         self.assertEqual(client["redirectUris"][-1], qs.OIDC_CALLBACK_URI)
+        self.assertEqual(json.loads(realm["attributes"]["acr.loa.map"]), {qs.RECOVERY_REQUIRED_ACR: 2})
+        self.assertEqual(realm["browserFlow"], "kordex-recovery-browser")
+        loa_two = next(item for item in realm["authenticatorConfig"] if item["alias"] == "kordex-loa2-config")
+        self.assertEqual(loa_two["config"], {"loa-condition-level": "2", "loa-max-age": "300"})
+        otp_flow = next(item for item in realm["authenticationFlows"] if item["alias"] == "kordex-loa2-mfa")
+        self.assertTrue(any(item.get("authenticator") == "auth-otp-form" and item.get("requirement") == "REQUIRED"
+                            for item in otp_flow["authenticationExecutions"]))
 
     def test_postgres_quickstart_bootstrap_creates_separate_idp_database(self) -> None:
         sql = qs.build_quickstart_postgres_init_sql("a" * 48, "b" * 48, "c" * 48)
@@ -448,6 +455,10 @@ class TestKordexQuickstart(unittest.TestCase):
             self.assertIn("credentialsSecretName=kordex-hub-credentials", helm_step["command"])
             self.assertIn("maintenance.enabled=false", helm_step["command"])
             self.assertIn(f"oidc.issuer={qs.QUICKSTART_OIDC_ISSUER}", helm_step["command"])
+            self.assertIn(f"recovery.requiredACR={qs.RECOVERY_REQUIRED_ACR}", helm_step["command"])
+            install_source = Path(qs.__file__).read_text(encoding="utf-8")
+            self.assertIn('"--set", f"recovery.requiredACR={RECOVERY_REQUIRED_ACR}"', install_source)
+            self.assertIn('"--set", f"oidc.recoveryRequiredACR={RECOVERY_REQUIRED_ACR}"', install_source)
             self.assertEqual(qs.KEYCLOAK_NODE_PORT, 30443)
             kind_hub = (qs.ROOT / "tests/kind/quickstart-hub.yaml").read_text(encoding="utf-8")
             self.assertRegex(kind_hub, r"containerPort: 30443\n\s+hostPort: 30443")

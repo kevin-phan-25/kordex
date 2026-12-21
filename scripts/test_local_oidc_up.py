@@ -30,6 +30,7 @@ class LocalOIDCUpOverlayTest(unittest.TestCase):
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.capture = self.root / "compose-args"
+        self.up_capture = self.root / "up-steps"
         self._write("podman", """#!/bin/sh
 case "$*" in
   *"SHOW ssl"*) printf '%s\\n' "${MOCK_PG_SSL:-on}" ;;
@@ -45,9 +46,13 @@ case "$*" in
   *openid-configuration*) printf '{"issuer":"https://keycloak.localhost:8443/realms/kordex"}\\n' ;;
 esac
 """)
+        self._write("python3", """#!/bin/sh
+printf '%s\\n' "$*" >> "$UP_CAPTURE"
+""")
         env = os.environ.copy()
         env["PATH"] = f"{self.bin}:{env['PATH']}"
         env["COMPOSE_CAPTURE"] = str(self.capture)
+        env["UP_CAPTURE"] = str(self.up_capture)
         env["KORDEX_LOCAL_OIDC_DIR"] = str(self.oidc)
         env["KORDEX_KEYCLOAK_ADMIN_USERNAME"] = "kordex-local-admin"
         env["KORDEX_KEYCLOAK_ADMIN_PASSWORD"] = "test-only"
@@ -89,6 +94,7 @@ esac
             self.assertIn(f"-f {overlay}", call)
         self.assertIn("up -d postgres keycloak", calls[0])
         self.assertIn("up -d control-plane-oidc", calls[1])
+        self.assertEqual(self.up_capture.read_text().strip(), str(self.root / "scripts" / "local-oidc-ensure-recovery-acr.py"))
 
     def test_unsafe_overlay_mode_fails_before_compose(self) -> None:
         overlay = self.oidc / "compose.override.yaml"

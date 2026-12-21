@@ -54,6 +54,59 @@ ALLOWED_PROFILES = ("quickstart",)
 OIDC_CALLBACK_URI = "http://127.0.0.1:8765/callback"
 KEYCLOAK_NODE_PORT = 30443
 QUICKSTART_OIDC_ISSUER = f"https://keycloak.localhost:{KEYCLOAK_NODE_PORT}/realms/kordex"
+RECOVERY_REQUIRED_ACR = "urn:kordex:recovery:mfa"
+
+
+def build_keycloak_recovery_authentication() -> Dict[str, Any]:
+    """Return Keycloak's real password/OTP LoA flow and exact recovery ACR map."""
+    return {
+        "browserFlow": "kordex-recovery-browser",
+        "attributes": {"acr.loa.map": json.dumps({RECOVERY_REQUIRED_ACR: 2}, separators=(",", ":"))},
+        "otpPolicyType": "totp",
+        "otpPolicyAlgorithm": "HmacSHA1",
+        "otpPolicyDigits": 6,
+        "otpPolicyPeriod": 30,
+        "authenticationFlows": [
+            {
+                "alias": "kordex-recovery-browser",
+                "description": "Browser sign-in with a separately requested recent MFA level",
+                "providerId": "basic-flow", "topLevel": True, "builtIn": False,
+                "authenticationExecutions": [
+                    {"authenticator": "auth-cookie", "authenticatorFlow": False, "requirement": "ALTERNATIVE", "priority": 10},
+                    {"authenticatorFlow": True, "requirement": "ALTERNATIVE", "flowAlias": "kordex-recovery-browser forms", "priority": 30},
+                ],
+            },
+            {
+                "alias": "kordex-recovery-browser forms",
+                "description": "Password at LoA 1 and OTP only when recent LoA 2 is requested",
+                "providerId": "basic-flow", "topLevel": False, "builtIn": False,
+                "authenticationExecutions": [
+                    {"authenticatorFlow": True, "requirement": "CONDITIONAL", "flowAlias": "kordex-loa1-password", "priority": 10},
+                    {"authenticatorFlow": True, "requirement": "CONDITIONAL", "flowAlias": "kordex-loa2-mfa", "priority": 20},
+                ],
+            },
+            {
+                "alias": "kordex-loa1-password", "description": "LoA 1 password",
+                "providerId": "basic-flow", "topLevel": False, "builtIn": False,
+                "authenticationExecutions": [
+                    {"authenticator": "conditional-level-of-authentication", "authenticatorFlow": False, "authenticatorConfig": "kordex-loa1-config", "requirement": "REQUIRED", "priority": 10},
+                    {"authenticator": "auth-username-password-form", "authenticatorFlow": False, "requirement": "REQUIRED", "priority": 20},
+                ],
+            },
+            {
+                "alias": "kordex-loa2-mfa", "description": "LoA 2 OTP MFA",
+                "providerId": "basic-flow", "topLevel": False, "builtIn": False,
+                "authenticationExecutions": [
+                    {"authenticator": "conditional-level-of-authentication", "authenticatorFlow": False, "authenticatorConfig": "kordex-loa2-config", "requirement": "REQUIRED", "priority": 10},
+                    {"authenticator": "auth-otp-form", "authenticatorFlow": False, "requirement": "REQUIRED", "priority": 20},
+                ],
+            },
+        ],
+        "authenticatorConfig": [
+            {"alias": "kordex-loa1-config", "config": {"loa-condition-level": "1", "loa-max-age": "36000"}},
+            {"alias": "kordex-loa2-config", "config": {"loa-condition-level": "2", "loa-max-age": "300"}},
+        ],
+    }
 
 
 def _load_quickstart_images() -> Dict[str, str]:
@@ -441,9 +494,10 @@ def build_quickstart_postgres_init_sql(migrator_password: str, runtime_password:
 
 
 def build_quickstart_keycloak_realm(dashboard_url: str, admin_password: str) -> Dict[str, Any]:
-    """Build the isolated PKCE client and its fixed Dashboard post-logout return path."""
+    """Build the isolated PKCE client and recent-OTP recovery assurance flow."""
     return {
         "realm": "kordex", "enabled": True, "sslRequired": "external",
+        **build_keycloak_recovery_authentication(),
         "clients": [{
             "clientId": "kordex-dashboard", "enabled": True, "publicClient": True,
             "standardFlowEnabled": True, "directAccessGrantsEnabled": False,
@@ -537,6 +591,7 @@ def build_quickstart_up_plan(
                 "--set", "caSecretName=kordex-ca",
                 "--set", f"oidc.issuer={QUICKSTART_OIDC_ISSUER}",
                 "--set", "oidc.audience=kordex-dashboard",
+                "--set", f"recovery.requiredACR={RECOVERY_REQUIRED_ACR}",
                 "--set", "maintenance.enabled=false",
             ] + (["--set", f"global.imageRegistry={image_registry}"] if image_registry else []),
         },
@@ -2287,6 +2342,7 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
         "--set", "auditExport.enabled=true",
         "--set", f"oidc.issuer={oidc_issuer}",
         "--set", "oidc.audience=kordex-dashboard",
+        "--set", f"recovery.requiredACR={RECOVERY_REQUIRED_ACR}",
     ], timeout=360)
 
     api_svc = f"http://{rel}-api.{ns}.svc.cluster.local:8080"
@@ -2302,6 +2358,7 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
         "--set", f"dashboardURL={dashboard_url}",
         "--set", f"oidc.issuer={oidc_issuer}",
         "--set", "oidc.clientID=kordex-dashboard",
+        "--set", f"oidc.recoveryRequiredACR={RECOVERY_REQUIRED_ACR}",
         "--set", "oidc.secretName=kordex-dashboard-identity",
         "--set", "caSecretName=kordex-ca",
     ], timeout=360)

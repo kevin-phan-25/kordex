@@ -3,6 +3,64 @@
   "displayName": "Kordex Local",
   "enabled": true,
   "sslRequired": "all",
+  "browserFlow": "kordex-recovery-browser",
+  "attributes": {
+    "acr.loa.map": "{\"urn:kordex:recovery:mfa\":2}"
+  },
+  "otpPolicyType": "totp",
+  "otpPolicyAlgorithm": "HmacSHA1",
+  "otpPolicyDigits": 6,
+  "otpPolicyPeriod": 30,
+  "authenticationFlows": [
+    {
+      "alias": "kordex-recovery-browser",
+      "description": "Browser sign-in with a separately requested recent MFA level",
+      "providerId": "basic-flow",
+      "topLevel": true,
+      "builtIn": false,
+      "authenticationExecutions": [
+        {"authenticator": "auth-cookie", "authenticatorFlow": false, "requirement": "ALTERNATIVE", "priority": 10},
+        {"authenticatorFlow": true, "requirement": "ALTERNATIVE", "flowAlias": "kordex-recovery-browser forms", "priority": 30}
+      ]
+    },
+    {
+      "alias": "kordex-recovery-browser forms",
+      "description": "Password at LoA 1 and OTP only when recent LoA 2 is requested",
+      "providerId": "basic-flow",
+      "topLevel": false,
+      "builtIn": false,
+      "authenticationExecutions": [
+        {"authenticatorFlow": true, "requirement": "CONDITIONAL", "flowAlias": "kordex-loa1-password", "priority": 10},
+        {"authenticatorFlow": true, "requirement": "CONDITIONAL", "flowAlias": "kordex-loa2-mfa", "priority": 20}
+      ]
+    },
+    {
+      "alias": "kordex-loa1-password",
+      "description": "LoA 1 password",
+      "providerId": "basic-flow",
+      "topLevel": false,
+      "builtIn": false,
+      "authenticationExecutions": [
+        {"authenticator": "conditional-level-of-authentication", "authenticatorFlow": false, "authenticatorConfig": "kordex-loa1-config", "requirement": "REQUIRED", "priority": 10},
+        {"authenticator": "auth-username-password-form", "authenticatorFlow": false, "requirement": "REQUIRED", "priority": 20}
+      ]
+    },
+    {
+      "alias": "kordex-loa2-mfa",
+      "description": "LoA 2 OTP MFA",
+      "providerId": "basic-flow",
+      "topLevel": false,
+      "builtIn": false,
+      "authenticationExecutions": [
+        {"authenticator": "conditional-level-of-authentication", "authenticatorFlow": false, "authenticatorConfig": "kordex-loa2-config", "requirement": "REQUIRED", "priority": 10},
+        {"authenticator": "auth-otp-form", "authenticatorFlow": false, "requirement": "REQUIRED", "priority": 20}
+      ]
+    }
+  ],
+  "authenticatorConfig": [
+    {"alias": "kordex-loa1-config", "config": {"loa-condition-level": "1", "loa-max-age": "36000"}},
+    {"alias": "kordex-loa2-config", "config": {"loa-condition-level": "2", "loa-max-age": "300"}}
+  ],
   "registrationAllowed": false,
   "resetPasswordAllowed": false,
   "clients": [

@@ -26,6 +26,9 @@ UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abA
 SUBJECT_RE = UUID_RE
 ROLES = {"viewer", "operator", "approver", "administrator"}
 DEFAULT_ROLE = "viewer"
+RECOVERY_ACR = "urn:kordex:recovery:mfa"
+RECOVERY_LOA = 2
+RECOVERY_MAX_AGE_SECONDS = 300
 
 
 class LocalOIDCError(RuntimeError):
@@ -142,6 +145,89 @@ class KeycloakAdmin:
         if not isinstance(users, list):
             raise LocalOIDCError("Keycloak returned an invalid user list")
         return [user for user in users if str(user.get("email", "")).casefold() == email.casefold()]
+
+
+def ensure_recovery_acr_configuration(admin: KeycloakAdmin) -> bool:
+    """Ensure the bundled realm maps the recovery ACR only to its recent OTP LoA.
+
+    Returns True when the realm mapping changed. It refuses to map the ACR unless
+    the active browser flow has a required LoA 2 condition and required OTP
+    authenticator with a freshness bound no longer than the API's five minutes.
+    """
+    _, _, realm = admin.request("GET", "/admin/realms/kordex")
+    if not isinstance(realm, dict) or realm.get("realm") != "kordex":
+        raise LocalOIDCError("Keycloak returned an unexpected application realm")
+    browser_flow = realm.get("browserFlow")
+    if not isinstance(browser_flow, str) or not browser_flow:
+        raise LocalOIDCError("The bundled Keycloak realm has no active browser authentication flow")
+    _, _, flows = admin.request("GET", "/admin/realms/kordex/authentication/flows")
+    if not isinstance(flows, list):
+        raise LocalOIDCError("Keycloak returned invalid browser-flow metadata")
+    flow = next((item for item in flows if isinstance(item, dict) and item.get("alias") == browser_flow), None)
+    flow_alias = flow.get("alias") if isinstance(flow, dict) else None
+    if not isinstance(flow_alias, str) or not flow_alias:
+        raise LocalOIDCError("The active Keycloak browser flow could not be verified")
+    _, _, executions = admin.request(
+        # The Keycloak Admin REST endpoint identifies flow executions by alias,
+        # not the internal UUID returned by /authentication/flows. Using the
+        # UUID returns 404 and silently prevented the startup guard from
+        # validating the OTP/LoA contract on persistent realms.
+        "GET", f"/admin/realms/kordex/authentication/flows/{urllib.parse.quote(flow_alias, safe='')}/executions")
+    if not isinstance(executions, list):
+        raise LocalOIDCError("Keycloak returned invalid authentication-flow executions")
+    loa_two = [item for item in executions if isinstance(item, dict)
+               and item.get("providerId") == "conditional-level-of-authentication"
+               and item.get("requirement") == "REQUIRED"
+               and str(item.get("level", "")) == "2"]
+    otp_two = [item for item in executions if isinstance(item, dict)
+               and item.get("providerId") == "auth-otp-form"
+               and item.get("requirement") == "REQUIRED"
+               and str(item.get("level", "")) == "2"]
+    fresh_otp = False
+    for condition in loa_two:
+        config_id = condition.get("authenticationConfig")
+        if not isinstance(config_id, str) or not config_id:
+            continue
+        _, _, config = admin.request(
+            "GET", f"/admin/realms/kordex/authentication/config/{urllib.parse.quote(config_id, safe='')}")
+        values = config.get("config", {}) if isinstance(config, dict) else {}
+        try:
+            level = int(values.get("loa-condition-level", ""))
+            max_age = int(values.get("loa-max-age", ""))
+        except (TypeError, ValueError):
+            continue
+        if level == RECOVERY_LOA and 0 <= max_age <= RECOVERY_MAX_AGE_SECONDS:
+            fresh_otp = True
+            break
+    if not fresh_otp or not otp_two:
+        raise LocalOIDCError("The active Keycloak browser flow does not enforce recent LoA 2 OTP")
+
+    attributes = realm.get("attributes")
+    if attributes is None:
+        attributes = {}
+    if not isinstance(attributes, dict):
+        raise LocalOIDCError("Keycloak realm attributes are invalid")
+    raw_mapping = attributes.get("acr.loa.map", "{}")
+    try:
+        mapping = json.loads(raw_mapping) if isinstance(raw_mapping, str) else raw_mapping
+    except json.JSONDecodeError:
+        raise LocalOIDCError("Keycloak ACR-to-LoA mapping is invalid") from None
+    if not isinstance(mapping, dict):
+        raise LocalOIDCError("Keycloak ACR-to-LoA mapping is invalid")
+    current = mapping.get(RECOVERY_ACR)
+    if current is not None:
+        if str(current) != str(RECOVERY_LOA):
+            raise LocalOIDCError("The recovery ACR is mapped to a different Keycloak assurance level")
+        return False
+
+    mapping[RECOVERY_ACR] = RECOVERY_LOA
+    attributes["acr.loa.map"] = json.dumps(mapping, separators=(",", ":"), sort_keys=True)
+    realm["attributes"] = attributes
+    admin.request("PUT", "/admin/realms/kordex", realm, allowed=(204,))
+    _, _, verified = admin.request("GET", "/admin/realms/kordex")
+    if not isinstance(verified, dict) or verified.get("attributes", {}).get("acr.loa.map") != attributes["acr.loa.map"]:
+        raise LocalOIDCError("Keycloak did not retain the recovery ACR mapping")
+    return True
 
 
 def provision_user(admin: KeycloakAdmin, username: str, email: str,
