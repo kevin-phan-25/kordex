@@ -51,6 +51,10 @@ func Routes() []Route {
 		{http.MethodPost, "/v1/agent/hub-registration-transfer/consent"},
 		{http.MethodGet, "/v1/agent/hub-registration-transfer/authorization"},
 		{http.MethodPost, "/v1/agent/hub-registration-transfer/complete"},
+		// The key is public verification material. A recovery-only destination
+		// identity needs to fetch it before it can verify the signed transfer
+		// package and proceed through the candidate-bound transfer routes.
+		{http.MethodGet, "/v1/hub/registration-transfer-key"},
 	}
 }
 
@@ -661,7 +665,8 @@ func isRegistrationRecoveryRoute(path string) bool {
 	switch path {
 	case "/v1/agent/registration-recovery/authorization", "/v1/agent/registration-recovery/evidence", "/v1/agent/registration-recovery/complete",
 		"/v1/agent/hub-registration-transfer/release", "/v1/agent/hub-registration-transfer/consent",
-		"/v1/agent/hub-registration-transfer/authorization", "/v1/agent/hub-registration-transfer/complete":
+		"/v1/agent/hub-registration-transfer/authorization", "/v1/agent/hub-registration-transfer/complete",
+		"/v1/hub/registration-transfer-key":
 		return true
 	default:
 		return false

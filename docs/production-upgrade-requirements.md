@@ -1,5 +1,20 @@
 # Production upgrade requirements and delivery plan
 
+# Recovery-only destination key discovery through the Agent relay — 2026-12-21
+# (partial UPG-04/UPG-05/UPG-14/UPG-18): the closed Agent relay route table
+# omitted `GET /v1/hub/registration-transfer-key`, which the Agent must call
+# over its destination transfer transport to verify the Hub key named by a
+# signed transfer release. Recovery-only mappings now allow this read-only
+# endpoint while retaining candidate-registration and signing-key-header
+# binding; the route remains closed to every other unlisted path. Positive and
+# negative relay tests cover forwarding, old-registration rejection, and
+# malformed candidate-key rejection. `cd integrations && GOWORK=off go test
+# -race ./agentrelay -count=1` passed. This is source-level relay evidence
+# only: hosted CI, deployment of a compatible relay, the real transfer flow,
+# and live GCP inventory are still pending. The transfer also requires distinct
+# real human authorization on source and destination Hubs; no authorization,
+# Lease, identity, or fencing state has been changed.
+
 AArch64 BusyBox source-build remediation — 2026-12-20 (partial UPG-19/UPG-25;
 workflow-contract tested, hosted build and image qualification pending): the
 pinned Alpine v3.25 AArch64 repository still serves BusyBox 1.38.0-r9 for
