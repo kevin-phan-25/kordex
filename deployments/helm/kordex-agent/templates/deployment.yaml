@@ -6,6 +6,13 @@
 {{- $_ := required "mtls.serverCASecretName is required when mTLS is enabled" .Values.mtls.serverCASecretName -}}
 {{- $_ := required "mtls.serverName is required when mTLS is enabled" .Values.mtls.serverName -}}
 {{- end -}}
+{{- if .Values.hubTransfer.enabled -}}
+{{- $transferURL := required "hubTransfer.controlPlaneURL is required when hubTransfer.enabled" .Values.hubTransfer.controlPlaneURL -}}
+{{- if not (hasPrefix "https://" $transferURL) -}}{{ fail "hubTransfer.controlPlaneURL must use HTTPS" }}{{- end -}}
+{{- $_ := required "hubTransfer.mtls.clientCertificateSecretName is required when hubTransfer.enabled" .Values.hubTransfer.mtls.clientCertificateSecretName -}}
+{{- $_ := required "hubTransfer.mtls.serverCASecretName is required when hubTransfer.enabled" .Values.hubTransfer.mtls.serverCASecretName -}}
+{{- $_ := required "hubTransfer.mtls.serverName is required when hubTransfer.enabled" .Values.hubTransfer.mtls.serverName -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -78,6 +85,20 @@ spec:
               value: {{ .Values.identityRenewalWindow | quote }}
             - name: KORDEX_MTLS_ENABLED
               value: {{ .Values.mtls.enabled | quote }}
+            - name: KORDEX_TRANSFER_MTLS_ENABLED
+              value: {{ .Values.hubTransfer.enabled | quote }}
+{{- if .Values.hubTransfer.enabled }}
+            - name: KORDEX_TRANSFER_CONTROL_PLANE_URL
+              value: {{ .Values.hubTransfer.controlPlaneURL | quote }}
+            - name: KORDEX_TRANSFER_MTLS_CLIENT_CERT_FILE
+              value: /var/run/kordex/transfer-mtls-client/tls.crt
+            - name: KORDEX_TRANSFER_MTLS_CLIENT_KEY_FILE
+              value: /var/run/kordex/transfer-mtls-client/tls.key
+            - name: KORDEX_TRANSFER_MTLS_SERVER_CA_FILE
+              value: /var/run/kordex/transfer-mtls-ca/ca.crt
+            - name: KORDEX_TRANSFER_MTLS_SERVER_NAME
+              value: {{ .Values.hubTransfer.mtls.serverName | quote }}
+{{- end }}
 {{- if .Values.mtls.enabled }}
             - name: KORDEX_MTLS_CLIENT_CERT_FILE
               value: /var/run/kordex/mtls-client/tls.crt
@@ -140,6 +161,14 @@ spec:
               mountPath: /var/run/kordex/mtls-ca
               readOnly: true
 {{- end }}
+{{- if .Values.hubTransfer.enabled }}
+            - name: transfer-mtls-client
+              mountPath: /var/run/kordex/transfer-mtls-client
+              readOnly: true
+            - name: transfer-mtls-ca
+              mountPath: /var/run/kordex/transfer-mtls-ca
+              readOnly: true
+{{- end }}
       volumes:
         - name: enrollment
           secret:
@@ -174,6 +203,24 @@ spec:
         - name: mtls-ca
           secret:
             secretName: {{ .Values.mtls.serverCASecretName }}
+            defaultMode: 0444
+            items:
+              - key: ca.crt
+                path: ca.crt
+{{- end }}
+{{- if .Values.hubTransfer.enabled }}
+        - name: transfer-mtls-client
+          secret:
+            secretName: {{ .Values.hubTransfer.mtls.clientCertificateSecretName }}
+            defaultMode: 0440
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+        - name: transfer-mtls-ca
+          secret:
+            secretName: {{ .Values.hubTransfer.mtls.serverCASecretName }}
             defaultMode: 0444
             items:
               - key: ca.crt

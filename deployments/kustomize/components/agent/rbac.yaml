@@ -100,6 +100,9 @@ rules:
   - apiGroups: [operations.kordex.local]
     resources: [registrationrecoveries]
     verbs: [get, list, create]
+  - apiGroups: [operations.kordex.local]
+    resources: [registrationhubtransfers]
+    verbs: [get, list, create, update]
   # Read-only readiness evidence is available in every profile. The optional
   # agent-maintenance component adds only NodeMaintenance mutation verbs.
   - apiGroups: [operations.kordex.local]

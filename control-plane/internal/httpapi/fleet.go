@@ -86,6 +86,21 @@ type RegistrationRecoveryCandidateRetirementRepository interface {
 	RetireUnboundRegistrationRecoveryCandidates(context.Context, string, string, string, string, string) (int, error)
 }
 
+type RegistrationHubTransferAdminRepository interface {
+	InitiateHubRegistrationTransfer(context.Context, string, string, string, string, string, string, ed25519.PublicKey) (store.HubRegistrationTransfer, error)
+	ApproveHubRegistrationTransfer(context.Context, string, string, string, string, string, string, ed25519.PrivateKey) (store.HubRegistrationTransfer, error)
+	GetHubRegistrationTransfer(context.Context, string, string, string) (store.HubRegistrationTransfer, error)
+	ImportHubRegistrationTransfer(context.Context, string, string, string, string, string, string, string, string, ed25519.PublicKey, protocol.SignedRegistrationTransferRelease, protocol.SignedRegistrationTransferOperatorConsent, string) (store.Cluster, store.HubRegistrationTransfer, error)
+	AuthorizeHubRegistrationTransfer(context.Context, string, string, string, string, string, ed25519.PrivateKey) (store.HubRegistrationTransfer, error)
+}
+
+type RegistrationHubTransferAgentRepository interface {
+	PendingSourceHubRegistrationTransfer(context.Context, string, string) (store.HubRegistrationTransfer, error)
+	RecordHubRegistrationTransferConsent(context.Context, string, string, protocol.SignedRegistrationTransferOperatorConsent) error
+	PendingDestinationHubRegistrationTransfer(context.Context, string, string, ed25519.PrivateKey) (store.HubRegistrationTransfer, error)
+	CompleteHubRegistrationTransfer(context.Context, protocol.SignedRegistrationTransferOperatorReceipt, string, ed25519.PublicKey) error
+}
+
 type RegistrationRetirementRepository interface {
 	InitiateRegistrationRetirement(context.Context, string, string, string, string, string, string, string) (store.RegistrationRetirement, error)
 	ApproveRegistrationRetirement(context.Context, string, string, string, string, string) (store.RegistrationRetirement, error)
@@ -94,6 +109,7 @@ type RegistrationRetirementRepository interface {
 }
 
 func (s *Server) registerFleetRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /v1/hub/registration-transfer-key", s.registrationTransferHubKey)
 	mux.Handle("GET /v1/organizations/{organizationID}/recovery-policy", s.auth(http.HandlerFunc(s.recoveryPolicyAdmin)))
 	mux.Handle("PUT /v1/organizations/{organizationID}/recovery-policy", s.auth(http.HandlerFunc(s.recoveryPolicyAdmin)))
 	for _, route := range []string{"GET /v1/organizations/{organizationID}/fleets", "POST /v1/organizations/{organizationID}/fleets", "GET /v1/organizations/{organizationID}/clusters", "POST /v1/organizations/{organizationID}/clusters", "GET /v1/organizations/{organizationID}/maintenance-readiness", "POST /v1/organizations/{organizationID}/maintenance-plans/dry-run", "GET /v1/organizations/{organizationID}/workloads/pods", "GET /v1/organizations/{organizationID}/workloads/events", "GET /v1/organizations/{organizationID}/workloads/incidents", "POST /v1/organizations/{organizationID}/workloads/log-requests", "GET /v1/organizations/{organizationID}/workloads/log-requests/{requestID}", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/enrollment-tokens", "POST /v1/organizations/{organizationID}/clusters/{clusterID}/revoke", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/nodes", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-policies", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/maintenance-readiness", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads", "GET /v1/organizations/{organizationID}/clusters/{clusterID}/workloads/pods", "GET /v1/organizations/{organizationID}/memberships", "PUT /v1/organizations/{organizationID}/memberships"} {
@@ -110,6 +126,15 @@ func (s *Server) registerFleetRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}", s.auth(http.HandlerFunc(s.registrationRecoveryAdmin)))
 	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}/cancel", s.auth(http.HandlerFunc(s.registrationRecoveryAdmin)))
 	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}/approve", s.auth(http.HandlerFunc(s.registrationRecoveryAdmin)))
+	mux.Handle("GET /v1/organizations/{organizationID}/clusters/{clusterID}/hub-registration-transfers/{transferID}", s.auth(http.HandlerFunc(s.hubRegistrationTransferAdmin)))
+	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/hub-registration-transfers", s.auth(http.HandlerFunc(s.hubRegistrationTransferAdmin)))
+	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/hub-registration-transfers/{transferID}/approve", s.auth(http.HandlerFunc(s.hubRegistrationTransferAdmin)))
+	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/hub-registration-transfers/{transferID}/authorize", s.auth(http.HandlerFunc(s.hubRegistrationTransferAdmin)))
+	mux.Handle("POST /v1/organizations/{organizationID}/hub-registration-transfer-imports", s.auth(http.HandlerFunc(s.hubRegistrationTransferAdmin)))
+	mux.Handle("GET /v1/agent/hub-registration-transfer/release", http.HandlerFunc(s.agent))
+	mux.Handle("POST /v1/agent/hub-registration-transfer/consent", http.HandlerFunc(s.agent))
+	mux.Handle("GET /v1/agent/hub-registration-transfer/authorization", http.HandlerFunc(s.agent))
+	mux.Handle("POST /v1/agent/hub-registration-transfer/complete", http.HandlerFunc(s.agent))
 	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements", s.auth(http.HandlerFunc(s.registrationRetirementAdmin)))
 	mux.Handle("GET /v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements/{retirementID}", s.auth(http.HandlerFunc(s.registrationRetirementAdmin)))
 	mux.Handle("POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-retirements/{retirementID}/approve", s.auth(http.HandlerFunc(s.registrationRetirementAdmin)))
@@ -1049,11 +1074,17 @@ func (s *Server) agent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	registrationID := cluster
-	if r.Pattern == "GET /v1/agent/registration-recovery/authorization" || r.Pattern == "POST /v1/agent/registration-recovery/evidence" || r.Pattern == "POST /v1/agent/registration-recovery/complete" {
+	if r.Pattern == "GET /v1/agent/registration-recovery/authorization" || r.Pattern == "POST /v1/agent/registration-recovery/evidence" || r.Pattern == "POST /v1/agent/registration-recovery/complete" ||
+		r.Pattern == "GET /v1/agent/hub-registration-transfer/release" || r.Pattern == "POST /v1/agent/hub-registration-transfer/consent" ||
+		r.Pattern == "GET /v1/agent/hub-registration-transfer/authorization" || r.Pattern == "POST /v1/agent/hub-registration-transfer/complete" {
 		public, decodeErr := protocol.DecodeKey(r.Header.Get(protocol.AgentPublicKeyHeader))
 		keyID := protocol.KeyID(public)
 		if decodeErr != nil || keyID != r.Header.Get("X-Kordex-Key") || !protocol.Verify(r, public, body, time.Now()) {
 			problem(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		if strings.HasPrefix(r.Pattern, "GET /v1/agent/hub-registration-transfer/") || strings.HasPrefix(r.Pattern, "POST /v1/agent/hub-registration-transfer/") {
+			s.hubRegistrationTransferAgent(w, r, registrationID, keyID, body)
 			return
 		}
 		if s.registrationRecoveryAgent(w, r, registrationID, keyID, body) {

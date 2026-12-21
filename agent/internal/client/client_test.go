@@ -53,6 +53,45 @@ func TestHTTPSAndRedirectBoundaries(t *testing.T) {
 	}
 }
 
+func TestAdoptTransferTransportChangesTheSharedClientOnlyForTheSameIdentity(t *testing.T) {
+	const cluster = "80bd80f9-f097-4474-86f4-b80986fd5423"
+	called := false
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = r.URL.Path == "/v1/hub/registration-transfer-key"
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"keyId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","publicKey":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb="}`))
+	}))
+	defer destination.Close()
+	source, err := New("http://127.0.0.1:1", cluster, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transfer, err := New(destination.URL, cluster, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transfer.HTTP = destination.Client()
+	if err = source.AdoptTransport(transfer); err != nil {
+		t.Fatal(err)
+	}
+	if source.BaseURL != destination.URL {
+		t.Fatalf("client remained on source Hub after adopting destination transport: %s", source.BaseURL)
+	}
+	if err = source.Call(context.Background(), http.MethodGet, "/v1/hub/registration-transfer-key", nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !called {
+		t.Fatal("shared Agent client did not use the verified destination transport")
+	}
+	wrongCluster, err := New(destination.URL, "11111111-1111-4111-8111-111111111111", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = source.AdoptTransport(wrongCluster); err == nil {
+		t.Fatal("accepted a transfer transport for another Agent registration")
+	}
+}
+
 func TestCallContinuesW3CTraceContextWithAllowlistedRoute(t *testing.T) {
 	previousProvider := otel.GetTracerProvider()
 	previousPropagator := otel.GetTextMapPropagator()

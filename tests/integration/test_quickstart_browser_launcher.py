@@ -1,0 +1,239 @@
+from __future__ import annotations
+
+import json
+import os
+import pty
+import shutil
+import socket
+import signal
+import subprocess
+import tempfile
+import time
+import unittest
+from urllib.request import Request, urlopen
+from pathlib import Path
+
+from scripts.quickstart_browser_launcher import (
+    browser_launcher_script,
+    chromium_network_error_code,
+    safe_browser_route,
+    select_oidc_flow_page,
+)
+
+
+class BrowserDiagnosticTests(unittest.TestCase):
+    def test_route_and_network_diagnostics_drop_query_secrets(self) -> None:
+        self.assertEqual(
+            safe_browser_route("https://idp.example:28443/realms/kordex?code=secret&state=private"),
+            "https://idp.example:28443/realms/kordex",
+        )
+        self.assertEqual(safe_browser_route("chrome-error://chromewebdata/"), "chrome-error://chromewebdata/")
+        self.assertEqual(chromium_network_error_code("net::ERR_CONNECTION_REFUSED"), "net::ERR_CONNECTION_REFUSED")
+        self.assertEqual(chromium_network_error_code("sensitive free form error text"), "unknown")
+
+    def test_oidc_flow_selects_provider_or_callback_page_over_stale_dashboard(self) -> None:
+        class Page:
+            def __init__(self, url: str):
+                self.url = url
+
+        dashboard = Page("https://127.0.0.1:31443/overview")
+        provider = Page("https://keycloak.localhost:30443/realms/kordex/protocol/openid-connect/auth")
+        callback = Page("http://127.0.0.1:8765/callback?code=private&state=private")
+
+        self.assertIs(select_oidc_flow_page([dashboard, provider]), provider)
+        self.assertIs(select_oidc_flow_page([dashboard, provider, callback]), callback)
+        self.assertIs(select_oidc_flow_page([dashboard]), dashboard)
+        self.assertIs(
+            select_oidc_flow_page([dashboard, callback], ignore_callback_page_ids={id(callback)}),
+            dashboard,
+        )
+
+
+@unittest.skipUnless(
+    os.name == "posix" and shutil.which("setsid") and Path("/proc").is_dir(),
+    "requires Linux PTYs, /proc, and setsid",
+)
+class QuickstartBrowserLauncherTests(unittest.TestCase):
+    def test_repeated_oidc_launch_stages_navigation_for_instrumented_browser(self) -> None:
+        """A later CLI sign-in must reuse Chrome and defer navigation until observation."""
+        chrome = os.environ.get("PLAYWRIGHT_CHROMIUM") or shutil.which("google-chrome")
+        if not chrome or not Path(chrome).is_file():
+            self.skipTest("requires an installed Chromium browser")
+        try:
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 9222))
+        except OSError:
+            self.skipTest("loopback Chromium DevTools port 9222 is already in use")
+
+        with tempfile.TemporaryDirectory(prefix="kordex-browser-reuse-") as temp:
+            root = Path(temp)
+            binary_dir = root / "bin"
+            binary_dir.mkdir()
+            fake_chrome = binary_dir / "must-not-launch-chrome"
+            fake_chrome.write_text("#!/usr/bin/env bash\nexit 97\n", encoding="utf-8")
+            fake_chrome.chmod(0o700)
+            fake_certutil = binary_dir / "certutil"
+            fake_certutil.write_text(
+                "#!/usr/bin/env bash\n"
+                "if [[ \"${1:-}\" == -N ]]; then\n"
+                "  for arg in \"$@\"; do [[ \"$arg\" == sql:* ]] && touch \"${arg#sql:}/pkcs11.txt\"; done\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            fake_certutil.chmod(0o700)
+            profile = root / "chromium-profile"
+            nss_db = root / "browser-home/.pki/nssdb"
+            pending_url = root / "browser-pending-url"
+            ca_file = root / "ca.crt"
+            ca_file.write_text("test-only CA fixture\n", encoding="ascii")
+            launcher = root / "launch-browser"
+            launcher.write_text(
+                browser_launcher_script(str(fake_chrome), nss_db, profile, ca_file, pending_url),
+                encoding="utf-8",
+            )
+            launcher.chmod(0o700)
+            env = os.environ.copy()
+            env["PATH"] = f"{binary_dir}:{env['PATH']}"
+            chrome_args = [
+                chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+                "--remote-allow-origins=*", "--remote-debugging-address=127.0.0.1",
+                "--remote-debugging-port=9222", f"--user-data-dir={profile}", "data:text/html,first",
+            ]
+            browser = subprocess.Popen(
+                chrome_args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+            )
+            base = "http://127.0.0.1:9222"
+            try:
+                deadline = time.monotonic() + 10
+                pages: list[str] = []
+                while time.monotonic() < deadline:
+                    try:
+                        with urlopen(base + "/json/list", timeout=0.5) as response:
+                            pages = [item.get("url", "") for item in json.load(response) if item.get("type") == "page"]
+                        if "data:text/html,first" in pages:
+                            break
+                    except OSError:
+                        time.sleep(0.1)
+                self.assertIn("data:text/html,first", pages, "first Chromium page did not start")
+
+                launched = subprocess.run(
+                    [str(launcher), "data:text/html,second"], env=env,
+                    capture_output=True, text=True, timeout=10, check=False,
+                )
+                self.assertEqual(launched.returncode, 0, launched.stderr)
+                with urlopen(base + "/json/list", timeout=1) as response:
+                    pages = [item.get("url", "") for item in json.load(response) if item.get("type") == "page"]
+                self.assertEqual(pages, ["data:text/html,first"], "launcher must defer navigation to the instrumented controller")
+                self.assertEqual(pending_url.read_text(encoding="utf-8"), "data:text/html,second")
+                self.assertEqual(pending_url.stat().st_mode & 0o777, 0o600)
+            finally:
+                try:
+                    os.killpg(browser.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    browser.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(browser.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    browser.wait(timeout=5)
+
+    def test_chromium_survives_cli_pty_close(self) -> None:
+        """A browser opened by the CLI must outlive pexpect closing its PTY."""
+        with tempfile.TemporaryDirectory(prefix="kordex-browser-pty-") as temp:
+            root = Path(temp)
+            binary_dir = root / "bin"
+            binary_dir.mkdir()
+            pid_file = root / "browser.pid"
+            args_file = root / "browser.args"
+            fake_chrome = binary_dir / "fake-chrome"
+            fake_chrome.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "printf '%s' \"$$\" > \"$KORDEX_FAKE_BROWSER_PID_FILE\"\n"
+                "printf '%s\\n' \"$@\" > \"$KORDEX_FAKE_BROWSER_ARGS_FILE\"\n"
+                "exec sleep 60\n",
+                encoding="utf-8",
+            )
+            fake_chrome.chmod(0o700)
+            fake_certutil = binary_dir / "certutil"
+            fake_certutil.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "if [[ \"${1:-}\" == -N ]]; then\n"
+                "  for arg in \"$@\"; do\n"
+                "    if [[ \"$arg\" == sql:* ]]; then touch \"${arg#sql:}/pkcs11.txt\"; fi\n"
+                "  done\n"
+                "fi\n",
+                encoding="utf-8",
+            )
+            fake_certutil.chmod(0o700)
+            ca_file = root / "ca.crt"
+            ca_file.write_text("test-only CA fixture\n", encoding="ascii")
+            nss_db = root / "browser-home/.pki/nssdb"
+            profile = root / "chromium-profile"
+            launcher = root / "launch-browser"
+            launcher.write_text(
+                browser_launcher_script(str(fake_chrome), nss_db, profile, ca_file, root / "browser-pending-url"),
+                encoding="utf-8",
+            )
+            launcher.chmod(0o700)
+            env = os.environ.copy()
+            env["PATH"] = f"{binary_dir}:{env['PATH']}"
+            env["KORDEX_FAKE_BROWSER_PID_FILE"] = str(pid_file)
+            env["KORDEX_FAKE_BROWSER_ARGS_FILE"] = str(args_file)
+
+            cli_pid, master_fd = pty.fork()
+            if cli_pid == 0:
+                os.execve(str(launcher), [str(launcher), "https://idp.invalid/auth"], env)
+
+            browser_pid = None
+            try:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if pid_file.exists():
+                        browser_pid = int(pid_file.read_text(encoding="ascii"))
+                        break
+                    time.sleep(0.02)
+                self.assertIsNotNone(browser_pid, "detached browser process did not start")
+                self.assertEqual(args_file.read_text(encoding="utf-8").splitlines()[-1], "about:blank")
+                self.assertEqual((root / "browser-pending-url").read_text(encoding="utf-8"), "https://idp.invalid/auth")
+
+                # pexpect closes its PTY when the CLI returns; that must not
+                # signal Chromium in its independent session.
+                os.close(master_fd)
+                master_fd = -1
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(browser_pid, 0)
+                        state = Path(f"/proc/{browser_pid}/stat").read_text(encoding="ascii").split()[2]
+                        if state != "Z":
+                            return
+                    except ProcessLookupError:
+                        pass
+                    time.sleep(0.05)
+                self.fail("Chromium process died when the CLI PTY was closed")
+            finally:
+                if master_fd >= 0:
+                    os.close(master_fd)
+                try:
+                    os.kill(cli_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    os.waitpid(cli_pid, 0)
+                except ChildProcessError:
+                    pass
+                if browser_pid is not None:
+                    try:
+                        os.kill(browser_pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+
+
+if __name__ == "__main__":
+    unittest.main()

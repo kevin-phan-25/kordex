@@ -1,0 +1,117 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: registrationhubtransfers.operations.kordex.local
+spec:
+  group: operations.kordex.local
+  names:
+    kind: RegistrationHubTransfer
+    listKind: RegistrationHubTransferList
+    plural: registrationhubtransfers
+    shortNames:
+    - rht
+    singular: registrationhubtransfer
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.reason
+      name: Reason
+      type: string
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          RegistrationHubTransfer carries a source release, local Operator consent,
+          and destination authorization through the cluster-local execution boundary.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              Authorization is intentionally replaceable after expiry so a transfer can
+              recover from an interrupted reconciliation. The Operator verifies every
+              replacement against its pinned Hub trust bundle and the current Lease.
+            properties:
+              authorization:
+                description: |-
+                  Authorization is a short-lived signed destination command. The Agent may
+                  replace an expired command; the Operator verifies every signature and
+                  applies only one whose Lease RV, fencing, UID and quiescence still match.
+                maxLength: 262144
+                type: string
+              destinationHubKeyId:
+                maxLength: 64
+                minLength: 64
+                type: string
+              destinationHubPublicKey:
+                description: |-
+                  DestinationHubPublicKey is learned through the separately verified
+                  destination mTLS channel and must hash to the key ID signed by the source.
+                maxLength: 64
+                type: string
+              operatorConsent:
+                maxLength: 65536
+                type: string
+              sourceHubPublicKey:
+                maxLength: 64
+                minLength: 64
+                type: string
+              sourceRelease:
+                maxLength: 262144
+                minLength: 1
+                type: string
+            required:
+            - destinationHubKeyId
+            - sourceHubPublicKey
+            - sourceRelease
+            type: object
+            x-kubernetes-validations:
+            - message: Hub transfer source release, destination identity, and local
+                Operator consent are immutable once set
+              rule: self.sourceRelease == oldSelf.sourceRelease && self.sourceHubPublicKey
+                == oldSelf.sourceHubPublicKey && self.destinationHubKeyId == oldSelf.destinationHubKeyId
+                && (oldSelf.destinationHubPublicKey == "" || self.destinationHubPublicKey
+                == oldSelf.destinationHubPublicKey) && (oldSelf.operatorConsent ==
+                "" || self.operatorConsent == oldSelf.operatorConsent)
+          status:
+            properties:
+              observedGeneration:
+                format: int64
+                type: integer
+              operatorConsent:
+                type: string
+              operatorReceipt:
+                type: string
+              phase:
+                type: string
+              reason:
+                type: string
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

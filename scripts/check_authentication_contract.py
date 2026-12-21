@@ -64,6 +64,41 @@ def check(root: Path = ROOT) -> list[str]:
     actual_realm = realm.get("realm")
     if actual_realm != app_realm:
         errors.append(f"Keycloak import realm {actual_realm!r} does not match contract application realm")
+    recovery = bundled.get("recoveryStepUp", {})
+    recovery_acr = recovery.get("acr")
+    recovery_loa = recovery.get("levelOfAuthentication")
+    recovery_max_age = recovery.get("maxAgeSeconds")
+    try:
+        acr_map = json.loads(realm.get("attributes", {}).get("acr.loa.map", "{}"))
+    except (TypeError, json.JSONDecodeError):
+        acr_map = {}
+    if not isinstance(acr_map, dict) or acr_map.get(recovery_acr) != recovery_loa:
+        errors.append("bundled Keycloak recovery ACR must map to the contracted LoA")
+    if recovery.get("method") != "totp" or recovery_max_age != 300:
+        errors.append("bundled recovery step-up must use TOTP with the API's five-minute freshness bound")
+    if realm.get("browserFlow") != "kordex-recovery-browser":
+        errors.append("bundled Keycloak browser flow must be the recovery-capable flow")
+    flows = realm.get("authenticationFlows", [])
+    configs = {item.get("alias"): item.get("config", {}) for item in realm.get("authenticatorConfig", []) if isinstance(item, dict)}
+    loa_two_config_ids = {
+        execution.get("authenticatorConfig")
+        for flow in flows if isinstance(flow, dict)
+        for execution in flow.get("authenticationExecutions", [])
+        if isinstance(execution, dict) and execution.get("authenticator") == "conditional-level-of-authentication"
+    }
+    has_recent_loa_two = any(
+        config_id in configs
+        and str(configs[config_id].get("loa-condition-level")) == str(recovery_loa)
+        and str(configs[config_id].get("loa-max-age")) == str(recovery_max_age)
+        for config_id in loa_two_config_ids
+    )
+    has_required_otp = any(
+        execution.get("authenticator") == "auth-otp-form" and execution.get("requirement") == "REQUIRED"
+        for flow in flows if isinstance(flow, dict) and flow.get("alias") == "kordex-loa2-mfa"
+        for execution in flow.get("authenticationExecutions", []) if isinstance(execution, dict)
+    )
+    if not has_recent_loa_two or not has_required_otp:
+        errors.append("bundled Keycloak recovery flow must require recent LoA 2 OTP")
     imported_clients = [item for item in realm.get("clients", []) if item.get("clientId") == client_id]
     if len(imported_clients) != 1:
         errors.append(f"Keycloak realm import must define exactly one {client_id!r} client")
@@ -148,7 +183,7 @@ def main() -> int:
         for error in errors:
             print(f"ERROR: {error}", file=sys.stderr)
         return 1
-    print("Authentication contract consistent: bundled profile, generic OIDC, explicit membership, TLS and deployment wiring")
+    print("Authentication contract consistent: bundled profile, strong recovery ACR/OTP, generic OIDC, explicit membership, TLS and deployment wiring")
     return 0
 
 

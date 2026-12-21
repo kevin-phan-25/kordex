@@ -892,6 +892,153 @@ jobs:
         if: always()
         run: /tmp/kordex-kind delete cluster --name kordex-registration
 
+  quickstart-customer-journey:
+    name: Exact-source Quickstart customer journey
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: |
+            image=mirror.gcr.io/moby/buildkit@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
+      - uses: azure/setup-kubectl@776406bce94f63e41d621b960d78ee25c8b76ede # v4
+        with:
+          version: v1.37.0
+      - uses: azure/setup-helm@b9e51907a09c216f16ebe8536097933489208112 # v4.3.0
+        with:
+          version: v3.19.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Install browser runtime and pinned test drivers
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libnss3-tools
+          python3 -m pip install --disable-pip-version-check playwright==1.56.0 pexpect==4.9.0 ptyprocess==0.7.0
+          python3 -m playwright install --with-deps chromium
+          python3 - <<'PY' >> "$GITHUB_ENV"
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as playwright:
+              print(f"PLAYWRIGHT_CHROMIUM={playwright.chromium.executable_path}")
+          PY
+      - name: Verify browser survives Quickstart CLI pseudo-terminal cleanup
+        run: python3 -m unittest tests.integration.test_quickstart_browser_launcher -v
+      - name: Verify Keycloak Quickstart TOTP seed handling
+        run: python3 -m unittest tests.integration.test_keycloak_totp -v
+      - name: Verify isolated async Playwright API TLS trust and rejection
+        run: python3 -m unittest tests.integration.test_quickstart_api_request_client -v
+      - name: Verify recovery MFA stage evidence and authorization contract
+        run: python3 -m unittest tests.integration.test_quickstart_recovery_auth -v
+      - name: Set isolated Kubernetes client config
+        run: echo "KUBECONFIG=$RUNNER_TEMP/kordex-quickstart.kubeconfig" >> "$GITHUB_ENV"
+      - name: Create three isolated Kubernetes clusters
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64 -o "$RUNNER_TEMP/kind"
+          echo 'aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  '"$RUNNER_TEMP/kind" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/kind"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/kind" create cluster --name kordex-qs-hub --config tests/kind/quickstart-hub.yaml --wait 120s --image mirror.gcr.io/kindest/node@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+          docker run -d --restart=always --name kind-registry --network kind -p 127.0.0.1:5000:5000 mirror.gcr.io/library/registry@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+          "$RUNNER_TEMP/kind" create cluster --name kordex-qs-spoke-a --config tests/kind/quickstart-spoke.yaml --wait 120s --image mirror.gcr.io/kindest/node@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+          "$RUNNER_TEMP/kind" create cluster --name kordex-qs-spoke-b --config tests/kind/quickstart-spoke.yaml --wait 120s --image mirror.gcr.io/kindest/node@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+      - name: Build exact-source Community Hub and Agent images without publishing
+        run: |
+          set -euo pipefail
+          for component in control-plane dashboard agent; do
+            docker buildx build --load \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+              -f "$component/Dockerfile" -t "localhost:5000/kordex-$component:ci" .
+            test "$(docker image inspect "localhost:5000/kordex-$component:ci" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$GITHUB_SHA"
+            docker push "localhost:5000/kordex-$component:ci"
+          done
+          while IFS=$'\t' read -r image version; do
+            tag="${image%@*}:$version"
+            docker pull "$image"
+            docker tag "$image" "$tag"
+            "$RUNNER_TEMP/kind" load docker-image "$tag" --name kordex-qs-hub
+          done < <(python3 - <<'PY'
+          import json
+          with open("scripts/quickstart-images.lock.json", encoding="utf-8") as source:
+              images = json.load(source)["images"]
+          for item in images.values():
+              print(f"{item['reference']}\t{item['version']}")
+          PY
+          )
+          hub_node="$("$RUNNER_TEMP/kind" get nodes --name kordex-qs-hub | head -n1)"
+          while IFS=$'\t' read -r image version; do
+            tag="${image%@*}:$version"
+            docker exec "$hub_node" ctr --namespace k8s.io images tag --force "$tag" "$image"
+            docker exec "$hub_node" crictl inspecti "$image" >/dev/null
+          done < <(python3 - <<'PY'
+          import json
+          with open("scripts/quickstart-images.lock.json", encoding="utf-8") as source:
+              images = json.load(source)["images"]
+          for item in images.values():
+              print(f"{item['reference']}\t{item['version']}")
+          PY
+          )
+          python3 - <<'PY'
+          import json
+          import subprocess
+          from pathlib import Path
+
+          records = {}
+          for component in ("control-plane", "dashboard", "agent"):
+              repository = f"localhost:5000/kordex-{component}:ci"
+              inspect = json.loads(subprocess.run(
+                  ["docker", "image", "inspect", repository], check=True, text=True, capture_output=True,
+              ).stdout)[0]
+              repo_digests = inspect.get("RepoDigests", [])
+              prefix = repository.rsplit(":", 1)[0] + "@"
+              manifests = [value.removeprefix(prefix) for value in repo_digests if value.startswith(prefix)]
+              if len(manifests) != 1 or not manifests[0].startswith("sha256:"):
+                  raise SystemExit(f"exact-source image lacks one local-registry manifest digest: {component}")
+              records[component] = {
+                  "repository": repository,
+                  "manifestDigest": manifests[0],
+                  "configDigest": inspect["Id"],
+                  "sourceCommit": inspect.get("Config", {}).get("Labels", {}).get("org.opencontainers.image.revision", ""),
+              }
+          Path(f"{__import__('os').environ['RUNNER_TEMP']}/kordex-quickstart-image-lock.json").write_text(
+              json.dumps(records, sort_keys=True, indent=2) + "\n", encoding="utf-8",
+          )
+          PY
+      - name: "Exercise exact-source browser journey: install, OIDC login/logout, enrollment, reconnect, uninstall"
+        run: python3 tests/integration/quickstart_customer_journey.py
+      - name: Retain sanitized exact-source customer journey evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kordex-quickstart-journey-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/kordex-quickstart-e2e/customer-journey.json
+            ${{ runner.temp }}/kordex-quickstart-e2e/cli-oidc-failure.json
+            ${{ runner.temp }}/kordex-quickstart-e2e/dashboard-login-failure.json
+            ${{ runner.temp }}/kordex-quickstart-e2e/recovery-stepup-diagnostic.json
+            ${{ runner.temp }}/kordex-quickstart-e2e/dashboard-authenticated.png
+            ${{ runner.temp }}/kordex-quickstart-e2e/SHA256SUMS
+          if-no-files-found: ignore
+          retention-days: 30
+      - name: Delete disposable Kubernetes clusters
+        if: always()
+        run: |
+          set +e
+          for cluster in kordex-qs-spoke-b kordex-qs-spoke-a kordex-qs-hub; do
+            "$RUNNER_TEMP/kind" delete cluster --name "$cluster"
+          done
+          docker rm -f kind-registry >/dev/null 2>&1 || true
+
   alpine-busybox-arm64-source:
     if: github.event_name == 'workflow_dispatch' && inputs.publish_images == true && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04-arm

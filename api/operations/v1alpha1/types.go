@@ -218,8 +218,64 @@ type RegistrationRecoveryList struct {
 	Items           []RegistrationRecovery `json:"items"`
 }
 
+// RegistrationHubTransfer carries a source release, local Operator consent,
+// and destination authorization through the cluster-local execution boundary.
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:resource:shortName=rht
+// +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
+// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.reason`
+type RegistrationHubTransfer struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+	Spec              RegistrationHubTransferSpec   `json:"spec"`
+	Status            RegistrationHubTransferStatus `json:"status,omitempty"`
+}
+
+// Authorization is intentionally replaceable after expiry so a transfer can
+// recover from an interrupted reconciliation. The Operator verifies every
+// replacement against its pinned Hub trust bundle and the current Lease.
+// +kubebuilder:validation:XValidation:rule="self.sourceRelease == oldSelf.sourceRelease && self.sourceHubPublicKey == oldSelf.sourceHubPublicKey && self.destinationHubKeyId == oldSelf.destinationHubKeyId && (oldSelf.destinationHubPublicKey == \"\" || self.destinationHubPublicKey == oldSelf.destinationHubPublicKey) && (oldSelf.operatorConsent == \"\" || self.operatorConsent == oldSelf.operatorConsent)",message="Hub transfer source release, destination identity, and local Operator consent are immutable once set"
+type RegistrationHubTransferSpec struct {
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=262144
+	SourceRelease string `json:"sourceRelease"`
+	// +kubebuilder:validation:MaxLength=65536
+	OperatorConsent string `json:"operatorConsent,omitempty"`
+	// +kubebuilder:validation:MaxLength=262144
+	// Authorization is a short-lived signed destination command. The Agent may
+	// replace an expired command; the Operator verifies every signature and
+	// applies only one whose Lease RV, fencing, UID and quiescence still match.
+	Authorization string `json:"authorization,omitempty"`
+	// +kubebuilder:validation:MinLength=64
+	// +kubebuilder:validation:MaxLength=64
+	SourceHubPublicKey string `json:"sourceHubPublicKey"`
+	// DestinationHubPublicKey is learned through the separately verified
+	// destination mTLS channel and must hash to the key ID signed by the source.
+	// +kubebuilder:validation:MaxLength=64
+	DestinationHubPublicKey string `json:"destinationHubPublicKey,omitempty"`
+	// +kubebuilder:validation:MinLength=64
+	// +kubebuilder:validation:MaxLength=64
+	DestinationHubKeyID string `json:"destinationHubKeyId"`
+}
+
+type RegistrationHubTransferStatus struct {
+	ObservedGeneration int64  `json:"observedGeneration,omitempty"`
+	Phase              string `json:"phase,omitempty"`
+	Reason             string `json:"reason,omitempty"`
+	OperatorConsent    string `json:"operatorConsent,omitempty"`
+	OperatorReceipt    string `json:"operatorReceipt,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+type RegistrationHubTransferList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitempty"`
+	Items           []RegistrationHubTransfer `json:"items"`
+}
+
 func addKnownTypes(s *runtime.Scheme) error {
-	s.AddKnownTypes(GroupVersion, &NodeMaintenance{}, &NodeMaintenanceList{}, &MaintenancePolicy{}, &MaintenancePolicyList{}, &MaintenanceCampaign{}, &MaintenanceCampaignList{}, &RegistrationRecovery{}, &RegistrationRecoveryList{})
+	s.AddKnownTypes(GroupVersion, &NodeMaintenance{}, &NodeMaintenanceList{}, &MaintenancePolicy{}, &MaintenancePolicyList{}, &MaintenanceCampaign{}, &MaintenanceCampaignList{}, &RegistrationRecovery{}, &RegistrationRecoveryList{}, &RegistrationHubTransfer{}, &RegistrationHubTransferList{})
 	metav1.AddToGroupVersion(s, GroupVersion)
 	return nil
 }

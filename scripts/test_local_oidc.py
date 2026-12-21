@@ -6,7 +6,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from local_oidc_common import (  # noqa: E402
-    DEFAULT_ROLE, LocalOIDCError, grant_membership, membership_confirmation, provision_user,
+    DEFAULT_ROLE, LocalOIDCError, ensure_recovery_acr_configuration,
+    grant_membership, membership_confirmation, provision_user,
 )
 
 
@@ -62,7 +63,57 @@ class FakeBootstrapAPI:
         self.role = role
 
 
+class FakeRecoveryKeycloak:
+    def __init__(self, *, mapping=None, otp=True, max_age=300):
+        self.realm = {"realm": "kordex", "browserFlow": "browser", "attributes": {"existing": "kept"}}
+        if mapping is not None:
+            import json
+            self.realm["attributes"]["acr.loa.map"] = json.dumps(mapping)
+        self.otp = otp
+        self.max_age = max_age
+        self.updates = []
+
+    def request(self, method, path, payload=None, *, allowed=(200,)):
+        if method == "GET" and path == "/admin/realms/kordex":
+            return 200, {}, dict(self.realm)
+        if method == "GET" and path == "/admin/realms/kordex/authentication/flows":
+            return 200, {}, [{"id": "browser-id", "alias": "browser"}]
+        if method == "GET" and path == "/admin/realms/kordex/authentication/flows/browser/executions":
+            executions = [{"providerId": "conditional-level-of-authentication", "requirement": "REQUIRED",
+                           "level": 2, "authenticationConfig": "loa2-config"}]
+            if self.otp:
+                executions.append({"providerId": "auth-otp-form", "requirement": "REQUIRED", "level": 2})
+            return 200, {}, executions
+        if method == "GET" and path == "/admin/realms/kordex/authentication/config/loa2-config":
+            return 200, {}, {"config": {"loa-condition-level": "2", "loa-max-age": str(self.max_age)}}
+        if method == "PUT" and path == "/admin/realms/kordex":
+            self.updates.append(payload)
+            self.realm = dict(payload)
+            return 204, {}, None
+        raise AssertionError(f"unexpected Keycloak request: {method} {path}")
+
+
 class LocalOIDCTests(unittest.TestCase):
+    def test_recovery_acr_mapping_requires_recent_otp_loa_and_preserves_realm_attributes(self):
+        admin = FakeRecoveryKeycloak()
+        self.assertTrue(ensure_recovery_acr_configuration(admin))
+        self.assertEqual(len(admin.updates), 1)
+        self.assertEqual(admin.realm["attributes"]["existing"], "kept")
+        self.assertEqual(admin.realm["attributes"]["acr.loa.map"], '{"urn:kordex:recovery:mfa":2}')
+        self.assertFalse(ensure_recovery_acr_configuration(admin))
+        self.assertEqual(len(admin.updates), 1)
+
+    def test_recovery_acr_mapping_rejects_wrong_mapping_or_missing_otp(self):
+        for admin in (
+            FakeRecoveryKeycloak(mapping={"urn:kordex:recovery:mfa": 1}),
+            FakeRecoveryKeycloak(otp=False),
+            FakeRecoveryKeycloak(max_age=301),
+        ):
+            with self.subTest(admin=admin):
+                with self.assertRaises(LocalOIDCError):
+                    ensure_recovery_acr_configuration(admin)
+                self.assertEqual(admin.updates, [])
+
     def test_new_user_returns_actual_keycloak_id_sets_profile_and_is_idempotent(self):
         admin = FakeKeycloak()
         calls = []

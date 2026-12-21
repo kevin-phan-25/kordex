@@ -52,6 +52,61 @@ SOURCE_CHARTS = {
 
 ALLOWED_PROFILES = ("quickstart",)
 OIDC_CALLBACK_URI = "http://127.0.0.1:8765/callback"
+KEYCLOAK_NODE_PORT = 30443
+QUICKSTART_OIDC_ISSUER = f"https://keycloak.localhost:{KEYCLOAK_NODE_PORT}/realms/kordex"
+RECOVERY_REQUIRED_ACR = "urn:kordex:recovery:mfa"
+
+
+def build_keycloak_recovery_authentication() -> Dict[str, Any]:
+    """Return Keycloak's real password/OTP LoA flow and exact recovery ACR map."""
+    return {
+        "browserFlow": "kordex-recovery-browser",
+        "attributes": {"acr.loa.map": json.dumps({RECOVERY_REQUIRED_ACR: 2}, separators=(",", ":"))},
+        "otpPolicyType": "totp",
+        "otpPolicyAlgorithm": "HmacSHA1",
+        "otpPolicyDigits": 6,
+        "otpPolicyPeriod": 30,
+        "authenticationFlows": [
+            {
+                "alias": "kordex-recovery-browser",
+                "description": "Browser sign-in with a separately requested recent MFA level",
+                "providerId": "basic-flow", "topLevel": True, "builtIn": False,
+                "authenticationExecutions": [
+                    {"authenticator": "auth-cookie", "authenticatorFlow": False, "requirement": "ALTERNATIVE", "priority": 10},
+                    {"authenticatorFlow": True, "requirement": "ALTERNATIVE", "flowAlias": "kordex-recovery-browser forms", "priority": 30},
+                ],
+            },
+            {
+                "alias": "kordex-recovery-browser forms",
+                "description": "Password at LoA 1 and OTP only when recent LoA 2 is requested",
+                "providerId": "basic-flow", "topLevel": False, "builtIn": False,
+                "authenticationExecutions": [
+                    {"authenticatorFlow": True, "requirement": "CONDITIONAL", "flowAlias": "kordex-loa1-password", "priority": 10},
+                    {"authenticatorFlow": True, "requirement": "CONDITIONAL", "flowAlias": "kordex-loa2-mfa", "priority": 20},
+                ],
+            },
+            {
+                "alias": "kordex-loa1-password", "description": "LoA 1 password",
+                "providerId": "basic-flow", "topLevel": False, "builtIn": False,
+                "authenticationExecutions": [
+                    {"authenticator": "conditional-level-of-authentication", "authenticatorFlow": False, "authenticatorConfig": "kordex-loa1-config", "requirement": "REQUIRED", "priority": 10},
+                    {"authenticator": "auth-username-password-form", "authenticatorFlow": False, "requirement": "REQUIRED", "priority": 20},
+                ],
+            },
+            {
+                "alias": "kordex-loa2-mfa", "description": "LoA 2 OTP MFA",
+                "providerId": "basic-flow", "topLevel": False, "builtIn": False,
+                "authenticationExecutions": [
+                    {"authenticator": "conditional-level-of-authentication", "authenticatorFlow": False, "authenticatorConfig": "kordex-loa2-config", "requirement": "REQUIRED", "priority": 10},
+                    {"authenticator": "auth-otp-form", "authenticatorFlow": False, "requirement": "REQUIRED", "priority": 20},
+                ],
+            },
+        ],
+        "authenticatorConfig": [
+            {"alias": "kordex-loa1-config", "config": {"loa-condition-level": "1", "loa-max-age": "36000"}},
+            {"alias": "kordex-loa2-config", "config": {"loa-condition-level": "2", "loa-max-age": "300"}},
+        ],
+    }
 
 
 def _load_quickstart_images() -> Dict[str, str]:
@@ -73,8 +128,104 @@ def _load_quickstart_images() -> Dict[str, str]:
         if (not re.fullmatch(r"[a-z0-9./:-]+@sha256:[0-9a-f]{64}", reference)
                 or not isinstance(architectures, list) or not {"amd64", "arm64"}.issubset(architectures)):
             raise ValueError(f"Quickstart {name} supporting image is not digest-pinned for amd64 and arm64")
+        _verify_quickstart_image_lock_entry(row)
         result[name] = reference
     return result
+
+
+def _verify_quickstart_image_lock_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """Verify the embedded OCI index -> platform manifest -> config digest chain."""
+    def normalize(value: str) -> str:
+        value = value.strip().lower()
+        return f"sha256:{value}" if re.fullmatch(r"[0-9a-f]{64}", value) else value
+
+    reference = str(entry.get("reference", ""))
+    match = re.fullmatch(r"[a-z0-9./:-]+@(sha256:[0-9a-f]{64})", reference)
+    if match is None:
+        raise ValueError("Quickstart supporting image reference is not digest-pinned")
+    architectures = entry.get("architectures")
+    if (not isinstance(architectures, list) or not architectures
+            or any(arch not in {"amd64", "arm64"} for arch in architectures)
+            or len(set(architectures)) != len(architectures)):
+        raise ValueError("Quickstart supporting image architecture list is invalid")
+
+    def decode_manifest(encoded: Any, description: str) -> Tuple[bytes, Dict[str, Any]]:
+        if not isinstance(encoded, str) or len(encoded) > 2_000_000:
+            raise ValueError(f"Quickstart {description} metadata is missing or oversized")
+        try:
+            raw = base64.b64decode(encoded, validate=True)
+            document = json.loads(raw)
+        except (ValueError, json.JSONDecodeError, TypeError):
+            raise ValueError(f"Quickstart {description} metadata is invalid") from None
+        if not isinstance(document, dict):
+            raise ValueError(f"Quickstart {description} is not a JSON object")
+        return raw, document
+
+    index_raw, index_document = decode_manifest(entry.get("indexManifestBase64"), "OCI index")
+    index_digest = f"sha256:{hashlib.sha256(index_raw).hexdigest()}"
+    if index_digest != match.group(1):
+        raise ValueError("Quickstart OCI index bytes do not match the locked index digest")
+    descriptors = index_document.get("manifests")
+    platform_locks = entry.get("platforms")
+    expected_platforms = {f"linux/{arch}" for arch in architectures}
+    if not isinstance(descriptors, list) or not isinstance(platform_locks, dict) or set(platform_locks) != expected_platforms:
+        raise ValueError("Quickstart OCI index platform metadata is incomplete")
+
+    verified: Dict[str, Dict[str, str]] = {}
+    for platform_id in sorted(expected_platforms):
+        arch = platform_id.split("/", 1)[1]
+        matches = [descriptor for descriptor in descriptors
+                   if isinstance(descriptor, dict)
+                   and descriptor.get("platform", {}).get("os") == "linux"
+                   and descriptor.get("platform", {}).get("architecture") == arch]
+        platform_lock = platform_locks[platform_id]
+        if len(matches) != 1 or not isinstance(platform_lock, dict):
+            raise ValueError(f"Quickstart OCI index does not contain one {platform_id} manifest")
+        descriptor_digest = normalize(str(matches[0].get("digest", "")))
+        manifest_digest = normalize(str(platform_lock.get("manifestDigest", "")))
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", descriptor_digest) or manifest_digest != descriptor_digest:
+            raise ValueError(f"Quickstart {platform_id} manifest is not bound by the locked OCI index")
+        manifest_raw, manifest_document = decode_manifest(platform_lock.get("manifestBase64"), f"{platform_id} manifest")
+        if f"sha256:{hashlib.sha256(manifest_raw).hexdigest()}" != descriptor_digest:
+            raise ValueError(f"Quickstart {platform_id} manifest bytes do not match the index descriptor")
+        config_digest = normalize(str(manifest_document.get("config", {}).get("digest", "")))
+        locked_config = normalize(str(platform_lock.get("configDigest", "")))
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", config_digest) or locked_config != config_digest:
+            raise ValueError(f"Quickstart {platform_id} config digest is not bound by its platform manifest")
+        verified[platform_id] = {"manifestDigest": descriptor_digest, "configDigest": config_digest}
+    return {"indexDigest": index_digest, "platforms": verified}
+
+
+def verify_quickstart_supporting_image_runtime(
+    entry: Dict[str, Any], *, declared_image: str, node_architecture: str,
+    runtime_image_ref: str, kubernetes_image_id: str, image_config_digest: str,
+    repo_digests: Sequence[str],
+) -> Dict[str, str]:
+    """Bind a running CRI image config to its locked index and selected platform manifest."""
+    if declared_image != str(entry.get("reference", "")):
+        raise RuntimeError("PodSpec supporting image does not exactly match its digest-pinned lock reference")
+    chain = _verify_quickstart_image_lock_entry(entry)
+    platform_id = f"linux/{node_architecture}"
+    expected = chain["platforms"].get(platform_id)
+    if expected is None:
+        raise RuntimeError(f"Quickstart supporting image has no locked platform for {platform_id}")
+    if not _image_ids_refer_to_same_digest(runtime_image_ref, kubernetes_image_id):
+        raise RuntimeError("Kubernetes and CRI do not report the same immutable runtime image identity")
+    if not _cri_image_metadata_matches_refs(
+        {"imageConfigDigest": image_config_digest, "repoDigests": list(repo_digests)},
+        runtime_image_ref=runtime_image_ref, pod_image_id=kubernetes_image_id,
+    ):
+        raise RuntimeError("Node-local CRI metadata is not bound to the Kubernetes runtime image identity")
+    if _normalize_sha256_digest(image_config_digest) != expected["configDigest"]:
+        raise RuntimeError(f"Runtime image config digest does not match locked {platform_id} manifest")
+    observed_digests = {
+        digest.lower()
+        for reference in [runtime_image_ref, kubernetes_image_id, *(str(value) for value in repo_digests)]
+        for digest in re.findall(r"sha256:[0-9a-f]{64}", reference, re.IGNORECASE)
+    }
+    if not observed_digests.intersection({chain["indexDigest"], expected["manifestDigest"], expected["configDigest"]}):
+        raise RuntimeError("CRI image references have no immutable digest linked to the locked OCI chain")
+    return {"indexDigest": chain["indexDigest"], **expected}
 
 
 QUICKSTART_IMAGES = _load_quickstart_images()
@@ -342,6 +493,33 @@ def build_quickstart_postgres_init_sql(migrator_password: str, runtime_password:
     )
 
 
+def build_quickstart_keycloak_realm(dashboard_url: str, admin_password: str) -> Dict[str, Any]:
+    """Build the isolated PKCE client and recent-OTP recovery assurance flow."""
+    return {
+        "realm": "kordex", "enabled": True, "sslRequired": "external",
+        **build_keycloak_recovery_authentication(),
+        "clients": [{
+            "clientId": "kordex-dashboard", "enabled": True, "publicClient": True,
+            "standardFlowEnabled": True, "directAccessGrantsEnabled": False,
+            "redirectUris": [f"{dashboard_url}/*", f"{dashboard_url}/api/auth/callback", OIDC_CALLBACK_URI],
+            "webOrigins": [dashboard_url],
+            "attributes": {
+                "pkce.code.challenge.method": "S256",
+                # Keycloak's post-logout URI validator rejects query strings.
+                # The Dashboard itself restricts the return to /login and its
+                # single approved status query; keep the provider wildcard on
+                # that path only.
+                "post.logout.redirect.uris": f"{dashboard_url}/login*",
+            },
+        }],
+        "users": [{
+            "username": "kordex-admin", "enabled": True, "emailVerified": True,
+            "email": "admin@kordex.local", "firstName": "Kordex", "lastName": "Admin",
+            "credentials": [{"type": "password", "value": admin_password, "temporary": False}],
+        }],
+    }
+
+
 def _ensure_initial_admin_password(state_dir: Path) -> Tuple[str, bool]:
     """Prompt once for the initial administrator password; never display or log it."""
     path = state_dir / "secrets" / "kordex-admin-password"
@@ -411,8 +589,9 @@ def build_quickstart_up_plan(
                 "--wait", "--timeout", "10m",
                 "--set", "credentialsSecretName=kordex-hub-credentials",
                 "--set", "caSecretName=kordex-ca",
-                "--set", "oidc.issuer=https://keycloak.localhost:28443/realms/kordex",
+                "--set", f"oidc.issuer={QUICKSTART_OIDC_ISSUER}",
                 "--set", "oidc.audience=kordex-dashboard",
+                "--set", f"recovery.requiredACR={RECOVERY_REQUIRED_ACR}",
                 "--set", "maintenance.enabled=false",
             ] + (["--set", f"global.imageRegistry={image_registry}"] if image_registry else []),
         },
@@ -507,6 +686,76 @@ def _run(cmd: List[str], *, input_text: Optional[str] = None, timeout: int = 300
     if proc.returncode != 0:
         raise RuntimeError(f"Command failed (rc={proc.returncode}): {' '.join(cmd[:6])}\n{proc.stderr.strip()[:600]}")
     return proc.stdout
+
+
+def _safe_kubernetes_status_message(value: Any) -> str:
+    """Keep a short runtime diagnosis while stripping credential-shaped data."""
+    if not isinstance(value, str):
+        return ""
+    message = re.sub(r"[\x00-\x1f\x7f]+", " ", value)
+    message = re.sub(r"(?i)\b(bearer|basic)\s+[^\s,;]+", r"\1 [REDACTED]", message)
+    message = re.sub(r"(?i)\b(password|passwd|token|secret|credential|authorization|api[_-]?key)\s*[=:]\s*[^\s,;]+",
+                     r"\1=[REDACTED]", message)
+    message = re.sub(r"(?i)(https?://)[^/\s@]+@", r"\1[REDACTED]@", message)
+    message = re.sub(r"eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", "[JWT REDACTED]", message)
+    message = re.sub(r"(?<![A-Za-z0-9])[A-Za-z0-9_-]{48,}(?![A-Za-z0-9])", "[LONG VALUE REDACTED]", message)
+    return message[:500]
+
+
+def summarize_workload_startup_state(pods: Dict[str, Any], events: Dict[str, Any]) -> str:
+    """Return bounded pod readiness facts without logs, environment, or secret data."""
+    pod_rows = []
+    for pod in pods.get("items", [])[:10]:
+        status = pod.get("status", {})
+        containers = []
+        for kind in ("initContainerStatuses", "containerStatuses"):
+            for container in status.get(kind, [])[:10]:
+                state = container.get("state", {})
+                waiting = state.get("waiting", {})
+                terminated = state.get("terminated", {})
+                last_terminated = container.get("lastState", {}).get("terminated", {})
+                running = state.get("running", {})
+                containers.append({
+                    "name": container.get("name", "unknown"),
+                    "ready": bool(container.get("ready", False)),
+                    "waitingReason": waiting.get("reason", ""),
+                    "waitingMessage": _safe_kubernetes_status_message(waiting.get("message", "")),
+                    "terminatedReason": terminated.get("reason", ""),
+                    "exitCode": terminated.get("exitCode"),
+                    "lastTerminationReason": last_terminated.get("reason", ""),
+                    "lastTerminationExitCode": last_terminated.get("exitCode"),
+                    "startedAt": running.get("startedAt", ""),
+                })
+        pod_rows.append({
+            "name": pod.get("metadata", {}).get("name", "unknown"),
+            "phase": status.get("phase", "Unknown"),
+            "containers": containers,
+            "conditions": [{
+                "type": condition.get("type", "unknown"),
+                "status": condition.get("status", "Unknown"),
+                "reason": condition.get("reason", ""),
+                "message": _safe_kubernetes_status_message(condition.get("message", "")),
+            } for condition in status.get("conditions", [])[:10]],
+        })
+    related_names = {row["name"] for row in pod_rows}
+    event_reasons: Dict[str, int] = {}
+    for event in events.get("items", []):
+        if (event.get("type") == "Warning"
+                and event.get("involvedObject", {}).get("name") in related_names):
+            reason = event.get("reason", "Warning")
+            event_reasons[reason] = min(event_reasons.get(reason, 0) + 1, 100)
+    return json.dumps({"pods": pod_rows, "warningEventReasons": event_reasons},
+                      sort_keys=True, separators=(",", ":"))
+
+
+def summarize_postgres_startup_state(pods: Dict[str, Any], pvcs: Dict[str, Any], events: Dict[str, Any]) -> str:
+    """Return bounded PostgreSQL readiness facts without including secret data."""
+    state = json.loads(summarize_workload_startup_state(pods, events))
+    state["persistentVolumeClaims"] = [{
+        "name": claim.get("metadata", {}).get("name", "unknown"),
+        "phase": claim.get("status", {}).get("phase", "Unknown"),
+    } for claim in pvcs.get("items", [])[:10]]
+    return json.dumps(state, sort_keys=True, separators=(",", ":"))
 
 
 def _kapply(kc: List[str], obj: Dict[str, Any]) -> None:
@@ -1314,6 +1563,33 @@ def _is_verifiable_container_state(item: Dict[str, Any]) -> bool:
     )
 
 
+def _is_collectable_runtime_image_container(item: Dict[str, Any]) -> bool:
+    """Allow active workloads, successful init containers, and successful completed Jobs."""
+    return _is_verifiable_container_state(item) or _is_completed_job_container(item)
+
+
+def _declared_pod_container_image(pod: Dict[str, Any], status_kind: str, container_name: str) -> str:
+    """Read the declared image from PodSpec, not the CRI-normalized status image name."""
+    spec_key = {
+        "initContainerStatuses": "initContainers",
+        "containerStatuses": "containers",
+        "ephemeralContainerStatuses": "ephemeralContainers",
+    }.get(status_kind)
+    if spec_key is None:
+        raise RuntimeError(f"Unsupported Kubernetes container status collection: {status_kind}")
+    spec = pod.get("spec", {}) if isinstance(pod, dict) else {}
+    containers = spec.get(spec_key, []) if isinstance(spec, dict) else []
+    if not isinstance(containers, list):
+        raise RuntimeError(f"PodSpec {spec_key} is not a valid container list")
+    matches = [item for item in containers if isinstance(item, dict) and item.get("name") == container_name]
+    if len(matches) != 1:
+        raise RuntimeError(f"PodSpec does not identify exactly one {spec_key} entry for container {container_name}")
+    image = str(matches[0].get("image", "")).strip()
+    if not image:
+        raise RuntimeError(f"PodSpec has no declared image for container {container_name}")
+    return image
+
+
 def collect_live_runtime_identities(
     kube_context: str,
     kubectl_command: List[str],
@@ -1355,6 +1631,7 @@ def collect_live_runtime_identities(
         raise RuntimeError("Pod inventory cluster UID does not match the selected and expected Kubernetes cluster")
     collected: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
     runtime_by_node: Dict[str, Tuple[str, List[str]]] = {}
+    image_inventory_by_node: Dict[str, Dict[str, Any]] = {}
     seen: set[Tuple[str, str, str, str, str]] = set()
     for item in kordex_items:
         iid = item.get("imageID", "")
@@ -1403,8 +1680,21 @@ def collect_live_runtime_identities(
         image_ref = str(container_status.get("imageRef", "")).strip()
         if not image_ref or not _image_ids_refer_to_same_digest(image_ref, iid):
             raise RuntimeError(f"CRI image reference does not match the image reported for Pod {item.get('pod', 'unknown')}")
-        image_raw = runner_fn(runtime_prefix + ["exec", node_name, "crictl", "inspecti", "--output", "json", image_ref])
+        if node_name not in image_inventory_by_node:
+            image_inventory_by_node[node_name] = json.loads(
+                runner_fn(runtime_prefix + ["exec", node_name, "crictl", "images", "--output=json"])
+            )
+        cri_image_id = _resolve_cri_image_id(
+            image_inventory_by_node[node_name], runtime_image_ref=image_ref, pod_image_id=iid,
+        )
+        image_raw = runner_fn(
+            runtime_prefix + ["exec", node_name, "crictl", "inspecti", "--output", "json", cri_image_id]
+        )
         parsed = parse_crictl_inspecti_output(image_raw)
+        if _normalize_sha256_digest(parsed.get("imageConfigDigest", "")) != cri_image_id:
+            raise RuntimeError(f"CRI image config digest did not match the node-local image ID for Pod {pod_name}")
+        if not _cri_image_metadata_matches_refs(parsed, runtime_image_ref=image_ref, pod_image_id=iid):
+            raise RuntimeError(f"CRI image metadata did not retain the immutable image identity for Pod {pod_name}")
         collected[(node_name, pod_uid, cid, iid)] = {
             **parsed,
             "clusterUID": expected_cluster_uid,
@@ -1418,6 +1708,7 @@ def collect_live_runtime_identities(
             "containerID": cid,
             "imageID": iid,
             "runtimeImageRef": image_ref,
+            "criImageID": cri_image_id,
             "runtimeProvider": runtime_provider,
             "runtimeExecutable": runtime_prefix[0],
         }
@@ -1429,6 +1720,52 @@ def _image_ids_refer_to_same_digest(left: str, right: str) -> bool:
     left_digests = {d.lower() for d in digest_re.findall(left)}
     right_digests = {d.lower() for d in digest_re.findall(right)}
     return bool(left_digests and right_digests and left_digests.intersection(right_digests))
+
+
+def _resolve_cri_image_id(image_inventory: Any, *, runtime_image_ref: str, pod_image_id: str) -> str:
+    """Resolve an immutable CRI reference to its node-local config ID, never by mutable tag."""
+    digest_re = re.compile(r"sha256:[0-9a-f]{64}", re.IGNORECASE)
+    runtime_digests = {value.lower() for value in digest_re.findall(runtime_image_ref)}
+    pod_digests = {value.lower() for value in digest_re.findall(pod_image_id)}
+    shared_digests = runtime_digests & pod_digests
+    if not shared_digests:
+        raise RuntimeError("Kubernetes and CRI do not report a shared immutable image digest")
+    images = image_inventory.get("images", []) if isinstance(image_inventory, dict) else []
+    if not isinstance(images, list):
+        raise RuntimeError("CRI node image inventory has an invalid format")
+    matches: Dict[str, Dict[str, Any]] = {}
+    for image in images:
+        if not isinstance(image, dict):
+            continue
+        image_id = str(image.get("id", "")).strip().lower()
+        if re.fullmatch(r"[0-9a-f]{64}", image_id):
+            image_id = f"sha256:{image_id}"
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+            continue
+        image_digests = {image_id}
+        repo_digests = image.get("repoDigests", [])
+        if isinstance(repo_digests, list):
+            image_digests.update(
+                value.lower() for ref in repo_digests for value in digest_re.findall(str(ref))
+            )
+        if image_digests & shared_digests:
+            matches[image_id] = image
+    if len(matches) != 1:
+        reason = "missing" if not matches else "ambiguous"
+        raise RuntimeError(f"CRI node image inventory has {reason} immutable image identity")
+    return next(iter(matches))
+
+
+def _cri_image_metadata_matches_refs(image_metadata: Dict[str, Any], *, runtime_image_ref: str, pod_image_id: str) -> bool:
+    """Require inspecti metadata to retain the same immutable identity seen by CRI and Kubernetes."""
+    digest_re = re.compile(r"sha256:[0-9a-f]{64}", re.IGNORECASE)
+    shared_refs = ({value.lower() for value in digest_re.findall(runtime_image_ref)}
+                   & {value.lower() for value in digest_re.findall(pod_image_id)})
+    inspected = {value.lower() for value in digest_re.findall(str(image_metadata.get("imageConfigDigest", "")))}
+    repo_digests = image_metadata.get("repoDigests", [])
+    if isinstance(repo_digests, list):
+        inspected.update(value.lower() for ref in repo_digests for value in digest_re.findall(str(ref)))
+    return bool(shared_refs and shared_refs & inspected)
 
 
 def parse_crictl_inspecti_output(raw: str) -> Dict[str, Any]:
@@ -1446,6 +1783,8 @@ def parse_crictl_inspecti_output(raw: str) -> Dict[str, Any]:
     diff_ids = [str(d).strip() for d in rootfs.get("diff_ids", []) if str(d).strip()]
     return {
         "imageConfigDigest": config_id,
+        "imageOS": str(image_spec.get("os", "")).strip().lower(),
+        "imageArchitecture": str(image_spec.get("architecture", "")).strip().lower(),
         "layerDiffIDs": diff_ids,
         "sourceRevision": str(labels.get("org.opencontainers.image.revision", "")).strip(),
         "repoDigests": [str(d).strip() for d in status.get("repoDigests", []) if str(d).strip()],
@@ -1583,10 +1922,17 @@ def bind_running_images_to_manifest(
             rt_cfg = _normalize_sha256_digest(str(rt_record.get("imageConfigDigest", "")))
             rt_diffs = [str(d).strip().lower() for d in rt_record.get("layerDiffIDs", []) if str(d).strip()]
             rt_rev = str(rt_record.get("sourceRevision", "")).strip()
+            runtime_manifest_digests = {
+                value.lower()
+                for reference in [str(rt_record.get("runtimeImageRef", "")),
+                                  *(str(value) for value in rt_record.get("repoDigests", []))]
+                for value in re.findall(r"sha256:[0-9a-f]{64}", reference, re.IGNORECASE)
+            }
             cfg_ok = bool(rt_cfg) and rt_cfg == expected_config
             diffs_ok = (not exp_diffs) or (rt_diffs == exp_diffs)
             rev_ok = (not exp_rev) or (rt_rev == exp_rev)
-            if cfg_ok and diffs_ok and rev_ok:
+            manifest_ok = expected_manifest.lower() in runtime_manifest_digests
+            if cfg_ok and diffs_ok and rev_ok and manifest_ok:
                 matches.append({
                     "image": image,
                     "imageID": image_id,
@@ -1601,6 +1947,7 @@ def bind_running_images_to_manifest(
                     "runtimeProvider": rt_record["runtimeProvider"],
                     "runtimeExecutable": rt_record["runtimeExecutable"],
                     "bindingMode": "verified-runtime-config-digest",
+                    "verifiedManifestDigest": expected_manifest,
                     "verifiedConfigDigest": rt_cfg,
                     "layerCount": len(rt_diffs),
                     "sourceRevision": rt_rev,
@@ -1616,6 +1963,8 @@ def bind_running_images_to_manifest(
                 reasons.append("layerDiffIDs mismatch")
             if not rev_ok:
                 reasons.append("sourceRevision mismatch")
+            if not manifest_ok:
+                reasons.append("OCI manifest digest is absent from node-local CRI metadata")
             digest_mismatches.append({"image": image, "imageID": image_id, "nodeName": node_name, "reason": "; ".join(reasons)})
             continue
         digest_mismatches.append({"image": image, "imageID": image_id, "nodeName": node_name, "reason": "imageID digest does not match inventory and no verified node runtime identity matched"})
@@ -1794,7 +2143,7 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
 
     pki = _ensure_pki(state_dir, hub_ip, ns)
     ca_pem = read_owner_private_file(pki["ca_crt"], maximum_bytes=65536).decode("utf-8")
-    oidc_issuer = "https://keycloak.localhost:28443/realms/kordex"
+    oidc_issuer = QUICKSTART_OIDC_ISSUER
     dashboard_url = "https://127.0.0.1:31443"
     api_url = "https://127.0.0.1:31444"
     spoke_api_url = f"https://{hub_ip}:31444"
@@ -1882,21 +2231,7 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
     })
 
     # 3. Bundled Keycloak OIDC (strict Authorization Code + PKCE S256 ONLY; directAccessGrantsEnabled=False)
-    realm_json = {
-        "realm": "kordex", "enabled": True, "sslRequired": "external",
-        "clients": [{
-            "clientId": "kordex-dashboard", "enabled": True, "publicClient": True,
-            "standardFlowEnabled": True, "directAccessGrantsEnabled": False,
-            "redirectUris": [f"{dashboard_url}/*", f"{dashboard_url}/api/auth/callback", OIDC_CALLBACK_URI],
-            "webOrigins": [dashboard_url],
-            "attributes": {"pkce.code.challenge.method": "S256"},
-        }],
-        "users": [{
-            "username": "kordex-admin", "enabled": True, "emailVerified": True,
-            "email": "admin@kordex.local", "firstName": "Kordex", "lastName": "Admin",
-            "credentials": [{"type": "password", "value": kordex_admin_pw, "temporary": False}],
-        }],
-    }
+    realm_json = build_quickstart_keycloak_realm(dashboard_url, kordex_admin_pw)
     apply_hub({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "kordex-keycloak-realm", "namespace": ns}, "stringData": {"kordex-realm.json": json.dumps(realm_json)}})
     apply_hub({
         "apiVersion": "apps/v1", "kind": "Deployment",
@@ -1908,7 +2243,7 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
                 "spec": {
                     "containers": [{
                         "name": "keycloak", "image": QUICKSTART_IMAGES["keycloak"], "imagePullPolicy": "IfNotPresent",
-                        "args": ["start-dev", "--db=postgres", "--import-realm", "--https-certificate-file=/tls/tls.crt", "--https-certificate-key-file=/tls/tls.key", "--https-port=8443", "--http-enabled=false", "--hostname=https://keycloak.localhost:28443"],
+                        "args": ["start-dev", "--db=postgres", "--import-realm", "--https-certificate-file=/tls/tls.crt", "--https-certificate-key-file=/tls/tls.key", "--https-port=8443", "--http-enabled=false", f"--hostname=https://keycloak.localhost:{KEYCLOAK_NODE_PORT}"],
                         "envFrom": [{"secretRef": {"name": "kordex-keycloak-admin"}}, {"secretRef": {"name": "kordex-keycloak-db"}}],
                         "env": [{"name": "KC_DB_URL", "value": f"jdbc:postgresql://kordex-postgres.{ns}.svc.cluster.local:5432/keycloak?sslmode=verify-full&sslrootcert=/var/run/kordex-ca/ca.crt"}],
                         "ports": [{"containerPort": 8443}],
@@ -1931,28 +2266,67 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
     apply_hub({
         "apiVersion": "v1", "kind": "Service",
         "metadata": {"name": "keycloak", "namespace": ns},
-        "spec": {"type": "NodePort", "selector": {"app": "kordex-keycloak"}, "ports": [{"port": 28443, "targetPort": 8443, "nodePort": 30443}]},
+        "spec": {"type": "NodePort", "selector": {"app": "kordex-keycloak"}, "ports": [{"port": KEYCLOAK_NODE_PORT, "targetPort": 8443, "nodePort": KEYCLOAK_NODE_PORT}]},
     })
 
-    # Wait for PostgreSQL & Keycloak (verified via short-lived port-forward on 28443)
-    run_hub(kc + ["-n", ns, "rollout", "status", "deploy/kordex-postgres", "--timeout=90s"])
-    run_hub(kc + ["-n", ns, "rollout", "status", "deploy/kordex-keycloak", "--timeout=180s"])
-    pf_kc = subprocess.Popen(kc + ["-n", ns, "port-forward", "--address", "127.0.0.1,::1", "svc/keycloak", "28443:28443"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # Wait for PostgreSQL and verify Keycloak through its persistent client-reachable NodePort.
+    # Initial database creation on a cold, single-node cluster can take several minutes;
+    # keep the wait bounded while preserving the overall ten-minute install target.
     try:
-        deadline = time.monotonic() + 120
-        while True:
+        run_hub(kc + ["-n", ns, "rollout", "status", "deploy/kordex-postgres", "--timeout=240s"], timeout=270)
+    except RuntimeError as readiness_error:
+        # Include only lifecycle states and warning reasons. Never emit container logs,
+        # environment variables, Secret data, or database connection strings.
+        snapshots: Dict[str, Dict[str, Any]] = {}
+        for name, args in (
+            ("pods", ["get", "pods", "-l", "app=kordex-postgres", "-o", "json"]),
+            ("persistentVolumeClaims", ["get", "pvc", "-o", "json"]),
+            ("events", ["get", "events", "--field-selector=type=Warning", "-o", "json"]),
+        ):
             try:
-                st, _ = _http_json("GET", f"{oidc_issuer}/.well-known/openid-configuration", pki["ca_crt"], timeout=5)
-                if st == 200:
-                    break
+                snapshots[name] = json.loads(run_hub(kc + ["-n", ns] + args, timeout=15))
             except Exception:
-                pass
-            if time.monotonic() > deadline:
-                raise RuntimeError("Timed out waiting for bundled Keycloak OIDC discovery")
-            time.sleep(2)
-    finally:
-        pf_kc.terminate()
-        pf_kc.wait(timeout=5)
+                snapshots[name] = {}
+        state = summarize_postgres_startup_state(
+            snapshots.get("pods", {}), snapshots.get("persistentVolumeClaims", {}), snapshots.get("events", {}),
+        )
+        raise RuntimeError(
+            f"Bundled PostgreSQL did not become Ready within 240 seconds. "
+            f"Check storage provisioning, node capacity, and the reported pod state: {state}"
+        ) from readiness_error
+    try:
+        run_hub(kc + ["-n", ns, "rollout", "status", "deploy/kordex-keycloak", "--timeout=180s"])
+    except RuntimeError as readiness_error:
+        # Capture only bounded Pod status and warning reasons; never emit logs,
+        # environment values, Secret data, or database connection strings.
+        snapshots: Dict[str, Dict[str, Any]] = {}
+        for name, args in (
+            ("pods", ["get", "pods", "-l", "app=kordex-keycloak", "-o", "json"]),
+            ("events", ["get", "events", "--field-selector=type=Warning", "-o", "json"]),
+        ):
+            try:
+                snapshots[name] = json.loads(run_hub(kc + ["-n", ns] + args, timeout=15))
+            except Exception:
+                snapshots[name] = {}
+        state = summarize_workload_startup_state(
+            snapshots.get("pods", {}), snapshots.get("events", {}),
+        )
+        raise RuntimeError(
+            f"Bundled Keycloak did not become Ready within 180 seconds. "
+            f"Check node capacity, image availability, and the reported pod state: {state}"
+        ) from readiness_error
+    _wait_tcp("127.0.0.1", KEYCLOAK_NODE_PORT, timeout=120)
+    deadline = time.monotonic() + 120
+    while True:
+        try:
+            st, _ = _http_json("GET", f"{oidc_issuer}/.well-known/openid-configuration", pki["ca_crt"], timeout=5)
+            if st == 200:
+                break
+        except Exception:
+            pass
+        if time.monotonic() > deadline:
+            raise RuntimeError("Timed out waiting for bundled Keycloak OIDC discovery on its exposed NodePort")
+        time.sleep(2)
 
     # 4. Install KORDEX Control Plane & Dashboard via existing Helm charts (idempotent)
     verify_target_cluster_identity(kc, expected_uid=target_cluster_uid)
@@ -1968,6 +2342,7 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
         "--set", "auditExport.enabled=true",
         "--set", f"oidc.issuer={oidc_issuer}",
         "--set", "oidc.audience=kordex-dashboard",
+        "--set", f"recovery.requiredACR={RECOVERY_REQUIRED_ACR}",
     ], timeout=360)
 
     api_svc = f"http://{rel}-api.{ns}.svc.cluster.local:8080"
@@ -1983,6 +2358,7 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
         "--set", f"dashboardURL={dashboard_url}",
         "--set", f"oidc.issuer={oidc_issuer}",
         "--set", "oidc.clientID=kordex-dashboard",
+        "--set", f"oidc.recoveryRequiredACR={RECOVERY_REQUIRED_ACR}",
         "--set", "oidc.secretName=kordex-dashboard-identity",
         "--set", "caSecretName=kordex-ca",
     ], timeout=360)
@@ -2047,16 +2423,13 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
     # Authenticate to the local Hub first, then rely on the Hub's JWT verifier to
     # validate the Keycloak signature/issuer/audience before using the exact sub.
     run_hub(kc + ["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"])
-    pf_kc_bootstrap = subprocess.Popen(kc + ["-n", ns, "port-forward", "--address", "127.0.0.1,::1", "svc/keycloak", "28443:28443"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     pf_edge_bootstrap = subprocess.Popen(kc + ["-n", ns, "port-forward", "--address", "127.0.0.1,::1", "svc/kordex-edge", "31444:9443"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        _wait_tcp("127.0.0.1", 28443)
+        _wait_tcp("127.0.0.1", KEYCLOAK_NODE_PORT)
         _wait_tcp("127.0.0.1", 31444)
         id_token, admin_sub = _get_admin_id_token_via_pkce(oidc_issuer, pki["ca_crt"])
         _, existing_orgs = _http_json("GET", f"{api_url}/v1/organizations?limit=10", pki["ca_crt"], token=id_token)
     finally:
-        pf_kc_bootstrap.terminate()
-        pf_kc_bootstrap.wait(timeout=5)
         pf_edge_bootstrap.terminate()
         pf_edge_bootstrap.wait(timeout=5)
     existing_org_items = existing_orgs.get("items", [])
@@ -2190,10 +2563,9 @@ def execute_connect(args: argparse.Namespace) -> Dict[str, Any]:
         verify_target_cluster_identity(spoke_kc, expected_uid=spoke_uid)
         _kapply(spoke_kc, obj)
 
-    pf_kc = subprocess.Popen(hub_kc + ["-n", ns, "port-forward", "--address", "127.0.0.1,::1", "svc/keycloak", "28443:28443"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     pf_edge = subprocess.Popen(hub_kc + ["-n", ns, "port-forward", "--address", "127.0.0.1,::1", "svc/kordex-edge", "31444:9443"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        _wait_tcp("127.0.0.1", 28443)
+        _wait_tcp("127.0.0.1", KEYCLOAK_NODE_PORT)
         _wait_tcp("127.0.0.1", 31444)
         id_token, authenticated_sub = _get_admin_id_token_via_pkce(meta["oidcIssuer"], ca_crt)
         if not authenticated_sub:
@@ -2267,9 +2639,7 @@ def execute_connect(args: argparse.Namespace) -> Dict[str, Any]:
                 break
             time.sleep(3)
     finally:
-        pf_kc.terminate()
         pf_edge.terminate()
-        pf_kc.wait(timeout=5)
         pf_edge.wait(timeout=5)
 
     if not connected:
@@ -2306,10 +2676,9 @@ def execute_status(args: argparse.Namespace) -> Dict[str, Any]:
     hub_kc = _kc_base(Path(meta["hubKubeconfig"]) if meta.get("hubKubeconfig") else None, meta.get("hubContext", ""))
     verify_target_cluster_identity(hub_kc, expected_uid=meta.get("hubClusterUid", ""))
     ns = meta["namespace"]
-    pf_kc = subprocess.Popen(hub_kc + ["-n", ns, "port-forward", "--address", "127.0.0.1,::1", "svc/keycloak", "28443:28443"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     pf_edge = subprocess.Popen(hub_kc + ["-n", ns, "port-forward", "--address", "127.0.0.1,::1", "svc/kordex-edge", "31444:9443"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        _wait_tcp("127.0.0.1", 28443)
+        _wait_tcp("127.0.0.1", KEYCLOAK_NODE_PORT)
         _wait_tcp("127.0.0.1", 31444)
         id_token, _ = _get_admin_id_token_via_pkce(meta["oidcIssuer"], ca_crt)
         _, hz = _http_json("GET", f"{meta['apiUrl']}/healthz", ca_crt)
@@ -2317,9 +2686,7 @@ def execute_status(args: argparse.Namespace) -> Dict[str, Any]:
         _, cl = _http_json("GET", f"{meta['apiUrl']}/v1/organizations/{meta['orgId']}/dashboard/clusters?limit=200", ca_crt, token=id_token)
         clusters = [quickstart_status_cluster(c) for c in cl.get("items", []) if isinstance(c, dict)]
     finally:
-        pf_kc.terminate()
         pf_edge.terminate()
-        pf_kc.wait(timeout=5)
         pf_edge.wait(timeout=5)
     artifact_manifest = getattr(args, "artifact_manifest", None) or (Path(meta["artifactManifest"]) if meta.get("artifactManifest") else None)
     artifact_dir = getattr(args, "artifact_dir", None) or (Path(meta["artifactDir"]) if meta.get("artifactDir") else None)

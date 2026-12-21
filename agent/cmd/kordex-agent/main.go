@@ -127,6 +127,25 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	var transferRemote *client.Client
+	if transferURL := os.Getenv("KORDEX_TRANSFER_CONTROL_PLANE_URL"); transferURL != "" {
+		if os.Getenv("KORDEX_TRANSFER_MTLS_ENABLED") != "true" {
+			return fmt.Errorf("cross-Hub transfer requires a separate destination mTLS identity")
+		}
+		transferMTLS, loadErr := client.LoadMTLSConfig(
+			os.Getenv("KORDEX_TRANSFER_MTLS_CLIENT_CERT_FILE"),
+			os.Getenv("KORDEX_TRANSFER_MTLS_CLIENT_KEY_FILE"),
+			os.Getenv("KORDEX_TRANSFER_MTLS_SERVER_CA_FILE"),
+			os.Getenv("KORDEX_TRANSFER_MTLS_SERVER_NAME"),
+		)
+		if loadErr != nil {
+			return fmt.Errorf("destination Hub transport is not ready: %w", loadErr)
+		}
+		transferRemote, err = client.NewWithMTLS(transferURL, remote.ClusterID, transferMTLS)
+		if err != nil {
+			return fmt.Errorf("configure destination Hub transport: %w", err)
+		}
+	}
 	gatewayRequired := os.Getenv("KORDEX_GATEWAY_AUTH_REQUIRED")
 	if gatewayRequired != "" && gatewayRequired != "true" && gatewayRequired != "false" {
 		return fmt.Errorf("KORDEX_GATEWAY_AUTH_REQUIRED must be true or false")
@@ -174,7 +193,7 @@ func run(logger *slog.Logger) error {
 		OperatorLease:              kube.CoordinationV1().Leases(namespace),
 		MaintenanceDeliveryEnabled: &maintenanceDeliveryEnabled,
 	}
-	operationBridge := &operations.Bridge{Remote: remote, Dynamic: dynamicClient, Kubernetes: kube, Namespace: namespace, ManagedClusterID: envOrDefault("KORDEX_MANAGED_CLUSTER_ID", remote.ClusterID)}
+	operationBridge := &operations.Bridge{Remote: remote, TransferRemote: transferRemote, Dynamic: dynamicClient, Kubernetes: kube, Namespace: namespace, ManagedClusterID: envOrDefault("KORDEX_MANAGED_CLUSTER_ID", remote.ClusterID)}
 	renewalWindow, err := runner.ParseRenewalWindow(os.Getenv("KORDEX_AGENT_IDENTITY_RENEWAL_WINDOW"))
 	if err != nil {
 		return err

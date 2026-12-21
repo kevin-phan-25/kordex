@@ -26,6 +26,163 @@ import scripts.kordex_recover_cluster as qsrec
 
 
 class TestKordexQuickstart(unittest.TestCase):
+    def test_runtime_image_container_state_contract(self) -> None:
+        cases = (
+            ("running application container", {
+                "phase": "Running", "containerType": "container", "containerState": "running",
+            }, True),
+            ("successful init container", {
+                "phase": "Running", "containerType": "initContainer", "containerState": "terminated",
+                "containerExitCode": 0,
+            }, True),
+            ("successful completed bootstrap Job", {
+                "podOwnerKind": "Job", "phase": "Succeeded", "containerType": "container",
+                "containerState": "terminated", "containerExitCode": 0,
+            }, True),
+            ("failed Job", {
+                "podOwnerKind": "Job", "phase": "Failed", "containerType": "container",
+                "containerState": "terminated", "containerExitCode": 1,
+            }, False),
+            ("unexpectedly terminated application container", {
+                "phase": "Running", "containerType": "container", "containerState": "terminated",
+                "containerExitCode": 0,
+            }, False),
+        )
+        for name, item, expected in cases:
+            with self.subTest(name=name):
+                self.assertEqual(qs._is_collectable_runtime_image_container(item), expected)
+
+    def test_runtime_image_classification_uses_podspec_digest_not_normalized_status_tag(self) -> None:
+        pinned_image = "docker.io/nginxinc/nginx-unprivileged@sha256:" + "a" * 64
+        pod = {
+            "spec": {"containers": [{"name": "nginx", "image": pinned_image}]},
+            "status": {"containerStatuses": [{
+                "name": "nginx", "image": "docker.io/nginxinc/nginx-unprivileged:1.29.8-alpine",
+            }]},
+        }
+        self.assertEqual(qs._declared_pod_container_image(pod, "containerStatuses", "nginx"), pinned_image)
+        with self.assertRaisesRegex(RuntimeError, "does not identify exactly one"):
+            qs._declared_pod_container_image(pod, "containerStatuses", "missing")
+        with self.assertRaisesRegex(RuntimeError, "Unsupported Kubernetes container status"):
+            qs._declared_pod_container_image(pod, "unknownStatuses", "nginx")
+
+    def test_cri_image_resolution_uses_node_local_immutable_digests(self) -> None:
+        imported_manifest = "sha256:" + "a" * 64
+        imported_config = "sha256:" + "b" * 64
+        imported_ref = f"docker.io/library/import-2026-12-20@{imported_manifest}"
+        imported_inventory = {"images": [{
+            "id": imported_config,
+            "repoTags": ["registry.local/kordex-control-plane:ci"],
+            "repoDigests": [imported_ref],
+        }]}
+        self.assertEqual(
+            qs._resolve_cri_image_id(
+                imported_inventory, runtime_image_ref=imported_ref, pod_image_id=imported_ref,
+            ),
+            imported_config,
+        )
+        self.assertTrue(qs._cri_image_metadata_matches_refs(
+            {"imageConfigDigest": imported_config, "repoDigests": [imported_ref]},
+            runtime_image_ref=imported_ref, pod_image_id=imported_ref,
+        ))
+        self.assertFalse(qs._cri_image_metadata_matches_refs(
+            {"imageConfigDigest": imported_config, "repoDigests": [f"docker.io/library/import@{'sha256:' + 'e' * 64}"]},
+            runtime_image_ref=imported_ref, pod_image_id=imported_ref,
+        ))
+
+        registry_manifest = "sha256:" + "c" * 64
+        registry_config = "sha256:" + "d" * 64
+        registry_ref = f"quay.io/example/agent@{registry_manifest}"
+        registry_inventory = {"images": [{
+            "id": registry_config, "repoTags": ["quay.io/example/agent:stable"],
+            "repoDigests": [registry_ref],
+        }]}
+        self.assertEqual(
+            qs._resolve_cri_image_id(
+                registry_inventory, runtime_image_ref=registry_ref, pod_image_id=registry_ref,
+            ),
+            registry_config,
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "missing immutable image identity"):
+            qs._resolve_cri_image_id(
+                {"images": []}, runtime_image_ref=imported_ref, pod_image_id=imported_ref,
+            )
+        with self.assertRaisesRegex(RuntimeError, "shared immutable image digest"):
+            qs._resolve_cri_image_id(
+                imported_inventory, runtime_image_ref=imported_ref,
+                pod_image_id=f"registry.local/kordex-control-plane@{'sha256:' + 'e' * 64}",
+            )
+        with self.assertRaisesRegex(RuntimeError, "shared immutable image digest"):
+            qs._resolve_cri_image_id(
+                {"images": [{"id": imported_config, "repoTags": ["registry.local/kordex-control-plane:ci"]}]},
+                runtime_image_ref="registry.local/kordex-control-plane:ci",
+                pod_image_id="registry.local/kordex-control-plane:ci",
+            )
+
+    def test_postgres_startup_diagnostic_is_actionable_and_excludes_secret_fields(self) -> None:
+        rendered = qs.summarize_postgres_startup_state(
+            {
+                "items": [{
+                    "metadata": {"name": "kordex-postgres-abc"},
+                    "spec": {"containers": [{"env": [{"name": "POSTGRES_PASSWORD", "value": "never-print"}]}]},
+                    "status": {
+                        "phase": "Pending",
+                        "initContainerStatuses": [{"name": "copy-tls", "ready": False,
+                                                    "state": {"waiting": {
+                                                        "reason": "CreateContainerError",
+                                                        "message": "runtime denied Bearer abcdef password=hunter2 https://ci-user:ci-pass@registry.example " + "z" * 64,
+                                                    }} }],
+                        "containerStatuses": [{"name": "postgres", "ready": False,
+                                               "state": {"waiting": {"reason": "PodInitializing"}}}],
+                    },
+                }],
+            },
+            {"items": [{"metadata": {"name": "kordex-postgres-data"}, "status": {"phase": "Pending"}}]},
+            {"items": [{"type": "Warning", "reason": "FailedScheduling",
+                         "involvedObject": {"name": "kordex-postgres-abc"},
+                         "message": "must not be emitted"}]},
+        )
+        state = json.loads(rendered)
+        self.assertEqual(state["pods"][0]["phase"], "Pending")
+        self.assertEqual(state["pods"][0]["containers"][0]["waitingReason"], "CreateContainerError")
+        message = state["pods"][0]["containers"][0]["waitingMessage"]
+        self.assertIn("runtime denied", message)
+        for secret in ("abcdef", "hunter2", "ci-user", "ci-pass", "z" * 64):
+            self.assertNotIn(secret, message)
+        self.assertEqual(state["persistentVolumeClaims"][0]["phase"], "Pending")
+        self.assertEqual(state["warningEventReasons"], {"FailedScheduling": 1})
+        self.assertNotIn("never-print", rendered)
+        self.assertNotIn("must not be emitted", rendered)
+
+    def test_workload_startup_diagnostic_reports_pod_conditions_without_secrets_or_logs(self) -> None:
+        rendered = qs.summarize_workload_startup_state(
+            {
+                "items": [{
+                    "metadata": {"name": "kordex-keycloak-abc"},
+                    "spec": {"containers": [{"env": [{"name": "KC_DB_PASSWORD", "value": "never-print"}]}]},
+                    "status": {
+                        "phase": "Running",
+                        "containerStatuses": [{"name": "keycloak", "ready": False,
+                                               "state": {"running": {"startedAt": "2026-12-20T12:00:00Z"}},
+                                               "lastState": {"terminated": {"reason": "Error", "exitCode": 1}}}],
+                        "conditions": [{"type": "Ready", "status": "False", "reason": "ContainersNotReady",
+                                        "message": "password=hunter2"}],
+                    },
+                }],
+            },
+            {"items": [{"type": "Warning", "reason": "BackOff",
+                         "involvedObject": {"name": "kordex-keycloak-abc"},
+                         "message": "must not be emitted"}]},
+        )
+        state = json.loads(rendered)
+        self.assertEqual(state["pods"][0]["phase"], "Running")
+        self.assertEqual(state["pods"][0]["conditions"][0]["reason"], "ContainersNotReady")
+        self.assertNotIn("hunter2", rendered)
+        self.assertNotIn("never-print", rendered)
+        self.assertNotIn("must not be emitted", rendered)
+        self.assertEqual(state["warningEventReasons"], {"BackOff": 1})
+
     def test_customer_commands_accept_common_context_flag(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             common = Path(td)
@@ -83,9 +240,119 @@ class TestKordexQuickstart(unittest.TestCase):
 
     def test_quickstart_supporting_images_are_immutable_multiarch_references(self) -> None:
         self.assertEqual(set(qs.QUICKSTART_IMAGES), {"postgres", "keycloak", "edge"})
+        lock = json.loads((Path(qs.ROOT) / "scripts/quickstart-images.lock.json").read_text())
         for name, reference in qs.QUICKSTART_IMAGES.items():
             with self.subTest(name=name):
                 self.assertRegex(reference, r"^[a-z0-9./:-]+@sha256:[0-9a-f]{64}$")
+                entry = lock["images"][name]
+                chain = qs._verify_quickstart_image_lock_entry(entry)
+                self.assertEqual(chain["indexDigest"], reference.rsplit("@", 1)[1])
+                self.assertEqual(set(chain["platforms"]), {"linux/amd64", "linux/arm64"})
+                for platform, resolved in chain["platforms"].items():
+                    with self.subTest(name=name, platform=platform):
+                        self.assertRegex(resolved["manifestDigest"], r"^sha256:[0-9a-f]{64}$")
+                        self.assertRegex(resolved["configDigest"], r"^sha256:[0-9a-f]{64}$")
+
+    def test_supporting_image_runtime_identity_binds_imported_alias_to_locked_oci_chain(self) -> None:
+        lock = json.loads((Path(qs.ROOT) / "scripts/quickstart-images.lock.json").read_text())
+        for name, entry in lock["images"].items():
+            with self.subTest(image=name):
+                expected = qs._verify_quickstart_image_lock_entry(entry)["platforms"]["linux/amd64"]
+                imported_digest = "sha256:" + ("a" if name == "postgres" else "b" if name == "keycloak" else "c") * 64
+                imported_ref = f"docker.io/library/import-2026-12-20@{imported_digest}"
+                config = expected["configDigest"]
+                repo_digests = [imported_ref, entry["reference"]]
+                result = qs.verify_quickstart_supporting_image_runtime(
+                    entry, declared_image=entry["reference"], node_architecture="amd64",
+                    runtime_image_ref=imported_ref, kubernetes_image_id=imported_ref,
+                    image_config_digest=config, repo_digests=repo_digests,
+                )
+                self.assertEqual(result["indexDigest"], entry["reference"].rsplit("@", 1)[1])
+                self.assertEqual(result["manifestDigest"], expected["manifestDigest"])
+                self.assertEqual(result["configDigest"], config)
+
+                with self.subTest(image=name, rejection="wrong config"):
+                    with self.assertRaisesRegex(RuntimeError, "config digest"):
+                        qs.verify_quickstart_supporting_image_runtime(
+                            entry, declared_image=entry["reference"], node_architecture="amd64",
+                            runtime_image_ref=imported_ref, kubernetes_image_id=imported_ref,
+                            image_config_digest="sha256:" + "f" * 64, repo_digests=repo_digests,
+                        )
+                with self.subTest(image=name, rejection="wrong platform config"):
+                    with self.assertRaisesRegex(RuntimeError, "config digest"):
+                        qs.verify_quickstart_supporting_image_runtime(
+                            entry, declared_image=entry["reference"], node_architecture="arm64",
+                            runtime_image_ref=imported_ref, kubernetes_image_id=imported_ref,
+                            image_config_digest=config, repo_digests=repo_digests,
+                        )
+                with self.subTest(image=name, rejection="mutable PodSpec image"):
+                    with self.assertRaisesRegex(RuntimeError, "exactly match"):
+                        qs.verify_quickstart_supporting_image_runtime(
+                            entry, declared_image=entry["reference"].split("@", 1)[0] + ":latest",
+                            node_architecture="amd64", runtime_image_ref=imported_ref,
+                            kubernetes_image_id=imported_ref, image_config_digest=config,
+                            repo_digests=repo_digests,
+                        )
+                with self.subTest(image=name, rejection="different Kubernetes runtime digest"):
+                    with self.assertRaisesRegex(RuntimeError, "same immutable runtime image"):
+                        qs.verify_quickstart_supporting_image_runtime(
+                            entry, declared_image=entry["reference"], node_architecture="amd64",
+                            runtime_image_ref=imported_ref,
+                            kubernetes_image_id="docker.io/library/import@sha256:" + "d" * 64,
+                            image_config_digest=config, repo_digests=repo_digests,
+                        )
+                with self.subTest(image=name, rejection="missing locked digest ancestry"):
+                    with self.assertRaisesRegex(RuntimeError, "no immutable digest linked"):
+                        qs.verify_quickstart_supporting_image_runtime(
+                            entry, declared_image=entry["reference"], node_architecture="amd64",
+                            runtime_image_ref=imported_ref, kubernetes_image_id=imported_ref,
+                            image_config_digest=config, repo_digests=[imported_ref],
+                        )
+
+    def test_supporting_image_lock_rejects_tampered_index_and_platform_manifest(self) -> None:
+        lock = json.loads((Path(qs.ROOT) / "scripts/quickstart-images.lock.json").read_text())
+        source = lock["images"]["edge"]
+        tampered_index = json.loads(json.dumps(source))
+        index_document = json.loads(base64.b64decode(tampered_index["indexManifestBase64"]))
+        index_document["mediaType"] = "application/vnd.oci.image.index.v1+json;tampered"
+        tampered_index["indexManifestBase64"] = base64.b64encode(
+            json.dumps(index_document, separators=(",", ":")).encode()
+        ).decode()
+        with self.assertRaisesRegex(ValueError, "index bytes do not match"):
+            qs._verify_quickstart_image_lock_entry(tampered_index)
+        tampered_manifest = json.loads(json.dumps(source))
+        platform_entry = tampered_manifest["platforms"]["linux/amd64"]
+        manifest_document = json.loads(base64.b64decode(platform_entry["manifestBase64"]))
+        manifest_document["mediaType"] = "application/vnd.oci.image.manifest.v1+json;tampered"
+        platform_entry["manifestBase64"] = base64.b64encode(
+            json.dumps(manifest_document, separators=(",", ":")).encode()
+        ).decode()
+        with self.assertRaisesRegex(ValueError, "manifest bytes do not match"):
+            qs._verify_quickstart_image_lock_entry(tampered_manifest)
+
+    def test_crictl_inspecti_runtime_platform_is_extracted(self) -> None:
+        parsed = qs.parse_crictl_inspecti_output(json.dumps({
+            "status": {"id": "a" * 64},
+            "info": {"imageSpec": {"os": "linux", "architecture": "arm64"}},
+        }))
+        self.assertEqual(parsed["imageConfigDigest"], "sha256:" + "a" * 64)
+        self.assertEqual((parsed["imageOS"], parsed["imageArchitecture"]), ("linux", "arm64"))
+
+    def test_quickstart_oidc_client_allows_only_its_dashboard_logout_return(self) -> None:
+        dashboard_url = "https://127.0.0.1:31443"
+        realm = qs.build_quickstart_keycloak_realm(dashboard_url, "synthetic-test-password")
+        client = realm["clients"][0]
+        self.assertFalse(client["directAccessGrantsEnabled"])
+        self.assertEqual(client["attributes"]["pkce.code.challenge.method"], "S256")
+        self.assertEqual(client["attributes"]["post.logout.redirect.uris"], f"{dashboard_url}/login*")
+        self.assertEqual(client["redirectUris"][-1], qs.OIDC_CALLBACK_URI)
+        self.assertEqual(json.loads(realm["attributes"]["acr.loa.map"]), {qs.RECOVERY_REQUIRED_ACR: 2})
+        self.assertEqual(realm["browserFlow"], "kordex-recovery-browser")
+        loa_two = next(item for item in realm["authenticatorConfig"] if item["alias"] == "kordex-loa2-config")
+        self.assertEqual(loa_two["config"], {"loa-condition-level": "2", "loa-max-age": "300"})
+        otp_flow = next(item for item in realm["authenticationFlows"] if item["alias"] == "kordex-loa2-mfa")
+        self.assertTrue(any(item.get("authenticator") == "auth-otp-form" and item.get("requirement") == "REQUIRED"
+                            for item in otp_flow["authenticationExecutions"]))
 
     def test_postgres_quickstart_bootstrap_creates_separate_idp_database(self) -> None:
         sql = qs.build_quickstart_postgres_init_sql("a" * 48, "b" * 48, "c" * 48)
@@ -187,6 +454,14 @@ class TestKordexQuickstart(unittest.TestCase):
             helm_step = [s for s in plan.steps if s["id"] == "qs-04-helm-hub-install"][0]
             self.assertIn("credentialsSecretName=kordex-hub-credentials", helm_step["command"])
             self.assertIn("maintenance.enabled=false", helm_step["command"])
+            self.assertIn(f"oidc.issuer={qs.QUICKSTART_OIDC_ISSUER}", helm_step["command"])
+            self.assertIn(f"recovery.requiredACR={qs.RECOVERY_REQUIRED_ACR}", helm_step["command"])
+            install_source = Path(qs.__file__).read_text(encoding="utf-8")
+            self.assertIn('"--set", f"recovery.requiredACR={RECOVERY_REQUIRED_ACR}"', install_source)
+            self.assertIn('"--set", f"oidc.recoveryRequiredACR={RECOVERY_REQUIRED_ACR}"', install_source)
+            self.assertEqual(qs.KEYCLOAK_NODE_PORT, 30443)
+            kind_hub = (qs.ROOT / "tests/kind/quickstart-hub.yaml").read_text(encoding="utf-8")
+            self.assertRegex(kind_hub, r"containerPort: 30443\n\s+hostPort: 30443")
             with self.assertRaisesRegex(ValueError, "Unsupported profile"):
                 qs.build_quickstart_up_plan(
                     kube_context="kind-eval", namespace="kordex-management", release_name="kordex",
@@ -520,7 +795,7 @@ class TestKordexQuickstart(unittest.TestCase):
             bundle = cand_dir / "release-inventory.json.cosign.bundle.json"
             bundle.write_text('{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json"}', encoding="utf-8")
 
-            image_ref = "docker.io/library/kordex@sha256:" + "9" * 64
+            image_ref = "docker.io/library/import-2026-12-20@" + manifest_digest
             container_id = "c" * 64
             pod = {
                 "pod": "kordex-api-1", "podUID": "pod-123", "podNamespace": "kordex-system", "clusterUID": "cluster-456",
@@ -534,6 +809,7 @@ class TestKordexQuickstart(unittest.TestCase):
                 "podUID": "pod-123", "containerID": container_id, "containerName": "api", "runtimeImageRef": image_ref,
                 "runtimeProvider": "podman", "runtimeExecutable": "/usr/bin/podman",
                 "imageConfigDigest": config_digest, "layerDiffIDs": [layer_diff], "sourceRevision": revision,
+                "repoDigests": [image_ref],
             }
             staged_seen: list[Path] = []
             skopeo_calls: list[list[str]] = []
@@ -605,11 +881,17 @@ class TestKordexQuickstart(unittest.TestCase):
             self.assertEqual(verified["matches"][0]["podUID"], "pod-123")
             self.assertEqual(verified["matches"][0]["nodeUID"], "node-789")
             self.assertEqual(verified["matches"][0]["containerID"], container_id)
+            self.assertEqual(verified["matches"][0]["verifiedManifestDigest"], manifest_digest)
             self.assertEqual(verified["matches"][0]["containerName"], "api")
             self.assertEqual(verified["matches"][0]["runtimeProvider"], "podman")
             self.assertEqual(verified["nonInventoryImages"], [])
             self.assertTrue(staged_seen)
             self.assertFalse(staged_seen[-1].exists(), "staged archive must be removed after verification")
+            mismatched_manifest_runtime = dict(runtime_record, runtimeImageRef="docker.io/library/import@sha256:" + "e" * 64,
+                                              repoDigests=["docker.io/library/import@sha256:" + "e" * 64])
+            mismatched_manifest = bind(runtime={rt_key: mismatched_manifest_runtime})
+            self.assertFalse(mismatched_manifest["matched"])
+            self.assertIn("OCI manifest digest is absent", mismatched_manifest["digestMismatches"][0]["reason"])
             self.assertLess(skopeo_calls.index(next(call for call in skopeo_calls if call[1:3] == ["inspect", "--raw"])),
                             skopeo_calls.index(next(call for call in skopeo_calls if call[1] == "copy")),
                             "source archive manifest is inspected before Skopeo platform resolution")
@@ -762,6 +1044,7 @@ class TestKordexQuickstart(unittest.TestCase):
             "info": {"imageSpec": {"rootfs": {"diff_ids": ["sha256:" + "1" * 64]},
                 "config": {"Labels": {"org.opencontainers.image.revision": "058cbe720bb2bdd1d5cc0526556c4967ae387f69"}}}},
         })
+        crictl_images = json.dumps({"images": [{"id": config_id, "repoDigests": [image_ref]}]})
         crictl_container = json.dumps({"status": {
             "id": container_id, "imageRef": image_ref, "metadata": {"name": "api"},
             "labels": {
@@ -792,10 +1075,12 @@ class TestKordexQuickstart(unittest.TestCase):
 
         def fake_runner(cmd: list[str]) -> str:
             seen.append(cmd)
+            if cmd[-2:] == ["images", "--output=json"]:
+                return crictl_images
             if len(cmd) >= 2 and cmd[-2] == "inspect" and "inspecti" not in cmd:
                 return crictl_container
             if "inspecti" in cmd:
-                self.assertEqual(cmd[-1], image_ref)
+                self.assertEqual(cmd[-1], config_id)
                 return crictl_image
             raise AssertionError(cmd)
 
@@ -833,6 +1118,7 @@ class TestKordexQuickstart(unittest.TestCase):
             )
             record = identities[("eval-worker", "pod-uid", container_id, image_ref)]
             self.assertEqual(record["imageConfigDigest"], config_id)
+            self.assertEqual(record["criImageID"], config_id)
             self.assertEqual(record["nodeUID"], "node-uid")
             self.assertEqual(record["podUID"], "pod-uid")
             self.assertEqual(record["containerID"], container_id)

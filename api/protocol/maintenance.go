@@ -34,6 +34,7 @@ const AckAnnotation = OperationGroup + "/ack-sequence"
 const RegistrationFencingGenerationAnnotation = OperationGroup + "/fencing-generation"
 const RegistrationClusterUIDAnnotation = OperationGroup + "/cluster-uid"
 const RegistrationRecoveryIDAnnotation = OperationGroup + "/registration-recovery-id"
+const RegistrationTransferIDAnnotation = OperationGroup + "/registration-transfer-id"
 
 type PolicyReference struct {
 	Name       string `json:"name"`

@@ -84,6 +84,36 @@ disposable PostgreSQL integration test passed. The API is deployed from
 candidate has not yet been retired because no authenticated operator action
 has occurred. No recovery approval or Lease transfer is implied.
 
+Recovery MFA assurance wiring — 2026-12-20 (source corrected, live Keycloak
+configuration verified; owner recovery authorization and end-to-end step-up
+still pending; partial UPG-04/UPG-14/UPG-18): API trace
+`ce89db05-eb1a-4487-a8bb-fb82043f4fc3` was classified by the API as
+`recovery_acr_mismatch`, not a missing token or lost Dashboard proxy header.
+The signed OIDC token had passed the API verifier before the assurance-value
+comparison; the prior Dashboard copy incorrectly conflated missing and
+mismatched `acr` values. The local Keycloak startup guard also queried flow
+executions with Keycloak's internal flow UUID, while its Admin REST endpoint
+requires the active flow alias; the resulting 404 prevented the guard from
+reaching ACR/OTP verification on persistent realms. It now queries the alias,
+verifies required LoA 2 OTP with a maximum 300-second age, and idempotently
+ensures the recovery ACR mapping. Quickstart now configures the same required
+ACR in the API and Dashboard charts. The Dashboard explains a signed ACR
+mismatch as an identity-provider mapping/flow failure rather than asking the
+owner to repeat sign-in.
+
+Evidence: on the current local Keycloak, the corrected guard passed over
+CA-verified HTTPS; discovery advertised `urn:kordex:recovery:mfa`; API and
+Dashboard deployment settings agreed on issuer, token mode, and recovery ACR.
+`python3 -m unittest scripts.test_local_oidc scripts.test_local_oidc_up
+scripts.test_authentication_contract scripts.test_kordex_quickstart` passed
+58 tests; `python3 scripts/check_authentication_contract.py`, Dashboard tests
+(162/162), Dashboard TypeScript checking, and focused Go identity/HTTP API tests
+passed. The exact-source Quickstart journey now includes a real disposable
+Keycloak OTP enrollment/step-up and Management API rejection/acceptance check,
+but that hosted runtime journey has not yet passed. The owner's current signed
+step-up, candidate retirement, recovery, and seven-node inventory remain
+unverified; this change does not authorize or execute those operations.
+
 Retained fleet check — 2026-12-19 18:38 UTC (runtime observation; recovery
 blocked on owner strong sign-in): both retained local cluster identities are
 expired; neither cluster has an active pending or authorized recovery. Each

@@ -341,15 +341,19 @@ func TestConnectionLeaseReconnectRequiresSameClusterIdentity(t *testing.T) {
 	var syncCallsMu sync.Mutex
 	syncCalls := 0
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		syncCallsMu.Lock()
-		syncCalls++
-		syncCallsMu.Unlock()
-		_ = json.NewEncoder(w).Encode(protocol.OperationSyncResult{
-			ServerTime:   now,
-			Commands:     []protocol.MaintenanceCommand{},
-			Controls:     []protocol.OperationControl{},
-			Acknowledged: map[string]int64{},
-		})
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/agent/operations/sync" {
+			syncCallsMu.Lock()
+			syncCalls++
+			syncCallsMu.Unlock()
+			_ = json.NewEncoder(w).Encode(protocol.OperationSyncResult{
+				ServerTime:   now,
+				Commands:     []protocol.MaintenanceCommand{},
+				Controls:     []protocol.OperationControl{},
+				Acknowledged: map[string]int64{},
+			})
+			return
+		}
+		http.NotFound(w, r)
 	}))
 	defer server.Close()
 	client, err := remote.New(server.URL, cluster, false, nil)

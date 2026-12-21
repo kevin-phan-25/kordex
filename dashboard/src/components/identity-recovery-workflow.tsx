@@ -114,7 +114,8 @@ export function IdentityRecoveryWorkflow({cluster,organizationID,role,subject,in
   function explainStepUp(code:string){
     if(['recent_strong_authentication_required','recovery_acr_missing','recovery_acr_mismatch','recovery_auth_time_missing','recovery_auth_time_in_future','recovery_auth_time_stale'].includes(code)){
       setStepUpRequired(true)
-      if(code==='recovery_acr_missing'||code==='recovery_acr_mismatch')return 'The Management API did not receive the configured recovery assurance claim in this signed session. Complete the recovery sign-in below, then retry.'
+      if(code==='recovery_acr_missing')return 'The signed ID token has no recovery assurance claim. Complete the recovery sign-in below; if this repeats, the identity provider is not issuing the configured recovery ACR.'
+      if(code==='recovery_acr_mismatch')return 'The signed ID token contains an assurance value that does not match the recovery policy. The API rejected it. Check the identity provider’s ACR-to-assurance mapping and OTP step-up flow before retrying.'
       if(code==='recovery_auth_time_missing')return 'The signed identity token did not include auth_time. Complete the recovery sign-in below, then retry.'
       if(code==='recovery_auth_time_stale'||code==='recovery_auth_time_in_future')return 'The signed recovery authentication time is outside the accepted window. Complete a fresh recovery sign-in, then retry.'
       return 'This recovery action requires a recent strong sign-in. Complete the recovery sign-in below, then retry.'

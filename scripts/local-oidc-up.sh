@@ -57,6 +57,11 @@ for _ in $(seq 1 60); do
 done
 [[ "$ready" == true ]] || { echo "Keycloak discovery did not become ready; inspect the keycloak service logs." >&2; exit 1; }
 
+# Persistent Keycloak realms are not re-imported on container restart. Verify
+# that the active Browser flow requires OTP for LoA 2 and idempotently repair
+# only the realm's ACR-to-LoA map before exposing the OIDC API again.
+"${PYTHON:-python3}" "$repo_root/scripts/local-oidc-ensure-recovery-acr.py"
+
 control_plane_image="$(podman inspect --format '{{.Image}}' kordex-local_control-plane_1 2>/dev/null)"
 [[ -n "$control_plane_image" ]] || { echo "The existing bootstrap control-plane image is unavailable." >&2; exit 1; }
 podman tag "$control_plane_image" localhost/kordex-local-control-plane:local-oidc

@@ -165,6 +165,12 @@ export default async function ClusterDetailPage({params}: {params: Promise<{id: 
               Infrastructure
             </Link>
             {cluster && (
+              <Link className="button" href={`/hub-transfer?clusterId=${encodeURIComponent(id)}`}>
+                <Shield size={14} />
+                Transfer Hub authority
+              </Link>
+            )}
+            {cluster && (
               <Link className="button primary" href={`/campaigns/new?clusterId=${encodeURIComponent(id)}`}>
                 <Wrench size={14} />
                 Schedule maintenance

@@ -67,6 +67,19 @@ class AuthenticationContractTests(unittest.TestCase):
         self.mutate_json("deployments/local/keycloak/kordex-realm.json", mutate)
         self.assertTrue(any("redirect URIs" in error for error in check(self.root)))
 
+    def test_rejects_recovery_acr_without_matching_otp_loa(self) -> None:
+        def mutate(data):
+            data["attributes"]["acr.loa.map"] = '{"urn:kordex:recovery:mfa":1}'
+        self.mutate_json("deployments/local/keycloak/kordex-realm.json", mutate)
+        self.assertTrue(any("recovery ACR must map" in error for error in check(self.root)))
+
+    def test_rejects_recovery_flow_without_required_otp(self) -> None:
+        def mutate(data):
+            flow = next(item for item in data["authenticationFlows"] if item["alias"] == "kordex-loa2-mfa")
+            flow["authenticationExecutions"] = [item for item in flow["authenticationExecutions"] if item["authenticator"] != "auth-otp-form"]
+        self.mutate_json("deployments/local/keycloak/kordex-realm.json", mutate)
+        self.assertTrue(any("must require recent LoA 2 OTP" in error for error in check(self.root)))
+
     def test_rejects_unregistered_logout_redirect(self) -> None:
         def mutate(data):
             data["clients"][0]["attributes"]["post.logout.redirect.uris"] = "https://wrong.example.test/*"

@@ -57,18 +57,22 @@ The relay accepts only these method/path pairs:
 | `GET` | `/v1/agent/registration-recovery/authorization` | Candidate-key signature; returns only an approved recovery authorization for that exact candidate |
 | `POST` | `/v1/agent/registration-recovery/evidence` | Fresh candidate-key signature and signed local evidence; owner approval remains required |
 | `POST` | `/v1/agent/registration-recovery/complete` | Candidate-key signature and local Operator transfer receipt |
+| `GET` | `/v1/agent/hub-registration-transfer/release` | Candidate-key signature; retrieves only a source release bound to that candidate |
+| `POST` | `/v1/agent/hub-registration-transfer/consent` | Candidate-key signature and local Operator consent; the source API validates the exact transfer binding |
+| `GET` | `/v1/agent/hub-registration-transfer/authorization` | Candidate-key signature; retrieves only an imported and authorized destination transfer |
+| `POST` | `/v1/agent/hub-registration-transfer/complete` | Candidate-key signature and the local Operator's signed Lease-transfer receipt |
 
 A replacement client certificate may be mapped temporarily with
 `recoveryOnly: true` and the **old** registration ID. Such a mapping is
-restricted by the relay to the three registration-recovery routes, and the
-relay binds submitted evidence back to that old registration. It cannot call
-identity, enrollment, inventory, maintenance synchronization, or log routes.
-The candidate registration ID is carried in its signed request and must match
-the signed evidence. After the control plane and local Operator complete
-recovery, update the mapping to the new registration ID with `recoveryOnly:
-false` (or omit the field), then remove the temporary recovery-only entry.
-Issue the transport certificate through the customer PKI; never re-enable a
-known-compromised certificate just to reach the recovery API.
+restricted by the relay to the three registration-recovery and four
+Hub-transfer routes. It checks candidate and transfer binding fields on
+mutating requests; the Hub independently validates signatures, candidate
+ownership, permanent cluster identity, and transfer state. A recovery-only
+mapping cannot call identity, enrollment, inventory, maintenance
+synchronization, or log routes. The candidate registration ID is carried in
+its signed request. Once transfer completes, use a destination certificate and
+mapping bound to that candidate; never re-enable a known-compromised source
+certificate just to finish transfer.
 
 Queries, escaped or noncanonical targets, path traversal, unsupported methods,
 unknown paths, invalid JSON enrollment identities, and oversized requests are
@@ -91,8 +95,8 @@ not logged.
 
 ## Workstation relay health and connectivity acceptance
 
-In workstation mode the agent-facing listener exposes only the five protocol
-routes above. The relay process also binds a separate, loopback-only probe
+In workstation mode the agent-facing listener exposes only the allow-listed
+agent protocol routes above. The relay process also binds a separate, loopback-only probe
 listener, defaulting to `127.0.0.1:18444`; `KORDEX_RELAY_HEALTH_ADDRESS` may
 change the port or loopback IP, but startup rejects non-loopback addresses.
 `GET /livez` returns an empty `204`. `GET /readyz` returns an empty `204` only

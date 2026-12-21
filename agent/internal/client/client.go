@@ -279,6 +279,20 @@ func (c *Client) ConfigureCloudflareAccess(clientID, clientSecret string, requir
 	c.cloudflareAccessSecret = clientSecret
 	return nil
 }
+
+// AdoptTransport switches a stable client handle to another preconfigured,
+// verified Hub transport. The Runner and recovery bridges share this handle,
+// so a completed transfer survives the current process without restarting it.
+func (c *Client) AdoptTransport(destination *Client) error {
+	if c == nil || destination == nil || destination.HTTP == nil || destination.BaseURL == "" || destination.ClusterID != c.ClusterID {
+		return fmt.Errorf("invalid destination Hub transport")
+	}
+	c.BaseURL = destination.BaseURL
+	c.HTTP = destination.HTTP
+	c.cloudflareAccessClientID = destination.cloudflareAccessClientID
+	c.cloudflareAccessSecret = destination.cloudflareAccessSecret
+	return nil
+}
 func (c *Client) Call(ctx context.Context, method, path string, input, output any, key ed25519.PrivateKey) error {
 	boundedMethod := boundedHTTPMethod(method)
 	route := boundedAgentRoute(method, path)
@@ -392,6 +406,12 @@ func boundedAgentRoute(method, path string) string {
 		return "/v1/agent/registration-recovery/authorization"
 	case method == http.MethodPost && path == "/v1/agent/registration-recovery/complete":
 		return "/v1/agent/registration-recovery/complete"
+	case method == http.MethodGet && (path == "/v1/agent/hub-registration-transfer/release" || path == "/v1/agent/hub-registration-transfer/authorization"):
+		return path
+	case method == http.MethodPost && (path == "/v1/agent/hub-registration-transfer/consent" || path == "/v1/agent/hub-registration-transfer/complete"):
+		return path
+	case method == http.MethodGet && path == "/v1/hub/registration-transfer-key":
+		return path
 	default:
 		return "unmatched"
 	}
