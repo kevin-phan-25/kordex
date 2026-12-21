@@ -1,5 +1,36 @@
 # Production upgrade requirements and delivery plan
 
+# Recovery ACR callback binding and rejection diagnostics — 2026-12-21
+# (source-tested; live deployment and owner recovery pending; partial
+# UPG-04/UPG-14/UPG-18): the previous live trace
+# `586b9416-1774-425d-888c-9a1c7d9f5ac2` retained only
+# `recovery_acr_mismatch`, so its actual received ACR and `auth_time` cannot be
+# reconstructed. A live isolated browser run against Keycloak 26.8.2 using the
+# existing `kordex-dashboard` client emitted the configured
+# `urn:kordex:recovery:mfa`, audience `kordex-dashboard`, and fresh
+# `auth_time=2026-12-21T16:56:34Z`; the live API accepted that assurance and
+# then returned the expected role denial for the disposable non-administrator
+# test identity. The live realm uses `kordex-recovery-browser`, maps the
+# recovery ACR to LoA 2, and requires OTP at LoA 2 with a 300-second maximum
+# age. The deployed API and Dashboard both require the same ACR and use the
+# same issuer and ID-token mode. This proves the provider/API path can satisfy
+# policy, but does not reveal the claims from the owner's earlier rejected
+# request or prove that the old Dashboard callback replaced its session.
+# Dashboard step-up transactions now bind a one-use HttpOnly marker to the
+# existing state/nonce/PKCE callback; after OIDC signature/issuer/audience
+# validation, callback rejects missing, mismatched, or stale assurance before
+# creating a replacement session and clears the previous session. The API now
+# records only bounded required/received ACR values and UTC `auth_time` on
+# recovery-assurance rejection; raw tokens are never logged. Focused Dashboard
+# tests (167/167), typecheck, Go HTTP API tests, and `git diff --check` passed.
+# A validly signed but mismatched or stale step-up now emits bounded
+# required/received ACR and UTC `auth_time` diagnostics at the Dashboard
+# callback and shows an actionable recovery login error; no token or session
+# material is logged. Live deployment of this diagnostic increment, hosted CI,
+# one owner step-up, candidate retirement, local cluster recovery, and
+# seven-node inventory remain pending; no MFA, identity, Lease, fencing,
+# recovery policy, or cluster state was changed.
+
 # Single-owner cross-Hub transfer governance — 2026-12-21 (implemented and
 # focused source-tested; disposable PostgreSQL runtime and deployment
 # qualification pending; partial UPG-04/UPG-05/UPG-14/UPG-18): transfer

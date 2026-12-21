@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
@@ -151,6 +152,29 @@ func TestRecoveryStepUpRequiresConfiguredRecentACR(t *testing.T) {
 	retireCandidate := &http.Request{Method: http.MethodPost, Pattern: "POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-candidates/retire"}
 	if !authorizedRoute(retireCandidate, "operator") || authorizedRoute(retireCandidate, "viewer") {
 		t.Fatal("candidate retirement must require operator authority")
+	}
+}
+
+func TestRecoveryACRMismatchLogsOnlyBoundedVerifiedClaims(t *testing.T) {
+	now := time.Date(2026, 12, 21, 16, 56, 34, 0, time.UTC)
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	s := &Server{recoveryRequiredACR: "urn:kordex:recovery:mfa", logger: logger}
+	r := httptest.NewRequest(http.MethodPut, "/v1/organizations/80bd80f9-f097-4474-86f4-b80986fd5423/recovery-policy", nil)
+	r = r.WithContext(context.WithValue(r.Context(), principalKey{}, Principal{Subject: "owner", Role: "administrator", ACR: "urn:basic", AuthTime: now}))
+	r.Header.Set("Authorization", "Bearer do-not-log-this")
+	w := httptest.NewRecorder()
+	if s.requireRecoveryStepUp(w, r) || w.Code != http.StatusForbidden {
+		t.Fatalf("mismatched ACR accepted: status=%d", w.Code)
+	}
+	output := logs.String()
+	for _, expected := range []string{"reason=recovery_acr_mismatch", "required_acr=urn:kordex:recovery:mfa", "received_acr=urn:basic", "auth_time_utc=2026-12-21T16:56:34Z"} {
+		if !strings.Contains(output, expected) {
+			t.Fatalf("missing sanitized diagnostic %q in %s", expected, output)
+		}
+	}
+	if strings.Contains(output, "do-not-log-this") {
+		t.Fatalf("authorization credential leaked into logs: %s", output)
 	}
 }
 

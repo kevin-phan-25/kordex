@@ -7,14 +7,15 @@ const appURL='http://127.0.0.1:3000'
 const issuer='https://keycloak.localhost:8443/realms/kordex'
 const endpoint=`${issuer}/protocol/openid-connect/logout`
 test('local logout invalidates the session and transaction cookies with matching cookie attributes',()=>{
-  const values=new Map([['kordex_dev_session','encrypted'],['kordex_dev_state','state'],['kordex_dev_pkce','verifier'],['kordex_dev_nonce','nonce'],['kordex_dev_returnTo','/recovery/identity?clusterId=90bd80f9-f097-4474-86f4-b80986fd5423']])
+  const values=new Map([['kordex_dev_session','encrypted'],['kordex_dev_state','state'],['kordex_dev_pkce','verifier'],['kordex_dev_nonce','nonce'],['kordex_dev_returnTo','/recovery/identity?clusterId=90bd80f9-f097-4474-86f4-b80986fd5423'],['kordex_dev_stepUp','1']])
   const writes=[]
   const store={set(name,value,options){values.set(name,value);writes.push({name,value,options})}}
   const names=kind=>`kordex_dev_${kind}`
   expireAuthCookies(store,appURL,'development',names)
   assert.equal(values.get('kordex_dev_session'),'')
   assert.equal(values.get('kordex_dev_returnTo'),'')
-  assert.equal(writes.length,5)
+  assert.equal(values.get('kordex_dev_stepUp'),'')
+  assert.equal(writes.length,6)
   for(const {options} of writes){
     assert.equal(options.path,'/')
     assert.equal(options.httpOnly,true)
@@ -74,5 +75,5 @@ test('repeated local logout expiration is idempotent',()=>{
   const name=kind=>`kordex_dev_${kind}`
   expireAuthCookies(store,appURL,'development',name)
   expireAuthCookies(store,appURL,'development',name)
-  assert.equal(writes.length,10)
+  assert.equal(writes.length,12)
 })

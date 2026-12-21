@@ -2,11 +2,12 @@ import 'server-only'
 import { cookies } from 'next/headers'
 import { redirect } from 'next/navigation'
 import { randomNonce, randomPKCECodeVerifier, randomState, buildAuthorizationUrl, authorizationCodeGrant, type Configuration } from 'openid-client'
-import { callbackAuthorizationOptions, canonicalCallbackURL, expireAuthCookies, pkceAuthorizationParameters, recoveryStepUpAuthorizationParameters, resolveApiTokenContract, safeOidcErrorDetails, safeRecoveryReturnTo, selectApiBearerToken, sessionCookieOptions } from './oidc-contract'
+import { callbackAuthorizationOptions, canonicalCallbackURL, expireAuthCookies, isRecoveryStepUpTransaction, pkceAuthorizationParameters, recoveryStepUpAuthorizationParameters, resolveApiTokenContract, safeOidcErrorDetails, safeRecoveryReturnTo, selectApiBearerToken, sessionCookieOptions } from './oidc-contract'
 import { discoverOIDC } from './oidc-provider'
 import { decryptSession, encryptSession, type EncryptedSession } from './session-contract'
 import { fetchManagementNoRedirect } from './proxy'
 import { validateEndSessionMetadata } from './logout-contract'
+import { recoveryStepUpCallbackAccepted, recoveryVerificationDiagnostics } from './recovery-verification'
 
 const ttl = 8 * 60 * 60
 let configPromise: Promise<Configuration> | undefined
@@ -23,7 +24,7 @@ export function apiURL() { return env('KORDEX_API_URL').replace(/\/$/, '') }
 function cookieSettings(maxAge:number) {
   return sessionCookieOptions(appURL(), process.env.NODE_ENV, maxAge)
 }
-function cookieName(kind:'session'|'state'|'pkce'|'nonce'|'returnTo') {
+function cookieName(kind:'session'|'state'|'pkce'|'nonce'|'returnTo'|'stepUp') {
   const prefix=new URL(appURL()).protocol==='https:'?'__Host-kordex_':'kordex_dev_'
   return `${prefix}${kind}`
 }
@@ -40,6 +41,7 @@ export async function loginURL(recoveryStepUp=false,returnTo?:string|null) {
   const common=cookieSettings(600)
   jar.set(cookieName('state'),state,common);jar.set(cookieName('nonce'),nonce,common);jar.set(cookieName('pkce'),verifier,common)
   jar.set(cookieName('returnTo'),safeRecoveryReturnTo(returnTo)??'',common)
+  jar.set(cookieName('stepUp'),recoveryStepUp?'1':'0',common)
   const scope=['openid','profile','email',...(mode==='access_token'?scopes:[])].join(' ')
   const parameters:Record<string,string>={redirect_uri:`${appURL()}/api/auth/callback`,scope,state,nonce,...pkceAuthorizationParameters(await (await import('openid-client')).calculatePKCECodeChallenge(verifier))}
   if(recoveryStepUp){
@@ -48,7 +50,7 @@ export async function loginURL(recoveryStepUp=false,returnTo?:string|null) {
   return buildAuthorizationUrl(await oidc(),parameters)
 }
 export type Session=EncryptedSession
-export type OidcFailureCategory='provider_returned_error'|'transaction_cookie_missing'|'oidc_response_rejected'|'token_response_invalid'|'api_auth_rejected'|'organization_access_denied'|'api_unavailable'|'identity_mismatch'|'session_creation_failed'
+export type OidcFailureCategory='provider_returned_error'|'transaction_cookie_missing'|'oidc_response_rejected'|'token_response_invalid'|'recovery_step_up_invalid'|'api_auth_rejected'|'organization_access_denied'|'api_unavailable'|'identity_mismatch'|'session_creation_failed'
 export class OidcFlowFailure extends Error {
   constructor(readonly category:OidcFailureCategory){super(category);this.name='OidcFlowFailure'}
 }
@@ -113,7 +115,8 @@ export async function endSessionEndpoint():Promise<string>{
 }
 export async function callbackURL(url:URL) {
   const jar=await cookies(),state=jar.get(cookieName('state'))?.value,nonce=jar.get(cookieName('nonce'))?.value,verifier=jar.get(cookieName('pkce'))?.value
-  jar.delete(cookieName('state'));jar.delete(cookieName('nonce'));jar.delete(cookieName('pkce'))
+  const recoveryStepUp=isRecoveryStepUpTransaction(jar.get(cookieName('stepUp'))?.value)
+  jar.delete(cookieName('state'));jar.delete(cookieName('nonce'));jar.delete(cookieName('pkce'));jar.delete(cookieName('stepUp'))
   if(url.searchParams.has('error'))throw new OidcFlowFailure('provider_returned_error')
   if(!state||!nonce||!verifier)throw new OidcFlowFailure('transaction_cookie_missing')
   const {mode}=apiTokenContract()
@@ -122,6 +125,12 @@ export async function callbackURL(url:URL) {
   try{tokens=await authorizationCodeGrant(await oidc(),grantURL,callbackAuthorizationOptions(state,nonce,verifier))}catch(error){const details=safeOidcErrorDetails(error);console.error(`[auth] oidc_grant_rejected type=${details.type} status=${details.status} oauth_code=${details.oauthCode}`);throw new OidcFlowFailure('oidc_response_rejected')}
   let selected
   try{selected=selectApiBearerToken(mode,tokens)}catch{throw new OidcFlowFailure('token_response_invalid')}
+  const requiredAcr=process.env.KORDEX_RECOVERY_REQUIRED_ACR??''
+  if(recoveryStepUp&&!recoveryStepUpCallbackAccepted(true,selected.token,requiredAcr)){
+    console.warn('[auth] recovery_step_up_rejected',recoveryVerificationDiagnostics(selected.identityToken,requiredAcr))
+    throw new OidcFlowFailure('recovery_step_up_invalid')
+  }
   try{return await establishSession(selected.token,selected.identityToken)}catch(error){if(error instanceof OidcFlowFailure)throw error;throw new OidcFlowFailure('api_unavailable')}
 }
+export async function hasRecoveryStepUpIntent():Promise<boolean>{return isRecoveryStepUpTransaction((await cookies()).get(cookieName('stepUp'))?.value)}
 export async function requireSession():Promise<Session>{const session=await getSession();if(!session)redirect('/login?error=session_expired');return session}

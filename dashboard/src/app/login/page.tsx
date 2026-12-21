@@ -15,6 +15,7 @@ export default async function Login({searchParams}: {searchParams: Promise<{erro
     oidc_response_rejected: 'The identity provider returned a response the dashboard could not validate. Start a new sign-in attempt.',
     transaction_cookie_missing: 'The sign-in transaction expired or the browser changed host names. Open the configured dashboard URL and start sign-in again.',
     token_response_invalid: 'The identity provider did not return the required identity token. Check the realm client and token configuration.',
+    recovery_step_up_invalid: 'The signed recovery assurance did not match policy or was no longer fresh. No recovery action was authorized. Check the identity provider ACR-to-LoA mapping and OTP step-up flow, then start a new recovery sign-in.',
     provider_returned_error: 'The identity provider did not complete sign-in. Start a new attempt or check provider status.',
     session_creation_failed: 'Sign-in was validated, but the dashboard could not create a session. Check the dashboard session-secret configuration and logs.',
     session_expired: 'Your dashboard session is missing or expired. Sign in again.',
