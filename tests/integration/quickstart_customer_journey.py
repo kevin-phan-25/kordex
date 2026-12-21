@@ -315,6 +315,12 @@ class OIDCBrowser:
         admin, subject = prepare_ci_recovery_otp_enrollment(state_dir, issuer)
         try:
             page = self._page(new=True)
+            # A newly opened Playwright page starts at about:blank. Relative
+            # same-origin API requests from there have no base URL, even
+            # though the persistent browser context already has the ordinary
+            # Dashboard session cookie. Put the page on the Dashboard origin
+            # before probing session state or exercising the API.
+            page.goto(dashboard_url.rstrip("/") + "/overview", wait_until="domcontentloaded", timeout=30000)
             before = self._dashboard_api(page, "/api/session")
             if before.get("status") != 200 or before.get("payload", {}).get("recoveryVerification", {}).get("status") != "required":
                 raise RuntimeError("Ordinary Quickstart login was not distinguished from recovery step-up")
