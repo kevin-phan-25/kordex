@@ -20,6 +20,10 @@ type RecoveryPolicyRepository interface {
 func isRecoveryAuthorizationRoute(pattern string) bool {
 	switch pattern {
 	case "PUT /v1/organizations/{organizationID}/recovery-policy",
+		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/hub-registration-transfers",
+		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/hub-registration-transfers/{transferID}/approve",
+		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/hub-registration-transfers/{transferID}/authorize",
+		"POST /v1/organizations/{organizationID}/hub-registration-transfer-imports",
 		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries",
 		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-candidates/retire",
 		"POST /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recoveries/{recoveryID}/approve",

@@ -251,9 +251,11 @@ func TestRecoveryOnlyMappingForwardsOnlyBoundRegistrationRecovery(t *testing.T) 
 	// A pending replacement registration may use only the signed recovery
 	// routes. Evidence must identify the mapped old registration, the signed
 	// candidate registration, and the same candidate key as the request.
-	evidence := `{"oldClusterId":"` + testCluster + `","newClusterId":"` + otherCluster + `","newIdentityKeyId":"fixture-key"}`
+	recoveryKeyID := strings.Repeat("a", 64)
+	evidence := `{"oldClusterId":"` + testCluster + `","newClusterId":"` + otherCluster + `","newIdentityKeyId":"` + recoveryKeyID + `"}`
 	request := testRequest(http.MethodPost, "/v1/agent/registration-recovery/evidence", evidence, pki.clientLeaf)
 	addSignedHeaders(request, otherCluster)
+	request.Header.Set("X-Kordex-Key", recoveryKeyID)
 	response := httptest.NewRecorder()
 	h.ServeHTTP(response, request)
 	if response.Code != http.StatusAccepted {
@@ -261,18 +263,66 @@ func TestRecoveryOnlyMappingForwardsOnlyBoundRegistrationRecovery(t *testing.T) 
 	}
 	getAuthorization := testRequest(http.MethodGet, "/v1/agent/registration-recovery/authorization", "", pki.clientLeaf)
 	addSignedHeaders(getAuthorization, otherCluster)
+	getAuthorization.Header.Set("X-Kordex-Key", recoveryKeyID)
 	response = httptest.NewRecorder()
 	h.ServeHTTP(response, getAuthorization)
 	if response.Code != http.StatusAccepted {
 		t.Fatalf("candidate-scoped authorization status=%d body=%s", response.Code, response.Body.String())
 	}
-	completion := `{"newClusterId":"` + otherCluster + `","newIdentityKeyId":"fixture-key","transferReceipt":{"receipt":{"oldRegistrationId":"` + testCluster + `"}}}`
+	completion := `{"newClusterId":"` + otherCluster + `","newIdentityKeyId":"` + recoveryKeyID + `","transferReceipt":{"receipt":{"oldRegistrationId":"` + testCluster + `"}}}`
 	completeRequest := testRequest(http.MethodPost, "/v1/agent/registration-recovery/complete", completion, pki.clientLeaf)
 	addSignedHeaders(completeRequest, otherCluster)
+	completeRequest.Header.Set("X-Kordex-Key", recoveryKeyID)
 	response = httptest.NewRecorder()
 	h.ServeHTTP(response, completeRequest)
 	if response.Code != http.StatusAccepted {
 		t.Fatalf("bound recovery completion status=%d body=%s", response.Code, response.Body.String())
+	}
+	transferID := "33333333-3333-4333-8333-333333333333"
+	transferCalls := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{method: http.MethodGet, path: "/v1/agent/hub-registration-transfer/release"},
+		{method: http.MethodPost, path: "/v1/agent/hub-registration-transfer/consent", body: `{"transferId":"` + transferID + `","operatorConsent":{"consent":{"transferId":"` + transferID + `","observedHolderId":"` + testCluster + `"}}}`},
+		{method: http.MethodGet, path: "/v1/agent/hub-registration-transfer/authorization"},
+		{method: http.MethodPost, path: "/v1/agent/hub-registration-transfer/complete", body: `{"receipt":{"transferId":"` + transferID + `","oldRegistrationId":"` + testCluster + `","newRegistrationId":"` + otherCluster + `"}}`},
+	}
+	for _, transferCall := range transferCalls {
+		request := testRequest(transferCall.method, transferCall.path, transferCall.body, pki.clientLeaf)
+		addSignedHeaders(request, otherCluster)
+		request.Header.Set("X-Kordex-Key", strings.Repeat("a", 64))
+		response = httptest.NewRecorder()
+		h.ServeHTTP(response, request)
+		if response.Code != http.StatusAccepted {
+			t.Fatalf("bound transfer %s %s status=%d body=%s", transferCall.method, transferCall.path, response.Code, response.Body.String())
+		}
+	}
+	for _, invalid := range []struct {
+		name    string
+		method  string
+		path    string
+		cluster string
+		key     string
+		body    string
+	}{
+		{name: "release uses old registration", method: http.MethodGet, path: "/v1/agent/hub-registration-transfer/release", cluster: testCluster, key: strings.Repeat("a", 64)},
+		{name: "consent transfer ID mismatch", method: http.MethodPost, path: "/v1/agent/hub-registration-transfer/consent", cluster: otherCluster, key: strings.Repeat("a", 64), body: `{"transferId":"` + transferID + `","operatorConsent":{"consent":{"transferId":"44444444-4444-4444-8444-444444444444","observedHolderId":"` + testCluster + `"}}}`},
+		{name: "consent wrong source holder", method: http.MethodPost, path: "/v1/agent/hub-registration-transfer/consent", cluster: otherCluster, key: strings.Repeat("a", 64), body: `{"transferId":"` + transferID + `","operatorConsent":{"consent":{"transferId":"` + transferID + `","observedHolderId":"` + otherCluster + `"}}}`},
+		{name: "receipt old registration mismatch", method: http.MethodPost, path: "/v1/agent/hub-registration-transfer/complete", cluster: otherCluster, key: strings.Repeat("a", 64), body: `{"receipt":{"transferId":"` + transferID + `","oldRegistrationId":"` + otherCluster + `","newRegistrationId":"` + otherCluster + `"}}`},
+		{name: "invalid candidate key", method: http.MethodGet, path: "/v1/agent/hub-registration-transfer/authorization", cluster: otherCluster, key: "fixture-key"},
+	} {
+		t.Run(invalid.name, func(t *testing.T) {
+			request := testRequest(invalid.method, invalid.path, invalid.body, pki.clientLeaf)
+			addSignedHeaders(request, invalid.cluster)
+			request.Header.Set("X-Kordex-Key", invalid.key)
+			response := httptest.NewRecorder()
+			h.ServeHTTP(response, request)
+			if response.Code != http.StatusForbidden && response.Code != http.StatusBadRequest {
+				t.Fatalf("invalid transfer mapping status=%d body=%s", response.Code, response.Body.String())
+			}
+		})
 	}
 
 	for _, test := range []struct {
@@ -293,15 +343,16 @@ func TestRecoveryOnlyMappingForwardsOnlyBoundRegistrationRecovery(t *testing.T) 
 			}
 			req := testRequest(method, test.path, test.body, pki.clientLeaf)
 			addSignedHeaders(req, otherCluster)
+			req.Header.Set("X-Kordex-Key", strings.Repeat("a", 64))
 			res := httptest.NewRecorder()
 			h.ServeHTTP(res, req)
-			if res.Code != http.StatusForbidden {
+			if res.Code != http.StatusForbidden && res.Code != http.StatusBadRequest {
 				t.Fatalf("recovery-only mapping status=%d, want 403", res.Code)
 			}
 		})
 	}
-	if got := calls.Load(); got != 3 {
-		t.Fatalf("upstream received %d requests; want the three scoped recovery routes", got)
+	if got := calls.Load(); got != 7 {
+		t.Fatalf("upstream received %d requests; want three recovery and four transfer routes", got)
 	}
 }
 

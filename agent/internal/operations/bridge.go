@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"reflect"
 	"strconv"
 	"strings"
@@ -33,6 +34,7 @@ import (
 
 var Resource = schema.GroupVersionResource{Group: protocol.OperationGroup, Version: protocol.OperationVersion, Resource: protocol.OperationResource}
 var RecoveryResource = schema.GroupVersionResource{Group: protocol.OperationGroup, Version: protocol.OperationVersion, Resource: "registrationrecoveries"}
+var HubTransferResource = schema.GroupVersionResource{Group: protocol.OperationGroup, Version: protocol.OperationVersion, Resource: "registrationhubtransfers"}
 
 var ErrRegistrationRecoveryPending = errors.New("registration recovery awaits independent authorization and local reconciliation")
 var ErrConnectionLeaseNotInitialized = errors.New("connection Lease awaits operator initialization")
@@ -40,6 +42,7 @@ var ErrConnectionLeaseIdentityMismatch = errors.New("connection Lease Kubernetes
 
 type Bridge struct {
 	Remote           *client.Client
+	TransferRemote   *client.Client
 	Dynamic          dynamic.Interface
 	Kubernetes       kubernetes.Interface
 	Namespace        string
@@ -67,6 +70,9 @@ func (b *Bridge) RecoverRegistration(ctx context.Context, key ed25519.PrivateKey
 	if *lease.Spec.HolderIdentity != b.Remote.ClusterID {
 		return true, b.recoverForeignRegistration(ctx, key, lease)
 	}
+	if lease.Annotations[protocol.RegistrationTransferIDAnnotation] != "" {
+		return true, b.completeHubRegistrationTransfer(ctx, key, lease)
+	}
 	if lease.Annotations[protocol.RegistrationRecoveryIDAnnotation] != "" {
 		return true, b.completeRegistrationRecovery(ctx, key, lease)
 	}
@@ -80,6 +86,15 @@ func (b *Bridge) Sync(ctx context.Context, key ed25519.PrivateKey) error {
 			return b.recoverForeignRegistration(ctx, key, lease)
 		}
 		return err
+	}
+	if lease.Annotations[protocol.RegistrationTransferIDAnnotation] != "" {
+		if err = b.completeHubRegistrationTransfer(ctx, key, lease); err != nil {
+			return err
+		}
+		lease, err = b.connectionLease(ctx)
+		if err != nil {
+			return err
+		}
 	}
 	if lease.Annotations[protocol.RegistrationRecoveryIDAnnotation] != "" {
 		if err = b.completeRegistrationRecovery(ctx, key, lease); err != nil {
@@ -309,6 +324,21 @@ func (b *Bridge) managedClusterIdentity(ctx context.Context, lease *coordination
 		return b.Remote.ClusterID, nil
 	}
 	recoveryID := lease.Annotations[protocol.RegistrationRecoveryIDAnnotation]
+	transferID := lease.Annotations[protocol.RegistrationTransferIDAnnotation]
+	if recoveryID == "" && protocol.ValidUUID(transferID) {
+		object, getErr := b.Dynamic.Resource(HubTransferResource).Namespace(b.Namespace).Get(ctx, "transfer-"+transferID, metav1.GetOptions{})
+		if getErr != nil {
+			return "", kubeRequestError("GET", "/apis/operations.kordex.local/v1alpha1/namespaces/"+b.Namespace+"/registrationhubtransfers/transfer-"+transferID, getErr)
+		}
+		var transfer operations.RegistrationHubTransfer
+		if getErr = runtime.DefaultUnstructuredConverter.FromUnstructured(object.Object, &transfer); getErr != nil {
+			return "", getErr
+		}
+		if err = b.validateLocalHubTransfer(&transfer, lease); err != nil {
+			return "", ErrConnectionLeaseIdentityMismatch
+		}
+		return b.ManagedClusterID, nil
+	}
 	if !protocol.ValidUUID(recoveryID) {
 		return "", ErrConnectionLeaseIdentityMismatch
 	}
@@ -326,6 +356,241 @@ func (b *Bridge) managedClusterIdentity(ctx context.Context, lease *coordination
 		return "", ErrConnectionLeaseIdentityMismatch
 	}
 	return b.ManagedClusterID, nil
+}
+
+func (b *Bridge) recoverHubTransfer(ctx context.Context, key ed25519.PrivateKey, lease *coordinationv1.Lease) (bool, error) {
+	var bundle struct {
+		ID                      string                                              `json:"transferId"`
+		SourceHubPublicKey      string                                              `json:"sourceHubPublicKey"`
+		DestinationHubPublicKey string                                              `json:"destinationHubPublicKey,omitempty"`
+		DestinationHubKeyID     string                                              `json:"destinationHubKeyId"`
+		Release                 *protocol.SignedRegistrationTransferRelease         `json:"sourceRelease,omitempty"`
+		Consent                 *protocol.SignedRegistrationTransferOperatorConsent `json:"operatorConsent,omitempty"`
+		Authorization           *protocol.SignedRegistrationTransferAuthorization   `json:"destinationAuthorization,omitempty"`
+	}
+	err := b.Remote.Call(ctx, "GET", "/v1/agent/hub-registration-transfer/release", nil, &bundle, key)
+	if apiErr, ok := err.(*client.APIError); ok && apiErr.Status == http.StatusNotFound {
+		return false, nil
+	}
+	if err != nil {
+		return true, fmt.Errorf("%w: %v", ErrRegistrationRecoveryPending, err)
+	}
+	if bundle.Release == nil || !protocol.ValidUUID(bundle.ID) || bundle.Release.Release.TransferID != bundle.ID || bundle.Release.Release.ManagedClusterID != b.ManagedClusterID ||
+		bundle.Release.Release.OldRegistrationID != *lease.Spec.HolderIdentity || bundle.Release.Release.NewRegistrationID != b.Remote.ClusterID || bundle.Release.Release.NewIdentityKeyID != protocol.KeyID(key.Public().(ed25519.PublicKey)) ||
+		bundle.DestinationHubKeyID != bundle.Release.Release.DestinationHubKeyID || bundle.SourceHubPublicKey == "" {
+		return true, fmt.Errorf("%w: transfer does not match this Agent or cluster", ErrRegistrationRecoveryPending)
+	}
+	if lease.Annotations[protocol.RegistrationClusterUIDAnnotation] != bundle.Release.Release.ClusterUID {
+		return true, fmt.Errorf("%w: Kubernetes UID differs from source release", ErrRegistrationRecoveryPending)
+	}
+	releaseJSON, err := json.Marshal(bundle.Release)
+	if err != nil {
+		return true, err
+	}
+	sourcePublic, err := protocol.DecodeKey(bundle.SourceHubPublicKey)
+	if err != nil || protocol.VerifyRegistrationTransferRelease(*bundle.Release, sourcePublic, bundle.DestinationHubKeyID, time.Now().UTC()) != nil {
+		return true, fmt.Errorf("%w: source release signature is invalid", ErrRegistrationRecoveryPending)
+	}
+	if b.TransferRemote == nil {
+		return true, fmt.Errorf("%w: destination Hub mTLS transport is not configured", ErrRegistrationRecoveryPending)
+	}
+	b.TransferRemote.ClusterID = b.Remote.ClusterID
+	var destinationKey map[string]string
+	if err = b.TransferRemote.Call(ctx, "GET", "/v1/hub/registration-transfer-key", nil, &destinationKey, key); err != nil {
+		return true, fmt.Errorf("%w: destination Hub verification failed: %v", ErrRegistrationRecoveryPending, err)
+	}
+	destinationPublic, keyErr := protocol.DecodeKey(destinationKey["publicKey"])
+	if keyErr != nil || destinationKey["keyId"] != bundle.DestinationHubKeyID || protocol.KeyID(destinationPublic) != bundle.DestinationHubKeyID {
+		return true, fmt.Errorf("%w: configured destination Hub identity does not match the source release", ErrRegistrationRecoveryPending)
+	}
+	resource := b.Dynamic.Resource(HubTransferResource).Namespace(b.Namespace)
+	name := "transfer-" + bundle.ID
+	var current *unstructured.Unstructured
+	current, err = resource.Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		cr := operations.RegistrationHubTransfer{TypeMeta: metav1.TypeMeta{APIVersion: operations.GroupVersion.String(), Kind: "RegistrationHubTransfer"}, ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: b.Namespace}, Spec: operations.RegistrationHubTransferSpec{SourceRelease: string(releaseJSON), SourceHubPublicKey: bundle.SourceHubPublicKey, DestinationHubPublicKey: destinationKey["publicKey"], DestinationHubKeyID: bundle.DestinationHubKeyID}}
+		data, convErr := runtime.DefaultUnstructuredConverter.ToUnstructured(&cr)
+		if convErr != nil {
+			return true, convErr
+		}
+		_, err = resource.Create(ctx, &unstructured.Unstructured{Object: data}, metav1.CreateOptions{})
+		if err != nil && !apierrors.IsAlreadyExists(err) {
+			return true, kubeRequestError("POST", "/apis/operations.kordex.local/v1alpha1/namespaces/"+b.Namespace+"/registrationhubtransfers", err)
+		}
+		current, err = resource.Get(ctx, name, metav1.GetOptions{})
+	}
+	if err != nil {
+		return true, kubeRequestError("GET", "/apis/operations.kordex.local/v1alpha1/namespaces/"+b.Namespace+"/registrationhubtransfers/"+name, err)
+	}
+	var local operations.RegistrationHubTransfer
+	if err = runtime.DefaultUnstructuredConverter.FromUnstructured(current.Object, &local); err != nil {
+		return true, err
+	}
+	if local.Spec.SourceRelease != string(releaseJSON) || local.Spec.SourceHubPublicKey != bundle.SourceHubPublicKey || local.Spec.DestinationHubKeyID != bundle.DestinationHubKeyID ||
+		(local.Spec.DestinationHubPublicKey != "" && local.Spec.DestinationHubPublicKey != destinationKey["publicKey"]) {
+		return true, fmt.Errorf("%w: transfer ID payload conflict", ErrRegistrationRecoveryPending)
+	}
+	if local.Spec.DestinationHubPublicKey == "" {
+		if err = unstructured.SetNestedField(current.Object, destinationKey["publicKey"], "spec", "destinationHubPublicKey"); err != nil {
+			return true, err
+		}
+		current, err = resource.Update(ctx, current, metav1.UpdateOptions{})
+		if err != nil {
+			return true, kubeRequestError("PUT", "/apis/operations.kordex.local/v1alpha1/namespaces/"+b.Namespace+"/registrationhubtransfers/"+name, err)
+		}
+		local.Spec.DestinationHubPublicKey = destinationKey["publicKey"]
+	}
+	if bundle.Consent != nil {
+		consentJSON, _ := json.Marshal(bundle.Consent)
+		if local.Spec.OperatorConsent != "" && local.Spec.OperatorConsent != string(consentJSON) {
+			return true, fmt.Errorf("%w: operator consent changed", ErrRegistrationRecoveryPending)
+		}
+		if local.Spec.OperatorConsent == "" {
+			_ = unstructured.SetNestedField(current.Object, string(consentJSON), "spec", "operatorConsent")
+			current, err = resource.Update(ctx, current, metav1.UpdateOptions{})
+			if err != nil {
+				return true, kubeRequestError("PUT", "/apis/operations.kordex.local/v1alpha1/namespaces/"+b.Namespace+"/registrationhubtransfers/"+name, err)
+			}
+		}
+	}
+	if bundle.Consent != nil {
+		var destinationBundle struct {
+			ID                      string                                              `json:"transferId"`
+			DestinationHubPublicKey string                                              `json:"destinationHubPublicKey,omitempty"`
+			DestinationHubKeyID     string                                              `json:"destinationHubKeyId"`
+			Release                 *protocol.SignedRegistrationTransferRelease         `json:"sourceRelease,omitempty"`
+			Consent                 *protocol.SignedRegistrationTransferOperatorConsent `json:"operatorConsent,omitempty"`
+			Authorization           *protocol.SignedRegistrationTransferAuthorization   `json:"destinationAuthorization,omitempty"`
+		}
+		if err = b.TransferRemote.Call(ctx, "GET", "/v1/agent/hub-registration-transfer/authorization", nil, &destinationBundle, key); err != nil {
+			if apiErr, ok := err.(*client.APIError); ok && apiErr.Status == http.StatusNotFound {
+				return true, ErrRegistrationRecoveryPending
+			}
+			return true, fmt.Errorf("%w: destination authorization retrieval failed: %v", ErrRegistrationRecoveryPending, err)
+		}
+		if destinationBundle.ID != bundle.ID || destinationBundle.Release == nil || destinationBundle.Consent == nil || destinationBundle.Authorization == nil ||
+			destinationBundle.Release.Signature != bundle.Release.Signature || destinationBundle.Consent.Signature != bundle.Consent.Signature ||
+			destinationBundle.DestinationHubKeyID != bundle.DestinationHubKeyID || destinationBundle.DestinationHubPublicKey != destinationKey["publicKey"] ||
+			protocol.VerifyRegistrationTransferAuthorization(*destinationBundle.Authorization, *bundle.Release, *bundle.Consent, destinationPublic, sourcePublic, time.Now().UTC()) != nil {
+			return true, fmt.Errorf("%w: destination authorization signature or binding is invalid", ErrRegistrationRecoveryPending)
+		}
+		consentJSON, _ := json.Marshal(destinationBundle.Consent)
+		authJSON, _ := json.Marshal(destinationBundle.Authorization)
+		if local.Spec.Authorization != "" && local.Spec.Authorization != string(authJSON) {
+			var previous protocol.SignedRegistrationTransferAuthorization
+			if json.Unmarshal([]byte(local.Spec.Authorization), &previous) != nil ||
+				time.Now().UTC().Before(previous.Authorization.ExpiresAt) ||
+				destinationBundle.Authorization.Authorization.IssuedAt.Before(previous.Authorization.ExpiresAt) {
+				return true, fmt.Errorf("%w: destination authorization changed before the prior signed authorization expired", ErrRegistrationRecoveryPending)
+			}
+		}
+		if local.Spec.Authorization != string(authJSON) {
+			_ = unstructured.SetNestedField(current.Object, string(consentJSON), "spec", "operatorConsent")
+			_ = unstructured.SetNestedField(current.Object, string(authJSON), "spec", "authorization")
+			if _, err = resource.Update(ctx, current, metav1.UpdateOptions{}); err != nil {
+				return true, kubeRequestError("PUT", "/apis/operations.kordex.local/v1alpha1/namespaces/"+b.Namespace+"/registrationhubtransfers/"+name, err)
+			}
+		}
+	}
+	if local.Status.Phase == "Applied" {
+		lease, err = b.Kubernetes.CoordinationV1().Leases(b.Namespace).Get(ctx, protocol.ConnectionLease, metav1.GetOptions{})
+		if err != nil {
+			return true, err
+		}
+		if err = b.completeHubRegistrationTransfer(ctx, key, lease); err != nil {
+			return true, err
+		}
+		return true, nil
+	}
+	if bundle.Consent != nil && b.TransferRemote == nil {
+		return true, fmt.Errorf("%w: destination Hub mTLS transport is not configured", ErrRegistrationRecoveryPending)
+	}
+	if local.Status.OperatorConsent != "" && bundle.Release != nil && bundle.Consent == nil {
+		var consent protocol.SignedRegistrationTransferOperatorConsent
+		if json.Unmarshal([]byte(local.Status.OperatorConsent), &consent) == nil {
+			input := struct {
+				TransferID string                                             `json:"transferId"`
+				Consent    protocol.SignedRegistrationTransferOperatorConsent `json:"operatorConsent"`
+			}{bundle.ID, consent}
+			if err = b.Remote.Call(ctx, "POST", "/v1/agent/hub-registration-transfer/consent", input, nil, key); err != nil {
+				if apiErr, ok := err.(*client.APIError); !ok || apiErr.Status != http.StatusNotFound {
+					return true, err
+				}
+			}
+		}
+	}
+	return true, ErrRegistrationRecoveryPending
+}
+
+func (b *Bridge) completeHubRegistrationTransfer(ctx context.Context, key ed25519.PrivateKey, lease *coordinationv1.Lease) error {
+	transferID := lease.Annotations[protocol.RegistrationTransferIDAnnotation]
+	if !protocol.ValidUUID(transferID) || lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != b.Remote.ClusterID {
+		return ErrConnectionLeaseIdentityMismatch
+	}
+	object, err := b.Dynamic.Resource(HubTransferResource).Namespace(b.Namespace).Get(ctx, "transfer-"+transferID, metav1.GetOptions{})
+	if err != nil {
+		return kubeRequestError("GET", "/apis/operations.kordex.local/v1alpha1/namespaces/"+b.Namespace+"/registrationhubtransfers/transfer-"+transferID, err)
+	}
+	var transfer operations.RegistrationHubTransfer
+	if err = runtime.DefaultUnstructuredConverter.FromUnstructured(object.Object, &transfer); err != nil {
+		return err
+	}
+	if err = b.validateLocalHubTransfer(&transfer, lease); err != nil {
+		return err
+	}
+	var receipt protocol.SignedRegistrationTransferOperatorReceipt
+	if err = json.Unmarshal([]byte(transfer.Status.OperatorReceipt), &receipt); err != nil {
+		return fmt.Errorf("local Operator transfer receipt is invalid")
+	}
+	var release protocol.SignedRegistrationTransferRelease
+	var consent protocol.SignedRegistrationTransferOperatorConsent
+	var auth protocol.SignedRegistrationTransferAuthorization
+	if json.Unmarshal([]byte(transfer.Spec.SourceRelease), &release) != nil || json.Unmarshal([]byte(transfer.Spec.OperatorConsent), &consent) != nil || json.Unmarshal([]byte(transfer.Spec.Authorization), &auth) != nil {
+		return ErrConnectionLeaseIdentityMismatch
+	}
+	operatorPublic, err := protocol.DecodeKey(release.Release.RecoveryOperatorPublicKey)
+	if err != nil || protocol.VerifyRegistrationTransferOperatorReceipt(receipt, operatorPublic) != nil {
+		return fmt.Errorf("local Operator receipt signature is invalid")
+	}
+	if protocol.VerifyRegistrationTransferOperatorConsent(release, consent, mustTransferSourceKey(transfer.Spec.SourceHubPublicKey), transfer.Spec.DestinationHubKeyID, receipt.Receipt.TransferredAt) != nil || auth.Authorization.ValidateAgainst(release, consent, receipt.Receipt.TransferredAt) != nil {
+		return ErrConnectionLeaseIdentityMismatch
+	}
+	digest, err := protocol.RegistrationTransferAuthorizationDigest(auth)
+	if err != nil || receipt.Receipt.AuthorizationDigest != digest {
+		return ErrConnectionLeaseIdentityMismatch
+	}
+	if b.TransferRemote == nil {
+		return fmt.Errorf("destination Hub mTLS transport is not configured")
+	}
+	b.TransferRemote.ClusterID = b.Remote.ClusterID
+	if err = b.TransferRemote.Call(ctx, "POST", "/v1/agent/hub-registration-transfer/complete", receipt, nil, key); err != nil {
+		return err
+	}
+	return b.Remote.AdoptTransport(b.TransferRemote)
+}
+
+func (b *Bridge) validateLocalHubTransfer(transfer *operations.RegistrationHubTransfer, lease *coordinationv1.Lease) error {
+	if transfer.Status.Phase != "Applied" || transfer.Status.OperatorReceipt == "" || transfer.Spec.Authorization == "" || transfer.Spec.OperatorConsent == "" {
+		return ErrConnectionLeaseIdentityMismatch
+	}
+	var release protocol.SignedRegistrationTransferRelease
+	var auth protocol.SignedRegistrationTransferAuthorization
+	var receipt protocol.SignedRegistrationTransferOperatorReceipt
+	if json.Unmarshal([]byte(transfer.Spec.SourceRelease), &release) != nil || json.Unmarshal([]byte(transfer.Spec.Authorization), &auth) != nil || json.Unmarshal([]byte(transfer.Status.OperatorReceipt), &receipt) != nil {
+		return ErrConnectionLeaseIdentityMismatch
+	}
+	if release.Release.ManagedClusterID != b.ManagedClusterID || auth.Authorization.ManagedClusterID != b.ManagedClusterID || receipt.Receipt.ManagedClusterID != b.ManagedClusterID ||
+		release.Release.TransferID != receipt.Receipt.TransferID || auth.Authorization.TransferID != receipt.Receipt.TransferID || lease.Annotations[protocol.RegistrationTransferIDAnnotation] != receipt.Receipt.TransferID ||
+		receipt.Receipt.NewRegistrationID != b.Remote.ClusterID || lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != b.Remote.ClusterID ||
+		lease.Annotations[protocol.RegistrationFencingGenerationAnnotation] != strconv.FormatInt(receipt.Receipt.FencingGeneration, 10) || lease.Annotations[protocol.RegistrationClusterUIDAnnotation] != receipt.Receipt.ClusterUID {
+		return ErrConnectionLeaseIdentityMismatch
+	}
+	return nil
+}
+
+func mustTransferSourceKey(encoded string) ed25519.PublicKey {
+	key, _ := protocol.DecodeKey(encoded)
+	return key
 }
 
 func (b *Bridge) connectionLease(ctx context.Context) (*coordinationv1.Lease, error) {
@@ -353,7 +618,9 @@ func (b *Bridge) connectionLease(ctx context.Context) (*coordinationv1.Lease, er
 		return lease, ErrConnectionLeaseIdentityMismatch
 	}
 	recoveryID := lease.Annotations[protocol.RegistrationRecoveryIDAnnotation]
-	if (generation == 0 && recoveryID != "") || (generation > 0 && !protocol.ValidUUID(recoveryID)) {
+	transferID := lease.Annotations[protocol.RegistrationTransferIDAnnotation]
+	if recoveryID != "" && !protocol.ValidUUID(recoveryID) || transferID != "" && !protocol.ValidUUID(transferID) ||
+		generation == 0 && (recoveryID != "" || transferID != "") || generation > 0 && (protocol.ValidUUID(recoveryID) == protocol.ValidUUID(transferID)) {
 		return lease, ErrConnectionLeaseIdentityMismatch
 	}
 	return lease, nil
@@ -459,6 +726,13 @@ func (b *Bridge) recoverForeignRegistration(ctx context.Context, key ed25519.Pri
 	}
 	if err = evidence.ValidateAt(now); err != nil {
 		return err
+	}
+	// Do not contact either Hub until local cluster identity and the bounded
+	// operation/reservation snapshot have been read and validated. Transfer
+	// discovery is an authorization path, so local safety evidence must be
+	// available before it is attempted.
+	if handled, transferErr := b.recoverHubTransfer(ctx, key, lease); handled {
+		return transferErr
 	}
 	var bundle struct {
 		Authorization protocol.SignedRegistrationRecoveryAuthorization `json:"authorization"`

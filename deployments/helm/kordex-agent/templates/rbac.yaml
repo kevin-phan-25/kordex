@@ -105,6 +105,9 @@ rules:
     resources: [registrationrecoveries]
     verbs: [get, list, create]
   - apiGroups: [operations.kordex.local]
+    resources: [registrationhubtransfers]
+    verbs: [get, list, create, update]
+  - apiGroups: [operations.kordex.local]
     resources: [nodemaintenances]
     verbs: [get, list]
   # Read-only readiness evidence is available in every profile. Mutation

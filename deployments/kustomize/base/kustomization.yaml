@@ -7,3 +7,4 @@ resources:
   - crds/operations.kordex.local_maintenancepolicies.yaml
   - crds/operations.kordex.local_nodemaintenances.yaml
   - crds/operations.kordex.local_registrationrecoveries.yaml
+  - crds/operations.kordex.local_registrationhubtransfers.yaml

@@ -93,6 +93,26 @@ func TestRegistrationTransferRequiresSourceOperatorAndDestinationSignatures(t *t
 	}
 }
 
+func TestTransferConsentSurvivesApprovalDelayButExecutionAuthorizationDoesNot(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	release, consent, _, sourcePublic, _, destinationPublic, destinationPrivate := transferFixture(t, now)
+	approvedAt := now.Add(10 * time.Minute)
+	if err := VerifyRegistrationTransferOperatorConsent(release, consent, sourcePublic, KeyID(destinationPublic), approvedAt); err != nil {
+		t.Fatalf("signed local Lease evidence should survive human import/approval delay inside the source release window: %v", err)
+	}
+	authorization, err := SignRegistrationTransferAuthorization(RegistrationTransferAuthorization{
+		LeaseResourceVersion: consent.Consent.LeaseResourceVersion,
+		IssuedAt:             approvedAt,
+		ExpiresAt:            approvedAt.Add(2 * time.Minute),
+	}, release, consent, destinationPrivate, sourcePublic, approvedAt)
+	if err != nil {
+		t.Fatalf("fresh short-lived authorization rejected after approval delay: %v", err)
+	}
+	if err = VerifyRegistrationTransferAuthorization(authorization, release, consent, destinationPublic, sourcePublic, approvedAt.Add(2*time.Minute)); err == nil {
+		t.Fatal("expired execution authorization remained valid")
+	}
+}
+
 func TestRegistrationTransferRejectsUntrustedWrongOrReplayedEvidence(t *testing.T) {
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 	release, consent, authorization, sourcePublic, _, destinationPublic, _ := transferFixture(t, now)

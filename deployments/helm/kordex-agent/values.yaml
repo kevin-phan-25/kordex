@@ -35,6 +35,16 @@ mtls:
   clientCertificateSecretName: ""
   serverCASecretName: ""
   serverName: ""
+# Optional, separate destination Hub transport used only during a signed
+# cross-Hub registration transfer. Its client certificate and CA are distinct
+# from the source Hub transport identity.
+hubTransfer:
+  enabled: false
+  controlPlaneURL: ""
+  mtls:
+    clientCertificateSecretName: ""
+    serverCASecretName: ""
+    serverName: ""
 telemetry:
   # Empty disables OTLP/HTTP export. Restricted egress must allow the reviewed collector.
   otlpEndpoint: ""

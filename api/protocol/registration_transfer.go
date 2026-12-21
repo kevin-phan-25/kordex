@@ -16,6 +16,7 @@ const (
 	RegistrationTransferAuthDomain    = "kordex.registration-transfer-authorization.v1\n"
 	RegistrationTransferMaxLifetime   = 24 * time.Hour
 	RegistrationTransferAuthLifetime  = 5 * time.Minute
+	RegistrationTransferReceiptDomain = "kordex.registration-transfer-receipt.v1\n"
 )
 
 // RegistrationTransferRelease is the source Hub's one-time statement that it
@@ -105,6 +106,77 @@ type SignedRegistrationTransferAuthorization struct {
 	Signature     string                            `json:"signature"`
 }
 
+// RegistrationTransferOperatorReceipt proves that the local Operator applied
+// the destination Hub's authorization to the exact Lease and fencing state.
+type RegistrationTransferOperatorReceipt struct {
+	Version                      string    `json:"version"`
+	TransferID                   string    `json:"transferId"`
+	AuthorizationDigest          string    `json:"authorizationDigest"`
+	ManagedClusterID             string    `json:"managedClusterId"`
+	ClusterUID                   string    `json:"clusterUid"`
+	OldRegistrationID            string    `json:"oldRegistrationId"`
+	NewRegistrationID            string    `json:"newRegistrationId"`
+	ExpectedLeaseResourceVersion string    `json:"expectedLeaseResourceVersion"`
+	LeaseResourceVersion         string    `json:"leaseResourceVersion"`
+	ExpectedFencingGeneration    int64     `json:"expectedFencingGeneration"`
+	FencingGeneration            int64     `json:"fencingGeneration"`
+	OperationDigest              string    `json:"operationDigest"`
+	TransferredAt                time.Time `json:"transferredAt"`
+	KeyID                        string    `json:"keyId"`
+}
+
+type SignedRegistrationTransferOperatorReceipt struct {
+	Receipt   RegistrationTransferOperatorReceipt `json:"receipt"`
+	Signature string                              `json:"signature"`
+}
+
+func (r RegistrationTransferOperatorReceipt) Validate() bool {
+	return r.Version == Version && ValidUUID(r.TransferID) && validDigest(r.AuthorizationDigest) &&
+		ValidUUID(r.ManagedClusterID) && r.ClusterUID != "" && len(r.ClusterUID) <= 128 &&
+		ValidUUID(r.OldRegistrationID) && ValidUUID(r.NewRegistrationID) && r.OldRegistrationID != r.NewRegistrationID &&
+		r.ExpectedLeaseResourceVersion != "" && len(r.ExpectedLeaseResourceVersion) <= 64 &&
+		r.LeaseResourceVersion != "" && len(r.LeaseResourceVersion) <= 64 && r.LeaseResourceVersion != r.ExpectedLeaseResourceVersion &&
+		r.ExpectedFencingGeneration >= 0 && r.ExpectedFencingGeneration < math.MaxInt64 && r.FencingGeneration > r.ExpectedFencingGeneration &&
+		validDigest(r.OperationDigest) && !r.TransferredAt.IsZero() && validDigest(r.KeyID)
+}
+
+func RegistrationTransferAuthorizationDigest(auth SignedRegistrationTransferAuthorization) (string, error) {
+	encoded, err := json.Marshal(auth)
+	if err != nil {
+		return "", err
+	}
+	digest := sha256.Sum256(encoded)
+	return hex.EncodeToString(digest[:]), nil
+}
+
+func SignRegistrationTransferOperatorReceipt(receipt RegistrationTransferOperatorReceipt, key ed25519.PrivateKey) (SignedRegistrationTransferOperatorReceipt, error) {
+	if len(key) != ed25519.PrivateKeySize {
+		return SignedRegistrationTransferOperatorReceipt{}, fmt.Errorf("invalid operator transfer receipt key")
+	}
+	receipt.Version = Version
+	receipt.KeyID = KeyID(key.Public().(ed25519.PublicKey))
+	if !receipt.Validate() {
+		return SignedRegistrationTransferOperatorReceipt{}, fmt.Errorf("invalid operator transfer receipt")
+	}
+	encoded, err := json.Marshal(receipt)
+	if err != nil {
+		return SignedRegistrationTransferOperatorReceipt{}, err
+	}
+	return SignedRegistrationTransferOperatorReceipt{Receipt: receipt, Signature: Proof(key, append([]byte(RegistrationTransferReceiptDomain), encoded...))}, nil
+}
+
+func VerifyRegistrationTransferOperatorReceipt(signed SignedRegistrationTransferOperatorReceipt, public ed25519.PublicKey) error {
+	r := signed.Receipt
+	if len(public) != ed25519.PublicKeySize || r.KeyID != KeyID(public) || !r.Validate() {
+		return fmt.Errorf("invalid operator transfer receipt")
+	}
+	encoded, err := json.Marshal(r)
+	if err != nil || len(signed.Signature) != 86 || !VerifyProof(public, append([]byte(RegistrationTransferReceiptDomain), encoded...), signed.Signature) {
+		return fmt.Errorf("invalid operator transfer receipt signature")
+	}
+	return nil
+}
+
 func (r RegistrationTransferRelease) ValidateAt(now time.Time) error {
 	oldKey, err := DecodeKey(r.OldIdentityPublicKey)
 	if err != nil || KeyID(oldKey) != r.OldIdentityKeyID {
@@ -180,7 +252,8 @@ func (c RegistrationTransferOperatorConsent) ValidateAgainst(release Registratio
 		c.LeaseResourceVersion == "" || len(c.LeaseResourceVersion) > 64 || c.FencingGeneration != release.FencingGeneration ||
 		c.OperationDigest != release.OperationDigest || !validDigest(c.OperationDigest) ||
 		c.ActiveOperationCount != 0 || c.ActiveReservationCount != 0 || c.ObservedAt.IsZero() ||
-		c.ObservedAt.After(now.Add(ClockSkew)) || now.Sub(c.ObservedAt) > RegistrationTransferAuthLifetime {
+		c.ObservedAt.Before(release.IssuedAt.Add(-ClockSkew)) || !c.ObservedAt.Before(release.ExpiresAt) ||
+		c.ObservedAt.After(now.Add(ClockSkew)) || now.Sub(c.ObservedAt) > RegistrationTransferMaxLifetime {
 		return fmt.Errorf("local operator did not verify a matching quiescent source Lease")
 	}
 	return nil

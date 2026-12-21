@@ -91,6 +91,27 @@ spec:
                 configMapKeyRef:
                   name: kordex-agent-settings
                   key: mtlsEnabled
+            - name: KORDEX_TRANSFER_MTLS_ENABLED
+              valueFrom:
+                configMapKeyRef:
+                  name: kordex-agent-settings
+                  key: transferMTLSEnabled
+            - name: KORDEX_TRANSFER_CONTROL_PLANE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: kordex-agent-settings
+                  key: transferControlPlaneURL
+            - name: KORDEX_TRANSFER_MTLS_CLIENT_CERT_FILE
+              value: /var/run/kordex/transfer-mtls-client/tls.crt
+            - name: KORDEX_TRANSFER_MTLS_CLIENT_KEY_FILE
+              value: /var/run/kordex/transfer-mtls-client/tls.key
+            - name: KORDEX_TRANSFER_MTLS_SERVER_CA_FILE
+              value: /var/run/kordex/transfer-mtls-ca/ca.crt
+            - name: KORDEX_TRANSFER_MTLS_SERVER_NAME
+              valueFrom:
+                configMapKeyRef:
+                  name: kordex-agent-settings
+                  key: transferMTLSServerName
             - name: KORDEX_CONTROL_PLANE_URL
               valueFrom:
                 configMapKeyRef:
@@ -141,6 +162,12 @@ spec:
             - name: identity
               mountPath: /var/run/kordex/identity
               readOnly: true
+            - name: transfer-mtls-client
+              mountPath: /var/run/kordex/transfer-mtls-client
+              readOnly: true
+            - name: transfer-mtls-ca
+              mountPath: /var/run/kordex/transfer-mtls-ca
+              readOnly: true
       volumes:
         - name: enrollment
           secret:
@@ -157,3 +184,21 @@ spec:
             items:
               - key: state.json
                 path: state.json
+        - name: transfer-mtls-client
+          secret:
+            secretName: kordex-transfer-mtls-client
+            defaultMode: 0440
+            optional: true
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+        - name: transfer-mtls-ca
+          secret:
+            secretName: kordex-transfer-mtls-ca
+            defaultMode: 0444
+            optional: true
+            items:
+              - key: ca.crt
+                path: ca.crt

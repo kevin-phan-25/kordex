@@ -9,6 +9,11 @@ data:
   clusterID: REPLACE_WITH_REGISTERED_CLUSTER_UUID
   managedClusterID: REPLACE_WITH_REGISTERED_CLUSTER_UUID
   controlPlaneURL: https://REPLACE_WITH_MANAGEMENT_HOST
+  # Configure only for an approved cross-Hub transfer. The separate transport
+  # Secrets are optional until an administrator explicitly enables transfer.
+  transferControlPlaneURL: ""
+  transferMTLSEnabled: "false"
+  transferMTLSServerName: ""
   maintenanceEnabled: "false"
   identityRenewalWindow: 12h
   gatewayAuthRequired: "false"

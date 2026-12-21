@@ -47,6 +47,10 @@ func Routes() []Route {
 		{http.MethodGet, "/v1/agent/registration-recovery/authorization"},
 		{http.MethodPost, "/v1/agent/registration-recovery/evidence"},
 		{http.MethodPost, "/v1/agent/registration-recovery/complete"},
+		{http.MethodGet, "/v1/agent/hub-registration-transfer/release"},
+		{http.MethodPost, "/v1/agent/hub-registration-transfer/consent"},
+		{http.MethodGet, "/v1/agent/hub-registration-transfer/authorization"},
+		{http.MethodPost, "/v1/agent/hub-registration-transfer/complete"},
 	}
 }
 
@@ -644,7 +648,7 @@ func validateHeaders(r *http.Request, route Route, clusterID string, recoveryOnl
 		return fmt.Errorf("signed cluster header required")
 	}
 	if recoveryOnly {
-		if !isRegistrationRecoveryRoute(route.Path) || !validUUID(values[0]) || values[0] == clusterID {
+		if !isRegistrationRecoveryRoute(route.Path) || !validUUID(values[0]) || values[0] == clusterID || !validDigest(r.Header.Get("X-Kordex-Key")) {
 			return fmt.Errorf("recovery-only mapping cannot use this route or registration")
 		}
 	} else if values[0] != clusterID {
@@ -655,7 +659,9 @@ func validateHeaders(r *http.Request, route Route, clusterID string, recoveryOnl
 
 func isRegistrationRecoveryRoute(path string) bool {
 	switch path {
-	case "/v1/agent/registration-recovery/authorization", "/v1/agent/registration-recovery/evidence", "/v1/agent/registration-recovery/complete":
+	case "/v1/agent/registration-recovery/authorization", "/v1/agent/registration-recovery/evidence", "/v1/agent/registration-recovery/complete",
+		"/v1/agent/hub-registration-transfer/release", "/v1/agent/hub-registration-transfer/consent",
+		"/v1/agent/hub-registration-transfer/authorization", "/v1/agent/hub-registration-transfer/complete":
 		return true
 	default:
 		return false
@@ -670,20 +676,55 @@ func recoveryBodyMatchesMapping(path string, body []byte, mappedCluster, request
 		OldClusterID     string `json:"oldClusterId"`
 		NewClusterID     string `json:"newClusterId"`
 		NewIdentityKeyID string `json:"newIdentityKeyId"`
-		TransferReceipt  struct {
+		TransferID       string `json:"transferId"`
+		OperatorConsent  struct {
+			Consent struct {
+				TransferID       string `json:"transferId"`
+				ObservedHolderID string `json:"observedHolderId"`
+			} `json:"consent"`
+		} `json:"operatorConsent"`
+		TransferReceipt struct {
 			Receipt struct {
+				TransferID        string `json:"transferId"`
 				OldRegistrationID string `json:"oldRegistrationId"`
+				NewRegistrationID string `json:"newRegistrationId"`
 			} `json:"receipt"`
 		} `json:"transferReceipt"`
+		Receipt struct {
+			TransferID        string `json:"transferId"`
+			OldRegistrationID string `json:"oldRegistrationId"`
+			NewRegistrationID string `json:"newRegistrationId"`
+		} `json:"receipt"`
 	}
 	if json.Unmarshal(body, &binding) != nil {
 		return false
 	}
-	oldClusterID := binding.OldClusterID
-	if path == "/v1/agent/registration-recovery/complete" {
-		oldClusterID = binding.TransferReceipt.Receipt.OldRegistrationID
+	switch path {
+	case "/v1/agent/registration-recovery/evidence":
+		return binding.OldClusterID == mappedCluster && binding.NewClusterID == requestCluster && binding.NewIdentityKeyID == requestKey
+	case "/v1/agent/registration-recovery/complete":
+		return binding.TransferReceipt.Receipt.OldRegistrationID == mappedCluster && binding.NewClusterID == requestCluster && binding.NewIdentityKeyID == requestKey
+	case "/v1/agent/hub-registration-transfer/consent":
+		return validUUID(binding.TransferID) && binding.OperatorConsent.Consent.TransferID == binding.TransferID &&
+			binding.OperatorConsent.Consent.ObservedHolderID == mappedCluster && validUUID(requestCluster) &&
+			requestCluster != mappedCluster && validDigest(requestKey)
+	case "/v1/agent/hub-registration-transfer/complete":
+		return binding.Receipt.OldRegistrationID == mappedCluster && binding.Receipt.NewRegistrationID == requestCluster && binding.Receipt.TransferID != "" && validUUID(binding.Receipt.TransferID) && validUUID(requestCluster) && validDigest(requestKey)
+	default:
+		return false
 	}
-	return (path == "/v1/agent/registration-recovery/evidence" || path == "/v1/agent/registration-recovery/complete") && oldClusterID == mappedCluster && binding.NewClusterID == requestCluster && binding.NewIdentityKeyID == requestKey
+}
+
+func validDigest(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for _, c := range value {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func isUntrustedIdentityHeader(lower string) bool {
