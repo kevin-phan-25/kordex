@@ -1,6 +1,6 @@
 'use client'
 
-import {useMemo, useState} from 'react'
+import {useEffect, useMemo, useState} from 'react'
 import {Check, Clipboard, LoaderCircle, RefreshCw, ShieldAlert, ShieldCheck} from 'lucide-react'
 import type {Fleet, Site} from '../lib/types'
 
@@ -9,6 +9,7 @@ type Transfer = {
   clusterId: string
   direction: string
   state: string
+  approvalPolicy?: 'two_person' | 'single_owner'
   destinationHubKeyId: string
   initiatedBy: string
   approvedBy?: string
@@ -59,11 +60,22 @@ export function HubTransferWorkflow({
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<{kind: 'success' | 'error'; text: string} | null>(null)
   const [copied, setCopied] = useState(false)
+  const [governance, setGovernance] = useState<{mode: 'two_person' | 'single_owner'; enterpriseTwoPersonEnforced: boolean} | null>(null)
 
   const sourceCluster = useMemo(() => clusters.find(item => item.id === clusterId), [clusters, clusterId])
   const stepUpReturn = `/hub-transfer${clusterId ? `?clusterId=${encodeURIComponent(clusterId)}` : ''}`
   const stepUpHref = `/api/auth/login?step_up=1&return_to=${encodeURIComponent(stepUpReturn)}`
   const sameInitiator = Boolean(transfer && transfer.initiatedBy === actor)
+  const sameOwnerTransferAllowed = Boolean(governance?.mode === 'single_owner' && !governance.enterpriseTwoPersonEnforced && transfer?.approvalPolicy === 'single_owner')
+  const maySelfApprove = sameInitiator && sameOwnerTransferAllowed
+
+  useEffect(() => {
+    let active = true
+    void request<{mode: 'two_person' | 'single_owner'; enterpriseTwoPersonEnforced: boolean}>(`organizations/${encodeURIComponent(organizationId)}/recovery-policy`, 'GET')
+      .then(value => { if (active) setGovernance(value) })
+      .catch(() => { if (active) setGovernance(null) })
+    return () => { active = false }
+  }, [organizationId])
 
   async function act(work: () => Promise<void>) {
     setBusy(true)
@@ -137,7 +149,7 @@ export function HubTransferWorkflow({
 
   return <section className="card" aria-labelledby="hub-transfer-title">
     <div className="card-header">
-      <div><h2 id="hub-transfer-title">Transfer Hub authority</h2><p className="form-note">Preserves the permanent cluster identity. Source release, a distinct human approval, verified destination identity, and local Operator consent are required.</p></div>
+      <div><h2 id="hub-transfer-title">Transfer Hub authority</h2><p className="form-note">Preserves the permanent cluster identity. Source relinquishment and destination activation each require fresh recovery MFA, a verified destination, and independent local Operator consent.</p></div>
       <ShieldAlert size={19} aria-hidden="true" />
     </div>
     <div className="form-grid">
@@ -161,12 +173,16 @@ export function HubTransferWorkflow({
       <button className="button" type="button" disabled={busy || !clusterId || !transferId} onClick={() => void refresh()}>
         {busy ? <LoaderCircle size={14} /> : <RefreshCw size={14} />}Refresh source status
       </button>
-      <button className="button" type="button" disabled={busy || !transfer || sameInitiator || transfer.state !== 'PendingApproval'} onClick={() => void approveSource()}>
+      <button className="button" type="button" disabled={busy || !transfer || sameInitiator && !maySelfApprove || transfer.state !== 'PendingApproval'} onClick={() => void approveSource()}>
         {busy ? <LoaderCircle size={14} /> : <ShieldCheck size={14} />}Approve source relinquishment
       </button>
     </div>
-    {transfer && <div className="banner info" role="status">{sourceCluster?.name ?? 'Cluster'} · {transfer.direction} · {transfer.state} · transfer {transfer.transferId}. Source and destination approval must be performed by a different administrator from the initiator.</div>}
-    {sameInitiator && transfer?.state === 'PendingApproval' && <div className="banner warning" role="status">A different authorized administrator must approve source relinquishment. Single-owner recovery policy does not approve Hub transfers.</div>}
+    {governance && <div className="banner info" role="status">Organization transfer governance: {governance.mode === 'single_owner' ? 'single-owner personal/development profile' : 'two-person approval'}{governance.enterpriseTwoPersonEnforced ? ' · deployment policy enforces two-person approval' : ''}. A transfer records and signs the selected profile for each Hub.</div>}
+    {!governance && <div className="banner warning" role="status">Transfer governance could not be verified. Approval stays unavailable until the organization policy can be read.</div>}
+    {governance && <p className="form-note">Change this profile only in <a href="/recovery/identity">Recovery Governance</a>, using fresh recovery MFA. Enterprise deployment policy cannot be overridden here.</p>}
+    {transfer && <div className="banner info" role="status">{sourceCluster?.name ?? 'Cluster'} · {transfer.direction} · {transfer.state} · {transfer.approvalPolicy ?? 'governance not reported'} · transfer {transfer.transferId}.</div>}
+    {sameInitiator && transfer?.state === 'PendingApproval' && !maySelfApprove && <div className="banner warning" role="status">A different authorized administrator must approve source relinquishment. Single-owner approval is available only when the organization explicitly enables that profile and deployment policy permits it.</div>}
+    {sameInitiator && transfer?.state === 'PendingApproval' && maySelfApprove && <div className="banner warning" role="status">You may authorize source relinquishment as the single owner after fresh recovery MFA. The local Operator must still independently consent, and the destination requires its own explicit authorization.</div>}
     {packageText && <div className="form-grid">
       <label>Signed transfer package for the destination Hub
         <textarea className="input monospace" rows={8} readOnly value={packageText} />
@@ -187,8 +203,9 @@ export function HubTransferWorkflow({
       <button className="button primary" type="button" disabled={busy || !importText || !fleetId || !siteId || !name.trim()} onClick={() => void importTransfer()}>{busy ? <LoaderCircle size={14} /> : <ShieldCheck size={14} />}Import transfer</button>
     </div>
     {transfer?.direction === 'Destination' && <div className="form-grid" style={{marginTop: 16}}>
-      <button className="button primary" type="button" disabled={busy || transfer.state !== 'Imported' || sameInitiator} onClick={() => void authorizeDestination()}>{busy ? <LoaderCircle size={14} /> : <ShieldCheck size={14} />}Authorize destination</button>
-      {sameInitiator && transfer.state === 'Imported' && <span className="form-note">Destination activation requires a different administrator from the package importer.</span>}
+      <button className="button primary" type="button" disabled={busy || transfer.state !== 'Imported' || sameInitiator && !maySelfApprove} onClick={() => void authorizeDestination()}>{busy ? <LoaderCircle size={14} /> : <ShieldCheck size={14} />}Authorize destination</button>
+      {sameInitiator && transfer.state === 'Imported' && !maySelfApprove && <span className="form-note">Destination activation requires a different administrator unless this organization explicitly uses permitted single-owner governance.</span>}
+      {sameInitiator && transfer.state === 'Imported' && maySelfApprove && <span className="form-note">Fresh recovery MFA is required for destination activation. The local Operator remains an independent veto.</span>}
     </div>}
     {message && <div className={`banner ${message.kind === 'error' ? 'warning' : 'success'}`} role="status">{message.text}</div>}
     <p className="form-note">After authorization, the Agent uses its separately configured destination mTLS transport. The local Operator verifies workload quiescence, cluster UID, signed approvals, trusted Hub keys, and fencing before changing the connection Lease. Maintenance remains subject to the destination policy.</p>

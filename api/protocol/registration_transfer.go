@@ -11,12 +11,15 @@ import (
 )
 
 const (
-	RegistrationTransferReleaseDomain = "kordex.registration-transfer-release.v1\n"
-	RegistrationTransferConsentDomain = "kordex.registration-transfer-operator-consent.v1\n"
-	RegistrationTransferAuthDomain    = "kordex.registration-transfer-authorization.v1\n"
+	RegistrationTransferVersion       = "v2"
+	RegistrationTransferTwoPerson     = "two_person"
+	RegistrationTransferSingleOwner   = "single_owner"
+	RegistrationTransferReleaseDomain = "kordex.registration-transfer-release.v2\n"
+	RegistrationTransferConsentDomain = "kordex.registration-transfer-operator-consent.v2\n"
+	RegistrationTransferAuthDomain    = "kordex.registration-transfer-authorization.v2\n"
 	RegistrationTransferMaxLifetime   = 24 * time.Hour
 	RegistrationTransferAuthLifetime  = 5 * time.Minute
-	RegistrationTransferReceiptDomain = "kordex.registration-transfer-receipt.v1\n"
+	RegistrationTransferReceiptDomain = "kordex.registration-transfer-receipt.v2\n"
 )
 
 // RegistrationTransferRelease is the source Hub's one-time statement that it
@@ -26,6 +29,9 @@ const (
 // authorization. A valid signature alone does not change cluster authority.
 type RegistrationTransferRelease struct {
 	Version                   string    `json:"version"`
+	ApprovalPolicy            string    `json:"approvalPolicy"`
+	InitiatedBy               string    `json:"initiatedBy"`
+	ApprovedBy                string    `json:"approvedBy"`
 	TransferID                string    `json:"transferId"`
 	SourceHubKeyID            string    `json:"sourceHubKeyId"`
 	DestinationHubKeyID       string    `json:"destinationHubKeyId"`
@@ -82,6 +88,9 @@ type SignedRegistrationTransferOperatorConsent struct {
 // The local Operator remains the only writer allowed to apply it.
 type RegistrationTransferAuthorization struct {
 	Version              string    `json:"version"`
+	ApprovalPolicy       string    `json:"approvalPolicy"`
+	ImportedBy           string    `json:"importedBy"`
+	AuthorizedBy         string    `json:"authorizedBy"`
 	TransferID           string    `json:"transferId"`
 	DestinationHubKeyID  string    `json:"destinationHubKeyId"`
 	ReleaseDigest        string    `json:"releaseDigest"`
@@ -131,7 +140,7 @@ type SignedRegistrationTransferOperatorReceipt struct {
 }
 
 func (r RegistrationTransferOperatorReceipt) Validate() bool {
-	return r.Version == Version && ValidUUID(r.TransferID) && validDigest(r.AuthorizationDigest) &&
+	return r.Version == RegistrationTransferVersion && ValidUUID(r.TransferID) && validDigest(r.AuthorizationDigest) &&
 		ValidUUID(r.ManagedClusterID) && r.ClusterUID != "" && len(r.ClusterUID) <= 128 &&
 		ValidUUID(r.OldRegistrationID) && ValidUUID(r.NewRegistrationID) && r.OldRegistrationID != r.NewRegistrationID &&
 		r.ExpectedLeaseResourceVersion != "" && len(r.ExpectedLeaseResourceVersion) <= 64 &&
@@ -153,7 +162,7 @@ func SignRegistrationTransferOperatorReceipt(receipt RegistrationTransferOperato
 	if len(key) != ed25519.PrivateKeySize {
 		return SignedRegistrationTransferOperatorReceipt{}, fmt.Errorf("invalid operator transfer receipt key")
 	}
-	receipt.Version = Version
+	receipt.Version = RegistrationTransferVersion
 	receipt.KeyID = KeyID(key.Public().(ed25519.PublicKey))
 	if !receipt.Validate() {
 		return SignedRegistrationTransferOperatorReceipt{}, fmt.Errorf("invalid operator transfer receipt")
@@ -190,7 +199,9 @@ func (r RegistrationTransferRelease) ValidateAt(now time.Time) error {
 	if err != nil || KeyID(operatorKey) != r.RecoveryOperatorKeyID {
 		return fmt.Errorf("invalid local operator identity")
 	}
-	if r.Version != Version || !ValidUUID(r.TransferID) || !ValidUUID(r.SourceRetirementID) ||
+	if r.Version != RegistrationTransferVersion || !validTransferApproval(r.ApprovalPolicy) || len(r.InitiatedBy) == 0 || len(r.InitiatedBy) > 255 || len(r.ApprovedBy) == 0 || len(r.ApprovedBy) > 255 ||
+		(r.ApprovalPolicy == RegistrationTransferTwoPerson && r.InitiatedBy == r.ApprovedBy) ||
+		!ValidUUID(r.TransferID) || !ValidUUID(r.SourceRetirementID) ||
 		!ValidUUID(r.ManagedClusterID) || !ValidUUID(r.OldRegistrationID) || !ValidUUID(r.NewRegistrationID) ||
 		r.OldRegistrationID == r.NewRegistrationID || !validDigest(r.SourceHubKeyID) || !validDigest(r.DestinationHubKeyID) ||
 		len(r.SourceHubKeyID) > 128 || len(r.DestinationHubKeyID) > 128 || r.SourceHubKeyID == r.DestinationHubKeyID ||
@@ -208,7 +219,7 @@ func SignRegistrationTransferRelease(release RegistrationTransferRelease, key ed
 	if len(key) != ed25519.PrivateKeySize {
 		return SignedRegistrationTransferRelease{}, fmt.Errorf("invalid source Hub signing key")
 	}
-	release.Version = Version
+	release.Version = RegistrationTransferVersion
 	release.SourceHubKeyID = KeyID(key.Public().(ed25519.PublicKey))
 	if err := release.ValidateAt(release.IssuedAt); err != nil {
 		return SignedRegistrationTransferRelease{}, err
@@ -247,7 +258,7 @@ func RegistrationTransferReleaseDigest(signed SignedRegistrationTransferRelease)
 }
 
 func (c RegistrationTransferOperatorConsent) ValidateAgainst(release RegistrationTransferRelease, now time.Time) error {
-	if c.Version != Version || c.TransferID != release.TransferID || c.ManagedClusterID != release.ManagedClusterID ||
+	if c.Version != RegistrationTransferVersion || c.TransferID != release.TransferID || c.ManagedClusterID != release.ManagedClusterID ||
 		c.ClusterUID != release.ClusterUID || c.ObservedHolderID != release.OldRegistrationID ||
 		c.LeaseResourceVersion == "" || len(c.LeaseResourceVersion) > 64 || c.FencingGeneration != release.FencingGeneration ||
 		c.OperationDigest != release.OperationDigest || !validDigest(c.OperationDigest) ||
@@ -266,7 +277,7 @@ func SignRegistrationTransferOperatorConsent(release SignedRegistrationTransferR
 	if err := VerifyRegistrationTransferRelease(release, trustedSource, destinationHubKeyID, now); err != nil {
 		return SignedRegistrationTransferOperatorConsent{}, err
 	}
-	consent.Version = Version
+	consent.Version = RegistrationTransferVersion
 	var err error
 	consent.ReleaseDigest, err = RegistrationTransferReleaseDigest(release)
 	if err != nil {
@@ -326,7 +337,9 @@ func (a RegistrationTransferAuthorization) ValidateAgainst(release SignedRegistr
 	if err != nil || KeyID(newKey) != a.NewIdentityKeyID {
 		return fmt.Errorf("invalid destination Agent identity")
 	}
-	if a.Version != Version || a.TransferID != release.Release.TransferID || a.DestinationHubKeyID != release.Release.DestinationHubKeyID ||
+	if a.Version != RegistrationTransferVersion || !validTransferApproval(a.ApprovalPolicy) || len(a.ImportedBy) == 0 || len(a.ImportedBy) > 255 || len(a.AuthorizedBy) == 0 || len(a.AuthorizedBy) > 255 ||
+		(a.ApprovalPolicy == RegistrationTransferTwoPerson && a.ImportedBy == a.AuthorizedBy) ||
+		a.TransferID != release.Release.TransferID || a.DestinationHubKeyID != release.Release.DestinationHubKeyID ||
 		a.ReleaseDigest != releaseDigest || a.ConsentDigest != consentDigest ||
 		a.ManagedClusterID != release.Release.ManagedClusterID || a.ClusterUID != release.Release.ClusterUID ||
 		a.OldRegistrationID != release.Release.OldRegistrationID || a.NewRegistrationID != release.Release.NewRegistrationID ||
@@ -348,7 +361,7 @@ func SignRegistrationTransferAuthorization(auth RegistrationTransferAuthorizatio
 	if err := VerifyRegistrationTransferOperatorConsent(release, consent, trustedSource, release.Release.DestinationHubKeyID, now); err != nil {
 		return SignedRegistrationTransferAuthorization{}, err
 	}
-	auth.Version = Version
+	auth.Version = RegistrationTransferVersion
 	auth.DestinationHubKeyID = release.Release.DestinationHubKeyID
 	auth.ReleaseDigest, _ = RegistrationTransferReleaseDigest(release)
 	auth.ConsentDigest, _ = RegistrationTransferConsentDigest(consent)
@@ -390,4 +403,8 @@ func VerifyRegistrationTransferAuthorization(auth SignedRegistrationTransferAuth
 		return fmt.Errorf("invalid destination Hub transfer authorization")
 	}
 	return nil
+}
+
+func validTransferApproval(mode string) bool {
+	return mode == RegistrationTransferTwoPerson || mode == RegistrationTransferSingleOwner
 }

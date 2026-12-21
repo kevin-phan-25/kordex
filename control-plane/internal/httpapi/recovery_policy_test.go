@@ -153,3 +153,42 @@ func TestRecoveryStepUpRequiresConfiguredRecentACR(t *testing.T) {
 		t.Fatal("candidate retirement must require operator authority")
 	}
 }
+
+func TestTransferRequiresFreshRecoveryAuthenticationAndHonorsDeploymentProfile(t *testing.T) {
+	now := time.Now().UTC()
+	org := "80bd80f9-f097-4474-86f4-b80986fd5423"
+	path := "/v1/organizations/" + org + "/clusters/22222222-2222-4222-8222-222222222222/hub-registration-transfers"
+	claims := recoveryContextFixture{claims: map[string]Principal{
+		"fresh": {Subject: "owner", ACR: "urn:kordex:recovery:mfa", AuthTime: now},
+		"stale": {Subject: "owner", ACR: "urn:kordex:recovery:mfa", AuthTime: now.Add(-6 * time.Minute)},
+	}}
+	repos := []*recoveryPolicyAuthRepo{
+		{authorizationRepo: authorizationRepo{Repository: &fakeRepo{}}, mode: store.RecoveryApprovalSingleOwner, roles: map[string]string{"owner": "administrator"}},
+		{authorizationRepo: authorizationRepo{Repository: &fakeRepo{}}, mode: store.RecoveryApprovalTwoPerson, roles: map[string]string{"owner": "administrator"}},
+	}
+	tests := []struct {
+		name       string
+		repo       *recoveryPolicyAuthRepo
+		options    Options
+		token      string
+		wantStatus int
+		wantCode   string
+	}{
+		{name: "stale MFA rejected before transfer mutation", repo: repos[1], options: Options{Verifier: claims, RecoveryRequiredACR: "urn:kordex:recovery:mfa", AllowSingleOwnerRecovery: true}, token: "stale", wantStatus: http.StatusForbidden, wantCode: "recovery_auth_time_stale"},
+		{name: "enterprise deployment cannot use single-owner transfer", repo: repos[0], options: Options{Verifier: claims, RecoveryRequiredACR: "urn:kordex:recovery:mfa"}, token: "fresh", wantStatus: http.StatusForbidden, wantCode: "two_person_recovery_required_by_deployment"},
+		{name: "explicit development profile reaches transfer handler", repo: repos[0], options: Options{Verifier: claims, RecoveryRequiredACR: "urn:kordex:recovery:mfa", AllowSingleOwnerRecovery: true}, token: "fresh", wantStatus: http.StatusServiceUnavailable, wantCode: "hub_registration_transfer_unavailable"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := NewWithOptions(tc.repo, "", "Kordex", slog.New(slog.NewTextHandler(io.Discard, nil)), tc.options)
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"destinationHubKeyId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`))
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+			if w.Code != tc.wantStatus || !strings.Contains(w.Body.String(), tc.wantCode) {
+				t.Fatalf("transfer auth status=%d body=%s want status=%d code=%s", w.Code, w.Body.String(), tc.wantStatus, tc.wantCode)
+			}
+		})
+	}
+}

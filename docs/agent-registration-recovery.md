@@ -59,6 +59,29 @@ completed recovery keeps the existing permanent cluster registration and audit
 history, advances fencing, and rejects the old identity and revoked recovery
 key. If these prerequisites cannot be produced, the recovery remains blocked.
 
+## Cross-Hub transfer governance
+
+Hub authority transfer uses this same organization governance setting on each
+Hub. `two_person` is the default: the source initiator and source releaser must
+be different administrators, and the destination importer and activator must
+also be different administrators. Each human mutation requires the configured
+recent strong-authentication ACR. A personal or development Hub may use
+`single_owner` only when its deployment explicitly allows it and its
+organization has explicitly changed the audited recovery policy. In that
+profile the same owner separately authorizes source relinquishment and
+destination activation with fresh step-up authentication; the source and
+destination policy snapshots and actor identities are included in signed
+transfer protocol v2 packages. Enterprise enforcement rejects single-owner
+configuration and transfer even if a database row is altered. A pending
+transfer prevents governance changes through the supported policy API.
+
+Both profiles retain the permanent cluster UID, signed source release,
+independent local Operator consent, operation/reservation quiescence, Lease
+resourceVersion binding, destination trust-key check, fencing advancement,
+short-lived authorization, replay checks, and old-credential rejection. The
+destination does not receive execution authority until its signed authorization
+is applied by the cluster-local Operator.
+
 ## Organization decision
 
 The operator starts a recovery using the permanent managed-cluster ID and
@@ -133,6 +156,24 @@ resourceVersion-guarded transfer after its independent live checks.
 For a suspected recovery-key compromise, complete the separately authorized
 recovery-key rotation first. The registration recovery page does not rotate
 keys, cancel relay containment, enable maintenance, or restore an old identity.
+
+## Hub transfer CLI
+
+The `kordex transfer` command group uses the existing recovery-governance API
+and verifies TLS against the supplied CA. It reads the existing current-user
+token file; the Management API still verifies the signed OIDC ACR and freshness
+on every mutating request. Tokens are not accepted as command-line values.
+
+The source sequence is `kordex transfer policy-get`, `initiate`,
+`approve-source`, then `export-package`. Export waits until the local Operator
+has independently supplied consent. The package is created with mode `0600`,
+refuses symlinked or existing output files, and contains signed public transfer
+evidence only. At the destination, `kordex transfer import` creates the
+observe-only registration; `kordex transfer authorize-destination` is a
+separate action subject to destination governance and fresh recovery step-up.
+`kordex transfer status` reads current state. Single-owner mode does not remove
+the local Operator veto or combine source and destination authorization into
+one implicit action.
 
 ## Local enforcement
 
