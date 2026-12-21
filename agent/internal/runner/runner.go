@@ -315,6 +315,19 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 			}
 			if attempted {
 				recoveryAttempted = true
+				// Recovery may durably select a destination Hub transport. Refresh
+				// the Agent state and CAS revision before the remainder of this cycle
+				// saves inventory, so a stale in-memory copy cannot undo that choice.
+				refreshed, refreshErr := r.Store.Load(ctx)
+				if refreshErr != nil {
+					return fmt.Errorf("reload Agent state after registration recovery: %w", refreshErr)
+				}
+				if refreshed.ClusterID != r.Client.ClusterID || refreshed.ClusterUID != uid {
+					return fmt.Errorf("Agent identity changed unexpectedly during registration recovery")
+				}
+				s = refreshed
+				private = ed25519.PrivateKey(s.PrivateKey)
+				r.observeIdentity(&s)
 				identity, err = r.Client.Identity(ctx, private)
 			}
 		}

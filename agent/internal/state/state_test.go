@@ -171,15 +171,16 @@ func TestValidateRejectsPartialOrResettingIdentityState(t *testing.T) {
 		t.Fatalf("empty first-run state rejected: %v", err)
 	}
 	for name, state := range map[string]State{
-		"cluster ID without key":          {ClusterID: valid.ClusterID, ClusterUID: valid.ClusterUID},
-		"UID without key":                 {ClusterUID: valid.ClusterUID},
-		"key without cluster ID":          {ClusterUID: valid.ClusterUID, PrivateKey: key},
-		"key without cluster UID":         {ClusterID: valid.ClusterID, PrivateKey: key},
-		"version without identity":        {Version: 1},
-		"pending key without current key": {PendingKey: pending},
-		"duplicate rotation key":          {ClusterID: valid.ClusterID, ClusterUID: valid.ClusterUID, PrivateKey: key, PendingKey: key},
-		"inconsistent current key bytes":  {ClusterID: valid.ClusterID, ClusterUID: valid.ClusterUID, PrivateKey: make([]byte, ed25519.PrivateKeySize)},
-		"inconsistent pending key bytes":  {ClusterID: valid.ClusterID, ClusterUID: valid.ClusterUID, PrivateKey: key, PendingKey: make([]byte, ed25519.PrivateKeySize)},
+		"cluster ID without key":              {ClusterID: valid.ClusterID, ClusterUID: valid.ClusterUID},
+		"UID without key":                     {ClusterUID: valid.ClusterUID},
+		"key without cluster ID":              {ClusterUID: valid.ClusterUID, PrivateKey: key},
+		"key without cluster UID":             {ClusterID: valid.ClusterID, PrivateKey: key},
+		"version without identity":            {Version: 1},
+		"transfer transport without identity": {HubTransferTransport: true},
+		"pending key without current key":     {PendingKey: pending},
+		"duplicate rotation key":              {ClusterID: valid.ClusterID, ClusterUID: valid.ClusterUID, PrivateKey: key, PendingKey: key},
+		"inconsistent current key bytes":      {ClusterID: valid.ClusterID, ClusterUID: valid.ClusterUID, PrivateKey: make([]byte, ed25519.PrivateKeySize)},
+		"inconsistent pending key bytes":      {ClusterID: valid.ClusterID, ClusterUID: valid.ClusterUID, PrivateKey: key, PendingKey: make([]byte, ed25519.PrivateKeySize)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if err := state.Validate(); err == nil {

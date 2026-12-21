@@ -31,6 +31,7 @@ import (
 	"kordex.local/agent/internal/operations"
 	"kordex.local/agent/internal/runner"
 	"kordex.local/agent/internal/state"
+	"kordex.local/api/protocol"
 )
 
 func envOrDefault(name, fallback string) string {
@@ -183,6 +184,13 @@ func run(logger *slog.Logger) error {
 		}
 		durable = &state.ProjectedSecretStore{Client: kube, Namespace: namespace, Name: name, Path: path}
 	}
+	storedIdentity, err := durable.Load(context.Background())
+	if err != nil {
+		return fmt.Errorf("load durable agent identity state: %w", err)
+	}
+	if err = adoptPersistedHubTransferTransport(remote, transferRemote, storedIdentity); err != nil {
+		return err
+	}
 	// Policy and Operator capability reports are read-only observations. Keep
 	// them available in the default maintenance-disabled profile so the Hub can
 	// distinguish an empty policy catalog from missing or stale evidence.
@@ -193,7 +201,7 @@ func run(logger *slog.Logger) error {
 		OperatorLease:              kube.CoordinationV1().Leases(namespace),
 		MaintenanceDeliveryEnabled: &maintenanceDeliveryEnabled,
 	}
-	operationBridge := &operations.Bridge{Remote: remote, TransferRemote: transferRemote, Dynamic: dynamicClient, Kubernetes: kube, Namespace: namespace, ManagedClusterID: envOrDefault("KORDEX_MANAGED_CLUSTER_ID", remote.ClusterID)}
+	operationBridge := &operations.Bridge{Remote: remote, TransferRemote: transferRemote, Dynamic: dynamicClient, Kubernetes: kube, StateStore: durable, Namespace: namespace, ManagedClusterID: envOrDefault("KORDEX_MANAGED_CLUSTER_ID", remote.ClusterID)}
 	renewalWindow, err := runner.ParseRenewalWindow(os.Getenv("KORDEX_AGENT_IDENTITY_RENEWAL_WINDOW"))
 	if err != nil {
 		return err
@@ -274,6 +282,22 @@ func run(logger *slog.Logger) error {
 			return fmt.Errorf("worker did not stop after leadership ended")
 		}
 	default:
+	}
+	return nil
+}
+
+func adoptPersistedHubTransferTransport(remote, transferRemote *client.Client, saved state.State) error {
+	if !saved.HubTransferTransport {
+		return nil
+	}
+	if remote == nil || transferRemote == nil || !protocol.ValidUUID(saved.ClusterID) ||
+		!protocol.ValidUUID(saved.ManagedClusterID) || remote.ClusterID != saved.ConfiguredRegistrationID && remote.ClusterID != saved.ClusterID {
+		return fmt.Errorf("persisted Hub transfer transport is inconsistent; refusing source Hub fallback")
+	}
+	remote.ClusterID = saved.ClusterID
+	transferRemote.ClusterID = saved.ClusterID
+	if err := remote.AdoptTransport(transferRemote); err != nil {
+		return fmt.Errorf("restore persisted destination Hub transport: %w", err)
 	}
 	return nil
 }

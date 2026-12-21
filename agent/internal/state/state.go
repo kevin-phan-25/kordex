@@ -32,10 +32,14 @@ type State struct {
 	// ClusterID may advance while this deployment anchor remains stable.
 	ConfiguredRegistrationID string `json:"configuredRegistrationId,omitempty"`
 	ManagedClusterID         string `json:"managedClusterId,omitempty"`
-	ClusterUID               string `json:"clusterUid"`
-	PrivateKey               []byte `json:"privateKey"`
-	PendingKey               []byte `json:"pendingKey,omitempty"`
-	EnrollmentPending        bool   `json:"enrollmentPending,omitempty"`
+	// HubTransferTransport records that a verified, Operator-receipted Hub
+	// transfer selected the separately provisioned destination transport. The
+	// Agent must fail closed rather than return to the source Hub after restart.
+	HubTransferTransport bool   `json:"hubTransferTransport,omitempty"`
+	ClusterUID           string `json:"clusterUid"`
+	PrivateKey           []byte `json:"privateKey"`
+	PendingKey           []byte `json:"pendingKey,omitempty"`
+	EnrollmentPending    bool   `json:"enrollmentPending,omitempty"`
 	// RecoveryPending means the expired registration was replaced locally by
 	// a fresh candidate key. The old registration remains recorded here only as
 	// a public identifier so the Operator can compare the protected Lease. The
@@ -63,7 +67,7 @@ func (s State) Validate() error {
 		return fmt.Errorf("invalid inventory version")
 	}
 	if len(s.PrivateKey) == 0 {
-		if s.ClusterID != "" || s.ConfiguredRegistrationID != "" || s.ManagedClusterID != "" || s.ClusterUID != "" || len(s.PendingKey) != 0 || s.EnrollmentPending || s.RecoveryPending || s.RecoveryOldRegistrationID != "" || s.RecoveryStartedAt != nil || s.Version != 0 || s.IdentityExpiresAt != nil || s.IdentityRenewalWindowSeconds != 0 || s.IdentityLastRotatedAt != nil || s.IdentityLastRenewalFailureAt != nil || s.IdentityLastRenewalFailureCode != "" {
+		if s.ClusterID != "" || s.ConfiguredRegistrationID != "" || s.ManagedClusterID != "" || s.HubTransferTransport || s.ClusterUID != "" || len(s.PendingKey) != 0 || s.EnrollmentPending || s.RecoveryPending || s.RecoveryOldRegistrationID != "" || s.RecoveryStartedAt != nil || s.Version != 0 || s.IdentityExpiresAt != nil || s.IdentityRenewalWindowSeconds != 0 || s.IdentityLastRotatedAt != nil || s.IdentityLastRenewalFailureAt != nil || s.IdentityLastRenewalFailureCode != "" {
 			return fmt.Errorf("incomplete stored agent identity")
 		}
 		return nil

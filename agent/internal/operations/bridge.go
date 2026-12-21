@@ -28,6 +28,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"kordex.local/agent/internal/client"
+	"kordex.local/agent/internal/state"
 	operations "kordex.local/api/operations/v1alpha1"
 	"kordex.local/api/protocol"
 )
@@ -45,6 +46,7 @@ type Bridge struct {
 	TransferRemote   *client.Client
 	Dynamic          dynamic.Interface
 	Kubernetes       kubernetes.Interface
+	StateStore       state.Store
 	Namespace        string
 	ManagedClusterID string
 }
@@ -562,11 +564,43 @@ func (b *Bridge) completeHubRegistrationTransfer(ctx context.Context, key ed2551
 	if b.TransferRemote == nil {
 		return fmt.Errorf("destination Hub mTLS transport is not configured")
 	}
+	return b.completeAtDestination(ctx, key, receipt)
+}
+
+func (b *Bridge) completeAtDestination(ctx context.Context, key ed25519.PrivateKey, receipt protocol.SignedRegistrationTransferOperatorReceipt) error {
+	if b.Remote == nil || b.TransferRemote == nil {
+		return fmt.Errorf("destination Hub mTLS transport is not configured")
+	}
 	b.TransferRemote.ClusterID = b.Remote.ClusterID
-	if err = b.TransferRemote.Call(ctx, "POST", "/v1/agent/hub-registration-transfer/complete", receipt, nil, key); err != nil {
+	// The local Operator has already applied the signed transfer and advanced
+	// the Lease. Persist the destination choice before the remote completion
+	// request: if its response is lost or the Agent restarts, startup must not
+	// fall back to the relinquished source Hub.
+	if err := persistHubTransferTransport(ctx, b.StateStore, b.Remote.ClusterID, b.ManagedClusterID); err != nil {
+		return fmt.Errorf("persist authorized destination Hub transport: %w", err)
+	}
+	if err := b.TransferRemote.Call(ctx, "POST", "/v1/agent/hub-registration-transfer/complete", receipt, nil, key); err != nil {
 		return err
 	}
 	return b.Remote.AdoptTransport(b.TransferRemote)
+}
+
+func persistHubTransferTransport(ctx context.Context, store state.Store, registrationID, managedClusterID string) error {
+	if store == nil || !protocol.ValidUUID(registrationID) || !protocol.ValidUUID(managedClusterID) {
+		return ErrConnectionLeaseIdentityMismatch
+	}
+	saved, err := store.Load(ctx)
+	if err != nil {
+		return err
+	}
+	if saved.ClusterID != registrationID || saved.ManagedClusterID != managedClusterID {
+		return ErrConnectionLeaseIdentityMismatch
+	}
+	if saved.HubTransferTransport {
+		return nil
+	}
+	saved.HubTransferTransport = true
+	return store.Save(ctx, &saved)
 }
 
 func (b *Bridge) validateLocalHubTransfer(transfer *operations.RegistrationHubTransfer, lease *coordinationv1.Lease) error {
