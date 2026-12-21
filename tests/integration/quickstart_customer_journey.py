@@ -39,6 +39,10 @@ from scripts.quickstart_browser_launcher import (  # noqa: E402
     select_oidc_flow_page,
 )
 from tests.integration.keycloak_totp import keycloak_totp  # noqa: E402
+from tests.integration.quickstart_recovery_auth import (  # noqa: E402
+    classify_verified_otp_stepup,
+    write_recovery_stepup_diagnostic,
+)
 
 SOURCE_SHA = os.environ["GITHUB_SHA"]
 OUT = Path(os.environ["RUNNER_TEMP"]) / "kordex-quickstart-e2e"
@@ -301,8 +305,33 @@ class OIDCBrowser:
     def verify_real_recovery_stepup(self, dashboard_url: str, issuer: str, cluster_id: str,
                                     organization_id: str, state_dir: Path) -> dict[str, Any]:
         """Exercise the imported Keycloak OTP flow and Management API with a disposable CI identity."""
-        admin, subject = prepare_ci_recovery_otp_enrollment(state_dir, issuer)
+        admin: KeycloakAdmin | None = None
+        subject = ""
+        page: Page | None = None
+        otp_seed = ""
+        auth_requests: list[str] = []
+        route_history: list[str] = []
+        failure_stage = "prepare-disposable-identity"
+        stages = {
+            "passwordAuthentication": "not-started",
+            "otpEnrollment": "not-started",
+            "otpVerification": "not-started",
+            "recoveryStepUp": "not-started",
+            "oauthCallback": "not-started",
+            "signedRecoveryAcr": "not-started",
+            "authenticationFreshness": "not-started",
+            "managementApiAuthorization": "not-started",
+        }
+        oidc_contract = {
+            "requiredRecoveryAcr": False,
+            "promptLogin": False,
+            "maxAgeZero": False,
+            "essentialSignedAcr": False,
+        }
+        provider_error_present = False
         try:
+            admin, subject = prepare_ci_recovery_otp_enrollment(state_dir, issuer)
+            failure_stage = "ordinary-session-and-negative-api-check"
             page = self._page(new=True)
             # A newly opened Playwright page starts at about:blank. Relative
             # same-origin API requests from there have no base URL, even
@@ -313,6 +342,7 @@ class OIDCBrowser:
             before = self._dashboard_api(page, "/api/session")
             if before.get("status") != 200 or before.get("payload", {}).get("recoveryVerification", {}).get("status") != "required":
                 raise RuntimeError("Ordinary Quickstart login was not distinguished from recovery step-up")
+            stages["passwordAuthentication"] = "ordinary-session-present-awaiting-step-up"
             cookies_before = page.context.cookies(dashboard_url)
             session_before = next((cookie.get("value") for cookie in cookies_before
                                    if cookie.get("name") == "__Host-kordex_session"), None)
@@ -326,11 +356,14 @@ class OIDCBrowser:
             if ordinary.get("status") != 403 or ordinary_code not in {
                     "recovery_acr_missing", "recovery_acr_mismatch", "recovery_auth_time_stale"}:
                 raise RuntimeError("Management API did not reject recovery candidate retirement without recovery MFA")
+            stages["managementApiAuthorization"] = "ordinary-session-rejected"
 
-            auth_requests: list[str] = []
+            failure_stage = "recovery-step-up-browser-flow"
             auth_endpoint = issuer.rstrip("/") + "/protocol/openid-connect/auth"
             page.on("request", lambda request: auth_requests.append(request.url)
                     if request.url.startswith(auth_endpoint + "?") else None)
+            page.on("framenavigated", lambda frame: route_history.append(safe_browser_route(frame.url))
+                    if frame == page.main_frame and len(route_history) < 40 else None)
             return_to = f"/recovery/identity?clusterId={cluster_id}"
             login_url = dashboard_url.rstrip("/") + "/api/auth/login?" + urlencode({
                 "step_up": "1", "return_to": return_to,
@@ -339,11 +372,13 @@ class OIDCBrowser:
                 page.goto(login_url, wait_until="domcontentloaded", timeout=30000)
             except Exception as exc:
                 raise RuntimeError(f"Recovery step-up navigation failed ({type(exc).__name__})") from None
+            stages["recoveryStepUp"] = "requested"
 
             deadline = time.monotonic() + 90
             password_submitted = False
             otp_submitted = False
             otp_enrollment_submitted = False
+            enrollment_code_submitted = False
             otp_seed = ""
             while time.monotonic() < deadline:
                 current_url = page.url
@@ -354,14 +389,17 @@ class OIDCBrowser:
                 username = page.locator("#username")
                 password = page.locator("#password")
                 if password.count() and password.is_visible() and not password_submitted:
+                    stages["passwordAuthentication"] = "provider-form-seen"
                     if username.count() and username.is_visible():
                         username.fill("kordex-admin")
                     password.fill(PASSWORD)
                     page.locator("#kc-login").click()
                     password_submitted = True
+                    stages["passwordAuthentication"] = "credentials-submitted"
                     continue
                 totp_secret = page.locator("#totpSecret")
                 if totp_secret.count() and not otp_enrollment_submitted:
+                    stages["otpEnrollment"] = "provider-enrollment-form-seen"
                     # This is the disposable CI user's real Keycloak enrollment
                     # page. Keep its generated secret in process memory only;
                     # never place it in logs or journey evidence.
@@ -374,6 +412,7 @@ class OIDCBrowser:
                         raise RuntimeError("Keycloak rendered an invalid disposable OTP enrollment secret") from None
                     code_field = page.locator("#totp, input[name='totp']")
                     code_field.first.fill(keycloak_totp(otp_seed))
+                    enrollment_code_submitted = True
                     label_field = page.locator("#userLabel, input[name='userLabel']")
                     if label_field.count() and label_field.first.is_visible():
                         label_field.first.fill("kordex-ci-recovery-stepup")
@@ -383,6 +422,7 @@ class OIDCBrowser:
                     else:
                         page.locator("#kc-totp-settings-form").locator("button[type='submit'], input[type='submit']").first.click()
                     otp_enrollment_submitted = True
+                    stages["otpEnrollment"] = "real-totp-code-submitted"
                     continue
                 otp = page.locator("#otp, input[name='otp']")
                 if otp.count() and otp.first.is_visible() and not otp_submitted:
@@ -392,19 +432,30 @@ class OIDCBrowser:
                     # enrollment form and is not persisted or returned.
                     if not otp_seed:
                         raise RuntimeError("Disposable OTP seed was unavailable for the live Keycloak challenge")
+                    stages["otpVerification"] = "separate-otp-challenge-seen"
                     otp.first.fill(keycloak_totp(otp_seed))
                     page.locator("#kc-login").click()
                     otp_submitted = True
+                    stages["otpVerification"] = "separate-otp-code-submitted"
                     continue
                 if current.path == "/login" and current.netloc == urlsplit(dashboard_url).netloc:
+                    stages["oauthCallback"] = "returned-to-dashboard-login"
                     raise RuntimeError("Recovery step-up callback returned the Dashboard to login")
+                error_locator = page.locator("#input-error, #kc-error-message, [role='alert']")
+                provider_error_present = provider_error_present or bool(
+                    error_locator.count() and error_locator.first.is_visible()
+                )
                 time.sleep(0.1)
             else:
                 raise RuntimeError("Recovery step-up did not return to the guided recovery page")
 
-            if not password_submitted or not otp_enrollment_submitted or not otp_submitted or len(auth_requests) != 1:
-                raise RuntimeError("Quickstart did not complete one real password, OTP enrollment, and OTP step-up")
+            stages["oauthCallback"] = "guided-recovery-route-reached"
+            if not password_submitted or not otp_enrollment_submitted or not enrollment_code_submitted or len(auth_requests) != 1:
+                raise RuntimeError("Quickstart did not complete one real password, OTP enrollment, and recovery step-up request")
             requested = parse_qs(urlsplit(auth_requests[0]).query)
+            oidc_contract["requiredRecoveryAcr"] = requested.get("acr_values") == [quickstart.RECOVERY_REQUIRED_ACR]
+            oidc_contract["promptLogin"] = requested.get("prompt") == ["login"]
+            oidc_contract["maxAgeZero"] = requested.get("max_age") == ["0"]
             if (requested.get("acr_values") != [quickstart.RECOVERY_REQUIRED_ACR]
                     or requested.get("prompt") != ["login"] or requested.get("max_age") != ["0"]):
                 raise RuntimeError("Dashboard OIDC request did not require the configured fresh recovery ACR")
@@ -412,9 +463,13 @@ class OIDCBrowser:
                 claims = json.loads(requested.get("claims", [""])[0])
             except json.JSONDecodeError:
                 raise RuntimeError("Dashboard OIDC request did not require a signed ID-token ACR claim") from None
+            oidc_contract["essentialSignedAcr"] = claims == {
+                "id_token": {"acr": {"essential": True, "values": [quickstart.RECOVERY_REQUIRED_ACR]}}
+            }
             if claims != {"id_token": {"acr": {"essential": True, "values": [quickstart.RECOVERY_REQUIRED_ACR]}}}:
                 raise RuntimeError("Dashboard OIDC request did not mark the recovery ACR as essential")
 
+            failure_stage = "oauth-callback-and-signed-session-validation"
             after = self._dashboard_api(page, "/api/session")
             verification = after.get("payload", {}).get("recoveryVerification", {})
             cookies_after = page.context.cookies(dashboard_url)
@@ -423,19 +478,53 @@ class OIDCBrowser:
             if (after.get("status") != 200 or verification.get("status") != "active"
                     or not verification.get("expiresAt") or not session_after or session_after == session_before):
                 raise RuntimeError("Fresh Keycloak OTP authentication did not replace the Dashboard session with active recovery assurance")
+            stages["signedRecoveryAcr"] = "management-api-session-validation-passed"
+            stages["authenticationFreshness"] = "active-with-expiry-and-session-rotation-verified"
 
+            failure_stage = "management-api-authorized-operation"
             strong = self._dashboard_api(page, retirement_path, "POST", retirement_body, organization_id)
             if strong.get("status") != 200 or strong.get("payload", {}).get("retiredCandidates") != 0:
                 raise RuntimeError("Management API rejected fresh signed Keycloak recovery assurance")
+            stages["managementApiAuthorization"] = "ordinary-rejected-fresh-assurance-accepted"
+            otp_evidence = classify_verified_otp_stepup(
+                password_submitted=password_submitted,
+                enrollment_submitted=otp_enrollment_submitted,
+                enrollment_code_submitted=enrollment_code_submitted,
+                otp_challenge_submitted=otp_submitted,
+                signed_recovery_acr_active=stages["signedRecoveryAcr"] == "management-api-session-validation-passed",
+                authentication_fresh=stages["authenticationFreshness"] == "active-with-expiry-and-session-rotation-verified",
+                management_api_authorized=stages["managementApiAuthorization"] == "ordinary-rejected-fresh-assurance-accepted",
+            )
+            if not otp_evidence:
+                stages["otpVerification"] = "unproven"
+                raise RuntimeError("Keycloak did not bind a verified OTP interaction to the fresh recovery authorization")
+            stages["otpVerification"] = otp_evidence
             return {
                 "result": "PASS", "provider": "Quickstart Keycloak", "managementAPI": "fresh recovery ACR accepted",
                 "ordinarySessionRejected": True, "requiredAcrRequested": True,
                 "essentialSignedClaimRequested": True, "freshAuthTimeAccepted": True,
-                "sessionVerification": "active", "otpValueRecorded": False, "tokenOrCookieRecorded": False,
+                "sessionVerification": "active", "authenticationStages": stages,
+                "otpChallenge": stages["otpVerification"],
+                "otpValueRecorded": False, "tokenOrCookieRecorded": False,
             }
+        except Exception as exc:
+            write_recovery_stepup_diagnostic(
+                output_path=OUT / "recovery-stepup-diagnostic.json",
+                source_commit=SOURCE_SHA,
+                stages=stages,
+                failure_stage=failure_stage,
+                exception_type=type(exc).__name__,
+                route=safe_browser_route(page.url) if page else "not-opened",
+                auth_request_count=len(auth_requests),
+                oidc_contract=oidc_contract,
+                provider_error_present=provider_error_present,
+                route_history=route_history,
+            )
+            raise
         finally:
             otp_seed = ""
-            cleanup_ci_recovery_otp_enrollment(admin, subject)
+            if admin and subject:
+                cleanup_ci_recovery_otp_enrollment(admin, subject)
 
     def _connect(self) -> Browser:
         if self.browser:
