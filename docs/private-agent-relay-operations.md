@@ -61,11 +61,14 @@ The relay accepts only these method/path pairs:
 | `POST` | `/v1/agent/hub-registration-transfer/consent` | Candidate-key signature and local Operator consent; the source API validates the exact transfer binding |
 | `GET` | `/v1/agent/hub-registration-transfer/authorization` | Candidate-key signature; retrieves only an imported and authorized destination transfer |
 | `POST` | `/v1/agent/hub-registration-transfer/complete` | Candidate-key signature and the local Operator's signed Lease-transfer receipt |
+| `GET` | `/v1/hub/registration-transfer-key` | Candidate-key signature through the recovery-only mapping; returns only the destination Hub's public verification key |
 
 A replacement client certificate may be mapped temporarily with
 `recoveryOnly: true` and the **old** registration ID. Such a mapping is
-restricted by the relay to the three registration-recovery and four
-Hub-transfer routes. It checks candidate and transfer binding fields on
+restricted by the relay to the three registration-recovery and five
+Hub-transfer routes. Destination key discovery is read-only, but still
+requires the candidate registration and key-id signature headers. It checks
+candidate and transfer binding fields on
 mutating requests; the Hub independently validates signatures, candidate
 ownership, permanent cluster identity, and transfer state. A recovery-only
 mapping cannot call identity, enrollment, inventory, maintenance
