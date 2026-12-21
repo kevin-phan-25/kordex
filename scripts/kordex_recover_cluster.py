@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Automated supported KORDEX cluster recovery CLI (zero manual curl, zero secret output).
+"""Automated supported KORDEX recovery and Hub transfer CLI (zero manual curl, zero secret output).
 
 Automates all legitimate technical steps of KORDEX two-person cluster identity recovery:
 1. prepare           — Generate fresh 0600 gen-2 Ed25519 recovery keypair + verified PoP JSON.
@@ -66,6 +66,44 @@ def read_protected_token(path: Path) -> str:
     return token
 
 
+def read_protected_json(path: Path, *, maximum: int = 1_048_576) -> Dict[str, Any]:
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) & 0o077:
+            raise PermissionError(f"Transfer package {path} must be a regular current-user file with mode 0600")
+        if st.st_size <= 0 or st.st_size > maximum:
+            raise ValueError(f"Transfer package {path} has an invalid size")
+        raw = bytearray()
+        while len(raw) <= maximum:
+            chunk = os.read(fd, min(65536, maximum + 1 - len(raw)))
+            if not chunk:
+                break
+            raw.extend(chunk)
+        if len(raw) > maximum:
+            raise ValueError("Transfer package exceeds the size limit")
+    finally:
+        os.close(fd)
+    value = json.loads(bytes(raw).decode("utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError("Transfer package must be a JSON object")
+    return value
+
+
+def write_protected_json(path: Path, value: Dict[str, Any]) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        data = (json.dumps(value, sort_keys=True, indent=2) + "\n").encode("utf-8")
+        with os.fdopen(fd, "wb", closefd=False) as output:
+            output.write(data)
+            output.flush()
+            os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _http_json(
     *,
     method: str,
@@ -130,6 +168,25 @@ def build_rotation_url(api_url: str, org_id: str, cluster_id: str, rotation_id: 
 def build_recovery_url(api_url: str, org_id: str, cluster_id: str, recovery_id: str = "") -> str:
     base = f"{api_url.rstrip('/')}/v1/organizations/{org_id}/clusters/{cluster_id}/registration-recoveries"
     return f"{base}/{recovery_id}/approve" if recovery_id else base
+
+
+def build_transfer_url(api_url: str, org_id: str, cluster_id: str = "", transfer_id: str = "", action: str = "") -> str:
+    base = f"{api_url.rstrip('/')}/v1/organizations/{org_id}"
+    if not cluster_id:
+        return f"{base}/hub-registration-transfer-imports"
+    path = f"{base}/clusters/{cluster_id}/hub-registration-transfers"
+    if transfer_id:
+        path += f"/{transfer_id}"
+        if action:
+            path += f"/{action}"
+    return path
+
+
+def add_api_auth_args(command: argparse.ArgumentParser) -> None:
+    command.add_argument("--api-url", required=True)
+    command.add_argument("--ca-cert", required=True, type=Path)
+    command.add_argument("--org-id", required=True)
+    command.add_argument("--token-file", required=True, type=Path)
 
 
 def verify_live_spoke(kubeconfig: Path, cluster_id: str, runner_fn: Any = subprocess.run) -> Dict[str, Any]:
@@ -200,11 +257,107 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_verify.add_argument("--kubeconfig", required=True, type=Path)
     p_verify.add_argument("--cluster-id", required=True)
 
+    p_transfer = sub.add_parser("transfer", help="Governance and signed cross-Hub registration transfer")
+    transfer_sub = p_transfer.add_subparsers(dest="transfer_cmd", required=True)
+    p_policy_get = transfer_sub.add_parser("policy-get", help="Read the current organization transfer governance profile")
+    add_api_auth_args(p_policy_get)
+    p_policy_set = transfer_sub.add_parser("policy-set", help="Explicitly set recovery and transfer governance")
+    add_api_auth_args(p_policy_set)
+    p_policy_set.add_argument("--expected-mode", choices=("two_person", "single_owner"), required=True)
+    p_policy_set.add_argument("--mode", choices=("two_person", "single_owner"), required=True)
+    p_policy_set.add_argument("--reason", required=True)
+    p_transfer_init = transfer_sub.add_parser("initiate", help="Request a source Hub release")
+    add_api_auth_args(p_transfer_init)
+    p_transfer_init.add_argument("--cluster-id", required=True)
+    p_transfer_init.add_argument("--destination-hub-key-id", required=True)
+    p_transfer_approve = transfer_sub.add_parser("approve-source", help="Authorize source relinquishment")
+    add_api_auth_args(p_transfer_approve)
+    p_transfer_approve.add_argument("--cluster-id", required=True)
+    p_transfer_approve.add_argument("--transfer-id", required=True)
+    p_transfer_export = transfer_sub.add_parser("export-package", help="Write the source-signed release and local Operator consent to a protected file")
+    add_api_auth_args(p_transfer_export)
+    p_transfer_export.add_argument("--cluster-id", required=True)
+    p_transfer_export.add_argument("--transfer-id", required=True)
+    p_transfer_export.add_argument("--package-out", required=True, type=Path)
+    p_transfer_status = transfer_sub.add_parser("status", help="Read a transfer state")
+    add_api_auth_args(p_transfer_status)
+    p_transfer_status.add_argument("--cluster-id", required=True)
+    p_transfer_status.add_argument("--transfer-id", required=True)
+    p_transfer_import = transfer_sub.add_parser("import", help="Import a source-signed package into this Hub")
+    add_api_auth_args(p_transfer_import)
+    p_transfer_import.add_argument("--package-file", required=True, type=Path)
+    p_transfer_import.add_argument("--fleet-id", required=True)
+    p_transfer_import.add_argument("--site-id", required=True)
+    p_transfer_import.add_argument("--name", required=True)
+    p_transfer_import.add_argument("--provider", choices=("self-managed", "gke", "eks", "aks"), default="self-managed")
+    p_transfer_authorize = transfer_sub.add_parser("authorize-destination", help="Authorize destination activation")
+    add_api_auth_args(p_transfer_authorize)
+    p_transfer_authorize.add_argument("--cluster-id", required=True)
+    p_transfer_authorize.add_argument("--transfer-id", required=True)
+
     args = parser.parse_args(argv)
     if args.cmd == "verify-live":
         res = verify_live_spoke(args.kubeconfig, args.cluster_id)
         print(json.dumps(res, indent=2))
         return 0 if res["verified"] else 1
+
+    if args.cmd == "transfer":
+        token = read_protected_token(args.token_file)
+        base = f"{args.api_url.rstrip('/')}/v1/organizations/{args.org_id}"
+        if args.transfer_cmd == "policy-get":
+            status, data = _http_json(method="GET", url=f"{base}/recovery-policy", ca_cert=args.ca_cert, token=token)
+            print(json.dumps({"status": status, "mode": data.get("mode"), "enterpriseTwoPersonEnforced": data.get("enterpriseTwoPersonEnforced")}, indent=2))
+            return 0
+        if args.transfer_cmd == "policy-set":
+            status, data = _http_json(method="PUT", url=f"{base}/recovery-policy", ca_cert=args.ca_cert, token=token,
+                                      body={"expectedMode": args.expected_mode, "mode": args.mode, "reason": args.reason})
+            print(json.dumps({"status": status, "mode": data.get("mode"), "auditRecorded": data.get("auditRecorded")}, indent=2))
+            return 0
+        if args.transfer_cmd == "initiate":
+            if not UUID_RE.fullmatch(args.cluster_id) or not HEX64_RE.fullmatch(args.destination_hub_key_id):
+                raise ValueError("cluster ID or destination Hub key ID is invalid")
+            status, data = _http_json(method="POST", url=build_transfer_url(args.api_url, args.org_id, args.cluster_id), ca_cert=args.ca_cert,
+                                      token=token, body={"destinationHubKeyId": args.destination_hub_key_id})
+            print(json.dumps({"status": status, "transferId": data.get("transferId"), "state": data.get("state"), "approvalPolicy": data.get("approvalPolicy")}, indent=2))
+            return 0
+        if args.transfer_cmd == "approve-source":
+            if not UUID_RE.fullmatch(args.cluster_id) or not UUID_RE.fullmatch(args.transfer_id):
+                raise ValueError("cluster or transfer ID is invalid")
+            status, data = _http_json(method="POST", url=build_transfer_url(args.api_url, args.org_id, args.cluster_id, args.transfer_id, "approve"),
+                                      ca_cert=args.ca_cert, token=token, body={})
+            print(json.dumps({"status": status, "transferId": data.get("transferId"), "state": data.get("state"), "approvalPolicy": data.get("approvalPolicy"), "awaitingOperatorConsent": data.get("operatorConsent") is None}, indent=2))
+            return 0
+        if args.transfer_cmd == "export-package":
+            if not UUID_RE.fullmatch(args.cluster_id) or not UUID_RE.fullmatch(args.transfer_id):
+                raise ValueError("cluster or transfer ID is invalid")
+            status, data = _http_json(method="GET", url=build_transfer_url(args.api_url, args.org_id, args.cluster_id, args.transfer_id), ca_cert=args.ca_cert, token=token)
+            package = {key: data.get(key) for key in ("sourceHubPublicKey", "sourceRelease", "operatorConsent")}
+            if any(value is None for value in package.values()):
+                raise RuntimeError("source Hub did not return the complete signed transfer package")
+            write_protected_json(args.package_out, package)
+            print(json.dumps({"status": status, "transferId": data.get("transferId"), "state": data.get("state"), "packageFile": str(args.package_out), "packageMode": "0600"}, indent=2))
+            return 0
+        if args.transfer_cmd == "status":
+            if not UUID_RE.fullmatch(args.cluster_id) or not UUID_RE.fullmatch(args.transfer_id):
+                raise ValueError("cluster or transfer ID is invalid")
+            status, data = _http_json(method="GET", url=build_transfer_url(args.api_url, args.org_id, args.cluster_id, args.transfer_id), ca_cert=args.ca_cert, token=token)
+            print(json.dumps({"status": status, "transferId": data.get("transferId"), "direction": data.get("direction"), "state": data.get("state"), "approvalPolicy": data.get("approvalPolicy")}, indent=2))
+            return 0
+        if args.transfer_cmd == "import":
+            package = read_protected_json(args.package_file)
+            body = {"fleetId": args.fleet_id, "siteId": args.site_id, "name": args.name, "provider": args.provider, **package}
+            status, data = _http_json(method="POST", url=build_transfer_url(args.api_url, args.org_id), ca_cert=args.ca_cert, token=token, body=body)
+            transfer = data.get("transfer", {})
+            print(json.dumps({"status": status, "clusterId": data.get("cluster", {}).get("id"), "transferId": transfer.get("transferId"), "state": transfer.get("state"), "approvalPolicy": transfer.get("approvalPolicy")}, indent=2))
+            return 0
+        if args.transfer_cmd == "authorize-destination":
+            if not UUID_RE.fullmatch(args.cluster_id) or not UUID_RE.fullmatch(args.transfer_id):
+                raise ValueError("cluster or transfer ID is invalid")
+            status, data = _http_json(method="POST", url=build_transfer_url(args.api_url, args.org_id, args.cluster_id, args.transfer_id, "authorize"),
+                                      ca_cert=args.ca_cert, token=token, body={})
+            print(json.dumps({"status": status, "transferId": data.get("transferId"), "state": data.get("state"), "approvalPolicy": data.get("approvalPolicy")}, indent=2))
+            return 0
+        return 2
 
     token = read_protected_token(args.token_file)
     if args.cmd == "initiate-rotation":

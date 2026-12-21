@@ -8,6 +8,11 @@ import (
 )
 
 func transferFixture(t *testing.T, now time.Time) (SignedRegistrationTransferRelease, SignedRegistrationTransferOperatorConsent, SignedRegistrationTransferAuthorization, ed25519.PublicKey, ed25519.PrivateKey, ed25519.PublicKey, ed25519.PrivateKey) {
+	return transferFixtureGovernance(t, now, RegistrationTransferTwoPerson, RegistrationTransferTwoPerson,
+		"oidc:source-init", "oidc:source-approve", "oidc:destination-import", "oidc:destination-approve")
+}
+
+func transferFixtureGovernance(t *testing.T, now time.Time, sourcePolicy, destinationPolicy, sourceInitiator, sourceApprover, destinationImporter, destinationAuthorizer string) (SignedRegistrationTransferRelease, SignedRegistrationTransferOperatorConsent, SignedRegistrationTransferAuthorization, ed25519.PublicKey, ed25519.PrivateKey, ed25519.PublicKey, ed25519.PrivateKey) {
 	t.Helper()
 	sourcePublic, sourcePrivate, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -30,6 +35,7 @@ func transferFixture(t *testing.T, now time.Time) (SignedRegistrationTransferRel
 		t.Fatal(err)
 	}
 	release, err := SignRegistrationTransferRelease(RegistrationTransferRelease{
+		ApprovalPolicy: sourcePolicy, InitiatedBy: sourceInitiator, ApprovedBy: sourceApprover,
 		TransferID:                "11111111-1111-4111-8111-111111111111",
 		DestinationHubKeyID:       KeyID(destinationPublic),
 		ManagedClusterID:          "22222222-2222-4222-8222-222222222222",
@@ -69,6 +75,7 @@ func transferFixture(t *testing.T, now time.Time) (SignedRegistrationTransferRel
 		t.Fatal(err)
 	}
 	authorization, err := SignRegistrationTransferAuthorization(RegistrationTransferAuthorization{
+		ApprovalPolicy: destinationPolicy, ImportedBy: destinationImporter, AuthorizedBy: destinationAuthorizer,
 		LeaseResourceVersion: "resource-version-123",
 		IssuedAt:             now,
 		ExpiresAt:            now.Add(2 * time.Minute),
@@ -93,6 +100,46 @@ func TestRegistrationTransferRequiresSourceOperatorAndDestinationSignatures(t *t
 	}
 }
 
+func TestRegistrationTransferSingleOwnerRequiresSignedProfileAndExplicitActors(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	release, consent, authorization, sourcePublic, _, destinationPublic, _ := transferFixtureGovernance(
+		t, now, RegistrationTransferSingleOwner, RegistrationTransferSingleOwner,
+		"oidc:owner", "oidc:owner", "oidc:owner", "oidc:owner")
+	if err := VerifyRegistrationTransferRelease(release, sourcePublic, KeyID(destinationPublic), now); err != nil {
+		t.Fatalf("explicit signed single-owner source approval rejected: %v", err)
+	}
+	if err := VerifyRegistrationTransferAuthorization(authorization, release, consent, destinationPublic, sourcePublic, now); err != nil {
+		t.Fatalf("explicit signed single-owner destination authorization rejected: %v", err)
+	}
+	changedRelease := release
+	changedRelease.Release.ApprovalPolicy = RegistrationTransferTwoPerson
+	if err := VerifyRegistrationTransferRelease(changedRelease, sourcePublic, KeyID(destinationPublic), now); err == nil {
+		t.Fatal("unsigned governance downgrade/upgrade on source release was accepted")
+	}
+	changedAuthorization := authorization
+	changedAuthorization.Authorization.ApprovalPolicy = RegistrationTransferTwoPerson
+	if err := VerifyRegistrationTransferAuthorization(changedAuthorization, release, consent, destinationPublic, sourcePublic, now); err == nil {
+		t.Fatal("unsigned destination governance change was accepted")
+	}
+}
+
+func TestRegistrationTransferTwoPersonRejectsSameActorAtBothBoundaries(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	valid, consent, _, sourcePublic, sourcePrivate, _, destinationPrivate := transferFixture(t, now)
+	selfRelease := valid.Release
+	selfRelease.ApprovedBy = selfRelease.InitiatedBy
+	if _, err := SignRegistrationTransferRelease(selfRelease, sourcePrivate); err == nil {
+		t.Fatal("two-person source self-approval was signed")
+	}
+	selfAuthorization := RegistrationTransferAuthorization{
+		ApprovalPolicy: RegistrationTransferTwoPerson, ImportedBy: "oidc:owner", AuthorizedBy: "oidc:owner",
+		LeaseResourceVersion: consent.Consent.LeaseResourceVersion, IssuedAt: now, ExpiresAt: now.Add(time.Minute),
+	}
+	if _, err := SignRegistrationTransferAuthorization(selfAuthorization, valid, consent, destinationPrivate, sourcePublic, now); err == nil {
+		t.Fatal("two-person destination self-authorization was signed")
+	}
+}
+
 func TestTransferConsentSurvivesApprovalDelayButExecutionAuthorizationDoesNot(t *testing.T) {
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 	release, consent, _, sourcePublic, _, destinationPublic, destinationPrivate := transferFixture(t, now)
@@ -101,6 +148,7 @@ func TestTransferConsentSurvivesApprovalDelayButExecutionAuthorizationDoesNot(t 
 		t.Fatalf("signed local Lease evidence should survive human import/approval delay inside the source release window: %v", err)
 	}
 	authorization, err := SignRegistrationTransferAuthorization(RegistrationTransferAuthorization{
+		ApprovalPolicy: RegistrationTransferTwoPerson, ImportedBy: "oidc:destination-import", AuthorizedBy: "oidc:destination-approve",
 		LeaseResourceVersion: consent.Consent.LeaseResourceVersion,
 		IssuedAt:             approvedAt,
 		ExpiresAt:            approvedAt.Add(2 * time.Minute),
@@ -210,6 +258,8 @@ func TestRegistrationTransferRejectsNonQuiescentAndNonMonotonicState(t *testing.
 		{"fencing overflow", func(r *RegistrationTransferRelease) { r.FencingGeneration = int64(^uint64(0) >> 1) }},
 		{"same old and new Agent key", func(r *RegistrationTransferRelease) { r.NewIdentityKeyID = r.OldIdentityKeyID }},
 		{"expired before issue", func(r *RegistrationTransferRelease) { r.ExpiresAt = r.IssuedAt.Add(-time.Second) }},
+		{"two-person source self-approval", func(r *RegistrationTransferRelease) { r.ApprovedBy = r.InitiatedBy }},
+		{"unknown approval profile", func(r *RegistrationTransferRelease) { r.ApprovalPolicy = "" }},
 	} {
 		t.Run(mutate.name, func(t *testing.T) {
 			candidate := base
@@ -259,6 +309,7 @@ func TestDestinationTransferAuthorizationAdvancesPastBothHubFences(t *testing.T)
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 	release, consent, _, sourcePublic, _, destinationPublic, destinationPrivate := transferFixture(t, now)
 	signed, err := SignRegistrationTransferAuthorization(RegistrationTransferAuthorization{
+		ApprovalPolicy: RegistrationTransferTwoPerson, ImportedBy: "oidc:destination-import", AuthorizedBy: "oidc:destination-approve",
 		LeaseResourceVersion: "resource-version-123",
 		DestinationFencing:   12,
 		IssuedAt:             now,

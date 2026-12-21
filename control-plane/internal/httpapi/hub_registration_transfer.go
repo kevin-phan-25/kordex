@@ -19,6 +19,24 @@ func (s *Server) registrationTransferHubKey(w http.ResponseWriter, _ *http.Reque
 }
 
 func (s *Server) hubRegistrationTransferAdmin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && !s.requireRecoveryStepUp(w, r) {
+		return
+	}
+	org, cluster, transferID := r.PathValue("organizationID"), r.PathValue("clusterID"), r.PathValue("transferID")
+	if !validID(org) {
+		problem(w, http.StatusBadRequest, "invalid_organization_id")
+		return
+	}
+	if r.Method != http.MethodGet {
+		policyRepo, ok := s.repo.(RecoveryApprovalReader)
+		if !ok {
+			problem(w, http.StatusServiceUnavailable, "recovery_policy_unavailable")
+			return
+		}
+		if !s.requireSingleOwnerStepUp(w, r, org, policyRepo) {
+			return
+		}
+	}
 	repo, ok := s.repo.(RegistrationHubTransferAdminRepository)
 	if !ok {
 		problem(w, http.StatusServiceUnavailable, "hub_registration_transfer_unavailable")
@@ -26,14 +44,6 @@ func (s *Server) hubRegistrationTransferAdmin(w http.ResponseWriter, r *http.Req
 	}
 	if len(s.maintenanceKey) != ed25519.PrivateKeySize {
 		problem(w, http.StatusServiceUnavailable, "hub_transfer_signer_not_configured")
-		return
-	}
-	if r.Method != http.MethodGet && !s.requireRecoveryStepUp(w, r) {
-		return
-	}
-	org, cluster, transferID := r.PathValue("organizationID"), r.PathValue("clusterID"), r.PathValue("transferID")
-	if !validID(org) {
-		problem(w, http.StatusBadRequest, "invalid_organization_id")
 		return
 	}
 	if r.Pattern == "POST /v1/organizations/{organizationID}/hub-registration-transfer-imports" {
@@ -109,14 +119,6 @@ func (s *Server) hubRegistrationTransferAdmin(w http.ResponseWriter, r *http.Req
 	case "POST /v1/organizations/{organizationID}/clusters/{clusterID}/hub-registration-transfers/{transferID}/authorize":
 		if !validID(transferID) {
 			problem(w, http.StatusBadRequest, "invalid_transfer_id")
-			return
-		}
-		policyRepo, ok := s.repo.(RecoveryApprovalReader)
-		if !ok {
-			problem(w, http.StatusServiceUnavailable, "recovery_policy_unavailable")
-			return
-		}
-		if !s.requireSingleOwnerStepUp(w, r, org, policyRepo) {
 			return
 		}
 		result, err := repo.AuthorizeHubRegistrationTransfer(r.Context(), org, transferID, p.Subject, actor(r), requestID(r), s.maintenanceKey)

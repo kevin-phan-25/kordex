@@ -1,5 +1,30 @@
 # Production upgrade requirements and delivery plan
 
+# Single-owner cross-Hub transfer governance — 2026-12-21 (implemented and
+# focused source-tested; disposable PostgreSQL runtime and deployment
+# qualification pending; partial UPG-04/UPG-05/UPG-14/UPG-18): transfer
+# governance now follows the existing audited recovery policy on each Hub.
+# Two-person remains the default and deployment-enforced profile; explicit
+# personal/development single-owner requires the existing recent signed strong
+# OIDC ACR separately for source relinquishment and destination activation.
+# Migration 040 snapshots and freezes each transfer's profile while preserving
+# existing rows as two-person. Signed transfer protocol v2 binds source and
+# destination profiles and actors, preventing an unsigned policy change from
+# altering the Operator's decision. Store checks deployment enforcement and
+# current/snapshotted policy; policy changes are blocked during pending transfer
+# states. HTTP mutations enforce fresh ACR before capability checks, and the
+# authorization allowlist now includes the transfer endpoints. Dashboard and
+# `kordex transfer` use the existing recovery governance and authentication
+# paths; package files are protected 0600. Verification passed: protocol Go
+# tests and race test; control-plane Store/HTTP API Go tests and race tests;
+# Operator controller tests and race test; Dashboard tests (164/164), TypeScript
+# typecheck, and recovery CLI Python tests (6/6). The source-to-destination
+# single-owner transfer test also passed against the isolated PostgreSQL test
+# service, applying migrations through 040 and exercising persisted transfer
+# state. Hosted CI and deployment qualification remain required before claiming
+# release or live-cluster qualification. No live GCP
+# registration, volume, Lease, identity, or cloud hard-stop was changed.
+
 # Recovery-only destination key discovery through the Agent relay — 2026-12-21
 # (partial UPG-04/UPG-05/UPG-14/UPG-18): the closed Agent relay route table
 # omitted `GET /v1/hub/registration-transfer-key`, which the Agent must call

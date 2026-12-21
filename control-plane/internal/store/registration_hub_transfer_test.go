@@ -113,21 +113,29 @@ func TestHubRegistrationTransferRelinquishesThenImportsIdempotently(t *testing.T
 		t.Fatal(err)
 	}
 	pending, err := source.InitiateHubRegistrationTransfer(ctx, sourceOrg.ID, sourceCluster.ID, protocol.KeyID(destinationHubPublic), "initiator", "oidc:initiator", request, sourceHubPublic)
+	if !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("deployment-wide two-person lock accepted a single-owner organization policy: %v", err)
+	}
+	source.RequireTwoPersonRecovery = false // Explicit personal/development deployment opt-in.
+	pending, err = source.InitiateHubRegistrationTransfer(ctx, sourceOrg.ID, sourceCluster.ID, protocol.KeyID(destinationHubPublic), "initiator", "oidc:initiator", request, sourceHubPublic)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if pending.State != "PendingApproval" || pending.NewRegistrationID != evidence.NewClusterID {
 		t.Fatalf("unexpected source transfer request: %+v", pending)
 	}
-	if _, err = source.ApproveHubRegistrationTransfer(ctx, sourceOrg.ID, sourceCluster.ID, pending.ID, "initiator", "oidc:initiator", request, sourceHubPrivate); !errors.Is(err, store.ErrUnauthorized) {
-		t.Fatalf("single-owner recovery policy allowed transfer self-approval: %v", err)
+	if _, err = source.SetRecoveryApprovalMode(ctx, sourceOrg.ID, "initiator", "oidc:initiator", request, store.RecoveryApprovalSingleOwner, store.RecoveryApprovalTwoPerson, "test policy mutation during active transfer"); !errors.Is(err, store.ErrRecoveryActionsPending) {
+		t.Fatalf("governance profile changed while source transfer was pending: %v", err)
 	}
-	relinquished, err := source.ApproveHubRegistrationTransfer(ctx, sourceOrg.ID, sourceCluster.ID, pending.ID, "approver", "oidc:approver", request, sourceHubPrivate)
+	relinquished, err := source.ApproveHubRegistrationTransfer(ctx, sourceOrg.ID, sourceCluster.ID, pending.ID, "initiator", "oidc:initiator", request, sourceHubPrivate)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if relinquished.State != "Relinquished" || relinquished.Release == nil || relinquished.Release.Release.SourceRetirementID == "" {
 		t.Fatalf("source authority was not durably relinquished: %+v", relinquished)
+	}
+	if relinquished.Release.Release.ApprovalPolicy != protocol.RegistrationTransferSingleOwner || relinquished.Release.Release.InitiatedBy != "oidc:initiator" || relinquished.Release.Release.ApprovedBy != "oidc:initiator" {
+		t.Fatalf("single-owner source governance was not bound into signed release: %+v", relinquished.Release.Release)
 	}
 	if _, err = source.AgentIdentity(ctx, sourceCluster.ID); !errors.Is(err, store.ErrUnauthorized) {
 		t.Fatalf("source credential remained authorized after relinquishment: %v", err)
@@ -163,6 +171,11 @@ func TestHubRegistrationTransferRelinquishesThenImportsIdempotently(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, _, err = destination.ImportHubRegistrationTransfer(ctx, destinationOrg.ID, destinationFleet.ID, destinationSite.ID,
+		"migrated-cluster", "self-managed", "owner", "oidc:owner", request, sourceHubPublic, *relinquished.Release, consent, protocol.KeyID(destinationHubPublic)); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("deployment-wide two-person lock accepted a single-owner destination policy: %v", err)
+	}
+	destination.RequireTwoPersonRecovery = false // Explicit personal/development deployment opt-in.
 	imported, destinationTransfer, err := destination.ImportHubRegistrationTransfer(ctx, destinationOrg.ID, destinationFleet.ID, destinationSite.ID,
 		"migrated-cluster", "self-managed", "owner", "oidc:owner", request, sourceHubPublic, *relinquished.Release, consent, protocol.KeyID(destinationHubPublic))
 	if err != nil {
@@ -179,14 +192,16 @@ func TestHubRegistrationTransferRelinquishesThenImportsIdempotently(t *testing.T
 	}
 	destinationNow := time.Now().UTC()
 	destination.Clock = func() time.Time { return destinationNow }
-	if _, err = destination.AuthorizeHubRegistrationTransfer(ctx, destinationOrg.ID, destinationTransfer.ID,
-		"owner", "oidc:owner", request, destinationHubPrivate); !errors.Is(err, store.ErrUnauthorized) {
-		t.Fatalf("single-owner recovery policy allowed transfer self-authorization: %v", err)
+	if _, err = destination.SetRecoveryApprovalMode(ctx, destinationOrg.ID, "owner", "oidc:owner", request, store.RecoveryApprovalSingleOwner, store.RecoveryApprovalTwoPerson, "test policy mutation during imported transfer"); !errors.Is(err, store.ErrRecoveryActionsPending) {
+		t.Fatalf("governance profile changed while destination transfer was pending: %v", err)
 	}
 	authorized, err := destination.AuthorizeHubRegistrationTransfer(ctx, destinationOrg.ID, destinationTransfer.ID,
-		"reviewer", "oidc:reviewer", request, destinationHubPrivate)
+		"owner", "oidc:owner", request, destinationHubPrivate)
 	if err != nil || authorized.Authorization == nil || authorized.State != "Imported" {
 		t.Fatalf("destination approval did not issue a signed short-lived authorization: transfer=%+v err=%v", authorized, err)
+	}
+	if authorized.Authorization.Authorization.ApprovalPolicy != protocol.RegistrationTransferSingleOwner || authorized.Authorization.Authorization.ImportedBy != "oidc:owner" || authorized.Authorization.Authorization.AuthorizedBy != "oidc:owner" {
+		t.Fatalf("single-owner destination governance was not bound into authorization: %+v", authorized.Authorization.Authorization)
 	}
 	firstAuthorization := *authorized.Authorization
 	destinationNow = destinationNow.Add(protocol.RegistrationTransferAuthLifetime + time.Second)

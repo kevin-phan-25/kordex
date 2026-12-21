@@ -25,6 +25,7 @@ type HubRegistrationTransfer struct {
 	ClusterID               string                                              `json:"clusterId"`
 	Direction               string                                              `json:"direction"`
 	State                   string                                              `json:"state"`
+	ApprovalPolicy          RecoveryApprovalMode                                `json:"approvalPolicy"`
 	DestinationHubKey       string                                              `json:"destinationHubKeyId"`
 	OldRegistrationID       string                                              `json:"oldRegistrationId"`
 	NewRegistrationID       string                                              `json:"newRegistrationId"`
@@ -74,6 +75,13 @@ func (s *Store) InitiateHubRegistrationTransfer(ctx context.Context, org, cluste
 	}
 	if err = requireOrganizationAdministrator(ctx, tx, org, subject); err != nil {
 		return result, err
+	}
+	var approvalMode RecoveryApprovalMode
+	if err = tx.QueryRow(ctx, `SELECT recovery_approval_mode FROM organizations WHERE id=$1`, org).Scan(&approvalMode); err != nil {
+		return result, err
+	}
+	if !validRecoveryApprovalMode(approvalMode) || s.RequireTwoPersonRecovery && approvalMode != RecoveryApprovalTwoPerson {
+		return result, ErrUnauthorized
 	}
 	var actualOrg, clusterUID string
 	var generation int64
@@ -126,18 +134,18 @@ ORDER BY observed_at DESC,received_at DESC LIMIT 1 FOR UPDATE`, org, cluster, ol
 		ID: NewID(), OrganizationID: org, ClusterID: cluster, Direction: "Source", State: "PendingApproval",
 		DestinationHubKey: destinationHubKeyID, OldRegistrationID: oldRegistration, NewRegistrationID: evidence.NewClusterID,
 		NewIdentityKeyID: evidence.NewIdentityKeyID, SourceHubKeyID: protocol.KeyID(sourceHubPublic),
-		SourceHubPublicKey: protocol.EncodeKey(sourceHubPublic), InitiatedBy: actor,
+		SourceHubPublicKey: protocol.EncodeKey(sourceHubPublic), InitiatedBy: actor, ApprovalPolicy: approvalMode,
 	}
 	err = tx.QueryRow(ctx, `INSERT INTO hub_registration_transfers(
 transfer_id,organization_id,cluster_id,direction,state,destination_hub_key_id,old_registration_id,new_registration_id,
-new_identity_key_id,new_identity_public_key,source_hub_key_id,source_hub_public_key,initiated_by)
-VALUES($1,$2,$3,'Source','PendingApproval',$4,$5,$6,$7,$8,$9,$10,$11) RETURNING created_at`, result.ID, org, cluster,
+new_identity_key_id,new_identity_public_key,source_hub_key_id,source_hub_public_key,initiated_by,approval_policy)
+VALUES($1,$2,$3,'Source','PendingApproval',$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING created_at`, result.ID, org, cluster,
 		destinationHubKeyID, oldRegistration, evidence.NewClusterID, evidence.NewIdentityKeyID,
-		[]byte(mustDecodeTransferPublic(evidence.NewIdentityPublicKey)), result.SourceHubKeyID, []byte(sourceHubPublic), actor).Scan(&result.CreatedAt)
+		[]byte(mustDecodeTransferPublic(evidence.NewIdentityPublicKey)), result.SourceHubKeyID, []byte(sourceHubPublic), actor, approvalMode).Scan(&result.CreatedAt)
 	if err != nil {
 		return HubRegistrationTransfer{}, classify(err)
 	}
-	if err = audit(ctx, tx, org, actor, "cluster.hub_transfer_initiated", cluster, request, transferMetadata(result.ID, "PendingApproval", destinationHubKeyID, evidenceID)); err != nil {
+	if err = audit(ctx, tx, org, actor, "cluster.hub_transfer_initiated", cluster, request, transferGovernanceMetadata(result.ID, "PendingApproval", destinationHubKeyID, evidenceID, approvalMode)); err != nil {
 		return HubRegistrationTransfer{}, err
 	}
 	return result, tx.Commit(ctx)
@@ -150,6 +158,11 @@ func mustDecodeTransferPublic(encoded string) ed25519.PublicKey {
 
 func transferMetadata(id, state, destinationHubKeyID, evidenceID string) json.RawMessage {
 	data, _ := json.Marshal(map[string]string{"transferId": id, "state": state, "destinationHubKeyId": destinationHubKeyID, "evidenceId": evidenceID})
+	return data
+}
+
+func transferGovernanceMetadata(id, state, destinationHubKeyID, evidenceID string, policy RecoveryApprovalMode) json.RawMessage {
+	data, _ := json.Marshal(map[string]string{"transferId": id, "state": state, "destinationHubKeyId": destinationHubKeyID, "evidenceId": evidenceID, "approvalPolicy": string(policy)})
 	return data
 }
 
@@ -171,15 +184,16 @@ func (s *Store) ApproveHubRegistrationTransfer(ctx context.Context, org, cluster
 	if err = requireOrganizationAdministrator(ctx, tx, org, subject); err != nil {
 		return result, err
 	}
-	var state, initiatedBy, destinationHubKeyID, oldRegistration string
+	var state, initiatedBy, approvedBy, destinationHubKeyID, oldRegistration string
+	var transferPolicy RecoveryApprovalMode
 	var newRegistration, newKeyID, sourceHubKeyID string
 	var newPublic, sourcePublic []byte
 	var existingRelease, existingConsent []byte
-	err = tx.QueryRow(ctx, `SELECT state,initiated_by,destination_hub_key_id,old_registration_id::text,new_registration_id::text,
- new_identity_key_id,new_identity_public_key,source_hub_key_id,source_hub_public_key,source_release,operator_consent
+	err = tx.QueryRow(ctx, `SELECT state,initiated_by,coalesce(approved_by,''),destination_hub_key_id,old_registration_id::text,new_registration_id::text,
+ new_identity_key_id,new_identity_public_key,source_hub_key_id,source_hub_public_key,source_release,operator_consent,approval_policy
 FROM hub_registration_transfers WHERE transfer_id=$1 AND organization_id=$2 AND cluster_id=$3 AND direction='Source' FOR UPDATE`,
-		transferID, org, cluster).Scan(&state, &initiatedBy, &destinationHubKeyID, &oldRegistration, &newRegistration,
-		&newKeyID, &newPublic, &sourceHubKeyID, &sourcePublic, &existingRelease, &existingConsent)
+		transferID, org, cluster).Scan(&state, &initiatedBy, &approvedBy, &destinationHubKeyID, &oldRegistration, &newRegistration,
+		&newKeyID, &newPublic, &sourceHubKeyID, &sourcePublic, &existingRelease, &existingConsent, &transferPolicy)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return result, ErrNotFound
 	}
@@ -188,6 +202,12 @@ FROM hub_registration_transfers WHERE transfer_id=$1 AND organization_id=$2 AND 
 	}
 	if state == "Relinquished" {
 		if len(existingRelease) == 0 {
+			return result, ErrConflict
+		}
+		var signed protocol.SignedRegistrationTransferRelease
+		if json.Unmarshal(existingRelease, &signed) != nil || signed.Release.InitiatedBy != initiatedBy || signed.Release.ApprovedBy != approvedBy ||
+			protocol.KeyID(sourceHubSigningKey.Public().(ed25519.PublicKey)) != sourceHubKeyID ||
+			protocol.VerifyRegistrationTransferRelease(signed, ed25519.PublicKey(sourcePublic), destinationHubKeyID, signed.Release.IssuedAt) != nil {
 			return result, ErrConflict
 		}
 		return scanHubRegistrationTransfer(ctx, tx, transferID, org, cluster)
@@ -199,14 +219,10 @@ FROM hub_registration_transfers WHERE transfer_id=$1 AND organization_id=$2 AND 
 	if err = tx.QueryRow(ctx, `SELECT recovery_approval_mode FROM organizations WHERE id=$1`, org).Scan(&approvalMode); err != nil {
 		return result, err
 	}
-	if approvalMode != RecoveryApprovalTwoPerson && approvalMode != RecoveryApprovalSingleOwner {
+	if !validRecoveryApprovalMode(approvalMode) || approvalMode != transferPolicy || s.RequireTwoPersonRecovery && approvalMode != RecoveryApprovalTwoPerson {
 		return result, ErrConflict
 	}
-	// A transfer changes the cluster's management authority. Unlike the
-	// development single-owner registration recovery policy, the transfer
-	// protocol always requires a distinct human to approve both relinquishment
-	// and destination activation.
-	if actor == initiatedBy {
+	if approvalMode == RecoveryApprovalTwoPerson && actor == initiatedBy {
 		return result, ErrUnauthorized
 	}
 	var clusterUID string
@@ -268,6 +284,7 @@ AND consumed_at IS NULL AND superseded_at IS NULL ORDER BY observed_at DESC,rece
 	now := s.now()
 	var newPublicKey ed25519.PublicKey = ed25519.PublicKey(newPublic)
 	release, err := protocol.SignRegistrationTransferRelease(protocol.RegistrationTransferRelease{
+		ApprovalPolicy: string(transferPolicy), InitiatedBy: initiatedBy, ApprovedBy: actor,
 		TransferID: transferID, DestinationHubKeyID: destinationHubKeyID, ManagedClusterID: cluster,
 		ClusterUID: clusterUID, OldRegistrationID: oldRegistration,
 		OldIdentityKeyID: oldKeyID, OldIdentityPublicKey: protocol.EncodeKey(ed25519.PublicKey(oldPublic)),
@@ -293,7 +310,7 @@ AND consumed_at IS NULL AND superseded_at IS NULL ORDER BY observed_at DESC,rece
 	if _, err = tx.Exec(ctx, `UPDATE hub_registration_transfers SET state='Relinquished',approved_by=$2,approved_at=$3,source_release=$4::jsonb,source_retirement_id=$5 WHERE transfer_id=$1 AND state='PendingApproval'`, transferID, actor, now, encoded, retirementID); err != nil {
 		return result, classify(err)
 	}
-	if err = audit(ctx, tx, org, actor, "cluster.hub_transfer_relinquished", cluster, request, transferMetadata(transferID, "Relinquished", destinationHubKeyID, "")); err != nil {
+	if err = audit(ctx, tx, org, actor, "cluster.hub_transfer_relinquished", cluster, request, transferGovernanceMetadata(transferID, "Relinquished", destinationHubKeyID, "", transferPolicy)); err != nil {
 		return result, err
 	}
 	if err = tx.Commit(ctx); err != nil {
@@ -308,11 +325,11 @@ func scanHubRegistrationTransfer(ctx context.Context, q interface {
 	var result HubRegistrationTransfer
 	var sourcePublic, releaseJSON, consentJSON, authorizationJSON, receiptJSON []byte
 	var approvedAt sql.NullTime
-	err := q.QueryRow(ctx, `SELECT transfer_id::text,organization_id::text,cluster_id::text,direction,state,destination_hub_key_id,
+	err := q.QueryRow(ctx, `SELECT transfer_id::text,organization_id::text,cluster_id::text,direction,state,approval_policy,destination_hub_key_id,
 old_registration_id::text,new_registration_id::text,new_identity_key_id,source_hub_key_id,source_hub_public_key,
 source_release,operator_consent,destination_authorization,operator_receipt,initiated_by,coalesce(approved_by,''),created_at,approved_at
 FROM hub_registration_transfers WHERE transfer_id=$1 AND organization_id=$2 AND cluster_id=$3`, id, org, cluster).Scan(
-		&result.ID, &result.OrganizationID, &result.ClusterID, &result.Direction, &result.State, &result.DestinationHubKey,
+		&result.ID, &result.OrganizationID, &result.ClusterID, &result.Direction, &result.State, &result.ApprovalPolicy, &result.DestinationHubKey,
 		&result.OldRegistrationID, &result.NewRegistrationID, &result.NewIdentityKeyID, &result.SourceHubKeyID, &sourcePublic,
 		&releaseJSON, &consentJSON, &authorizationJSON, &receiptJSON, &result.InitiatedBy, &result.ApprovedBy, &result.CreatedAt, &approvedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -448,15 +465,23 @@ WHERE direction='Destination' AND state='Imported' AND destination_authorization
 	}
 	defer tx.Rollback(ctx)
 	var state, destinationKeyID string
+	var transferPolicy RecoveryApprovalMode
 	var sourcePublic, releaseJSON, consentJSON, authorizationJSON []byte
-	err = tx.QueryRow(ctx, `SELECT state,destination_hub_key_id,source_hub_public_key,source_release,operator_consent,destination_authorization
+	err = tx.QueryRow(ctx, `SELECT state,destination_hub_key_id,source_hub_public_key,source_release,operator_consent,destination_authorization,approval_policy
 FROM hub_registration_transfers WHERE transfer_id=$1 AND organization_id=$2 AND cluster_id=$3 AND direction='Destination' FOR UPDATE`, id, org, cluster).
-		Scan(&state, &destinationKeyID, &sourcePublic, &releaseJSON, &consentJSON, &authorizationJSON)
+		Scan(&state, &destinationKeyID, &sourcePublic, &releaseJSON, &consentJSON, &authorizationJSON, &transferPolicy)
 	if err != nil {
 		return HubRegistrationTransfer{}, err
 	}
 	if state != "Imported" || destinationKeyID != protocol.KeyID(destinationSigningKey.Public().(ed25519.PublicKey)) {
 		return HubRegistrationTransfer{}, ErrNotFound
+	}
+	var currentPolicy RecoveryApprovalMode
+	if err = tx.QueryRow(ctx, `SELECT recovery_approval_mode FROM organizations WHERE id=$1`, org).Scan(&currentPolicy); err != nil {
+		return HubRegistrationTransfer{}, err
+	}
+	if !validRecoveryApprovalMode(transferPolicy) || currentPolicy != transferPolicy || s.RequireTwoPersonRecovery && transferPolicy != RecoveryApprovalTwoPerson {
+		return HubRegistrationTransfer{}, ErrUnauthorized
 	}
 	var release protocol.SignedRegistrationTransferRelease
 	var consent protocol.SignedRegistrationTransferOperatorConsent
@@ -465,6 +490,10 @@ FROM hub_registration_transfers WHERE transfer_id=$1 AND organization_id=$2 AND 
 		return HubRegistrationTransfer{}, ErrConflict
 	}
 	now := s.now()
+	public := destinationSigningKey.Public().(ed25519.PublicKey)
+	if previous.Authorization.ApprovalPolicy != string(transferPolicy) || protocol.VerifyRegistrationTransferAuthorization(previous, release, consent, public, ed25519.PublicKey(sourcePublic), previous.Authorization.IssuedAt) != nil {
+		return HubRegistrationTransfer{}, ErrConflict
+	}
 	if now.Before(previous.Authorization.ExpiresAt) {
 		result, scanErr := scanHubRegistrationTransfer(ctx, tx, id, org, cluster)
 		if scanErr != nil {
@@ -476,7 +505,6 @@ FROM hub_registration_transfers WHERE transfer_id=$1 AND organization_id=$2 AND 
 		result.DestinationHubPublicKey = protocol.EncodeKey(destinationSigningKey.Public().(ed25519.PublicKey))
 		return result, nil
 	}
-	public := destinationSigningKey.Public().(ed25519.PublicKey)
 	if err = protocol.VerifyRegistrationTransferOperatorConsent(release, consent, ed25519.PublicKey(sourcePublic), destinationKeyID, now); err != nil {
 		return HubRegistrationTransfer{}, ErrRecoveryEvidenceStale
 	}
@@ -486,6 +514,8 @@ FROM hub_registration_transfers WHERE transfer_id=$1 AND organization_id=$2 AND 
 	}
 	issued := now
 	refreshed, err := protocol.SignRegistrationTransferAuthorization(protocol.RegistrationTransferAuthorization{
+		ApprovalPolicy: previous.Authorization.ApprovalPolicy, ImportedBy: previous.Authorization.ImportedBy,
+		AuthorizedBy:         previous.Authorization.AuthorizedBy,
 		LeaseResourceVersion: consent.Consent.LeaseResourceVersion,
 		DestinationFencing:   destinationGeneration,
 		IssuedAt:             issued, ExpiresAt: issued.Add(protocol.RegistrationTransferAuthLifetime),
@@ -541,14 +571,22 @@ func (s *Store) ImportHubRegistrationTransfer(ctx context.Context, org, fleet, s
 	if err = requireOrganizationAdministrator(ctx, tx, org, subject); err != nil {
 		return cluster, transfer, err
 	}
+	var destinationPolicy RecoveryApprovalMode
+	if err = tx.QueryRow(ctx, `SELECT recovery_approval_mode FROM organizations WHERE id=$1`, org).Scan(&destinationPolicy); err != nil {
+		return cluster, transfer, err
+	}
+	if !validRecoveryApprovalMode(destinationPolicy) || s.RequireTwoPersonRecovery && destinationPolicy != RecoveryApprovalTwoPerson {
+		return cluster, transfer, ErrUnauthorized
+	}
 	// Idempotent replay of the exact imported release returns the same durable
 	// destination identity; a different receipt for the transfer ID is denied.
 	var existingRelease, existingConsent []byte
-	err = tx.QueryRow(ctx, `SELECT source_release,operator_consent FROM hub_registration_transfers WHERE transfer_id=$1 AND direction='Destination' FOR UPDATE`, release.Release.TransferID).Scan(&existingRelease, &existingConsent)
+	var existingPolicy RecoveryApprovalMode
+	err = tx.QueryRow(ctx, `SELECT source_release,operator_consent,approval_policy FROM hub_registration_transfers WHERE transfer_id=$1 AND direction='Destination' FOR UPDATE`, release.Release.TransferID).Scan(&existingRelease, &existingConsent, &existingPolicy)
 	if err == nil {
 		var existing protocol.SignedRegistrationTransferRelease
 		var priorConsent protocol.SignedRegistrationTransferOperatorConsent
-		if json.Unmarshal(existingRelease, &existing) != nil || json.Unmarshal(existingConsent, &priorConsent) != nil ||
+		if existingPolicy != destinationPolicy || json.Unmarshal(existingRelease, &existing) != nil || json.Unmarshal(existingConsent, &priorConsent) != nil ||
 			existing.Release.SourceRetirementID != release.Release.SourceRetirementID || existing.Signature != release.Signature || priorConsent.Signature != consent.Signature {
 			return cluster, transfer, ErrConflict
 		}
@@ -583,15 +621,15 @@ VALUES($1,$2,$3,$4,$5)`, r.ManagedClusterID, r.OldRegistrationID, r.OldIdentityK
 	_, err = tx.Exec(ctx, `INSERT INTO hub_registration_transfers(
 transfer_id,organization_id,cluster_id,direction,state,destination_hub_key_id,old_registration_id,new_registration_id,
 new_identity_key_id,new_identity_public_key,source_hub_key_id,source_hub_public_key,source_release,operator_consent,
-source_retirement_id,initiated_by,approved_by,approved_at)
-VALUES($1,$2,$3,'Destination','Imported',$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::jsonb,$13,$14,NULL,NULL)`,
+source_retirement_id,initiated_by,approved_by,approved_at,approval_policy)
+VALUES($1,$2,$3,'Destination','Imported',$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::jsonb,$13,$14,NULL,NULL,$15)`,
 		r.TransferID, org, r.ManagedClusterID, destinationHubKeyID, r.OldRegistrationID, r.NewRegistrationID, r.NewIdentityKeyID,
 		mustDecodeTransferPublic(r.NewIdentityPublicKey), r.SourceHubKeyID, []byte(sourceHubPublic), releaseJSON, consentJSON,
-		r.SourceRetirementID, actor)
+		r.SourceRetirementID, actor, destinationPolicy)
 	if err != nil {
 		return cluster, transfer, classify(err)
 	}
-	if err = audit(ctx, tx, org, actor, "cluster.hub_transfer_imported", r.ManagedClusterID, request, transferMetadata(r.TransferID, "Imported", destinationHubKeyID, "")); err != nil {
+	if err = audit(ctx, tx, org, actor, "cluster.hub_transfer_imported", r.ManagedClusterID, request, transferGovernanceMetadata(r.TransferID, "Imported", destinationHubKeyID, "", destinationPolicy)); err != nil {
 		return cluster, transfer, err
 	}
 	if err = tx.Commit(ctx); err != nil {
@@ -648,11 +686,12 @@ func (s *Store) AuthorizeHubRegistrationTransfer(ctx context.Context, org, trans
 	if err = requireOrganizationAdministrator(ctx, tx, org, subject); err != nil {
 		return result, err
 	}
-	var cluster, state, destinationKeyID, initiatedBy string
+	var cluster, state, destinationKeyID, initiatedBy, approvedBy string
+	var transferPolicy RecoveryApprovalMode
 	var sourceKey, releaseJSON, consentJSON, existingAuthorization []byte
-	if err = tx.QueryRow(ctx, `SELECT cluster_id::text,state,destination_hub_key_id,initiated_by,source_hub_public_key,source_release,operator_consent,destination_authorization
+	if err = tx.QueryRow(ctx, `SELECT cluster_id::text,state,destination_hub_key_id,initiated_by,coalesce(approved_by,''),source_hub_public_key,source_release,operator_consent,destination_authorization,approval_policy
 FROM hub_registration_transfers WHERE transfer_id=$1 AND organization_id=$2 AND direction='Destination' FOR UPDATE`, transferID, org).Scan(
-		&cluster, &state, &destinationKeyID, &initiatedBy, &sourceKey, &releaseJSON, &consentJSON, &existingAuthorization); errors.Is(err, pgx.ErrNoRows) {
+		&cluster, &state, &destinationKeyID, &initiatedBy, &approvedBy, &sourceKey, &releaseJSON, &consentJSON, &existingAuthorization, &transferPolicy); errors.Is(err, pgx.ErrNoRows) {
 		return result, ErrNotFound
 	} else if err != nil {
 		return result, err
@@ -667,29 +706,31 @@ FROM hub_registration_transfers WHERE transfer_id=$1 AND organization_id=$2 AND 
 	if err = tx.QueryRow(ctx, `SELECT recovery_approval_mode FROM organizations WHERE id=$1`, org).Scan(&approvalMode); err != nil {
 		return result, err
 	}
-	if approvalMode != RecoveryApprovalTwoPerson && approvalMode != RecoveryApprovalSingleOwner {
+	if !validRecoveryApprovalMode(approvalMode) || approvalMode != transferPolicy || s.RequireTwoPersonRecovery && approvalMode != RecoveryApprovalTwoPerson {
 		return result, ErrConflict
 	}
-	// Hub authority transfer is always two-person governed. Single-owner
-	// development recovery must not collapse the source and destination
-	// authority approvals into one actor.
-	if actor == initiatedBy {
+	if approvalMode == RecoveryApprovalTwoPerson && actor == initiatedBy {
 		return result, ErrUnauthorized
 	}
+	var release protocol.SignedRegistrationTransferRelease
+	var consent protocol.SignedRegistrationTransferOperatorConsent
+	if json.Unmarshal(releaseJSON, &release) != nil || json.Unmarshal(consentJSON, &consent) != nil {
+		return result, ErrConflict
+	}
 	if len(existingAuthorization) != 0 {
-		if err = json.Unmarshal(existingAuthorization, &result.Authorization); err != nil {
+		var existing protocol.SignedRegistrationTransferAuthorization
+		if err = json.Unmarshal(existingAuthorization, &existing); err != nil {
 			return result, err
+		}
+		if existing.Authorization.ApprovalPolicy != string(transferPolicy) || existing.Authorization.ImportedBy != initiatedBy || existing.Authorization.AuthorizedBy != approvedBy ||
+			protocol.VerifyRegistrationTransferAuthorization(existing, release, consent, destinationHubSigningKey.Public().(ed25519.PublicKey), ed25519.PublicKey(sourceKey), existing.Authorization.IssuedAt) != nil {
+			return result, ErrConflict
 		}
 		result, err = scanHubRegistrationTransfer(ctx, tx, transferID, org, cluster)
 		if err != nil {
 			return result, err
 		}
 		return result, tx.Commit(ctx)
-	}
-	var release protocol.SignedRegistrationTransferRelease
-	var consent protocol.SignedRegistrationTransferOperatorConsent
-	if json.Unmarshal(releaseJSON, &release) != nil || json.Unmarshal(consentJSON, &consent) != nil {
-		return result, ErrConflict
 	}
 	sourcePublic := ed25519.PublicKey(sourceKey)
 	now := s.now()
@@ -702,6 +743,7 @@ FROM hub_registration_transfers WHERE transfer_id=$1 AND organization_id=$2 AND 
 	}
 	issued := now
 	authorization, err := protocol.SignRegistrationTransferAuthorization(protocol.RegistrationTransferAuthorization{
+		ApprovalPolicy: string(transferPolicy), ImportedBy: initiatedBy, AuthorizedBy: actor,
 		DestinationFencing: destinationGeneration, LeaseResourceVersion: consent.Consent.LeaseResourceVersion,
 		IssuedAt: issued, ExpiresAt: issued.Add(protocol.RegistrationTransferAuthLifetime),
 	}, release, consent, destinationHubSigningKey, sourcePublic, now)
@@ -715,7 +757,7 @@ FROM hub_registration_transfers WHERE transfer_id=$1 AND organization_id=$2 AND 
 	if _, err = tx.Exec(ctx, `UPDATE hub_registration_transfers SET destination_authorization=$2::jsonb,approved_by=$3,approved_at=$4 WHERE transfer_id=$1 AND state='Imported' AND destination_authorization IS NULL`, transferID, encoded, actor, now); err != nil {
 		return result, classify(err)
 	}
-	if err = audit(ctx, tx, org, actor, "cluster.hub_transfer_authorized", cluster, request, transferMetadata(transferID, "Imported", destinationKeyID, "")); err != nil {
+	if err = audit(ctx, tx, org, actor, "cluster.hub_transfer_authorized", cluster, request, transferGovernanceMetadata(transferID, "Imported", destinationKeyID, "", transferPolicy)); err != nil {
 		return result, err
 	}
 	if err = tx.Commit(ctx); err != nil {

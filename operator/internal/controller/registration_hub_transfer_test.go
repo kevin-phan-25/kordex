@@ -109,6 +109,7 @@ func transferControllerFixture(t *testing.T, now time.Time) (*RegistrationHubTra
 		t.Fatal(err)
 	}
 	release, err := protocol.SignRegistrationTransferRelease(protocol.RegistrationTransferRelease{
+		ApprovalPolicy: protocol.RegistrationTransferTwoPerson, InitiatedBy: "oidc:source-init", ApprovedBy: "oidc:source-approve",
 		TransferID: hubTransferID, DestinationHubKeyID: protocol.KeyID(destinationPublic), ManagedClusterID: hubTransferClusterID, ClusterUID: "cluster-uid",
 		OldRegistrationID: hubTransferOldID, OldIdentityKeyID: protocol.KeyID(oldPublic), OldIdentityPublicKey: protocol.EncodeKey(oldPublic),
 		NewRegistrationID: hubTransferNewID, NewIdentityKeyID: protocol.KeyID(newPublic), NewIdentityPublicKey: protocol.EncodeKey(newPublic),
@@ -170,7 +171,7 @@ func TestRegistrationHubTransferRequiresOperatorConsentThenAppliesCASAndFencing(
 	}
 	sourcePublic, _ := protocol.DecodeKey(actual.Spec.SourceHubPublicKey)
 	firstIssued := now.Add(10 * time.Minute)
-	firstAuthorization, err := protocol.SignRegistrationTransferAuthorization(protocol.RegistrationTransferAuthorization{DestinationFencing: 0, LeaseResourceVersion: consent.Consent.LeaseResourceVersion, IssuedAt: firstIssued, ExpiresAt: firstIssued.Add(time.Minute)}, release, consent, destinationPrivate, sourcePublic, firstIssued)
+	firstAuthorization, err := protocol.SignRegistrationTransferAuthorization(protocol.RegistrationTransferAuthorization{ApprovalPolicy: protocol.RegistrationTransferTwoPerson, ImportedBy: "oidc:destination-import", AuthorizedBy: "oidc:destination-approve", DestinationFencing: 0, LeaseResourceVersion: consent.Consent.LeaseResourceVersion, IssuedAt: firstIssued, ExpiresAt: firstIssued.Add(time.Minute)}, release, consent, destinationPrivate, sourcePublic, firstIssued)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,6 +201,7 @@ func TestRegistrationHubTransferRequiresOperatorConsentThenAppliesCASAndFencing(
 	}
 	operatorNow = operatorNow.Add(time.Second)
 	renewedAuthorization, err := protocol.SignRegistrationTransferAuthorization(protocol.RegistrationTransferAuthorization{
+		ApprovalPolicy: protocol.RegistrationTransferTwoPerson, ImportedBy: "oidc:destination-import", AuthorizedBy: "oidc:destination-approve",
 		DestinationFencing: 0, LeaseResourceVersion: consent.Consent.LeaseResourceVersion,
 		IssuedAt: operatorNow, ExpiresAt: operatorNow.Add(protocol.RegistrationTransferAuthLifetime),
 	}, release, consent, destinationPrivate, sourcePublic, operatorNow)
@@ -248,7 +250,7 @@ func TestRegistrationHubTransferBlocksStaleLeaseWithoutMutation(t *testing.T) {
 	_ = json.Unmarshal([]byte(actual.Spec.SourceRelease), &release)
 	_ = json.Unmarshal([]byte(actual.Status.OperatorConsent), &consent)
 	sourcePublic, _ := protocol.DecodeKey(actual.Spec.SourceHubPublicKey)
-	authorization, err := protocol.SignRegistrationTransferAuthorization(protocol.RegistrationTransferAuthorization{DestinationFencing: 0, LeaseResourceVersion: consent.Consent.LeaseResourceVersion, IssuedAt: now, ExpiresAt: now.Add(protocol.RegistrationTransferAuthLifetime)}, release, consent, destinationPrivate, sourcePublic, now)
+	authorization, err := protocol.SignRegistrationTransferAuthorization(protocol.RegistrationTransferAuthorization{ApprovalPolicy: protocol.RegistrationTransferTwoPerson, ImportedBy: "oidc:destination-import", AuthorizedBy: "oidc:destination-approve", DestinationFencing: 0, LeaseResourceVersion: consent.Consent.LeaseResourceVersion, IssuedAt: now, ExpiresAt: now.Add(protocol.RegistrationTransferAuthLifetime)}, release, consent, destinationPrivate, sourcePublic, now)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -6,4 +6,7 @@ if [[ "${1:-}" == "doctor" ]]; then
   shift
   exec "$tool_dir/kordex-doctor" "$@"
 fi
+if [[ "${1:-}" == "transfer" ]]; then
+  exec python3 "$tool_dir/kordex_recover_cluster.py" "$@"
+fi
 exec python3 "$tool_dir/kordex_quickstart.py" "$@"

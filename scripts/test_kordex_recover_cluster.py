@@ -94,6 +94,28 @@ class TestKordexRecoverCluster(unittest.TestCase):
             rec.build_recovery_url("https://hub:32444", org, cid, rid),
             f"https://hub:32444/v1/organizations/{org}/clusters/{cid}/registration-recoveries/{rid}/approve",
         )
+        self.assertEqual(rec.build_transfer_url("https://hub:32444", org, cid), f"https://hub:32444/v1/organizations/{org}/clusters/{cid}/hub-registration-transfers")
+        self.assertEqual(rec.build_transfer_url("https://hub:32444", org, cid, rid, "authorize"), f"https://hub:32444/v1/organizations/{org}/clusters/{cid}/hub-registration-transfers/{rid}/authorize")
+        self.assertEqual(rec.build_transfer_url("https://hub:32444", org), f"https://hub:32444/v1/organizations/{org}/hub-registration-transfer-imports")
+
+    def test_transfer_package_file_is_private_regular_non_symlink_and_not_overwritten(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "transfer.json"
+            package = {"sourceHubPublicKey": "public", "sourceRelease": {"signed": True}, "operatorConsent": {"independent": True}}
+            rec.write_protected_json(path, package)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertEqual(rec.read_protected_json(path), package)
+            with self.assertRaises(FileExistsError):
+                rec.write_protected_json(path, package)
+            public = Path(td) / "public.json"
+            public.write_text(json.dumps(package), encoding="utf-8")
+            os.chmod(public, 0o644)
+            with self.assertRaises(PermissionError):
+                rec.read_protected_json(public)
+            link = Path(td) / "link.json"
+            link.symlink_to(path)
+            with self.assertRaises(OSError):
+                rec.read_protected_json(link)
 
     def test_verify_live_spoke_checks_agent_and_lease_continuity(self) -> None:
         cid = "ea22a5ed-88f8-42a7-89ab-a3baa9bc8c64"
