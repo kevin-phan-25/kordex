@@ -288,6 +288,7 @@ func TestRecoveryOnlyMappingForwardsOnlyBoundRegistrationRecovery(t *testing.T) 
 		{method: http.MethodPost, path: "/v1/agent/hub-registration-transfer/consent", body: `{"transferId":"` + transferID + `","operatorConsent":{"consent":{"transferId":"` + transferID + `","observedHolderId":"` + testCluster + `"}}}`},
 		{method: http.MethodGet, path: "/v1/agent/hub-registration-transfer/authorization"},
 		{method: http.MethodPost, path: "/v1/agent/hub-registration-transfer/complete", body: `{"receipt":{"transferId":"` + transferID + `","oldRegistrationId":"` + testCluster + `","newRegistrationId":"` + otherCluster + `"}}`},
+		{method: http.MethodGet, path: "/v1/hub/registration-transfer-key"},
 	}
 	for _, transferCall := range transferCalls {
 		request := testRequest(transferCall.method, transferCall.path, transferCall.body, pki.clientLeaf)
@@ -312,6 +313,8 @@ func TestRecoveryOnlyMappingForwardsOnlyBoundRegistrationRecovery(t *testing.T) 
 		{name: "consent wrong source holder", method: http.MethodPost, path: "/v1/agent/hub-registration-transfer/consent", cluster: otherCluster, key: strings.Repeat("a", 64), body: `{"transferId":"` + transferID + `","operatorConsent":{"consent":{"transferId":"` + transferID + `","observedHolderId":"` + otherCluster + `"}}}`},
 		{name: "receipt old registration mismatch", method: http.MethodPost, path: "/v1/agent/hub-registration-transfer/complete", cluster: otherCluster, key: strings.Repeat("a", 64), body: `{"receipt":{"transferId":"` + transferID + `","oldRegistrationId":"` + otherCluster + `","newRegistrationId":"` + otherCluster + `"}}`},
 		{name: "invalid candidate key", method: http.MethodGet, path: "/v1/agent/hub-registration-transfer/authorization", cluster: otherCluster, key: "fixture-key"},
+		{name: "destination key discovery uses old registration", method: http.MethodGet, path: "/v1/hub/registration-transfer-key", cluster: testCluster, key: strings.Repeat("a", 64)},
+		{name: "destination key discovery has invalid candidate key", method: http.MethodGet, path: "/v1/hub/registration-transfer-key", cluster: otherCluster, key: "fixture-key"},
 	} {
 		t.Run(invalid.name, func(t *testing.T) {
 			request := testRequest(invalid.method, invalid.path, invalid.body, pki.clientLeaf)
@@ -351,8 +354,8 @@ func TestRecoveryOnlyMappingForwardsOnlyBoundRegistrationRecovery(t *testing.T) 
 			}
 		})
 	}
-	if got := calls.Load(); got != 7 {
-		t.Fatalf("upstream received %d requests; want three recovery and four transfer routes", got)
+	if got := calls.Load(); got != 8 {
+		t.Fatalf("upstream received %d requests; want three recovery and five transfer routes", got)
 	}
 }
 
