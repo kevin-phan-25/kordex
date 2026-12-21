@@ -171,15 +171,16 @@ func TestValidateRejectsPartialOrResettingIdentityState(t *testing.T) {
 		t.Fatalf("empty first-run state rejected: %v", err)
 	}
 	for name, state := range map[string]State{
-		"cluster ID without key":          {ClusterID: valid.ClusterID, ClusterUID: valid.ClusterUID},
-		"UID without key":                 {ClusterUID: valid.ClusterUID},
-		"key without cluster ID":          {ClusterUID: valid.ClusterUID, PrivateKey: key},
-		"key without cluster UID":         {ClusterID: valid.ClusterID, PrivateKey: key},
-		"version without identity":        {Version: 1},
-		"pending key without current key": {PendingKey: pending},
-		"duplicate rotation key":          {ClusterID: valid.ClusterID, ClusterUID: valid.ClusterUID, PrivateKey: key, PendingKey: key},
-		"inconsistent current key bytes":  {ClusterID: valid.ClusterID, ClusterUID: valid.ClusterUID, PrivateKey: make([]byte, ed25519.PrivateKeySize)},
-		"inconsistent pending key bytes":  {ClusterID: valid.ClusterID, ClusterUID: valid.ClusterUID, PrivateKey: key, PendingKey: make([]byte, ed25519.PrivateKeySize)},
+		"cluster ID without key":              {ClusterID: valid.ClusterID, ClusterUID: valid.ClusterUID},
+		"UID without key":                     {ClusterUID: valid.ClusterUID},
+		"key without cluster ID":              {ClusterUID: valid.ClusterUID, PrivateKey: key},
+		"key without cluster UID":             {ClusterID: valid.ClusterID, PrivateKey: key},
+		"version without identity":            {Version: 1},
+		"transfer transport without identity": {HubTransferTransport: true},
+		"pending key without current key":     {PendingKey: pending},
+		"duplicate rotation key":              {ClusterID: valid.ClusterID, ClusterUID: valid.ClusterUID, PrivateKey: key, PendingKey: key},
+		"inconsistent current key bytes":      {ClusterID: valid.ClusterID, ClusterUID: valid.ClusterUID, PrivateKey: make([]byte, ed25519.PrivateKeySize)},
+		"inconsistent pending key bytes":      {ClusterID: valid.ClusterID, ClusterUID: valid.ClusterUID, PrivateKey: key, PendingKey: make([]byte, ed25519.PrivateKeySize)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if err := state.Validate(); err == nil {
@@ -200,6 +201,34 @@ func TestFileStoreRejectsPartiallyInitializedStateOnRestart(t *testing.T) {
 	}
 	if _, err := (FileStore{Path: path}).Load(context.Background()); err == nil {
 		t.Fatal("treated partial persisted identity as a fresh installation")
+	}
+}
+
+func TestFileStoreDoesNotClearAppliedHubTransferTransport(t *testing.T) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := FileStore{Path: filepath.Join(t.TempDir(), "identity.json")}
+	current := State{
+		ClusterID: "5b455813-b34a-4e34-8f96-f04edc9d14ab", ConfiguredRegistrationID: "4c946960-872b-49ed-bbff-53c24217c591",
+		ManagedClusterID: "53348880-0478-4a9a-b20b-429097df0a5a", ClusterUID: "immutable-kubernetes-uid",
+		PrivateKey: key, HubTransferTransport: true,
+	}
+	if err = store.Save(context.Background(), &current); err != nil {
+		t.Fatal(err)
+	}
+	stale := current
+	stale.HubTransferTransport = false
+	if err = store.Save(context.Background(), &stale); err == nil {
+		t.Fatal("stale state cleared the applied destination Hub transport")
+	}
+	reloaded, err := store.Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reloaded.HubTransferTransport {
+		t.Fatal("applied destination Hub transport was not durable")
 	}
 }
 func TestProjectedSecretStoreLoadsAuthoritativeSecretAndPatchesWithCAS(t *testing.T) {

@@ -193,12 +193,12 @@ func run(logger *slog.Logger) error {
 		OperatorLease:              kube.CoordinationV1().Leases(namespace),
 		MaintenanceDeliveryEnabled: &maintenanceDeliveryEnabled,
 	}
-	operationBridge := &operations.Bridge{Remote: remote, TransferRemote: transferRemote, Dynamic: dynamicClient, Kubernetes: kube, Namespace: namespace, ManagedClusterID: envOrDefault("KORDEX_MANAGED_CLUSTER_ID", remote.ClusterID)}
+	operationBridge := &operations.Bridge{Remote: remote, TransferRemote: transferRemote, Dynamic: dynamicClient, Kubernetes: kube, StateStore: durable, Namespace: namespace, ManagedClusterID: envOrDefault("KORDEX_MANAGED_CLUSTER_ID", remote.ClusterID)}
 	renewalWindow, err := runner.ParseRenewalWindow(os.Getenv("KORDEX_AGENT_IDENTITY_RENEWAL_WINDOW"))
 	if err != nil {
 		return err
 	}
-	worker := &runner.Runner{Client: remote, Store: durable, Collector: collector, EnrollmentToken: enrollment, Logger: logger, Logs: &operations.PodLogBridge{Remote: remote, Kubernetes: kube}, Recovery: operationBridge, RenewalWindow: renewalWindow}
+	worker := &runner.Runner{Client: remote, TransferClient: transferRemote, Store: durable, Collector: collector, EnrollmentToken: enrollment, Logger: logger, Logs: &operations.PodLogBridge{Remote: remote, Kubernetes: kube}, Recovery: operationBridge, RenewalWindow: renewalWindow}
 	if maintenanceDeliveryEnabled {
 		worker.Operations = operationBridge
 		worker.Interval = 15 * time.Second
