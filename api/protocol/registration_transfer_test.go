@@ -234,3 +234,23 @@ func TestOperatorConsentSignerDoesNotInventLocalQuiescence(t *testing.T) {
 		})
 	}
 }
+
+func TestDestinationTransferAuthorizationAdvancesPastBothHubFences(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	release, consent, _, sourcePublic, _, destinationPublic, destinationPrivate := transferFixture(t, now)
+	signed, err := SignRegistrationTransferAuthorization(RegistrationTransferAuthorization{
+		LeaseResourceVersion: "resource-version-123",
+		DestinationFencing:   12,
+		IssuedAt:             now,
+		ExpiresAt:            now.Add(time.Minute),
+	}, release, consent, destinationPrivate, sourcePublic, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if signed.Authorization.ExpectedFencing != release.Release.FencingGeneration || signed.Authorization.NewFencing != 13 {
+		t.Fatalf("transfer did not advance beyond both Hub generations: expected=%d destination=%d new=%d", signed.Authorization.ExpectedFencing, signed.Authorization.DestinationFencing, signed.Authorization.NewFencing)
+	}
+	if err = VerifyRegistrationTransferAuthorization(signed, release, consent, destinationPublic, sourcePublic, now); err != nil {
+		t.Fatalf("authorization with higher destination generation rejected: %v", err)
+	}
+}
