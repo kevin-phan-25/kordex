@@ -31,6 +31,19 @@
 # seven-node inventory remain pending; no MFA, identity, Lease, fencing,
 # recovery policy, or cluster state was changed.
 
+# Existing Keycloak realm upgrade regression — 2026-12-21 (test implemented;
+# hosted runtime pending; partial UPG-14/UPG-18): the exact-source Quickstart
+# browser journey now enrolls a disposable OTP factor, simulates a prior
+# persistent realm missing only KORDEX's recovery ACR mapping, and exercises
+# the actual idempotent Keycloak reconciliation routine. It asserts unrelated
+# realm attributes and other ACR mappings remain intact; the same enrolled
+# factor must then satisfy the real recovery step-up and Management API check.
+# No user credential is reset or emitted into journey evidence. Local checks:
+# OIDC/TOTP unit tests 11/11, Python byte-compilation, and `git diff --check`;
+# the exact-source hosted journey is required before runtime acceptance. This
+# is disposable-realm upgrade evidence, not proof that every existing customer
+# realm is qualified.
+
 # Single-owner cross-Hub transfer governance — 2026-12-21 (implemented and
 # focused source-tested; disposable PostgreSQL runtime and deployment
 # qualification pending; partial UPG-04/UPG-05/UPG-14/UPG-18): transfer
