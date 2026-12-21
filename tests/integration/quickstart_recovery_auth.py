@@ -21,11 +21,28 @@ def classify_verified_otp_stepup(*, password_submitted: bool, enrollment_submitt
     return None
 
 
+def classify_authorized_candidate_retirement(*, cluster_preflight_status: int, response_status: int,
+                                            error_code: str | None, retired_candidates: object) -> str | None:
+    """Distinguish an authorized retirement from the valid no-candidate result."""
+    if cluster_preflight_status != 200:
+        return None
+    if response_status == 200 and type(retired_candidates) is int and retired_candidates > 0:
+        return "authorized-and-candidate-retired"
+    if response_status == 404 and error_code == "not_found" and retired_candidates is None:
+        # The cluster was confirmed under this organization immediately before
+        # the guarded call; this route returns not_found when there is no
+        # unbound candidate. A missing/invalid recovery assurance is rejected
+        # earlier as 403.
+        return "authorized-no-unbound-candidate"
+    return None
+
+
 def write_recovery_stepup_diagnostic(*, output_path: Path, source_commit: str,
                                     stages: dict[str, str], failure_stage: str,
                                     exception_type: str, route: str, auth_request_count: int,
                                     oidc_contract: dict[str, bool], provider_error_present: bool,
-                                    route_history: list[str]) -> None:
+                                    route_history: list[str],
+                                    management_api_outcome: dict[str, int | str | bool | None]) -> None:
     """Persist stage outcomes only; never include tokens, codes, cookies, or form data."""
     diagnostic = {
         "schemaVersion": 1,
@@ -39,6 +56,7 @@ def write_recovery_stepup_diagnostic(*, output_path: Path, source_commit: str,
         "oidcContract": oidc_contract,
         "providerErrorPresent": provider_error_present,
         "navigationRoutes": route_history[-40:],
+        "managementApiOutcome": management_api_outcome,
         "credentialValuesRecorded": False,
         "tokenOrCookieRecorded": False,
     }

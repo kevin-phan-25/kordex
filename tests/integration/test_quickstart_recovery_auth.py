@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 from tests.integration.quickstart_recovery_auth import (
+    classify_authorized_candidate_retirement,
     classify_verified_otp_stepup,
     write_recovery_stepup_diagnostic,
 )
@@ -56,6 +57,42 @@ class QuickstartRecoveryAuthenticationTests(unittest.TestCase):
                 )
                 self.assertIsNone(evidence)
 
+    def test_fresh_stepup_authorizes_real_candidate_retirement(self) -> None:
+        outcome = classify_authorized_candidate_retirement(
+            cluster_preflight_status=200,
+            response_status=200,
+            error_code=None,
+            retired_candidates=1,
+        )
+
+        self.assertEqual(outcome, "authorized-and-candidate-retired")
+
+    def test_fresh_stepup_authorizes_no_candidate_result_without_fabricating_success(self) -> None:
+        outcome = classify_authorized_candidate_retirement(
+            cluster_preflight_status=200,
+            response_status=404,
+            error_code="not_found",
+            retired_candidates=None,
+        )
+
+        self.assertEqual(outcome, "authorized-no-unbound-candidate")
+
+    def test_candidate_retirement_rejects_missing_cluster_and_auth_failures(self) -> None:
+        cases = (
+            (404, 200, None, 1),
+            (200, 403, "recovery_acr_missing", None),
+            (200, 404, "not_found", 0),
+            (200, 200, None, 0),
+        )
+        for preflight, status, error, count in cases:
+            with self.subTest(preflight=preflight, status=status, error=error, count=count):
+                self.assertIsNone(classify_authorized_candidate_retirement(
+                    cluster_preflight_status=preflight,
+                    response_status=status,
+                    error_code=error,
+                    retired_candidates=count,
+                ))
+
     def test_failure_diagnostic_contains_only_sanitized_stage_data(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary) / "recovery-stepup-diagnostic.json"
@@ -70,12 +107,14 @@ class QuickstartRecoveryAuthenticationTests(unittest.TestCase):
                 oidc_contract={"requiredRecoveryAcr": True},
                 provider_error_present=False,
                 route_history=["https://keycloak.localhost/realms/kordex/login-actions/authenticate"],
+                management_api_outcome={"clusterPreflightStatus": 200, "freshSessionStatus": 404},
             )
             serialized = output.read_text()
 
         diagnostic = json.loads(serialized)
         self.assertEqual(diagnostic["failureStage"], "oauth-callback")
         self.assertEqual(diagnostic["authRequestCount"], 1)
+        self.assertEqual(diagnostic["managementApiOutcome"]["freshSessionStatus"], 404)
         self.assertFalse(diagnostic["credentialValuesRecorded"])
         self.assertFalse(diagnostic["tokenOrCookieRecorded"])
         for sensitive_value in ("test-password-value", "123456", "bearer abc", "session-cookie-value", "totp-seed-value"):

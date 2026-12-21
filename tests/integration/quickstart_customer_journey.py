@@ -40,6 +40,7 @@ from scripts.quickstart_browser_launcher import (  # noqa: E402
 )
 from tests.integration.keycloak_totp import keycloak_totp  # noqa: E402
 from tests.integration.quickstart_recovery_auth import (  # noqa: E402
+    classify_authorized_candidate_retirement,
     classify_verified_otp_stepup,
     write_recovery_stepup_diagnostic,
 )
@@ -329,6 +330,15 @@ class OIDCBrowser:
             "essentialSignedAcr": False,
         }
         provider_error_present = False
+        management_api_outcome: dict[str, int | str | bool | None] = {
+            "clusterPreflightStatus": None,
+            "ordinarySessionStatus": None,
+            "ordinarySessionError": None,
+            "freshSessionStatus": None,
+            "freshSessionError": None,
+            "retiredCandidates": None,
+            "authorizationResult": "not-tested",
+        }
         try:
             admin, subject = prepare_ci_recovery_otp_enrollment(state_dir, issuer)
             failure_stage = "ordinary-session-and-negative-api-check"
@@ -351,8 +361,22 @@ class OIDCBrowser:
 
             retirement_path = f"/api/kordex/clusters/{cluster_id}/registration-recovery-candidates/retire"
             retirement_body = {"reason": "Disposable integration verification of recovery assurance enforcement."}
+            cluster_preflight = self._dashboard_api(
+                page, "/api/kordex/dashboard/clusters?limit=500", organization_id=organization_id,
+            )
+            management_api_outcome["clusterPreflightStatus"] = cluster_preflight.get("status")
+            cluster_items = cluster_preflight.get("payload", {}).get("items", [])
+            cluster_confirmed = isinstance(cluster_items, list) and any(
+                isinstance(item, dict) and item.get("id") == cluster_id for item in cluster_items
+            )
+            if cluster_preflight.get("status") != 200 or not cluster_confirmed:
+                raise RuntimeError("Management API could not confirm the disposable cluster before recovery authorization testing")
             ordinary = self._dashboard_api(page, retirement_path, "POST", retirement_body, organization_id)
             ordinary_code = ordinary.get("payload", {}).get("error")
+            management_api_outcome["ordinarySessionStatus"] = ordinary.get("status")
+            management_api_outcome["ordinarySessionError"] = ordinary_code if ordinary_code in {
+                "recovery_acr_missing", "recovery_acr_mismatch", "recovery_auth_time_stale",
+            } else ("other" if ordinary_code else None)
             if ordinary.get("status") != 403 or ordinary_code not in {
                     "recovery_acr_missing", "recovery_acr_mismatch", "recovery_auth_time_stale"}:
                 raise RuntimeError("Management API did not reject recovery candidate retirement without recovery MFA")
@@ -483,8 +507,23 @@ class OIDCBrowser:
 
             failure_stage = "management-api-authorized-operation"
             strong = self._dashboard_api(page, retirement_path, "POST", retirement_body, organization_id)
-            if strong.get("status") != 200 or strong.get("payload", {}).get("retiredCandidates") != 0:
+            strong_payload = strong.get("payload", {})
+            strong_error = strong_payload.get("error")
+            strong_count = strong_payload.get("retiredCandidates")
+            management_api_outcome["freshSessionStatus"] = strong.get("status")
+            management_api_outcome["freshSessionError"] = strong_error if strong_error == "not_found" else (
+                "other" if strong_error else None
+            )
+            management_api_outcome["retiredCandidates"] = strong_count if type(strong_count) is int else None
+            authorization_result = classify_authorized_candidate_retirement(
+                cluster_preflight_status=int(management_api_outcome["clusterPreflightStatus"] or 0),
+                response_status=int(strong.get("status") or 0),
+                error_code=strong_error if isinstance(strong_error, str) else None,
+                retired_candidates=strong_count,
+            )
+            if not authorization_result:
                 raise RuntimeError("Management API rejected fresh signed Keycloak recovery assurance")
+            management_api_outcome["authorizationResult"] = authorization_result
             stages["managementApiAuthorization"] = "ordinary-rejected-fresh-assurance-accepted"
             otp_evidence = classify_verified_otp_stepup(
                 password_submitted=password_submitted,
@@ -504,6 +543,7 @@ class OIDCBrowser:
                 "ordinarySessionRejected": True, "requiredAcrRequested": True,
                 "essentialSignedClaimRequested": True, "freshAuthTimeAccepted": True,
                 "sessionVerification": "active", "authenticationStages": stages,
+                "managementApiOutcome": management_api_outcome,
                 "otpChallenge": stages["otpVerification"],
                 "otpValueRecorded": False, "tokenOrCookieRecorded": False,
             }
@@ -519,6 +559,7 @@ class OIDCBrowser:
                 oidc_contract=oidc_contract,
                 provider_error_present=provider_error_present,
                 route_history=route_history,
+                management_api_outcome=management_api_outcome,
             )
             raise
         finally:
