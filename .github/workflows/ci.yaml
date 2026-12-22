@@ -923,7 +923,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y libnss3-tools
-          python3 -m pip install --disable-pip-version-check playwright==1.56.0 pexpect==4.9.0 ptyprocess==0.7.0
+          python3 -m pip install --disable-pip-version-check playwright==1.56.0 pexpect==4.9.0 ptyprocess==0.7.0 PyYAML==6.0.2
           python3 -m playwright install --with-deps chromium
           python3 - <<'PY' >> "$GITHUB_ENV"
           from playwright.sync_api import sync_playwright
@@ -938,6 +938,8 @@ jobs:
         run: python3 -m unittest tests.integration.test_quickstart_api_request_client -v
       - name: Verify recovery MFA stage evidence and authorization contract
         run: python3 -m unittest tests.integration.test_quickstart_recovery_auth -v
+      - name: Verify isolated network CIDR discovery handles optional Docker IPAM metadata
+        run: python3 -m unittest tests.integration.test_quickstart_network_boundary tests.integration.test_quickstart_relay_fixture -v
       - name: Set isolated Kubernetes client config
         run: echo "KUBECONFIG=$RUNNER_TEMP/kordex-quickstart.kubeconfig" >> "$GITHUB_ENV"
       - name: Create an isolated Hub and three managed Kubernetes clusters
@@ -951,18 +953,30 @@ jobs:
           docker run -d --restart=always --name kind-registry --network kind -p 127.0.0.1:5000:5000 mirror.gcr.io/library/registry@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
           "$RUNNER_TEMP/kind" create cluster --name kordex-qs-spoke-a --config tests/kind/quickstart-spoke.yaml --wait 120s --image mirror.gcr.io/kindest/node@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
           "$RUNNER_TEMP/kind" create cluster --name kordex-qs-spoke-b --config tests/kind/quickstart-spoke.yaml --wait 120s --image mirror.gcr.io/kindest/node@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
-          "$RUNNER_TEMP/kind" create cluster --name kordex-qs-spoke-c --config tests/kind/quickstart-spoke.yaml --wait 120s --image mirror.gcr.io/kindest/node@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
-      - name: Build exact-source Community Hub and Agent images without publishing
+          private_cidr="$(python3 - <<'PY'
+          from tests.integration.quickstart_network_boundary import choose_unused_private_subnet, docker_network_records
+
+          print(choose_unused_private_subnet(docker_network_records()))
+          PY
+          )"
+          echo "KORDEX_QS_PRIVATE_CIDR=$private_cidr" >> "$GITHUB_ENV"
+          docker network create --driver bridge --subnet "$private_cidr" kordex-qs-spoke-c-net
+          KIND_EXPERIMENTAL_DOCKER_NETWORK=kordex-qs-spoke-c-net \
+            "$RUNNER_TEMP/kind" create cluster --name kordex-qs-spoke-c --config tests/kind/quickstart-spoke.yaml --wait 120s --image mirror.gcr.io/kindest/node@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+      - name: Build exact-source Hub, Agent, and relay images without publishing
         run: |
           set -euo pipefail
-          for component in control-plane dashboard agent; do
+          for component in control-plane dashboard agent agent-relay; do
+            image_file="$component/Dockerfile"
+            if [[ "$component" == agent-relay ]]; then image_file=integrations/Containerfile.agent-relay; fi
             docker buildx build --load \
               --label "org.opencontainers.image.revision=$GITHUB_SHA" \
               --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-              -f "$component/Dockerfile" -t "localhost:5000/kordex-$component:ci" .
+              -f "$image_file" -t "localhost:5000/kordex-$component:ci" .
             test "$(docker image inspect "localhost:5000/kordex-$component:ci" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$GITHUB_SHA"
             docker push "localhost:5000/kordex-$component:ci"
           done
+          "$RUNNER_TEMP/kind" load docker-image localhost:5000/kordex-agent:ci --name kordex-qs-spoke-c
           while IFS=$'\t' read -r image version; do
             tag="${image%@*}:$version"
             docker pull "$image"
@@ -995,7 +1009,7 @@ jobs:
           from pathlib import Path
 
           records = {}
-          for component in ("control-plane", "dashboard", "agent"):
+          for component in ("control-plane", "dashboard", "agent", "agent-relay"):
               repository = f"localhost:5000/kordex-{component}:ci"
               inspect = json.loads(subprocess.run(
                   ["docker", "image", "inspect", repository], check=True, text=True, capture_output=True,
@@ -1015,7 +1029,7 @@ jobs:
               json.dumps(records, sort_keys=True, indent=2) + "\n", encoding="utf-8",
           )
           PY
-      - name: "Exercise exact-source browser journey: install, OIDC login/logout, enrollment, reconnect, uninstall"
+      - name: "Exercise exact-source journey: browser login, three clusters, private route, mTLS relay, reconnect, uninstall"
         run: python3 tests/integration/quickstart_customer_journey.py
       - name: Retain sanitized exact-source customer journey evidence
         if: always()
@@ -1024,6 +1038,7 @@ jobs:
           name: kordex-quickstart-journey-${{ github.sha }}
           path: |
             ${{ runner.temp }}/kordex-quickstart-e2e/customer-journey.json
+            ${{ runner.temp }}/kordex-quickstart-e2e/journey-failure.json
             ${{ runner.temp }}/kordex-quickstart-e2e/cli-oidc-failure.json
             ${{ runner.temp }}/kordex-quickstart-e2e/dashboard-login-failure.json
             ${{ runner.temp }}/kordex-quickstart-e2e/recovery-stepup-diagnostic.json
@@ -1035,9 +1050,11 @@ jobs:
         if: always()
         run: |
           set +e
+          docker rm -f kordex-qs-private-router >/dev/null 2>&1
           for cluster in kordex-qs-spoke-c kordex-qs-spoke-b kordex-qs-spoke-a kordex-qs-hub; do
             "$RUNNER_TEMP/kind" delete cluster --name "$cluster"
           done
+          docker network rm kordex-qs-spoke-c-net >/dev/null 2>&1
           docker rm -f kind-registry >/dev/null 2>&1 || true
 
   alpine-busybox-arm64-source:

@@ -4,8 +4,11 @@
 from __future__ import annotations
 
 import hashlib
+import copy
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -25,6 +28,7 @@ from urllib.error import URLError
 from urllib.parse import parse_qs, urlsplit, urlencode, quote
 from urllib.request import urlopen
 
+import yaml
 from playwright.sync_api import Browser, Page, sync_playwright
 
 
@@ -44,6 +48,20 @@ from tests.integration.quickstart_recovery_auth import (  # noqa: E402
     classify_verified_otp_stepup,
     write_recovery_stepup_diagnostic,
 )
+from tests.integration.quickstart_network_boundary import PrivateRoute  # noqa: E402
+from tests.integration.quickstart_relay_fixture import (  # noqa: E402
+    active_old_relay_pod_uids,
+    find_helm_owned_relay_deployment,
+    is_transient_relay_transport_failure,
+    ready_relay_endpoint_observations,
+    relay_release_selector,
+    validate_relay_nodeport_service,
+)
+from tests.integration.quickstart_journey_evidence import (  # noqa: E402
+    sanitize_connectivity_evidence,
+    write_partial_journey_evidence,
+)
+from scripts.kordex_relay_profile import render_relay_manifests  # noqa: E402
 
 SOURCE_SHA = os.environ["GITHUB_SHA"]
 OUT = Path(os.environ["RUNNER_TEMP"]) / "kordex-quickstart-e2e"
@@ -53,13 +71,42 @@ PASSWORD = secrets.token_urlsafe(32) + "Aa1!"
 HUB = "kordex-qs-hub"
 SPOKES = ("kordex-qs-spoke-a", "kordex-qs-spoke-b", "kordex-qs-spoke-c")
 NAMESPACE = "kordex-qs"
+RELAY_RELEASE = "kordex-agent-relay"
+RELAY_NAMESPACE = "kordex-relay"
+RELAY_NODEPORT_SERVICE = "kordex-agent-relay"
 IMAGE_REPOSITORIES = {
     "control-plane": "localhost:5000/kordex-control-plane:ci",
     "dashboard": "localhost:5000/kordex-dashboard:ci",
     "agent": "localhost:5000/kordex-agent:ci",
+    "agent-relay": "localhost:5000/kordex-agent-relay:ci",
 }
 QUICKSTART_LOCK = json.loads((ROOT / "scripts/quickstart-images.lock.json").read_text())
 IMAGE_BUILD_EVIDENCE = json.loads((Path(os.environ["RUNNER_TEMP"]) / "kordex-quickstart-image-lock.json").read_text())
+JOURNEY_EVENTS: list[dict[str, Any]] = []
+JOURNEY_STAGE = "initializing"
+
+
+def checkpoint_journey(stage: str, event: str, details: dict[str, Any] | None = None) -> None:
+    """Persist safe progress before assertions so failed runs retain evidence."""
+    global JOURNEY_STAGE
+    JOURNEY_STAGE = stage
+    JOURNEY_EVENTS.append({
+        "stage": stage,
+        "event": event,
+        "observedAt": datetime.now(timezone.utc).isoformat(),
+        "details": details or {},
+    })
+    write_partial_journey_evidence(
+        OUT, source_commit=SOURCE_SHA, stage=JOURNEY_STAGE, events=JOURNEY_EVENTS,
+    )
+
+
+def checkpoint_connectivity(stage: str, event: str, result: dict[str, Any]) -> dict[str, Any]:
+    evidence = sanitize_connectivity_evidence(
+        result, elapsed_seconds=result.get("elapsedSeconds", 0.0),
+    )
+    checkpoint_journey(stage, event, evidence)
+    return evidence
 
 
 def prepare_ci_recovery_otp_enrollment(state_dir: Path, issuer: str) -> tuple[KeycloakAdmin, str]:
@@ -204,11 +251,113 @@ class _TLSProbeServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
-def run(args: list[str], *, timeout: int = 300, check: bool = True) -> subprocess.CompletedProcess[str]:
-    result = subprocess.run(args, text=True, capture_output=True, timeout=timeout, check=False)
+def run(args: list[str], *, timeout: int = 300, check: bool = True,
+        input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+    result = subprocess.run(args, text=True, input=input_text, capture_output=True, timeout=timeout, check=False)
     if check and result.returncode:
         raise RuntimeError(f"{Path(args[0]).name} failed ({result.returncode}): {result.stderr[-2000:]}")
     return result
+
+
+def discover_relay_deployment(context: str) -> dict[str, Any]:
+    selector = relay_release_selector(RELAY_RELEASE)
+    selector_text = ",".join(f"{key}={value}" for key, value in selector.items())
+    deployments = json.loads(run([
+        "kubectl", "--context", context, "-n", RELAY_NAMESPACE, "get", "deployments",
+        "-l", selector_text, "-o", "json",
+    ]).stdout)
+    releases = json.loads(run([
+        "helm", "list", "--kube-context", context, "--all-namespaces",
+        "--filter", f"^{RELAY_RELEASE}$", "--output", "json",
+    ]).stdout)
+    release_manifest = run([
+        "helm", "get", "manifest", RELAY_RELEASE, "--kube-context", context, "--namespace", RELAY_NAMESPACE,
+    ]).stdout
+    manifest_objects = [item for item in yaml.safe_load_all(release_manifest) if isinstance(item, dict)]
+    return find_helm_owned_relay_deployment(
+        deployments, releases, manifest_objects,
+        release_name=RELAY_RELEASE, namespace=RELAY_NAMESPACE,
+    )
+
+
+def verify_relay_nodeport_service(
+    context: str, deployment: dict[str, Any], *, require_ready: bool = True,
+    query_timeout: int = 15,
+) -> dict[str, Any]:
+    service = json.loads(run([
+        "kubectl", "--context", context, "-n", RELAY_NAMESPACE, "get", "service",
+        RELAY_NODEPORT_SERVICE, "-o", "json",
+    ], timeout=query_timeout).stdout)
+    service_name = validate_relay_nodeport_service(
+        service, deployment, namespace=RELAY_NAMESPACE, release_name=RELAY_RELEASE,
+    )
+    slices = json.loads(run([
+        "kubectl", "--context", context, "-n", RELAY_NAMESPACE, "get", "endpointslices",
+        "-l", f"kubernetes.io/service-name={service_name}", "-o", "json",
+    ], timeout=query_timeout).stdout)
+    endpoint_observations = ready_relay_endpoint_observations(slices, service_name)
+    if require_ready and not endpoint_observations:
+        raise RuntimeError("relay NodePort Service has no Ready HTTPS EndpointSlice targets")
+    return {"serviceName": service_name, "readyEndpoints": len(endpoint_observations),
+            "endpoints": endpoint_observations}
+
+
+def relay_runtime_snapshot(
+    context: str, deployment: dict[str, Any], *, require_ready_service: bool = True,
+    query_timeout: int = 15, include_service: bool = True,
+) -> dict[str, Any]:
+    """Collect restart evidence without reading Pod environment or Secret data."""
+    selector = deployment.get("spec", {}).get("selector", {}).get("matchLabels", {})
+    selector_text = ",".join(f"{key}={value}" for key, value in sorted(selector.items()))
+    listing = json.loads(run([
+        "kubectl", "--context", context, "-n", RELAY_NAMESPACE, "get", "pods",
+        "-l", selector_text, "-o", "json",
+    ], timeout=query_timeout).stdout)
+    pods = []
+    for pod in listing.get("items", []):
+        metadata = pod.get("metadata", {})
+        status = pod.get("status", {})
+        statuses = status.get("containerStatuses", [])
+        ready_statuses = [
+            {"name": item.get("name"), "ready": item.get("ready") is True,
+             "restartCount": item.get("restartCount"),
+             "terminated": isinstance(item.get("state", {}).get("terminated"), dict),
+             "terminatedExitCode": item.get("state", {}).get("terminated", {}).get("exitCode"),
+             "imageDigest": (re.findall(r"sha256:[0-9a-f]{64}", item.get("imageID", "")) or [None])[-1]}
+            for item in statuses if isinstance(item, dict)
+        ]
+        pods.append({
+            "name": metadata.get("name"), "uid": metadata.get("uid"),
+            "createdAt": metadata.get("creationTimestamp"),
+            "deletionTimestamp": metadata.get("deletionTimestamp"),
+            "phase": status.get("phase"),
+            "ready": bool(ready_statuses) and all(item["ready"] for item in ready_statuses),
+            "containers": ready_statuses,
+        })
+    deployment_status = deployment.get("status", {})
+    if include_service:
+        service = verify_relay_nodeport_service(
+            context, deployment, require_ready=require_ready_service, query_timeout=query_timeout,
+        )
+    else:
+        slices = json.loads(run([
+            "kubectl", "--context", context, "-n", RELAY_NAMESPACE, "get", "endpointslices",
+            "-l", f"kubernetes.io/service-name={RELAY_NODEPORT_SERVICE}", "-o", "json",
+        ], timeout=query_timeout).stdout)
+        endpoints = ready_relay_endpoint_observations(slices, RELAY_NODEPORT_SERVICE)
+        service = {"serviceName": RELAY_NODEPORT_SERVICE, "readyEndpoints": len(endpoints), "endpoints": endpoints}
+    return {
+        "deployment": {
+            "name": deployment.get("metadata", {}).get("name"),
+            "generation": deployment.get("metadata", {}).get("generation"),
+            "observedGeneration": deployment_status.get("observedGeneration"),
+            "replicas": deployment.get("spec", {}).get("replicas"),
+            "readyReplicas": deployment_status.get("readyReplicas", 0),
+            "updatedReplicas": deployment_status.get("updatedReplicas", 0),
+        },
+        "pods": pods,
+        "service": service,
+    }
 
 
 def copy_cli_fixture() -> Path:
@@ -1309,8 +1458,383 @@ def get_spoke_agent_deployment(context: str) -> dict[str, Any]:
     return candidates[0]
 
 
+def kind_control_plane_node(cluster_name: str) -> str:
+    nodes = run(["kind", "get", "nodes", "--name", cluster_name]).stdout.splitlines()
+    if len(nodes) != 1:
+        raise RuntimeError(f"Expected one control-plane node container for {cluster_name}")
+    return nodes[0]
+
+
+def install_routed_private_relay(
+    *, context: str, deployment: dict[str, Any], cluster_id: str, route: PrivateRoute,
+    route_evidence: dict[str, str], state_dir: Path,
+) -> dict[str, Any]:
+    """Install the existing mTLS relay and move one Agent onto the routed path."""
+    relay_started = time.monotonic()
+    direct_endpoint = f"https://{route_evidence['hubNodeAddress']}:31444"
+    agent_env = deployment.get("spec", {}).get("template", {}).get("spec", {}).get("containers", [{}])[0].get("env", [])
+    configured_endpoint = next((item.get("value", "") for item in agent_env
+                                if item.get("name") == "KORDEX_CONTROL_PLANE_URL"), "")
+    if configured_endpoint != direct_endpoint:
+        raise RuntimeError("The isolated spoke was not first enrolled through its verified private route")
+    relay_hostname = "relay.kordex.test"
+    server_key = state_dir / "pki" / "relay-server.key"
+    server_cert = state_dir / "pki" / "relay-server.crt"
+    client_key = state_dir / "pki" / "relay-client.key"
+    client_cert = state_dir / "pki" / "relay-client.crt"
+    client_identity = f"spiffe://kordex.test/kordex/clusters/{cluster_id}"
+
+    def issue_certificate(name: str, key_path: Path, cert_path: Path, san: str, usage: str) -> None:
+        ext_path = state_dir / "pki" / f"{name}.ext"
+        csr_path = state_dir / "pki" / f"{name}.csr"
+        ext_path.write_text(
+            f"subjectAltName={san}\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\n"
+            f"extendedKeyUsage={usage}\n", encoding="utf-8",
+        )
+        os.chmod(ext_path, 0o600)
+        run(["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key_path),
+             "-out", str(csr_path), "-subj", f"/CN={name}"])
+        os.chmod(key_path, 0o600)
+        run(["openssl", "x509", "-req", "-in", str(csr_path), "-CA", str(state_dir / "pki/ca.crt"),
+             "-CAkey", str(state_dir / "pki/ca.key"), "-CAcreateserial", "-out", str(cert_path),
+             "-days", "7", "-extfile", str(ext_path)])
+        os.chmod(cert_path, 0o600)
+        csr_path.unlink(missing_ok=True)
+        ext_path.unlink(missing_ok=True)
+
+    issue_certificate("relay-server", server_key, server_cert, f"DNS:{relay_hostname}", "serverAuth")
+    issue_certificate("relay-client", client_key, client_cert, f"URI:{client_identity}", "clientAuth")
+    protected = (server_key, server_cert, client_key, client_cert)
+    if any(path.is_symlink() or path.stat().st_mode & 0o077 for path in protected):
+        raise RuntimeError("Private relay test credentials are not stored owner-only")
+
+    hub_context = f"kind-{HUB}"
+    relay_namespace = RELAY_NAMESPACE
+    server_secret = "kordex-relay-server-tls"
+    ca_secret = "kordex-relay-client-ca"
+    client_secret = "kordex-agent-relay-mtls"
+    ca_path = state_dir / "pki" / "ca.crt"
+    # Create the namespace before applying its private-key Secrets.
+    run(["kubectl", "--context", hub_context, "create", "namespace", relay_namespace])
+    server_yaml = run([
+        "kubectl", "--context", hub_context, "-n", relay_namespace, "create", "secret", "tls", server_secret,
+        "--cert", str(server_cert), "--key", str(server_key), "--dry-run=client", "-o", "yaml",
+    ]).stdout
+    run(["kubectl", "--context", hub_context, "apply", "-f", "-"], input_text=server_yaml)
+    ca_yaml = run([
+        "kubectl", "--context", hub_context, "-n", relay_namespace, "create", "secret", "generic", ca_secret,
+        "--from-file", f"ca.crt={ca_path}", "--dry-run=client", "-o", "yaml",
+    ]).stdout
+    run(["kubectl", "--context", hub_context, "apply", "-f", "-"], input_text=ca_yaml)
+    client_yaml = run([
+        "kubectl", "--context", context, "-n", "kordex-system", "create", "secret", "tls", client_secret,
+        "--cert", str(client_cert), "--key", str(client_key), "--dry-run=client", "-o", "yaml",
+    ]).stdout
+    run(["kubectl", "--context", context, "apply", "-f", "-"], input_text=client_yaml)
+    client_ca_yaml = run([
+        "kubectl", "--context", context, "-n", "kordex-system", "create", "secret", "generic",
+        "kordex-agent-relay-ca", "--from-file", f"ca.crt={ca_path}", "--dry-run=client", "-o", "yaml",
+    ]).stdout
+    run(["kubectl", "--context", context, "apply", "-f", "-"], input_text=client_ca_yaml)
+
+    api_service = json.loads(run([
+        "kubectl", "--context", hub_context, "-n", NAMESPACE, "get", "service", "kordex-api", "-o", "json",
+    ]).stdout)
+    api_port = next((int(port["port"]) for port in api_service.get("spec", {}).get("ports", [])
+                     if int(port.get("port", 0)) == 8080), 0)
+    if api_port != 8080:
+        raise RuntimeError("The Hub API Service is not on its expected internal HTTP port")
+    api_deployment = json.loads(run([
+        "kubectl", "--context", hub_context, "-n", NAMESPACE, "get", "deployment", "kordex-api", "-o", "json",
+    ]).stdout)
+    api_selector = api_deployment.get("spec", {}).get("selector", {}).get("matchLabels", {})
+    if not api_selector or api_selector.get("app.kubernetes.io/component") != "api":
+        raise RuntimeError("The relay upstream selector did not identify the existing Hub API workload")
+
+    build = IMAGE_BUILD_EVIDENCE.get("agent-relay", {})
+    image = IMAGE_REPOSITORIES["agent-relay"]
+    if (build.get("repository") != image or build.get("sourceCommit") != SOURCE_SHA
+            or not str(build.get("manifestDigest", "")).startswith("sha256:")):
+        raise RuntimeError("Exact-source relay image evidence is incomplete")
+    repository = image.rsplit(":", 1)[0]
+    cluster_mapping = json.dumps([{"identity": client_identity, "clusterId": cluster_id, "enabled": True}],
+                                 separators=(",", ":"), sort_keys=True)
+    allowed_source = str(route.private_subnet)
+    helm_base = ["helm", "upgrade", "--install", RELAY_RELEASE,
+                 str(ROOT / "deployments/helm/kordex-agent-relay"), "--kube-context", hub_context,
+                 "--namespace", relay_namespace, "--wait", "--timeout", "180s",
+                 "--set", f"image.repository={repository}", "--set", f"image.digest={build['manifestDigest']}",
+                 "--set", "image.requireDigest=true", "--set", "api.upstream=http://kordex-api.kordex-qs.svc.cluster.local:8080",
+                 "--set", f"api.namespace={NAMESPACE}", "--set-json", f"api.podSelector={json.dumps(api_selector, separators=(',', ':'))}",
+                 "--set", f"api.port={api_port}", "--set", f"tls.serverName={relay_hostname}",
+                 "--set", f"tls.serverSecretName={server_secret}", "--set", f"tls.clientCASecretName={ca_secret}",
+                 "--set-json", f"clientMappings={cluster_mapping}",
+                 "--set-json", f"networkPolicy.allowedCIDRs={json.dumps([allowed_source])}",
+                 "--set", "replicas=1"]
+    run(helm_base, timeout=240)
+    service_manifest = render_relay_manifests(
+        "nodeport", relay_hostname, [allowed_source], namespace=relay_namespace,
+        release_name=RELAY_RELEASE, service_name=RELAY_NODEPORT_SERVICE, node_port=32443,
+    )
+    run(["kubectl", "--context", hub_context, "apply", "-f", "-"], input_text=service_manifest)
+    relay_deployment = discover_relay_deployment(hub_context)
+    run(["kubectl", "--context", hub_context, "-n", relay_namespace, "rollout", "status",
+         f"deployment/{relay_deployment['metadata']['name']}", "--timeout=180s"], timeout=220)
+    service_evidence = verify_relay_nodeport_service(hub_context, relay_deployment)
+
+    # The isolated managed cluster uses its cluster-local DNS to resolve the
+    # private relay name. No laptop /etc/hosts override is involved.
+    dns = json.loads(run(["kubectl", "--context", context, "-n", "kube-system", "get",
+                          "configmap", "coredns", "-o", "json"]).stdout)
+    corefile = dns.get("data", {}).get("Corefile", "")
+    marker = "    kubernetes cluster.local"
+    if marker not in corefile or relay_hostname in corefile:
+        raise RuntimeError("The isolated spoke CoreDNS configuration is not in the expected baseline state")
+    corefile = corefile.replace(marker,
+        f"    hosts {{\n        {route_evidence['hubNodeAddress']} {relay_hostname}\n        fallthrough\n    }}\n{marker}", 1)
+    dns["data"]["Corefile"] = corefile
+    run(["kubectl", "--context", context, "apply", "-f", "-"], input_text=json.dumps(dns))
+    run(["kubectl", "--context", context, "-n", "kube-system", "rollout", "restart", "deployment/coredns"])
+    run(["kubectl", "--context", context, "-n", "kube-system", "rollout", "status",
+         "deployment/coredns", "--timeout=120s"], timeout=150)
+
+    relay_endpoint = f"https://{relay_hostname}:32443"
+    route.restrict_to_port(32443)
+    run(["helm", "upgrade", "--install", "kordex-agent", str(ROOT / "deployments/helm/kordex-agent"),
+         "--kube-context", context, "--namespace", "kordex-system", "--reuse-values", "--wait", "--timeout", "180s",
+         "--set", f"controlPlaneURL={relay_endpoint}", "--set", "caSecretName=",
+         "--set", "mtls.enabled=true", "--set", f"mtls.clientCertificateSecretName={client_secret}",
+         "--set", "mtls.serverCASecretName=kordex-agent-relay-ca", "--set", f"mtls.serverName={relay_hostname}"], timeout=240)
+    run(["kubectl", "--context", context, "-n", "kordex-system", "rollout", "status",
+         f"deployment/{deployment['metadata']['name']}", "--timeout=180s"], timeout=220)
+    updated_deployment = get_spoke_agent_deployment(context)
+    updated_env = updated_deployment.get("spec", {}).get("template", {}).get("spec", {}).get("containers", [{}])[0].get("env", [])
+    updated_values = {item.get("name"): item.get("value", "") for item in updated_env}
+    if (updated_values.get("KORDEX_CONTROL_PLANE_URL") != relay_endpoint
+            or updated_values.get("KORDEX_MTLS_ENABLED") != "true"):
+        raise RuntimeError("The enrolled Agent Deployment did not apply its verified private relay settings")
+    maintenance_enabled = updated_values.get("KORDEX_ENABLE_MAINTENANCE") == "true"
+    if maintenance_enabled:
+        raise RuntimeError("The isolated relay profile unexpectedly enabled maintenance")
+    return {
+        "result": "PASS", "profile": "private mTLS Agent relay over an isolated routed network",
+        "initialEnrollmentEndpoint": direct_endpoint,
+        "endpoint": relay_endpoint, "serverName": relay_hostname,
+        "helmRelease": RELAY_RELEASE, "deploymentName": relay_deployment["metadata"]["name"],
+        "service": service_evidence,
+        "clusterSpecificIdentityMapping": True, "maintenanceEnabled": maintenance_enabled,
+        "relayImage": build, "servicePort": 443, "nodePort": 32443,
+        "networkPolicyAllowedSourceCIDR": allowed_source,
+        "privateRouterAllowedPorts": {"initialEnrollment": 31444, "agentRelayAfterEnrollment": 32443,
+                                       "allOtherSpokeToHubTCPPorts": "DROP"},
+        "hubUpstream": "internal Hub API Service only", "route": route_evidence,
+        "credentialsStoredOwnerOnly": True,
+        "elapsedSeconds": round(time.monotonic() - relay_started, 2),
+    }
+
+
+def run_agent_connectivity_check(context: str, deployment: dict[str, Any], allowed_cidr: str,
+                                 *, endpoint: str | None = None, client_secret: str | None = None,
+                                 timeout_seconds: float = 45) -> dict[str, Any]:
+    """Run the real checker in the Agent Pod, cloning it only for negative overrides."""
+    check_started = time.monotonic()
+    check_args = ["/kordex-agent", "connectivity-check", "--allowed-cidr", allowed_cidr]
+    if endpoint is None and client_secret is None:
+        try:
+            result = run(["kubectl", "--context", context, "-n", "kordex-system", "exec",
+                          f"deployment/{deployment['metadata']['name']}", "--", *check_args],
+                         check=False, timeout=max(1, int(timeout_seconds)))
+        except subprocess.TimeoutExpired:
+            return {"status": "connectivity_check_timeout", "apiResponse": "not_reached",
+                    "processExitCode": None,
+                    "elapsedSeconds": round(time.monotonic() - check_started, 3)}
+        try:
+            evidence = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            return {"status": "invalid_result", "apiResponse": "not_reached",
+                    "processExitCode": result.returncode,
+                    "elapsedSeconds": round(time.monotonic() - check_started, 3)}
+        evidence["processExitCode"] = result.returncode
+        evidence["elapsedSeconds"] = round(time.monotonic() - check_started, 3)
+        return evidence
+
+    template = copy.deepcopy(deployment.get("spec", {}).get("template", {}).get("spec", {}))
+    containers = template.get("containers", [])
+    if len(containers) != 1:
+        raise RuntimeError("Agent connectivity fixture did not find one Agent container")
+    container = containers[0]
+    env = container.get("env", [])
+    if endpoint:
+        entry = next((item for item in env if item.get("name") == "KORDEX_CONTROL_PLANE_URL"), None)
+        if not entry:
+            raise RuntimeError("Agent endpoint is absent from its installed Deployment")
+        entry["value"] = endpoint
+    container["command"] = check_args
+    container.pop("args", None)
+    container["name"] = "connectivity-check"
+    pod_name = f"kordex-connectivity-check-{secrets.token_hex(4)}"
+    template["restartPolicy"] = "Never"
+    template["automountServiceAccountToken"] = False
+    if client_secret:
+        template.setdefault("volumes", []).append({"name": "negative-mtls", "secret": {"secretName": client_secret}})
+        container.setdefault("volumeMounts", []).append({
+            "name": "negative-mtls", "mountPath": "/var/run/kordex/negative-mtls", "readOnly": True,
+        })
+        for item in env:
+            if item.get("name") == "KORDEX_MTLS_CLIENT_CERT_FILE":
+                item["value"] = "/var/run/kordex/negative-mtls/tls.crt"
+            elif item.get("name") == "KORDEX_MTLS_CLIENT_KEY_FILE":
+                item["value"] = "/var/run/kordex/negative-mtls/tls.key"
+    pod = {"apiVersion": "v1", "kind": "Pod",
+           "metadata": {"name": pod_name, "namespace": "kordex-system",
+                        "labels": {"app.kubernetes.io/name": "kordex-connectivity-check"}},
+           "spec": template}
+    run(["kubectl", "--context", context, "apply", "-f", "-"], input_text=json.dumps(pod))
+    try:
+        deadline = time.monotonic() + 60
+        pod_state: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            pod_state = json.loads(run(["kubectl", "--context", context, "-n", "kordex-system", "get",
+                                        "pod", pod_name, "-o", "json"]).stdout)
+            phase = pod_state.get("status", {}).get("phase")
+            if phase in {"Succeeded", "Failed"}:
+                break
+            time.sleep(1)
+        else:
+            raise RuntimeError("Agent connectivity check did not finish within 60 seconds")
+        logs = run(["kubectl", "--context", context, "-n", "kordex-system", "logs", f"pod/{pod_name}"]).stdout
+        try:
+            result = json.loads(logs)
+        except json.JSONDecodeError:
+            result = {"status": "invalid_result", "apiResponse": "not_reached"}
+        terminated = pod_state.get("status", {}).get("containerStatuses", [{}])[0].get("state", {}).get("terminated", {})
+        result["processExitCode"] = terminated.get("exitCode")
+        result["elapsedSeconds"] = round(time.monotonic() - check_started, 3)
+        return result
+    finally:
+        run(["kubectl", "--context", context, "-n", "kordex-system", "delete", "pod", pod_name,
+             "--ignore-not-found=true", "--wait=true", "--timeout=30s"], check=False, timeout=40)
+
+
+def run_bounded_relay_connectivity_check(
+    *, context: str, agent_deployment: dict[str, Any], relay_deployment: dict[str, Any],
+    allowed_cidr: str, evidence_stage: str, expected_status: str, expected_exit_code: int,
+    deadline_seconds: int = 30,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Check real Agent-to-relay auth, retrying only a DNS-verified pre-TLS TCP failure."""
+    started = time.monotonic()
+    deadline = started + deadline_seconds
+    attempts: list[dict[str, Any]] = []
+    final_result: dict[str, Any] = {}
+    for attempt in range(1, 7):
+        remaining = deadline - time.monotonic()
+        # Reserve time to capture fresh Pod and EndpointSlice state after the request.
+        if remaining <= 6:
+            break
+        attempt_started = time.monotonic()
+        result = run_agent_connectivity_check(
+            context, agent_deployment, allowed_cidr,
+            timeout_seconds=min(8, remaining - 6),
+        )
+        result_evidence = sanitize_connectivity_evidence(
+            result, elapsed_seconds=result.get("elapsedSeconds", 0.0),
+        )
+        remaining = deadline - time.monotonic()
+        query_timeout = max(1, min(3, int(remaining / 2)))
+        relay_state = relay_runtime_snapshot(
+            f"kind-{HUB}", relay_deployment,
+            require_ready_service=False, query_timeout=query_timeout, include_service=False,
+        )
+        ready_pods = [pod for pod in relay_state["pods"] if pod.get("ready") is True]
+        endpoint_names = {endpoint.get("targetName") for endpoint in relay_state["service"].get("endpoints", [])}
+        endpoint_ready = (
+            len(ready_pods) == 1
+            and ready_pods[0].get("name") in endpoint_names
+            and relay_state["service"].get("readyEndpoints") == 1
+        )
+        attempt_evidence = {
+            "attempt": attempt,
+            "connectivity": result_evidence,
+            "relayReadyEndpointServing": endpoint_ready,
+            "relayRuntime": relay_state,
+            "attemptElapsedSeconds": round(time.monotonic() - attempt_started, 3),
+        }
+        attempts.append(attempt_evidence)
+        checkpoint_journey(evidence_stage, "authenticated_connectivity_attempt", attempt_evidence)
+        final_result = result
+
+        if (result.get("status") == expected_status and result.get("processExitCode") == expected_exit_code
+                and endpoint_ready):
+            break
+        if not is_transient_relay_transport_failure(result) or not endpoint_ready:
+            break
+        remaining = deadline - time.monotonic()
+        if attempt < 6 and remaining > 0:
+            time.sleep(min(1.0, remaining))
+
+    elapsed = round(time.monotonic() - started, 3)
+    accepted = (final_result.get("status") == expected_status
+                and final_result.get("processExitCode") == expected_exit_code
+                and bool(attempts) and attempts[-1].get("relayReadyEndpointServing") is True)
+    summary = {
+        "expectedStatus": expected_status,
+        "expectedProcessExitCode": expected_exit_code,
+        "expectedOutcomeObserved": accepted,
+        "attemptCount": len(attempts),
+        "deadlineSeconds": deadline_seconds,
+        "elapsedSeconds": elapsed,
+        "attempts": attempts,
+        "finalConnectivity": sanitize_connectivity_evidence(
+            final_result, elapsed_seconds=final_result.get("elapsedSeconds", 0.0),
+        ),
+    }
+    checkpoint_journey(evidence_stage, "bounded_connectivity_result", {
+        key: value for key, value in summary.items() if key != "attempts"
+    })
+    return final_result, summary
+
+
+def create_private_client_identity(state_dir: Path, identity: str) -> tuple[Path, Path]:
+    """Create a CA-valid client certificate for the negative relay mapping case."""
+    key = state_dir / "pki" / "relay-unmapped-client.key"
+    cert = state_dir / "pki" / "relay-unmapped-client.crt"
+    csr = state_dir / "pki" / "relay-unmapped-client.csr"
+    ext = state_dir / "pki" / "relay-unmapped-client.ext"
+    ext.write_text(
+        f"subjectAltName=URI:{identity}\nbasicConstraints=CA:FALSE\n"
+        "keyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth\n", encoding="utf-8",
+    )
+    os.chmod(ext, 0o600)
+    run(["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key),
+         "-out", str(csr), "-subj", "/CN=unmapped relay test identity"])
+    os.chmod(key, 0o600)
+    run(["openssl", "x509", "-req", "-in", str(csr), "-CA", str(state_dir / "pki/ca.crt"),
+         "-CAkey", str(state_dir / "pki/ca.key"), "-CAcreateserial", "-out", str(cert), "-days", "7",
+         "-extfile", str(ext)])
+    os.chmod(cert, 0o600)
+    csr.unlink(missing_ok=True)
+    ext.unlink(missing_ok=True)
+    return cert, key
+
+
+def set_relay_mapping(identity: str, cluster_id: str, enabled: bool) -> dict[str, Any]:
+    mapping = json.dumps([{"identity": identity, "clusterId": cluster_id, "enabled": enabled}],
+                         separators=(",", ":"), sort_keys=True)
+    run(["helm", "upgrade", "--install", RELAY_RELEASE,
+         str(ROOT / "deployments/helm/kordex-agent-relay"), "--kube-context", f"kind-{HUB}",
+         "--namespace", RELAY_NAMESPACE, "--reuse-values", "--wait", "--timeout", "180s",
+         "--set-json", f"clientMappings={mapping}"], timeout=240)
+    hub_context = f"kind-{HUB}"
+    deployment = discover_relay_deployment(hub_context)
+    run(["kubectl", "--context", hub_context, "-n", RELAY_NAMESPACE, "rollout", "status",
+         f"deployment/{deployment['metadata']['name']}", "--timeout=180s"], timeout=220)
+    verify_relay_nodeport_service(hub_context, deployment)
+    return deployment
+
+
 def main() -> int:
     OUT.mkdir(mode=0o700, parents=True, exist_ok=False)
+    checkpoint_journey("environment_setup", "journey_started", {"sourceCommit": SOURCE_SHA})
     STATE.mkdir(mode=0o700, parents=True)
     tools = copy_cli_fixture()
     contexts = {name: f"kind-{name}" for name in (HUB, *SPOKES)}
@@ -1370,6 +1894,24 @@ def main() -> int:
             install["dashboardUrl"], install["oidcIssuer"], STATE / "pki/ca.crt",
         )
 
+        private_cidr_text = os.environ.get("KORDEX_QS_PRIVATE_CIDR", "")
+        try:
+            private_cidr = ipaddress.ip_network(private_cidr_text, strict=True)
+        except ValueError:
+            raise RuntimeError("Quickstart isolated-spoke private network was not provisioned") from None
+        if not isinstance(private_cidr, ipaddress.IPv4Network) or not private_cidr.is_private:
+            raise RuntimeError("Quickstart isolated-spoke route is not a private IPv4 network")
+        route = PrivateRoute("kordex-qs-spoke-c-net", private_cidr)
+        route_evidence = route.establish(
+            kind_control_plane_node(HUB), kind_control_plane_node(SPOKES[2]), str(install["hubIp"]),
+        )
+        # Keep the normal KORDEX connect workflow; only the customer-provided
+        # endpoint changes for the separately routed third cluster.
+        state_path = STATE / "quickstart-state.json"
+        private_state = json.loads(quickstart.read_owner_private_file(state_path, maximum_bytes=65536).decode("utf-8"))
+        private_state["spokeApiUrl"] = f"https://{route_evidence['hubNodeAddress']}:31444"
+        quickstart.write_private_json(state_path, private_state)
+
         spokes: list[dict[str, Any]] = []
         connect_elapsed: dict[str, float] = {}
         for index, spoke in enumerate(SPOKES, start=1):
@@ -1391,6 +1933,212 @@ def main() -> int:
             result["agentDeploymentName"] = deployment["metadata"]["name"]
             spokes.append(result)
             connect_elapsed[spoke] = elapsed
+
+        private_relay = install_routed_private_relay(
+            context=contexts[SPOKES[2]], deployment=get_spoke_agent_deployment(contexts[SPOKES[2]]),
+            cluster_id=spokes[2]["clusterId"], route=route, route_evidence=route_evidence, state_dir=STATE,
+        )
+        spoke_c_deployment = get_spoke_agent_deployment(contexts[SPOKES[2]])
+        approved_relay_cidr = f"{route_evidence['hubNodeAddress']}/32"
+        relay_check = run_agent_connectivity_check(contexts[SPOKES[2]], spoke_c_deployment, approved_relay_cidr)
+        checkpoint_connectivity("relay_initial_authentication", "connectivity_check", relay_check)
+        if (relay_check.get("status") != "verified" or relay_check.get("processExitCode") != 0
+                or relay_check.get("privateDNSVerified") is not True
+                or relay_check.get("relayReachable") is not True or relay_check.get("tlsIdentityVerified") is not True
+                or relay_check.get("clientCertificateAccepted") is not True
+                or relay_check.get("clusterIdentityMatches") is not True or relay_check.get("agentIdentityMatches") is not True):
+            raise RuntimeError("The managed Agent did not verify DNS, private routing, TLS, mTLS, and its signed identity through the relay")
+        private_relay["agentConnectivityCheck"] = relay_check
+
+        direct_api_check = run_agent_connectivity_check(
+            contexts[SPOKES[2]], spoke_c_deployment, approved_relay_cidr,
+            endpoint="https://relay.kordex.test:31444",
+        )
+        checkpoint_connectivity("direct_api_denial", "connectivity_check", direct_api_check)
+        if direct_api_check.get("status") != "relay_unreachable" or direct_api_check.get("processExitCode") != 1:
+            raise RuntimeError("The isolated spoke could still reach the Hub API NodePort outside the Agent relay")
+        private_relay["directManagementApiDenied"] = direct_api_check
+
+        wrong_identity = f"spiffe://kordex.test/kordex/clusters/{secrets.token_hex(16)}"
+        wrong_cert, wrong_key = create_private_client_identity(STATE, wrong_identity)
+        wrong_secret = "kordex-agent-relay-unmapped-test"
+        wrong_secret_yaml = run([
+            "kubectl", "--context", contexts[SPOKES[2]], "-n", "kordex-system", "create", "secret", "tls",
+            wrong_secret, "--cert", str(wrong_cert), "--key", str(wrong_key), "--dry-run=client", "-o", "yaml",
+        ]).stdout
+        run(["kubectl", "--context", contexts[SPOKES[2]], "apply", "-f", "-"], input_text=wrong_secret_yaml)
+        try:
+            wrong_identity_check = run_agent_connectivity_check(
+                contexts[SPOKES[2]], spoke_c_deployment, approved_relay_cidr, client_secret=wrong_secret,
+            )
+        finally:
+            run(["kubectl", "--context", contexts[SPOKES[2]], "-n", "kordex-system", "delete", "secret",
+                 wrong_secret, "--ignore-not-found=true"])
+        checkpoint_connectivity("wrong_cluster_identity", "connectivity_check", wrong_identity_check)
+        if (wrong_identity_check.get("status") != "relay_authorization_rejected"
+                or wrong_identity_check.get("processExitCode") != 1
+                or wrong_identity_check.get("clientCertificateAccepted") is not True):
+            raise RuntimeError("The relay accepted a CA-valid but cluster-unmapped client certificate")
+        private_relay["wrongClusterCertificateRejected"] = wrong_identity_check
+
+        route_interruption_at = datetime.now(timezone.utc)
+        checkpoint_journey("private_route_interruption", "route_blocking_started", {
+            "observedAt": route_interruption_at.isoformat(),
+        })
+        route.block_forwarding()
+        try:
+            route_outage_check = run_agent_connectivity_check(
+                contexts[SPOKES[2]], spoke_c_deployment, approved_relay_cidr,
+            )
+        finally:
+            route.restrict_to_port(32443)
+        checkpoint_connectivity("private_route_interruption", "route_failure_observed", route_outage_check)
+        if route_outage_check.get("status") != "relay_unreachable" or route_outage_check.get("processExitCode") != 1:
+            raise RuntimeError("The Agent connectivity check did not identify the routed network interruption")
+        recovered_check = run_agent_connectivity_check(
+            contexts[SPOKES[2]], spoke_c_deployment, approved_relay_cidr,
+        )
+        checkpoint_connectivity("private_route_interruption", "route_restored_authenticated", recovered_check)
+        if recovered_check.get("status") != "verified" or recovered_check.get("processExitCode") != 0:
+            raise RuntimeError("The isolated Agent did not reconnect after the private route was restored")
+        private_relay["privateRouteInterruption"] = {
+            "failedBoundary": route_outage_check.get("status"),
+            "automaticReconnectCheck": recovered_check,
+        }
+
+        relay_deployment = discover_relay_deployment(f"kind-{HUB}")
+        relay_deployment_name = relay_deployment["metadata"]["name"]
+        relay_before_restart = relay_runtime_snapshot(f"kind-{HUB}", relay_deployment)
+        old_pod_uids = {pod.get("uid") for pod in relay_before_restart["pods"] if pod.get("uid")}
+        checkpoint_journey("relay_restart", "before_restart", relay_before_restart)
+        relay_restart_requested_at = datetime.now(timezone.utc)
+        run(["kubectl", "--context", f"kind-{HUB}", "-n", RELAY_NAMESPACE, "rollout", "restart",
+             f"deployment/{relay_deployment_name}"])
+        run(["kubectl", "--context", f"kind-{HUB}", "-n", RELAY_NAMESPACE, "rollout", "status",
+             f"deployment/{relay_deployment_name}", "--timeout=180s"], timeout=220)
+        relay_after_restart = discover_relay_deployment(f"kind-{HUB}")
+        relay_after_snapshot = relay_runtime_snapshot(f"kind-{HUB}", relay_after_restart)
+        new_ready_pods = [pod for pod in relay_after_snapshot["pods"] if pod.get("ready") is True]
+        new_ready_uids = {pod.get("uid") for pod in new_ready_pods if pod.get("uid")}
+        endpoint_pod_names = {item.get("targetName") for item in relay_after_snapshot["service"]["endpoints"]}
+        deployment_state = relay_after_snapshot["deployment"]
+        deployment_reconciled = (
+            deployment_state.get("observedGeneration") == deployment_state.get("generation")
+            and deployment_state.get("replicas") == 1
+            and deployment_state.get("readyReplicas") == 1
+            and deployment_state.get("updatedReplicas") == 1
+        )
+        old_pod_uids_active = active_old_relay_pod_uids(old_pod_uids, relay_after_snapshot["pods"])
+        relay_after_snapshot["restart"] = {
+            "requestedAt": relay_restart_requested_at.isoformat(),
+            "oldPodTerminated": not old_pod_uids_active,
+            "oldPodUIDsStillActive": old_pod_uids_active,
+            "replacementPodReady": len(new_ready_pods) == 1 and len(new_ready_uids) == 1,
+            "deploymentReconciled": deployment_reconciled,
+            "endpointTargetsReplacement": len(new_ready_pods) == 1
+            and new_ready_pods[0].get("name") in endpoint_pod_names,
+        }
+        checkpoint_journey("relay_restart", "replacement_ready_and_routed", relay_after_snapshot)
+        if (not deployment_reconciled or len(new_ready_pods) != 1 or old_pod_uids_active
+                or new_ready_pods[0].get("name") not in endpoint_pod_names):
+            raise RuntimeError("Relay restart did not replace the serving Pod with one Ready Service endpoint")
+        spoke_c_deployment = get_spoke_agent_deployment(contexts[SPOKES[2]])
+        post_relay_restart, reconnect_summary = run_bounded_relay_connectivity_check(
+            context=contexts[SPOKES[2]], agent_deployment=spoke_c_deployment,
+            relay_deployment=relay_after_restart, allowed_cidr=approved_relay_cidr,
+            evidence_stage="relay_restart", expected_status="verified", expected_exit_code=0,
+        )
+        if not reconnect_summary["expectedOutcomeObserved"]:
+            raise RuntimeError("The Agent did not authenticate after a relay restart")
+        private_relay["relayRestartReconnect"] = {
+            **reconnect_summary,
+        }
+
+        relay_identity = f"spiffe://kordex.test/kordex/clusters/{spokes[2]['clusterId']}"
+        disabled_relay_deployment = set_relay_mapping(
+            relay_identity, spokes[2]["clusterId"], False,
+        )
+        revoked_mapping_check: dict[str, Any] = {}
+        revoked_mapping_summary: dict[str, Any] = {}
+        try:
+            revoked_mapping_check, revoked_mapping_summary = run_bounded_relay_connectivity_check(
+                context=contexts[SPOKES[2]],
+                agent_deployment=get_spoke_agent_deployment(contexts[SPOKES[2]]),
+                relay_deployment=disabled_relay_deployment, allowed_cidr=approved_relay_cidr,
+                evidence_stage="relay_mapping_revocation",
+                expected_status="relay_authorization_rejected", expected_exit_code=1,
+            )
+        finally:
+            restored_relay_deployment = set_relay_mapping(
+                relay_identity, spokes[2]["clusterId"], True,
+            )
+        checkpoint_journey("relay_mapping_revocation", "disabled_identity_result", {
+            "expectedOutcomeObserved": revoked_mapping_summary.get("expectedOutcomeObserved") is True,
+            "attemptCount": revoked_mapping_summary.get("attemptCount", 0),
+            "finalConnectivity": sanitize_connectivity_evidence(
+                revoked_mapping_check, elapsed_seconds=revoked_mapping_check.get("elapsedSeconds", 0.0),
+            ),
+        })
+        if (revoked_mapping_check.get("status") != "relay_authorization_rejected"
+                or revoked_mapping_check.get("processExitCode") != 1
+                or revoked_mapping_summary.get("expectedOutcomeObserved") is not True
+                or revoked_mapping_check.get("privateDNSVerified") is not True
+                or revoked_mapping_check.get("relayReachable") is not True
+                or revoked_mapping_check.get("tlsIdentityVerified") is not True
+                or revoked_mapping_check.get("clientCertificateAccepted") is not True
+                or revoked_mapping_check.get("apiResponse") != "relay_authorization_rejected"):
+            raise RuntimeError("The relay did not reject an explicitly disabled cluster mapping")
+        final_relay_check, restored_mapping_summary = run_bounded_relay_connectivity_check(
+            context=contexts[SPOKES[2]], agent_deployment=get_spoke_agent_deployment(contexts[SPOKES[2]]),
+            relay_deployment=restored_relay_deployment, allowed_cidr=approved_relay_cidr,
+            evidence_stage="relay_mapping_restore", expected_status="verified", expected_exit_code=0,
+        )
+        if (final_relay_check.get("status") != "verified" or final_relay_check.get("processExitCode") != 0
+                or restored_mapping_summary.get("expectedOutcomeObserved") is not True):
+            raise RuntimeError("The Agent did not reconnect after its approved relay mapping was restored")
+        private_relay["mappingRevocationAndRestore"] = {
+            "revokedMappingRejected": revoked_mapping_summary,
+            "restoredMappingAccepted": restored_mapping_summary,
+        }
+
+        relay_status = None
+        relay_rows: dict[str, Any] = {}
+        fresh_inventory_deadline = time.monotonic() + 120
+        while time.monotonic() < fresh_inventory_deadline:
+            relay_status, _ = browser.run_cli([str(tools), "status", "--state-dir", str(STATE)])
+            relay_rows = {row.get("name"): row for row in relay_status.get("clusters", [])}
+            third_name = "quickstart-spoke-3"
+            third_row = relay_rows.get(third_name, {})
+            observed_text = third_row.get("observedAt")
+            try:
+                inventory_observed_at = datetime.fromisoformat(str(observed_text).replace("Z", "+00:00"))
+                inventory_observed_at = inventory_observed_at.replace(tzinfo=timezone.utc) if inventory_observed_at.tzinfo is None else inventory_observed_at
+            except ValueError:
+                inventory_observed_at = None
+            if (third_row.get("connected") is True and inventory_observed_at is not None
+                    and inventory_observed_at > route_interruption_at):
+                break
+            time.sleep(2)
+        final_relay_row = relay_rows.get("quickstart-spoke-3", {})
+        final_observed_at = final_relay_row.get("observedAt")
+        try:
+            final_inventory_time = datetime.fromisoformat(str(final_observed_at).replace("Z", "+00:00"))
+            final_inventory_time = final_inventory_time.replace(tzinfo=timezone.utc) if final_inventory_time.tzinfo is None else final_inventory_time
+        except ValueError:
+            final_inventory_time = None
+        fresh_inventory_evidence = {
+            "clusterName": "quickstart-spoke-3",
+            "connected": final_relay_row.get("connected") is True,
+            "observedAt": final_observed_at,
+            "routeInterruptionAt": route_interruption_at.isoformat(),
+            "observationAdvancedAfterInterruption": final_inventory_time is not None
+            and final_inventory_time > route_interruption_at,
+        }
+        checkpoint_journey("fresh_inventory_recovery", "dashboard_inventory_observed", fresh_inventory_evidence)
+        if (not fresh_inventory_evidence["connected"]
+                or not fresh_inventory_evidence["observationAdvancedAfterInterruption"]):
+            raise RuntimeError("Dashboard inventory did not advance beyond the routed interruption")
+        private_relay["freshInventoryAfterRecovery"] = fresh_inventory_evidence
 
         recovery_stepup = browser.verify_real_recovery_stepup(
             install["dashboardUrl"], install["oidcIssuer"], spokes[0]["clusterId"],
@@ -1454,13 +2202,19 @@ def main() -> int:
             deployment = get_spoke_agent_deployment(contexts[spoke])
             if deployment.get("status", {}).get("readyReplicas") != 1:
                 raise RuntimeError(f"Agent in {spoke} did not return to Ready 1/1 after restart")
+        third_agent_spec = get_spoke_agent_deployment(contexts[SPOKES[2]]).get("spec", {}).get("template", {}).get("spec", {})
+        third_agent_env = third_agent_spec.get("containers", [{}])[0].get("env", [])
+        if any(item.get("name") == "KORDEX_ENABLE_MAINTENANCE" and item.get("value") == "true"
+               for item in third_agent_env):
+            raise RuntimeError("The isolated relay enrollment unexpectedly enabled maintenance")
         dashboard_fleet = browser.capture_fleet_dashboard(
             install["dashboardUrl"], tuple(f"quickstart-spoke-{index}" for index in range(1, len(SPOKES) + 1)),
         )
         dashboard_logout = browser.dashboard_logout(install["dashboardUrl"])
 
         runtime = {
-            HUB: collect_runtime_images(contexts[HUB], HUB, NAMESPACE),
+            HUB: (collect_runtime_images(contexts[HUB], HUB, NAMESPACE)
+                  + collect_runtime_images(contexts[HUB], HUB, "kordex-relay")),
             **{spoke: collect_runtime_images(contexts[spoke], spoke, "kordex-system") for spoke in SPOKES},
         }
         bootstrap_job_name = str(install.get("auditedBootstrapJob", ""))
@@ -1484,14 +2238,26 @@ def main() -> int:
         all_runtime = [record for cluster_records in runtime.values() for record in cluster_records]
         supporting_locks = {row["reference"]: row for row in QUICKSTART_LOCK["images"].values()}
         source_image_configs: dict[str, str] = {}
+
+        def source_component(declared_image: str) -> str:
+            for component, tagged_reference in IMAGE_REPOSITORIES.items():
+                if declared_image == tagged_reference:
+                    return component
+                expected_digest = IMAGE_BUILD_EVIDENCE.get(component, {}).get("manifestDigest", "")
+                repository = tagged_reference.rsplit(":", 1)[0]
+                if expected_digest and declared_image == f"{repository}@{expected_digest}":
+                    return component
+            return ""
+
         for record in all_runtime:
             declared = record["declaredImage"]
-            if declared in IMAGE_REPOSITORIES.values():
+            component = source_component(declared)
+            if component:
                 if record["sourceRevision"] != SOURCE_SHA:
                     raise RuntimeError(f"Running image {declared} is not labelled with the exact source SHA")
-                if declared in source_image_configs and source_image_configs[declared] != record["imageConfigDigest"]:
+                if component in source_image_configs and source_image_configs[component] != record["imageConfigDigest"]:
                     raise RuntimeError(f"Runtime image configuration changed for {declared}")
-                source_image_configs[declared] = record["imageConfigDigest"]
+                source_image_configs[component] = record["imageConfigDigest"]
             elif declared in {row["reference"] for row in QUICKSTART_LOCK["images"].values()}:
                 quickstart.verify_quickstart_supporting_image_runtime(
                     supporting_locks[declared], declared_image=declared,
@@ -1503,15 +2269,15 @@ def main() -> int:
                 )
             else:
                 raise RuntimeError(f"Unexpected image in the Quickstart workload: {declared}")
-        if set(source_image_configs) != set(IMAGE_REPOSITORIES.values()):
-            raise RuntimeError("Runtime evidence does not cover all exact-source control-plane, dashboard, and Agent images")
+        if set(source_image_configs) != set(IMAGE_REPOSITORIES):
+            raise RuntimeError("Runtime evidence does not cover exact-source control-plane, Dashboard, Agent, and relay images")
         supporting_in_runtime = {record["declaredImage"] for record in all_runtime
-                                 if record["declaredImage"] not in IMAGE_REPOSITORIES.values()}
+                                 if not source_component(record["declaredImage"])}
         locked_supporting = {row["reference"] for row in QUICKSTART_LOCK["images"].values()}
         if supporting_in_runtime != locked_supporting:
             raise RuntimeError("Runtime image verification did not cover exactly the three digest-pinned Quickstart dependencies")
         expected_build_revisions = {record["sourceRevision"] for record in all_runtime
-                                    if record["declaredImage"] in IMAGE_REPOSITORIES.values()}
+                                    if source_component(record["declaredImage"])}
         if expected_build_revisions != {SOURCE_SHA}:
             raise RuntimeError(f"Running KORDEX image labels do not all match exact source {SOURCE_SHA}")
         for component, image in IMAGE_REPOSITORIES.items():
@@ -1519,14 +2285,17 @@ def main() -> int:
             labels = inspect.get("Config", {}).get("Labels", {}) or {}
             if labels.get("org.opencontainers.image.revision") != SOURCE_SHA:
                 raise RuntimeError(f"Built {component} image is not labelled with the tested source SHA")
-            if source_image_configs.get(image) != inspect.get("Id"):
+            if source_image_configs.get(component) != inspect.get("Id"):
                 raise RuntimeError(f"Running {component} container config digest differs from the exact-source build")
             build_record = IMAGE_BUILD_EVIDENCE.get(component, {})
+            expected_runtime_ref = (f"{image.rsplit(':', 1)[0]}@{build_record.get('manifestDigest', '')}"
+                                    if component == "agent-relay" else image)
             if (build_record.get("repository") != image
                     or build_record.get("configDigest") != inspect.get("Id")
                     or build_record.get("sourceCommit") != SOURCE_SHA
                     or not any(record["imageRef"].endswith("@" + build_record.get("manifestDigest", ""))
-                               for record in all_runtime if record["declaredImage"] == image)):
+                               and record["declaredImage"] == expected_runtime_ref
+                               for record in all_runtime if source_component(record["declaredImage"]) == component)):
                 raise RuntimeError(f"Runtime {component} image does not match its exact-source local-registry manifest")
 
         uninstall, uninstall_elapsed = browser.run_cli([
@@ -1565,6 +2334,7 @@ def main() -> int:
                                                 "protectedDirectories": len(protected_directories), "mode": "owner-only"},
             "dashboardOidc": dashboard,
             "recoveryStepUp": recovery_stepup,
+            "privateRoutedRelay": private_relay,
             "dashboardFleet": dashboard_fleet,
             "dashboardLogout": dashboard_logout,
             "managedClusters": spokes,
@@ -1582,7 +2352,12 @@ def main() -> int:
             "sourceImageBuilds": IMAGE_BUILD_EVIDENCE,
             "oidcPkceBrowserFlows": browser.login_count,
             "uninstall": {"result": "PASS", "elapsedSeconds": uninstall_elapsed, **uninstall},
-            "limitations": ["Signed release inventory, release signatures, SBOM attestations, and public artifact publication are outside this non-publishing source journey."],
+            "limitations": [
+                "Signed release inventory, release signatures, SBOM attestations, and public artifact publication are outside this non-publishing source journey.",
+                "The private route uses isolated disposable Docker bridges and a filtered test router; it is not external-site or customer-network qualification.",
+                "The relay NetworkPolicy is rendered with the private source CIDR; enforcement by the Kind CNI is not claimed, and the routed boundary is enforced by the test router.",
+                "Internet-facing relay exposure, customer firewall enforcement, production rate limiting, and production security qualification remain unverified.",
+            ],
         }
         report_path = OUT / "customer-journey.json"
         report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -1604,5 +2379,13 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except Exception as exc:
+        if OUT.is_dir():
+            try:
+                write_partial_journey_evidence(
+                    OUT, source_commit=SOURCE_SHA, stage=JOURNEY_STAGE,
+                    events=JOURNEY_EVENTS, error_type=type(exc).__name__,
+                )
+            except OSError:
+                print("Quickstart sanitized failure evidence could not be persisted", file=sys.stderr)
         print(f"Quickstart customer journey failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         raise SystemExit(1)
