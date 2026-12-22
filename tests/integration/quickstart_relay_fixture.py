@@ -166,3 +166,24 @@ def ready_relay_endpoint_observations(endpoint_slices: object, service_name: str
     if not observations:
         raise RuntimeError("relay NodePort Service has no Ready HTTPS EndpointSlice targets")
     return observations
+
+
+def active_old_relay_pod_uids(old_uids: set[str], pod_observations: object) -> list[str]:
+    """Return pre-restart Pods whose processes have not demonstrably terminated."""
+    if not isinstance(pod_observations, list):
+        raise RuntimeError("relay Pod restart evidence is invalid")
+    active: list[str] = []
+    terminal_phases = {"Succeeded", "Failed"}
+    for pod in pod_observations:
+        if not isinstance(pod, Mapping) or pod.get("uid") not in old_uids:
+            continue
+        if pod.get("phase") in terminal_phases:
+            continue
+        containers = pod.get("containers")
+        if isinstance(containers, list) and containers and all(
+            isinstance(container, Mapping) and container.get("terminated") is True
+            for container in containers
+        ):
+            continue
+        active.append(str(pod["uid"]))
+    return sorted(active)

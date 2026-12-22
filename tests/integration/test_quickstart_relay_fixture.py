@@ -11,6 +11,7 @@ import yaml
 
 from scripts.kordex_relay_profile import render_relay_manifests
 from tests.integration.quickstart_relay_fixture import (
+    active_old_relay_pod_uids,
     count_ready_relay_endpoints,
     find_helm_owned_relay_deployment,
     ready_relay_endpoint_observations,
@@ -152,6 +153,22 @@ class RenderedRelayFixtureTests(unittest.TestCase):
         self.assertEqual(len(observations), 1)
         self.assertEqual(observations[0]["targetName"], "relay-new")
         self.assertTrue(observations[0]["ready"])
+
+    def test_terminal_old_pod_is_terminated_even_while_api_object_is_deleting(self) -> None:
+        old_uid = "relay-old-uid"
+        observations = [
+            {"uid": old_uid, "phase": "Succeeded", "deletionTimestamp": "now",
+             "containers": [{"terminated": True, "terminatedExitCode": 0}], "ready": False},
+            {"uid": "relay-new-uid", "phase": "Running", "containers": [{"terminated": False}],
+             "ready": True},
+        ]
+        self.assertEqual(active_old_relay_pod_uids({old_uid}, observations), [])
+
+    def test_old_relay_pod_still_running_is_not_treated_as_terminated(self) -> None:
+        old_uid = "relay-old-uid"
+        observations = [{"uid": old_uid, "phase": "Running", "deletionTimestamp": "now",
+                         "containers": [{"terminated": False}], "ready": False}]
+        self.assertEqual(active_old_relay_pod_uids({old_uid}, observations), [old_uid])
 
 
 class JourneyFailureEvidenceTests(unittest.TestCase):

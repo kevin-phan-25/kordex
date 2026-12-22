@@ -50,6 +50,7 @@ from tests.integration.quickstart_recovery_auth import (  # noqa: E402
 )
 from tests.integration.quickstart_network_boundary import PrivateRoute  # noqa: E402
 from tests.integration.quickstart_relay_fixture import (  # noqa: E402
+    active_old_relay_pod_uids,
     find_helm_owned_relay_deployment,
     ready_relay_endpoint_observations,
     relay_release_selector,
@@ -311,6 +312,8 @@ def relay_runtime_snapshot(context: str, deployment: dict[str, Any]) -> dict[str
         ready_statuses = [
             {"name": item.get("name"), "ready": item.get("ready") is True,
              "restartCount": item.get("restartCount"),
+             "terminated": isinstance(item.get("state", {}).get("terminated"), dict),
+             "terminatedExitCode": item.get("state", {}).get("terminated", {}).get("exitCode"),
              "imageDigest": (re.findall(r"sha256:[0-9a-f]{64}", item.get("imageID", "")) or [None])[-1]}
             for item in statuses if isinstance(item, dict)
         ]
@@ -1925,20 +1928,18 @@ def main() -> int:
             and deployment_state.get("readyReplicas") == 1
             and deployment_state.get("updatedReplicas") == 1
         )
-        old_pod_uids_remaining = old_pod_uids.intersection(
-            pod.get("uid") for pod in relay_after_snapshot["pods"] if pod.get("uid")
-        )
+        old_pod_uids_active = active_old_relay_pod_uids(old_pod_uids, relay_after_snapshot["pods"])
         relay_after_snapshot["restart"] = {
             "requestedAt": relay_restart_requested_at.isoformat(),
-            "oldPodTerminated": not old_pod_uids_remaining,
-            "oldPodUIDsRemaining": sorted(old_pod_uids_remaining),
+            "oldPodTerminated": not old_pod_uids_active,
+            "oldPodUIDsStillActive": old_pod_uids_active,
             "replacementPodReady": len(new_ready_pods) == 1 and len(new_ready_uids) == 1,
             "deploymentReconciled": deployment_reconciled,
             "endpointTargetsReplacement": len(new_ready_pods) == 1
             and new_ready_pods[0].get("name") in endpoint_pod_names,
         }
         checkpoint_journey("relay_restart", "replacement_ready_and_routed", relay_after_snapshot)
-        if (not deployment_reconciled or len(new_ready_pods) != 1 or old_pod_uids_remaining
+        if (not deployment_reconciled or len(new_ready_pods) != 1 or old_pod_uids_active
                 or new_ready_pods[0].get("name") not in endpoint_pod_names):
             raise RuntimeError("Relay restart did not replace the serving Pod with one Ready Service endpoint")
         post_restart_started = time.monotonic()
