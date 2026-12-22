@@ -1,0 +1,42 @@
+from __future__ import annotations
+
+import ipaddress
+import unittest
+from unittest.mock import patch
+
+from tests.integration import quickstart_network_boundary as boundary
+
+
+class PrivateRouteCommandTests(unittest.TestCase):
+    def test_router_interface_is_resolved_from_route_output(self) -> None:
+        self.assertEqual(boundary._route_interface("172.18.0.2 dev eth1 src 172.18.0.9"), "eth1")
+
+    def test_router_route_parser_fails_closed_without_interface(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "no route"):
+            boundary._route_interface("unreachable")
+
+    def test_forwarding_allowlist_is_scoped_to_private_cluster_and_one_hub_port(self) -> None:
+        route = boundary.PrivateRoute("spoke-c", ipaddress.ip_network("172.28.7.0/24"))
+        with patch.object(boundary, "_run") as command:
+            route._allow_one_port(32443, "172.18.0.2", "eth1", "eth0", "172.28.7.3")
+        commands = [call.args[0] for call in command.call_args_list]
+        self.assertIn(["docker", "exec", route.router_name, "iptables", "-w", "-P", "FORWARD", "DROP"], commands)
+        outbound = next(item for item in commands if "--dport" in item)
+        self.assertEqual(outbound[outbound.index("-s") + 1], "172.28.7.0/24")
+        self.assertEqual(outbound[outbound.index("-d") + 1], "172.18.0.2")
+        self.assertEqual(outbound[outbound.index("--dport") + 1], "32443")
+        self.assertTrue(all(item[:3] == ["docker", "exec", route.router_name] for item in commands))
+
+    def test_outage_blocks_only_forwarding_inside_disposable_router(self) -> None:
+        route = boundary.PrivateRoute("spoke-c", ipaddress.ip_network("172.28.7.0/24"))
+        with patch.object(boundary, "_run") as command:
+            route.block_forwarding()
+        commands = [call.args[0] for call in command.call_args_list]
+        self.assertEqual(commands, [
+            ["docker", "exec", route.router_name, "iptables", "-w", "-F", "FORWARD"],
+            ["docker", "exec", route.router_name, "iptables", "-w", "-P", "FORWARD", "DROP"],
+        ])
+
+
+if __name__ == "__main__":
+    unittest.main()
