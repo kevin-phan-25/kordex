@@ -72,19 +72,23 @@ func TestRenewalTrustPolicyAndClusterBoundProofs(t *testing.T) {
 	encoded := EncodeKey(nextKey.Public().(ed25519.PublicKey))
 	keyID := KeyID(nextKey.Public().(ed25519.PublicKey))
 	trustKeyID := KeyID(renewalKey.Public().(ed25519.PublicKey))
-	message := IdentityRenewalMessage(managed, registration, uid, trustKeyID, request, keyID, encoded)
+	expectedCurrentKeyID := KeyID(renewalKey.Public().(ed25519.PublicKey))
+	message := IdentityRenewalMessage(managed, registration, uid, trustKeyID, expectedCurrentKeyID, request, keyID, encoded)
 	proof := Proof(nextKey, message)
 	if !VerifyProof(nextKey.Public().(ed25519.PublicKey), message, proof) {
 		t.Fatal("valid target-key proof rejected")
 	}
-	if VerifyProof(nextKey.Public().(ed25519.PublicKey), IdentityRenewalMessage(managed, registration, "55555555-5555-4555-8555-555555555555", trustKeyID, request, keyID, encoded), proof) {
+	if VerifyProof(nextKey.Public().(ed25519.PublicKey), IdentityRenewalMessage(managed, registration, "55555555-5555-4555-8555-555555555555", trustKeyID, expectedCurrentKeyID, request, keyID, encoded), proof) {
 		t.Fatal("renewal proof was not bound to permanent cluster UID")
 	}
-	if VerifyProof(nextKey.Public().(ed25519.PublicKey), IdentityRenewalMessage(managed, registration, uid, trustKeyID, "66666666-6666-4666-8666-666666666666", keyID, encoded), proof) {
+	if VerifyProof(nextKey.Public().(ed25519.PublicKey), IdentityRenewalMessage(managed, registration, uid, trustKeyID, expectedCurrentKeyID, "66666666-6666-4666-8666-666666666666", keyID, encoded), proof) {
 		t.Fatal("renewal proof was not bound to request id")
 	}
-	if VerifyProof(nextKey.Public().(ed25519.PublicKey), IdentityRenewalMessage(managed, registration, uid, KeyID(nextKey.Public().(ed25519.PublicKey)), request, keyID, encoded), proof) {
+	if VerifyProof(nextKey.Public().(ed25519.PublicKey), IdentityRenewalMessage(managed, registration, uid, KeyID(nextKey.Public().(ed25519.PublicKey)), expectedCurrentKeyID, request, keyID, encoded), proof) {
 		t.Fatal("renewal proof was not bound to the active renewal authority")
+	}
+	if VerifyProof(nextKey.Public().(ed25519.PublicKey), IdentityRenewalMessage(managed, registration, uid, trustKeyID, keyID, request, keyID, encoded), proof) {
+		t.Fatal("renewal proof was not bound to the expected current communication identity")
 	}
 	rotation := RenewalTrustRotationMessage(managed, registration, uid, KeyID(renewalKey.Public().(ed25519.PublicKey)), keyID, encoded)
 	if !VerifyProof(renewalKey.Public().(ed25519.PublicKey), rotation, Proof(renewalKey, rotation)) {

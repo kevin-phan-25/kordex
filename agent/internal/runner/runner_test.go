@@ -76,13 +76,13 @@ func TestExpiredCommunicationIdentityRenewsWithBoundedClusterTrust(t *testing.T)
 						return
 					}
 					var input protocol.IdentityRenewalRequest
-					if json.Unmarshal(body, &input) != nil || input.ClusterUID != clusterUID || !protocol.ValidUUID(input.RequestID) {
+					if json.Unmarshal(body, &input) != nil || input.ClusterUID != clusterUID || !protocol.ValidUUID(input.RequestID) || input.ExpectedCurrentKey != protocol.KeyID(communication.Public().(ed25519.PublicKey)) {
 						t.Errorf("invalid cluster-bound renewal request: %+v", input)
 						w.WriteHeader(http.StatusBadRequest)
 						return
 					}
 					newPublic, decodeErr := protocol.DecodeKey(input.PublicKey)
-					if decodeErr != nil || !protocol.VerifyProof(newPublic, protocol.IdentityRenewalMessage(managedID, registrationID, clusterUID, protocol.KeyID(trustPublic), input.RequestID, protocol.KeyID(newPublic), input.PublicKey), input.Proof) {
+					if decodeErr != nil || !protocol.VerifyProof(newPublic, protocol.IdentityRenewalMessage(managedID, registrationID, clusterUID, protocol.KeyID(trustPublic), input.ExpectedCurrentKey, input.RequestID, protocol.KeyID(newPublic), input.PublicKey), input.Proof) {
 						t.Error("renewal request did not prove possession of the next communication key")
 						w.WriteHeader(http.StatusUnauthorized)
 						return

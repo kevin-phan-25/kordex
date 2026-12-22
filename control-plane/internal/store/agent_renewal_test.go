@@ -170,8 +170,9 @@ func TestAgentRenewalTrustRuntimeExpiryReplayRevocationAndRouteIsolation(t *test
 	requestID := store.NewID()
 	encodedNew := protocol.EncodeKey(newPublic)
 	newKeyID := protocol.KeyID(newPublic)
-	renewal := protocol.IdentityRenewalRequest{RequestID: requestID, ClusterUID: clusterUID, PublicKey: encodedNew}
-	renewal.Proof = protocol.Proof(newPrivate, protocol.IdentityRenewalMessage(cluster.ID, cluster.ID, clusterUID, trustID, requestID, newKeyID, encodedNew))
+	expectedCurrentKey := protocol.KeyID(commPublic)
+	renewal := protocol.IdentityRenewalRequest{RequestID: requestID, ClusterUID: clusterUID, ExpectedCurrentKey: expectedCurrentKey, PublicKey: encodedNew}
+	renewal.Proof = protocol.Proof(newPrivate, protocol.IdentityRenewalMessage(cluster.ID, cluster.ID, clusterUID, trustID, expectedCurrentKey, requestID, newKeyID, encodedNew))
 	var identity protocol.Identity
 	status, err = call(http.MethodPost, "/v1/agent/renew", renewal, trustPrivate, &identity)
 	if err != nil || status != http.StatusOK || identity.KeyID != newKeyID || !identity.ExpiresAt.After(time.Now()) || identity.RenewalTrustExpiresAt == nil {
@@ -201,15 +202,15 @@ func TestAgentRenewalTrustRuntimeExpiryReplayRevocationAndRouteIsolation(t *test
 	}
 	otherEncoded := protocol.EncodeKey(otherPublic)
 	otherID := protocol.KeyID(otherPublic)
-	changed := protocol.IdentityRenewalRequest{RequestID: requestID, ClusterUID: clusterUID, PublicKey: otherEncoded}
-	changed.Proof = protocol.Proof(otherPrivate, protocol.IdentityRenewalMessage(cluster.ID, cluster.ID, clusterUID, trustID, requestID, otherID, otherEncoded))
+	changed := protocol.IdentityRenewalRequest{RequestID: requestID, ClusterUID: clusterUID, ExpectedCurrentKey: expectedCurrentKey, PublicKey: otherEncoded}
+	changed.Proof = protocol.Proof(otherPrivate, protocol.IdentityRenewalMessage(cluster.ID, cluster.ID, clusterUID, trustID, expectedCurrentKey, requestID, otherID, otherEncoded))
 	if status, err = call(http.MethodPost, "/v1/agent/renew", changed, trustPrivate, nil); err != nil || status != http.StatusConflict {
 		t.Fatal("request ID replay with a different target identity was accepted")
 	}
 	wrongUIDRequest := store.NewID()
 	wrongUID := "44444444-4444-4444-8444-444444444444"
-	wrongRequest := protocol.IdentityRenewalRequest{RequestID: wrongUIDRequest, ClusterUID: wrongUID, PublicKey: otherEncoded}
-	wrongRequest.Proof = protocol.Proof(otherPrivate, protocol.IdentityRenewalMessage(cluster.ID, cluster.ID, wrongUID, trustID, wrongUIDRequest, otherID, otherEncoded))
+	wrongRequest := protocol.IdentityRenewalRequest{RequestID: wrongUIDRequest, ClusterUID: wrongUID, ExpectedCurrentKey: newKeyID, PublicKey: otherEncoded}
+	wrongRequest.Proof = protocol.Proof(otherPrivate, protocol.IdentityRenewalMessage(cluster.ID, cluster.ID, wrongUID, trustID, newKeyID, wrongUIDRequest, otherID, otherEncoded))
 	if status, err = call(http.MethodPost, "/v1/agent/renew", wrongRequest, trustPrivate, nil); err != nil || status != http.StatusUnauthorized {
 		t.Fatal("renewal proof for a different Kubernetes UID was accepted")
 	}
@@ -238,11 +239,54 @@ func TestAgentRenewalTrustRuntimeExpiryReplayRevocationAndRouteIsolation(t *test
 	secondRequestID := store.NewID()
 	secondEncoded := protocol.EncodeKey(secondPublic)
 	secondKeyID := protocol.KeyID(secondPublic)
-	secondRenewal := protocol.IdentityRenewalRequest{RequestID: secondRequestID, ClusterUID: clusterUID, PublicKey: secondEncoded}
-	secondRenewal.Proof = protocol.Proof(secondPrivate, protocol.IdentityRenewalMessage(cluster.ID, cluster.ID, clusterUID, nextTrustID, secondRequestID, secondKeyID, secondEncoded))
+	secondRenewal := protocol.IdentityRenewalRequest{RequestID: secondRequestID, ClusterUID: clusterUID, ExpectedCurrentKey: newKeyID, PublicKey: secondEncoded}
+	secondRenewal.Proof = protocol.Proof(secondPrivate, protocol.IdentityRenewalMessage(cluster.ID, cluster.ID, clusterUID, nextTrustID, newKeyID, secondRequestID, secondKeyID, secondEncoded))
 	var secondIdentity protocol.Identity
 	if status, err = call(http.MethodPost, "/v1/agent/renew", secondRenewal, nextTrustPrivate, &secondIdentity); err != nil || status != http.StatusOK || secondIdentity.KeyID != secondKeyID {
 		t.Fatalf("new renewal trust key was not usable: status=%d response=%+v err=%v", status, secondIdentity, err)
+	}
+	// Concurrent distinct requests based on the same communication key must
+	// have one winner. Otherwise one caller can persist an identity which is
+	// immediately superseded by the other caller's independent rotation.
+	type renewalResult struct {
+		identity protocol.Identity
+		err      error
+	}
+	start := make(chan struct{})
+	results := make(chan renewalResult, 2)
+	for i := 0; i < 2; i++ {
+		public, private, keyErr := ed25519.GenerateKey(rand.Reader)
+		if keyErr != nil {
+			t.Fatal(keyErr)
+		}
+		concurrentID := store.NewID()
+		encoded := protocol.EncodeKey(public)
+		keyID := protocol.KeyID(public)
+		concurrent := protocol.IdentityRenewalRequest{RequestID: concurrentID, ClusterUID: clusterUID, ExpectedCurrentKey: secondKeyID, PublicKey: encoded}
+		concurrent.Proof = protocol.Proof(private, protocol.IdentityRenewalMessage(cluster.ID, cluster.ID, clusterUID, nextTrustID, secondKeyID, concurrentID, keyID, encoded))
+		go func(request protocol.IdentityRenewalRequest) {
+			<-start
+			identity, renewErr := db.RenewAgentIdentity(ctx, cluster.ID, cluster.ID, nextTrustID, store.NewID(), request, store.NewID())
+			results <- renewalResult{identity: identity, err: renewErr}
+		}(concurrent)
+	}
+	close(start)
+	successes := 0
+	conflicts := 0
+	for i := 0; i < 2; i++ {
+		result := <-results
+		if result.err == nil && result.identity.KeyID != secondKeyID {
+			successes++
+			continue
+		}
+		if errors.Is(result.err, store.ErrConflict) {
+			conflicts++
+			continue
+		}
+		t.Fatalf("concurrent renewal returned an unexpected result: identity=%+v err=%v", result.identity, result.err)
+	}
+	if successes != 1 || conflicts != 1 {
+		t.Fatalf("concurrent renewal must have exactly one winner: successes=%d conflicts=%d", successes, conflicts)
 	}
 	if status, err = call(http.MethodGet, "/v1/agent/identity", nil, nextTrustPrivate, nil); err != nil || status != http.StatusUnauthorized {
 		t.Fatal("current renewal trust key authenticated an ordinary API route")

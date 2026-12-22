@@ -16,9 +16,10 @@
 # communication-key renewal, expired renewal authority, Agent restart state,
 # and lost-ack retry behavior. A separate disposable PostgreSQL-backed HTTP API
 # test applied migrations
-# through 041 and verified renewal registration, rotation, exact idempotent
-# retry, obsolete-key rejection, wrong-UID rejection, changed-request replay
-# rejection, ordinary-route isolation, and registration revocation. Doctor and
+# through 042 and verified renewal registration, rotation, exact idempotent
+# retry after API/DB-pool restart, transactional compare-and-swap under
+# concurrent renewal, obsolete-key rejection, wrong-UID rejection,
+# changed-request replay rejection, ordinary-route isolation, and registration revocation. Doctor and
 # Dashboard status distinguish renewal pending from recovery required without
 # exposing key material. Focused Go and Python tests and the database runtime
 # test pass. No persistent Hub has been upgraded; live Agent reconnection, real

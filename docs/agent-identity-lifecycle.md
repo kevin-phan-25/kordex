@@ -32,9 +32,12 @@ within the configured bounded rotation window (default 7 days).
 If connectivity returns after the communication key expires but before the
 renewal key expires, the Agent automatically obtains a fresh communication key
 and resumes synchronization. The renewal request binds a new Ed25519 key,
-cluster UID, registration, active renewal-key ID, and idempotency request ID;
-the Hub checks current registration, revocation, trust expiry, replay state,
-and key proof in one database transaction. Idempotency records remain retained
+cluster UID, registration, active renewal-key ID, expected current communication
+key ID, and idempotency request ID. The expected current key is a transactional
+compare-and-swap: concurrent distinct requests based on one identity cannot
+both replace it, while an exact retry returns the durable original result. The
+Hub checks current registration, revocation, trust expiry, replay state, and
+key proof in one database transaction. Idempotency records remain retained
 for the validity of the key that authorized them, even when the shorter retry
 window has elapsed, so a late exact retry cannot become a new renewal. The
 Agent persists its pending key and request before

@@ -147,9 +147,10 @@ func (r *Runner) renewCommunicationIdentity(ctx context.Context, s *state.State)
 		next := ed25519.PrivateKey(s.PendingKey)
 		encoded := protocol.EncodeKey(next.Public().(ed25519.PublicKey))
 		keyID := protocol.KeyID(next.Public().(ed25519.PublicKey))
-		input := protocol.IdentityRenewalRequest{RequestID: s.RenewalRequestID, ClusterUID: s.ClusterUID, PublicKey: encoded}
+		expectedCurrentKeyID := protocol.KeyID(ed25519.PrivateKey(s.PrivateKey).Public().(ed25519.PublicKey))
+		input := protocol.IdentityRenewalRequest{RequestID: s.RenewalRequestID, ClusterUID: s.ClusterUID, ExpectedCurrentKey: expectedCurrentKeyID, PublicKey: encoded}
 		trustKeyID := protocol.KeyID(ed25519.PrivateKey(s.RenewalPrivateKey).Public().(ed25519.PublicKey))
-		input.Proof = protocol.Proof(next, protocol.IdentityRenewalMessage(s.ManagedClusterID, s.ClusterID, s.ClusterUID, trustKeyID, input.RequestID, keyID, encoded))
+		input.Proof = protocol.Proof(next, protocol.IdentityRenewalMessage(s.ManagedClusterID, s.ClusterID, s.ClusterUID, trustKeyID, expectedCurrentKeyID, input.RequestID, keyID, encoded))
 		result, err := r.Client.RenewIdentity(ctx, input, ed25519.PrivateKey(s.RenewalPrivateKey))
 		if err != nil {
 			return protocol.Identity{}, err

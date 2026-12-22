@@ -135,7 +135,7 @@ WHERE cluster_id=$1 AND revoked_at IS NULL`, cluster, registration, input.KeyID,
 // UID binding, idempotency ledger, and identity rotation commit atomically.
 func (s *Store) RenewAgentIdentity(ctx context.Context, cluster, registration, trustKeyID, nonce string, input protocol.IdentityRenewalRequest, request string) (protocol.Identity, error) {
 	result := protocol.Identity{ClusterID: registration, RegistrationID: registration, ManagedClusterID: cluster}
-	if !protocol.ValidUUID(input.RequestID) || !protocol.ValidUUID(input.ClusterUID) {
+	if !protocol.ValidUUID(input.RequestID) || !protocol.ValidUUID(input.ClusterUID) || !protocol.ValidSHA256Digest(input.ExpectedCurrentKey) {
 		return result, ErrUnauthorized
 	}
 	public, err := protocol.DecodeKey(input.PublicKey)
@@ -143,11 +143,11 @@ func (s *Store) RenewAgentIdentity(ctx context.Context, cluster, registration, t
 		return result, ErrUnauthorized
 	}
 	newKeyID := protocol.KeyID(public)
-	message := protocol.IdentityRenewalMessage(cluster, registration, input.ClusterUID, trustKeyID, input.RequestID, newKeyID, input.PublicKey)
+	message := protocol.IdentityRenewalMessage(cluster, registration, input.ClusterUID, trustKeyID, input.ExpectedCurrentKey, input.RequestID, newKeyID, input.PublicKey)
 	if !protocol.VerifyProof(public, message, input.Proof) {
 		return result, ErrUnauthorized
 	}
-	digest := sha256.Sum256([]byte(cluster + "\n" + registration + "\n" + input.RequestID + "\n" + input.ClusterUID + "\n" + newKeyID + "\n" + input.PublicKey + "\n" + input.Proof))
+	digest := sha256.Sum256([]byte(cluster + "\n" + registration + "\n" + input.RequestID + "\n" + input.ClusterUID + "\n" + input.ExpectedCurrentKey + "\n" + newKeyID + "\n" + input.PublicKey + "\n" + input.Proof))
 	now := s.now().Truncate(time.Microsecond)
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
@@ -164,9 +164,9 @@ WHERE id=$1 AND registration_retired_at IS NULL AND registration_abandoned_at IS
 	if err != nil {
 		return result, err
 	}
-	var activeRegistration string
+	var activeRegistration, activeKeyID string
 	var revokedAt *time.Time
-	err = tx.QueryRow(ctx, `SELECT registration_id,revoked_at FROM public.agent_identities WHERE cluster_id=$1 FOR UPDATE`, cluster).Scan(&activeRegistration, &revokedAt)
+	err = tx.QueryRow(ctx, `SELECT registration_id,key_id,revoked_at FROM public.agent_identities WHERE cluster_id=$1 FOR UPDATE`, cluster).Scan(&activeRegistration, &activeKeyID, &revokedAt)
 	if errors.Is(err, pgx.ErrNoRows) || activeRegistration != registration || revokedAt != nil {
 		return result, ErrUnauthorized
 	}
@@ -201,6 +201,12 @@ FROM public.agent_renewal_requests WHERE cluster_id=$1 AND request_id=$2`, clust
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return result, err
+	}
+	// Compare-and-swap the communication identity. The renewal key authorizes
+	// renewal but two distinct concurrent requests based on the same old
+	// identity must not both succeed and strand one caller with a superseded key.
+	if activeKeyID != input.ExpectedCurrentKey {
+		return result, ErrConflict
 	}
 	// Keep idempotency records for as long as the renewal key that authorized
 	// them remains valid. Otherwise an exact signed retry could be treated as a

@@ -301,10 +301,11 @@ type RenewalTrustRegistration struct {
 // trust key. It contains no maintenance scope and cannot authorize any normal
 // Agent API operation.
 type IdentityRenewalRequest struct {
-	RequestID  string `json:"requestId"`
-	ClusterUID string `json:"clusterUid"`
-	PublicKey  string `json:"publicKey"`
-	Proof      string `json:"proof"`
+	RequestID          string `json:"requestId"`
+	ClusterUID         string `json:"clusterUid"`
+	ExpectedCurrentKey string `json:"expectedCurrentKeyId"`
+	PublicKey          string `json:"publicKey"`
+	Proof              string `json:"proof"`
 }
 
 func RenewalTrustMessage(managedClusterID, registrationID, clusterUID, keyID, publicKey string) []byte {
@@ -315,8 +316,8 @@ func RenewalTrustRotationMessage(managedClusterID, registrationID, clusterUID, o
 	return []byte("kordex.agent-renewal-trust-rotate.v1\n" + managedClusterID + "\n" + registrationID + "\n" + clusterUID + "\n" + oldKeyID + "\n" + newKeyID + "\n" + newPublicKey)
 }
 
-func IdentityRenewalMessage(managedClusterID, registrationID, clusterUID, renewalKeyID, requestID, keyID, publicKey string) []byte {
-	return []byte("kordex.agent-identity-renew.v1\n" + managedClusterID + "\n" + registrationID + "\n" + clusterUID + "\n" + renewalKeyID + "\n" + requestID + "\n" + keyID + "\n" + publicKey)
+func IdentityRenewalMessage(managedClusterID, registrationID, clusterUID, renewalKeyID, expectedCurrentKeyID, requestID, keyID, publicKey string) []byte {
+	return []byte("kordex.agent-identity-renew.v1\n" + managedClusterID + "\n" + registrationID + "\n" + clusterUID + "\n" + renewalKeyID + "\n" + expectedCurrentKeyID + "\n" + requestID + "\n" + keyID + "\n" + publicKey)
 }
 
 func ValidateRenewalTrustPolicy(lifetime, rotationWindow time.Duration) error {
