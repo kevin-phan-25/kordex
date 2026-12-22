@@ -52,6 +52,7 @@ from tests.integration.quickstart_network_boundary import PrivateRoute  # noqa: 
 from tests.integration.quickstart_relay_fixture import (  # noqa: E402
     active_old_relay_pod_uids,
     find_helm_owned_relay_deployment,
+    is_transient_relay_transport_failure,
     ready_relay_endpoint_observations,
     relay_release_selector,
     validate_relay_nodeport_service,
@@ -279,31 +280,39 @@ def discover_relay_deployment(context: str) -> dict[str, Any]:
     )
 
 
-def verify_relay_nodeport_service(context: str, deployment: dict[str, Any]) -> dict[str, Any]:
+def verify_relay_nodeport_service(
+    context: str, deployment: dict[str, Any], *, require_ready: bool = True,
+    query_timeout: int = 15,
+) -> dict[str, Any]:
     service = json.loads(run([
         "kubectl", "--context", context, "-n", RELAY_NAMESPACE, "get", "service",
         RELAY_NODEPORT_SERVICE, "-o", "json",
-    ]).stdout)
+    ], timeout=query_timeout).stdout)
     service_name = validate_relay_nodeport_service(
         service, deployment, namespace=RELAY_NAMESPACE, release_name=RELAY_RELEASE,
     )
     slices = json.loads(run([
         "kubectl", "--context", context, "-n", RELAY_NAMESPACE, "get", "endpointslices",
         "-l", f"kubernetes.io/service-name={service_name}", "-o", "json",
-    ]).stdout)
+    ], timeout=query_timeout).stdout)
     endpoint_observations = ready_relay_endpoint_observations(slices, service_name)
+    if require_ready and not endpoint_observations:
+        raise RuntimeError("relay NodePort Service has no Ready HTTPS EndpointSlice targets")
     return {"serviceName": service_name, "readyEndpoints": len(endpoint_observations),
             "endpoints": endpoint_observations}
 
 
-def relay_runtime_snapshot(context: str, deployment: dict[str, Any]) -> dict[str, Any]:
+def relay_runtime_snapshot(
+    context: str, deployment: dict[str, Any], *, require_ready_service: bool = True,
+    query_timeout: int = 15, include_service: bool = True,
+) -> dict[str, Any]:
     """Collect restart evidence without reading Pod environment or Secret data."""
     selector = deployment.get("spec", {}).get("selector", {}).get("matchLabels", {})
     selector_text = ",".join(f"{key}={value}" for key, value in sorted(selector.items()))
     listing = json.loads(run([
         "kubectl", "--context", context, "-n", RELAY_NAMESPACE, "get", "pods",
         "-l", selector_text, "-o", "json",
-    ]).stdout)
+    ], timeout=query_timeout).stdout)
     pods = []
     for pod in listing.get("items", []):
         metadata = pod.get("metadata", {})
@@ -326,7 +335,17 @@ def relay_runtime_snapshot(context: str, deployment: dict[str, Any]) -> dict[str
             "containers": ready_statuses,
         })
     deployment_status = deployment.get("status", {})
-    service = verify_relay_nodeport_service(context, deployment)
+    if include_service:
+        service = verify_relay_nodeport_service(
+            context, deployment, require_ready=require_ready_service, query_timeout=query_timeout,
+        )
+    else:
+        slices = json.loads(run([
+            "kubectl", "--context", context, "-n", RELAY_NAMESPACE, "get", "endpointslices",
+            "-l", f"kubernetes.io/service-name={RELAY_NODEPORT_SERVICE}", "-o", "json",
+        ], timeout=query_timeout).stdout)
+        endpoints = ready_relay_endpoint_observations(slices, RELAY_NODEPORT_SERVICE)
+        service = {"serviceName": RELAY_NODEPORT_SERVICE, "readyEndpoints": len(endpoints), "endpoints": endpoints}
     return {
         "deployment": {
             "name": deployment.get("metadata", {}).get("name"),
@@ -1615,14 +1634,16 @@ def install_routed_private_relay(
 
 
 def run_agent_connectivity_check(context: str, deployment: dict[str, Any], allowed_cidr: str,
-                                 *, endpoint: str | None = None, client_secret: str | None = None) -> dict[str, Any]:
+                                 *, endpoint: str | None = None, client_secret: str | None = None,
+                                 timeout_seconds: float = 45) -> dict[str, Any]:
     """Run the real checker in the Agent Pod, cloning it only for negative overrides."""
     check_started = time.monotonic()
     check_args = ["/kordex-agent", "connectivity-check", "--allowed-cidr", allowed_cidr]
     if endpoint is None and client_secret is None:
         try:
             result = run(["kubectl", "--context", context, "-n", "kordex-system", "exec",
-                          f"deployment/{deployment['metadata']['name']}", "--", *check_args], check=False, timeout=45)
+                          f"deployment/{deployment['metadata']['name']}", "--", *check_args],
+                         check=False, timeout=max(1, int(timeout_seconds)))
         except subprocess.TimeoutExpired:
             return {"status": "connectivity_check_timeout", "apiResponse": "not_reached",
                     "processExitCode": None,
@@ -1943,20 +1964,78 @@ def main() -> int:
                 or new_ready_pods[0].get("name") not in endpoint_pod_names):
             raise RuntimeError("Relay restart did not replace the serving Pod with one Ready Service endpoint")
         post_restart_started = time.monotonic()
-        post_relay_restart = run_agent_connectivity_check(
-            contexts[SPOKES[2]], get_spoke_agent_deployment(contexts[SPOKES[2]]), approved_relay_cidr,
-        )
-        post_relay_evidence = sanitize_connectivity_evidence(
-            post_relay_restart, elapsed_seconds=post_relay_restart.get("elapsedSeconds", 0.0),
-        )
-        post_relay_evidence["relayRestartElapsedSeconds"] = round(time.monotonic() - post_restart_started, 3)
-        checkpoint_journey("relay_restart", "authenticated_connectivity_check", post_relay_evidence)
-        if (post_relay_restart.get("status") != "verified"
-                or post_relay_restart.get("processExitCode") != 0):
+        reconnect_deadline = post_restart_started + 30
+        reconnect_attempts: list[dict[str, Any]] = []
+        post_relay_restart: dict[str, Any] = {}
+        post_relay_runtime: dict[str, Any] = relay_after_snapshot
+        spoke_c_deployment = get_spoke_agent_deployment(contexts[SPOKES[2]])
+        for attempt in range(1, 7):
+            remaining = reconnect_deadline - time.monotonic()
+            # Reserve up to six seconds inside the same deadline for fresh Pod
+            # and EndpointSlice evidence after the network check.
+            if remaining <= 6:
+                break
+            attempt_started = time.monotonic()
+            attempt_result = run_agent_connectivity_check(
+                contexts[SPOKES[2]], spoke_c_deployment, approved_relay_cidr,
+                timeout_seconds=min(8, remaining - 6),
+            )
+            attempt_evidence = sanitize_connectivity_evidence(
+                attempt_result, elapsed_seconds=attempt_result.get("elapsedSeconds", 0.0),
+            )
+            remaining = reconnect_deadline - time.monotonic()
+            query_timeout = max(1, min(3, int(remaining / 2)))
+            attempt_runtime = relay_runtime_snapshot(
+                f"kind-{HUB}", relay_after_restart, require_ready_service=False,
+                query_timeout=query_timeout, include_service=False,
+            )
+            ready_pods = [pod for pod in attempt_runtime["pods"] if pod.get("ready") is True]
+            current_endpoint_pods = {
+                item.get("targetName") for item in attempt_runtime["service"].get("endpoints", [])
+            }
+            endpoint_ready = (
+                len(ready_pods) == 1
+                and ready_pods[0].get("uid") == new_ready_pods[0].get("uid")
+                and ready_pods[0].get("name") in current_endpoint_pods
+                and attempt_runtime["service"].get("readyEndpoints") == 1
+            )
+            attempt_record = {
+                "attempt": attempt,
+                "connectivity": attempt_evidence,
+                "relayReadyEndpointStillServing": endpoint_ready,
+                "relayRuntime": attempt_runtime,
+                "attemptElapsedSeconds": round(time.monotonic() - attempt_started, 3),
+            }
+            reconnect_attempts.append(attempt_record)
+            checkpoint_journey("relay_restart", "authenticated_reconnect_attempt", attempt_record)
+            post_relay_restart = attempt_result
+            post_relay_runtime = attempt_runtime
+            if attempt_result.get("status") == "verified" and attempt_result.get("processExitCode") == 0:
+                break
+            if not is_transient_relay_transport_failure(attempt_result) or not endpoint_ready:
+                break
+            remaining = reconnect_deadline - time.monotonic()
+            if attempt < 6 and remaining > 0:
+                time.sleep(min(1.0, remaining))
+
+        reconnect_elapsed = round(time.monotonic() - post_restart_started, 3)
+        reconnect_summary = {
+            "attemptCount": len(reconnect_attempts),
+            "deadlineSeconds": 30,
+            "elapsedSeconds": reconnect_elapsed,
+            "authenticated": post_relay_restart.get("status") == "verified"
+            and post_relay_restart.get("processExitCode") == 0,
+            "finalConnectivity": sanitize_connectivity_evidence(
+                post_relay_restart, elapsed_seconds=post_relay_restart.get("elapsedSeconds", 0.0),
+            ),
+        }
+        checkpoint_journey("relay_restart", "bounded_reconnect_result", reconnect_summary)
+        if not reconnect_summary["authenticated"]:
             raise RuntimeError("The Agent did not authenticate after a relay restart")
         private_relay["relayRestartReconnect"] = {
-            **post_relay_evidence,
-            "relayRuntime": relay_after_snapshot,
+            **reconnect_summary,
+            "attempts": reconnect_attempts,
+            "relayRuntime": post_relay_runtime,
         }
 
         set_relay_mapping(f"spiffe://kordex.test/kordex/clusters/{spokes[2]['clusterId']}",

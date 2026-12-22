@@ -120,7 +120,10 @@ def validate_relay_nodeport_service(
 
 
 def count_ready_relay_endpoints(endpoint_slices: object, service_name: str) -> int:
-    return len(ready_relay_endpoint_observations(endpoint_slices, service_name))
+    count = len(ready_relay_endpoint_observations(endpoint_slices, service_name))
+    if count < 1:
+        raise RuntimeError("relay NodePort Service has no Ready HTTPS EndpointSlice targets")
+    return count
 
 
 def ready_relay_endpoint_observations(endpoint_slices: object, service_name: str) -> list[dict[str, Any]]:
@@ -163,8 +166,6 @@ def ready_relay_endpoint_observations(endpoint_slices: object, service_name: str
                 "serving": conditions.get("serving"),
                 "terminating": conditions.get("terminating"),
             })
-    if not observations:
-        raise RuntimeError("relay NodePort Service has no Ready HTTPS EndpointSlice targets")
     return observations
 
 
@@ -187,3 +188,17 @@ def active_old_relay_pod_uids(old_uids: set[str], pod_observations: object) -> l
             continue
         active.append(str(pod["uid"]))
     return sorted(active)
+
+
+def is_transient_relay_transport_failure(result: object) -> bool:
+    """Only a failed TCP connection after successful DNS can be retried."""
+    return (
+        isinstance(result, Mapping)
+        and result.get("status") == "relay_unreachable"
+        and result.get("processExitCode") == 1
+        and result.get("privateDNSVerified") is True
+        and result.get("relayReachable") is False
+        and result.get("tlsIdentityVerified") is False
+        and result.get("clientCertificateAccepted") is False
+        and result.get("apiResponse") == "transport_or_api_error"
+    )

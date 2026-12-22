@@ -14,6 +14,7 @@ from tests.integration.quickstart_relay_fixture import (
     active_old_relay_pod_uids,
     count_ready_relay_endpoints,
     find_helm_owned_relay_deployment,
+    is_transient_relay_transport_failure,
     ready_relay_endpoint_observations,
     validate_relay_nodeport_service,
 )
@@ -205,6 +206,25 @@ class JourneyFailureEvidenceTests(unittest.TestCase):
             self.assertEqual(report["events"][0]["details"]["failedBoundary"], "tls_identity_rejected")
             self.assertNotIn("must-not-be-written", failure)
             self.assertEqual((output / "customer-journey.json").stat().st_mode & 0o777, 0o600)
+
+    def test_only_dns_verified_pre_tls_tcp_failure_is_retryable(self) -> None:
+        transient = {
+            "status": "relay_unreachable", "processExitCode": 1,
+            "privateDNSVerified": True, "relayReachable": False,
+            "tlsIdentityVerified": False, "clientCertificateAccepted": False,
+            "apiResponse": "transport_or_api_error",
+        }
+        self.assertTrue(is_transient_relay_transport_failure(transient))
+        for changed in (
+            {**transient, "privateDNSVerified": False},
+            {**transient, "relayReachable": True},
+            {**transient, "tlsIdentityVerified": True},
+            {**transient, "clientCertificateAccepted": True},
+            {**transient, "apiResponse": "relay_authorization_rejected"},
+            {**transient, "status": "cluster_identity_mismatch"},
+            {**transient, "processExitCode": 0},
+        ):
+            self.assertFalse(is_transient_relay_transport_failure(changed), changed)
 
 
 if __name__ == "__main__":
