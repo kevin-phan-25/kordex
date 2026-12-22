@@ -27,6 +27,48 @@ def chromium_network_error_code(failure: str | None) -> str:
     return f"net::{match.group(1)}" if match else "unknown"
 
 
+def oidc_response_observation(url: str, issuer_url: str, status: int,
+                              content_type: str) -> dict[str, object] | None:
+    """Keep only safe HTTP metadata for the configured OIDC authorization endpoint."""
+    try:
+        parsed = urlsplit(url)
+        issuer = urlsplit(issuer_url)
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        issuer_port = issuer.port or (443 if issuer.scheme == "https" else 80)
+    except ValueError:
+        return None
+    expected_path = f"{issuer.path.rstrip('/')}/protocol/openid-connect/auth"
+    if (parsed.scheme != "https" or issuer.scheme != "https"
+            or parsed.hostname != issuer.hostname or port != issuer_port
+            or parsed.path != expected_path or type(status) is not int
+            or not 100 <= status <= 599):
+        return None
+    media_type = content_type.split(";", 1)[0].strip().lower()
+    if media_type not in {"text/html", "application/json", "text/plain"}:
+        media_type = "other"
+    return {"route": safe_browser_route(url), "status": status, "contentType": media_type}
+
+
+def safe_oidc_document_state(state: object) -> dict[str, object]:
+    """Allowlist non-content browser state; never return page text or form values."""
+    if not isinstance(state, dict):
+        return {"capture": "unavailable"}
+    ready_state = state.get("readyState")
+    result: dict[str, object] = {
+        "readyState": ready_state if ready_state in {"loading", "interactive", "complete"} else "unknown",
+        "bodyPresent": state.get("bodyPresent") is True,
+    }
+    body_length = state.get("bodyTextLength")
+    result["bodyTextLength"] = min(body_length, 100_000) if type(body_length) is int and body_length >= 0 else None
+    for field in (
+        "formPresent", "usernameFieldPresent", "passwordFieldPresent", "otpFieldPresent",
+        "errorMessagePresent", "signInTextPresent", "temporaryFailureTextPresent",
+        "serverErrorTextPresent",
+    ):
+        result[field] = state.get(field) is True
+    return result
+
+
 def select_oidc_flow_page(pages: list[object], *, ignore_callback_page_ids: set[int] | None = None) -> object | None:
     """Prefer the active Quickstart provider/callback tab over stale Dashboard tabs."""
     for page in reversed(pages):

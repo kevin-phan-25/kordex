@@ -39,7 +39,9 @@ from scripts.local_oidc_common import KeycloakAdmin, ensure_recovery_acr_configu
 from scripts.quickstart_browser_launcher import (  # noqa: E402
     browser_launcher_script,
     chromium_network_error_code,
+    oidc_response_observation,
     safe_browser_route,
+    safe_oidc_document_state,
     select_oidc_flow_page,
 )
 from tests.integration.keycloak_totp import keycloak_totp  # noqa: E402
@@ -831,6 +833,8 @@ class OIDCBrowser:
         browser = self._connect()
         context = browser.contexts[0]
         initial_pages = list(context.pages)
+        issuer_url = quickstart.QUICKSTART_OIDC_ISSUER
+        issuer = urlsplit(issuer_url)
         initial_callback_pages = set()
         for candidate in initial_pages:
             try:
@@ -845,6 +849,7 @@ class OIDCBrowser:
         interaction_error = "none"
         navigation_routes: list[str] = []
         network_failures: list[dict[str, str]] = []
+        authorization_responses: list[dict[str, Any]] = []
         tracked_pages: set[int] = set()
         listeners: list[tuple[Any, str, Any]] = []
 
@@ -866,7 +871,24 @@ class OIDCBrowser:
                         "chromiumErrorCode": chromium_network_error_code(request.failure),
                     })
 
-            for event, handler in (("framenavigated", record_navigation), ("requestfailed", record_request_failure)):
+            def record_response(response: Any) -> None:
+                if len(authorization_responses) >= 20:
+                    return
+                try:
+                    observation = oidc_response_observation(
+                        response.url, issuer_url, response.status,
+                        response.headers.get("content-type", ""),
+                    )
+                except Exception:
+                    return
+                if observation is not None:
+                    authorization_responses.append(observation)
+
+            for event, handler in (
+                ("framenavigated", record_navigation),
+                ("requestfailed", record_request_failure),
+                ("response", record_response),
+            ):
                 candidate.on(event, handler)
                 listeners.append((candidate, event, handler))
 
@@ -961,6 +983,30 @@ class OIDCBrowser:
             except Exception:
                 page_closed = True
             browser_closed = not browser.is_connected()
+            document_state: dict[str, Any] = {"capture": "unavailable"}
+            if page is not None and not page_closed:
+                try:
+                    observed = page.evaluate("""() => {
+                      const body = document.body;
+                      const text = body ? (body.innerText || '') : '';
+                      const exists = selector => Boolean(document.querySelector(selector));
+                      return {
+                        readyState: document.readyState,
+                        bodyPresent: Boolean(body),
+                        bodyTextLength: text.length,
+                        formPresent: exists('form'),
+                        usernameFieldPresent: exists('#username, input[name="username"]'),
+                        passwordFieldPresent: exists('#password, input[name="password"]'),
+                        otpFieldPresent: exists('#otp, input[name="otp"], input[autocomplete="one-time-code"]'),
+                        errorMessagePresent: exists('#input-error, .alert-error, [role="alert"]'),
+                        signInTextPresent: /sign in|log in|authenticate/i.test(text),
+                        temporaryFailureTextPresent: /temporarily unavailable|try again later/i.test(text),
+                        serverErrorTextPresent: /server error|internal server error/i.test(text)
+                      };
+                    }""")
+                    document_state = safe_oidc_document_state(observed)
+                except Exception as exc:
+                    document_state = {"capture": type(exc).__name__}
             diagnostic = {
                 "schemaVersion": 1,
                 "result": "FAIL",
@@ -978,6 +1024,8 @@ class OIDCBrowser:
                 "pageRoutes": page_routes[:20],
                 "navigationRoutes": navigation_routes,
                 "chromiumNetworkFailures": network_failures,
+                "authorizationResponses": authorization_responses,
+                "documentState": document_state,
                 "oidcEndpointProbe": endpoint_probe(),
             }
             (OUT / "cli-oidc-failure.json").write_text(
@@ -1010,7 +1058,6 @@ class OIDCBrowser:
             except OSError:
                 pass
             time.sleep(0.05)
-        issuer = urlsplit(quickstart.QUICKSTART_OIDC_ISSUER)
         authorization = urlsplit(authorization_url)
         expected_path = f"{issuer.path.rstrip('/')}/protocol/openid-connect/auth"
         if (authorization.scheme != "https" or authorization.hostname != issuer.hostname
