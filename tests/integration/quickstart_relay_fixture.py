@@ -120,9 +120,14 @@ def validate_relay_nodeport_service(
 
 
 def count_ready_relay_endpoints(endpoint_slices: object, service_name: str) -> int:
+    return len(ready_relay_endpoint_observations(endpoint_slices, service_name))
+
+
+def ready_relay_endpoint_observations(endpoint_slices: object, service_name: str) -> list[dict[str, Any]]:
+    """Return only routing/readiness metadata for the expected HTTPS Service."""
     if not isinstance(endpoint_slices, Mapping) or not isinstance(endpoint_slices.get("items"), list):
         raise RuntimeError("relay EndpointSlice query returned an invalid Kubernetes list")
-    count = 0
+    observations: list[dict[str, Any]] = []
     for endpoint_slice in endpoint_slices["items"]:
         if not isinstance(endpoint_slice, Mapping):
             continue
@@ -139,14 +144,25 @@ def count_ready_relay_endpoints(endpoint_slices: object, service_name: str) -> i
         endpoints = endpoint_slice.get("endpoints")
         if not isinstance(endpoints, list):
             continue
-        count += sum(
-            1 for endpoint in endpoints
-            if isinstance(endpoint, Mapping)
-            and isinstance(endpoint.get("conditions"), Mapping)
-            and endpoint["conditions"].get("ready") is True
-            and isinstance(endpoint.get("addresses"), list)
-            and bool(endpoint["addresses"])
-        )
-    if count < 1:
+        for endpoint in endpoints:
+            if (not isinstance(endpoint, Mapping)
+                    or not isinstance(endpoint.get("conditions"), Mapping)
+                    or endpoint["conditions"].get("ready") is not True
+                    or endpoint["conditions"].get("terminating") is True
+                    or not isinstance(endpoint.get("addresses"), list)
+                    or not endpoint["addresses"]):
+                continue
+            target = endpoint.get("targetRef")
+            target = target if isinstance(target, Mapping) else {}
+            conditions = endpoint["conditions"]
+            observations.append({
+                "addresses": [address for address in endpoint["addresses"] if isinstance(address, str)],
+                "targetKind": target.get("kind"),
+                "targetName": target.get("name"),
+                "ready": conditions.get("ready") is True,
+                "serving": conditions.get("serving"),
+                "terminating": conditions.get("terminating"),
+            })
+    if not observations:
         raise RuntimeError("relay NodePort Service has no Ready HTTPS EndpointSlice targets")
-    return count
+    return observations

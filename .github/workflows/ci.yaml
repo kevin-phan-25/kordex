@@ -1038,6 +1038,7 @@ jobs:
           name: kordex-quickstart-journey-${{ github.sha }}
           path: |
             ${{ runner.temp }}/kordex-quickstart-e2e/customer-journey.json
+            ${{ runner.temp }}/kordex-quickstart-e2e/journey-failure.json
             ${{ runner.temp }}/kordex-quickstart-e2e/cli-oidc-failure.json
             ${{ runner.temp }}/kordex-quickstart-e2e/dashboard-login-failure.json
             ${{ runner.temp }}/kordex-quickstart-e2e/recovery-stepup-diagnostic.json

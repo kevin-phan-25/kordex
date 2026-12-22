@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import copy
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import ipaddress
@@ -49,10 +50,14 @@ from tests.integration.quickstart_recovery_auth import (  # noqa: E402
 )
 from tests.integration.quickstart_network_boundary import PrivateRoute  # noqa: E402
 from tests.integration.quickstart_relay_fixture import (  # noqa: E402
-    count_ready_relay_endpoints,
     find_helm_owned_relay_deployment,
+    ready_relay_endpoint_observations,
     relay_release_selector,
     validate_relay_nodeport_service,
+)
+from tests.integration.quickstart_journey_evidence import (  # noqa: E402
+    sanitize_connectivity_evidence,
+    write_partial_journey_evidence,
 )
 from scripts.kordex_relay_profile import render_relay_manifests  # noqa: E402
 
@@ -75,6 +80,31 @@ IMAGE_REPOSITORIES = {
 }
 QUICKSTART_LOCK = json.loads((ROOT / "scripts/quickstart-images.lock.json").read_text())
 IMAGE_BUILD_EVIDENCE = json.loads((Path(os.environ["RUNNER_TEMP"]) / "kordex-quickstart-image-lock.json").read_text())
+JOURNEY_EVENTS: list[dict[str, Any]] = []
+JOURNEY_STAGE = "initializing"
+
+
+def checkpoint_journey(stage: str, event: str, details: dict[str, Any] | None = None) -> None:
+    """Persist safe progress before assertions so failed runs retain evidence."""
+    global JOURNEY_STAGE
+    JOURNEY_STAGE = stage
+    JOURNEY_EVENTS.append({
+        "stage": stage,
+        "event": event,
+        "observedAt": datetime.now(timezone.utc).isoformat(),
+        "details": details or {},
+    })
+    write_partial_journey_evidence(
+        OUT, source_commit=SOURCE_SHA, stage=JOURNEY_STAGE, events=JOURNEY_EVENTS,
+    )
+
+
+def checkpoint_connectivity(stage: str, event: str, result: dict[str, Any]) -> dict[str, Any]:
+    evidence = sanitize_connectivity_evidence(
+        result, elapsed_seconds=result.get("elapsedSeconds", 0.0),
+    )
+    checkpoint_journey(stage, event, evidence)
+    return evidence
 
 
 def prepare_ci_recovery_otp_enrollment(state_dir: Path, issuer: str) -> tuple[KeycloakAdmin, str]:
@@ -260,8 +290,52 @@ def verify_relay_nodeport_service(context: str, deployment: dict[str, Any]) -> d
         "kubectl", "--context", context, "-n", RELAY_NAMESPACE, "get", "endpointslices",
         "-l", f"kubernetes.io/service-name={service_name}", "-o", "json",
     ]).stdout)
-    ready_endpoints = count_ready_relay_endpoints(slices, service_name)
-    return {"serviceName": service_name, "readyEndpoints": ready_endpoints}
+    endpoint_observations = ready_relay_endpoint_observations(slices, service_name)
+    return {"serviceName": service_name, "readyEndpoints": len(endpoint_observations),
+            "endpoints": endpoint_observations}
+
+
+def relay_runtime_snapshot(context: str, deployment: dict[str, Any]) -> dict[str, Any]:
+    """Collect restart evidence without reading Pod environment or Secret data."""
+    selector = deployment.get("spec", {}).get("selector", {}).get("matchLabels", {})
+    selector_text = ",".join(f"{key}={value}" for key, value in sorted(selector.items()))
+    listing = json.loads(run([
+        "kubectl", "--context", context, "-n", RELAY_NAMESPACE, "get", "pods",
+        "-l", selector_text, "-o", "json",
+    ]).stdout)
+    pods = []
+    for pod in listing.get("items", []):
+        metadata = pod.get("metadata", {})
+        status = pod.get("status", {})
+        statuses = status.get("containerStatuses", [])
+        ready_statuses = [
+            {"name": item.get("name"), "ready": item.get("ready") is True,
+             "restartCount": item.get("restartCount"),
+             "imageDigest": (re.findall(r"sha256:[0-9a-f]{64}", item.get("imageID", "")) or [None])[-1]}
+            for item in statuses if isinstance(item, dict)
+        ]
+        pods.append({
+            "name": metadata.get("name"), "uid": metadata.get("uid"),
+            "createdAt": metadata.get("creationTimestamp"),
+            "deletionTimestamp": metadata.get("deletionTimestamp"),
+            "phase": status.get("phase"),
+            "ready": bool(ready_statuses) and all(item["ready"] for item in ready_statuses),
+            "containers": ready_statuses,
+        })
+    deployment_status = deployment.get("status", {})
+    service = verify_relay_nodeport_service(context, deployment)
+    return {
+        "deployment": {
+            "name": deployment.get("metadata", {}).get("name"),
+            "generation": deployment.get("metadata", {}).get("generation"),
+            "observedGeneration": deployment_status.get("observedGeneration"),
+            "replicas": deployment.get("spec", {}).get("replicas"),
+            "readyReplicas": deployment_status.get("readyReplicas", 0),
+            "updatedReplicas": deployment_status.get("updatedReplicas", 0),
+        },
+        "pods": pods,
+        "service": service,
+    }
 
 
 def copy_cli_fixture() -> Path:
@@ -1540,15 +1614,24 @@ def install_routed_private_relay(
 def run_agent_connectivity_check(context: str, deployment: dict[str, Any], allowed_cidr: str,
                                  *, endpoint: str | None = None, client_secret: str | None = None) -> dict[str, Any]:
     """Run the real checker in the Agent Pod, cloning it only for negative overrides."""
+    check_started = time.monotonic()
     check_args = ["/kordex-agent", "connectivity-check", "--allowed-cidr", allowed_cidr]
     if endpoint is None and client_secret is None:
-        result = run(["kubectl", "--context", context, "-n", "kordex-system", "exec",
-                      f"deployment/{deployment['metadata']['name']}", "--", *check_args], check=False, timeout=45)
+        try:
+            result = run(["kubectl", "--context", context, "-n", "kordex-system", "exec",
+                          f"deployment/{deployment['metadata']['name']}", "--", *check_args], check=False, timeout=45)
+        except subprocess.TimeoutExpired:
+            return {"status": "connectivity_check_timeout", "apiResponse": "not_reached",
+                    "processExitCode": None,
+                    "elapsedSeconds": round(time.monotonic() - check_started, 3)}
         try:
             evidence = json.loads(result.stdout)
         except json.JSONDecodeError:
-            raise RuntimeError("Agent connectivity check did not return sanitized JSON evidence") from None
+            return {"status": "invalid_result", "apiResponse": "not_reached",
+                    "processExitCode": result.returncode,
+                    "elapsedSeconds": round(time.monotonic() - check_started, 3)}
         evidence["processExitCode"] = result.returncode
+        evidence["elapsedSeconds"] = round(time.monotonic() - check_started, 3)
         return evidence
 
     template = copy.deepcopy(deployment.get("spec", {}).get("template", {}).get("spec", {}))
@@ -1599,9 +1682,10 @@ def run_agent_connectivity_check(context: str, deployment: dict[str, Any], allow
         try:
             result = json.loads(logs)
         except json.JSONDecodeError:
-            raise RuntimeError("Agent connectivity check did not return sanitized JSON evidence") from None
+            result = {"status": "invalid_result", "apiResponse": "not_reached"}
         terminated = pod_state.get("status", {}).get("containerStatuses", [{}])[0].get("state", {}).get("terminated", {})
         result["processExitCode"] = terminated.get("exitCode")
+        result["elapsedSeconds"] = round(time.monotonic() - check_started, 3)
         return result
     finally:
         run(["kubectl", "--context", context, "-n", "kordex-system", "delete", "pod", pod_name,
@@ -1647,6 +1731,7 @@ def set_relay_mapping(identity: str, cluster_id: str, enabled: bool) -> None:
 
 def main() -> int:
     OUT.mkdir(mode=0o700, parents=True, exist_ok=False)
+    checkpoint_journey("environment_setup", "journey_started", {"sourceCommit": SOURCE_SHA})
     STATE.mkdir(mode=0o700, parents=True)
     tools = copy_cli_fixture()
     contexts = {name: f"kind-{name}" for name in (HUB, *SPOKES)}
@@ -1753,6 +1838,7 @@ def main() -> int:
         spoke_c_deployment = get_spoke_agent_deployment(contexts[SPOKES[2]])
         approved_relay_cidr = f"{route_evidence['hubNodeAddress']}/32"
         relay_check = run_agent_connectivity_check(contexts[SPOKES[2]], spoke_c_deployment, approved_relay_cidr)
+        checkpoint_connectivity("relay_initial_authentication", "connectivity_check", relay_check)
         if (relay_check.get("status") != "verified" or relay_check.get("processExitCode") != 0
                 or relay_check.get("privateDNSVerified") is not True
                 or relay_check.get("relayReachable") is not True or relay_check.get("tlsIdentityVerified") is not True
@@ -1765,6 +1851,7 @@ def main() -> int:
             contexts[SPOKES[2]], spoke_c_deployment, approved_relay_cidr,
             endpoint="https://relay.kordex.test:31444",
         )
+        checkpoint_connectivity("direct_api_denial", "connectivity_check", direct_api_check)
         if direct_api_check.get("status") != "relay_unreachable" or direct_api_check.get("processExitCode") != 1:
             raise RuntimeError("The isolated spoke could still reach the Hub API NodePort outside the Agent relay")
         private_relay["directManagementApiDenied"] = direct_api_check
@@ -1784,12 +1871,17 @@ def main() -> int:
         finally:
             run(["kubectl", "--context", contexts[SPOKES[2]], "-n", "kordex-system", "delete", "secret",
                  wrong_secret, "--ignore-not-found=true"])
+        checkpoint_connectivity("wrong_cluster_identity", "connectivity_check", wrong_identity_check)
         if (wrong_identity_check.get("status") != "relay_authorization_rejected"
                 or wrong_identity_check.get("processExitCode") != 1
                 or wrong_identity_check.get("clientCertificateAccepted") is not True):
             raise RuntimeError("The relay accepted a CA-valid but cluster-unmapped client certificate")
         private_relay["wrongClusterCertificateRejected"] = wrong_identity_check
 
+        route_interruption_at = datetime.now(timezone.utc)
+        checkpoint_journey("private_route_interruption", "route_blocking_started", {
+            "observedAt": route_interruption_at.isoformat(),
+        })
         route.block_forwarding()
         try:
             route_outage_check = run_agent_connectivity_check(
@@ -1797,11 +1889,13 @@ def main() -> int:
             )
         finally:
             route.restrict_to_port(32443)
+        checkpoint_connectivity("private_route_interruption", "route_failure_observed", route_outage_check)
         if route_outage_check.get("status") != "relay_unreachable" or route_outage_check.get("processExitCode") != 1:
             raise RuntimeError("The Agent connectivity check did not identify the routed network interruption")
         recovered_check = run_agent_connectivity_check(
             contexts[SPOKES[2]], spoke_c_deployment, approved_relay_cidr,
         )
+        checkpoint_connectivity("private_route_interruption", "route_restored_authenticated", recovered_check)
         if recovered_check.get("status") != "verified" or recovered_check.get("processExitCode") != 0:
             raise RuntimeError("The isolated Agent did not reconnect after the private route was restored")
         private_relay["privateRouteInterruption"] = {
@@ -1811,17 +1905,58 @@ def main() -> int:
 
         relay_deployment = discover_relay_deployment(f"kind-{HUB}")
         relay_deployment_name = relay_deployment["metadata"]["name"]
+        relay_before_restart = relay_runtime_snapshot(f"kind-{HUB}", relay_deployment)
+        old_pod_uids = {pod.get("uid") for pod in relay_before_restart["pods"] if pod.get("uid")}
+        checkpoint_journey("relay_restart", "before_restart", relay_before_restart)
+        relay_restart_requested_at = datetime.now(timezone.utc)
         run(["kubectl", "--context", f"kind-{HUB}", "-n", RELAY_NAMESPACE, "rollout", "restart",
              f"deployment/{relay_deployment_name}"])
         run(["kubectl", "--context", f"kind-{HUB}", "-n", RELAY_NAMESPACE, "rollout", "status",
              f"deployment/{relay_deployment_name}", "--timeout=180s"], timeout=220)
-        verify_relay_nodeport_service(f"kind-{HUB}", relay_deployment)
+        relay_after_restart = discover_relay_deployment(f"kind-{HUB}")
+        relay_after_snapshot = relay_runtime_snapshot(f"kind-{HUB}", relay_after_restart)
+        new_ready_pods = [pod for pod in relay_after_snapshot["pods"] if pod.get("ready") is True]
+        new_ready_uids = {pod.get("uid") for pod in new_ready_pods if pod.get("uid")}
+        endpoint_pod_names = {item.get("targetName") for item in relay_after_snapshot["service"]["endpoints"]}
+        deployment_state = relay_after_snapshot["deployment"]
+        deployment_reconciled = (
+            deployment_state.get("observedGeneration") == deployment_state.get("generation")
+            and deployment_state.get("replicas") == 1
+            and deployment_state.get("readyReplicas") == 1
+            and deployment_state.get("updatedReplicas") == 1
+        )
+        old_pod_uids_remaining = old_pod_uids.intersection(
+            pod.get("uid") for pod in relay_after_snapshot["pods"] if pod.get("uid")
+        )
+        relay_after_snapshot["restart"] = {
+            "requestedAt": relay_restart_requested_at.isoformat(),
+            "oldPodTerminated": not old_pod_uids_remaining,
+            "oldPodUIDsRemaining": sorted(old_pod_uids_remaining),
+            "replacementPodReady": len(new_ready_pods) == 1 and len(new_ready_uids) == 1,
+            "deploymentReconciled": deployment_reconciled,
+            "endpointTargetsReplacement": len(new_ready_pods) == 1
+            and new_ready_pods[0].get("name") in endpoint_pod_names,
+        }
+        checkpoint_journey("relay_restart", "replacement_ready_and_routed", relay_after_snapshot)
+        if (not deployment_reconciled or len(new_ready_pods) != 1 or old_pod_uids_remaining
+                or new_ready_pods[0].get("name") not in endpoint_pod_names):
+            raise RuntimeError("Relay restart did not replace the serving Pod with one Ready Service endpoint")
+        post_restart_started = time.monotonic()
         post_relay_restart = run_agent_connectivity_check(
             contexts[SPOKES[2]], get_spoke_agent_deployment(contexts[SPOKES[2]]), approved_relay_cidr,
         )
-        if post_relay_restart.get("status") != "verified":
+        post_relay_evidence = sanitize_connectivity_evidence(
+            post_relay_restart, elapsed_seconds=post_relay_restart.get("elapsedSeconds", 0.0),
+        )
+        post_relay_evidence["relayRestartElapsedSeconds"] = round(time.monotonic() - post_restart_started, 3)
+        checkpoint_journey("relay_restart", "authenticated_connectivity_check", post_relay_evidence)
+        if (post_relay_restart.get("status") != "verified"
+                or post_relay_restart.get("processExitCode") != 0):
             raise RuntimeError("The Agent did not authenticate after a relay restart")
-        private_relay["relayRestartReconnect"] = post_relay_restart
+        private_relay["relayRestartReconnect"] = {
+            **post_relay_evidence,
+            "relayRuntime": relay_after_snapshot,
+        }
 
         set_relay_mapping(f"spiffe://kordex.test/kordex/clusters/{spokes[2]['clusterId']}",
                           spokes[2]["clusterId"], False)
@@ -1832,12 +1967,14 @@ def main() -> int:
         finally:
             set_relay_mapping(f"spiffe://kordex.test/kordex/clusters/{spokes[2]['clusterId']}",
                               spokes[2]["clusterId"], True)
+        checkpoint_connectivity("relay_mapping_revocation", "disabled_identity_check", revoked_mapping_check)
         if (revoked_mapping_check.get("status") != "relay_authorization_rejected"
                 or revoked_mapping_check.get("processExitCode") != 1):
             raise RuntimeError("The relay did not reject an explicitly disabled cluster mapping")
         final_relay_check = run_agent_connectivity_check(
             contexts[SPOKES[2]], get_spoke_agent_deployment(contexts[SPOKES[2]]), approved_relay_cidr,
         )
+        checkpoint_connectivity("relay_mapping_restore", "authorized_identity_reconnected", final_relay_check)
         if final_relay_check.get("status") != "verified" or final_relay_check.get("processExitCode") != 0:
             raise RuntimeError("The Agent did not reconnect after its approved relay mapping was restored")
         private_relay["mappingRevocationAndRestore"] = {
@@ -1846,17 +1983,43 @@ def main() -> int:
         }
 
         relay_status = None
-        for _attempt in range(5):
+        relay_rows: dict[str, Any] = {}
+        fresh_inventory_deadline = time.monotonic() + 120
+        while time.monotonic() < fresh_inventory_deadline:
             relay_status, _ = browser.run_cli([str(tools), "status", "--state-dir", str(STATE)])
             relay_rows = {row.get("name"): row for row in relay_status.get("clusters", [])}
             third_name = "quickstart-spoke-3"
-            if relay_rows.get(third_name, {}).get("connected") is True:
+            third_row = relay_rows.get(third_name, {})
+            observed_text = third_row.get("observedAt")
+            try:
+                inventory_observed_at = datetime.fromisoformat(str(observed_text).replace("Z", "+00:00"))
+                inventory_observed_at = inventory_observed_at.replace(tzinfo=timezone.utc) if inventory_observed_at.tzinfo is None else inventory_observed_at
+            except ValueError:
+                inventory_observed_at = None
+            if (third_row.get("connected") is True and inventory_observed_at is not None
+                    and inventory_observed_at > route_interruption_at):
                 break
-            time.sleep(3)
-        final_relay_rows = {row.get("name"): row for row in (relay_status or {}).get("clusters", [])}
-        if final_relay_rows.get("quickstart-spoke-3", {}).get("connected") is not True:
-            raise RuntimeError("The Dashboard inventory did not recover after isolated relay reconnection tests")
-        private_relay["freshInventoryAfterRecovery"] = True
+            time.sleep(2)
+        final_relay_row = relay_rows.get("quickstart-spoke-3", {})
+        final_observed_at = final_relay_row.get("observedAt")
+        try:
+            final_inventory_time = datetime.fromisoformat(str(final_observed_at).replace("Z", "+00:00"))
+            final_inventory_time = final_inventory_time.replace(tzinfo=timezone.utc) if final_inventory_time.tzinfo is None else final_inventory_time
+        except ValueError:
+            final_inventory_time = None
+        fresh_inventory_evidence = {
+            "clusterName": "quickstart-spoke-3",
+            "connected": final_relay_row.get("connected") is True,
+            "observedAt": final_observed_at,
+            "routeInterruptionAt": route_interruption_at.isoformat(),
+            "observationAdvancedAfterInterruption": final_inventory_time is not None
+            and final_inventory_time > route_interruption_at,
+        }
+        checkpoint_journey("fresh_inventory_recovery", "dashboard_inventory_observed", fresh_inventory_evidence)
+        if (not fresh_inventory_evidence["connected"]
+                or not fresh_inventory_evidence["observationAdvancedAfterInterruption"]):
+            raise RuntimeError("Dashboard inventory did not advance beyond the routed interruption")
+        private_relay["freshInventoryAfterRecovery"] = fresh_inventory_evidence
 
         recovery_stepup = browser.verify_real_recovery_stepup(
             install["dashboardUrl"], install["oidcIssuer"], spokes[0]["clusterId"],
@@ -2097,5 +2260,13 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except Exception as exc:
+        if OUT.is_dir():
+            try:
+                write_partial_journey_evidence(
+                    OUT, source_commit=SOURCE_SHA, stage=JOURNEY_STAGE,
+                    events=JOURNEY_EVENTS, error_type=type(exc).__name__,
+                )
+            except OSError:
+                print("Quickstart sanitized failure evidence could not be persisted", file=sys.stderr)
         print(f"Quickstart customer journey failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         raise SystemExit(1)

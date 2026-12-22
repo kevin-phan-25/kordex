@@ -13,7 +13,12 @@ from scripts.kordex_relay_profile import render_relay_manifests
 from tests.integration.quickstart_relay_fixture import (
     count_ready_relay_endpoints,
     find_helm_owned_relay_deployment,
+    ready_relay_endpoint_observations,
     validate_relay_nodeport_service,
+)
+from tests.integration.quickstart_journey_evidence import (
+    sanitize_connectivity_evidence,
+    write_partial_journey_evidence,
 )
 
 
@@ -129,6 +134,60 @@ class RenderedRelayFixtureTests(unittest.TestCase):
                 "ports": [{"name": "https", "port": 8443}],
                 "endpoints": [{"addresses": ["10.233.64.12"], "conditions": {"ready": False}}],
             }]}, RELEASE)
+
+    def test_restart_endpoint_evidence_names_ready_replacement_pod(self) -> None:
+        observations = ready_relay_endpoint_observations({"items": [{
+            "metadata": {"labels": {"kubernetes.io/service-name": RELEASE}},
+            "ports": [{"name": "https", "port": 8443}],
+            "endpoints": [
+                {"addresses": ["10.233.64.18"], "conditions": {"ready": True},
+                 "targetRef": {"kind": "Pod", "name": "relay-new"}},
+                {"addresses": ["10.233.64.17"], "conditions": {"ready": False},
+                 "targetRef": {"kind": "Pod", "name": "relay-old"}},
+                {"addresses": ["10.233.64.16"],
+                 "conditions": {"ready": True, "terminating": True},
+                 "targetRef": {"kind": "Pod", "name": "relay-terminating"}},
+            ],
+        }]}, RELEASE)
+        self.assertEqual(len(observations), 1)
+        self.assertEqual(observations[0]["targetName"], "relay-new")
+        self.assertTrue(observations[0]["ready"])
+
+
+class JourneyFailureEvidenceTests(unittest.TestCase):
+    def test_connectivity_evidence_is_allowlisted_and_identifies_boundary(self) -> None:
+        sanitized = sanitize_connectivity_evidence({
+            "status": "relay_authorization_rejected",
+            "processExitCode": 1,
+            "clientCertificateAccepted": True,
+            "privateKey": "must-not-be-written",
+            "bearerToken": "must-not-be-written",
+        }, elapsed_seconds=0.125)
+        self.assertEqual(sanitized["failedBoundary"], "relay_authorization_rejected")
+        self.assertEqual(sanitized["processExitCode"], 1)
+        self.assertNotIn("privateKey", sanitized)
+        self.assertNotIn("bearerToken", sanitized)
+
+    def test_failure_report_is_persisted_with_only_error_type_and_sanitized_events(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            event = {"stage": "relay_restart", "details": sanitize_connectivity_evidence({
+                "status": "tls_identity_rejected", "processExitCode": 1,
+                "clientKey": "must-not-be-written",
+            }, elapsed_seconds=0.2)}
+            write_partial_journey_evidence(
+                output, source_commit="abc123", stage="relay_restart", events=[event],
+                error_type="RuntimeError",
+            )
+            report = json.loads((output / "customer-journey.json").read_text())
+            failure = (output / "journey-failure.json").read_text()
+            self.assertEqual(report["result"], "FAIL")
+            self.assertEqual(report["errorType"], "RuntimeError")
+            self.assertEqual(report["events"][0]["details"]["failedBoundary"], "tls_identity_rejected")
+            self.assertNotIn("must-not-be-written", failure)
+            self.assertEqual((output / "customer-journey.json").stat().st_mode & 0o777, 0o600)
 
 
 if __name__ == "__main__":
