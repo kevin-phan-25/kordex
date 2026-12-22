@@ -1,9 +1,8 @@
 # Air-gapped and private-network deployment
 
-For an optional disposable Ubuntu/K3s VM lab on GCP, see the
-[self-managed qualification lab guide](../infrastructure/terraform/gcp/self-managed-lab/README.md).
-That lab uses public internet for first-boot downloads and does not represent
-an air-gapped installation.
+The repository's optional disposable Ubuntu/K3s qualification lab uses public
+internet for first-boot downloads. It is not part of the customer bundle and
+does not represent an air-gapped installation.
 
 Kordex's central API, scheduler, agent, operator, database integration, audit,
 campaign engine, and fixed-catalog Ansible executor do not require Google,

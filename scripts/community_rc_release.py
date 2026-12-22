@@ -590,12 +590,15 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
     _build_kustomize(source_root, output_dir, evidence, tag)
     docs_dir = output_dir / "docs"
     docs_dir.mkdir()
-    for name in ("community-quickstart.md",
-                 "community-private-registry.md", "community-release-supply-chain.md",
-                 "community-uninstall.md", "air-gapped-deployment.md",
-                 "secure-diagnostics.md", "installer-preflight.md",
-                 "remote-multisite-onboarding.md", "portable-private-relay.md",
-                 "kordex-doctor.md"):
+    for name in ("community-quickstart.md", "community-preview-readiness.md",
+                 "community-troubleshooting.md", "community-upgrades.md",
+                 "community-backup-restore.md", "community-known-limitations.md",
+                 "community-capability-matrix.md", "community-private-registry.md",
+                 "community-release-supply-chain.md", "community-uninstall.md",
+                 "air-gapped-deployment.md", "secure-diagnostics.md",
+                 "installer-preflight.md", "remote-multisite-onboarding.md",
+                 "portable-private-relay.md", "kordex-doctor.md",
+                 "agent-registration-recovery.md"):
         source_doc = docs_root / "docs" / name
         if source_doc.is_symlink() or not source_doc.is_file():
             raise ReleaseError(f"customer-facing Community document is missing: {name}")
@@ -606,17 +609,32 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
     start_here_text = start_here_source.read_text(encoding="utf-8")
     if not start_here_text.startswith("# Start Here"):
         raise ReleaseError("customer-facing START-HERE quickstart has an unexpected title")
+    # The source document lives under docs/, but the packaged entrypoint lives
+    # at the bundle root. Rewrite only known sibling-guide links for that copy.
+    start_here_links = (
+        "community-release-supply-chain.md", "community-uninstall.md",
+        "community-troubleshooting.md", "kordex-doctor.md", "community-upgrades.md",
+        "community-backup-restore.md", "community-known-limitations.md",
+        "community-capability-matrix.md", "community-preview-readiness.md",
+        "community-private-registry.md",
+        "air-gapped-deployment.md", "agent-registration-recovery.md",
+        "installer-preflight.md",
+    )
+    packaged_start_here_text = start_here_text
+    for name in start_here_links:
+        packaged_start_here_text = packaged_start_here_text.replace(f"]({name})", f"](docs/{name})")
     start_here_target = output_dir / "START-HERE.md"
-    start_here_target.write_text(start_here_text, encoding="utf-8")
+    start_here_target.write_text(packaged_start_here_text, encoding="utf-8")
+    shutil.copyfile(start_here_source, docs_dir / "START-HERE.md")
     capability_source = docs_root / "docs" / "community-capability-matrix.md"
     if capability_source.is_symlink() or not capability_source.is_file():
         raise ReleaseError("customer-facing Community capability matrix is missing")
     capability_text = capability_source.read_text(encoding="utf-8")
-    if not capability_text.startswith("# Community capability status\n"):
+    if not capability_text.startswith("# Community Preview capability matrix\n"):
         raise ReleaseError("Community capability matrix has an unexpected title")
     capability_text = capability_text.replace(
-        "# Community capability status\n",
-        f"# Community capability status\n\nCandidate: `{tag}`\n\n"
+        "# Community Preview capability matrix\n",
+        f"# Community Preview capability matrix\n\nCandidate: `{tag}`\n\n"
         f"Source revision: `{source_commit}`\n\n",
         1,
     )
@@ -630,6 +648,26 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
         raise ReleaseError("verified PostgreSQL runtime grant script is missing")
     tools_dir = output_dir / "tools"
     tools_dir.mkdir(exist_ok=True)
+    for source_name, package_name in (("backup-postgres.sh", "backup-postgres.sh"),
+                                      ("restore-drill.sh", "restore-drill.sh")):
+        source_script = source_root / "scripts" / source_name
+        if source_script.is_symlink() or not source_script.is_file():
+            raise ReleaseError(f"Community database recovery tool is missing or unsafe: {source_name}")
+        target_script = tools_dir / package_name
+        shutil.copyfile(source_script, target_script)
+        target_script.chmod(0o755)
+    migrations_source = source_root / "control-plane" / "migrations"
+    if migrations_source.is_symlink() or not migrations_source.is_dir():
+        raise ReleaseError("Community database migration source is missing or unsafe")
+    migrations_target = output_dir / "control-plane" / "migrations"
+    migrations_target.mkdir(parents=True)
+    migration_files = sorted(migrations_source.glob("*.sql"))
+    if not migration_files:
+        raise ReleaseError("Community database migration source is empty")
+    for migration in migration_files:
+        if migration.is_symlink() or not migration.is_file():
+            raise ReleaseError(f"Community database migration is missing or unsafe: {migration.name}")
+        shutil.copyfile(migration, migrations_target / migration.name)
     shutil.copyfile(grants_source, tools_dir / "postgres-runtime-grants.sql")
     release_notes = docs_root / "docs" / "releases" / f"{tag}.md"
     _validate_release_notes(release_notes, tag)
@@ -713,6 +751,11 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
             "quickstart": "docs/community-quickstart.md",
             "uninstall": "docs/community-uninstall.md",
             "capabilityMatrix": "docs/community-capability-matrix.md",
+            "previewReadiness": "docs/community-preview-readiness.md",
+            "troubleshooting": "docs/community-troubleshooting.md",
+            "upgradeStatus": "docs/community-upgrades.md",
+            "backupRestore": "docs/community-backup-restore.md",
+            "knownLimitations": "docs/community-known-limitations.md",
             "privateRegistryGuide": "docs/community-private-registry.md",
             "supplyChainGuide": "docs/community-release-supply-chain.md",
             "airGappedGuide": "docs/air-gapped-deployment.md",
@@ -723,6 +766,18 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
             "doctorGuide": "docs/kordex-doctor.md",
         },
         "tools": {
+            "backupPostgres": {
+                "path": "tools/backup-postgres.sh",
+                "sourceRevision": source_commit,
+                "sha256": files["tools/backup-postgres.sh"],
+            },
+            "restoreDrill": {
+                "path": "tools/restore-drill.sh",
+                "sourceRevision": source_commit,
+                "sha256": files["tools/restore-drill.sh"],
+                "migrationDirectory": "control-plane/migrations",
+                "migrationCount": len(migration_files),
+            },
             "quickstart": {
                 "path": "tools/kordex",
                 "support": ["tools/kordex-quickstart", "tools/kordex_quickstart.py"],
