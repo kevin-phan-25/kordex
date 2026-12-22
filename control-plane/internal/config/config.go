@@ -7,7 +7,10 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
+
+	"kordex.local/api/protocol"
 )
 
 type Config struct {
@@ -19,11 +22,19 @@ type Config struct {
 	OIDCAccessRequiredScopes                                      []string
 	RecoveryRequiredACR                                           string
 	RequireTwoPersonRecovery                                      bool
+	AgentRenewalTrustLifetime                                     time.Duration
 	AllowBootstrap                                                bool
 }
 
 func Load() (Config, error) {
-	c := Config{Address: os.Getenv("KORDEX_LISTEN_ADDRESS"), MetricsAddress: os.Getenv("KORDEX_METRICS_LISTEN_ADDRESS"), DatabaseURL: os.Getenv("DATABASE_URL"), AdminToken: os.Getenv("KORDEX_ADMIN_TOKEN"), ProductName: os.Getenv("KORDEX_PRODUCT_NAME"), LocalDevelopment: os.Getenv("KORDEX_LOCAL_DEVELOPMENT") == "true", RequireTwoPersonRecovery: true}
+	c := Config{Address: os.Getenv("KORDEX_LISTEN_ADDRESS"), MetricsAddress: os.Getenv("KORDEX_METRICS_LISTEN_ADDRESS"), DatabaseURL: os.Getenv("DATABASE_URL"), AdminToken: os.Getenv("KORDEX_ADMIN_TOKEN"), ProductName: os.Getenv("KORDEX_PRODUCT_NAME"), LocalDevelopment: os.Getenv("KORDEX_LOCAL_DEVELOPMENT") == "true", RequireTwoPersonRecovery: true, AgentRenewalTrustLifetime: protocol.RenewalTrustLifetime}
+	if value := os.Getenv("KORDEX_AGENT_RENEWAL_TRUST_LIFETIME"); value != "" {
+		parsed, err := time.ParseDuration(value)
+		if err != nil || parsed < protocol.MinRenewalTrustLifetime || parsed > protocol.MaxRenewalTrustLifetime {
+			return c, fmt.Errorf("KORDEX_AGENT_RENEWAL_TRUST_LIFETIME must be between 8 days and 90 days")
+		}
+		c.AgentRenewalTrustLifetime = parsed
+	}
 	c.APIRateLimitRPS, c.APIRateLimitBurst = 20, 600
 	if value := os.Getenv("KORDEX_API_RATE_LIMIT_RPS"); value != "" {
 		parsed, err := strconv.ParseFloat(value, 64)

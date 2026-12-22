@@ -73,6 +73,37 @@ func TestIdentityLifecycleMetadataPersistsWithoutExposingKeyFields(t *testing.T)
 	}
 }
 
+func TestRenewalTrustIsDurableAndDistinctFromCommunicationIdentity(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "identity.json")
+	store := FileStore{Path: path}
+	_, communication, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, renewal, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	saved := State{
+		ClusterID: "11111111-1111-4111-8111-111111111111", ManagedClusterID: "22222222-2222-4222-8222-222222222222",
+		ClusterUID: "33333333-3333-4333-8333-333333333333", PrivateKey: communication,
+		RenewalPrivateKey: renewal, RenewalTrustExpiresAt: &[]time.Time{now.Add(30 * 24 * time.Hour)}[0],
+	}
+	if err = store.Save(ctx, &saved); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := store.Load(ctx)
+	if err != nil || string(loaded.RenewalPrivateKey) != string(renewal) || loaded.RenewalTrustExpiresAt == nil || !loaded.RenewalTrustExpiresAt.Equal(now.Add(30*24*time.Hour)) {
+		t.Fatalf("renewal trust did not survive a protected-state restart: %+v err=%v", loaded, err)
+	}
+	loaded.RenewalPrivateKey = append([]byte(nil), loaded.PrivateKey...)
+	if err = loaded.Validate(); err == nil {
+		t.Fatal("accepted the communication key as renewal trust")
+	}
+}
+
 func TestFileStoreRejectsInsecureStateFilesAndDirectories(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()

@@ -19,15 +19,34 @@ not extend the server-issued expiry.
 When the Hub or relay is unavailable, the Agent continues bounded retries with
 exponential backoff capped at five minutes and jitter. Kubernetes workloads
 continue independently. The Agent reports failed management synchronization
-and does not start new Hub-authorized maintenance. If connectivity returns
-while the identity is valid, ordinary identity rotation and synchronization
-resume automatically without new enrollment or manual identity action. A lost
-rotation response is resolved by probing the persisted pending identity after
-restart; if the rotation did not commit, the Agent retries that same key with
-the still-valid identity. If the identity has expired, routine rotation is
-rejected. The Agent must remain fail-closed until the supported, separately
-authorized registration recovery process issues a replacement identity and
-advances fencing. This is not offline maintenance authorization.
+and does not start new Hub-authorized maintenance. The communication key has a
+24-hour lifetime and is proactively rotated in the configured window. A
+separate Ed25519 renewal key is provisioned only after the Hub advertises the
+renewal contract. It is bound to the permanent managed-cluster ID, active
+registration ID, and immutable Kubernetes UID; its signature is accepted only
+by the renewal endpoints and it cannot authenticate ordinary Agent APIs or
+authorize maintenance. The default renewal-key lifetime is 30 days, configurable
+on the Hub from 8 to 90 days, and it is rotated with overlapping old/new proof
+within the configured bounded rotation window (default 7 days).
+
+If connectivity returns after the communication key expires but before the
+renewal key expires, the Agent automatically obtains a fresh communication key
+and resumes synchronization. The renewal request binds a new Ed25519 key,
+cluster UID, registration, active renewal-key ID, and idempotency request ID;
+the Hub checks current registration, revocation, trust expiry, replay state,
+and key proof in one database transaction. Idempotency records remain retained
+for the validity of the key that authorized them, even when the shorter retry
+window has elapsed, so a late exact retry cannot become a new renewal. The
+Agent persists its pending key and request before
+network activity, so interruption retries the same request. After successful
+renewal, the old communication key is rejected. Renewal keys are stored in the
+same protected Agent state file (mode 0600), are never emitted in diagnostics,
+and are revoked when the Agent registration is revoked, retired, abandoned, or
+changed during recovery/transfer. If renewal authority expires or is rejected,
+the Agent remains fail-closed and requires the existing audited registration
+recovery process; it never accepts an expired or revoked key. This mechanism is
+not offline maintenance authorization, does not bypass a local Operator veto,
+and does not transfer Hub authority.
 
 The protected Agent state stores the observed identity expiry, configured
 renewal window, last successful rotation, and a bounded failure timestamp/code.
@@ -50,11 +69,14 @@ when retained workload history contains no active issue record.
 `kordex-doctor --agent-identity-state PATH --output json` reads only selected
 non-secret lifecycle fields from a protected Agent state file. It refuses
 symlinks and files accessible to group or other users, never prints the file,
-and reports expiry, remaining validity, renewal window, last rotation, and
-bounded renewal failure code. An expired identity is an error and recommends
-the configured registration recovery workflow. The state file alone cannot
-prove recovery eligibility, protected Lease ownership, Hub/relay reachability,
-or trust-chain validity; those require separate live checks. Use
+and reports communication-key expiry, bounded renewal-authority expiry,
+remaining validity, renewal window, last rotation, and bounded renewal failure
+code. An expired communication key with still-valid renewal authority is
+reported as renewal pending and recommends restoring outbound Hub connectivity;
+an expired/rejected renewal authority is an error and recommends the configured
+registration recovery workflow. The state file alone cannot prove recovery
+eligibility, protected Lease ownership, Hub/relay reachability, or trust-chain
+validity; those require separate live checks. Use
 `--security --cert PATH` for the configured X.509 certificate checks.
 
 ## Recovery and qualification limits
@@ -76,7 +98,10 @@ An unavailable Hub does not stop workloads, but a disconnection longer than
 the remaining identity lifetime will require authorized recovery before
 management synchronization resumes.
 
-The implementation and tests in the identity-lifecycle candidate are source
-level only. The persistent local Hub and managed clusters have not been
-upgraded with this candidate; no live renewal, outage, or recovery acceptance
-is claimed here.
+The renewal implementation has focused Agent runtime tests and a disposable
+PostgreSQL-backed HTTP API test covering trust registration/rotation, expired
+communication-key renewal, idempotent retry, obsolete-key rejection, wrong-UID
+rejection, and registration revocation. This is runtime evidence for those
+paths, not deployment qualification: the persistent local Hub and managed
+clusters have not been upgraded with this candidate. Multi-hour/day outage,
+full backup restoration, and live cluster reconnection acceptance remain open.

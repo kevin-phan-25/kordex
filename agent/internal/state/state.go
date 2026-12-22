@@ -39,7 +39,13 @@ type State struct {
 	ClusterUID           string `json:"clusterUid"`
 	PrivateKey           []byte `json:"privateKey"`
 	PendingKey           []byte `json:"pendingKey,omitempty"`
-	EnrollmentPending    bool   `json:"enrollmentPending,omitempty"`
+	// RenewalPrivateKey is protected durable cluster trust used only by the
+	// Hub's bounded identity-renewal endpoint.
+	RenewalPrivateKey        []byte     `json:"renewalPrivateKey,omitempty"`
+	PendingRenewalPrivateKey []byte     `json:"pendingRenewalPrivateKey,omitempty"`
+	RenewalTrustExpiresAt    *time.Time `json:"renewalTrustExpiresAt,omitempty"`
+	RenewalRequestID         string     `json:"renewalRequestId,omitempty"`
+	EnrollmentPending        bool       `json:"enrollmentPending,omitempty"`
 	// RecoveryPending means the expired registration was replaced locally by
 	// a fresh candidate key. The old registration remains recorded here only as
 	// a public identifier so the Operator can compare the protected Lease. The
@@ -63,11 +69,17 @@ func (s State) Validate() error {
 	if len(s.PendingKey) != 0 && !validPrivateKey(s.PendingKey) {
 		return fmt.Errorf("invalid pending private key")
 	}
+	if len(s.RenewalPrivateKey) != 0 && !validPrivateKey(s.RenewalPrivateKey) {
+		return fmt.Errorf("invalid stored renewal trust key")
+	}
+	if len(s.PendingRenewalPrivateKey) != 0 && !validPrivateKey(s.PendingRenewalPrivateKey) {
+		return fmt.Errorf("invalid pending renewal trust key")
+	}
 	if s.Version < 0 {
 		return fmt.Errorf("invalid inventory version")
 	}
 	if len(s.PrivateKey) == 0 {
-		if s.ClusterID != "" || s.ConfiguredRegistrationID != "" || s.ManagedClusterID != "" || s.HubTransferTransport || s.ClusterUID != "" || len(s.PendingKey) != 0 || s.EnrollmentPending || s.RecoveryPending || s.RecoveryOldRegistrationID != "" || s.RecoveryStartedAt != nil || s.Version != 0 || s.IdentityExpiresAt != nil || s.IdentityRenewalWindowSeconds != 0 || s.IdentityLastRotatedAt != nil || s.IdentityLastRenewalFailureAt != nil || s.IdentityLastRenewalFailureCode != "" {
+		if s.ClusterID != "" || s.ConfiguredRegistrationID != "" || s.ManagedClusterID != "" || s.HubTransferTransport || s.ClusterUID != "" || len(s.PendingKey) != 0 || len(s.RenewalPrivateKey) != 0 || len(s.PendingRenewalPrivateKey) != 0 || s.RenewalTrustExpiresAt != nil || s.RenewalRequestID != "" || s.EnrollmentPending || s.RecoveryPending || s.RecoveryOldRegistrationID != "" || s.RecoveryStartedAt != nil || s.Version != 0 || s.IdentityExpiresAt != nil || s.IdentityRenewalWindowSeconds != 0 || s.IdentityLastRotatedAt != nil || s.IdentityLastRenewalFailureAt != nil || s.IdentityLastRenewalFailureCode != "" {
 			return fmt.Errorf("incomplete stored agent identity")
 		}
 		return nil
@@ -84,6 +96,15 @@ func (s State) Validate() error {
 	if len(s.PendingKey) != 0 && bytes.Equal(s.PrivateKey, s.PendingKey) {
 		return fmt.Errorf("pending rotation key must differ from current identity key")
 	}
+	if len(s.RenewalPrivateKey) > 0 && bytes.Equal(s.PrivateKey, s.RenewalPrivateKey) || len(s.PendingRenewalPrivateKey) > 0 && (bytes.Equal(s.PrivateKey, s.PendingRenewalPrivateKey) || bytes.Equal(s.RenewalPrivateKey, s.PendingRenewalPrivateKey)) {
+		return fmt.Errorf("renewal trust key must be distinct from communication and pending keys")
+	}
+	if (s.RenewalTrustExpiresAt == nil) != (len(s.RenewalPrivateKey) == 0) {
+		return fmt.Errorf("renewal trust key and expiry must be persisted together")
+	}
+	if s.RenewalRequestID != "" && (len(s.PendingKey) == 0 || !protocol.ValidUUID(s.RenewalRequestID)) {
+		return fmt.Errorf("identity renewal request requires a pending communication key")
+	}
 	if s.EnrollmentPending && (len(s.PrivateKey) == 0 || s.ClusterID == "" || s.ClusterUID == "") {
 		return fmt.Errorf("pending enrollment requires a persisted agent identity key and cluster identity")
 	}
@@ -94,13 +115,13 @@ func (s State) Validate() error {
 	} else if s.RecoveryOldRegistrationID != "" || s.RecoveryStartedAt != nil {
 		return fmt.Errorf("registration recovery metadata requires a pending candidate")
 	}
-	for _, timestamp := range []*time.Time{s.IdentityExpiresAt, s.IdentityLastRotatedAt, s.IdentityLastRenewalFailureAt, s.RecoveryStartedAt} {
+	for _, timestamp := range []*time.Time{s.IdentityExpiresAt, s.IdentityLastRotatedAt, s.IdentityLastRenewalFailureAt, s.RenewalTrustExpiresAt, s.RecoveryStartedAt} {
 		if timestamp != nil && (timestamp.IsZero() || timestamp.Location() == nil) {
 			return fmt.Errorf("invalid agent identity lifecycle timestamp")
 		}
 	}
 	switch s.IdentityLastRenewalFailureCode {
-	case "", "hub_unavailable", "identity_expired", "identity_rejected", "rotation_rejected", "rotation_unavailable":
+	case "", "hub_unavailable", "identity_expired", "identity_rejected", "rotation_rejected", "rotation_unavailable", "renewal_rejected":
 	default:
 		return fmt.Errorf("invalid agent identity renewal failure code")
 	}

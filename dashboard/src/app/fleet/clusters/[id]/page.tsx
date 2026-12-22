@@ -189,12 +189,49 @@ export default async function ClusterDetailPage({params}: {params: Promise<{id: 
 
       {cluster && (
         <>
-          {cluster.agentIdentityStatus === 'Expired' && (
+          {cluster.agentIdentityStatus === 'Expired' && cluster.agentRenewalStatus === 'RenewalPending' && (
+            <BlockedNotice
+              what="Communication key expired; renewal is available"
+              why="The short-lived Agent communication key has expired, but its separate, bounded renewal authority is still valid."
+              evidence="The Hub reports that bounded renewal authority is still valid. Its secret material is never displayed."
+              kind="temporary"
+              nextStep="Restore the Agent's outbound connection to the Hub. It can renew its communication key automatically. Do not start emergency registration recovery unless the Hub rejects renewal authority."
+            />
+          )}
+
+          {cluster.agentIdentityStatus === 'Expired' && cluster.agentRenewalStatus !== 'RenewalPending' && (
             <BlockedNotice
               what="Agent management identity expired"
               why={`Identity expired ${date(cluster.agentIdentityExpiresAt)}. This is distinct from network disconnection or Kubernetes node health.`}
               kind="hard"
-              nextStep="Use guided registration recovery. Do not issue a new enrollment token or recreate the cluster registration."
+              nextStep={cluster.agentRenewalStatus === 'Expired' || cluster.agentRenewalStatus === 'RenewalRejected' || cluster.agentRenewalStatus === 'Rejected' || cluster.agentRenewalStatus === 'RecoveryRequired'
+                ? "Renewal authorization is no longer valid. Use the audited registration-recovery workflow; do not issue a new enrollment token or recreate the cluster registration."
+                : "Check the renewal authorization status, then use the audited registration-recovery workflow only when required. Do not issue a new enrollment token or recreate the cluster registration."}
+              action={
+                <Link className="button small primary" href={`/recovery/identity?clusterId=${encodeURIComponent(id)}`}>
+                  Start identity recovery
+                </Link>
+              }
+            />
+          )}
+
+          {cluster.agentRenewalStatus === 'Expired' && cluster.agentIdentityStatus !== 'Expired' && (
+            <BlockedNotice
+              what="Agent renewal authority expired"
+              why="The current communication key is still distinct from the bounded credential that renews it. The Hub will reject the expired renewal authority."
+              evidence="Renewal authority status is expired; credential material is not exposed."
+              kind="temporary"
+              nextStep="Use the audited identity-recovery workflow before the communication key expires. Do not extend, copy, or reuse the expired renewal credential."
+            />
+          )}
+
+          {cluster.agentRenewalStatus === 'RenewalRejected' && (
+            <BlockedNotice
+              what="Agent renewal authority rejected"
+              why="The Hub has retired this renewal credential. It cannot be reused to restore management connectivity."
+              evidence="Renewal rejection or revocation is recorded by the Hub; credential material is not exposed."
+              kind="hard"
+              nextStep="Use the audited identity-recovery workflow after confirming the protected Lease and current management authority."
               action={
                 <Link className="button small primary" href={`/recovery/identity?clusterId=${encodeURIComponent(id)}`}>
                   Start identity recovery
@@ -210,6 +247,15 @@ export default async function ClusterDetailPage({params}: {params: Promise<{id: 
               evidence={`Last heartbeat ${date(cluster.lastHeartbeatAt)} · Last inventory ${date(cluster.observedAt)}`}
               kind="temporary"
               nextStep="Check the outbound agent pod, relay path, and network connectivity. Health remains unknown until a fresh report arrives."
+            />
+          )}
+
+          {cluster.registrationLifecycleState === 'TransferPending' && (
+            <BlockedNotice
+              what="Hub transfer is in progress"
+              why="The existing Hub authority has a pending transfer record. A second Hub cannot take maintenance authority while this transfer is unresolved."
+              kind="temporary"
+              nextStep="Continue or safely cancel the guided Hub transfer. Keep maintenance disabled until the destination confirms the local Operator receipt."
             />
           )}
 
@@ -266,18 +312,22 @@ export default async function ClusterDetailPage({params}: {params: Promise<{id: 
             />
             <StatTile
               label="Agent identity"
-              value={cluster.agentIdentityStatus ?? 'Unknown'}
+              value={cluster.agentRenewalStatus === 'RenewalPending' ? 'RenewalPending' : cluster.agentIdentityStatus ?? 'Unknown'}
               detail={
-                cluster.agentIdentityExpiresAt
-                  ? `Expires ${date(cluster.agentIdentityExpiresAt)}`
-                  : `Last heartbeat ${relative(cluster.lastHeartbeatAt)}`
+                `${cluster.agentRenewalStatus ? `Renewal authority ${cluster.agentRenewalStatus.toLowerCase()} · ` : ''}${cluster.agentIdentityExpiresAt
+                  ? `Communication key expires ${date(cluster.agentIdentityExpiresAt)}`
+                  : `Last heartbeat ${relative(cluster.lastHeartbeatAt)}`}`
               }
               icon={<Shield size={14} />}
               tone={
-                cluster.agentIdentityStatus === 'Valid'
+                cluster.agentRenewalStatus === 'RenewalRejected' || cluster.agentRenewalStatus === 'Rejected' || cluster.agentRenewalStatus === 'RecoveryRequired' || cluster.agentRenewalStatus === 'Expired'
+                  ? 'critical'
+                  : cluster.agentIdentityStatus === 'Valid' && cluster.agentRenewalStatus === 'Valid'
                   ? 'healthy'
-                  : cluster.agentIdentityStatus === 'Expired' || cluster.agentIdentityStatus === 'Revoked'
+                  : cluster.agentIdentityStatus === 'Revoked'
                     ? 'critical'
+                    : cluster.agentIdentityStatus === 'Expired' || cluster.agentRenewalStatus === 'RenewalPending'
+                      ? 'warning'
                     : 'warning'
               }
             />

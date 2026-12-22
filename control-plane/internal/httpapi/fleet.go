@@ -38,6 +38,12 @@ type FleetRepository interface {
 	OrganizationsForSubject(context.Context, string, int, int) ([]store.Organization, error)
 }
 
+type AgentRenewalRepository interface {
+	AgentRenewalTrust(context.Context, string) (store.RenewalTrustKey, error)
+	RegisterAgentRenewalTrust(context.Context, string, string, string, string, protocol.RenewalTrustRegistration, string) (time.Time, error)
+	RenewAgentIdentity(context.Context, string, string, string, string, protocol.IdentityRenewalRequest, string) (protocol.Identity, error)
+}
+
 type WorkloadInventoryRepository interface {
 	ClusterWorkloadInventory(context.Context, string, string) (store.WorkloadInventorySnapshot, error)
 }
@@ -161,6 +167,8 @@ func (s *Server) registerFleetRoutes(mux *http.ServeMux) {
 	for _, route := range []string{"GET /v1/agent/identity", "GET /v1/agent/registration-recovery/authorization", "POST /v1/agent/registration-recovery/evidence", "POST /v1/agent/registration-recovery/complete", "POST /v1/agent/report", "POST /v1/agent/rotate"} {
 		mux.HandleFunc(route, s.agent)
 	}
+	mux.HandleFunc("POST /v1/agent/renewal-trust", s.agent)
+	mux.HandleFunc("POST /v1/agent/renew", s.agent)
 }
 func requestID(r *http.Request) string { v, _ := r.Context().Value(requestKey{}).(string); return v }
 func (s *Server) fleetRepo(w http.ResponseWriter) (FleetRepository, bool) {
@@ -1074,6 +1082,33 @@ func (s *Server) agent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	registrationID := cluster
+	if r.Pattern == "POST /v1/agent/renew" {
+		renewal, supported := repo.(AgentRenewalRepository)
+		if !supported {
+			problem(w, http.StatusServiceUnavailable, "agent_renewal_unavailable")
+			return
+		}
+		trust, trustErr := renewal.AgentRenewalTrust(r.Context(), registrationID)
+		public, decodeErr := protocol.DecodeKey(r.Header.Get(protocol.AgentPublicKeyHeader))
+		if trustErr != nil || decodeErr != nil || trust.KeyID != r.Header.Get("X-Kordex-Key") || trust.KeyID != protocol.KeyID(public) || !protocol.Verify(r, trust.PublicKey, body, time.Now()) {
+			problem(w, http.StatusUnauthorized, "renewal_authorization_rejected")
+			return
+		}
+		var input protocol.IdentityRenewalRequest
+		decoder := json.NewDecoder(bytes.NewReader(body))
+		decoder.DisallowUnknownFields()
+		if r.Header.Get("Content-Type") != "application/json" || decoder.Decode(&input) != nil || decoder.Decode(new(any)) != io.EOF {
+			problem(w, http.StatusBadRequest, "invalid_identity_renewal")
+			return
+		}
+		result, renewErr := renewal.RenewAgentIdentity(r.Context(), trust.ClusterID, registrationID, trust.KeyID, r.Header.Get("X-Kordex-Nonce"), input, requestID(r))
+		if renewErr != nil {
+			s.failure(w, r, renewErr)
+			return
+		}
+		write(w, http.StatusOK, result)
+		return
+	}
 	if r.Pattern == "GET /v1/agent/registration-recovery/authorization" || r.Pattern == "POST /v1/agent/registration-recovery/evidence" || r.Pattern == "POST /v1/agent/registration-recovery/complete" ||
 		r.Pattern == "GET /v1/agent/hub-registration-transfer/release" || r.Pattern == "POST /v1/agent/hub-registration-transfer/consent" ||
 		r.Pattern == "GET /v1/agent/hub-registration-transfer/authorization" || r.Pattern == "POST /v1/agent/hub-registration-transfer/complete" {
@@ -1115,11 +1150,31 @@ func (s *Server) agent(w http.ResponseWriter, r *http.Request) {
 		v.ClusterID = registrationID
 		v.RegistrationID = registrationID
 		v.ManagedClusterID = key.ClusterID
+		v.RenewalTrustExpiresAt = key.RenewalTrustExpiresAt
+		_, v.RenewalTrustEnabled = repo.(AgentRenewalRepository)
 		write(w, 200, v)
 		return
 	}
 	// Verify the exact bytes before decoding. Unknown fields and trailing JSON are rejected.
 	r.Body = io.NopCloser(bytes.NewReader(body))
+	if r.Pattern == "POST /v1/agent/renewal-trust" {
+		renewal, supported := repo.(AgentRenewalRepository)
+		if !supported {
+			problem(w, http.StatusServiceUnavailable, "agent_renewal_unavailable")
+			return
+		}
+		var input protocol.RenewalTrustRegistration
+		if !decode(w, r, &input) {
+			return
+		}
+		expiresAt, registerErr := renewal.RegisterAgentRenewalTrust(r.Context(), key.ClusterID, registrationID, key.KeyID, r.Header.Get("X-Kordex-Nonce"), input, requestID(r))
+		if registerErr != nil {
+			s.failure(w, r, registerErr)
+			return
+		}
+		write(w, http.StatusOK, map[string]time.Time{"expiresAt": expiresAt})
+		return
+	}
 	if r.Pattern == "POST /v1/agent/rotate" {
 		var input protocol.Rotation
 		if !decode(w, r, &input) {

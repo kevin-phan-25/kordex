@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestSecureDefaults(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://db/kordex?sslmode=verify-full")
@@ -16,6 +19,18 @@ func TestSecureDefaults(t *testing.T) {
 	if err != nil || !defaults.RequireTwoPersonRecovery {
 		t.Fatalf("two-person recovery is not the secure default: enabled=%v err=%v", defaults.RequireTwoPersonRecovery, err)
 	}
+	if defaults.AgentRenewalTrustLifetime != 30*24*time.Hour {
+		t.Fatalf("unexpected secure renewal trust default: %s", defaults.AgentRenewalTrustLifetime)
+	}
+	t.Setenv("KORDEX_AGENT_RENEWAL_TRUST_LIFETIME", "6h")
+	if _, err = Load(); err == nil {
+		t.Fatal("accepted a renewal trust lifetime below the bounded minimum")
+	}
+	t.Setenv("KORDEX_AGENT_RENEWAL_TRUST_LIFETIME", "2161h")
+	if _, err = Load(); err == nil {
+		t.Fatal("accepted a renewal trust lifetime above the bounded maximum")
+	}
+	t.Setenv("KORDEX_AGENT_RENEWAL_TRUST_LIFETIME", "720h")
 	t.Setenv("KORDEX_LISTEN_ADDRESS", ":8080")
 	if _, err := Load(); err == nil {
 		t.Fatal("accepted exposed bootstrap API")

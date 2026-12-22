@@ -83,6 +83,8 @@ spec:
           env:
             - name: KORDEX_AGENT_IDENTITY_RENEWAL_WINDOW
               value: {{ .Values.identityRenewalWindow | quote }}
+            - name: KORDEX_AGENT_RENEWAL_TRUST_ROTATION_WINDOW
+              value: {{ .Values.renewalTrustRotationWindow | quote }}
             - name: KORDEX_MTLS_ENABLED
               value: {{ .Values.mtls.enabled | quote }}
             - name: KORDEX_TRANSFER_MTLS_ENABLED

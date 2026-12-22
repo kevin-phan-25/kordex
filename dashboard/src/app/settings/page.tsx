@@ -50,6 +50,16 @@ export default async function SettingsPage() {
   const validIdentities = clusters.filter(c => c.agentIdentityStatus === 'Valid').length
   const expiredIdentities = clusters.filter(c => c.agentIdentityStatus === 'Expired').length
   const revokedIdentities = clusters.filter(c => c.agentIdentityStatus === 'Revoked').length
+  const renewalPending = clusters.filter(c => c.agentRenewalStatus === 'RenewalPending').length
+  const renewalExpired = clusters.filter(c => c.agentRenewalStatus === 'Expired').length
+  const renewalRejected = clusters.filter(c => c.agentRenewalStatus === 'RenewalRejected').length
+  const recoveryRequired = clusters.filter(c =>
+    c.agentRenewalStatus === 'RecoveryRequired' ||
+    c.agentRenewalStatus === 'RenewalRejected' ||
+    c.agentIdentityStatus === 'Revoked' ||
+    c.agentIdentityStatus === 'NotEnrolled' ||
+    c.agentIdentityStatus === 'Expired' && c.agentRenewalStatus !== 'RenewalPending'
+  ).length
   const maintenanceCapableCount = [...catalogs.values()].filter(c => c.fresh && c.maintenanceDeliveryEnabled).length
   const hostUpgradeCapableCount = [...catalogs.values()].filter(c => c.fresh && c.operatorCapabilities?.hostUpgrades).length
   const gkeCapableCount = [...catalogs.values()].filter(c => c.fresh && c.operatorCapabilities?.gkeNodePoolUpgrade).length
@@ -150,6 +160,13 @@ export default async function SettingsPage() {
                 <dt>Revoked identities</dt>
                 <dd className="monospace">{revokedIdentities}</dd>
               </div>
+              <div className="kv-row">
+                <dt>Automatic renewals pending</dt>
+                <dd>{renewalPending > 0 ? <Status value="RenewalPending" label={`${renewalPending} pending`} /> : <Status value="Healthy" label="0 pending" />}</dd>
+              </div>
+              <div className="kv-row"><dt>Renewal credentials expired</dt><dd className="monospace">{renewalExpired}</dd></div>
+              <div className="kv-row"><dt>Renewal credentials rejected</dt><dd className="monospace">{renewalRejected}</dd></div>
+              <div className="kv-row"><dt>Registration recovery required</dt><dd className="monospace">{recoveryRequired}</dd></div>
               <div className="kv-row"><dt>Audit log export</dt><dd>Signed high-water snapshot (Ed25519)</dd></div>
               <div className="kv-row"><dt>Local safety authority</dt><dd>Cluster-local Operator &amp; MaintenancePolicy</dd></div>
             </dl>

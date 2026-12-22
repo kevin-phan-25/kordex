@@ -394,6 +394,10 @@ func boundedAgentRoute(method, path string) string {
 		return "/v1/agent/enroll"
 	case method == http.MethodPost && path == "/v1/agent/rotate":
 		return "/v1/agent/rotate"
+	case method == http.MethodPost && path == "/v1/agent/renewal-trust":
+		return "/v1/agent/renewal-trust"
+	case method == http.MethodPost && path == "/v1/agent/renew":
+		return "/v1/agent/renew"
 	case method == http.MethodPost && path == "/v1/agent/report":
 		return "/v1/agent/report"
 	case method == http.MethodPost && path == "/v1/agent/operations/sync":
@@ -434,4 +438,23 @@ func (c *Client) Enroll(ctx context.Context, uid, token string, key ed25519.Priv
 	var v protocol.Identity
 	err := c.Call(ctx, "POST", "/v1/agent/enroll", e, &v, nil)
 	return v, err
+}
+
+func (c *Client) RegisterRenewalTrust(ctx context.Context, input protocol.RenewalTrustRegistration, communicationKey ed25519.PrivateKey) (time.Time, error) {
+	var result struct {
+		ExpiresAt time.Time `json:"expiresAt"`
+	}
+	if err := c.Call(ctx, http.MethodPost, "/v1/agent/renewal-trust", input, &result, communicationKey); err != nil {
+		return time.Time{}, err
+	}
+	if result.ExpiresAt.IsZero() {
+		return time.Time{}, fmt.Errorf("management renewal trust response is incomplete")
+	}
+	return result.ExpiresAt, nil
+}
+
+func (c *Client) RenewIdentity(ctx context.Context, input protocol.IdentityRenewalRequest, renewalKey ed25519.PrivateKey) (protocol.Identity, error) {
+	var result protocol.Identity
+	err := c.Call(ctx, http.MethodPost, "/v1/agent/renew", input, &result, renewalKey)
+	return result, err
 }

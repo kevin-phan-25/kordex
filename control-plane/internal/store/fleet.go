@@ -46,6 +46,7 @@ type Cluster struct {
 	RegistrationLifecycleState string                          `json:"registrationLifecycleState,omitempty"`
 	AgentIdentityStatus        string                          `json:"agentIdentityStatus,omitempty"`
 	AgentIdentityExpiresAt     *time.Time                      `json:"agentIdentityExpiresAt,omitempty"`
+	AgentRenewalStatus         string                          `json:"agentRenewalStatus,omitempty"`
 	CreatedAt                  time.Time                       `json:"createdAt"`
 	Connected                  bool                            `json:"connected"`
 }
@@ -61,11 +62,12 @@ type EnrollmentToken struct {
 type AgentKey struct {
 	// ClusterID is the permanent KORDEX cluster identity. RegistrationID is
 	// the replaceable agent identity presented on authenticated agent requests.
-	ClusterID      string
-	RegistrationID string
-	PublicKey      ed25519.PublicKey
-	KeyID          string
-	ExpiresAt      time.Time
+	ClusterID             string
+	RegistrationID        string
+	PublicKey             ed25519.PublicKey
+	KeyID                 string
+	ExpiresAt             time.Time
+	RenewalTrustExpiresAt *time.Time
 }
 
 type PolicyCatalogSnapshot struct {
@@ -258,6 +260,7 @@ func (s *Store) ListClusters(ctx context.Context, org string, limit, offset int)
    WHEN c.registration_retired_at IS NOT NULL THEN 'Retired'
    WHEN c.registration_abandoned_at IS NOT NULL THEN 'Abandoned'
    WHEN EXISTS(SELECT 1 FROM registration_recoveries rr WHERE rr.cluster_id=c.id AND rr.state IN ('PendingApproval','Authorized')) THEN 'Recovering'
+   WHEN EXISTS(SELECT 1 FROM hub_registration_transfers ht WHERE ht.cluster_id=c.id AND ht.state IN ('PendingApproval','Relinquished','Imported')) THEN 'TransferPending'
    WHEN a.cluster_id IS NOT NULL AND a.revoked_at IS NULL THEN 'Active'
    WHEN a.cluster_id IS NOT NULL AND a.revoked_at IS NOT NULL THEN 'Revoked'
    ELSE 'NeverEnrolled'
@@ -271,9 +274,21 @@ func (s *Store) ListClusters(ctx context.Context, org string, limit, offset int)
    ELSE 'Valid'
  END,
  a.expires_at,
+ CASE
+   WHEN a.cluster_id IS NULL THEN 'Unknown'
+   WHEN t.cluster_id IS NOT NULL AND t.revoked_at IS NOT NULL THEN 'RenewalRejected'
+   WHEN EXISTS(SELECT 1 FROM agent_renewal_trust_key_history h WHERE h.cluster_id=c.id AND h.registration_id=a.registration_id AND h.state='Revoked') THEN 'RenewalRejected'
+   WHEN a.revoked_at IS NOT NULL THEN 'Rejected'
+   WHEN t.cluster_id IS NOT NULL AND t.expires_at<=now() THEN 'Expired'
+   WHEN t.cluster_id IS NOT NULL AND a.expires_at<=now() THEN 'RenewalPending'
+   WHEN t.cluster_id IS NOT NULL THEN 'Valid'
+   WHEN a.expires_at<=now() THEN 'RecoveryRequired'
+   ELSE 'NotConfigured'
+ END,
  coalesce(c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL AND c.last_heartbeat_at > now()-interval '90 seconds' AND a.revoked_at IS NULL AND a.expires_at > now(),false)
  ,inventory.node_count,inventory.distribution_hints,inventory.os_image_count,inventory.architecture_count
  FROM clusters c LEFT JOIN agent_identities a ON a.cluster_id=c.id
+ LEFT JOIN agent_renewal_trust t ON t.cluster_id=c.id AND t.registration_id=a.registration_id
  LEFT JOIN LATERAL (
    SELECT count(*)::bigint AS node_count,
      coalesce(jsonb_agg(DISTINCT coalesce(nullif(n.inventory #>> '{lifecycle,kubernetes,distribution}',''),'unknown')), '[]'::jsonb) AS distribution_hints,
@@ -295,7 +310,7 @@ func (s *Store) ListClusters(ctx context.Context, org string, limit, offset int)
 		var nodeCount, osImageCount, architectureCount int64
 		var distributionHintsJSON []byte
 		var agentIdentityExpiresAt sql.NullTime
-		if err = rows.Scan(&v.ID, &v.OrganizationID, &v.FleetID, &v.SiteID, &v.Name, &v.Provider, &providerMetadata, &v.ClusterUID, &v.KubernetesVersion, &capabilities, &v.SnapshotVersion, &v.ObservedAt, &v.LastHeartbeatAt, &v.RegistrationRetiredAt, &v.RegistrationAbandonedAt, &v.RegistrationLifecycleState, &v.CreatedAt, &v.AgentIdentityStatus, &agentIdentityExpiresAt, &v.Connected, &nodeCount, &distributionHintsJSON, &osImageCount, &architectureCount); err != nil {
+		if err = rows.Scan(&v.ID, &v.OrganizationID, &v.FleetID, &v.SiteID, &v.Name, &v.Provider, &providerMetadata, &v.ClusterUID, &v.KubernetesVersion, &capabilities, &v.SnapshotVersion, &v.ObservedAt, &v.LastHeartbeatAt, &v.RegistrationRetiredAt, &v.RegistrationAbandonedAt, &v.RegistrationLifecycleState, &v.CreatedAt, &v.AgentIdentityStatus, &agentIdentityExpiresAt, &v.AgentRenewalStatus, &v.Connected, &nodeCount, &distributionHintsJSON, &osImageCount, &architectureCount); err != nil {
 			return nil, err
 		}
 		if agentIdentityExpiresAt.Valid {
@@ -470,13 +485,19 @@ func (s *Store) EnrollAgent(ctx context.Context, e protocol.Enrollment, request 
 func (s *Store) AgentIdentity(ctx context.Context, cluster string) (AgentKey, error) {
 	var v AgentKey
 	var public []byte
-	err := s.Pool.QueryRow(ctx, `SELECT a.cluster_id,a.registration_id,a.public_key,a.key_id,a.expires_at
+	var renewalExpires sql.NullTime
+	err := s.Pool.QueryRow(ctx, `SELECT a.cluster_id,a.registration_id,a.public_key,a.key_id,a.expires_at,t.expires_at
 FROM agent_identities a JOIN clusters c ON c.id=a.cluster_id
-WHERE a.registration_id=$1 AND a.revoked_at IS NULL AND a.expires_at>now() AND c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL`, cluster).Scan(&v.ClusterID, &v.RegistrationID, &public, &v.KeyID, &v.ExpiresAt)
+LEFT JOIN agent_renewal_trust t ON t.cluster_id=a.cluster_id AND t.registration_id=a.registration_id AND t.revoked_at IS NULL
+WHERE a.registration_id=$1 AND a.revoked_at IS NULL AND a.expires_at>now() AND c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL`, cluster).Scan(&v.ClusterID, &v.RegistrationID, &public, &v.KeyID, &v.ExpiresAt, &renewalExpires)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return v, ErrUnauthorized
 	}
 	v.PublicKey = ed25519.PublicKey(public)
+	if renewalExpires.Valid {
+		value := renewalExpires.Time.UTC()
+		v.RenewalTrustExpiresAt = &value
+	}
 	return v, err
 }
 
@@ -941,6 +962,7 @@ func (s *Store) ReadinessFleetSnapshot(ctx context.Context, org, clusterFilter s
    WHEN c.registration_retired_at IS NOT NULL THEN 'Retired'
    WHEN c.registration_abandoned_at IS NOT NULL THEN 'Abandoned'
    WHEN EXISTS(SELECT 1 FROM registration_recoveries rr WHERE rr.cluster_id=c.id AND rr.state IN ('PendingApproval','Authorized')) THEN 'Recovering'
+   WHEN EXISTS(SELECT 1 FROM hub_registration_transfers ht WHERE ht.cluster_id=c.id AND ht.state IN ('PendingApproval','Relinquished','Imported')) THEN 'TransferPending'
    WHEN a.cluster_id IS NOT NULL AND a.revoked_at IS NULL THEN 'Active'
    WHEN a.cluster_id IS NOT NULL AND a.revoked_at IS NOT NULL THEN 'Revoked'
    ELSE 'NeverEnrolled'
@@ -954,12 +976,24 @@ func (s *Store) ReadinessFleetSnapshot(ctx context.Context, org, clusterFilter s
    ELSE 'Valid'
  END,
  a.expires_at,
+ CASE
+   WHEN a.cluster_id IS NULL THEN 'Unknown'
+   WHEN t.cluster_id IS NOT NULL AND t.revoked_at IS NOT NULL THEN 'RenewalRejected'
+   WHEN EXISTS(SELECT 1 FROM agent_renewal_trust_key_history h WHERE h.cluster_id=c.id AND h.registration_id=a.registration_id AND h.state='Revoked') THEN 'RenewalRejected'
+   WHEN a.revoked_at IS NOT NULL THEN 'Rejected'
+   WHEN t.cluster_id IS NOT NULL AND t.expires_at<=now() THEN 'Expired'
+   WHEN t.cluster_id IS NOT NULL AND a.expires_at<=now() THEN 'RenewalPending'
+   WHEN t.cluster_id IS NOT NULL THEN 'Valid'
+   WHEN a.expires_at<=now() THEN 'RecoveryRequired'
+   ELSE 'NotConfigured'
+ END,
  coalesce(c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL AND c.last_heartbeat_at > now()-interval '90 seconds' AND a.revoked_at IS NULL AND a.expires_at > now(),false),
  c.maintenance_policy_catalog,c.maintenance_policy_catalog_observed_at,
  coalesce(c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL AND c.maintenance_policy_catalog_observed_at>now()-interval '90 seconds',false),
  c.workload_inventory,c.workload_inventory_observed_at,
  coalesce(c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL AND c.workload_inventory_observed_at>now()-interval '90 seconds',false)
  FROM clusters c LEFT JOIN agent_identities a ON a.cluster_id=c.id
+ LEFT JOIN agent_renewal_trust t ON t.cluster_id=c.id AND t.registration_id=a.registration_id
  WHERE c.organization_id=$1 AND c.id=$2`, org, clusterFilter)
 		} else {
 			rows, err = tx.Query(ctx, `SELECT c.id,c.organization_id,c.fleet_id,c.site_id,c.name,c.provider,c.cluster_uid,c.kubernetes_version,c.snapshot_version,c.observed_at,c.last_heartbeat_at,c.registration_retired_at,c.registration_abandoned_at,
@@ -1008,7 +1042,7 @@ func (s *Store) ReadinessFleetSnapshot(ctx context.Context, org, clusterFilter s
 				&snap.Cluster.Name, &snap.Cluster.Provider, &snap.Cluster.ClusterUID, &snap.Cluster.KubernetesVersion,
 				&snap.Cluster.SnapshotVersion, &snap.Cluster.ObservedAt, &snap.Cluster.LastHeartbeatAt,
 				&snap.Cluster.RegistrationRetiredAt, &snap.Cluster.RegistrationAbandonedAt, &snap.Cluster.RegistrationLifecycleState,
-				&snap.Cluster.CreatedAt, &snap.Cluster.AgentIdentityStatus, &agentExp, &snap.Cluster.Connected,
+				&snap.Cluster.CreatedAt, &snap.Cluster.AgentIdentityStatus, &agentExp, &snap.Cluster.AgentRenewalStatus, &snap.Cluster.Connected,
 				&catData, &snap.PolicyCatalog.ObservedAt, &snap.PolicyCatalog.Fresh,
 				&wlData, &snap.WorkloadInventory.ObservedAt, &snap.WorkloadInventory.Fresh,
 			); err != nil {

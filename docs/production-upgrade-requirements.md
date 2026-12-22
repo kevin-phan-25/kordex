@@ -1,5 +1,52 @@
 # Production upgrade requirements and delivery plan
 
+# Bounded Agent renewal authority — 2026-12-21 (partial
+# UPG-04/UPG-05/UPG-09/UPG-14/UPG-18): the Agent keeps a distinct Ed25519
+# renewal key, bound by proof to the permanent managed-cluster ID, active
+# registration, and immutable Kubernetes UID. The Hub accepts it only on
+# dedicated renewal endpoints, with current registration/revocation checks, an
+# 8–90-day bounded trust lifetime (30-day default), transactional replay
+# protection, and short-lived communication-key replacement. Renewal
+# credentials cannot call ordinary Agent APIs or authorize maintenance. The
+# Agent persists pending keys and request IDs before network activity, rotates
+# renewal trust with dual proof, and clears Hub-scoped trust during registration
+# recovery or Hub transfer. Revoked, expired, wrong-UID, replay-altered,
+# obsolete, and wrong-registration credentials are rejected. Focused Agent
+# runner tests use controllable time and real HTTPS test servers for expired
+# communication-key renewal, expired renewal authority, Agent restart state,
+# and lost-ack retry behavior. A separate disposable PostgreSQL-backed HTTP API
+# test applied migrations
+# through 041 and verified renewal registration, rotation, exact idempotent
+# retry, obsolete-key rejection, wrong-UID rejection, changed-request replay
+# rejection, ordinary-route isolation, and registration revocation. Doctor and
+# Dashboard status distinguish renewal pending from recovery required without
+# exposing key material. Focused Go and Python tests and the database runtime
+# test pass. No persistent Hub has been upgraded; live Agent reconnection, real
+# elapsed 24-hour/72-hour/seven-day outages, database restoration, transfer-race
+# qualification, and independent security review remain open. This is an
+# implementation and disposable-runtime increment, not production acceptance
+# or a 10/10 claim.
+
+# Agent renewal replay-boundary hardening — 2026-12-21 (source and disposable
+# PostgreSQL runtime tested; partial UPG-04/UPG-05/UPG-09/UPG-14/UPG-18): a
+# focused review found that the new-communication-key proof did not explicitly
+# bind the active renewal-key ID, and idempotency cleanup could remove a request
+# after 30 days while a configured renewal key remained valid for up to 90.
+# The signed proof now includes the active renewal-key ID. Exact retry rows are
+# retained until that authorizing key is rotated, revoked, or expires; the
+# database guard independently enforces the same retention rule. The 90-day
+# maximum lifetime is calculated from PostgreSQL transaction time, avoiding a
+# boundary race between application time and the migration's database-side cap.
+# Migration 041 remains unchanged after it was applied in the disposable test
+# database; additive migration 042 installs the request-retention guard. Tests
+# passed for wrong renewal-key proof, exact retry after an accelerated 31-day
+# interval under a 90-day key, ordinary-route isolation, replacement-key
+# rejection, revocation, and the configured 90-day bound. Protocol/Agent/Store
+# race tests and `make vet` passed. This still is not a real elapsed 24-hour,
+# 72-hour, or seven-day outage qualification, database restoration test, live
+# Hub deployment, cross-Hub transfer-race qualification, or independent
+# security review. No persistent Hub or managed cluster was changed.
+
 # Public image build-context isolation — 2026-12-22 (runtime-tested; partial
 # UPG-19): root Docker builds use `.` as their context, and the local Community
 # checkout can contain `.worktrees/wt-com-*` with Enterprise source. The root

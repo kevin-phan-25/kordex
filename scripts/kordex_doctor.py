@@ -699,23 +699,49 @@ def check_recovery_readiness(
             ))
         else:
             identity_status = cluster_record.get("agentIdentityStatus", "Unknown")
-            if identity_status in {"Expired", "Revoked", "NotEnrolled"}:
+            renewal_status = cluster_record.get("agentRenewalStatus", "Unknown")
+            registration_status = cluster_record.get("registrationLifecycleState", "Unknown")
+            if identity_status == "Expired" and renewal_status == "RenewalPending":
+                findings.append(DoctorFinding(
+                    "recovery.agent_identity", "recovery", "INCOMPLETE",
+                    "The communication key expired, but bounded renewal authority remains valid",
+                    detail="identityStatus=Expired; renewalStatus=RenewalPending; renewal credentials are not shown.",
+                    remediation="Restore the Agent's outbound connection to the Hub. It can renew automatically. Use registration recovery only if the Hub rejects renewal authority.",
+                ))
+            elif renewal_status == "RenewalRejected":
+                findings.append(DoctorFinding(
+                    "recovery.agent_identity", "recovery", "ERROR",
+                    "The Hub rejected or revoked the Agent's bounded renewal authority",
+                    detail="Renewal authority is not accepted; secret material is not shown.",
+                    remediation="Use the audited registration-recovery workflow. Do not reuse or extend the rejected renewal credential.",
+                ))
+            elif identity_status in {"Expired", "Revoked", "NotEnrolled"}:
                 findings.append(DoctorFinding(
                     "recovery.agent_identity", "recovery", "ERROR",
                     f"Hub reports the Agent identity as {identity_status.lower()}",
-                    detail=f"identityStatus={identity_status}; identity expiry and current connectivity are reported separately.",
-                    remediation="Use the configured identity renewal or audited registration-recovery workflow; never reuse an expired or revoked key.",
+                    detail=f"identityStatus={identity_status}; renewalStatus={renewal_status}; identity expiry and current connectivity are reported separately.",
+                    remediation=("The renewal authorization is expired or rejected. Use the audited registration-recovery workflow; never reuse an expired or revoked key."
+                                 if renewal_status in {"Expired", "Rejected", "RecoveryRequired"}
+                                 else "Use the configured automatic renewal or audited registration-recovery workflow; never reuse an expired or revoked key."),
                 ))
             elif identity_status == "Valid":
                 findings.append(DoctorFinding(
                     "recovery.agent_identity", "recovery", "PASS",
                     "Hub reports a currently valid Agent identity",
+                    detail=f"renewalStatus={renewal_status}",
                 ))
             else:
                 findings.append(DoctorFinding(
                     "recovery.agent_identity", "recovery", "INCOMPLETE",
                     "Hub cannot determine the Agent identity status",
                     remediation="Inspect Agent registration through the supported recovery view.",
+                ))
+
+            if registration_status == "TransferPending":
+                findings.append(DoctorFinding(
+                    "recovery.hub_transfer", "recovery", "INCOMPLETE",
+                    "A Hub authority transfer is pending",
+                    remediation="Continue or safely cancel the guided transfer. Keep maintenance disabled until destination authorization and local Operator consent are reconciled.",
                 ))
 
             observed_at = _parse_doctor_time(cluster_record.get("observedAt"))
@@ -1253,7 +1279,25 @@ def check_agent_identity_state(state_path: Path, now: Optional[datetime.datetime
 
     failure_at = data.get("identityLastRenewalFailureAt")
     failure_code = data.get("identityLastRenewalFailureCode", "")
-    allowed_failure_codes = {"hub_unavailable", "identity_expired", "identity_rejected", "rotation_rejected", "rotation_unavailable"}
+    allowed_failure_codes = {"hub_unavailable", "identity_expired", "identity_rejected", "rotation_rejected", "rotation_unavailable", "renewal_rejected"}
+    renewal_trust_expires: Optional[datetime.datetime] = None
+    renewal_trust_raw = data.get("renewalTrustExpiresAt")
+    if isinstance(renewal_trust_raw, str):
+        try:
+            renewal_trust_expires = datetime.datetime.fromisoformat(renewal_trust_raw.replace("Z", "+00:00"))
+            if renewal_trust_expires.tzinfo is None:
+                raise ValueError("renewal trust expiry has no timezone")
+            renewal_trust_expires = renewal_trust_expires.astimezone(datetime.timezone.utc)
+        except ValueError:
+            findings.append(DoctorFinding("agent.identity.renewal_authority", "cluster", "ERROR", "Agent renewal-authority expiry metadata is invalid", remediation="Preserve the protected Agent state and use the supported recovery assessment; do not copy or edit key material"))
+            renewal_trust_expires = None
+    if renewal_trust_expires is not None:
+        if data.get("identityLastRenewalFailureCode") == "renewal_rejected":
+            findings.append(DoctorFinding("agent.identity.renewal_authority", "cluster", "ERROR", "The Hub rejected the Agent's renewal authority", detail=f"local expiry metadata remains through {renewal_trust_expires.isoformat()}; the Hub's rejection takes precedence", remediation="Use the audited registration-recovery workflow. Do not retry or extend a renewal credential the Hub has rejected."))
+        elif renewal_trust_expires > observed:
+            findings.append(DoctorFinding("agent.identity.renewal_authority", "cluster", "PASS", "Bounded Agent renewal authority remains valid", detail=f"renewalTrustExpiresAt={renewal_trust_expires.isoformat()}", remediation="Keep the Agent able to reach its configured Hub so it can rotate this authority before expiry"))
+        else:
+            findings.append(DoctorFinding("agent.identity.renewal_authority", "cluster", "ERROR", "Bounded Agent renewal authority has expired", detail=f"renewalTrustExpiresAt={renewal_trust_expires.isoformat()}", remediation="Use the audited registration-recovery workflow. Expired or revoked renewal credentials cannot be reused."))
     rotated: Optional[datetime.datetime] = None
     rotated_raw = data.get("identityLastRotatedAt")
     if isinstance(rotated_raw, str):
@@ -1288,7 +1332,9 @@ def check_agent_identity_state(state_path: Path, now: Optional[datetime.datetime
     if expires is None:
         return findings
     remaining = int((expires - observed).total_seconds())
-    if remaining <= 0:
+    if remaining <= 0 and renewal_trust_expires is not None and renewal_trust_expires > observed and data.get("identityLastRenewalFailureCode") != "renewal_rejected":
+        findings.append(DoctorFinding("agent.identity.expiry", "cluster", "INCOMPLETE", "Communication identity expired; bounded renewal authority is still valid", detail=f"expiresAt={expires.isoformat()}; remainingSeconds={remaining}", remediation="Restore the Agent's outbound connection to the Hub. It can renew automatically while the separate renewal authority remains valid; use registration recovery only if the Hub rejects that authority."))
+    elif remaining <= 0:
         findings.append(DoctorFinding("agent.identity.expiry", "cluster", "ERROR", "Agent management identity is expired; normal rotation cannot authenticate", detail=f"expiresAt={expires.isoformat()}; remainingSeconds={remaining}", remediation="Use the authorized two-person registration recovery process; do not reuse the expired key or recreate the cluster registration"))
         findings.append(DoctorFinding("agent.identity.recovery", "cluster", "INCOMPLETE", "Recovery eligibility cannot be established from Agent state alone", remediation="Check live recovery prerequisites, protected Lease and fencing through the supported read-only recovery assessment"))
     elif remaining <= window_seconds:
@@ -1297,6 +1343,8 @@ def check_agent_identity_state(state_path: Path, now: Optional[datetime.datetime
         findings.append(DoctorFinding("agent.identity.expiry", "cluster", status, summary, detail=f"expiresAt={expires.isoformat()}; remainingSeconds={remaining}; renewalWindowSeconds={window_seconds}", remediation="Restore Hub and relay reachability and verify proactive identity rotation before expiry"))
     else:
         findings.append(DoctorFinding("agent.identity.expiry", "cluster", "PASS", "Agent management identity is valid and outside its renewal window", detail=f"expiresAt={expires.isoformat()}; remainingSeconds={remaining}; renewalWindowSeconds={window_seconds}"))
+    if data.get("identityLastRenewalFailureCode") == "renewal_rejected" and not any(item.check_id == "agent.identity.recovery" for item in findings):
+        findings.append(DoctorFinding("agent.identity.recovery", "cluster", "INCOMPLETE", "The Hub rejected renewal authorization; recovery eligibility has not been checked", remediation="Check the protected Lease, active authority, and fencing through the supported recovery assessment before requesting authorization"))
     return findings
 
 def check_cluster_metrics_coverage(target: Sequence[str]) -> List[DoctorFinding]:

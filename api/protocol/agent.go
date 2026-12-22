@@ -32,6 +32,15 @@ const MaxReportBytes = 4 << 20
 const ClockSkew = 2 * time.Minute
 const KeyLifetime = 24 * time.Hour
 const KeyRotationInterval = 12 * time.Hour
+
+// RenewalTrustLifetime bounds the period an offline Agent may recover a
+// communication identity without an administrator. The credential is
+// accepted only by the renewal endpoint and remains revocable by the Hub.
+const RenewalTrustLifetime = 30 * 24 * time.Hour
+const RenewalTrustRotationWindow = 7 * 24 * time.Hour
+const MinRenewalTrustLifetime = 8 * 24 * time.Hour
+const MaxRenewalTrustLifetime = 90 * 24 * time.Hour
+const RenewalRequestRetention = 30 * 24 * time.Hour
 const OperatorCapabilityLifetime = 45 * time.Second
 const AgentPublicKeyHeader = "X-Kordex-Agent-Public-Key"
 
@@ -262,16 +271,62 @@ func (c MaintenancePolicyCatalog) Validate(now time.Time) error {
 type Identity struct {
 	// ClusterID remains the registration identity for compatibility with
 	// existing agents. The explicit fields remove ambiguity for new clients.
-	ClusterID        string    `json:"clusterId"`
-	RegistrationID   string    `json:"registrationId,omitempty"`
-	ManagedClusterID string    `json:"managedClusterId,omitempty"`
-	SnapshotVersion  int64     `json:"snapshotVersion,omitempty"`
-	KeyID            string    `json:"keyId"`
-	ExpiresAt        time.Time `json:"expiresAt"`
+	ClusterID             string     `json:"clusterId"`
+	RegistrationID        string     `json:"registrationId,omitempty"`
+	ManagedClusterID      string     `json:"managedClusterId,omitempty"`
+	SnapshotVersion       int64      `json:"snapshotVersion,omitempty"`
+	KeyID                 string     `json:"keyId"`
+	ExpiresAt             time.Time  `json:"expiresAt"`
+	RenewalTrustExpiresAt *time.Time `json:"renewalTrustExpiresAt,omitempty"`
+	RenewalTrustEnabled   bool       `json:"renewalTrustEnabled,omitempty"`
 }
 type Rotation struct {
 	PublicKey string `json:"publicKey"`
 	Proof     string `json:"proof"`
+}
+
+// RenewalTrustRegistration provisions or rotates a cluster-scoped signing key
+// that can authorize only communication-identity renewal. The request itself
+// is authenticated with the current Agent identity; the key proof binds the
+// new trust to the immutable Kubernetes identity and active registration.
+type RenewalTrustRegistration struct {
+	KeyID         string `json:"keyId"`
+	PublicKey     string `json:"publicKey"`
+	Proof         string `json:"proof"`
+	PreviousKeyID string `json:"previousKeyId,omitempty"`
+	PreviousProof string `json:"previousProof,omitempty"`
+}
+
+// IdentityRenewalRequest is signed at the HTTP layer by the separate renewal
+// trust key. It contains no maintenance scope and cannot authorize any normal
+// Agent API operation.
+type IdentityRenewalRequest struct {
+	RequestID  string `json:"requestId"`
+	ClusterUID string `json:"clusterUid"`
+	PublicKey  string `json:"publicKey"`
+	Proof      string `json:"proof"`
+}
+
+func RenewalTrustMessage(managedClusterID, registrationID, clusterUID, keyID, publicKey string) []byte {
+	return []byte("kordex.agent-renewal-trust.v1\n" + managedClusterID + "\n" + registrationID + "\n" + clusterUID + "\n" + keyID + "\n" + publicKey)
+}
+
+func RenewalTrustRotationMessage(managedClusterID, registrationID, clusterUID, oldKeyID, newKeyID, newPublicKey string) []byte {
+	return []byte("kordex.agent-renewal-trust-rotate.v1\n" + managedClusterID + "\n" + registrationID + "\n" + clusterUID + "\n" + oldKeyID + "\n" + newKeyID + "\n" + newPublicKey)
+}
+
+func IdentityRenewalMessage(managedClusterID, registrationID, clusterUID, renewalKeyID, requestID, keyID, publicKey string) []byte {
+	return []byte("kordex.agent-identity-renew.v1\n" + managedClusterID + "\n" + registrationID + "\n" + clusterUID + "\n" + renewalKeyID + "\n" + requestID + "\n" + keyID + "\n" + publicKey)
+}
+
+func ValidateRenewalTrustPolicy(lifetime, rotationWindow time.Duration) error {
+	if lifetime < MinRenewalTrustLifetime || lifetime > MaxRenewalTrustLifetime {
+		return fmt.Errorf("renewal trust lifetime must be between 8 days and 90 days")
+	}
+	if rotationWindow < time.Hour || rotationWindow >= lifetime || rotationWindow > 7*24*time.Hour {
+		return fmt.Errorf("renewal trust rotation window must be at least 1 hour, at most 7 days, and less than its lifetime")
+	}
+	return nil
 }
 
 func KeyID(public ed25519.PublicKey) string {

@@ -600,6 +600,13 @@ func persistHubTransferTransport(ctx context.Context, store state.Store, registr
 		return nil
 	}
 	saved.HubTransferTransport = true
+	// Renewal trust is Hub-scoped and cannot cross an authority transfer. The
+	// destination provisions a fresh renewal-only key after its first accepted
+	// communication identity response.
+	saved.RenewalPrivateKey = nil
+	saved.PendingRenewalPrivateKey = nil
+	saved.RenewalTrustExpiresAt = nil
+	saved.RenewalRequestID = ""
 	return store.Save(ctx, &saved)
 }
 
