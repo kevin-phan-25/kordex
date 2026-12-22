@@ -1,5 +1,16 @@
 # Production upgrade requirements and delivery plan
 
+# Public image build-context isolation — 2026-12-22 (runtime-tested; partial
+# UPG-19): root Docker builds use `.` as their context, and the local Community
+# checkout can contain `.worktrees/wt-com-*` with Enterprise source. The root
+# `.dockerignore` now excludes `.worktrees`, `/commercial/enterprise`, and
+# `/enterprise`. A regression test enforces these exclusions. Local Podman
+# positive control copied a public source file; a probe attempting to copy
+# the private worktree source failed because it was excluded. This protects
+# local root-context builds; it does not replace moving Enterprise history to
+# a separately access-controlled private repository. No Enterprise changes
+# were committed or pushed.
+
 # Recovery ACR callback binding and rejection diagnostics — 2026-12-21
 # (source-tested; live deployment and owner recovery pending; partial
 # UPG-04/UPG-14/UPG-18): the previous live trace
