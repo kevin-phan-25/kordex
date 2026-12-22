@@ -92,6 +92,87 @@ def prepare_ci_recovery_otp_enrollment(state_dir: Path, issuer: str) -> tuple[Ke
     return admin, subject
 
 
+def exercise_existing_keycloak_realm_upgrade(admin: KeycloakAdmin) -> dict[str, bool]:
+    """Reconcile a legacy persistent realm without replacing its user or OTP state."""
+    _, _, realm = admin.request("GET", "/admin/realms/kordex")
+    if not isinstance(realm, dict) or realm.get("realm") != "kordex":
+        raise RuntimeError("Existing Keycloak realm could not be verified before upgrade")
+    attributes = realm.get("attributes")
+    if not isinstance(attributes, dict):
+        raise RuntimeError("Existing Keycloak realm attributes are invalid before upgrade")
+    raw_mapping = attributes.get("acr.loa.map", "{}")
+    try:
+        mapping = json.loads(raw_mapping) if isinstance(raw_mapping, str) else raw_mapping
+    except json.JSONDecodeError:
+        raise RuntimeError("Existing Keycloak ACR mapping is invalid before upgrade") from None
+    if not isinstance(mapping, dict):
+        raise RuntimeError("Existing Keycloak ACR mapping has an unexpected format")
+    mapping = dict(mapping)
+    mapping.pop(quickstart.RECOVERY_REQUIRED_ACR, None)
+    # Exercise preservation of a non-KORDEX realm attribute as well as the
+    # pre-existing ACR mappings. This realm is disposable CI state.
+    attributes["kordex.ci.realm-upgrade-preservation"] = "preserved"
+    if mapping:
+        attributes["acr.loa.map"] = json.dumps(mapping, separators=(",", ":"), sort_keys=True)
+    else:
+        attributes.pop("acr.loa.map", None)
+
+    # Simulate a realm persisted by the previous KORDEX version. Exercise the
+    # same idempotent reconciliation invoked during an existing installation
+    # upgrade, then prove unrelated realm configuration was preserved.
+    admin.request("PUT", "/admin/realms/kordex", realm, allowed=(204,))
+    # Keycloak normalizes its realm representation during PUT. In 26.8.2 this
+    # adds defaults for client session idle/max lifetimes and `scimApiEnabled`.
+    # Snapshot the persisted legacy realm after that normalization so the
+    # comparison below isolates changes made by the actual KORDEX upgrade.
+    _, _, persisted_legacy = admin.request("GET", "/admin/realms/kordex")
+    persisted_attributes = persisted_legacy.get("attributes") if isinstance(persisted_legacy, dict) else None
+    if not isinstance(persisted_attributes, dict):
+        raise RuntimeError("Existing Keycloak legacy realm could not be read after persistence")
+    legacy_attributes = {key: value for key, value in persisted_attributes.items() if key != "acr.loa.map"}
+    persisted_raw_mapping = persisted_attributes.get("acr.loa.map", "{}")
+    try:
+        persisted_mapping = json.loads(persisted_raw_mapping) if isinstance(persisted_raw_mapping, str) else persisted_raw_mapping
+    except json.JSONDecodeError:
+        raise RuntimeError("Persisted Keycloak legacy ACR mapping is invalid") from None
+    if not isinstance(persisted_mapping, dict):
+        raise RuntimeError("Persisted Keycloak legacy ACR mapping has an unexpected format")
+    mapping = dict(persisted_mapping)
+    if not ensure_recovery_acr_configuration(admin):
+        raise RuntimeError("Existing Keycloak realm upgrade did not restore the recovery ACR mapping")
+    _, _, upgraded = admin.request("GET", "/admin/realms/kordex")
+    if not isinstance(upgraded, dict) or not isinstance(upgraded.get("attributes"), dict):
+        raise RuntimeError("Upgraded Keycloak realm could not be verified")
+    upgraded_attributes = upgraded["attributes"]
+    upgraded_unrelated = {key: value for key, value in upgraded_attributes.items() if key != "acr.loa.map"}
+    changed_attribute_names = sorted(
+        key for key in set(legacy_attributes) | set(upgraded_unrelated)
+        if legacy_attributes.get(key) != upgraded_unrelated.get(key)
+    )
+    if changed_attribute_names:
+        raise RuntimeError(
+            "Existing Keycloak realm upgrade changed unrelated attribute names: "
+            + ", ".join(changed_attribute_names[:16])
+        )
+    upgraded_raw_mapping = upgraded_attributes.get("acr.loa.map", "{}")
+    try:
+        upgraded_mapping = json.loads(upgraded_raw_mapping) if isinstance(upgraded_raw_mapping, str) else upgraded_raw_mapping
+    except json.JSONDecodeError:
+        raise RuntimeError("Upgraded Keycloak ACR mapping is invalid") from None
+    if not isinstance(upgraded_mapping, dict) or upgraded_mapping != {
+        **mapping, quickstart.RECOVERY_REQUIRED_ACR: 2,
+    }:
+        raise RuntimeError("Existing Keycloak realm upgrade did not preserve and add the expected ACR mappings")
+    if ensure_recovery_acr_configuration(admin):
+        raise RuntimeError("Existing Keycloak realm upgrade reconciliation was not idempotent")
+    return {
+        "legacyRealmReconciled": True,
+        "unrelatedRealmAttributesPreserved": True,
+        "existingMappingsPreserved": True,
+        "reconciliationIdempotent": True,
+    }
+
+
 def cleanup_ci_recovery_otp_enrollment(admin: KeycloakAdmin, subject: str) -> None:
     user_path = f"/admin/realms/kordex/users/{quote(subject, safe='')}"
     _, _, credentials = admin.request("GET", user_path + "/credentials")
@@ -322,6 +403,7 @@ class OIDCBrowser:
             "signedRecoveryAcr": "not-started",
             "authenticationFreshness": "not-started",
             "managementApiAuthorization": "not-started",
+            "existingKeycloakUpgrade": "not-started",
         }
         oidc_contract = {
             "requiredRecoveryAcr": False,
@@ -330,6 +412,7 @@ class OIDCBrowser:
             "essentialSignedAcr": False,
         }
         provider_error_present = False
+        existing_upgrade: dict[str, bool] = {}
         management_api_outcome: dict[str, int | str | bool | None] = {
             "clusterPreflightStatus": None,
             "ordinarySessionStatus": None,
@@ -447,6 +530,8 @@ class OIDCBrowser:
                         page.locator("#kc-totp-settings-form").locator("button[type='submit'], input[type='submit']").first.click()
                     otp_enrollment_submitted = True
                     stages["otpEnrollment"] = "real-totp-code-submitted"
+                    existing_upgrade = exercise_existing_keycloak_realm_upgrade(admin)
+                    stages["existingKeycloakUpgrade"] = "existing-realm-reconciled-without-resetting-user-state"
                     continue
                 otp = page.locator("#otp, input[name='otp']")
                 if otp.count() and otp.first.is_visible() and not otp_submitted:
@@ -538,12 +623,14 @@ class OIDCBrowser:
                 stages["otpVerification"] = "unproven"
                 raise RuntimeError("Keycloak did not bind a verified OTP interaction to the fresh recovery authorization")
             stages["otpVerification"] = otp_evidence
+            existing_upgrade["existingOtpFactorVerifiedAfterUpgrade"] = bool(otp_evidence)
             return {
                 "result": "PASS", "provider": "Quickstart Keycloak", "managementAPI": "fresh recovery ACR accepted",
                 "ordinarySessionRejected": True, "requiredAcrRequested": True,
                 "essentialSignedClaimRequested": True, "freshAuthTimeAccepted": True,
                 "sessionVerification": "active", "authenticationStages": stages,
                 "managementApiOutcome": management_api_outcome,
+                "existingInstallationUpgrade": existing_upgrade,
                 "otpChallenge": stages["otpVerification"],
                 "otpValueRecorded": False, "tokenOrCookieRecorded": False,
             }
