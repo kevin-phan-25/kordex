@@ -156,6 +156,12 @@ func TestAgentRenewalTrustRuntimeExpiryReplayRevocationAndRouteIsolation(t *test
 	if status, err = call(http.MethodGet, "/v1/agent/identity", nil, trustPrivate, nil); err != nil || status != http.StatusUnauthorized {
 		t.Fatal("renewal trust key authenticated an ordinary identity route")
 	}
+	if status, err = call(http.MethodPost, "/v1/agent/operations/sync", protocol.OperationSync{}, trustPrivate, nil); err != nil || status != http.StatusUnauthorized {
+		t.Fatal("renewal trust key authorized maintenance operation synchronization")
+	}
+	if status, err = call(http.MethodGet, "/v1/agent/hub-registration-transfer/release", nil, trustPrivate, nil); err != nil || status != http.StatusNotFound {
+		t.Fatal("renewal trust key authorized a Hub registration transfer")
+	}
 	if _, err = db.Pool.Exec(ctx, `UPDATE agent_identities SET expires_at=now()-interval '1 minute' WHERE cluster_id=$1`, cluster.ID); err != nil {
 		t.Fatal(err)
 	}
