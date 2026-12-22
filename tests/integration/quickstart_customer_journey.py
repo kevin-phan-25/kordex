@@ -1716,6 +1716,84 @@ def run_agent_connectivity_check(context: str, deployment: dict[str, Any], allow
              "--ignore-not-found=true", "--wait=true", "--timeout=30s"], check=False, timeout=40)
 
 
+def run_bounded_relay_connectivity_check(
+    *, context: str, agent_deployment: dict[str, Any], relay_deployment: dict[str, Any],
+    allowed_cidr: str, evidence_stage: str, expected_status: str, expected_exit_code: int,
+    deadline_seconds: int = 30,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Check real Agent-to-relay auth, retrying only a DNS-verified pre-TLS TCP failure."""
+    started = time.monotonic()
+    deadline = started + deadline_seconds
+    attempts: list[dict[str, Any]] = []
+    final_result: dict[str, Any] = {}
+    for attempt in range(1, 7):
+        remaining = deadline - time.monotonic()
+        # Reserve time to capture fresh Pod and EndpointSlice state after the request.
+        if remaining <= 6:
+            break
+        attempt_started = time.monotonic()
+        result = run_agent_connectivity_check(
+            context, agent_deployment, allowed_cidr,
+            timeout_seconds=min(8, remaining - 6),
+        )
+        result_evidence = sanitize_connectivity_evidence(
+            result, elapsed_seconds=result.get("elapsedSeconds", 0.0),
+        )
+        remaining = deadline - time.monotonic()
+        query_timeout = max(1, min(3, int(remaining / 2)))
+        relay_state = relay_runtime_snapshot(
+            f"kind-{HUB}", relay_deployment,
+            require_ready_service=False, query_timeout=query_timeout, include_service=False,
+        )
+        ready_pods = [pod for pod in relay_state["pods"] if pod.get("ready") is True]
+        endpoint_names = {endpoint.get("targetName") for endpoint in relay_state["service"].get("endpoints", [])}
+        endpoint_ready = (
+            len(ready_pods) == 1
+            and ready_pods[0].get("name") in endpoint_names
+            and relay_state["service"].get("readyEndpoints") == 1
+        )
+        attempt_evidence = {
+            "attempt": attempt,
+            "connectivity": result_evidence,
+            "relayReadyEndpointServing": endpoint_ready,
+            "relayRuntime": relay_state,
+            "attemptElapsedSeconds": round(time.monotonic() - attempt_started, 3),
+        }
+        attempts.append(attempt_evidence)
+        checkpoint_journey(evidence_stage, "authenticated_connectivity_attempt", attempt_evidence)
+        final_result = result
+
+        if (result.get("status") == expected_status and result.get("processExitCode") == expected_exit_code
+                and endpoint_ready):
+            break
+        if not is_transient_relay_transport_failure(result) or not endpoint_ready:
+            break
+        remaining = deadline - time.monotonic()
+        if attempt < 6 and remaining > 0:
+            time.sleep(min(1.0, remaining))
+
+    elapsed = round(time.monotonic() - started, 3)
+    accepted = (final_result.get("status") == expected_status
+                and final_result.get("processExitCode") == expected_exit_code
+                and bool(attempts) and attempts[-1].get("relayReadyEndpointServing") is True)
+    summary = {
+        "expectedStatus": expected_status,
+        "expectedProcessExitCode": expected_exit_code,
+        "expectedOutcomeObserved": accepted,
+        "attemptCount": len(attempts),
+        "deadlineSeconds": deadline_seconds,
+        "elapsedSeconds": elapsed,
+        "attempts": attempts,
+        "finalConnectivity": sanitize_connectivity_evidence(
+            final_result, elapsed_seconds=final_result.get("elapsedSeconds", 0.0),
+        ),
+    }
+    checkpoint_journey(evidence_stage, "bounded_connectivity_result", {
+        key: value for key, value in summary.items() if key != "attempts"
+    })
+    return final_result, summary
+
+
 def create_private_client_identity(state_dir: Path, identity: str) -> tuple[Path, Path]:
     """Create a CA-valid client certificate for the negative relay mapping case."""
     key = state_dir / "pki" / "relay-unmapped-client.key"
@@ -1739,7 +1817,7 @@ def create_private_client_identity(state_dir: Path, identity: str) -> tuple[Path
     return cert, key
 
 
-def set_relay_mapping(identity: str, cluster_id: str, enabled: bool) -> None:
+def set_relay_mapping(identity: str, cluster_id: str, enabled: bool) -> dict[str, Any]:
     mapping = json.dumps([{"identity": identity, "clusterId": cluster_id, "enabled": enabled}],
                          separators=(",", ":"), sort_keys=True)
     run(["helm", "upgrade", "--install", RELAY_RELEASE,
@@ -1751,6 +1829,7 @@ def set_relay_mapping(identity: str, cluster_id: str, enabled: bool) -> None:
     run(["kubectl", "--context", hub_context, "-n", RELAY_NAMESPACE, "rollout", "status",
          f"deployment/{deployment['metadata']['name']}", "--timeout=180s"], timeout=220)
     verify_relay_nodeport_service(hub_context, deployment)
+    return deployment
 
 
 def main() -> int:
@@ -1963,103 +2042,63 @@ def main() -> int:
         if (not deployment_reconciled or len(new_ready_pods) != 1 or old_pod_uids_active
                 or new_ready_pods[0].get("name") not in endpoint_pod_names):
             raise RuntimeError("Relay restart did not replace the serving Pod with one Ready Service endpoint")
-        post_restart_started = time.monotonic()
-        reconnect_deadline = post_restart_started + 30
-        reconnect_attempts: list[dict[str, Any]] = []
-        post_relay_restart: dict[str, Any] = {}
-        post_relay_runtime: dict[str, Any] = relay_after_snapshot
         spoke_c_deployment = get_spoke_agent_deployment(contexts[SPOKES[2]])
-        for attempt in range(1, 7):
-            remaining = reconnect_deadline - time.monotonic()
-            # Reserve up to six seconds inside the same deadline for fresh Pod
-            # and EndpointSlice evidence after the network check.
-            if remaining <= 6:
-                break
-            attempt_started = time.monotonic()
-            attempt_result = run_agent_connectivity_check(
-                contexts[SPOKES[2]], spoke_c_deployment, approved_relay_cidr,
-                timeout_seconds=min(8, remaining - 6),
-            )
-            attempt_evidence = sanitize_connectivity_evidence(
-                attempt_result, elapsed_seconds=attempt_result.get("elapsedSeconds", 0.0),
-            )
-            remaining = reconnect_deadline - time.monotonic()
-            query_timeout = max(1, min(3, int(remaining / 2)))
-            attempt_runtime = relay_runtime_snapshot(
-                f"kind-{HUB}", relay_after_restart, require_ready_service=False,
-                query_timeout=query_timeout, include_service=False,
-            )
-            ready_pods = [pod for pod in attempt_runtime["pods"] if pod.get("ready") is True]
-            current_endpoint_pods = {
-                item.get("targetName") for item in attempt_runtime["service"].get("endpoints", [])
-            }
-            endpoint_ready = (
-                len(ready_pods) == 1
-                and ready_pods[0].get("uid") == new_ready_pods[0].get("uid")
-                and ready_pods[0].get("name") in current_endpoint_pods
-                and attempt_runtime["service"].get("readyEndpoints") == 1
-            )
-            attempt_record = {
-                "attempt": attempt,
-                "connectivity": attempt_evidence,
-                "relayReadyEndpointStillServing": endpoint_ready,
-                "relayRuntime": attempt_runtime,
-                "attemptElapsedSeconds": round(time.monotonic() - attempt_started, 3),
-            }
-            reconnect_attempts.append(attempt_record)
-            checkpoint_journey("relay_restart", "authenticated_reconnect_attempt", attempt_record)
-            post_relay_restart = attempt_result
-            post_relay_runtime = attempt_runtime
-            if attempt_result.get("status") == "verified" and attempt_result.get("processExitCode") == 0:
-                break
-            if not is_transient_relay_transport_failure(attempt_result) or not endpoint_ready:
-                break
-            remaining = reconnect_deadline - time.monotonic()
-            if attempt < 6 and remaining > 0:
-                time.sleep(min(1.0, remaining))
-
-        reconnect_elapsed = round(time.monotonic() - post_restart_started, 3)
-        reconnect_summary = {
-            "attemptCount": len(reconnect_attempts),
-            "deadlineSeconds": 30,
-            "elapsedSeconds": reconnect_elapsed,
-            "authenticated": post_relay_restart.get("status") == "verified"
-            and post_relay_restart.get("processExitCode") == 0,
-            "finalConnectivity": sanitize_connectivity_evidence(
-                post_relay_restart, elapsed_seconds=post_relay_restart.get("elapsedSeconds", 0.0),
-            ),
-        }
-        checkpoint_journey("relay_restart", "bounded_reconnect_result", reconnect_summary)
-        if not reconnect_summary["authenticated"]:
+        post_relay_restart, reconnect_summary = run_bounded_relay_connectivity_check(
+            context=contexts[SPOKES[2]], agent_deployment=spoke_c_deployment,
+            relay_deployment=relay_after_restart, allowed_cidr=approved_relay_cidr,
+            evidence_stage="relay_restart", expected_status="verified", expected_exit_code=0,
+        )
+        if not reconnect_summary["expectedOutcomeObserved"]:
             raise RuntimeError("The Agent did not authenticate after a relay restart")
         private_relay["relayRestartReconnect"] = {
             **reconnect_summary,
-            "attempts": reconnect_attempts,
-            "relayRuntime": post_relay_runtime,
         }
 
-        set_relay_mapping(f"spiffe://kordex.test/kordex/clusters/{spokes[2]['clusterId']}",
-                          spokes[2]["clusterId"], False)
+        relay_identity = f"spiffe://kordex.test/kordex/clusters/{spokes[2]['clusterId']}"
+        disabled_relay_deployment = set_relay_mapping(
+            relay_identity, spokes[2]["clusterId"], False,
+        )
+        revoked_mapping_check: dict[str, Any] = {}
+        revoked_mapping_summary: dict[str, Any] = {}
         try:
-            revoked_mapping_check = run_agent_connectivity_check(
-                contexts[SPOKES[2]], get_spoke_agent_deployment(contexts[SPOKES[2]]), approved_relay_cidr,
+            revoked_mapping_check, revoked_mapping_summary = run_bounded_relay_connectivity_check(
+                context=contexts[SPOKES[2]],
+                agent_deployment=get_spoke_agent_deployment(contexts[SPOKES[2]]),
+                relay_deployment=disabled_relay_deployment, allowed_cidr=approved_relay_cidr,
+                evidence_stage="relay_mapping_revocation",
+                expected_status="relay_authorization_rejected", expected_exit_code=1,
             )
         finally:
-            set_relay_mapping(f"spiffe://kordex.test/kordex/clusters/{spokes[2]['clusterId']}",
-                              spokes[2]["clusterId"], True)
-        checkpoint_connectivity("relay_mapping_revocation", "disabled_identity_check", revoked_mapping_check)
+            restored_relay_deployment = set_relay_mapping(
+                relay_identity, spokes[2]["clusterId"], True,
+            )
+        checkpoint_journey("relay_mapping_revocation", "disabled_identity_result", {
+            "expectedOutcomeObserved": revoked_mapping_summary.get("expectedOutcomeObserved") is True,
+            "attemptCount": revoked_mapping_summary.get("attemptCount", 0),
+            "finalConnectivity": sanitize_connectivity_evidence(
+                revoked_mapping_check, elapsed_seconds=revoked_mapping_check.get("elapsedSeconds", 0.0),
+            ),
+        })
         if (revoked_mapping_check.get("status") != "relay_authorization_rejected"
-                or revoked_mapping_check.get("processExitCode") != 1):
+                or revoked_mapping_check.get("processExitCode") != 1
+                or revoked_mapping_summary.get("expectedOutcomeObserved") is not True
+                or revoked_mapping_check.get("privateDNSVerified") is not True
+                or revoked_mapping_check.get("relayReachable") is not True
+                or revoked_mapping_check.get("tlsIdentityVerified") is not True
+                or revoked_mapping_check.get("clientCertificateAccepted") is not True
+                or revoked_mapping_check.get("apiResponse") != "relay_authorization_rejected"):
             raise RuntimeError("The relay did not reject an explicitly disabled cluster mapping")
-        final_relay_check = run_agent_connectivity_check(
-            contexts[SPOKES[2]], get_spoke_agent_deployment(contexts[SPOKES[2]]), approved_relay_cidr,
+        final_relay_check, restored_mapping_summary = run_bounded_relay_connectivity_check(
+            context=contexts[SPOKES[2]], agent_deployment=get_spoke_agent_deployment(contexts[SPOKES[2]]),
+            relay_deployment=restored_relay_deployment, allowed_cidr=approved_relay_cidr,
+            evidence_stage="relay_mapping_restore", expected_status="verified", expected_exit_code=0,
         )
-        checkpoint_connectivity("relay_mapping_restore", "authorized_identity_reconnected", final_relay_check)
-        if final_relay_check.get("status") != "verified" or final_relay_check.get("processExitCode") != 0:
+        if (final_relay_check.get("status") != "verified" or final_relay_check.get("processExitCode") != 0
+                or restored_mapping_summary.get("expectedOutcomeObserved") is not True):
             raise RuntimeError("The Agent did not reconnect after its approved relay mapping was restored")
         private_relay["mappingRevocationAndRestore"] = {
-            "revokedMappingRejected": revoked_mapping_check,
-            "restoredMappingAccepted": final_relay_check,
+            "revokedMappingRejected": revoked_mapping_summary,
+            "restoredMappingAccepted": restored_mapping_summary,
         }
 
         relay_status = None
