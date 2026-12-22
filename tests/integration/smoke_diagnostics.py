@@ -185,6 +185,120 @@ def lease_holder_matches_registration(lease, registration_id):
     return lease.get("spec", {}).get("holderIdentity") == registration_id
 
 
+def maintenance_audit_match_report(items, operation_id: str, expected_events) -> dict:
+    """Correlate repeated phase names by durable operation event sequence."""
+    expected_by_sequence = {}
+    expected_action_counts = {"maintenance.requested": 1}
+    malformed_expected = []
+    for event in expected_events:
+        sequence = event.get("sequence")
+        phase = event.get("phase")
+        if not isinstance(sequence, int) or sequence < 1 or not isinstance(phase, str):
+            malformed_expected.append({"sequence": sequence, "phase": phase})
+            continue
+        if sequence in expected_by_sequence:
+            malformed_expected.append({"sequence": sequence, "phase": phase, "duplicate": True})
+        expected_by_sequence[sequence] = {
+            "sequence": sequence,
+            "phase": phase,
+            "reason": event.get("reason", ""),
+            "resourceUid": event.get("resourceUid", ""),
+        }
+        action = "maintenance." + phase
+        expected_action_counts[action] = expected_action_counts.get(action, 0) + 1
+
+    matching = [item for item in items
+                if isinstance(item, dict) and item.get("resourceId") == operation_id
+                and str(item.get("action", "")).startswith("maintenance.")]
+    actual_action_counts = {}
+    actual_by_sequence = {}
+    event_ids = []
+    malformed_actual = []
+    for item in matching:
+        action = item.get("action")
+        if not isinstance(action, str):
+            malformed_actual.append({"eventId": item.get("id"), "reason": "missing_action"})
+            continue
+        actual_action_counts[action] = actual_action_counts.get(action, 0) + 1
+        event_ids.append(item.get("id"))
+        if action == "maintenance.requested":
+            continue
+        metadata = item.get("metadata")
+        if not isinstance(metadata, dict):
+            malformed_actual.append({"eventId": item.get("id"), "reason": "missing_phase_metadata"})
+            continue
+        sequence = metadata.get("sequence")
+        phase = metadata.get("phase")
+        if not isinstance(sequence, int) or sequence < 1 or not isinstance(phase, str):
+            malformed_actual.append({"eventId": item.get("id"), "reason": "invalid_phase_identity"})
+            continue
+        actual = {
+            "eventId": item.get("id"),
+            "operationId": operation_id,
+            "sequence": sequence,
+            "action": action,
+            "phase": phase,
+            "reason": metadata.get("reason", ""),
+            "resourceUid": metadata.get("resourceUid", ""),
+        }
+        actual_by_sequence.setdefault(sequence, []).append(actual)
+
+    duplicate_ids = sorted({event_id for event_id in event_ids if event_ids.count(event_id) > 1},
+                           key=str)
+    duplicate_sequences = sorted(sequence for sequence, rows in actual_by_sequence.items()
+                                 if len(rows) > 1)
+    missing_sequences = sorted(set(expected_by_sequence) - set(actual_by_sequence))
+    unexpected_sequences = sorted(set(actual_by_sequence) - set(expected_by_sequence))
+    field_mismatches = []
+    for sequence in sorted(set(expected_by_sequence) & set(actual_by_sequence)):
+        expected = expected_by_sequence[sequence]
+        for actual in actual_by_sequence[sequence]:
+            if (actual["action"] != "maintenance." + expected["phase"]
+                    or actual["phase"] != expected["phase"]
+                    or actual["reason"] != expected["reason"]
+                    or actual["resourceUid"] != expected["resourceUid"]):
+                field_mismatches.append({"sequence": sequence, "expected": expected,
+                                         "actual": actual})
+    return {
+        "passed": bool(operation_id and expected_by_sequence and not malformed_expected
+                       and not malformed_actual and not duplicate_ids and not duplicate_sequences
+                       and not missing_sequences and not unexpected_sequences
+                       and not field_mismatches
+                       and actual_action_counts == expected_action_counts),
+        "operationId": operation_id,
+        "expectedActionCounts": expected_action_counts,
+        "actualActionCounts": actual_action_counts,
+        "expectedEventCount": len(expected_by_sequence),
+        "actualPhaseEventCount": sum(len(rows) for rows in actual_by_sequence.values()),
+        "missingSequences": missing_sequences,
+        "unexpectedSequences": unexpected_sequences,
+        "duplicateSequences": duplicate_sequences,
+        "duplicateAuditEventIds": duplicate_ids,
+        "malformedExpected": malformed_expected[:32],
+        "malformedActual": malformed_actual[:32],
+        "fieldMismatches": field_mismatches[:32],
+        "expectedEvents": [expected_by_sequence[key] for key in sorted(expected_by_sequence)[:64]],
+        "observedEvents": [row for key in sorted(actual_by_sequence)
+                           for row in actual_by_sequence[key]][:64],
+        "auditEventIds": event_ids[:128],
+    }
+
+
+def maintenance_audit_identity(items, operation_id: str) -> tuple:
+    """Return stable audit-row identities for one operation, excluding display fields."""
+    return tuple(sorted((item.get("id"), item.get("action"), item.get("eventHash"),
+                         (item.get("metadata") or {}).get("sequence"))
+                        for item in items if isinstance(item, dict)
+                        and item.get("resourceId") == operation_id
+                        and str(item.get("action", "")).startswith("maintenance.")))
+
+
+def maintenance_audit_unchanged(before, after, operation_id: str) -> bool:
+    """Require idempotent retry to leave operation audit row identities unchanged."""
+    return maintenance_audit_identity(before, operation_id) == maintenance_audit_identity(
+        after, operation_id)
+
+
 def sanitized_tail(log: TextIO, secrets: list[str], max_characters: int = 16_000) -> str:
     """Read only the bounded tail and redact known credentials before display."""
     if max_characters < 1:

@@ -16,7 +16,9 @@ from pathlib import Path
 from scripts.quickstart_browser_launcher import (
     browser_launcher_script,
     chromium_network_error_code,
+    oidc_response_observation,
     safe_browser_route,
+    safe_oidc_document_state,
     select_oidc_flow_page,
 )
 
@@ -47,6 +49,57 @@ class BrowserDiagnosticTests(unittest.TestCase):
             select_oidc_flow_page([dashboard, callback], ignore_callback_page_ids={id(callback)}),
             dashboard,
         )
+
+    def test_oidc_response_diagnostic_is_scoped_and_strips_query(self) -> None:
+        issuer = "https://keycloak.localhost:30443/realms/kordex"
+        observed = oidc_response_observation(
+            issuer + "/protocol/openid-connect/auth?client_id=private&state=secret",
+            issuer, 503, "text/html; charset=utf-8",
+        )
+        self.assertEqual(observed, {
+            "route": "https://keycloak.localhost:30443/realms/kordex/protocol/openid-connect/auth",
+            "status": 503,
+            "contentType": "text/html",
+        })
+        self.assertIsNone(oidc_response_observation(
+            "https://attacker.invalid/realms/kordex/protocol/openid-connect/auth?code=secret",
+            issuer, 200, "text/html",
+        ))
+        self.assertIsNone(oidc_response_observation(
+            issuer + "/protocol/openid-connect/token?code=secret",
+            issuer, 200, "application/json",
+        ))
+        self.assertEqual(oidc_response_observation(
+            issuer + "/protocol/openid-connect/auth?state=secret",
+            issuer, 200, "application/octet-stream",
+        )["contentType"], "other")
+
+    def test_oidc_document_diagnostic_only_keeps_allowlisted_markers(self) -> None:
+        state = safe_oidc_document_state({
+            "readyState": "complete",
+            "bodyPresent": True,
+            "bodyTextLength": 41,
+            "formPresent": True,
+            "passwordFieldPresent": True,
+            "serverErrorTextPresent": True,
+            "pageText": "password=not-for-diagnostics",
+            "token": "must never escape",
+        })
+        self.assertEqual(state, {
+            "readyState": "complete",
+            "bodyPresent": True,
+            "bodyTextLength": 41,
+            "formPresent": True,
+            "usernameFieldPresent": False,
+            "passwordFieldPresent": True,
+            "otpFieldPresent": False,
+            "errorMessagePresent": False,
+            "signInTextPresent": False,
+            "temporaryFailureTextPresent": False,
+            "serverErrorTextPresent": True,
+        })
+        self.assertNotIn("pageText", state)
+        self.assertNotIn("token", state)
 
 
 @unittest.skipUnless(

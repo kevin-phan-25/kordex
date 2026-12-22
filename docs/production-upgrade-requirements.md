@@ -1,5 +1,7 @@
 # Production upgrade requirements and delivery plan
 
+# Maintenance phase audit correlation — 2026-12-22 (partial UPG-05/UPG-14/UPG-18): the disposable PDB-aware maintenance drill now correlates every durable Hub audit row to the operation's event sequence and phase, so repeated `Blocked` and `Draining` transitions remain valid while missing, mismatched, or duplicated sequence records fail. The drill paginates the operation query, verifies the signed complete organization export with `kordex-audit-verify`, and checks that an identical operation retry leaves its audit rows and signed export checkpoint unchanged. Bounded sanitized diagnostics are retained on pass or failure and uploaded by CI. Regression evidence: `python3 tests/integration/test_smoke_diagnostics.py -v` (19 passed), `go test ./internal/auditchain -count=1` (passed), Python compilation, workflow YAML parse, and targeted verifier build passed. Hosted PDB maintenance rerun is pending; no real-host package, kernel, or Kubernetes upgrade was executed, so UPG-05/UPG-14/UPG-18 remain partial and production upgrade support remains unqualified.
+
 # Bounded Agent renewal authority — 2026-12-21 (partial
 # UPG-04/UPG-05/UPG-09/UPG-14/UPG-18): the Agent keeps a distinct Ed25519
 # renewal key, bound by proof to the permanent managed-cluster ID, active

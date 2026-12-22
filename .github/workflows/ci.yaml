@@ -888,6 +888,14 @@ jobs:
         run: |
           docker exec ${{ job.services.postgres.id }} createdb -U postgres kordex_maintenance
           python3 tests/integration/maintenance_smoke.py
+      - name: Retain sanitized maintenance audit evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kordex-maintenance-audit-${{ github.sha }}
+          path: ${{ runner.temp }}/kordex-maintenance-smoke-evidence/maintenance-audit-verification.json
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Delete disposable cluster
         if: always()
         run: /tmp/kordex-kind delete cluster --name kordex-registration
