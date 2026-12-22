@@ -33,6 +33,7 @@ from smoke_diagnostics import (
     inventory_label_absent,
     inventory_label_matches_nodes,
     lease_holder_matches_registration,
+    maintenance_audit_is_complete,
     redact_diagnostic_text,
     shutdown_evidence_root,
     shutdown_evidence_summary,
@@ -1415,9 +1416,35 @@ func main() { _, key, err := ed25519.GenerateKey(rand.Reader); if err != nil { p
         assert not target_uids.intersection(p['metadata']['uid'] for p in remaining), 'workload was not evicted'
         events = completed['status']['events']
         assert completed['sequence'] == len(events)
-        assert {'Cordoning', 'Draining', 'VerifyingNode', 'VerifyingWorkloads', 'Uncordoning', 'Succeeded'} <= {e['phase'] for e in events}
+        expected_phases = {'Blocked', 'Cordoning', 'Draining', 'VerifyingNode',
+                           'VerifyingWorkloads', 'Uncordoning', 'Succeeded'}
+        assert expected_phases <= {e['phase'] for e in events}
+        audit_path = prefix+'/audit?search='+urllib.parse.quote(request['operationId'])+'&limit=100'
+        expected_audit_actions = {'maintenance.requested'} | {
+            'maintenance.'+event['phase'] for event in events
+        }
+        def maintenance_audit_ready():
+            entries = call('GET', audit_path).get('items', [])
+            return entries if maintenance_audit_is_complete(
+                entries, request['operationId'], expected_audit_actions) else None
+        audit_entries = wait_for(maintenance_audit_ready)
+        operation_audit = [entry for entry in audit_entries
+                           if entry.get('resourceId') == request['operationId']
+                           and entry.get('action', '').startswith('maintenance.')]
+        audit_identity = [(entry['id'], entry['eventHash']) for entry in operation_audit]
         again = call('POST', operations_path, request)
         assert again['phase']=='Succeeded' and again['command']==issued['command'], 'retry reissued an operation'
+        repeated_audit = call('GET', audit_path).get('items', [])
+        repeated_operation_audit = [(entry['id'], entry['eventHash']) for entry in repeated_audit
+                                    if entry.get('resourceId') == request['operationId']
+                                    and entry.get('action', '').startswith('maintenance.')]
+        assert repeated_operation_audit == audit_identity, 'idempotent retry appended duplicate maintenance audit events'
+        print('Durable maintenance audit verified: '+json.dumps({
+            'operationEvents': len(operation_audit),
+            'hashChained': all(entry.get('eventHash') and entry.get('previousHash')
+                               for entry in operation_audit),
+            'duplicateRetryAddedEvents': False,
+        }, sort_keys=True), flush=True)
         # Phase 4: real outbound agent target operations (one cluster),
         # durable staged progress, paused admission, two schedulers and signed cancellation.
         management_pods = json.loads(k('-n', namespace, 'get', 'pods', '-o', 'json'))['items']

@@ -12,6 +12,7 @@ from smoke_diagnostics import (
     inventory_label_absent,
     inventory_label_matches_nodes,
     lease_holder_matches_registration,
+    maintenance_audit_is_complete,
     redact_diagnostic_text,
     sanitized_tail,
     shutdown_evidence_root,
@@ -21,6 +22,25 @@ from smoke_diagnostics import (
 
 
 class SmokeDiagnosticsTests(unittest.TestCase):
+    def test_maintenance_audit_requires_unique_hash_chained_operation_events(self) -> None:
+        operation_id = 'operation-1'
+        expected = {'maintenance.requested', 'maintenance.Blocked', 'maintenance.Succeeded'}
+        entries = [
+            {'resourceId': operation_id, 'action': action,
+             'previousHash': 'a' * 64, 'eventHash': chr(ord('b') + index) * 64}
+            for index, action in enumerate(sorted(expected))
+        ]
+        self.assertTrue(maintenance_audit_is_complete(entries, operation_id, expected))
+        self.assertFalse(maintenance_audit_is_complete(entries[:-1], operation_id, expected))
+        self.assertFalse(maintenance_audit_is_complete(
+            entries + [entries[0]], operation_id, expected))
+        self.assertFalse(maintenance_audit_is_complete(
+            [{**entry, 'eventHash': ''} if entry['action'] == 'maintenance.Succeeded' else entry
+             for entry in entries], operation_id, expected))
+        self.assertFalse(maintenance_audit_is_complete(
+            [{**entry, 'resourceId': 'other-operation'} for entry in entries],
+            operation_id, expected))
+
     def test_restored_agent_wait_requires_a_sync_from_its_own_log(self) -> None:
         self.assertFalse(agent_inventory_sync_logged(""))
         self.assertFalse(agent_inventory_sync_logged(

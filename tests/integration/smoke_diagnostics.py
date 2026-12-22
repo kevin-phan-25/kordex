@@ -185,6 +185,28 @@ def lease_holder_matches_registration(lease, registration_id):
     return lease.get("spec", {}).get("holderIdentity") == registration_id
 
 
+def maintenance_audit_is_complete(items, operation_id: str, expected_actions) -> bool:
+    """Require one hash-chained Hub audit record for each expected operation action."""
+    expected = set(expected_actions)
+    if not operation_id or not expected:
+        return False
+    matching = [item for item in items
+                if item.get("resourceId") == operation_id
+                and str(item.get("action", "")).startswith("maintenance.")]
+    counts = {}
+    for item in matching:
+        action = item.get("action")
+        event_hash = item.get("eventHash", "")
+        previous_hash = item.get("previousHash", "")
+        if (not isinstance(action, str) or not isinstance(event_hash, str)
+                or not isinstance(previous_hash, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", event_hash)
+                or not re.fullmatch(r"[0-9a-f]{64}", previous_hash)):
+            return False
+        counts[action] = counts.get(action, 0) + 1
+    return all(counts.get(action) == 1 for action in expected)
+
+
 def sanitized_tail(log: TextIO, secrets: list[str], max_characters: int = 16_000) -> str:
     """Read only the bounded tail and redact known credentials before display."""
     if max_characters < 1:
