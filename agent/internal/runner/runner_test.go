@@ -47,6 +47,14 @@ func TestExpiredCommunicationIdentityRenewsWithBoundedClusterTrust(t *testing.T)
 			}
 			clock := time.Now().UTC().Truncate(time.Second)
 			commExpired := clock.Add(-outage)
+			localCommExpiry := &commExpired
+			expectedIdentityCalls := int32(0)
+			if outage == 72*time.Hour {
+				// Models a process stop after renewal trust was durably saved but
+				// before the updated communication-key expiry reached disk.
+				localCommExpiry = nil
+				expectedIdentityCalls = 1
+			}
 			trustExpires := clock.Add(20 * 24 * time.Hour)
 			var renewedPublic ed25519.PublicKey
 			var renewalCalls, identityCalls, reportCalls atomic.Int32
@@ -110,7 +118,7 @@ func TestExpiredCommunicationIdentityRenewsWithBoundedClusterTrust(t *testing.T)
 			initial := state.State{
 				ClusterID: registrationID, ConfiguredRegistrationID: registrationID, ManagedClusterID: managedID,
 				ClusterUID: clusterUID, PrivateKey: communication, RenewalPrivateKey: trustPrivate,
-				RenewalTrustExpiresAt: &trustExpires, IdentityExpiresAt: &commExpired,
+				RenewalTrustExpiresAt: &trustExpires, IdentityExpiresAt: localCommExpiry,
 			}
 			if err = stateStore.Save(context.Background(), &initial); err != nil {
 				t.Fatal(err)
@@ -123,8 +131,8 @@ func TestExpiredCommunicationIdentityRenewsWithBoundedClusterTrust(t *testing.T)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if renewalCalls.Load() != 1 || identityCalls.Load() != 0 || reportCalls.Load() != 1 {
-				t.Fatalf("unexpected renewal lifecycle: renew=%d ordinaryIdentity=%d reports=%d", renewalCalls.Load(), identityCalls.Load(), reportCalls.Load())
+			if renewalCalls.Load() != 1 || identityCalls.Load() != expectedIdentityCalls || reportCalls.Load() != 1 {
+				t.Fatalf("unexpected renewal lifecycle: renew=%d ordinaryIdentity=%d expectedIdentity=%d reports=%d", renewalCalls.Load(), identityCalls.Load(), expectedIdentityCalls, reportCalls.Load())
 			}
 			if len(saved.PendingKey) != 0 || saved.RenewalRequestID != "" || string(saved.PrivateKey) == string(communication) || string(saved.RenewalPrivateKey) != string(trustPrivate) || saved.IdentityExpiresAt == nil || !saved.IdentityExpiresAt.After(clock) {
 				t.Fatalf("renewal did not durably replace only the communication identity: pending=%t requestIDPresent=%t commRotated=%t trustRetained=%t expiryFuture=%t", len(saved.PendingKey) != 0, saved.RenewalRequestID != "", string(saved.PrivateKey) != string(communication), string(saved.RenewalPrivateKey) == string(trustPrivate), saved.IdentityExpiresAt != nil && saved.IdentityExpiresAt.After(clock))

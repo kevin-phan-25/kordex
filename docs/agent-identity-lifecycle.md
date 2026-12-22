@@ -97,9 +97,16 @@ saved policy during an incident unless an administrator explicitly changes it
 through the audited, strongly authenticated configuration API before a
 recovery request is pending. Never restore or reuse an
 expired private key to avoid that workflow.
-An unavailable Hub does not stop workloads, but a disconnection longer than
-the remaining identity lifetime will require authorized recovery before
-management synchronization resumes.
+An unavailable Hub does not stop workloads. After an Agent upgrade, an existing
+registration whose communication identity is still valid can authenticate to
+the Hub and provision bounded renewal trust automatically; its registration ID,
+cluster UID, audit history, and fencing state are preserved. A legacy identity
+that has already expired before renewal trust was established cannot bootstrap
+that trust and still requires the existing authorized recovery workflow once.
+After bounded renewal trust is established, an outage may exceed the
+communication-key lifetime and reconnect automatically while the separate
+renewal authority remains valid. Expired or revoked renewal authority still
+requires audited recovery.
 
 The renewal implementation has focused Agent runtime tests and a disposable
 PostgreSQL-backed HTTP API test covering trust registration/rotation, expired

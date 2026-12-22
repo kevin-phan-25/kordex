@@ -84,6 +84,9 @@ func (r *Runner) ensureRenewalTrust(ctx context.Context, s *state.State, communi
 		return fmt.Errorf("renewal authorization expired; audited registration recovery is required")
 	}
 	rotating := len(s.RenewalPrivateKey) != 0
+	if rotating && (s.RenewalTrustExpiresAt == nil || !s.RenewalTrustExpiresAt.After(r.now())) {
+		return fmt.Errorf("renewal authorization is missing or expired")
+	}
 	if rotating && s.PendingRenewalPrivateKey == nil && s.RenewalTrustExpiresAt.Sub(r.now()) > r.renewalTrustRotationWindow() {
 		return nil
 	}
@@ -434,14 +437,30 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 	private := ed25519.PrivateKey(s.PrivateKey)
 	stage = "hub_identity_read"
 	var identity protocol.Identity
+	renewalAttempted := false
 	if trustedOfflineRenewal && s.IdentityExpiresAt != nil && r.now().After(s.IdentityExpiresAt.Add(protocol.ClockSkew)) {
 		stage = "identity_renewal"
+		renewalAttempted = true
 		identity, err = r.renewCommunicationIdentity(ctx, &s)
 		if err == nil {
 			private = ed25519.PrivateKey(s.PrivateKey)
 		}
 	} else {
 		identity, err = r.Client.Identity(ctx, private)
+	}
+	// A crash after saving renewal trust but before saving communication-key
+	// expiry can leave a valid trust key paired with no local expiry timestamp.
+	// If the Hub then rejects the old communication key, use only the dedicated
+	// renewal endpoint; its durable registration, UID, expiry, replay, and CAS
+	// checks remain authoritative. A rejected renewal can still enter the normal
+	// audited recovery path below.
+	if !renewalAttempted && trustedOfflineRenewal && authorizationDenied(err) {
+		stage = "identity_renewal"
+		renewalAttempted = true
+		identity, err = r.renewCommunicationIdentity(ctx, &s)
+		if err == nil {
+			private = ed25519.PrivateKey(s.PrivateKey)
+		}
 	}
 	recoveryAttempted := false
 	if authorizationDenied(err) || s.RecoveryPending {
