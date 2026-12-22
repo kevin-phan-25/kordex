@@ -923,7 +923,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y libnss3-tools
-          python3 -m pip install --disable-pip-version-check playwright==1.56.0 pexpect==4.9.0 ptyprocess==0.7.0
+          python3 -m pip install --disable-pip-version-check playwright==1.56.0 pexpect==4.9.0 ptyprocess==0.7.0 PyYAML==6.0.2
           python3 -m playwright install --with-deps chromium
           python3 - <<'PY' >> "$GITHUB_ENV"
           from playwright.sync_api import sync_playwright
@@ -939,7 +939,7 @@ jobs:
       - name: Verify recovery MFA stage evidence and authorization contract
         run: python3 -m unittest tests.integration.test_quickstart_recovery_auth -v
       - name: Verify isolated network CIDR discovery handles optional Docker IPAM metadata
-        run: python3 -m unittest tests.integration.test_quickstart_network_boundary -v
+        run: python3 -m unittest tests.integration.test_quickstart_network_boundary tests.integration.test_quickstart_relay_fixture -v
       - name: Set isolated Kubernetes client config
         run: echo "KUBECONFIG=$RUNNER_TEMP/kordex-quickstart.kubeconfig" >> "$GITHUB_ENV"
       - name: Create an isolated Hub and three managed Kubernetes clusters

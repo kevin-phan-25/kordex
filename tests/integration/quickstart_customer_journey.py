@@ -27,6 +27,7 @@ from urllib.error import URLError
 from urllib.parse import parse_qs, urlsplit, urlencode, quote
 from urllib.request import urlopen
 
+import yaml
 from playwright.sync_api import Browser, Page, sync_playwright
 
 
@@ -47,6 +48,12 @@ from tests.integration.quickstart_recovery_auth import (  # noqa: E402
     write_recovery_stepup_diagnostic,
 )
 from tests.integration.quickstart_network_boundary import PrivateRoute  # noqa: E402
+from tests.integration.quickstart_relay_fixture import (  # noqa: E402
+    count_ready_relay_endpoints,
+    find_helm_owned_relay_deployment,
+    relay_release_selector,
+    validate_relay_nodeport_service,
+)
 from scripts.kordex_relay_profile import render_relay_manifests  # noqa: E402
 
 SOURCE_SHA = os.environ["GITHUB_SHA"]
@@ -57,6 +64,9 @@ PASSWORD = secrets.token_urlsafe(32) + "Aa1!"
 HUB = "kordex-qs-hub"
 SPOKES = ("kordex-qs-spoke-a", "kordex-qs-spoke-b", "kordex-qs-spoke-c")
 NAMESPACE = "kordex-qs"
+RELAY_RELEASE = "kordex-agent-relay"
+RELAY_NAMESPACE = "kordex-relay"
+RELAY_NODEPORT_SERVICE = "kordex-agent-relay"
 IMAGE_REPOSITORIES = {
     "control-plane": "localhost:5000/kordex-control-plane:ci",
     "dashboard": "localhost:5000/kordex-dashboard:ci",
@@ -215,6 +225,43 @@ def run(args: list[str], *, timeout: int = 300, check: bool = True,
     if check and result.returncode:
         raise RuntimeError(f"{Path(args[0]).name} failed ({result.returncode}): {result.stderr[-2000:]}")
     return result
+
+
+def discover_relay_deployment(context: str) -> dict[str, Any]:
+    selector = relay_release_selector(RELAY_RELEASE)
+    selector_text = ",".join(f"{key}={value}" for key, value in selector.items())
+    deployments = json.loads(run([
+        "kubectl", "--context", context, "-n", RELAY_NAMESPACE, "get", "deployments",
+        "-l", selector_text, "-o", "json",
+    ]).stdout)
+    releases = json.loads(run([
+        "helm", "list", "--kube-context", context, "--all-namespaces",
+        "--filter", f"^{RELAY_RELEASE}$", "--output", "json",
+    ]).stdout)
+    release_manifest = run([
+        "helm", "get", "manifest", RELAY_RELEASE, "--kube-context", context, "--namespace", RELAY_NAMESPACE,
+    ]).stdout
+    manifest_objects = [item for item in yaml.safe_load_all(release_manifest) if isinstance(item, dict)]
+    return find_helm_owned_relay_deployment(
+        deployments, releases, manifest_objects,
+        release_name=RELAY_RELEASE, namespace=RELAY_NAMESPACE,
+    )
+
+
+def verify_relay_nodeport_service(context: str, deployment: dict[str, Any]) -> dict[str, Any]:
+    service = json.loads(run([
+        "kubectl", "--context", context, "-n", RELAY_NAMESPACE, "get", "service",
+        RELAY_NODEPORT_SERVICE, "-o", "json",
+    ]).stdout)
+    service_name = validate_relay_nodeport_service(
+        service, deployment, namespace=RELAY_NAMESPACE, release_name=RELAY_RELEASE,
+    )
+    slices = json.loads(run([
+        "kubectl", "--context", context, "-n", RELAY_NAMESPACE, "get", "endpointslices",
+        "-l", f"kubernetes.io/service-name={service_name}", "-o", "json",
+    ]).stdout)
+    ready_endpoints = count_ready_relay_endpoints(slices, service_name)
+    return {"serviceName": service_name, "readyEndpoints": ready_endpoints}
 
 
 def copy_cli_fixture() -> Path:
@@ -1366,7 +1413,7 @@ def install_routed_private_relay(
         raise RuntimeError("Private relay test credentials are not stored owner-only")
 
     hub_context = f"kind-{HUB}"
-    relay_namespace = "kordex-relay"
+    relay_namespace = RELAY_NAMESPACE
     server_secret = "kordex-relay-server-tls"
     ca_secret = "kordex-relay-client-ca"
     client_secret = "kordex-agent-relay-mtls"
@@ -1417,7 +1464,7 @@ def install_routed_private_relay(
     cluster_mapping = json.dumps([{"identity": client_identity, "clusterId": cluster_id, "enabled": True}],
                                  separators=(",", ":"), sort_keys=True)
     allowed_source = str(route.private_subnet)
-    helm_base = ["helm", "upgrade", "--install", "kordex-agent-relay",
+    helm_base = ["helm", "upgrade", "--install", RELAY_RELEASE,
                  str(ROOT / "deployments/helm/kordex-agent-relay"), "--kube-context", hub_context,
                  "--namespace", relay_namespace, "--wait", "--timeout", "180s",
                  "--set", f"image.repository={repository}", "--set", f"image.digest={build['manifestDigest']}",
@@ -1431,21 +1478,13 @@ def install_routed_private_relay(
     run(helm_base, timeout=240)
     service_manifest = render_relay_manifests(
         "nodeport", relay_hostname, [allowed_source], namespace=relay_namespace,
-        release_name="kordex-agent-relay", service_name="kordex-agent-relay", node_port=32443,
+        release_name=RELAY_RELEASE, service_name=RELAY_NODEPORT_SERVICE, node_port=32443,
     )
     run(["kubectl", "--context", hub_context, "apply", "-f", "-"], input_text=service_manifest)
-    relay_service = json.loads(run([
-        "kubectl", "--context", hub_context, "-n", relay_namespace, "get", "service",
-        "kordex-agent-relay", "-o", "json",
-    ]).stdout)
-    service_ports = relay_service.get("spec", {}).get("ports", [])
-    if (relay_service.get("spec", {}).get("type") != "NodePort" or len(service_ports) != 1
-            or int(service_ports[0].get("nodePort", 0)) != 32443
-            or int(service_ports[0].get("targetPort", 0)) != 8443
-            or relay_service.get("spec", {}).get("externalTrafficPolicy") != "Local"):
-        raise RuntimeError("The isolated relay NodePort does not match the reviewed private exposure profile")
+    relay_deployment = discover_relay_deployment(hub_context)
     run(["kubectl", "--context", hub_context, "-n", relay_namespace, "rollout", "status",
-         "deployment/kordex-agent-relay", "--timeout=180s"], timeout=220)
+         f"deployment/{relay_deployment['metadata']['name']}", "--timeout=180s"], timeout=220)
+    service_evidence = verify_relay_nodeport_service(hub_context, relay_deployment)
 
     # The isolated managed cluster uses its cluster-local DNS to resolve the
     # private relay name. No laptop /etc/hosts override is involved.
@@ -1485,6 +1524,8 @@ def install_routed_private_relay(
         "result": "PASS", "profile": "private mTLS Agent relay over an isolated routed network",
         "initialEnrollmentEndpoint": direct_endpoint,
         "endpoint": relay_endpoint, "serverName": relay_hostname,
+        "helmRelease": RELAY_RELEASE, "deploymentName": relay_deployment["metadata"]["name"],
+        "service": service_evidence,
         "clusterSpecificIdentityMapping": True, "maintenanceEnabled": maintenance_enabled,
         "relayImage": build, "servicePort": 443, "nodePort": 32443,
         "networkPolicyAllowedSourceCIDR": allowed_source,
@@ -1593,12 +1634,15 @@ def create_private_client_identity(state_dir: Path, identity: str) -> tuple[Path
 def set_relay_mapping(identity: str, cluster_id: str, enabled: bool) -> None:
     mapping = json.dumps([{"identity": identity, "clusterId": cluster_id, "enabled": enabled}],
                          separators=(",", ":"), sort_keys=True)
-    run(["helm", "upgrade", "--install", "kordex-agent-relay",
+    run(["helm", "upgrade", "--install", RELAY_RELEASE,
          str(ROOT / "deployments/helm/kordex-agent-relay"), "--kube-context", f"kind-{HUB}",
-         "--namespace", "kordex-relay", "--reuse-values", "--wait", "--timeout", "180s",
+         "--namespace", RELAY_NAMESPACE, "--reuse-values", "--wait", "--timeout", "180s",
          "--set-json", f"clientMappings={mapping}"], timeout=240)
-    run(["kubectl", "--context", f"kind-{HUB}", "-n", "kordex-relay", "rollout", "status",
-         "deployment/kordex-agent-relay", "--timeout=180s"], timeout=220)
+    hub_context = f"kind-{HUB}"
+    deployment = discover_relay_deployment(hub_context)
+    run(["kubectl", "--context", hub_context, "-n", RELAY_NAMESPACE, "rollout", "status",
+         f"deployment/{deployment['metadata']['name']}", "--timeout=180s"], timeout=220)
+    verify_relay_nodeport_service(hub_context, deployment)
 
 
 def main() -> int:
@@ -1765,10 +1809,13 @@ def main() -> int:
             "automaticReconnectCheck": recovered_check,
         }
 
-        run(["kubectl", "--context", f"kind-{HUB}", "-n", "kordex-relay", "rollout", "restart",
-             "deployment/kordex-agent-relay"])
-        run(["kubectl", "--context", f"kind-{HUB}", "-n", "kordex-relay", "rollout", "status",
-             "deployment/kordex-agent-relay", "--timeout=180s"], timeout=220)
+        relay_deployment = discover_relay_deployment(f"kind-{HUB}")
+        relay_deployment_name = relay_deployment["metadata"]["name"]
+        run(["kubectl", "--context", f"kind-{HUB}", "-n", RELAY_NAMESPACE, "rollout", "restart",
+             f"deployment/{relay_deployment_name}"])
+        run(["kubectl", "--context", f"kind-{HUB}", "-n", RELAY_NAMESPACE, "rollout", "status",
+             f"deployment/{relay_deployment_name}", "--timeout=180s"], timeout=220)
+        verify_relay_nodeport_service(f"kind-{HUB}", relay_deployment)
         post_relay_restart = run_agent_connectivity_check(
             contexts[SPOKES[2]], get_spoke_agent_deployment(contexts[SPOKES[2]]), approved_relay_cidr,
         )
