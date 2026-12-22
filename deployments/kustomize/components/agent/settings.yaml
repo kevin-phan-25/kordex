@@ -16,6 +16,7 @@ data:
   transferMTLSServerName: ""
   maintenanceEnabled: "false"
   identityRenewalWindow: 12h
+  renewalTrustRotationWindow: 168h
   gatewayAuthRequired: "false"
   mtlsEnabled: "false"
   otelExporterOtlpEndpoint: ""

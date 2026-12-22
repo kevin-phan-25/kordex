@@ -41,6 +41,8 @@ func Routes() []Route {
 		{http.MethodGet, "/v1/agent/identity"},
 		{http.MethodPost, "/v1/agent/enroll"},
 		{http.MethodPost, "/v1/agent/rotate"},
+		{http.MethodPost, "/v1/agent/renewal-trust"},
+		{http.MethodPost, "/v1/agent/renew"},
 		{http.MethodPost, "/v1/agent/report"},
 		{http.MethodPost, "/v1/agent/operations/sync"},
 		{http.MethodPost, "/v1/agent/workload-logs/sync"},

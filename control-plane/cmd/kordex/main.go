@@ -57,6 +57,7 @@ func run(logger *slog.Logger) error {
 		return errors.New("database connection failed; verify configuration and availability")
 	}
 	db.RequireTwoPersonRecovery = cfg.RequireTwoPersonRecovery
+	db.AgentRenewalTrustLifetime = cfg.AgentRenewalTrustLifetime
 	defer db.Close()
 	if *migrate {
 		if err := db.Migrate(startup); err != nil {

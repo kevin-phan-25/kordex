@@ -71,6 +71,11 @@ spec:
                 configMapKeyRef:
                   name: kordex-agent-settings
                   key: identityRenewalWindow
+            - name: KORDEX_AGENT_RENEWAL_TRUST_ROTATION_WINDOW
+              valueFrom:
+                configMapKeyRef:
+                  name: kordex-agent-settings
+                  key: renewalTrustRotationWindow
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               valueFrom:
                 configMapKeyRef:

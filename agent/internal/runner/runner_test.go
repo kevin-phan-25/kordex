@@ -24,6 +24,283 @@ import (
 
 type collector struct{}
 
+type renewalCollector struct{ uid string }
+
+func (c renewalCollector) ClusterUID(context.Context) (string, error) { return c.uid, nil }
+func (c renewalCollector) Collect(context.Context) (protocol.Report, error) {
+	return protocol.Report{ClusterUID: c.uid, ObservedAt: time.Now().UTC(), KubernetesVersion: "v1.35.0", Nodes: []protocol.Node{}}, nil
+}
+
+func TestExpiredCommunicationIdentityRenewsWithBoundedClusterTrust(t *testing.T) {
+	for _, outage := range []time.Duration{25 * time.Hour, 72 * time.Hour, 7 * 24 * time.Hour} {
+		t.Run(outage.String(), func(t *testing.T) {
+			const registrationID = "80bd80f9-f097-4474-86f4-b80986fd5423"
+			const managedID = "55555555-5555-4555-8555-555555555555"
+			const clusterUID = "f5555555-5555-4555-8555-555555555555"
+			_, communication, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			trustPublic, trustPrivate, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			clock := time.Now().UTC().Truncate(time.Second)
+			commExpired := clock.Add(-outage)
+			localCommExpiry := &commExpired
+			expectedIdentityCalls := int32(0)
+			if outage == 72*time.Hour {
+				// Models a process stop after renewal trust was durably saved but
+				// before the updated communication-key expiry reached disk.
+				localCommExpiry = nil
+				expectedIdentityCalls = 1
+			}
+			trustExpires := clock.Add(20 * 24 * time.Hour)
+			var renewedPublic ed25519.PublicKey
+			var renewalCalls, identityCalls, reportCalls atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				body, readErr := io.ReadAll(req.Body)
+				if readErr != nil {
+					t.Error(readErr)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if req.Header.Get("X-Kordex-Cluster") != registrationID {
+					t.Errorf("renewal used wrong registration identity %q", req.Header.Get("X-Kordex-Cluster"))
+				}
+				switch req.URL.Path {
+				case "/v1/agent/identity":
+					identityCalls.Add(1)
+					if len(renewedPublic) == 0 || !protocol.Verify(req, renewedPublic, body, time.Now()) {
+						w.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+					_ = json.NewEncoder(w).Encode(protocol.Identity{ClusterID: registrationID, RegistrationID: registrationID, ManagedClusterID: managedID, KeyID: protocol.KeyID(renewedPublic), ExpiresAt: clock.Add(24 * time.Hour), RenewalTrustEnabled: true, RenewalTrustExpiresAt: &trustExpires})
+				case "/v1/agent/renew":
+					renewalCalls.Add(1)
+					if !protocol.Verify(req, trustPublic, body, time.Now()) {
+						t.Error("renewal endpoint did not authenticate the separate renewal key")
+						w.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+					var input protocol.IdentityRenewalRequest
+					if json.Unmarshal(body, &input) != nil || input.ClusterUID != clusterUID || !protocol.ValidUUID(input.RequestID) || input.ExpectedCurrentKey != protocol.KeyID(communication.Public().(ed25519.PublicKey)) {
+						t.Errorf("invalid cluster-bound renewal request: %+v", input)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					newPublic, decodeErr := protocol.DecodeKey(input.PublicKey)
+					if decodeErr != nil || !protocol.VerifyProof(newPublic, protocol.IdentityRenewalMessage(managedID, registrationID, clusterUID, protocol.KeyID(trustPublic), input.ExpectedCurrentKey, input.RequestID, protocol.KeyID(newPublic), input.PublicKey), input.Proof) {
+						t.Error("renewal request did not prove possession of the next communication key")
+						w.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+					renewedPublic = newPublic
+					_ = json.NewEncoder(w).Encode(protocol.Identity{ClusterID: registrationID, RegistrationID: registrationID, ManagedClusterID: managedID, KeyID: protocol.KeyID(newPublic), ExpiresAt: clock.Add(24 * time.Hour), RenewalTrustEnabled: true, RenewalTrustExpiresAt: &trustExpires})
+				case "/v1/agent/report":
+					if len(renewedPublic) == 0 || !protocol.Verify(req, renewedPublic, body, time.Now()) {
+						w.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+					reportCalls.Add(1)
+					w.WriteHeader(http.StatusAccepted)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+			remote, err := client.New(server.URL, registrationID, false, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			remote.HTTP = server.Client()
+			stateStore := state.FileStore{Path: filepath.Join(t.TempDir(), "identity.json")}
+			initial := state.State{
+				ClusterID: registrationID, ConfiguredRegistrationID: registrationID, ManagedClusterID: managedID,
+				ClusterUID: clusterUID, PrivateKey: communication, RenewalPrivateKey: trustPrivate,
+				RenewalTrustExpiresAt: &trustExpires, IdentityExpiresAt: localCommExpiry,
+			}
+			if err = stateStore.Save(context.Background(), &initial); err != nil {
+				t.Fatal(err)
+			}
+			worker := Runner{Client: remote, Store: stateStore, Collector: renewalCollector{uid: clusterUID}, Clock: func() time.Time { return clock }, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))}
+			if err = worker.Step(context.Background()); err != nil {
+				t.Fatalf("expired communication key did not renew through bounded cluster trust: %v", err)
+			}
+			saved, err := stateStore.Load(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if renewalCalls.Load() != 1 || identityCalls.Load() != expectedIdentityCalls || reportCalls.Load() != 1 {
+				t.Fatalf("unexpected renewal lifecycle: renew=%d ordinaryIdentity=%d expectedIdentity=%d reports=%d", renewalCalls.Load(), identityCalls.Load(), expectedIdentityCalls, reportCalls.Load())
+			}
+			if len(saved.PendingKey) != 0 || saved.RenewalRequestID != "" || string(saved.PrivateKey) == string(communication) || string(saved.RenewalPrivateKey) != string(trustPrivate) || saved.IdentityExpiresAt == nil || !saved.IdentityExpiresAt.After(clock) {
+				t.Fatalf("renewal did not durably replace only the communication identity: pending=%t requestIDPresent=%t commRotated=%t trustRetained=%t expiryFuture=%t", len(saved.PendingKey) != 0, saved.RenewalRequestID != "", string(saved.PrivateKey) != string(communication), string(saved.RenewalPrivateKey) == string(trustPrivate), saved.IdentityExpiresAt != nil && saved.IdentityExpiresAt.After(clock))
+			}
+			if _, err = remote.Identity(context.Background(), trustPrivate); err == nil {
+				t.Fatal("renewal trust key authenticated an ordinary identity API route")
+			}
+		})
+	}
+}
+
+func TestPreRenewalAgentStateBootstrapsTrustWithoutChangingRegistration(t *testing.T) {
+	const registrationID = "80bd80f9-f097-4474-86f4-b80986fd5423"
+	const managedID = "55555555-5555-4555-8555-555555555555"
+	const clusterUID = "f5555555-5555-4555-8555-555555555555"
+	_, communication, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := time.Now().UTC().Truncate(time.Second)
+	identityExpiry := clock.Add(18 * time.Hour)
+	trustExpiry := clock.Add(protocol.RenewalTrustLifetime)
+	var registeredTrustKey ed25519.PublicKey
+	var trustRegistrations, reports atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		body, readErr := io.ReadAll(req.Body)
+		if readErr != nil {
+			t.Error(readErr)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch req.URL.Path {
+		case "/v1/agent/identity":
+			if !protocol.Verify(req, communication.Public().(ed25519.PublicKey), body, time.Now()) {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(protocol.Identity{
+				ClusterID: registrationID, RegistrationID: registrationID, ManagedClusterID: managedID,
+				KeyID: protocol.KeyID(communication.Public().(ed25519.PublicKey)), ExpiresAt: identityExpiry,
+				RenewalTrustEnabled: true,
+			})
+		case "/v1/agent/renewal-trust":
+			if !protocol.Verify(req, communication.Public().(ed25519.PublicKey), body, time.Now()) {
+				t.Error("legacy communication identity did not authenticate renewal-trust provisioning")
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			var input protocol.RenewalTrustRegistration
+			if json.Unmarshal(body, &input) != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			public, decodeErr := protocol.DecodeKey(input.PublicKey)
+			if decodeErr != nil || input.KeyID != protocol.KeyID(public) || !protocol.VerifyProof(public, protocol.RenewalTrustMessage(managedID, registrationID, clusterUID, input.KeyID, input.PublicKey), input.Proof) {
+				t.Error("renewal trust was not bound to the existing permanent cluster, registration, and Kubernetes UID")
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			registeredTrustKey = public
+			trustRegistrations.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]time.Time{"expiresAt": trustExpiry})
+		case "/v1/agent/report":
+			if registeredTrustKey == nil || !protocol.Verify(req, communication.Public().(ed25519.PublicKey), body, time.Now()) {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			reports.Add(1)
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	remote, err := client.New(server.URL, registrationID, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote.HTTP = server.Client()
+	stateStore := state.FileStore{Path: filepath.Join(t.TempDir(), "identity.json")}
+	legacyState := state.State{
+		ClusterID: registrationID, ConfiguredRegistrationID: registrationID, ManagedClusterID: managedID,
+		ClusterUID: clusterUID, PrivateKey: communication, IdentityExpiresAt: &identityExpiry,
+	}
+	if err = stateStore.Save(context.Background(), &legacyState); err != nil {
+		t.Fatal(err)
+	}
+	worker := Runner{Client: remote, Store: stateStore, Collector: renewalCollector{uid: clusterUID}, Clock: func() time.Time { return clock }}
+	if err = worker.Step(context.Background()); err != nil {
+		t.Fatalf("active pre-renewal Agent did not upgrade its renewal trust: %v", err)
+	}
+	saved, err := stateStore.Load(context.Background())
+	if err != nil || trustRegistrations.Load() != 1 || reports.Load() != 1 {
+		t.Fatalf("legacy registration did not provision bounded trust and synchronize: trustRegistrations=%d reports=%d err=%v", trustRegistrations.Load(), reports.Load(), err)
+	}
+	if saved.ClusterID != registrationID || saved.ConfiguredRegistrationID != registrationID || saved.ManagedClusterID != managedID || saved.ClusterUID != clusterUID || string(saved.PrivateKey) != string(communication) || len(saved.RenewalPrivateKey) != ed25519.PrivateKeySize || saved.RenewalTrustExpiresAt == nil || !saved.RenewalTrustExpiresAt.Equal(trustExpiry) {
+		t.Fatal("renewal-trust upgrade changed the existing registration or failed to persist distinct bounded trust")
+	}
+}
+
+func TestExpiredRenewalAuthorizationRequiresAuditedRecovery(t *testing.T) {
+	const registrationID = "80bd80f9-f097-4474-86f4-b80986fd5423"
+	_, communication, _ := ed25519.GenerateKey(rand.Reader)
+	_, trust, _ := ed25519.GenerateKey(rand.Reader)
+	clock := time.Now().UTC()
+	commExpiry, trustExpiry := clock.Add(-time.Hour), clock.Add(-time.Minute)
+	var renewals atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/v1/agent/renew" {
+			renewals.Add(1)
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
+	remote, err := client.New(server.URL, registrationID, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote.HTTP = server.Client()
+	stateStore := state.FileStore{Path: filepath.Join(t.TempDir(), "identity.json")}
+	initial := state.State{ClusterID: registrationID, ConfiguredRegistrationID: registrationID, ClusterUID: "33333333-3333-4333-8333-333333333333", PrivateKey: communication, RenewalPrivateKey: trust, RenewalTrustExpiresAt: &trustExpiry, IdentityExpiresAt: &commExpiry}
+	if err = stateStore.Save(context.Background(), &initial); err != nil {
+		t.Fatal(err)
+	}
+	worker := Runner{Client: remote, Store: stateStore, Collector: renewalCollector{uid: initial.ClusterUID}, Clock: func() time.Time { return clock }}
+	if err = worker.Step(context.Background()); err == nil || !strings.Contains(err.Error(), "supported registration recovery required") {
+		t.Fatalf("expired renewal authorization did not fail closed into guided recovery: error=%t", err != nil)
+	}
+	if renewals.Load() != 0 {
+		t.Fatal("expired renewal credential was used")
+	}
+}
+
+func TestRejectedRenewalAuthorizationIsRecordedInsteadOfMisreportedAsOrdinaryExpiry(t *testing.T) {
+	const registrationID = "80bd80f9-f097-4474-86f4-b80986fd5423"
+	const clusterUID = "33333333-3333-4333-8333-333333333333"
+	_, communication, _ := ed25519.GenerateKey(rand.Reader)
+	_, trust, _ := ed25519.GenerateKey(rand.Reader)
+	clock := time.Now().UTC()
+	commExpiry, trustExpiry := clock.Add(-time.Hour), clock.Add(24*time.Hour)
+	var renewals atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/v1/agent/renew" {
+			renewals.Add(1)
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
+	remote, err := client.New(server.URL, registrationID, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote.HTTP = server.Client()
+	store := state.FileStore{Path: filepath.Join(t.TempDir(), "identity.json")}
+	initial := state.State{ClusterID: registrationID, ConfiguredRegistrationID: registrationID, ClusterUID: clusterUID, PrivateKey: communication, RenewalPrivateKey: trust, RenewalTrustExpiresAt: &trustExpiry, IdentityExpiresAt: &commExpiry}
+	if err = store.Save(context.Background(), &initial); err != nil {
+		t.Fatal(err)
+	}
+	worker := Runner{Client: remote, Store: store, Collector: renewalCollector{uid: clusterUID}, Clock: func() time.Time { return clock }}
+	if err = worker.Step(context.Background()); err == nil {
+		t.Fatal("rejected renewal unexpectedly succeeded")
+	}
+	saved, err := store.Load(context.Background())
+	if err != nil || renewals.Load() != 1 || saved.IdentityLastRenewalFailureCode != "renewal_rejected" || saved.IdentityLastRenewalFailureAt == nil {
+		t.Fatalf("rejected bounded renewal credential was misclassified or lost: failureCode=%q failureTimePresent=%t requests=%d loadError=%t", saved.IdentityLastRenewalFailureCode, saved.IdentityLastRenewalFailureAt != nil, renewals.Load(), err != nil)
+	}
+}
+
 func TestSafeStepFailureCodeClassifiesReportRejectionsWithoutReflectingServerText(t *testing.T) {
 	tests := []struct {
 		name  string

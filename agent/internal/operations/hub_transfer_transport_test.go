@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"kordex.local/agent/internal/client"
 	"kordex.local/agent/internal/state"
@@ -22,10 +23,26 @@ func TestHubTransferTransportIsDurableAndRegistrationBound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	_, renewalKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, pendingRenewalKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, pendingCommunicationKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	renewalExpires := time.Now().UTC().Add(30 * 24 * time.Hour)
 	store := state.FileStore{Path: filepath.Join(t.TempDir(), "identity.json")}
 	saved := state.State{
 		ClusterID: registrationID, ConfiguredRegistrationID: oldRegistrationID,
 		ManagedClusterID: managedClusterID, ClusterUID: "immutable-kubernetes-uid", PrivateKey: privateKey,
+		PendingKey:        pendingCommunicationKey,
+		RenewalPrivateKey: renewalKey, PendingRenewalPrivateKey: pendingRenewalKey,
+		RenewalTrustExpiresAt: &renewalExpires, RenewalRequestID: "22222222-2222-4222-8222-222222222222",
 	}
 	if err = store.Save(context.Background(), &saved); err != nil {
 		t.Fatal(err)
@@ -37,7 +54,7 @@ func TestHubTransferTransportIsDurableAndRegistrationBound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !restarted.HubTransferTransport || restarted.ClusterID != registrationID || restarted.ManagedClusterID != managedClusterID || restarted.ConfiguredRegistrationID != oldRegistrationID {
+	if !restarted.HubTransferTransport || restarted.ClusterID != registrationID || restarted.ManagedClusterID != managedClusterID || restarted.ConfiguredRegistrationID != oldRegistrationID || len(restarted.RenewalPrivateKey) != 0 || len(restarted.PendingRenewalPrivateKey) != 0 || restarted.RenewalTrustExpiresAt != nil || restarted.RenewalRequestID != "" {
 		t.Fatalf("durable transfer transport changed registration anchors: %+v", restarted)
 	}
 	if err = persistHubTransferTransport(context.Background(), store, registrationID, managedClusterID); err != nil {

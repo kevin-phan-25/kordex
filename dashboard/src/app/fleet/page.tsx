@@ -218,13 +218,19 @@ export default async function FleetPage({
                             {cluster.agentIdentityStatus && cluster.agentIdentityStatus !== 'Valid' && (
                               <Status value={cluster.agentIdentityStatus} />
                             )}
+                            {cluster.agentRenewalStatus && !['Valid', 'NotConfigured', 'Unknown'].includes(cluster.agentRenewalStatus) && (
+                              <Status value={cluster.agentRenewalStatus} />
+                            )}
                           </div>
-                          {cluster.agentIdentityStatus === 'Expired' && (
+                          {cluster.agentIdentityStatus === 'Expired' && cluster.agentRenewalStatus !== 'RenewalPending' && (
                             <div className="secondary-cell">
                               <Link className="table-link" href={`/recovery/identity?clusterId=${encodeURIComponent(cluster.id)}`}>
                                 Recover expired identity
                               </Link>
                             </div>
+                          )}
+                          {cluster.agentRenewalStatus === 'RenewalPending' && (
+                            <div className="secondary-cell">Communication key expired; reconnecting Agent can renew automatically.</div>
                           )}
                         </td>
                         <td>

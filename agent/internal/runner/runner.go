@@ -39,18 +39,20 @@ type IdentityLifecycleObserver interface {
 	RecordIdentityLifecycle(expiresAt, lastRotatedAt, lastFailureAt *time.Time, failureCode string, renewalWindow time.Duration)
 }
 type Runner struct {
-	Operations      OperationBridge
-	Recovery        RegistrationRecoveryBridge
-	Logs            OperationBridge
-	Observer        CycleObserver
-	Client          *client.Client
-	TransferClient  *client.Client
-	Store           state.Store
-	Collector       Collector
-	EnrollmentToken string
-	Logger          *slog.Logger
-	Interval        time.Duration
-	RenewalWindow   time.Duration
+	Operations                 OperationBridge
+	Recovery                   RegistrationRecoveryBridge
+	Logs                       OperationBridge
+	Observer                   CycleObserver
+	Client                     *client.Client
+	TransferClient             *client.Client
+	Store                      state.Store
+	Collector                  Collector
+	EnrollmentToken            string
+	Logger                     *slog.Logger
+	Interval                   time.Duration
+	RenewalWindow              time.Duration
+	RenewalTrustRotationWindow time.Duration
+	Clock                      func() time.Time
 }
 
 const maximumRetryBackoff = 5 * time.Minute
@@ -63,6 +65,132 @@ func (r *Runner) renewalWindow() time.Duration {
 	return r.RenewalWindow
 }
 
+func (r *Runner) now() time.Time {
+	if r.Clock != nil {
+		return r.Clock().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (r *Runner) renewalTrustRotationWindow() time.Duration {
+	if r.RenewalTrustRotationWindow <= 0 {
+		return protocol.RenewalTrustRotationWindow
+	}
+	return r.RenewalTrustRotationWindow
+}
+
+func (r *Runner) ensureRenewalTrust(ctx context.Context, s *state.State, communicationKey ed25519.PrivateKey) error {
+	if s.RenewalTrustExpiresAt != nil && !s.RenewalTrustExpiresAt.After(r.now()) {
+		return fmt.Errorf("renewal authorization expired; audited registration recovery is required")
+	}
+	rotating := len(s.RenewalPrivateKey) != 0
+	if rotating && (s.RenewalTrustExpiresAt == nil || !s.RenewalTrustExpiresAt.After(r.now())) {
+		return fmt.Errorf("renewal authorization is missing or expired")
+	}
+	if rotating && s.PendingRenewalPrivateKey == nil && s.RenewalTrustExpiresAt.Sub(r.now()) > r.renewalTrustRotationWindow() {
+		return nil
+	}
+	if len(s.PendingRenewalPrivateKey) == 0 {
+		_, key, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			return err
+		}
+		s.PendingRenewalPrivateKey = key
+		if err = r.Store.Save(ctx, s); err != nil {
+			return fmt.Errorf("persist pending renewal trust key: %w", err)
+		}
+	}
+	newKey := ed25519.PrivateKey(s.PendingRenewalPrivateKey)
+	public := newKey.Public().(ed25519.PublicKey)
+	encoded := protocol.EncodeKey(public)
+	input := protocol.RenewalTrustRegistration{KeyID: protocol.KeyID(public), PublicKey: encoded}
+	input.Proof = protocol.Proof(newKey, protocol.RenewalTrustMessage(s.ManagedClusterID, s.ClusterID, s.ClusterUID, input.KeyID, encoded))
+	if rotating {
+		oldKey := ed25519.PrivateKey(s.RenewalPrivateKey)
+		input.PreviousKeyID = protocol.KeyID(oldKey.Public().(ed25519.PublicKey))
+		input.PreviousProof = protocol.Proof(oldKey, protocol.RenewalTrustRotationMessage(s.ManagedClusterID, s.ClusterID, s.ClusterUID, input.PreviousKeyID, input.KeyID, encoded))
+	}
+	expiresAt, err := r.Client.RegisterRenewalTrust(ctx, input, communicationKey)
+	if err != nil {
+		return err
+	}
+	if !expiresAt.After(r.now()) || expiresAt.Sub(r.now()) > protocol.MaxRenewalTrustLifetime {
+		return fmt.Errorf("management returned an invalid renewal authorization expiry")
+	}
+	s.RenewalPrivateKey = s.PendingRenewalPrivateKey
+	s.PendingRenewalPrivateKey = nil
+	s.RenewalTrustExpiresAt = timePtr(expiresAt.UTC())
+	if err = r.Store.Save(ctx, s); err != nil {
+		return fmt.Errorf("persist renewal trust lifecycle: %w", err)
+	}
+	return nil
+}
+
+func (r *Runner) renewCommunicationIdentity(ctx context.Context, s *state.State) (protocol.Identity, error) {
+	if len(s.RenewalPrivateKey) != ed25519.PrivateKeySize || s.RenewalTrustExpiresAt == nil || !s.RenewalTrustExpiresAt.After(r.now()) {
+		return protocol.Identity{}, fmt.Errorf("renewal authorization is missing, expired, or revoked")
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		if len(s.PendingKey) == 0 {
+			_, next, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				return protocol.Identity{}, err
+			}
+			s.PendingKey = next
+			s.RenewalRequestID = string(k8sutiluuid.NewUUID())
+			if err = r.Store.Save(ctx, s); err != nil {
+				return protocol.Identity{}, fmt.Errorf("persist pending communication identity: %w", err)
+			}
+		} else if s.RenewalRequestID == "" {
+			s.RenewalRequestID = string(k8sutiluuid.NewUUID())
+			if err := r.Store.Save(ctx, s); err != nil {
+				return protocol.Identity{}, fmt.Errorf("persist identity renewal request: %w", err)
+			}
+		}
+		next := ed25519.PrivateKey(s.PendingKey)
+		encoded := protocol.EncodeKey(next.Public().(ed25519.PublicKey))
+		keyID := protocol.KeyID(next.Public().(ed25519.PublicKey))
+		expectedCurrentKeyID := protocol.KeyID(ed25519.PrivateKey(s.PrivateKey).Public().(ed25519.PublicKey))
+		input := protocol.IdentityRenewalRequest{RequestID: s.RenewalRequestID, ClusterUID: s.ClusterUID, ExpectedCurrentKey: expectedCurrentKeyID, PublicKey: encoded}
+		trustKeyID := protocol.KeyID(ed25519.PrivateKey(s.RenewalPrivateKey).Public().(ed25519.PublicKey))
+		input.Proof = protocol.Proof(next, protocol.IdentityRenewalMessage(s.ManagedClusterID, s.ClusterID, s.ClusterUID, trustKeyID, expectedCurrentKeyID, input.RequestID, keyID, encoded))
+		result, err := r.Client.RenewIdentity(ctx, input, ed25519.PrivateKey(s.RenewalPrivateKey))
+		if err != nil {
+			return protocol.Identity{}, err
+		}
+		if result.KeyID != keyID || result.RegistrationID != "" && result.RegistrationID != s.ClusterID || result.ManagedClusterID != "" && result.ManagedClusterID != s.ManagedClusterID {
+			return protocol.Identity{}, fmt.Errorf("renewed identity response does not match persisted cluster state")
+		}
+		if !result.ExpiresAt.After(r.now()) {
+			if attempt == 1 {
+				return protocol.Identity{}, fmt.Errorf("renewal replay returned an expired communication identity")
+			}
+			// The previous response may have been lost and its exact idempotent
+			// result may itself now be expired. Retire that pending key and issue a
+			// fresh signed request; key history on the Hub rejects reuse.
+			s.PendingKey = nil
+			s.RenewalRequestID = ""
+			if err = r.Store.Save(ctx, s); err != nil {
+				return protocol.Identity{}, err
+			}
+			continue
+		}
+		s.PrivateKey = s.PendingKey
+		s.PendingKey = nil
+		s.RenewalRequestID = ""
+		s.IdentityExpiresAt = timePtr(result.ExpiresAt.UTC())
+		now := r.now()
+		s.IdentityLastRotatedAt = &now
+		s.IdentityLastRenewalFailureAt = nil
+		s.IdentityLastRenewalFailureCode = ""
+		if err = r.Store.Save(ctx, s); err != nil {
+			return protocol.Identity{}, fmt.Errorf("persist renewed communication identity: %w", err)
+		}
+		return result, nil
+	}
+	return protocol.Identity{}, fmt.Errorf("identity renewal did not complete")
+}
+
 // ParseRenewalWindow accepts an optional operator override while ensuring a
 // rotation window cannot exceed the current 24-hour registration lifetime.
 func ParseRenewalWindow(value string) (time.Duration, error) {
@@ -72,6 +200,17 @@ func ParseRenewalWindow(value string) (time.Duration, error) {
 	window, err := time.ParseDuration(value)
 	if err != nil || window < time.Minute || window >= 24*time.Hour {
 		return 0, fmt.Errorf("identity renewal window must be at least 1m and less than 24h")
+	}
+	return window, nil
+}
+
+func ParseRenewalTrustRotationWindow(value string) (time.Duration, error) {
+	if value == "" {
+		return protocol.RenewalTrustRotationWindow, nil
+	}
+	window, err := time.ParseDuration(value)
+	if err != nil || window < time.Hour || window > protocol.RenewalTrustRotationWindow {
+		return 0, fmt.Errorf("renewal trust rotation window must be between 1h and 168h")
 	}
 	return window, nil
 }
@@ -235,7 +374,8 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 			return fmt.Errorf("persist agent identity renewal window: %w", err)
 		}
 	}
-	if !s.RecoveryPending && !s.EnrollmentPending && s.IdentityExpiresAt != nil && time.Now().After(s.IdentityExpiresAt.Add(protocol.ClockSkew)) {
+	trustedOfflineRenewal := len(s.RenewalPrivateKey) == ed25519.PrivateKeySize && s.RenewalTrustExpiresAt != nil && r.now().Before(*s.RenewalTrustExpiresAt)
+	if !s.RecoveryPending && !s.EnrollmentPending && s.IdentityExpiresAt != nil && r.now().After(s.IdentityExpiresAt.Add(protocol.ClockSkew)) && !trustedOfflineRenewal {
 		recovery := r.registrationRecovery()
 		if recovery != nil {
 			// A known-expired registration cannot authenticate normal renewal. Save
@@ -252,10 +392,14 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 			if !protocol.ValidUUID(candidateID) || candidateID == oldID {
 				return fmt.Errorf("could not create a distinct recovery registration identity")
 			}
-			now := time.Now().UTC()
+			now := r.now()
 			s.ClusterID = candidateID
 			s.PrivateKey = nextKey
 			s.PendingKey = nil
+			s.RenewalPrivateKey = nil
+			s.PendingRenewalPrivateKey = nil
+			s.RenewalTrustExpiresAt = nil
+			s.RenewalRequestID = ""
 			s.IdentityExpiresAt = nil
 			s.EnrollmentPending = false
 			s.RecoveryPending = true
@@ -277,10 +421,11 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 			s.PrivateKey = s.PendingKey
 			s.PendingKey = nil
 			s.IdentityExpiresAt = timePtr(pendingIdentity.ExpiresAt.UTC())
-			rotatedAt := time.Now().UTC()
+			rotatedAt := r.now()
 			s.IdentityLastRotatedAt = &rotatedAt
 			s.IdentityLastRenewalFailureAt = nil
 			s.IdentityLastRenewalFailureCode = ""
+			s.RenewalRequestID = ""
 			stage = "identity_state_write"
 			if err = r.Store.Save(ctx, &s); err != nil {
 				return err
@@ -291,7 +436,32 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 	}
 	private := ed25519.PrivateKey(s.PrivateKey)
 	stage = "hub_identity_read"
-	identity, err := r.Client.Identity(ctx, private)
+	var identity protocol.Identity
+	renewalAttempted := false
+	if trustedOfflineRenewal && s.IdentityExpiresAt != nil && r.now().After(s.IdentityExpiresAt.Add(protocol.ClockSkew)) {
+		stage = "identity_renewal"
+		renewalAttempted = true
+		identity, err = r.renewCommunicationIdentity(ctx, &s)
+		if err == nil {
+			private = ed25519.PrivateKey(s.PrivateKey)
+		}
+	} else {
+		identity, err = r.Client.Identity(ctx, private)
+	}
+	// A crash after saving renewal trust but before saving communication-key
+	// expiry can leave a valid trust key paired with no local expiry timestamp.
+	// If the Hub then rejects the old communication key, use only the dedicated
+	// renewal endpoint; its durable registration, UID, expiry, replay, and CAS
+	// checks remain authoritative. A rejected renewal can still enter the normal
+	// audited recovery path below.
+	if !renewalAttempted && trustedOfflineRenewal && authorizationDenied(err) {
+		stage = "identity_renewal"
+		renewalAttempted = true
+		identity, err = r.renewCommunicationIdentity(ctx, &s)
+		if err == nil {
+			private = ed25519.PrivateKey(s.PrivateKey)
+		}
+	}
 	recoveryAttempted := false
 	if authorizationDenied(err) || s.RecoveryPending {
 		recovery := r.registrationRecovery()
@@ -336,6 +506,10 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 			}
 		}
 	}
+	if trustedOfflineRenewal && authorizationDenied(err) && !recoveryAttempted {
+		r.recordIdentityFailure(ctx, &s, renewalFailureCode(err))
+		return fmt.Errorf("Hub rejected bounded renewal authorization; audited registration recovery is required")
+	}
 	if authorizationDenied(err) {
 		if recoveryAttempted {
 			r.recordIdentityFailure(ctx, &s, identityRejectionCode(&s))
@@ -367,11 +541,13 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 		}
 	}
 	if err != nil {
-		if s.IdentityExpiresAt != nil && !time.Now().Before(*s.IdentityExpiresAt) {
+		if trustedOfflineRenewal {
+			r.recordIdentityFailure(ctx, &s, renewalFailureCode(err))
+		} else if s.IdentityExpiresAt != nil && !r.now().Before(*s.IdentityExpiresAt) {
 			r.recordIdentityFailure(ctx, &s, "identity_expired")
 		} else if authorizationDenied(err) {
 			r.recordIdentityFailure(ctx, &s, "identity_rejected")
-		} else if len(s.PendingKey) > 0 || (s.IdentityExpiresAt != nil && time.Until(*s.IdentityExpiresAt) < r.renewalWindow()) {
+		} else if len(s.PendingKey) > 0 || (s.IdentityExpiresAt != nil && s.IdentityExpiresAt.Sub(r.now()) < r.renewalWindow()) {
 			r.recordIdentityFailure(ctx, &s, identityFailureCode(err, len(s.PendingKey) > 0))
 		}
 		return err
@@ -388,7 +564,7 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 		s.RecoveryPending = false
 		s.RecoveryOldRegistrationID = ""
 		s.RecoveryStartedAt = nil
-		now := time.Now().UTC()
+		now := r.now()
 		s.IdentityLastRotatedAt = &now
 		stage = "identity_state_write"
 		if err = r.Store.Save(ctx, &s); err != nil {
@@ -407,9 +583,16 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 			return err
 		}
 	}
+	if identity.RenewalTrustEnabled {
+		stage = "renewal_trust"
+		if err = r.ensureRenewalTrust(ctx, &s, private); err != nil {
+			r.recordIdentityFailure(ctx, &s, renewalFailureCode(err))
+			return fmt.Errorf("renewal authorization is unavailable; audited registration recovery is required: %w", err)
+		}
+	}
 	identityChanged := s.IdentityExpiresAt == nil || !s.IdentityExpiresAt.Equal(identity.ExpiresAt)
 	s.IdentityExpiresAt = timePtr(identity.ExpiresAt.UTC())
-	clearFailure := s.IdentityLastRenewalFailureAt != nil && time.Until(identity.ExpiresAt) >= r.renewalWindow()
+	clearFailure := s.IdentityLastRenewalFailureAt != nil && identity.ExpiresAt.Sub(r.now()) >= r.renewalWindow()
 	if clearFailure {
 		s.IdentityLastRenewalFailureAt = nil
 		s.IdentityLastRenewalFailureCode = ""
@@ -432,7 +615,7 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 			return err
 		}
 	}
-	if time.Until(identity.ExpiresAt) < r.renewalWindow() {
+	if identity.ExpiresAt.Sub(r.now()) < r.renewalWindow() {
 		if len(s.PendingKey) == 0 {
 			stage = "identity_renewal"
 			_, next, err := ed25519.GenerateKey(rand.Reader)
@@ -457,7 +640,7 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 		if rotated.KeyID != protocol.KeyID(next.Public().(ed25519.PublicKey)) {
 			return fmt.Errorf("rotated identity response mismatch")
 		}
-		if !rotated.ExpiresAt.After(time.Now()) {
+		if !rotated.ExpiresAt.After(r.now()) {
 			r.recordIdentityFailure(ctx, &s, "rotation_rejected")
 			return fmt.Errorf("rotated identity response is expired")
 		}
@@ -470,7 +653,7 @@ func (r *Runner) Step(ctx context.Context) (stepErr error) {
 		s.PrivateKey = s.PendingKey
 		s.PendingKey = nil
 		s.IdentityExpiresAt = timePtr(rotated.ExpiresAt.UTC())
-		now := time.Now().UTC()
+		now := r.now()
 		s.IdentityLastRotatedAt = &now
 		s.IdentityLastRenewalFailureAt = nil
 		s.IdentityLastRenewalFailureCode = ""
@@ -561,10 +744,14 @@ func (r *Runner) rotateConsumedRecoveryCandidate(ctx context.Context, s *state.S
 	if err != nil {
 		return err
 	}
-	now := time.Now().UTC()
+	now := r.now()
 	s.ClusterID = candidateID
 	s.PrivateKey = key
 	s.PendingKey = nil
+	s.RenewalPrivateKey = nil
+	s.PendingRenewalPrivateKey = nil
+	s.RenewalTrustExpiresAt = nil
+	s.RenewalRequestID = ""
 	s.IdentityExpiresAt = nil
 	s.EnrollmentPending = false
 	s.RecoveryPending = true
@@ -617,8 +804,23 @@ func identityFailureCode(err error, rotation bool) string {
 	return "identity_rejected"
 }
 
+func renewalFailureCode(err error) string {
+	var apiErr *client.APIError
+	if errors.As(err, &apiErr) {
+		if apiErr.Status >= http.StatusInternalServerError || apiErr.Status == http.StatusTooManyRequests {
+			return "hub_unavailable"
+		}
+		return "renewal_rejected"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return "hub_unavailable"
+	}
+	return "renewal_rejected"
+}
+
 func (r *Runner) recordIdentityFailure(ctx context.Context, s *state.State, code string) {
-	now := time.Now().UTC()
+	now := r.now()
 	if s.IdentityLastRenewalFailureAt != nil && s.IdentityLastRenewalFailureCode == code && now.Sub(*s.IdentityLastRenewalFailureAt) < identityFailurePersistInterval {
 		return
 	}

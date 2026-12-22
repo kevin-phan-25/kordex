@@ -102,6 +102,14 @@ func TestReadinessAllowsBoundedReportFailureClass(t *testing.T) {
 	}
 }
 
+func TestReadinessAllowsBoundedRenewalTrustFailureStage(t *testing.T) {
+	state := New(time.Minute)
+	state.RecordCycle(classifiedCycleError{code: "renewal_trust", err: "response contains synthetic-private-token"})
+	if got := state.SnapshotAt(time.Now().UTC()).LastFailureCode; got != "renewal_trust" {
+		t.Fatalf("renewal trust stage was not exposed as a bounded code: %q", got)
+	}
+}
+
 func TestReadinessAllowsWorkloadReportFailureCategory(t *testing.T) {
 	state := New(time.Minute)
 	state.RecordCycle(classifiedCycleError{code: "inventory_report_invalid_workload_inventory_pods", err: "server response with synthetic-token"})

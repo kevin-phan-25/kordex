@@ -15,6 +15,8 @@ registrationID: ""
 # Proactively rotate the Agent's short-lived Ed25519 management identity before
 # expiry. Must be from 1m to less than the server's 24h identity lifetime.
 identityRenewalWindow: 12h
+# Rotate the separate renewal-only trust key before its bounded 30-day expiry.
+renewalTrustRotationWindow: 168h
 # Create this Secret separately; key: token. It is never rendered into Helm values.
 enrollmentSecretName: ""
 # Normal Helm installs create a missing identity Secret as a retained hook.

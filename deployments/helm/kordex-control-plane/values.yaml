@@ -6,6 +6,7 @@ image:
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 productName: Kordex
+agentRenewalTrustLifetime: 720h
 apiReplicas: 2
 schedulerReplicas: 2
 # Existing Secret with runtime databaseURL, migrationDatabaseURL and maintenanceSigningKey. Both database URLs require sslmode=verify-full.

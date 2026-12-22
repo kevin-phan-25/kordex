@@ -50,6 +50,52 @@ func TestSignedRequestBinding(t *testing.T) {
 	}
 }
 
+func TestRenewalTrustPolicyAndClusterBoundProofs(t *testing.T) {
+	for _, test := range []struct {
+		lifetime time.Duration
+		window   time.Duration
+		valid    bool
+	}{{8 * 24 * time.Hour, time.Hour, true}, {30 * 24 * time.Hour, 7 * 24 * time.Hour, true}, {90 * 24 * time.Hour, 7 * 24 * time.Hour, true}, {7 * 24 * time.Hour, time.Hour, false}, {91 * 24 * time.Hour, time.Hour, false}, {30 * 24 * time.Hour, 30 * 24 * time.Hour, false}, {30 * 24 * time.Hour, 8 * 24 * time.Hour, false}} {
+		if err := ValidateRenewalTrustPolicy(test.lifetime, test.window); (err == nil) != test.valid {
+			t.Errorf("ValidateRenewalTrustPolicy(%s,%s) err=%v valid=%v", test.lifetime, test.window, err, test.valid)
+		}
+	}
+	managed, registration, uid, request := "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333", "44444444-4444-4444-8444-444444444444"
+	_, renewalKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, nextKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded := EncodeKey(nextKey.Public().(ed25519.PublicKey))
+	keyID := KeyID(nextKey.Public().(ed25519.PublicKey))
+	trustKeyID := KeyID(renewalKey.Public().(ed25519.PublicKey))
+	expectedCurrentKeyID := KeyID(renewalKey.Public().(ed25519.PublicKey))
+	message := IdentityRenewalMessage(managed, registration, uid, trustKeyID, expectedCurrentKeyID, request, keyID, encoded)
+	proof := Proof(nextKey, message)
+	if !VerifyProof(nextKey.Public().(ed25519.PublicKey), message, proof) {
+		t.Fatal("valid target-key proof rejected")
+	}
+	if VerifyProof(nextKey.Public().(ed25519.PublicKey), IdentityRenewalMessage(managed, registration, "55555555-5555-4555-8555-555555555555", trustKeyID, expectedCurrentKeyID, request, keyID, encoded), proof) {
+		t.Fatal("renewal proof was not bound to permanent cluster UID")
+	}
+	if VerifyProof(nextKey.Public().(ed25519.PublicKey), IdentityRenewalMessage(managed, registration, uid, trustKeyID, expectedCurrentKeyID, "66666666-6666-4666-8666-666666666666", keyID, encoded), proof) {
+		t.Fatal("renewal proof was not bound to request id")
+	}
+	if VerifyProof(nextKey.Public().(ed25519.PublicKey), IdentityRenewalMessage(managed, registration, uid, KeyID(nextKey.Public().(ed25519.PublicKey)), expectedCurrentKeyID, request, keyID, encoded), proof) {
+		t.Fatal("renewal proof was not bound to the active renewal authority")
+	}
+	if VerifyProof(nextKey.Public().(ed25519.PublicKey), IdentityRenewalMessage(managed, registration, uid, trustKeyID, keyID, request, keyID, encoded), proof) {
+		t.Fatal("renewal proof was not bound to the expected current communication identity")
+	}
+	rotation := RenewalTrustRotationMessage(managed, registration, uid, KeyID(renewalKey.Public().(ed25519.PublicKey)), keyID, encoded)
+	if !VerifyProof(renewalKey.Public().(ed25519.PublicKey), rotation, Proof(renewalKey, rotation)) {
+		t.Fatal("valid prior trust rotation proof rejected")
+	}
+}
+
 func TestValidNodeDetailsBoundsKubernetesInventory(t *testing.T) {
 	now := time.Now().UTC()
 	node := Node{OSID: "ubuntu", OSVersion: "24.04.5", OperatingSystem: "linux", ProviderID: "gce://project/zone/node", InternalIP: "10.0.0.2", Capacity: map[string]string{"cpu": "4", "pods": "110"}, Allocatable: map[string]string{"cpu": "3900m", "pods": "110"}, Taints: []NodeTaint{{Key: "node-role.kubernetes.io/control-plane", Effect: "NoSchedule"}}, Conditions: []NodeCondition{{Type: "Ready", Status: "True", Reason: "KubeletReady", LastTransitionTime: now}}}

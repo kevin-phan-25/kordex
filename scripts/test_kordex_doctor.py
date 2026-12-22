@@ -269,12 +269,29 @@ class TestKordexDoctor(unittest.TestCase):
                     f"https://hub.example", token_file, org, cluster, None, None, 168,
                     recovery_id=recovery, now=now,
                 )
+                paths[f"/v1/organizations/{org}/clusters?limit=500&offset=0"]["items"][0]["agentRenewalStatus"] = "RenewalPending"
+                renewal_findings = doctor.check_recovery_readiness(
+                    f"https://hub.example", token_file, org, cluster, None, None, 168,
+                    recovery_id=recovery, now=now,
+                )
+                renewal_by_id = {item.check_id: item for item in renewal_findings}
+                self.assertEqual(renewal_by_id["recovery.agent_identity"].status, "INCOMPLETE")
+                self.assertIn("automatically", renewal_by_id["recovery.agent_identity"].remediation)
+                paths[f"/v1/organizations/{org}/clusters?limit=500&offset=0"]["items"][0]["agentRenewalStatus"] = "RenewalRejected"
+                rejected_findings = doctor.check_recovery_readiness(
+                    f"https://hub.example", token_file, org, cluster, None, None, 168,
+                    recovery_id=recovery, now=now,
+                )
+                rejected = {item.check_id: item for item in rejected_findings}["recovery.agent_identity"]
+                self.assertEqual(rejected.status, "ERROR")
+                self.assertIn("rejected or revoked", rejected.summary)
         by_id = {item.check_id: item for item in findings}
         self.assertEqual(by_id["recovery.agent_identity"].status, "ERROR")
         self.assertEqual(by_id["recovery.inventory"].status, "WARN")
         self.assertEqual(by_id["recovery.agent_transport"].status, "INCOMPLETE")
         self.assertEqual(by_id["recovery.authorization"].status, "INCOMPLETE")
         self.assertIn("waiting for the configured authorized approver", by_id["recovery.authorization"].summary)
+
 
     def test_recovery_token_file_requires_private_user_owned_regular_file(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -471,6 +488,65 @@ class TestKordexDoctor(unittest.TestCase):
             self.assertIn("two-person registration recovery", payload)
             self.assertNotIn("PRIVATE_KEY_CANARY_DO_NOT_PRINT", payload)
             self.assertTrue(any(item.check_id == "agent.identity.recovery" and item.status == "INCOMPLETE" for item in findings))
+
+    def test_expired_communication_identity_with_valid_bounded_renewal_authority_is_not_emergency_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_file = Path(td) / "state.json"
+            state_file.write_text(json.dumps({
+                "privateKey": "PRIVATE_KEY_CANARY_DO_NOT_PRINT",
+                "renewalPrivateKey": "RENEWAL_KEY_CANARY_DO_NOT_PRINT",
+                "identityExpiresAt": "2026-12-20T00:00:00Z",
+                "renewalTrustExpiresAt": "2026-12-27T00:00:00Z",
+                "identityRenewalWindowSeconds": 43200,
+                "identityLastRotatedAt": "2026-12-19T00:00:00Z",
+            }), encoding="utf-8")
+            state_file.chmod(0o600)
+            now = doctor.datetime.datetime(2026, 12, 21, 12, 0, tzinfo=doctor.datetime.timezone.utc)
+            findings = doctor.check_agent_identity_state(state_file, now=now)
+            by_id = {finding.check_id: finding for finding in findings}
+            self.assertEqual(by_id["agent.identity.renewal_authority"].status, "PASS")
+            self.assertEqual(by_id["agent.identity.expiry"].status, "INCOMPLETE")
+            self.assertNotIn("agent.identity.recovery", by_id)
+            self.assertIn("automatically", by_id["agent.identity.expiry"].remediation)
+            rendered = json.dumps([doctor.asdict(item) for item in findings])
+            self.assertNotIn("PRIVATE_KEY_CANARY_DO_NOT_PRINT", rendered)
+            self.assertNotIn("RENEWAL_KEY_CANARY_DO_NOT_PRINT", rendered)
+
+    def test_expired_renewal_authority_requires_audited_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_file = Path(td) / "state.json"
+            state_file.write_text(json.dumps({
+                "renewalPrivateKey": "RENEWAL_KEY_CANARY_DO_NOT_PRINT",
+                "identityExpiresAt": "2026-12-20T00:00:00Z",
+                "renewalTrustExpiresAt": "2026-12-21T00:00:00Z",
+                "identityRenewalWindowSeconds": 43200,
+            }), encoding="utf-8")
+            state_file.chmod(0o600)
+            now = doctor.datetime.datetime(2026, 12, 21, 12, 0, tzinfo=doctor.datetime.timezone.utc)
+            findings = doctor.check_agent_identity_state(state_file, now=now)
+            by_id = {finding.check_id: finding for finding in findings}
+            self.assertEqual(by_id["agent.identity.renewal_authority"].status, "ERROR")
+            self.assertEqual(by_id["agent.identity.expiry"].status, "ERROR")
+            self.assertIn("agent.identity.recovery", by_id)
+            self.assertNotIn("RENEWAL_KEY_CANARY_DO_NOT_PRINT", json.dumps([doctor.asdict(item) for item in findings]))
+
+    def test_hub_rejected_renewal_overrides_unexpired_local_authority_timestamp(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_file = Path(td) / "state.json"
+            state_file.write_text(json.dumps({
+                "identityExpiresAt": "2026-12-20T00:00:00Z",
+                "renewalTrustExpiresAt": "2026-12-27T00:00:00Z",
+                "identityRenewalWindowSeconds": 43200,
+                "identityLastRenewalFailureAt": "2026-12-21T10:00:00Z",
+                "identityLastRenewalFailureCode": "renewal_rejected",
+            }), encoding="utf-8")
+            state_file.chmod(0o600)
+            now = doctor.datetime.datetime(2026, 12, 21, 12, 0, tzinfo=doctor.datetime.timezone.utc)
+            findings = doctor.check_agent_identity_state(state_file, now=now)
+            by_id = {finding.check_id: finding for finding in findings}
+            self.assertEqual(by_id["agent.identity.renewal_authority"].status, "ERROR")
+            self.assertEqual(by_id["agent.identity.expiry"].status, "ERROR")
+            self.assertIn("agent.identity.recovery", by_id)
 
     def test_agent_identity_state_rejects_unsafe_permissions_and_symlink(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"kordex.local/api/protocol"
 	"kordex.local/control-plane/internal/auditchain"
 )
 
@@ -47,9 +48,10 @@ type Site struct {
 	CreatedAt      time.Time `json:"createdAt"`
 }
 type Store struct {
-	Pool                     *pgxpool.Pool
-	Clock                    func() time.Time
-	RequireTwoPersonRecovery bool
+	Pool                      *pgxpool.Pool
+	Clock                     func() time.Time
+	RequireTwoPersonRecovery  bool
+	AgentRenewalTrustLifetime time.Duration
 }
 
 func (s *Store) now() time.Time {
@@ -88,7 +90,7 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 		p.Close()
 		return nil, fmt.Errorf("connect database: %w", err)
 	}
-	return &Store{Pool: p, RequireTwoPersonRecovery: true}, nil
+	return &Store{Pool: p, RequireTwoPersonRecovery: true, AgentRenewalTrustLifetime: protocol.RenewalTrustLifetime}, nil
 }
 func (s *Store) Close() { s.Pool.Close() }
 

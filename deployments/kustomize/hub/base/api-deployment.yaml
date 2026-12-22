@@ -75,6 +75,11 @@ spec:
                 configMapKeyRef:
                   name: kordex-hub-settings
                   key: recoveryRequiredACR
+            - name: KORDEX_AGENT_RENEWAL_TRUST_LIFETIME
+              valueFrom:
+                configMapKeyRef:
+                  name: kordex-hub-settings
+                  key: agentRenewalTrustLifetime
             - name: KORDEX_OIDC_ISSUER
               valueFrom:
                 configMapKeyRef:

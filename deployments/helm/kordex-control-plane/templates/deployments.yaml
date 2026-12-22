@@ -105,6 +105,8 @@ spec:
               value: {{ $requireTwoPersonRecovery | quote }}
             - name: KORDEX_RECOVERY_REQUIRED_ACR
               value: {{ $.Values.recovery.requiredACR | quote }}
+            - name: KORDEX_AGENT_RENEWAL_TRUST_LIFETIME
+              value: {{ $.Values.agentRenewalTrustLifetime | quote }}
             - name: KORDEX_API_RATE_LIMIT_RPS
               value: {{ $.Values.apiRateLimitRPS | quote }}
             - name: KORDEX_API_RATE_LIMIT_BURST

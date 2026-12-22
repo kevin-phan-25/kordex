@@ -198,7 +198,11 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	worker := &runner.Runner{Client: remote, TransferClient: transferRemote, Store: durable, Collector: collector, EnrollmentToken: enrollment, Logger: logger, Logs: &operations.PodLogBridge{Remote: remote, Kubernetes: kube}, Recovery: operationBridge, RenewalWindow: renewalWindow}
+	renewalTrustRotationWindow, err := runner.ParseRenewalTrustRotationWindow(os.Getenv("KORDEX_AGENT_RENEWAL_TRUST_ROTATION_WINDOW"))
+	if err != nil {
+		return err
+	}
+	worker := &runner.Runner{Client: remote, TransferClient: transferRemote, Store: durable, Collector: collector, EnrollmentToken: enrollment, Logger: logger, Logs: &operations.PodLogBridge{Remote: remote, Kubernetes: kube}, Recovery: operationBridge, RenewalWindow: renewalWindow, RenewalTrustRotationWindow: renewalTrustRotationWindow}
 	if maintenanceDeliveryEnabled {
 		worker.Operations = operationBridge
 		worker.Interval = 15 * time.Second

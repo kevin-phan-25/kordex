@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exact-source, non-publishing Quickstart journey on three disposable Kind clusters."""
+"""Exact-source, non-publishing Quickstart journey on one Hub and three managed Kind clusters."""
 
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ STATE = OUT / "quickstart-state"
 PACKAGE = OUT / "source-free-cli-fixture"
 PASSWORD = secrets.token_urlsafe(32) + "Aa1!"
 HUB = "kordex-qs-hub"
-SPOKES = ("kordex-qs-spoke-a", "kordex-qs-spoke-b")
+SPOKES = ("kordex-qs-spoke-a", "kordex-qs-spoke-b", "kordex-qs-spoke-c")
 NAMESPACE = "kordex-qs"
 IMAGE_REPOSITORIES = {
     "control-plane": "localhost:5000/kordex-control-plane:ci",
@@ -1081,7 +1081,7 @@ class OIDCBrowser:
                 "elapsedSeconds": round(time.monotonic() - started, 2),
                 "sessionCookie": "HTTP-only session established; value not recorded"}
 
-    def capture_fleet_dashboard(self, dashboard_url: str, clusters: tuple[str, str]) -> dict[str, Any]:
+    def capture_fleet_dashboard(self, dashboard_url: str, clusters: tuple[str, ...]) -> dict[str, Any]:
         page = self._page(new=True)
         page.goto(dashboard_url + "/fleet?tab=clusters", wait_until="domcontentloaded", timeout=30000)
         for name in clusters:
@@ -1129,6 +1129,33 @@ class OIDCBrowser:
 
 def context_uid(context: str) -> str:
     return run(["kubectl", "--context", context, "get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"]).stdout.strip()
+
+
+def cluster_network_ranges(context: str) -> dict[str, Any]:
+    """Read the live Pod and Service ranges without assuming clusters route to one another."""
+    nodes = json.loads(run(["kubectl", "--context", context, "get", "nodes", "-o", "json"]).stdout)
+    pod_cidrs = sorted({
+        cidr
+        for node in nodes.get("items", [])
+        for cidr in (node.get("spec", {}).get("podCIDRs") or [node.get("spec", {}).get("podCIDR")])
+        if isinstance(cidr, str) and cidr
+    })
+    if not pod_cidrs:
+        raise RuntimeError(f"Could not observe the live node Pod CIDR in {context}")
+    api_servers = json.loads(run([
+        "kubectl", "--context", context, "-n", "kube-system", "get", "pods",
+        "-l", "component=kube-apiserver", "-o", "json",
+    ]).stdout).get("items", [])
+    service_ranges = {
+        arg.split("=", 1)[1]
+        for pod in api_servers
+        for container in pod.get("spec", {}).get("containers", [])
+        for arg in container.get("command", [])
+        if isinstance(arg, str) and arg.startswith("--service-cluster-ip-range=")
+    }
+    if len(service_ranges) != 1:
+        raise RuntimeError(f"Could not verify one live Kubernetes Service CIDR in {context}")
+    return {"podCIDRs": pod_cidrs, "serviceCIDR": next(iter(service_ranges))}
 
 
 def collect_bootstrap_job_status(context: str, namespace: str, job_name: str) -> dict[str, Any]:
@@ -1288,8 +1315,12 @@ def main() -> int:
     tools = copy_cli_fixture()
     contexts = {name: f"kind-{name}" for name in (HUB, *SPOKES)}
     uids = {name: context_uid(contexts[name]) for name in contexts}
-    if len(set(uids.values())) != 3:
-        raise RuntimeError("Hub and managed Kind clusters do not have three distinct Kubernetes identities")
+    if len(set(uids.values())) != len(contexts):
+        raise RuntimeError("Hub and managed Kind clusters do not have distinct Kubernetes identities")
+    network_ranges = {spoke: cluster_network_ranges(contexts[spoke]) for spoke in SPOKES}
+    if (len({tuple(value["podCIDRs"]) for value in network_ranges.values()}) != 1
+            or len({value["serviceCIDR"] for value in network_ranges.values()}) != 1):
+        raise RuntimeError("Independent managed clusters did not exercise overlapping Pod and Service CIDRs")
 
     # Wrong target must fail before namespace, state, or credentials are written.
     wrong = run([str(tools), "install", "--context", contexts[HUB], "--expected-kube-system-uid", uids[SPOKES[0]],
@@ -1368,17 +1399,18 @@ def main() -> int:
 
         first_inventory_seconds = install_elapsed + sum(connect_elapsed.values())
         if first_inventory_seconds >= 900:
-            raise RuntimeError(f"Two-cluster first useful inventory exceeded 15 minutes: {first_inventory_seconds}s")
+            raise RuntimeError(f"Three-cluster first useful inventory exceeded 15 minutes: {first_inventory_seconds}s")
 
         status, status_elapsed = browser.run_cli([str(tools), "status", "--state-dir", str(STATE)])
         cluster_rows = status.get("clusters", [])
-        if len(cluster_rows) != 2 or any(row.get("connected") is not True for row in cluster_rows):
-            raise RuntimeError("Quickstart status did not show both managed clusters connected and fresh")
+        if len(cluster_rows) != len(SPOKES) or any(row.get("connected") is not True for row in cluster_rows):
+            raise RuntimeError("Quickstart status did not show all three managed clusters connected and fresh")
         status_by_name = {row.get("name"): row for row in cluster_rows}
-        if (set(status_by_name) != {"quickstart-spoke-1", "quickstart-spoke-2"}
+        expected_names = {f"quickstart-spoke-{index}" for index in range(1, len(SPOKES) + 1)}
+        if (set(status_by_name) != expected_names
                 or any(status_by_name[item["clusterName"]]["id"] != item["clusterId"] for item in spokes)
-                or len({item["spokeClusterUid"] for item in spokes}) != 2):
-            raise RuntimeError("Status did not preserve two independently identified managed clusters")
+                or len({item["spokeClusterUid"] for item in spokes}) != len(SPOKES)):
+            raise RuntimeError("Status did not preserve three independently identified managed clusters")
         status_ids = {row.get("id") for row in cluster_rows}
 
         doctor = run([str(tools), "doctor", "--offline", "--output", "json"], timeout=120)
@@ -1386,7 +1418,7 @@ def main() -> int:
         if doctor_json.get("readOnly") is not True:
             raise RuntimeError("Doctor was not read-only")
 
-        # A repeated install is idempotent; verify the same organization and two registrations remain.
+        # A repeated install is idempotent; verify the same organization and three registrations remain.
         repeated, repeated_elapsed = browser.run_cli(install_cmd)
         if repeated.get("orgId") != install.get("orgId"):
             raise RuntimeError("Repeated install changed the bootstrapped organization")
@@ -1394,27 +1426,42 @@ def main() -> int:
         if {row.get("id") for row in repeated_status.get("clusters", [])} != status_ids:
             raise RuntimeError("Repeated install changed or duplicated managed-cluster registrations")
 
+        postgres_pvc_before = json.loads(run([
+            "kubectl", "--context", contexts[HUB], "-n", NAMESPACE,
+            "get", "pvc", "kordex-postgres-data", "-o", "json",
+        ]).stdout)["metadata"]["uid"]
+        run(["kubectl", "--context", contexts[HUB], "-n", NAMESPACE,
+             "rollout", "restart", "deployment/kordex-postgres"])
+        run(["kubectl", "--context", contexts[HUB], "-n", NAMESPACE, "rollout", "status",
+             "deployment/kordex-postgres", "--timeout=180s"], timeout=240)
+        postgres_pvc_after = json.loads(run([
+            "kubectl", "--context", contexts[HUB], "-n", NAMESPACE,
+            "get", "pvc", "kordex-postgres-data", "-o", "json",
+        ]).stdout)["metadata"]["uid"]
+        if postgres_pvc_after != postgres_pvc_before:
+            raise RuntimeError("Hub database restart did not preserve the PostgreSQL persistent volume")
         run(["kubectl", "--context", contexts[HUB], "-n", NAMESPACE, "rollout", "restart", "deployment/kordex-api"])
         run(["kubectl", "--context", contexts[HUB], "-n", NAMESPACE, "rollout", "status", "deployment/kordex-api", "--timeout=180s"], timeout=240)
         first_agent_name = spokes[0]["agentDeploymentName"]
         run(["kubectl", "--context", contexts[SPOKES[0]], "-n", "kordex-system", "rollout", "restart", f"deployment/{first_agent_name}"])
         run(["kubectl", "--context", contexts[SPOKES[0]], "-n", "kordex-system", "rollout", "status", f"deployment/{first_agent_name}", "--timeout=180s"], timeout=240)
         reconnected, reconnect_elapsed = browser.run_cli([str(tools), "status", "--state-dir", str(STATE)])
-        if len(reconnected.get("clusters", [])) != 2 or not all(row.get("connected") for row in reconnected["clusters"]):
+        if (len(reconnected.get("clusters", [])) != len(SPOKES)
+                or not all(row.get("connected") for row in reconnected["clusters"])
+                or {row.get("id") for row in reconnected["clusters"]} != status_ids):
             raise RuntimeError("Agent did not reconnect with fresh inventory after Hub and Agent restarts")
         for spoke in SPOKES:
             deployment = get_spoke_agent_deployment(contexts[spoke])
             if deployment.get("status", {}).get("readyReplicas") != 1:
                 raise RuntimeError(f"Agent in {spoke} did not return to Ready 1/1 after restart")
         dashboard_fleet = browser.capture_fleet_dashboard(
-            install["dashboardUrl"], ("quickstart-spoke-1", "quickstart-spoke-2"),
+            install["dashboardUrl"], tuple(f"quickstart-spoke-{index}" for index in range(1, len(SPOKES) + 1)),
         )
         dashboard_logout = browser.dashboard_logout(install["dashboardUrl"])
 
         runtime = {
             HUB: collect_runtime_images(contexts[HUB], HUB, NAMESPACE),
-            SPOKES[0]: collect_runtime_images(contexts[SPOKES[0]], SPOKES[0], "kordex-system"),
-            SPOKES[1]: collect_runtime_images(contexts[SPOKES[1]], SPOKES[1], "kordex-system"),
+            **{spoke: collect_runtime_images(contexts[spoke], spoke, "kordex-system") for spoke in SPOKES},
         }
         bootstrap_job_name = str(install.get("auditedBootstrapJob", ""))
         bootstrap_job_status = collect_bootstrap_job_status(contexts[HUB], NAMESPACE, bootstrap_job_name)
@@ -1505,6 +1552,8 @@ def main() -> int:
             "scope": "non-publishing exact-source Community Preview Quickstart qualification; not a signed release qualification",
             "sourceCommit": SOURCE_SHA,
             "clusterUids": uids,
+            "managedClusterNetworkRanges": network_ranges,
+            "overlappingManagedClusterCIDRs": True,
             "wrongContextRejected": True,
             "install": {"result": "PASS", "elapsedSeconds": install_elapsed,
                         "elapsedReportedByInstaller": install.get("elapsedSeconds"),
@@ -1524,7 +1573,9 @@ def main() -> int:
             "doctor": {"result": "PASS", "verdict": doctor_json.get("verdict"), "counts": doctor_json.get("counts")},
             "repeatInstall": {"result": "PASS", "elapsedSeconds": repeated_elapsed, "cacheState": "repeat install with existing cluster, images, and state"},
             "restartReconnect": {"result": "PASS", "elapsedSeconds": reconnect_elapsed,
-                                 "hubApiRestarted": True, "agentRestarted": True},
+                                 "hubDatabaseRestarted": True, "hubApiRestarted": True,
+                                 "postgresPvcUidPreserved": postgres_pvc_before == postgres_pvc_after,
+                                 "agentRestarted": True, "registrationsPreserved": True},
             "runtimeContainerIdentities": runtime,
             "bootstrapJobVerification": bootstrap_job_evidence,
             "supportingImageLocks": QUICKSTART_LOCK["images"],

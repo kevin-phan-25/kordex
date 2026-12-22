@@ -547,21 +547,24 @@ func TestFleetEnumerationDynamicClusterNodeChurnAndStaleTransitions(t *testing.T
 	fleet, _ := db.CreateFleet(ctx, org.ID, "churn-fleet", "bootstrap-admin", store.NewID())
 	site, _ := db.CreateSite(ctx, org.ID, "us-east", "us-east-1", "bootstrap-admin", store.NewID())
 
-	createAndEnroll := func(name string, nodeCount int, observedAt time.Time) (string, string, string, []protocol.Node) {
+	createAndEnroll := func(name string, nodeCount int, observedAt time.Time) (string, string, string, []protocol.Node, error) {
 		cl, err := db.CreateCluster(ctx, store.Cluster{
 			OrganizationID: org.ID, FleetID: fleet.ID, SiteID: site.ID, Name: name, Provider: "self-managed",
 		}, "bootstrap-admin", store.NewID())
 		if err != nil {
-			t.Fatalf("create cluster %s: %v", name, err)
+			return "", "", "", nil, fmt.Errorf("create cluster %s: %w", name, err)
 		}
-		tok, _ := db.IssueEnrollment(ctx, org.ID, cl.ID, "bootstrap-admin", store.NewID())
+		tok, err := db.IssueEnrollment(ctx, org.ID, cl.ID, "bootstrap-admin", store.NewID())
+		if err != nil {
+			return "", "", "", nil, fmt.Errorf("issue enrollment for %s: %w", name, err)
+		}
 		pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 		clUID := store.NewID()
 		enr := protocol.Enrollment{ClusterID: cl.ID, ClusterUID: clUID, Token: tok.Token, PublicKey: protocol.EncodeKey(pub)}
 		enr.Proof = protocol.Proof(priv, protocol.EnrollmentMessage(enr))
 		id, err := db.EnrollAgent(ctx, enr, store.NewID())
 		if err != nil {
-			t.Fatalf("enroll %s: %v", name, err)
+			return "", "", "", nil, fmt.Errorf("enroll %s: %w", name, err)
 		}
 		nodes := make([]protocol.Node, 0, nodeCount)
 		for i := 0; i < nodeCount; i++ {
@@ -583,16 +586,21 @@ func TestFleetEnumerationDynamicClusterNodeChurnAndStaleTransitions(t *testing.T
 				Nodes: []protocol.NodeSafetyEvidence{},
 			},
 		}); err != nil {
-			t.Fatalf("accept report %s: %v", name, err)
+			return "", "", "", nil, fmt.Errorf("accept report %s: %w", name, err)
 		}
-		return cl.ID, clUID, id.KeyID, nodes
+		return cl.ID, clUID, id.KeyID, nodes, nil
 	}
 
 	now := time.Now().UTC()
-	c1ID, c1UID, c1Key, c1Nodes := createAndEnroll("churn-c1", 2, now)
+	c1ID, c1UID, c1Key, c1Nodes, err := createAndEnroll("churn-c1", 2, now)
+	if err != nil {
+		t.Fatal(err)
+	}
 	// Create a stale cluster (observed 2 hours ago)
 	staleTime := now.Add(-2 * time.Hour)
-	_, _, _, _ = createAndEnroll("churn-stale", 2, staleTime)
+	if _, _, _, _, err = createAndEnroll("churn-stale", 2, staleTime); err != nil {
+		t.Fatal(err)
+	}
 
 	srv := NewWithOptions(db, "unused-static-token-000000000000000000", "Kordex", slog.New(slog.NewJSONHandler(io.Discard, nil)), Options{
 		Verifier:       subjectByTokenVerifier{viewerTok: "churn-viewer@example.com"},
@@ -602,24 +610,34 @@ func TestFleetEnumerationDynamicClusterNodeChurnAndStaleTransitions(t *testing.T
 
 	// Dynamically add a 3rd cluster AND scale c1 from 2 -> 4 -> 3 nodes while concurrently reading fleet readiness & plans
 	var wg sync.WaitGroup
+	writerErr := make(chan error, 1)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		// Add cluster 3
-		_, _, _, _ = createAndEnroll("churn-c3-added", 3, time.Now().UTC())
+		if _, _, _, _, err := createAndEnroll("churn-c3-added", 3, time.Now().UTC()); err != nil {
+			writerErr <- err
+			return
+		}
 		// Scale c1 up to 4 nodes
 		scaledUp := append(append([]protocol.Node(nil), c1Nodes...),
 			protocol.Node{Name: "churn-c1-w3", UID: store.NewID(), Ready: true, Allocatable: map[string]string{"cpu": "4", "memory": "8Gi"}},
 			protocol.Node{Name: "churn-c1-w4", UID: store.NewID(), Ready: true, Allocatable: map[string]string{"cpu": "4", "memory": "8Gi"}},
 		)
-		_ = db.AcceptReport(ctx, c1ID, c1Key, store.NewID(), protocol.Report{
+		if err := db.AcceptReport(ctx, c1ID, c1Key, store.NewID(), protocol.Report{
 			ClusterUID: c1UID, Version: 2, ObservedAt: time.Now().UTC(), KubernetesVersion: "v1.31.4", Nodes: scaledUp,
-		})
+		}); err != nil {
+			writerErr <- fmt.Errorf("scale cluster up: %w", err)
+			return
+		}
 		// Scale c1 down to 3 nodes
-		_ = db.AcceptReport(ctx, c1ID, c1Key, store.NewID(), protocol.Report{
+		if err := db.AcceptReport(ctx, c1ID, c1Key, store.NewID(), protocol.Report{
 			ClusterUID: c1UID, Version: 3, ObservedAt: time.Now().UTC(), KubernetesVersion: "v1.31.4", Nodes: scaledUp[:3],
-		})
+		}); err != nil {
+			writerErr <- fmt.Errorf("scale cluster down: %w", err)
+		}
 	}()
+	defer wg.Wait() // Wait before deferred database cleanup even when an assertion fails.
 
 	for i := 0; i < 20; i++ {
 		req := httptest.NewRequest(http.MethodGet, "/v1/organizations/"+org.ID+"/maintenance-readiness?operation=DrainAndVerify", nil)
@@ -645,6 +663,11 @@ func TestFleetEnumerationDynamicClusterNodeChurnAndStaleTransitions(t *testing.T
 		}
 	}
 	wg.Wait()
+	select {
+	case err := <-writerErr:
+		t.Fatal(err)
+	default:
+	}
 
 	// Final steady-state check: must see all 3 clusters and stale cluster must NOT be Eligible!
 	req := httptest.NewRequest(http.MethodGet, "/v1/organizations/"+org.ID+"/maintenance-readiness?operation=DrainAndVerify", nil)

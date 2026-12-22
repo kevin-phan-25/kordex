@@ -503,6 +503,7 @@ export default async function Overview() {
                       </td>
                       <td>
                         <Status value={cluster.agentIdentityStatus ?? 'Unknown'} />
+                        {cluster.agentRenewalStatus && <Status value={cluster.agentRenewalStatus} />}
                       </td>
                       <td className="monospace">{cluster.kubernetesVersion || '—'}</td>
                       <td className="secondary-cell">{relative(cluster.observedAt)}</td>
