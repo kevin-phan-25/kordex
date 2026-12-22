@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -77,6 +78,59 @@ class PrivateRouteCommandTests(unittest.TestCase):
             ["docker", "exec", route.router_name, "iptables", "-w", "-F", "FORWARD"],
             ["docker", "exec", route.router_name, "iptables", "-w", "-P", "FORWARD", "DROP"],
         ])
+
+    def test_router_uses_startup_forwarding_and_explicit_routes_without_rp_filter_mutation(self) -> None:
+        route = boundary.PrivateRoute("spoke-c-net", ipaddress.ip_network("172.28.7.0/24"))
+        hub_ip = "172.18.0.2"
+        spoke_ip = "172.28.7.2"
+        router_private = "172.28.7.1"
+        router_hub = "172.18.0.3"
+        commands: list[list[str]] = []
+
+        def fake_run(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            commands.append(args)
+            output = ""
+            if args[:3] == ["docker", "exec", route.router_name] and args[3:6] == ["ip", "route", "get"]:
+                destination = args[6]
+                interface = "eth1" if destination == hub_ip else "eth0"
+                output = f"{destination} dev {interface}"
+            elif args[:3] == ["docker", "exec", "spoke-node"] and args[3:6] == ["ip", "route", "get"]:
+                output = f"{args[6]} via {router_private} dev eth0"
+            elif args[:3] == ["docker", "exec", "hub-node"] and args[3:6] == ["ip", "route", "get"]:
+                output = f"{args[6]} via {router_hub} dev eth0"
+            return subprocess.CompletedProcess(args, 0, stdout=output, stderr="")
+
+        with (
+            patch.object(boundary, "docker_network_addresses", side_effect=[
+                {"kind": hub_ip},
+                {"spoke-c-net": spoke_ip},
+                {"spoke-c-net": router_private, "kind": router_hub},
+            ]),
+            patch.object(boundary, "docker_network_subnet", side_effect=[
+                ipaddress.ip_network("172.28.7.0/24"),
+                ipaddress.ip_network("172.18.0.0/16"),
+            ]),
+            patch.object(boundary, "_run", side_effect=fake_run),
+        ):
+            evidence = route.establish("hub-node", "spoke-node", hub_ip)
+
+        router_start = next(command for command in commands if command[:3] == ["docker", "run", "--detach"])
+        self.assertIn("NET_ADMIN", router_start)
+        self.assertEqual(router_start[router_start.index("--sysctl") + 1], "net.ipv4.ip_forward=1")
+        self.assertNotIn("--privileged", router_start)
+        self.assertFalse(any("sysctl" in command and command[:2] == ["docker", "exec"] for command in commands))
+        self.assertIn(
+            ["docker", "exec", "spoke-node", "ip", "route", "replace", "172.18.0.0/16", "via", router_private],
+            commands,
+        )
+        self.assertIn(
+            ["docker", "exec", "hub-node", "ip", "route", "replace", "172.28.7.0/24", "via", router_hub],
+            commands,
+        )
+        self.assertTrue(any("iptables" in command and "--dport" in command and "31444" in command
+                            for command in commands))
+        self.assertEqual(evidence["hubNodeAddress"], hub_ip)
+        self.assertEqual(evidence["spokeNodeAddress"], spoke_ip)
 
 
 if __name__ == "__main__":

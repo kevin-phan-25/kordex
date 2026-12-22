@@ -143,8 +143,6 @@ class PrivateRoute:
         # the router rather than relying on Docker's host-level bridge routing.
         _run(["docker", "exec", spoke_node, "ip", "route", "replace", str(hub_subnet), "via", router_private])
         _run(["docker", "exec", hub_node, "ip", "route", "replace", str(self.private_subnet), "via", router_hub])
-        _run(["docker", "exec", self.router_name, "sysctl", "-w", "net.ipv4.conf.all.rp_filter=0"])
-        _run(["docker", "exec", self.router_name, "sysctl", "-w", "net.ipv4.conf.default.rp_filter=0"])
 
         router_hub_route = _run(["docker", "exec", self.router_name, "ip", "route", "get", hub_ip]).stdout
         router_spoke_route = _run(["docker", "exec", self.router_name, "ip", "route", "get", spoke_ip]).stdout
