@@ -13155,6 +13155,13 @@
           "expiresAt": {
             "type": "string",
             "format": "date-time"
+          },
+          "renewalTrustExpiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "renewalTrustEnabled": {
+            "type": "boolean"
           }
         },
         "required": [

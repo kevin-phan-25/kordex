@@ -1014,12 +1014,24 @@ func (s *Store) ReadinessFleetSnapshot(ctx context.Context, org, clusterFilter s
    ELSE 'Valid'
  END,
  a.expires_at,
+        CASE
+           WHEN a.cluster_id IS NULL THEN 'Unknown'
+           WHEN t.cluster_id IS NOT NULL AND t.revoked_at IS NOT NULL THEN 'RenewalRejected'
+           WHEN EXISTS(SELECT 1 FROM agent_renewal_trust_key_history h WHERE h.cluster_id=c.id AND h.registration_id=a.registration_id AND h.state='Revoked') THEN 'RenewalRejected'
+           WHEN a.revoked_at IS NOT NULL THEN 'Rejected'
+           WHEN t.cluster_id IS NOT NULL AND t.expires_at<=now() THEN 'Expired'
+           WHEN t.cluster_id IS NOT NULL AND a.expires_at<=now() THEN 'RenewalPending'
+           WHEN t.cluster_id IS NOT NULL THEN 'Valid'
+           WHEN a.expires_at<=now() THEN 'RecoveryRequired'
+           ELSE 'NotConfigured'
+         END,
  coalesce(c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL AND c.last_heartbeat_at > now()-interval '90 seconds' AND a.revoked_at IS NULL AND a.expires_at > now(),false),
  c.maintenance_policy_catalog,c.maintenance_policy_catalog_observed_at,
  coalesce(c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL AND c.maintenance_policy_catalog_observed_at>now()-interval '90 seconds',false),
  c.workload_inventory,c.workload_inventory_observed_at,
  coalesce(c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL AND c.workload_inventory_observed_at>now()-interval '90 seconds',false)
  FROM clusters c LEFT JOIN agent_identities a ON a.cluster_id=c.id
+ LEFT JOIN agent_renewal_trust t ON t.cluster_id=c.id AND t.registration_id=a.registration_id
  WHERE c.organization_id=$1 AND ($2='' OR c.id::text > $2)
  ORDER BY c.id::text ASC LIMIT $3`, org, cursor, pageSize)
 		}
