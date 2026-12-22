@@ -225,6 +225,17 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         self.assertIn("control-plane/Dockerfile.replay-registry", container)
         self.assertIn('docker buildx build --load "${build_args[@]}"', container)
 
+    def test_root_build_context_excludes_private_enterprise_worktrees(self) -> None:
+        dockerignore = (ROOT / ".dockerignore").read_text(encoding="utf-8")
+        exclusions = {
+            line.strip().lstrip("/").rstrip("/")
+            for line in dockerignore.splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        }
+        self.assertTrue({".worktrees", "commercial/enterprise", "enterprise"}.issubset(exclusions))
+        container = self.workflow.split("  container:\n", maxsplit=1)[1].split("\n  dashboard:", maxsplit=1)[0]
+        self.assertIn("context=.", container)
+
     def test_github_container_pull_paths_use_the_digest_pinned_public_cache(self) -> None:
         workflow = self.workflow
         self.assertIn("image: mirror.gcr.io/library/registry@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373", workflow)

@@ -1,6 +1,9 @@
 .git
 .agents
 .codex
+.worktrees
+/commercial/enterprise
+/enterprise
 .aws
 **/.env
 **/.env.*
