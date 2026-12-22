@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import ipaddress
 import json
 import subprocess
+from collections.abc import Iterable, Mapping
 
 
 KIND_NODE_IMAGE = (
@@ -42,15 +43,66 @@ def docker_network_subnet(name: str) -> ipaddress.IPv4Network:
     rows = json.loads(_run(["docker", "network", "inspect", name]).stdout)
     if len(rows) != 1:
         raise RuntimeError("private-route fixture could not identify one Docker network")
-    configs = rows[0].get("IPAM", {}).get("Config", [])
-    for item in configs:
-        try:
-            network = ipaddress.ip_network(item.get("Subnet", ""), strict=True)
-        except ValueError:
-            continue
+    for network in configured_network_subnets(rows):
         if isinstance(network, ipaddress.IPv4Network):
             return network
     raise RuntimeError("private-route fixture network has no IPv4 subnet")
+
+
+def docker_network_records() -> list[dict[str, object]]:
+    """Read Docker network metadata without assuming optional IPAM fields exist."""
+    names = _run(["docker", "network", "ls", "-q"]).stdout.split()
+    records: list[dict[str, object]] = []
+    for name in names:
+        rows = json.loads(_run(["docker", "network", "inspect", name]).stdout)
+        if not isinstance(rows, list):
+            raise RuntimeError("Docker network inspection did not return a record list")
+        records.extend(row for row in rows if isinstance(row, dict))
+    return records
+
+
+def configured_network_subnets(records: Iterable[object]) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    """Parse valid subnet entries, tolerating absent or explicitly null IPAM fields."""
+    subnets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for record in records:
+        if not isinstance(record, Mapping):
+            continue
+        ipam = record.get("IPAM")
+        if not isinstance(ipam, Mapping):
+            continue
+        configs = ipam.get("Config")
+        if not isinstance(configs, list):
+            continue
+        for config in configs:
+            if not isinstance(config, Mapping):
+                continue
+            raw_subnet = config.get("Subnet")
+            if not isinstance(raw_subnet, str):
+                continue
+            try:
+                subnets.append(ipaddress.ip_network(raw_subnet, strict=True))
+            except ValueError:
+                continue
+    return subnets
+
+
+def choose_unused_private_subnet(
+    network_records: Iterable[object], candidates: Iterable[str] | None = None,
+) -> ipaddress.IPv4Network:
+    """Choose the first unused private /24, rejecting overlapping allocations."""
+    occupied = configured_network_subnets(network_records)
+    if candidates is None:
+        candidates = (f"172.28.{third}.0/24" for third in range(1, 255))
+    for raw_candidate in candidates:
+        try:
+            candidate = ipaddress.ip_network(raw_candidate, strict=True)
+        except ValueError:
+            continue
+        if not isinstance(candidate, ipaddress.IPv4Network) or not candidate.is_private or candidate.prefixlen != 24:
+            continue
+        if not any(candidate.overlaps(existing) for existing in occupied):
+            return candidate
+    raise RuntimeError("No unused private /24 is available for the isolated Quickstart spoke")
 
 
 @dataclass

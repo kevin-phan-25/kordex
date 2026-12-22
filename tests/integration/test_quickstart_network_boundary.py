@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import unittest
 from unittest.mock import patch
 
@@ -8,6 +9,46 @@ from tests.integration import quickstart_network_boundary as boundary
 
 
 class PrivateRouteCommandTests(unittest.TestCase):
+    def test_network_subnet_parser_accepts_missing_and_null_ipam_fields(self) -> None:
+        records = [
+            {},
+            {"IPAM": None},
+            {"IPAM": {}},
+            {"IPAM": {"Config": None}},
+            {"IPAM": {"Config": [None, {}, {"Subnet": None}, {"Subnet": "invalid"}]}},
+        ]
+        self.assertEqual(boundary.configured_network_subnets(records), [])
+
+    def test_network_subnet_parser_extracts_valid_ipv4_and_ipv6_entries(self) -> None:
+        records = [{"IPAM": {"Config": [
+            {"Subnet": "172.28.7.0/24"},
+            {"Subnet": "fd12:3456:789a::/64"},
+            {"Subnet": "172.28.7.9/24"},
+        ]}}]
+        self.assertEqual(
+            boundary.configured_network_subnets(records),
+            [ipaddress.ip_network("172.28.7.0/24"), ipaddress.ip_network("fd12:3456:789a::/64")],
+        )
+
+    def test_network_inspect_with_null_ipam_fails_as_missing_subnet_not_type_error(self) -> None:
+        inspected = json.dumps([{"IPAM": {"Config": None}}])
+        with patch.object(boundary, "_run", return_value=unittest.mock.Mock(stdout=inspected)):
+            with self.assertRaisesRegex(RuntimeError, "no IPv4 subnet"):
+                boundary.docker_network_subnet("network-without-ipam")
+
+    def test_unused_subnet_selection_skips_overlapping_allocations(self) -> None:
+        records = [{"IPAM": {"Config": [{"Subnet": "172.28.0.0/16"}]}}]
+        selected = boundary.choose_unused_private_subnet(
+            records,
+            ["172.28.7.0/24", "172.29.7.0/24", "10.0.0.0/8"],
+        )
+        self.assertEqual(selected, ipaddress.ip_network("172.29.7.0/24"))
+
+    def test_unused_subnet_selection_fails_when_every_candidate_overlaps(self) -> None:
+        records = [{"IPAM": {"Config": [{"Subnet": "172.28.0.0/16"}]}}]
+        with self.assertRaisesRegex(RuntimeError, "No unused private /24"):
+            boundary.choose_unused_private_subnet(records, ["172.28.7.0/24"])
+
     def test_router_interface_is_resolved_from_route_output(self) -> None:
         self.assertEqual(boundary._route_interface("172.18.0.2 dev eth1 src 172.18.0.9"), "eth1")
 

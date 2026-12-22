@@ -952,28 +952,9 @@ jobs:
           "$RUNNER_TEMP/kind" create cluster --name kordex-qs-spoke-a --config tests/kind/quickstart-spoke.yaml --wait 120s --image mirror.gcr.io/kindest/node@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
           "$RUNNER_TEMP/kind" create cluster --name kordex-qs-spoke-b --config tests/kind/quickstart-spoke.yaml --wait 120s --image mirror.gcr.io/kindest/node@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
           private_cidr="$(python3 - <<'PY'
-          import ipaddress
-          import json
-          import subprocess
+          from tests.integration.quickstart_network_boundary import choose_unused_private_subnet, docker_network_records
 
-          networks = subprocess.run(["docker", "network", "ls", "-q"], check=True, text=True,
-                                    capture_output=True).stdout.split()
-          occupied = []
-          for network in networks:
-              rows = json.loads(subprocess.run(["docker", "network", "inspect", network], check=True,
-                                               text=True, capture_output=True).stdout)
-              for config in rows[0].get("IPAM", {}).get("Config", []):
-                  try:
-                      occupied.append(ipaddress.ip_network(config.get("Subnet", ""), strict=True))
-                  except ValueError:
-                      pass
-          for third in range(1, 255):
-              candidate = ipaddress.ip_network(f"172.28.{third}.0/24")
-              if not any(candidate.overlaps(item) for item in occupied):
-                  print(candidate)
-                  break
-          else:
-              raise SystemExit("No unused private /24 is available for the isolated Quickstart spoke")
+          print(choose_unused_private_subnet(docker_network_records()))
           PY
           )"
           echo "KORDEX_QS_PRIVATE_CIDR=$private_cidr" >> "$GITHUB_ENV"
