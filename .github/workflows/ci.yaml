@@ -940,7 +940,7 @@ jobs:
         run: python3 -m unittest tests.integration.test_quickstart_recovery_auth -v
       - name: Set isolated Kubernetes client config
         run: echo "KUBECONFIG=$RUNNER_TEMP/kordex-quickstart.kubeconfig" >> "$GITHUB_ENV"
-      - name: Create three isolated Kubernetes clusters
+      - name: Create an isolated Hub and three managed Kubernetes clusters
         run: |
           set -euo pipefail
           curl -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64 -o "$RUNNER_TEMP/kind"
@@ -951,6 +951,7 @@ jobs:
           docker run -d --restart=always --name kind-registry --network kind -p 127.0.0.1:5000:5000 mirror.gcr.io/library/registry@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
           "$RUNNER_TEMP/kind" create cluster --name kordex-qs-spoke-a --config tests/kind/quickstart-spoke.yaml --wait 120s --image mirror.gcr.io/kindest/node@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
           "$RUNNER_TEMP/kind" create cluster --name kordex-qs-spoke-b --config tests/kind/quickstart-spoke.yaml --wait 120s --image mirror.gcr.io/kindest/node@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+          "$RUNNER_TEMP/kind" create cluster --name kordex-qs-spoke-c --config tests/kind/quickstart-spoke.yaml --wait 120s --image mirror.gcr.io/kindest/node@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
       - name: Build exact-source Community Hub and Agent images without publishing
         run: |
           set -euo pipefail
@@ -1034,7 +1035,7 @@ jobs:
         if: always()
         run: |
           set +e
-          for cluster in kordex-qs-spoke-b kordex-qs-spoke-a kordex-qs-hub; do
+          for cluster in kordex-qs-spoke-c kordex-qs-spoke-b kordex-qs-spoke-a kordex-qs-hub; do
             "$RUNNER_TEMP/kind" delete cluster --name "$cluster"
           done
           docker rm -f kind-registry >/dev/null 2>&1 || true
