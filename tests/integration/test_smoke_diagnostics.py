@@ -12,7 +12,9 @@ from smoke_diagnostics import (
     inventory_label_absent,
     inventory_label_matches_nodes,
     lease_holder_matches_registration,
-    maintenance_audit_is_complete,
+    maintenance_audit_identity,
+    maintenance_audit_match_report,
+    maintenance_audit_unchanged,
     redact_diagnostic_text,
     sanitized_tail,
     shutdown_evidence_root,
@@ -22,24 +24,65 @@ from smoke_diagnostics import (
 
 
 class SmokeDiagnosticsTests(unittest.TestCase):
-    def test_maintenance_audit_requires_unique_hash_chained_operation_events(self) -> None:
+    def test_maintenance_audit_correlates_repeated_phases_by_sequence(self) -> None:
         operation_id = 'operation-1'
-        expected = {'maintenance.requested', 'maintenance.Blocked', 'maintenance.Succeeded'}
-        entries = [
-            {'resourceId': operation_id, 'action': action,
-             'previousHash': 'a' * 64, 'eventHash': chr(ord('b') + index) * 64}
-            for index, action in enumerate(sorted(expected))
+        expected = [
+            {'sequence': 8, 'phase': 'Draining', 'reason': 'EvictionAccepted', 'resourceUid': 'node-1'},
+            {'sequence': 9, 'phase': 'Blocked', 'reason': 'ClusterDeploymentDegraded', 'resourceUid': 'node-1'},
+            {'sequence': 10, 'phase': 'Blocked', 'reason': 'EvictionIntentPersisted', 'resourceUid': 'node-1'},
+            {'sequence': 11, 'phase': 'Draining', 'reason': 'EvictionAccepted', 'resourceUid': 'node-1'},
+            {'sequence': 12, 'phase': 'Blocked', 'reason': 'ClusterDeploymentDegraded', 'resourceUid': 'node-1'},
+            {'sequence': 13, 'phase': 'VerifyingNode', 'reason': 'DrainObservedComplete', 'resourceUid': 'node-1'},
+            {'sequence': 14, 'phase': 'VerifyingWorkloads', 'reason': 'NodeRecoveryVerified', 'resourceUid': 'node-1'},
+            {'sequence': 15, 'phase': 'Uncordoning', 'reason': 'WorkloadRecoveryVerified', 'resourceUid': 'node-1'},
+            {'sequence': 16, 'phase': 'Succeeded', 'reason': 'RecoveryVerified', 'resourceUid': 'node-1'},
         ]
-        self.assertTrue(maintenance_audit_is_complete(entries, operation_id, expected))
-        self.assertFalse(maintenance_audit_is_complete(entries[:-1], operation_id, expected))
-        self.assertFalse(maintenance_audit_is_complete(
-            entries + [entries[0]], operation_id, expected))
-        self.assertFalse(maintenance_audit_is_complete(
-            [{**entry, 'eventHash': ''} if entry['action'] == 'maintenance.Succeeded' else entry
-             for entry in entries], operation_id, expected))
-        self.assertFalse(maintenance_audit_is_complete(
-            [{**entry, 'resourceId': 'other-operation'} for entry in entries],
-            operation_id, expected))
+        entries = [{'id': 10, 'resourceId': operation_id, 'action': 'maintenance.requested',
+                    'previousHash': 'a' * 64, 'eventHash': 'b' * 64}]
+        entries.extend({
+            'id': 11 + index,
+            'resourceId': operation_id,
+            'action': 'maintenance.' + event['phase'],
+            'metadata': event,
+            'previousHash': chr(ord('c') + index) * 64,
+            'eventHash': chr(ord('d') + index) * 64,
+        } for index, event in enumerate(expected))
+
+        report = maintenance_audit_match_report(entries, operation_id, expected)
+        self.assertTrue(report['passed'], report)
+        self.assertEqual(report['expectedActionCounts']['maintenance.Blocked'], 3)
+        self.assertEqual(report['actualActionCounts']['maintenance.Draining'], 2)
+
+    def test_maintenance_audit_rejects_missing_and_duplicate_logical_events(self) -> None:
+        operation_id = 'operation-2'
+        expected = [
+            {'sequence': 1, 'phase': 'Pending', 'reason': 'RequestAccepted', 'resourceUid': 'node-2'},
+            {'sequence': 2, 'phase': 'Succeeded', 'reason': 'RecoveryVerified', 'resourceUid': 'node-2'},
+        ]
+        requested = {'id': 1, 'resourceId': operation_id, 'action': 'maintenance.requested'}
+        phase_rows = [{'id': 2 + index, 'resourceId': operation_id,
+                       'action': 'maintenance.' + event['phase'], 'metadata': event}
+                      for index, event in enumerate(expected)]
+        self.assertFalse(maintenance_audit_match_report(
+            [requested, phase_rows[0]], operation_id, expected)['passed'])
+        self.assertFalse(maintenance_audit_match_report(
+            [requested, *phase_rows, {**phase_rows[1], 'id': 99}],
+            operation_id, expected)['passed'])
+        self.assertFalse(maintenance_audit_match_report(
+            [requested, {**phase_rows[0], 'action': 'maintenance.Blocked'}, phase_rows[1]],
+            operation_id, expected)['passed'])
+
+    def test_idempotent_maintenance_retry_must_leave_audit_identity_unchanged(self) -> None:
+        operation_id = 'operation-3'
+        before = [{'id': 1, 'resourceId': operation_id, 'action': 'maintenance.requested',
+                   'eventHash': 'a' * 64}]
+        self.assertTrue(maintenance_audit_unchanged(before, list(before), operation_id))
+        self.assertEqual(maintenance_audit_identity(before, operation_id),
+                         ((1, 'maintenance.requested', 'a' * 64, None),))
+        self.assertFalse(maintenance_audit_unchanged(
+            before, before + [{'id': 2, 'resourceId': operation_id,
+                               'action': 'maintenance.Succeeded', 'metadata': {'sequence': 1},
+                               'eventHash': 'b' * 64}], operation_id))
 
     def test_restored_agent_wait_requires_a_sync_from_its_own_log(self) -> None:
         self.assertFalse(agent_inventory_sync_logged(""))

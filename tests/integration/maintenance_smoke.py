@@ -33,7 +33,9 @@ from smoke_diagnostics import (
     inventory_label_absent,
     inventory_label_matches_nodes,
     lease_holder_matches_registration,
-    maintenance_audit_is_complete,
+    maintenance_audit_identity,
+    maintenance_audit_match_report,
+    maintenance_audit_unchanged,
     redact_diagnostic_text,
     shutdown_evidence_root,
     shutdown_evidence_summary,
@@ -503,6 +505,9 @@ sys.stdout.write(yaml.safe_dump_all(objects, sort_keys=False))
         os.environ['KUBECONFIG'] = str(admin_config)
         private, public = directory/'signing-key', directory/'keys.json'
         command([os.environ['KORDEX_KEYGEN_BINARY'], '-private-file', str(private), '-public-file', str(public)])
+        audit_private, audit_public = directory/'audit-signing-key', directory/'audit-trust.json'
+        command([os.environ['KORDEX_KEYGEN_BINARY'], '-private-file', str(audit_private),
+                 '-public-file', str(audit_public)])
         # The operator uses a distinct local key to sign the Lease-transfer
         # receipt after its API-server CAS. Keep the test key isolated from the
         # hub maintenance authorization key and never print or persist it.
@@ -513,7 +518,8 @@ sys.stdout.write(yaml.safe_dump_all(objects, sort_keys=False))
             KORDEX_ADMIN_TOKEN=admin, KORDEX_LOCAL_DEVELOPMENT='true',
             KORDEX_LISTEN_ADDRESS=smoke_api_address, KORDEX_OIDC_ISSUER='',
             KORDEX_OIDC_AUDIENCE='', KORDEX_METRICS_LISTEN_ADDRESS=local_listener_address(),
-            KORDEX_MAINTENANCE_SIGNING_KEY_FILE=str(private))
+            KORDEX_MAINTENANCE_SIGNING_KEY_FILE=str(private),
+            KORDEX_AUDIT_SIGNING_KEY_FILE=str(audit_private))
         subprocess.run([os.environ['KORDEX_BINARY'], '-migrate'], env=env,
                        check=True, stdout=subprocess.DEVNULL)
         control_process = start(os.environ['KORDEX_BINARY'], env, 'control', directory)
@@ -1419,32 +1425,165 @@ func main() { _, key, err := ed25519.GenerateKey(rand.Reader); if err != nil { p
         expected_phases = {'Blocked', 'Cordoning', 'Draining', 'VerifyingNode',
                            'VerifyingWorkloads', 'Uncordoning', 'Succeeded'}
         assert expected_phases <= {e['phase'] for e in events}
-        audit_path = prefix+'/audit?search='+urllib.parse.quote(request['operationId'])+'&limit=100'
-        expected_audit_actions = {'maintenance.requested'} | {
-            'maintenance.'+event['phase'] for event in events
+        audit_page_size = 5
+        def fetch_operation_audit():
+            entries = []
+            offset = 0
+            previous_id = 0
+            pages = 0
+            state = {'pageSize': audit_page_size, 'pageCount': 0, 'rowCount': 0,
+                     'ascendingIds': True, 'complete': False, 'nonExactSearchMatches': 0,
+                     'nonExactRows': []}
+            while pages < 100:
+                try:
+                    query = urllib.parse.urlencode({
+                        'search': request['operationId'], 'order': 'asc',
+                        'limit': audit_page_size, 'offset': offset,
+                    })
+                    response = call('GET', prefix+'/audit?'+query)
+                except Exception as error:
+                    state.update({'errorType': type(error).__name__,
+                                  'error': redact_diagnostic_text(str(error))[:500]})
+                    break
+                if not isinstance(response, dict):
+                    state['error'] = 'invalid_audit_page_response'
+                    break
+                page = response.get('items', [])
+                pages += 1
+                state['pageCount'] = pages
+                if (response.get('limit') != audit_page_size or response.get('offset') != offset
+                        or not isinstance(page, list)):
+                    state['error'] = 'inconsistent_pagination_metadata'
+                    break
+                entries.extend(page)
+                state['rowCount'] = len(entries)
+                invalid_cursor = False
+                for entry in page:
+                    if not isinstance(entry, dict):
+                        state['error'] = 'non_object_audit_row'
+                        invalid_cursor = True
+                        break
+                    event_id = entry.get('id')
+                    if not isinstance(event_id, int) or event_id <= previous_id:
+                        state['ascendingIds'] = False
+                        state['error'] = 'non_ascending_or_invalid_audit_id'
+                        invalid_cursor = True
+                        break
+                    previous_id = event_id
+                    if entry.get('resourceId') != request['operationId']:
+                        state['nonExactSearchMatches'] += 1
+                        if len(state['nonExactRows']) < 16:
+                            state['nonExactRows'].append({
+                                'eventId': event_id, 'action': entry.get('action'),
+                                'resourceId': entry.get('resourceId'),
+                            })
+                if invalid_cursor:
+                    break
+                if len(page) < audit_page_size:
+                    state['complete'] = True
+                    return entries, state
+                offset += len(page)
+            if not state.get('error'):
+                state['error'] = 'pagination_page_limit_exceeded'
+            return entries, state
+
+        def verify_organization_audit_chain():
+            try:
+                bundle = call('GET', prefix+'/audit/export')
+                through_id = bundle.get('throughEventId')
+                if (bundle.get('organizationId') != org['id'] or not isinstance(through_id, int)
+                        or through_id < 1):
+                    return {'verified': False, 'reason': 'invalid_export_scope_or_checkpoint'}
+                verifier = subprocess.run(
+                    [str(root/'bin/kordex-audit-verify'), '-bundle', '-trust-bundle',
+                     str(audit_public), '-through-id', str(through_id)],
+                    input=json.dumps(bundle), text=True, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, check=False, timeout=30)
+                verifier_output = (verifier.stdout if verifier.returncode == 0
+                                   else verifier.stderr).strip()[:500]
+                chain_count_match = re.search(
+                    r'^Verified (\d+) hash-chained audit records;', verifier_output)
+                chained_record_count = (int(chain_count_match.group(1))
+                                        if chain_count_match else None)
+                all_records_chained = (
+                    isinstance(bundle.get('recordCount'), int)
+                    and chained_record_count == bundle.get('recordCount'))
+                summary = {
+                    'verified': verifier.returncode == 0 and all_records_chained,
+                    'throughEventId': through_id,
+                    'recordCount': bundle.get('recordCount'),
+                    'chainedRecordCount': chained_record_count,
+                    'allRecordsHashChained': all_records_chained,
+                    'recordsSha256': bundle.get('recordsSha256'),
+                    'verificationOutput': verifier_output,
+                }
+                return summary
+            except Exception as error:
+                return {'verified': False,
+                        'error': redact_diagnostic_text(str(error))[:500]}
+
+        def persist_audit_diagnostics(diagnostics):
+            safe_text = redact_diagnostic_text(json.dumps(
+                diagnostics, sort_keys=True, separators=(',', ':')))
+            if len(safe_text) > 24_000:
+                safe_text = safe_text[:23_900] + '[truncated]'
+            print('Maintenance audit verification evidence: '+safe_text, flush=True)
+            evidence_root = Path(os.environ.get(
+                'KORDEX_SMOKE_EVIDENCE_DIR', tempfile.gettempdir()+'/kordex-maintenance-smoke-evidence'))
+            try:
+                evidence_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+                evidence_root.chmod(0o700)
+                evidence_file = evidence_root/'maintenance-audit-verification.json'
+                temporary_file = evidence_root/'.maintenance-audit-verification.json.tmp'
+                temporary_file.write_text(safe_text+'\n', encoding='utf-8')
+                temporary_file.chmod(0o600)
+                os.replace(temporary_file, evidence_file)
+                evidence_file.chmod(0o600)
+            except OSError as error:
+                print('Could not persist sanitized maintenance audit evidence: '+type(error).__name__,
+                      flush=True)
+
+        audit_entries, audit_pagination = fetch_operation_audit()
+        audit_report = maintenance_audit_match_report(
+            audit_entries, request['operationId'], events)
+        chain_before_retry = verify_organization_audit_chain()
+        audit_diagnostics = {
+            'operationId': request['operationId'],
+            'pagination': audit_pagination,
+            'correlation': audit_report,
+            'organizationChain': chain_before_retry,
         }
-        def maintenance_audit_ready():
-            entries = call('GET', audit_path).get('items', [])
-            return entries if maintenance_audit_is_complete(
-                entries, request['operationId'], expected_audit_actions) else None
-        audit_entries = wait_for(maintenance_audit_ready)
-        operation_audit = [entry for entry in audit_entries
-                           if entry.get('resourceId') == request['operationId']
-                           and entry.get('action', '').startswith('maintenance.')]
-        audit_identity = [(entry['id'], entry['eventHash']) for entry in operation_audit]
+        if (not audit_pagination['complete'] or not audit_pagination['ascendingIds']
+                or audit_pagination['nonExactSearchMatches'] != 0
+                or not audit_report['passed'] or not chain_before_retry.get('verified')):
+            persist_audit_diagnostics(audit_diagnostics)
+            raise RuntimeError('maintenance audit rows do not match durable operation events or the verified organization chain')
+        audit_identity = maintenance_audit_identity(audit_entries, request['operationId'])
         again = call('POST', operations_path, request)
         assert again['phase']=='Succeeded' and again['command']==issued['command'], 'retry reissued an operation'
-        repeated_audit = call('GET', audit_path).get('items', [])
-        repeated_operation_audit = [(entry['id'], entry['eventHash']) for entry in repeated_audit
-                                    if entry.get('resourceId') == request['operationId']
-                                    and entry.get('action', '').startswith('maintenance.')]
-        assert repeated_operation_audit == audit_identity, 'idempotent retry appended duplicate maintenance audit events'
-        print('Durable maintenance audit verified: '+json.dumps({
-            'operationEvents': len(operation_audit),
-            'hashChained': all(entry.get('eventHash') and entry.get('previousHash')
-                               for entry in operation_audit),
-            'duplicateRetryAddedEvents': False,
-        }, sort_keys=True), flush=True)
+        repeated_audit, repeated_pagination = fetch_operation_audit()
+        audit_unchanged = maintenance_audit_unchanged(
+            audit_entries, repeated_audit, request['operationId'])
+        repeated_pagination_valid = (
+            repeated_pagination['complete'] and repeated_pagination['ascendingIds']
+            and repeated_pagination['nonExactSearchMatches'] == 0)
+        chain_after_retry = verify_organization_audit_chain()
+        export_checkpoint_unchanged = all(
+            chain_before_retry.get(key) == chain_after_retry.get(key)
+            for key in ('throughEventId', 'recordCount', 'recordsSha256'))
+        audit_diagnostics.update({
+            'paginationAfterRetry': repeated_pagination,
+            'paginationAfterRetryValid': repeated_pagination_valid,
+            'auditIdentityUnchangedAfterRetry': audit_unchanged,
+            'organizationChainAfterRetry': chain_after_retry,
+            'organizationExportUnchangedAfterRetry': export_checkpoint_unchanged,
+        })
+        if (not repeated_pagination_valid or not audit_unchanged
+                or not chain_after_retry.get('verified')
+                or not export_checkpoint_unchanged):
+            persist_audit_diagnostics(audit_diagnostics)
+            raise RuntimeError('idempotent maintenance retry changed durable audit evidence')
+        persist_audit_diagnostics(audit_diagnostics)
         # Phase 4: real outbound agent target operations (one cluster),
         # durable staged progress, paused admission, two schedulers and signed cancellation.
         management_pods = json.loads(k('-n', namespace, 'get', 'pods', '-o', 'json'))['items']
