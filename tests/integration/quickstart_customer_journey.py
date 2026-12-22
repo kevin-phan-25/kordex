@@ -100,7 +100,6 @@ def exercise_existing_keycloak_realm_upgrade(admin: KeycloakAdmin) -> dict[str, 
     attributes = realm.get("attributes")
     if not isinstance(attributes, dict):
         raise RuntimeError("Existing Keycloak realm attributes are invalid before upgrade")
-    legacy_attributes = {key: value for key, value in attributes.items() if key != "acr.loa.map"}
     raw_mapping = attributes.get("acr.loa.map", "{}")
     try:
         mapping = json.loads(raw_mapping) if isinstance(raw_mapping, str) else raw_mapping
@@ -110,6 +109,9 @@ def exercise_existing_keycloak_realm_upgrade(admin: KeycloakAdmin) -> dict[str, 
         raise RuntimeError("Existing Keycloak ACR mapping has an unexpected format")
     mapping = dict(mapping)
     mapping.pop(quickstart.RECOVERY_REQUIRED_ACR, None)
+    # Exercise preservation of a non-KORDEX realm attribute as well as the
+    # pre-existing ACR mappings. This realm is disposable CI state.
+    attributes["kordex.ci.realm-upgrade-preservation"] = "preserved"
     if mapping:
         attributes["acr.loa.map"] = json.dumps(mapping, separators=(",", ":"), sort_keys=True)
     else:
@@ -119,14 +121,39 @@ def exercise_existing_keycloak_realm_upgrade(admin: KeycloakAdmin) -> dict[str, 
     # same idempotent reconciliation invoked during an existing installation
     # upgrade, then prove unrelated realm configuration was preserved.
     admin.request("PUT", "/admin/realms/kordex", realm, allowed=(204,))
+    # Keycloak normalizes its realm representation during PUT. In 26.8.2 this
+    # adds defaults for client session idle/max lifetimes and `scimApiEnabled`.
+    # Snapshot the persisted legacy realm after that normalization so the
+    # comparison below isolates changes made by the actual KORDEX upgrade.
+    _, _, persisted_legacy = admin.request("GET", "/admin/realms/kordex")
+    persisted_attributes = persisted_legacy.get("attributes") if isinstance(persisted_legacy, dict) else None
+    if not isinstance(persisted_attributes, dict):
+        raise RuntimeError("Existing Keycloak legacy realm could not be read after persistence")
+    legacy_attributes = {key: value for key, value in persisted_attributes.items() if key != "acr.loa.map"}
+    persisted_raw_mapping = persisted_attributes.get("acr.loa.map", "{}")
+    try:
+        persisted_mapping = json.loads(persisted_raw_mapping) if isinstance(persisted_raw_mapping, str) else persisted_raw_mapping
+    except json.JSONDecodeError:
+        raise RuntimeError("Persisted Keycloak legacy ACR mapping is invalid") from None
+    if not isinstance(persisted_mapping, dict):
+        raise RuntimeError("Persisted Keycloak legacy ACR mapping has an unexpected format")
+    mapping = dict(persisted_mapping)
     if not ensure_recovery_acr_configuration(admin):
         raise RuntimeError("Existing Keycloak realm upgrade did not restore the recovery ACR mapping")
     _, _, upgraded = admin.request("GET", "/admin/realms/kordex")
     if not isinstance(upgraded, dict) or not isinstance(upgraded.get("attributes"), dict):
         raise RuntimeError("Upgraded Keycloak realm could not be verified")
     upgraded_attributes = upgraded["attributes"]
-    if {key: value for key, value in upgraded_attributes.items() if key != "acr.loa.map"} != legacy_attributes:
-        raise RuntimeError("Existing Keycloak realm upgrade changed unrelated attributes")
+    upgraded_unrelated = {key: value for key, value in upgraded_attributes.items() if key != "acr.loa.map"}
+    changed_attribute_names = sorted(
+        key for key in set(legacy_attributes) | set(upgraded_unrelated)
+        if legacy_attributes.get(key) != upgraded_unrelated.get(key)
+    )
+    if changed_attribute_names:
+        raise RuntimeError(
+            "Existing Keycloak realm upgrade changed unrelated attribute names: "
+            + ", ".join(changed_attribute_names[:16])
+        )
     upgraded_raw_mapping = upgraded_attributes.get("acr.loa.map", "{}")
     try:
         upgraded_mapping = json.loads(upgraded_raw_mapping) if isinstance(upgraded_raw_mapping, str) else upgraded_raw_mapping
