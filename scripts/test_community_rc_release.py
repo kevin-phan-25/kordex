@@ -241,7 +241,9 @@ def profile_b_lock_and_archives(directory: Path) -> tuple[Path, dict[tuple[str, 
     return lock_path, archive_rows
 
 
-def apk_database_oci_archive(path: Path, layers: list[list[tuple[str, bytes]]]) -> tuple[str, str]:
+def apk_database_oci_archive(
+    path: Path, layers: list[list[tuple[str, bytes] | tuple[str, bytes, str]]],
+) -> tuple[str, str]:
     """Write a real two-layer OCI fixture and return its manifest/config digests."""
     config = json.dumps({"os": "linux", "architecture": "amd64"},
                         sort_keys=True, separators=(",", ":")).encode()
@@ -251,10 +253,20 @@ def apk_database_oci_archive(path: Path, layers: list[list[tuple[str, bytes]]]) 
     for entries in layers:
         stream = io.BytesIO()
         with tarfile.open(fileobj=stream, mode="w") as layer:
-            for name, payload in entries:
+            for entry in entries:
+                name, payload = entry[0], entry[1]
+                entry_kind = entry[2] if len(entry) == 3 else "file"
                 member = tarfile.TarInfo(name)
-                member.size = len(payload)
-                layer.addfile(member, io.BytesIO(payload))
+                if entry_kind == "symlink":
+                    member.type = tarfile.SYMTYPE
+                    member.linkname = "nonexistent"
+                elif entry_kind == "directory":
+                    member.type = tarfile.DIRTYPE
+                elif entry_kind != "file":
+                    raise ValueError("unsupported OCI fixture member type")
+                else:
+                    member.size = len(payload)
+                layer.addfile(member, io.BytesIO(payload) if entry_kind == "file" else None)
         blob = stream.getvalue()
         digest = "sha256:" + hashlib.sha256(blob).hexdigest()
         layer_descriptors.append({
@@ -1507,6 +1519,21 @@ class SupportingImageEvidenceTests(unittest.TestCase):
                         archive, platform="linux/amd64", platform_manifest_digest=manifest,
                         config_digest=config, apk_virtual_package=binding,
                     )
+
+            for entry_kind in ("symlink", "directory"):
+                with self.subTest(duplicate_installed_database=entry_kind):
+                    archive = root / f"duplicate-{entry_kind}.oci.tar"
+                    manifest, config = apk_database_oci_archive(
+                        archive,
+                        [[(installed, package)], [
+                            (installed, package), (installed, b"", entry_kind),
+                        ]],
+                    )
+                    with self.assertRaisesRegex(ComplianceError, "duplicate APK database path entries"):
+                        _verify_supporting_oci_archive(
+                            archive, platform="linux/amd64", platform_manifest_digest=manifest,
+                            config_digest=config, apk_virtual_package=binding,
+                        )
 
     def test_exact_locked_support_image_sboms_and_scans_are_bound(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

@@ -329,6 +329,7 @@ def _verify_supporting_oci_archive(path: Path, *, platform: str,
                     layer_apk_database: bytes | None = None
                     layer_replaces_database = False
                     layer_masks_lower_database = False
+                    seen_apk_sensitive_paths: set[tuple[str, ...]] = set()
                     with tarfile.open(fileobj=layer_stream, mode="r|*") as layer_tar:
                         for layer_entry in layer_tar:
                             apk_scan_entry_count += 1
@@ -342,6 +343,10 @@ def _verify_supporting_oci_archive(path: Path, *, platform: str,
                                     or any(part == ".." for part in raw_layer_path.split("/"))):
                                 raise ComplianceError("supporting OCI layer contains an unsafe path")
                             layer_parts = tuple(part for part in raw_layer_path.split("/") if part not in {"", "."})
+                            affects_apk_database = (
+                                layer_parts == apk_database_path
+                                or bool(layer_parts) and layer_parts in apk_database_ancestors
+                            )
                             if layer_parts == apk_database_path:
                                 layer_replaces_database = True
                                 if layer_entry.isfile():
@@ -357,11 +362,19 @@ def _verify_supporting_oci_archive(path: Path, *, platform: str,
                                 opaque_directory = layer_parts[:-1]
                                 if opaque_directory in apk_database_ancestors:
                                     layer_masks_lower_database = True
+                                    affects_apk_database = True
                             elif layer_parts and layer_parts[-1].startswith(".wh."):
                                 deleted_name = layer_parts[-1][4:]
                                 deleted_path = (*layer_parts[:-1], deleted_name)
                                 if deleted_name and deleted_path in apk_database_ancestors | {apk_database_path}:
                                     layer_masks_lower_database = True
+                                    affects_apk_database = True
+                            if affects_apk_database:
+                                if layer_parts in seen_apk_sensitive_paths:
+                                    raise ComplianceError(
+                                        "supporting OCI layer has duplicate APK database path entries"
+                                    )
+                                seen_apk_sensitive_paths.add(layer_parts)
                             if layer_parts in apk_database_ancestors and layer_parts and not layer_entry.isdir():
                                 layer_masks_lower_database = True
                     # OCI whiteouts and opaque markers affect only lower layers.
