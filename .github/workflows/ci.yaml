@@ -675,13 +675,16 @@ jobs:
       - name: Scan Dashboard runtime image for HIGH and CRITICAL vulnerabilities
         uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
         with:
+          version: v0.69.3
           image-ref: kordex:dashboard-${{ matrix.arch }}
-          format: table
+          format: json
+          output: trivy-dashboard-${{ matrix.arch }}.json
           exit-code: '1'
           severity: HIGH,CRITICAL
       - name: Generate CycloneDX SBOM for Dashboard runtime image
         uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
         with:
+          version: v0.69.3
           image-ref: kordex:dashboard-${{ matrix.arch }}
           format: cyclonedx
           output: kordex-dashboard-${{ matrix.arch }}.cdx.json
@@ -699,6 +702,7 @@ jobs:
             --component dashboard --source-commit "$GITHUB_SHA" \
             --image-config-digest "$image_config_digest" --sbom "$sbom" \
             --output "kordex-dashboard-${{ matrix.arch }}.sbom-manifest.json"
+          trivy --version > "trivy-dashboard-${{ matrix.arch }}-version.txt"
       - name: Retain Dashboard architecture qualification evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -706,6 +710,8 @@ jobs:
           path: |
             kordex-dashboard-${{ matrix.arch }}.cdx.json
             kordex-dashboard-${{ matrix.arch }}.sbom-manifest.json
+            trivy-dashboard-${{ matrix.arch }}.json
+            trivy-dashboard-${{ matrix.arch }}-version.txt
           if-no-files-found: error
 
   envtest:
