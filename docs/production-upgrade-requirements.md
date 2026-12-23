@@ -1,5 +1,19 @@
 # Production upgrade requirements and delivery plan
 
+# Dashboard runtime closure and supporting-package CVE remediation — 2026-12-23
+# (partial UPG-19/UPG-25): the Dashboard does not use `next/image`; its
+# standalone trace excludes only the optional Sharp/libvips packages and the
+# image optimizer is disabled. CI verifies the standalone output, final OCI
+# layers, SBOM, HTTP route, and static asset, and scans each native architecture
+# image under the existing HIGH/CRITICAL policy. The ARM64 Alpine 3.25
+# runtime-package lock advances BusyBox and its split packages from r9 to r13
+# using content-pinned upstream APKs; Alpine's security tracker lists r12 as
+# resolving CVE-2026-124747. Local AMD64 build and scan pass with the current
+# Trivy 0.69.3 database updated 2026-12-23. ARM64, authenticated OIDC/MFA/API
+# routing, and hosted exact-source customer-journey verification remain pending
+# until the focused PR runs. This does not qualify all dashboard routes or
+# production support.
+
 # Maintenance phase audit correlation — 2026-12-22 (partial UPG-05/UPG-14/UPG-18): the disposable PDB-aware maintenance drill now correlates every durable Hub audit row to the operation's event sequence and phase, so repeated `Blocked` and `Draining` transitions remain valid while missing, mismatched, or duplicated sequence records fail. The drill paginates the operation query, verifies the signed complete organization export with `kordex-audit-verify`, and checks that an identical operation retry leaves its audit rows and signed export checkpoint unchanged. Bounded sanitized diagnostics are retained on pass or failure and uploaded by CI. Regression evidence: `python3 tests/integration/test_smoke_diagnostics.py -v` (19 passed), `go test ./internal/auditchain -count=1` (passed), Python compilation, workflow YAML parse, and targeted verifier build passed. Hosted PDB maintenance rerun is pending; no real-host package, kernel, or Kubernetes upgrade was executed, so UPG-05/UPG-14/UPG-18 remain partial and production upgrade support remains unqualified.
 
 # Bounded Agent renewal authority — 2026-12-21 (partial

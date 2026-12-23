@@ -11,6 +11,8 @@ import textwrap
 import unittest
 from pathlib import Path
 
+import yaml
+
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github/workflows/ci.yaml"
@@ -246,7 +248,21 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         )[0]
         self.assertIn('[registry."docker.io"]', quickstart)
         self.assertIn('mirrors = ["mirror.gcr.io"]', quickstart)
-        self.assertEqual(workflow.count('mirrors = ["mirror.gcr.io"]'), 4)
+        parsed = yaml.safe_load(workflow)
+        buildx_steps = [
+            step
+            for job in parsed.get("jobs", {}).values()
+            for step in job.get("steps", [])
+            if isinstance(step, dict) and str(step.get("uses", "")).startswith("docker/setup-buildx-action@")
+        ]
+        self.assertGreaterEqual(len(buildx_steps), 4)
+        self.assertEqual(workflow.count('mirrors = ["mirror.gcr.io"]'), len(buildx_steps))
+        for step in buildx_steps:
+            with self.subTest(buildx=step.get("uses")):
+                self.assertIn('mirrors = ["mirror.gcr.io"]',
+                              step.get("with", {}).get("buildkitd-config-inline", ""))
+                self.assertIn("image=mirror.gcr.io/moby/buildkit@sha256:",
+                              step.get("with", {}).get("driver-opts", ""))
         self.assertNotIn("image: postgres:17-alpine", workflow)
         self.assertNotIn("image: registry:2", workflow)
 
