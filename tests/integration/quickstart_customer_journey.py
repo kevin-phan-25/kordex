@@ -62,6 +62,7 @@ from tests.integration.quickstart_relay_fixture import (  # noqa: E402
     validate_relay_nodeport_service,
 )
 from tests.integration.quickstart_journey_evidence import (  # noqa: E402
+    run_browser_aware_status_command,
     sanitize_connectivity_evidence,
     sanitize_status_evidence,
     write_partial_journey_evidence,
@@ -1175,25 +1176,17 @@ class OIDCBrowser:
             raise RuntimeError(f"Quickstart command returned no machine-readable result: {output[-1000:]}") from exc
         return payload, round(time.monotonic() - started, 2)
 
-    def run_status_snapshot(self, command: list[str], *, timeout: int = 180) -> tuple[dict[str, Any], float, int | None, bool]:
-        """Run non-interactive status and return machine evidence without retaining raw output."""
-        started = time.monotonic()
-        try:
-            completed = subprocess.run(
-                command, cwd=PACKAGE, env=self.env, text=True, capture_output=True,
-                timeout=timeout, check=False,
-            )
-        except subprocess.TimeoutExpired:
-            return {}, round(time.monotonic() - started, 2), None, True
-        output = completed.stdout
-        try:
-            start = output.rfind("\n{")
-            payload = json.loads(output[start + 1:] if start >= 0 else output)
-            if not isinstance(payload, dict):
-                payload = {}
-        except json.JSONDecodeError:
-            payload = {}
-        return payload, round(time.monotonic() - started, 2), completed.returncode, False
+    def run_status_snapshot(self, command: list[str], *, timeout: int = 180) -> tuple[
+        dict[str, Any], float, int | None, bool, dict[str, Any]
+    ]:
+        """Run status through the same browser-aware OIDC path as other CLI calls."""
+        return run_browser_aware_status_command(
+            command,
+            cwd=PACKAGE,
+            env=self.env,
+            on_browser_signin=lambda remaining: self.complete_pkce(timeout=remaining),
+            timeout=float(timeout),
+        )
 
     def dashboard_login(self, dashboard_url: str, oidc_issuer: str, ca_cert: Path) -> dict[str, Any]:
         started = time.monotonic()
@@ -2285,19 +2278,25 @@ def main() -> int:
         run(["kubectl", "--context", contexts[SPOKES[0]], "-n", "kordex-system", "rollout", "restart", f"deployment/{first_agent_name}"])
         run(["kubectl", "--context", contexts[SPOKES[0]], "-n", "kordex-system", "rollout", "status", f"deployment/{first_agent_name}", "--timeout=180s"], timeout=240)
         checkpoint_journey("hub_agent_restart", "agent_restart_ready", {"rolloutReady": True})
-        reconnected, reconnect_elapsed, status_exit_code, status_timed_out = browser.run_status_snapshot(
+        (reconnected, reconnect_elapsed, status_exit_code, status_timed_out,
+         status_command_lifecycle) = browser.run_status_snapshot(
             [str(tools), "status", "--state-dir", str(STATE)],
         )
         reconnect_diagnostic = sanitize_status_evidence(
             reconnected, expected_cluster_ids=status_ids, elapsed_seconds=reconnect_elapsed,
             process_exit_code=status_exit_code, timed_out=status_timed_out,
+            command_lifecycle=status_command_lifecycle,
+            freshness_baseline=hub_agent_restart_started,
         )
         reconnect_diagnostic["restartRequestedAt"] = hub_agent_restart_started.isoformat()
         checkpoint_journey("hub_agent_restart", "post_restart_status", reconnect_diagnostic)
         if (status_exit_code != 0 or status_timed_out
                 or reconnect_diagnostic["clusterCount"] != len(SPOKES)
                 or not reconnect_diagnostic["allConnected"]
-                or not reconnect_diagnostic["clusterIdsMatchExpected"]):
+                or not reconnect_diagnostic["clusterIdsMatchExpected"]
+                or not reconnect_diagnostic["allIdentityValid"]
+                or not reconnect_diagnostic["inventoryAdvancedAfterBaseline"]
+                or not reconnect_diagnostic["heartbeatAdvancedAfterBaseline"]):
             raise RuntimeError("Agent did not reconnect with fresh inventory after Hub and Agent restarts")
         for spoke in SPOKES:
             deployment = get_spoke_agent_deployment(contexts[spoke])

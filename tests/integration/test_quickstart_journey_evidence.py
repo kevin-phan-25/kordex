@@ -1,8 +1,17 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
 import unittest
 
-from tests.integration.quickstart_journey_evidence import sanitize_status_evidence
+from tests.integration.quickstart_journey_evidence import (
+    run_browser_aware_status_command,
+    sanitize_status_evidence,
+)
 
 
 class QuickstartStatusEvidenceTests(unittest.TestCase):
@@ -67,6 +76,137 @@ class QuickstartStatusEvidenceTests(unittest.TestCase):
         self.assertIsNone(result["processExitCode"])
         self.assertTrue(result["timedOut"])
         self.assertFalse(result["statusPayloadValid"])
+        self.assertEqual(result["failedBoundary"], "status_command_timeout")
+
+    def test_restart_acceptance_requires_fresh_inventory_heartbeat_and_valid_identity(self) -> None:
+        baseline = datetime(2026, 12, 23, 4, 0, tzinfo=timezone.utc)
+        rows = [{
+            "id": "cluster-a", "connected": True, "apiConnected": True,
+            "registrationLifecycleState": "Active", "agentIdentityStatus": "Valid",
+            "observedAt": "2026-12-23T04:01:00Z", "lastHeartbeatAt": "2026-12-23T04:00:30Z",
+        }]
+        fresh = sanitize_status_evidence({"clusters": rows}, expected_cluster_ids={"cluster-a"},
+                                         elapsed_seconds=0.1, freshness_baseline=baseline)
+        self.assertTrue(fresh["allIdentityValid"])
+        self.assertTrue(fresh["inventoryAdvancedAfterBaseline"])
+        self.assertTrue(fresh["heartbeatAdvancedAfterBaseline"])
+        self.assertIsNone(fresh["failedBoundary"])
+
+        rows[0]["observedAt"] = "2026-12-23T03:59:59Z"
+        stale = sanitize_status_evidence({"clusters": rows}, expected_cluster_ids={"cluster-a"},
+                                         elapsed_seconds=0.1, freshness_baseline=baseline)
+        self.assertFalse(stale["inventoryAdvancedAfterBaseline"])
+        self.assertTrue(stale["heartbeatAdvancedAfterBaseline"])
+
+        rows[0]["observedAt"] = "2026-12-23T04:01:00Z"
+        rows[0]["agentIdentityStatus"] = "Expired"
+        expired = sanitize_status_evidence({"clusters": rows}, expected_cluster_ids={"cluster-a"},
+                                           elapsed_seconds=0.1, freshness_baseline=baseline)
+        self.assertFalse(expired["allIdentityValid"])
+        self.assertEqual(expired["failedBoundary"], "agent_identity")
+
+
+class BrowserAwareStatusCommandTests(unittest.TestCase):
+    def _run(self, script: str, *, timeout: float = 3.0, callback=None):
+        return run_browser_aware_status_command(
+            [sys.executable, "-c", script], cwd=Path.cwd(), env=os.environ.copy(),
+            on_browser_signin=callback or (lambda _timeout: None), timeout=timeout,
+        )
+
+    def test_status_command_reuses_browser_authentication_flow(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "authenticated"
+            script = (
+                "import json, pathlib, sys, time\n"
+                "marker = pathlib.Path(sys.argv[1])\n"
+                "print('Waiting for browser sign-in on 127.0.0.1:8765', flush=True)\n"
+                "deadline = time.monotonic() + 2\n"
+                "while not marker.exists() and time.monotonic() < deadline: time.sleep(.01)\n"
+                "if not marker.exists(): sys.exit(9)\n"
+                "print(json.dumps({'clusters':[{'id':'cluster-a','connected':True}]}), flush=True)\n"
+            )
+            callbacks: list[int] = []
+
+            def authenticate(remaining: int) -> None:
+                callbacks.append(remaining)
+                marker.write_text("completed", encoding="utf-8")
+
+            result, _elapsed, exit_code, timed_out, lifecycle = run_browser_aware_status_command(
+                [sys.executable, "-c", script, str(marker)], cwd=Path(directory),
+                env=os.environ.copy(), on_browser_signin=authenticate, timeout=3.0,
+            )
+        self.assertEqual(exit_code, 0)
+        self.assertFalse(timed_out)
+        self.assertEqual(result["clusters"][0]["id"], "cluster-a")
+        self.assertEqual(len(callbacks), 1)
+        self.assertTrue(lifecycle["browserSignInRequested"])
+        self.assertTrue(lifecycle["browserAuthFlowCompleted"])
+        sanitized = sanitize_status_evidence(
+            result, expected_cluster_ids={"cluster-a"}, elapsed_seconds=0,
+            process_exit_code=exit_code, timed_out=timed_out, command_lifecycle=lifecycle,
+        )
+        self.assertTrue(sanitized["commandLifecycle"]["browserSignInRequested"])
+        self.assertTrue(sanitized["commandLifecycle"]["browserAuthFlowCompleted"])
+
+    def test_command_timeout_has_no_synthetic_status_or_exit_code(self) -> None:
+        result, elapsed, exit_code, timed_out, lifecycle = self._run(
+            "import time; time.sleep(5)", timeout=0.15,
+        )
+        self.assertEqual(result, {})
+        self.assertLess(elapsed, 2.0)
+        self.assertIsNone(exit_code)
+        self.assertTrue(timed_out)
+        self.assertTrue(lifecycle["commandTimedOut"])
+        evidence = sanitize_status_evidence(result, expected_cluster_ids={"cluster-a"},
+                                            elapsed_seconds=elapsed, process_exit_code=exit_code,
+                                            timed_out=timed_out, command_lifecycle=lifecycle)
+        self.assertEqual(evidence["failedBoundary"], "status_command_timeout")
+
+    def test_invalid_output_is_distinct_from_disconnected_cluster_response(self) -> None:
+        invalid, _, invalid_exit, invalid_timeout, _ = self._run("print('not-json')")
+        self.assertEqual(invalid, {})
+        self.assertEqual(invalid_exit, 0)
+        self.assertFalse(invalid_timeout)
+        invalid_evidence = sanitize_status_evidence(
+            invalid, expected_cluster_ids={"cluster-a"}, elapsed_seconds=0,
+            process_exit_code=invalid_exit, timed_out=invalid_timeout,
+        )
+        self.assertFalse(invalid_evidence["statusPayloadValid"])
+        self.assertEqual(invalid_evidence["failedBoundary"], "status_output_invalid")
+
+        disconnected = {"clusters": [{
+            "id": "cluster-a", "state": "stale_or_disconnected", "connected": False,
+            "apiConnected": False, "registrationLifecycleState": "Active",
+            "agentIdentityStatus": "Valid", "observedAt": "2026-12-23T04:01:00Z",
+            "lastHeartbeatAt": "2026-12-23T03:59:00Z",
+        }]}
+        encoded_disconnected = json.dumps(disconnected)
+        script = f"import json; print(json.dumps(json.loads({encoded_disconnected!r})))"
+        actual, _, actual_exit, actual_timeout, _ = self._run(script)
+        evidence = sanitize_status_evidence(
+            actual, expected_cluster_ids={"cluster-a"}, elapsed_seconds=0,
+            process_exit_code=actual_exit, timed_out=actual_timeout,
+            freshness_baseline=datetime(2026, 12, 23, 4, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(actual_exit, 0)
+        self.assertFalse(actual_timeout)
+        self.assertTrue(evidence["statusPayloadValid"])
+        self.assertTrue(evidence["clusterIdsMatchExpected"])
+        self.assertFalse(evidence["allConnected"])
+        self.assertFalse(evidence["heartbeatAdvancedAfterBaseline"])
+        self.assertEqual(evidence["failedBoundary"], "cluster_disconnected")
+
+    def test_unexpected_password_prompt_fails_closed_without_returning_output(self) -> None:
+        _result, _elapsed, exit_code, timed_out, lifecycle = self._run(
+            "print('Choose the initial KORDEX administrator password', flush=True); import time; time.sleep(1)",
+        )
+        self.assertIsNone(exit_code)
+        self.assertFalse(timed_out)
+        self.assertTrue(lifecycle["unexpectedCredentialPrompt"])
+        evidence = sanitize_status_evidence({}, expected_cluster_ids={"cluster-a"}, elapsed_seconds=0,
+                                            process_exit_code=exit_code, timed_out=timed_out,
+                                            command_lifecycle=lifecycle)
+        self.assertEqual(evidence["failedBoundary"], "unexpected_credential_prompt")
 
 
 if __name__ == "__main__":
