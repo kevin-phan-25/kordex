@@ -113,26 +113,15 @@ class CommunityReleaseContractTests(unittest.TestCase):
         self.assertEqual(len(set(release.COMPONENTS)), 5)
 
     def test_exact_semver_rc_tag_and_source_commit(self) -> None:
-        release.validate_release("v0.7.0-rc.8", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.8"])
-        release.validate_release("v0.7.0-rc.9", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.9"])
-        release.validate_release("v0.7.0-rc.10", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.10"])
-        release.validate_release("v0.7.0-rc.11", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.11"])
-        release.validate_release("v0.7.0-rc.12", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.12"])
-        release.validate_release("v0.7.0-rc.13", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.13"])
-        release.validate_release("v0.7.0-rc.14", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.14"])
-        release.validate_release("v0.7.0-rc.15", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.15"])
+        self.assertEqual(release.RELEASE_SOURCE_COMMITS, {
+            "v0.7.0-rc.16": "e608d924f3b1ad26030f41cc65dbb9a33f060f2d",
+        })
         release.validate_release("v0.7.0-rc.16", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.16"])
         self.assertEqual(release.RELEASE_TAG, "v0.7.0-rc.16")
         self.assertEqual(release.SOURCE_COMMIT, release.RELEASE_SOURCE_COMMITS[release.RELEASE_TAG])
         for tag, sha in (("v0.7.0", release.SOURCE_COMMIT),
-                         ("v0.7.0-rc.8", release.SOURCE_COMMIT),
-                         ("v0.7.0-rc.9", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.8"]),
-                         ("v0.7.0-rc.10", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.9"]),
-                         ("v0.7.0-rc.11", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.10"]),
-                         ("v0.7.0-rc.12", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.11"]),
-                         ("v0.7.0-rc.13", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.12"]),
-                         ("v0.7.0-rc.14", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.13"]),
-                         ("v0.7.0-rc.1", "cc131ab1b7a368457a3f328ba9675e29842e9722"),
+                         ("v0.7.0-rc.8", "1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4"),
+                         ("v0.7.0-rc.17", release.SOURCE_COMMIT),
                          (release.RELEASE_TAG, "0" * 40)):
             with self.subTest(tag=tag, sha=sha), self.assertRaises(release.ReleaseError):
                 release.validate_release(tag, sha)
@@ -273,7 +262,7 @@ class CommunityReleaseContractTests(unittest.TestCase):
     def test_cosign_verification_rejects_wrong_identity_and_digest(self) -> None:
         image = release.IMAGE_PREFIX + "agent"
         digest = "sha256:" + "a" * 64
-        expected = "https://github.com/kevin-phan-25/kordex/.github/workflows/community-rc-release.yaml@refs/tags/v0.7.0-rc.8"
+        expected = "https://github.com/kevin-phan-25/kordex/.github/workflows/community-rc-release.yaml@refs/tags/v0.7.0-rc.16"
         valid = [{"critical": {"identity": {"docker-reference": image},
                                "image": {"docker-manifest-digest": digest}},
                   "optional": {"Subject": expected,
@@ -934,7 +923,9 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(set(self.workflow["on"]), {"workflow_dispatch"})
         inputs = self.workflow["on"]["workflow_dispatch"]["inputs"]
         self.assertEqual(inputs["source_commit"]["required"], "true")
-        self.assertIn("immutable source SHA", inputs["source_commit"]["description"])
+        self.assertIn("exact full source sha", inputs["source_commit"]["description"].lower())
+        self.assertEqual(inputs["release_tag"]["required"], "true")
+        self.assertNotIn("default", inputs["release_tag"])
         self.assertEqual(inputs["publish_images"]["default"], "false")
         self.assertEqual(inputs["confirm_public_visibility"]["default"], "false")
         self.assertEqual(self.workflow["jobs"]["publication-approval"]["environment"]["name"],
@@ -955,28 +946,44 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
     def test_release_commit_component_set_arch_and_no_m3_images(self) -> None:
         workflow_text = WORKFLOW_PATH.read_text()
         release_job = self.workflow["jobs"]["validate-community-images"]
-        self.assertEqual(release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.13"],
-                         "8be292187529b7c7f9c3e16d807e12cc71a26619")
-        self.assertEqual(release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.14"],
-                         "ac901d55dc5fb4a448d702c11b31575b2a3772e9")
-        self.assertEqual(release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.15"],
-                         "8975e4e139584fc5db1e760c87934d8cf63c206e")
         self.assertEqual(release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.16"],
                          "e608d924f3b1ad26030f41cc65dbb9a33f060f2d")
         self.assertEqual(release.RELEASE_TAG, "v0.7.0-rc.16")
         self.assertEqual(release.SOURCE_COMMIT, "e608d924f3b1ad26030f41cc65dbb9a33f060f2d")
         self.assertNotIn("6595b4a30773d18c3f689497d2b9f393d7dd8ad7", workflow_text)
-        self.assertIn("inputs.release_tag == 'v0.7.0-rc.8'", workflow_text)
-        self.assertNotIn("v0.7.0-rc.9", workflow_text)
+        self.assertNotIn("v0.7.0-rc.8", workflow_text)
+        self.assertNotIn("1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4", workflow_text)
+        self.assertIn("community_rc_release.py validate --release-tag", workflow_text)
+        self.assertIn("SOURCE_SHA: ${{ inputs.source_commit }}", workflow_text)
+        self.assertIn("ref: ${{ inputs.source_commit }}", workflow_text)
         self.assertEqual(release_job["strategy"]["matrix"]["component"],
                          ["control-plane", "dashboard", "agent", "agent-relay", "operator"])
-        self.assertIn("1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4", workflow_text)
+        self.assertNotIn("1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4", workflow_text)
         self.assertIn("ref: ${{ inputs.source_commit }}", workflow_text)
         self.assertIn("SOURCE_SHA: ${{ inputs.source_commit }}", workflow_text)
         self.assertIn("validate-development-source", workflow_text)
         self.assertIn("platforms: linux/amd64", workflow_text)
         for forbidden in ("ansible-ee", "postgres", "trust-state", "replay-registry"):
             self.assertNotIn(forbidden, release_job["strategy"]["matrix"]["component"])
+
+    def test_rc16_source_contract_is_shared_and_obsolete_release_is_rejected(self) -> None:
+        contract = json.loads(release.RELEASE_SOURCE_CONTRACT.read_text(encoding="utf-8"))
+        self.assertEqual(contract["currentReleaseTag"], "v0.7.0-rc.16")
+        self.assertEqual(contract["releases"], release.RELEASE_SOURCE_COMMITS)
+        self.assertEqual(contract["releases"]["v0.7.0-rc.16"],
+                         "e608d924f3b1ad26030f41cc65dbb9a33f060f2d")
+        release.validate_release("v0.7.0-rc.16", "e608d924f3b1ad26030f41cc65dbb9a33f060f2d")
+        with self.assertRaisesRegex(release.ReleaseError, "does not match"):
+            release.validate_release("v0.7.0-rc.16", "1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4")
+        with self.assertRaisesRegex(release.ReleaseError, "not an explicitly pinned"):
+            release.validate_release("v0.7.0-rc.8", "1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4")
+        workflow_text = WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("v0.7.0-rc.8", workflow_text)
+        self.assertNotIn("1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4", workflow_text)
+        self.assertIn("community_rc_release.py validate --release-tag", workflow_text)
+        self.assertIn("SOURCE_SHA: ${{ inputs.source_commit }}", workflow_text)
+        self.assertIn("ref: ${{ inputs.source_commit }}", workflow_text)
+        self.assertIn("candidate-${{ inputs.release_tag }}-${{ github.run_id }}", workflow_text)
 
     def test_all_candidates_are_validated_before_registry_publication(self) -> None:
         workflow_text = WORKFLOW_PATH.read_text()
@@ -1162,7 +1169,7 @@ class LocalCommunityCandidateTests(unittest.TestCase):
         self.assertIn("inputs.publish_images == true", approval["if"])
         self.assertIn("inputs.confirm_public_visibility == true", approval["if"])
         self.assertNotIn("assemble-private-community-installer", jobs)
-        self.assertNotIn("v0.7.0-rc.9", WORKFLOW_PATH.read_text())
+        self.assertNotIn("v0.7.0-rc.8", WORKFLOW_PATH.read_text())
 
 
 if __name__ == "__main__":

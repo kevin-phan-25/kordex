@@ -14,25 +14,35 @@ import subprocess
 import sys
 import tarfile
 
-RELEASE_TAG = "v0.7.0-rc.16"
-SOURCE_COMMIT = "e608d924f3b1ad26030f41cc65dbb9a33f060f2d"
-SOURCE_REF = f"commit:{SOURCE_COMMIT}"
-RELEASE_SOURCE_COMMITS = {
-    "v0.7.0-rc.8": "1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4",
-    "v0.7.0-rc.9": "b9e5da2f3baaba972ad0acf10bca7fedd775d97f",
-    "v0.7.0-rc.10": "80e146d6053ec390e28a5e23480f2fb9a54ecac0",
-    "v0.7.0-rc.11": "5e64675aa2a6b2eb3ec27f55b8d693e06418d45d",
-    "v0.7.0-rc.12": "93f7c680aef6314af833ae56d3af953cf4ea7d78",
-    "v0.7.0-rc.13": "8be292187529b7c7f9c3e16d807e12cc71a26619",
-    "v0.7.0-rc.14": "ac901d55dc5fb4a448d702c11b31575b2a3772e9",
-    "v0.7.0-rc.15": "8975e4e139584fc5db1e760c87934d8cf63c206e",
-    "v0.7.0-rc.16": "e608d924f3b1ad26030f41cc65dbb9a33f060f2d",
-}
+RELEASE_SOURCE_CONTRACT = Path(__file__).with_name("community-release-sources.json")
 COMPONENTS = ("control-plane", "dashboard", "agent", "agent-relay", "operator")
 ARCHITECTURE = "linux/amd64"
 IMAGE_PREFIX = "ghcr.io/kevin-phan-25/kordex-"
 DIGEST_RE = re.compile(r"sha256:[a-f0-9]{64}\Z")
 COMMIT_RE = re.compile(r"[a-f0-9]{40}\Z")
+
+
+def _load_release_source_contract() -> tuple[str, dict[str, str]]:
+    try:
+        contract = json.loads(RELEASE_SOURCE_CONTRACT.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError("Community release source contract is unavailable or invalid") from exc
+    releases = contract.get("releases") if isinstance(contract, dict) else None
+    current = contract.get("currentReleaseTag") if isinstance(contract, dict) else None
+    tag_pattern = r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.(0|[1-9][0-9]*)"
+    if (not isinstance(contract, dict) or contract.get("schemaVersion") != 1
+            or not isinstance(releases, dict) or not releases
+            or not isinstance(current, str) or current not in releases
+            or any(not isinstance(tag, str) or not re.fullmatch(tag_pattern, tag)
+                   or not isinstance(commit, str) or not COMMIT_RE.fullmatch(commit)
+                   for tag, commit in releases.items())):
+        raise RuntimeError("Community release source contract has invalid bindings")
+    return current, dict(releases)
+
+
+RELEASE_TAG, RELEASE_SOURCE_COMMITS = _load_release_source_contract()
+SOURCE_COMMIT = RELEASE_SOURCE_COMMITS[RELEASE_TAG]
+SOURCE_REF = f"commit:{SOURCE_COMMIT}"
 
 
 class ReleaseError(ValueError):
