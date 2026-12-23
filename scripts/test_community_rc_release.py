@@ -313,6 +313,13 @@ def support_image_evidence_fixture(directory: Path, *, mutate: str | None = None
 
 
 class CommunityReleaseContractTests(unittest.TestCase):
+    def test_release_json_reader_rejects_duplicate_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "manifest.json"
+            path.write_text('{"sourceRevision":"a","sourceRevision":"b"}\n', encoding="utf-8")
+            with self.assertRaisesRegex(release.ReleaseError, "invalid release evidence JSON"):
+                release._read_json(path)
+
     def test_compliance_bindings_include_only_support_images_in_bundle(self) -> None:
         app = [{
             "component": "agent", "reference": "registry.example/agent@sha256:" + "a" * 64,

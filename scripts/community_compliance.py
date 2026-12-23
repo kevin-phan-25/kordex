@@ -183,7 +183,7 @@ def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     value: dict[str, Any] = {}
     for key, item in pairs:
         if key in value:
-            raise ComplianceError("supporting OCI archive contains duplicate JSON fields")
+            raise ComplianceError("JSON object contains duplicate fields")
         value[key] = item
     return value
 
@@ -358,7 +358,9 @@ def _license_refs(expression: str) -> set[str]:
 
 def _read_json(path: Path, description: str) -> dict[str, Any]:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_json_object)
+    except ComplianceError:
+        raise
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise ComplianceError(f"{description} is missing or invalid JSON") from exc
     if not isinstance(value, dict):

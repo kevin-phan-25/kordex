@@ -236,6 +236,51 @@ class CommunityComplianceTests(unittest.TestCase):
         with self.assertRaisesRegex(ComplianceError, "draft, unauthorized"):
             self.validate()
 
+    def test_duplicate_fields_are_rejected_in_each_compliance_document(self) -> None:
+        evidence_path = self.root / "compliance/COMPLIANCE-EVIDENCE.json"
+        encoded = evidence_path.read_text()
+        evidence_path.write_text(encoded[:-1] + ',"status":"DRAFT"}')
+        with self.assertRaisesRegex(ComplianceError, "duplicate fields"):
+            self.validate()
+
+        # Reinitialize this fixture's approval file, then make the SPDX file
+        # internally consistent by hash while retaining a duplicate field.
+        write_json(evidence_path, self.evidence)
+        inventory_path = self.root / "compliance/SPDX-INVENTORY.json"
+        encoded_inventory = inventory_path.read_text()
+        inventory_path.write_text(encoded_inventory[:-1] + ',"releaseTag":"v0.0.0"}')
+        self.evidence["artifactSha256"]["SPDX-INVENTORY.json"] = hashlib.sha256(
+            inventory_path.read_bytes()).hexdigest()
+        evidence_hash = write_json(evidence_path, self.evidence)
+        self.release_manifest["distributionCompliance"]["sha256"] = evidence_hash
+        with self.assertRaisesRegex(ComplianceError, "duplicate fields"):
+            self.validate()
+
+        # A valid SPDX document then exposes duplicate-key rejection on the
+        # corresponding-source manifest itself.
+        inventory_path.write_text(json.dumps(self.inventory, sort_keys=True), encoding="utf-8")
+        self.evidence["artifactSha256"]["SPDX-INVENTORY.json"] = hashlib.sha256(
+            inventory_path.read_bytes()).hexdigest()
+        source_manifest_path = self.root / "compliance/CORRESPONDING-SOURCE-MANIFEST.json"
+        encoded_source = source_manifest_path.read_text()
+        source_manifest_path.write_text(encoded_source[:-1] + ',"status":"DRAFT"}')
+        self.evidence["artifactSha256"]["CORRESPONDING-SOURCE-MANIFEST.json"] = hashlib.sha256(
+            source_manifest_path.read_bytes()).hexdigest()
+        evidence_hash = write_json(evidence_path, self.evidence)
+        self.release_manifest["distributionCompliance"]["sha256"] = evidence_hash
+        with self.assertRaisesRegex(ComplianceError, "duplicate fields"):
+            self.validate()
+
+    def test_duplicate_fields_are_rejected_in_the_quickstart_lock(self) -> None:
+        lock_path = self.root / "scripts/quickstart-images.lock.json"
+        lock_path.write_text('{"schemaVersion":1,"schemaVersion":1,"images":{}}\n')
+        self.evidence["distributionModel"] = PROFILE_DISTRIBUTION_MODELS["B"]
+        write_json(self.root / "compliance/COMPLIANCE-EVIDENCE.json", self.evidence)
+        with self.assertRaisesRegex(ComplianceError, "duplicate fields"):
+            validate_distribution_source_evidence(
+                self.root, release_tag="v0.7.0-rc.17", source_revision=SOURCE, profile="B",
+            )
+
     def test_profile_must_be_explicitly_covered(self) -> None:
         with self.assertRaisesRegex(ComplianceError, "unknown Community distribution profile"):
             self.validate("Z")
