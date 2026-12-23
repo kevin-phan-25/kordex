@@ -20,6 +20,10 @@ try:
     from validate_image_sbom import SBOMError, validate_sbom
 except ImportError:
     from scripts.validate_image_sbom import SBOMError, validate_sbom
+try:
+    from community_compliance import ComplianceError, validate_distribution_evidence, validate_distribution_source_evidence
+except ImportError:
+    from scripts.community_compliance import ComplianceError, validate_distribution_evidence, validate_distribution_source_evidence
 
 RELEASE_SOURCE_CONTRACT = Path(__file__).with_name("community-release-sources.json")
 COMPONENTS = ("control-plane", "dashboard", "agent", "agent-relay", "operator")
@@ -340,6 +344,7 @@ def collect_support_image_evidence(evidence_dir: Path, image_lock_path: Path,
                 "indexDigest": match.group(2),
                 "platform": platform_name,
                 "platformManifestDigest": platform_lock["manifestDigest"],
+                "configDigest": platform_lock["configDigest"],
                 "sbomFile": f"sboms/supporting/{expected_sbom}",
                 "sbomSha256": _hash(sbom_path),
                 "scanExitCode": 0,
@@ -777,17 +782,19 @@ def _validate_assembled_metadata(output_dir: Path, tag: str, source_commit: str,
 
 
 _BUNDLE_ROOT_FILES = {
-    "INSTALLATION.md", "RELEASE_NOTES.md", "SHA256SUMS", "SHA256SUMS.sigstore.json",
+    "INSTALLATION.md", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md",
+    "RELEASE_NOTES.md", "SHA256SUMS", "SHA256SUMS.sigstore.json",
     "community-artifact-isolation.json",
     "START-HERE.md", "release-manifest.json", "release-manifest.sigstore.json",
     "supporting-image-evidence.json",
 }
-_BUNDLE_ROOT_DIRS = {"charts", "control-plane", "docs", "hub", "installers", "kustomize", "sboms", "tools"}
+_BUNDLE_ROOT_DIRS = {"charts", "compliance", "control-plane", "docs", "hub", "installers", "kustomize", "sboms", "tools"}
 _CANDIDATE_ROOT_FILES = {"builder-environment.json"}
 _CANDIDATE_ROOT_DIRS = {"candidate-images", "signing"}
 _BUNDLE_DOCUMENTS = {
     "START-HERE.md", "agent-registration-recovery.md", "air-gapped-deployment.md",
     "community-backup-restore.md", "community-capability-matrix.md",
+    "community-compliance-evidence.md",
     "community-known-limitations.md", "community-preview-readiness.md",
     "community-private-registry.md", "community-quickstart.md",
     "deployment-profiles.md",
@@ -857,6 +864,20 @@ def _allowed_bundle_file(parts: tuple[str, ...], release_tag: str, *, candidate:
                 or (len(parts) == 3 and parts[1] == "supporting"
                     and parts[2] in {f"{component}-{arch}.cdx.json"
                                      for component in SUPPORT_COMPONENTS for arch in ("amd64", "arm64")}))
+    if root == "compliance":
+        if len(parts) == 2:
+            return parts[1] in {
+                "SPDX-INVENTORY.json", "CORRESPONDING-SOURCE-MANIFEST.json", "COMPLIANCE-EVIDENCE.json",
+            }
+        return (len(parts) >= 3 and parts[1] == "sources"
+                and all(part not in {"", ".", ".."} for part in parts[2:])
+                and Path(parts[-1]).suffix.lower() in {".tar", ".gz", ".tgz", ".zip", ".whl", ".jar", ".json"}) \
+            or (len(parts) >= 3 and parts[1] == "licenses"
+                and all(part not in {"", ".", ".."} for part in parts[2:])
+                and Path(parts[-1]).suffix.lower() in {".txt", ".md", ".html", ".pdf"}) \
+            or (len(parts) >= 3 and parts[1] == "supporting-images"
+                and all(part not in {"", ".", ".."} for part in parts[2:])
+                and parts[-1].endswith(".oci.tar"))
     if root == "docs":
         return len(parts) == 2 and parts[1] in _BUNDLE_DOCUMENTS
     if root == "control-plane":
@@ -922,6 +943,9 @@ def _allowed_bundle_directory(parts: tuple[str, ...], *, candidate: bool) -> boo
         return parts[0] in root_dirs
     if parts[0] == "control-plane":
         return parts == ("control-plane", "migrations")
+    if parts[0] == "compliance":
+        return parts in {("compliance", "sources"), ("compliance", "licenses"),
+                         ("compliance", "supporting-images")}
     if parts[0] == "sboms":
         return parts == ("sboms", "supporting")
     if parts[0] == "hub":
@@ -1413,9 +1437,28 @@ def validate_community_package(output_dir: Path, *, candidate: bool = False,
     }
 
 
+def distribution_compliance_image_bindings(application_images: list[dict],
+                                           redistributed_support: list[dict]) -> list[dict]:
+    """Bind compliance evidence only to images actually included in this bundle."""
+    bindings = [
+        {"scope": "application-image", "component": row["component"],
+         "reference": row["reference"], "platform": row["platform"],
+         "digest": row["digest"], "sbomSha256": row["sbomSha256"]}
+        for row in application_images
+    ]
+    for row in redistributed_support:
+        required = ("component", "reference", "platform", "digest", "sbomSha256")
+        if any(not isinstance(row.get(field), str) or not row[field] for field in required):
+            raise ReleaseError("redistributed supporting image has incomplete compliance identity")
+        bindings.append({"scope": "supporting-image", **{field: row[field] for field in required}})
+    return bindings
+
+
 def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path, output_dir: Path,
                           tag: str, source_commit: str, *, candidate: bool = False,
-                          support_image_evidence_dir: Path | None = None) -> dict:
+                          support_image_evidence_dir: Path | None = None,
+                          compliance_root: Path | None = None,
+                          distribution_profile: str | None = None) -> dict:
     evidence = (collect_candidate_evidence(evidence_dir, tag, source_commit) if candidate
                 else collect_evidence(evidence_dir, tag, source_commit))
     support_image_evidence = (collect_support_image_evidence(
@@ -1426,6 +1469,17 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
     if (not candidate and support_image_evidence is not None
             and support_image_evidence["policyResult"] != "PASS"):
         raise ReleaseError("release package is blocked by Quickstart supporting-image scan findings")
+    compliance_source = None
+    if not candidate:
+        if compliance_root is None or distribution_profile not in {"A", "B", "C"}:
+            raise ReleaseError("public release packaging requires approved compliance evidence and an explicit profile")
+        try:
+            compliance_source = validate_distribution_source_evidence(
+                compliance_root, release_tag=tag, source_revision=source_commit,
+                profile=distribution_profile,
+            )
+        except ComplianceError as exc:
+            raise ReleaseError(f"distribution compliance preflight failed: {exc}") from exc
     if output_dir.exists():
         raise ReleaseError("output directory already exists; refusing to overwrite release artifacts")
     output_dir.mkdir(parents=True)
@@ -1433,6 +1487,12 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
     charts_dir.mkdir()
     sboms_dir = output_dir / "sboms"
     sboms_dir.mkdir()
+    if compliance_source is not None:
+        for relative in compliance_source["distributionFiles"]:
+            source = compliance_root / relative
+            target = output_dir / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
     if support_image_evidence is not None:
         supporting_sboms_dir = sboms_dir / "supporting"
         supporting_sboms_dir.mkdir()
@@ -1536,7 +1596,8 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
                  "air-gapped-deployment.md", "secure-diagnostics.md",
                  "installer-preflight.md", "remote-multisite-onboarding.md",
                  "portable-private-relay.md", "kordex-doctor.md",
-                 "agent-registration-recovery.md", "deployment-profiles.md"):
+                 "agent-registration-recovery.md", "deployment-profiles.md",
+                 "community-compliance-evidence.md"):
         source_doc = docs_root / "docs" / name
         if source_doc.is_symlink() or not source_doc.is_file():
             raise ReleaseError(f"customer-facing Community document is missing: {name}")
@@ -1688,6 +1749,9 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
             "policyResult": support_image_evidence["policyResult"],
             "images": support_image_evidence["images"],
         }} if support_image_evidence is not None else {}),
+        "redistributedSupportingImages": (
+            compliance_source["redistributedSupportingImages"] if compliance_source is not None else []
+        ),
         "installers": {
             "helmCharts": [entry["helmChart"] for entry in images],
             "kustomize": f"installers/kustomize-community-{tag}.tar.gz",
@@ -1799,6 +1863,25 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
         },
         "files": files,
     }
+    if compliance_source is not None:
+        manifest["distributionCompliance"] = {
+            "profile": distribution_profile,
+            "distributionModel": compliance_source["distributionModel"],
+            "path": "compliance/COMPLIANCE-EVIDENCE.json",
+            "sha256": compliance_source["evidenceSha256"],
+            "imageBindings": distribution_compliance_image_bindings(
+                images,
+                compliance_source["redistributedSupportingImages"]
+                if distribution_profile == "B" else [],
+            ),
+        }
+        try:
+            validate_distribution_evidence(
+                output_dir, manifest, release_tag=tag, source_revision=source_commit,
+                profile=distribution_profile,
+            )
+        except ComplianceError as exc:
+            raise ReleaseError(f"packaged distribution compliance validation failed: {exc}") from exc
     (output_dir / "release-manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     _validate_assembled_metadata(output_dir, tag, source_commit, images)
     checksum_rows = []
@@ -2177,6 +2260,13 @@ def main(argv: list[str] | None = None) -> int:
     validate = sub.add_parser("validate", help="validate the fixed release source and tag")
     validate.add_argument("--release-tag", required=True)
     validate.add_argument("--source-commit", required=True)
+    compliance_preflight = sub.add_parser(
+        "validate-compliance-source", help="validate exact-source distribution evidence before release builds"
+    )
+    compliance_preflight.add_argument("--release-tag", required=True)
+    compliance_preflight.add_argument("--source-commit", required=True)
+    compliance_preflight.add_argument("--source-root", type=Path, required=True)
+    compliance_preflight.add_argument("--distribution-profile", choices=("A", "B", "C"), required=True)
     development_source = sub.add_parser(
         "validate-development-source", help="validate an exact-source non-publishing development candidate"
     )
@@ -2190,6 +2280,8 @@ def main(argv: list[str] | None = None) -> int:
     package.add_argument("--evidence-dir", type=Path, required=True)
     package.add_argument("--output-dir", type=Path, required=True)
     package.add_argument("--support-image-evidence-dir", type=Path, required=True)
+    package.add_argument("--compliance-root", type=Path, required=True)
+    package.add_argument("--distribution-profile", choices=("A", "B", "C"), required=True)
     candidate_package = sub.add_parser("package-candidate", help="assemble a nonpublic installer from verified private candidates")
     candidate_package.add_argument("--release-tag", required=True)
     candidate_package.add_argument("--source-commit", required=True)
@@ -2269,13 +2361,21 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "validate":
             validate_release(args.release_tag, args.source_commit)
             print("Community RC source/tag contract: PASS")
+        elif args.command == "validate-compliance-source":
+            report = validate_distribution_source_evidence(
+                args.source_root, release_tag=args.release_tag, source_revision=args.source_commit,
+                profile=args.distribution_profile,
+            )
+            print(json.dumps(report, sort_keys=True))
         elif args.command == "validate-development-source":
             validate_development_candidate(f"development-{args.source_commit}", args.source_commit, args.source_root)
             print("exact-source non-publishing development candidate: PASS")
         elif args.command == "package":
             manifest = build_release_package(args.source_root, args.docs_root, args.evidence_dir, args.output_dir,
                                              args.release_tag, args.source_commit,
-                                             support_image_evidence_dir=args.support_image_evidence_dir)
+                                             support_image_evidence_dir=args.support_image_evidence_dir,
+                                             compliance_root=args.compliance_root,
+                                             distribution_profile=args.distribution_profile)
             print(f"packaged {len(manifest['components'])} Community images for {manifest['architecture']}")
         elif args.command == "package-candidate":
             manifest = build_release_package(args.source_root, args.docs_root, args.evidence_dir, args.output_dir,

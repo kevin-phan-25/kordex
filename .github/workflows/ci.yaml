@@ -757,10 +757,11 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install pinned YAML and SBOM validation dependencies
-        run: python3 -m pip install --disable-pip-version-check PyYAML==6.0.2 jsonschema==4.23.0 referencing==0.35.1
+        run: python3 -m pip install --disable-pip-version-check PyYAML==6.0.2 jsonschema==4.23.0 referencing==0.35.1 packaging==24.2
       - name: Verify local-only Community candidate and public artifact gates
         run: |
           python3 -m unittest scripts.test_community_rc_release -v
+          python3 -m unittest scripts.test_community_compliance -v
           python3 -m unittest scripts.test_operator_binary_hygiene -v
       - name: Verify private management overlay and optimized Keycloak runtime contract
         run: python3 scripts/test_gke_private_management_overlay.py

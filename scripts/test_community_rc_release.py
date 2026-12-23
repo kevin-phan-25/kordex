@@ -11,6 +11,9 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+import io
+import tarfile
+import shutil
 from pathlib import Path
 from unittest import mock
 
@@ -19,6 +22,7 @@ import yaml
 from scripts import community_rc_release as release
 from scripts import build_community_local_candidate as local_candidate
 from scripts import kordex_install_preflight as install_preflight
+from scripts.community_compliance import PROFILE_DISTRIBUTION_MODELS
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -54,6 +58,90 @@ def evidence_fixture(directory: Path) -> Path:
             "sbomSha256": hashlib.sha256(sbom.read_bytes()).hexdigest(),
         }
         (folder / "component.json").write_text(json.dumps(row))
+    return root
+
+
+def compliance_fixture(directory: Path, *, status: str = "APPROVED_FOR_DISTRIBUTION") -> Path:
+    root = directory / "compliance-evidence"
+    root.mkdir(parents=True)
+    for name, value in (("LICENSE", "Owner-approved Community terms\n"),
+                        ("NOTICE", "Required notices\n"),
+                        ("THIRD_PARTY_NOTICES.md", "Third-party notices\n")):
+        (root / name).write_text(value, encoding="utf-8")
+    source = root / "compliance/sources/example-1.0.tar.gz"
+    source.parent.mkdir(parents=True)
+    with tarfile.open(source, "w:gz") as archive:
+        payload = b"fixture source\n"
+        member = tarfile.TarInfo("example-1.0/source.c")
+        member.size = len(payload)
+        archive.addfile(member, io.BytesIO(payload))
+    source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+    inventory = {
+        "spdxVersion": "SPDX-2.3", "releaseTag": release.RELEASE_TAG,
+        "productSourceRevision": release.SOURCE_COMMIT,
+        "summary": {"thirdPartyUnresolvedCount": 0},
+        "imageBindings": [
+            {
+                "scope": "application-image", "component": component,
+                "reference": f"{release.IMAGE_PREFIX + component}@sha256:{index:064x}",
+                "platform": release.ARCHITECTURE, "digest": f"sha256:{index:064x}",
+                "sbomSha256": hashlib.sha256(json.dumps(
+                    {"bomFormat": "CycloneDX", "components": [{"name": component}]},
+                ).encode()).hexdigest(),
+            }
+            for index, component in enumerate(release.COMPONENTS, 1)
+        ],
+        "components": [
+            {"scope": "application-image", "image": component, "platforms": ["linux/amd64"],
+             "name": "example" if component == "control-plane" else f"example-{component}",
+             "version": "1.0", "purlNormalized": "pkg:generic/example@1.0",
+             "spdxExpression": "Apache-2.0", "resolutionStatus": "resolved_from_upstream_repo",
+             "correspondingSourceRequiredIfRedistributed": component == "control-plane"}
+            for component in release.COMPONENTS
+        ],
+    }
+    source_manifest = {
+        "schemaVersion": 1, "status": "VERIFIED", "releaseTag": release.RELEASE_TAG,
+        "productSourceRevision": release.SOURCE_COMMIT,
+        "sources": [{"scope": "application-image", "name": "example", "version": "1.0",
+                     "platform": "linux/amd64", "purl": "pkg:generic/example@1.0",
+                     "spdxExpression": "Apache-2.0", "profiles": ["A", "B", "C"],
+                     "path": "compliance/sources/example-1.0.tar.gz", "sha256": source_hash}],
+    }
+    def save(path: Path, value: dict) -> str:
+        data = json.dumps(value, sort_keys=True).encode()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return hashlib.sha256(data).hexdigest()
+    inventory_hash = save(root / "compliance/SPDX-INVENTORY.json", inventory)
+    source_manifest_hash = save(root / "compliance/CORRESPONDING-SOURCE-MANIFEST.json", source_manifest)
+    hashes = {name: hashlib.sha256((root / name).read_bytes()).hexdigest()
+              for name in ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md")}
+    hashes.update({"SPDX-INVENTORY.json": inventory_hash,
+                   "CORRESPONDING-SOURCE-MANIFEST.json": source_manifest_hash})
+    (root / "scripts").mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(ROOT / "scripts/quickstart-images.lock.json",
+                    root / "scripts/quickstart-images.lock.json")
+    notice_bindings = [{
+        "scope": row["scope"], "image": row["image"], "platform": platform,
+        "name": row["name"], "version": row["version"], "purl": row["purlNormalized"],
+    } for row in inventory["components"] for platform in row["platforms"]]
+    save(root / "compliance/COMPLIANCE-EVIDENCE.json", {
+        "schemaVersion": 1, "status": status, "releaseTag": release.RELEASE_TAG,
+        "productSourceRevision": release.SOURCE_COMMIT, "profiles": ["A", "B", "C"],
+        "distributionModel": PROFILE_DISTRIBUTION_MODELS["A"],
+        "redistributedSupportingImages": [],
+        "firstPartyLicense": {
+            "status": "OWNER_APPROVED",
+            "path": "LICENSE", "sha256": hashes["LICENSE"],
+            "spdxExpression": "MIT", "authorizationReference": "fixture-owner-approval",
+        },
+        "thirdPartyNotices": {
+            "path": "THIRD_PARTY_NOTICES.md", "sha256": hashes["THIRD_PARTY_NOTICES.md"],
+        },
+        "thirdPartyNoticeBindings": notice_bindings,
+        "artifactSha256": hashes,
+    })
     return root
 
 
@@ -225,6 +313,26 @@ def support_image_evidence_fixture(directory: Path, *, mutate: str | None = None
 
 
 class CommunityReleaseContractTests(unittest.TestCase):
+    def test_compliance_bindings_include_only_support_images_in_bundle(self) -> None:
+        app = [{
+            "component": "agent", "reference": "registry.example/agent@sha256:" + "a" * 64,
+            "platform": "linux/amd64", "digest": "sha256:" + "a" * 64,
+            "sbomSha256": "b" * 64,
+        }]
+        redistributed = [{
+            "component": "postgres", "reference": "docker.io/library/postgres@sha256:" + "c" * 64,
+            "platform": "linux/amd64", "digest": "sha256:" + "c" * 64,
+            "sbomSha256": "d" * 64,
+        }]
+
+        bindings = release.distribution_compliance_image_bindings(app, redistributed)
+
+        self.assertEqual([row["component"] for row in bindings], ["agent", "postgres"])
+        self.assertEqual([row["scope"] for row in bindings], ["application-image", "supporting-image"])
+        self.assertEqual(len(release.distribution_compliance_image_bindings(app, [])), 1)
+        with self.assertRaisesRegex(release.ReleaseError, "incomplete compliance identity"):
+            release.distribution_compliance_image_bindings(app, [{"component": "postgres"}])
+
     def test_source_tree_and_oci_layer_reject_private_material(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -687,10 +795,12 @@ class CommunityReleaseContractTests(unittest.TestCase):
             temp_path = Path(temp)
             evidence = evidence_fixture(temp_path)
             support_evidence = support_image_evidence_fixture(temp_path, policy_fail=False)
+            compliance = compliance_fixture(temp_path)
             output = temp_path / "release"
             manifest = release.build_release_package(SOURCE_ROOT, ROOT, evidence, output,
                                                     release.RELEASE_TAG, release.SOURCE_COMMIT,
-                                                    support_image_evidence_dir=support_evidence)
+                                                    support_image_evidence_dir=support_evidence,
+                                                    compliance_root=compliance, distribution_profile="A")
             self.assertEqual({item["component"] for item in manifest["components"]}, set(release.COMPONENTS))
             self.assertEqual(manifest["architecture"], "linux/amd64")
             self.assertEqual(manifest["installers"]["startHere"], "START-HERE.md")
@@ -703,6 +813,9 @@ class CommunityReleaseContractTests(unittest.TestCase):
             self.assertEqual(support_record["policyResult"], "PASS")
             self.assertEqual(len(support_record["images"]), 6)
             self.assertTrue((output / "supporting-image-evidence.json").is_file())
+            self.assertTrue((output / "LICENSE").is_file())
+            self.assertTrue((output / "compliance/COMPLIANCE-EVIDENCE.json").is_file())
+            self.assertEqual(manifest["distributionCompliance"]["profile"], "A")
             self.assertEqual(len(list((output / "sboms/supporting").glob("*.cdx.json"))), 6)
             self.assertEqual(
                 hashlib.sha256((output / "tools/quickstart-images.lock.json").read_bytes()).hexdigest(),
@@ -729,6 +842,7 @@ class CommunityReleaseContractTests(unittest.TestCase):
             self.assertNotIn("../deployments/helm/README.md", profile_doc)
             self.assertEqual(manifest["installers"]["deploymentProfiles"], "docs/deployment-profiles.md")
             self.assertTrue((output / "docs/community-release-supply-chain.md").is_file())
+            self.assertTrue((output / "docs/community-compliance-evidence.md").is_file())
             self.assertIn("--cluster-name eval-cluster-2", start_here)
             self.assertNotIn("Within ~30 seconds", start_here)
             for relative in ("tools/kordex", "tools/kordex-quickstart", "tools/kordex_quickstart.py"):
@@ -1219,6 +1333,20 @@ class SupportingImageEvidenceTests(unittest.TestCase):
             self.assertFalse((root / "missing-support").exists())
             self.assertFalse((root / "failed-policy").exists())
 
+    def test_public_release_fails_closed_without_owner_approved_distribution_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            evidence = evidence_fixture(root)
+            support = support_image_evidence_fixture(root, policy_fail=False)
+            pending = compliance_fixture(root, status="DRAFT_UNCOMMITTED_PENDING_OWNER_APPROVAL")
+            output = root / "blocked-public-release"
+            with self.assertRaisesRegex(release.ReleaseError, "distribution compliance preflight failed"):
+                release.build_release_package(
+                    SOURCE_ROOT, ROOT, evidence, output, release.RELEASE_TAG, release.SOURCE_COMMIT,
+                    support_image_evidence_dir=support, compliance_root=pending, distribution_profile="A",
+                )
+            self.assertFalse(output.exists())
+
 
 class CommunityReleaseWorkflowTests(unittest.TestCase):
     @classmethod
@@ -1235,6 +1363,12 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(inputs["publish_images"]["default"], "false")
         self.assertEqual(inputs["confirm_public_visibility"]["default"], "false")
         self.assertEqual(inputs["support_image_evidence_run_id"]["required"], "false")
+        self.assertNotIn("compliance_evidence_run_id", inputs)
+        self.assertEqual(inputs["distribution_profile"]["required"], "false")
+        preflight_text = "\n".join(step.get("run", "") for step in self.workflow["jobs"]["preflight"]["steps"])
+        self.assertIn('[[ "$DISTRIBUTION_PROFILE" =~ ^(A|B|C)$ ]]', preflight_text)
+        self.assertIn("validate-compliance-source", preflight_text)
+        self.assertIn("--source-root release-source", preflight_text)
         self.assertEqual(self.workflow["jobs"]["publication-approval"]["environment"]["name"],
                          "community-release-publication")
 
@@ -1263,6 +1397,11 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
         package_step = next(step for step in assembler["steps"]
                             if step.get("name") == "Assemble digest-pinned installers after all registry images verify")
         self.assertIn("--support-image-evidence-dir \"$RUNNER_TEMP/support-image-evidence\"", package_step["run"])
+        self.assertIn("--compliance-root release-source", package_step["run"])
+        self.assertIn("--distribution-profile \"$DISTRIBUTION_PROFILE\"", package_step["run"])
+        self.assertFalse(any("compliance evidence producer" in step.get("name", "").lower()
+                             or "community-compliance-evidence" in step.get("with", {}).get("name", "")
+                             for job in jobs.values() for step in job.get("steps", [])))
         self.assertEqual(assembler["permissions"].get("actions"), "read")
 
     def test_ci_helm_gate_installs_pinned_offline_sbom_validator_dependencies(self) -> None:
@@ -1278,6 +1417,7 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("PyYAML==6.0.2", command)
         self.assertIn("jsonschema==4.23.0", command)
         self.assertIn("referencing==0.35.1", command)
+        self.assertIn("packaging==24.2", command)
 
     def test_public_package_command_requires_support_image_evidence_input(self) -> None:
         import contextlib
@@ -1292,6 +1432,7 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
             release.main(args)
         self.assertEqual(raised.exception.code, 2)
         self.assertIn("--support-image-evidence-dir", output.getvalue())
+        self.assertIn("--compliance-root", output.getvalue())
 
     def test_public_workflow_requires_two_explicit_gates_before_candidate_upload(self) -> None:
         jobs = self.workflow["jobs"]
