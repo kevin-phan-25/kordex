@@ -1,0 +1,17 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: kordex-postgres
+spec:
+  template:
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        # Keep these values aligned with the selected, digest-pinned image.
+        # Debian postgres uses 999:999; Alpine postgres uses 70:70.
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault

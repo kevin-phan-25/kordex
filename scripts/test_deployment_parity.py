@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import json
 import shutil
 import subprocess
 import tempfile
@@ -456,6 +457,84 @@ class DeploymentParityTests(unittest.TestCase):
                 assert_shared_contract_requirements(self, component, helm)
                 assert_shared_contract_requirements(self, component, kustomize)
                 self.assertEqual(kustomize, helm)
+
+    def test_gke_lab_postgres_identity_is_image_specific_and_configurable(self) -> None:
+        overlay = ROOT / "deployments/kustomize/hub/overlays/gke-private-lab"
+        rendered = documents(run([self.kubectl, "kustomize", str(overlay)]))
+        postgres = next(item for item in rendered
+                        if item.get("kind") == "StatefulSet"
+                        and item.get("metadata", {}).get("name") == "kordex-postgres")
+        pod_spec = postgres["spec"]["template"]["spec"]
+        security = pod_spec["securityContext"]
+        self.assertTrue(security["runAsNonRoot"])
+        self.assertEqual((security["runAsUser"], security["runAsGroup"], security["fsGroup"]),
+                         (999, 999, 999))
+        self.assertEqual(security["fsGroupChangePolicy"], "OnRootMismatch")
+        self.assertIn("@sha256:", pod_spec["containers"][0]["image"])
+        self.assertEqual(postgres["spec"]["volumeClaimTemplates"][0]["metadata"]["name"], "data")
+
+        # Kustomize's image-specific patch is the supported operator override point.
+        with tempfile.TemporaryDirectory(prefix="kordex-postgres-identity-") as temp:
+            copied = Path(temp) / "overlay"
+            shutil.copytree(overlay, copied)
+            lock = json.loads((ROOT / "scripts/quickstart-images.lock.json").read_text(encoding="utf-8"))
+            locked_alpine_image = lock["images"]["postgres"]["reference"]
+            kustomization_path = copied / "kustomization.yaml"
+            kustomization = yaml.safe_load(kustomization_path.read_text(encoding="utf-8"))
+            postgres_image = next(row for row in kustomization["images"]
+                                  if row["name"] == "docker.io/library/postgres")
+            postgres_image["newName"], digest = locked_alpine_image.split("@", 1)
+            postgres_image.pop("digest", None)
+            postgres_image["digest"] = digest
+            kustomization_path.write_text(yaml.safe_dump(kustomization, sort_keys=False), encoding="utf-8")
+            patch = copied / "postgres-security-context.patch.yaml"
+            patch.write_text(patch.read_text(encoding="utf-8").replace("999", "70"), encoding="utf-8")
+            variant = documents(run([self.kubectl, "kustomize", str(copied)]))
+            alpine_postgres = next(item for item in variant
+                                   if item.get("kind") == "StatefulSet"
+                                   and item.get("metadata", {}).get("name") == "kordex-postgres")
+            alpine_security = alpine_postgres["spec"]["template"]["spec"]["securityContext"]
+            self.assertEqual(alpine_postgres["spec"]["template"]["spec"]["containers"][0]["image"],
+                             locked_alpine_image)
+            self.assertTrue(alpine_security["runAsNonRoot"])
+            self.assertEqual((alpine_security["runAsUser"], alpine_security["runAsGroup"],
+                              alpine_security["fsGroup"]), (70, 70, 70))
+            self.assertEqual(alpine_security["fsGroupChangePolicy"], "OnRootMismatch")
+            self.assertEqual(alpine_postgres["spec"]["volumeClaimTemplates"],
+                             postgres["spec"]["volumeClaimTemplates"])
+
+            # For CSI drivers that do not apply fsGroup, retain non-root
+            # process identity and render the documented pre-provisioned-volume
+            # form without ownership-changing fields.
+            no_fs_group = Path(temp) / "no-fs-group"
+            shutil.copytree(overlay, no_fs_group)
+            no_fs_group_patch = no_fs_group / "postgres-security-context.patch.yaml"
+            no_fs_group_doc = yaml.safe_load(no_fs_group_patch.read_text(encoding="utf-8"))
+            no_fs_group_security = no_fs_group_doc["spec"]["template"]["spec"]["securityContext"]
+            no_fs_group_security.pop("fsGroup")
+            no_fs_group_security.pop("fsGroupChangePolicy")
+            no_fs_group_patch.write_text(yaml.safe_dump(no_fs_group_doc, sort_keys=False), encoding="utf-8")
+            no_fs_group_render = documents(run([self.kubectl, "kustomize", str(no_fs_group)]))
+            no_fs_group_postgres = next(item for item in no_fs_group_render
+                                        if item.get("kind") == "StatefulSet"
+                                        and item.get("metadata", {}).get("name") == "kordex-postgres")
+            no_fs_group_pod_security = no_fs_group_postgres["spec"]["template"]["spec"]["securityContext"]
+            self.assertTrue(no_fs_group_pod_security["runAsNonRoot"])
+            self.assertEqual((no_fs_group_pod_security["runAsUser"], no_fs_group_pod_security["runAsGroup"]),
+                             (999, 999))
+            self.assertNotIn("fsGroup", no_fs_group_pod_security)
+            self.assertNotIn("fsGroupChangePolicy", no_fs_group_pod_security)
+
+        # The production Helm profile owns no database pod; it binds to the
+        # customer's database through the existing credentials Secret contract.
+        helm_database_workloads = [item for item in self.helm_objects["control-plane"]
+                                   if item.get("kind") in {"Deployment", "StatefulSet"}
+                                   and "postgres" in str(item.get("metadata", {}).get("name", "")).lower()]
+        self.assertEqual(helm_database_workloads, [])
+        helm_values = yaml.safe_load(
+            (ROOT / "deployments/helm/kordex-control-plane/values.yaml").read_text(encoding="utf-8")
+        )
+        self.assertIn("credentialsSecretName", helm_values)
 
     def test_management_services_and_disruption_budgets_match(self) -> None:
         helm_services = canonical_services(self.helm_hub_objects, self.helm_hub_workloads)
