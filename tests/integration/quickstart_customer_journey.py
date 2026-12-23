@@ -1021,16 +1021,19 @@ class OIDCBrowser:
                         text=True, capture_output=True, timeout=10, check=False,
                     )
                     log_query_finished_at = datetime.now(timezone.utc)
-                    response_correlation_ids = {
-                        value.lower()
-                        for response in authorization_responses
-                        for key, value in response.items()
-                        if key in {"requestId", "correlationId", "traceId"} and isinstance(value, str)
-                    }
+                    response_correlations = [
+                        {
+                            "responseIndex": index,
+                            **{key: response[key] for key in ("requestId", "correlationId", "traceId")
+                               if isinstance(response.get(key), str)},
+                        }
+                        for index, response in enumerate(authorization_responses)
+                        if isinstance(response.get("status"), int) and response["status"] >= 400
+                    ]
                     keycloak_log_observation = classify_keycloak_auth_log(
                         keycloak_logs.stdout, query_succeeded=keycloak_logs.returncode == 0,
                         window_start=authorization_started_at, window_end=log_query_finished_at,
-                        response_correlation_ids=response_correlation_ids,
+                        response_correlations=response_correlations,
                     )
                     keycloak_log_observation["logQueryStartedAt"] = log_query_started_at.isoformat().replace("+00:00", "Z")
                     keycloak_log_observation["logQueryFinishedAt"] = log_query_finished_at.isoformat().replace("+00:00", "Z")
