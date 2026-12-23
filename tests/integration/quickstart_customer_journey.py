@@ -65,6 +65,7 @@ from tests.integration.quickstart_journey_evidence import (  # noqa: E402
     run_browser_aware_status_command,
     sanitize_connectivity_evidence,
     sanitize_status_evidence,
+    status_retryable_freshness,
     write_partial_journey_evidence,
 )
 from scripts.kordex_relay_profile import render_relay_manifests  # noqa: E402
@@ -2278,17 +2279,40 @@ def main() -> int:
         run(["kubectl", "--context", contexts[SPOKES[0]], "-n", "kordex-system", "rollout", "restart", f"deployment/{first_agent_name}"])
         run(["kubectl", "--context", contexts[SPOKES[0]], "-n", "kordex-system", "rollout", "status", f"deployment/{first_agent_name}", "--timeout=180s"], timeout=240)
         checkpoint_journey("hub_agent_restart", "agent_restart_ready", {"rolloutReady": True})
-        (reconnected, reconnect_elapsed, status_exit_code, status_timed_out,
-         status_command_lifecycle) = browser.run_status_snapshot(
-            [str(tools), "status", "--state-dir", str(STATE)],
-        )
-        reconnect_diagnostic = sanitize_status_evidence(
-            reconnected, expected_cluster_ids=status_ids, elapsed_seconds=reconnect_elapsed,
-            process_exit_code=status_exit_code, timed_out=status_timed_out,
-            command_lifecycle=status_command_lifecycle,
-            freshness_baseline=hub_agent_restart_started,
-        )
-        reconnect_diagnostic["restartRequestedAt"] = hub_agent_restart_started.isoformat()
+        agent_restart_ready_at = datetime.now(timezone.utc)
+        # Agent sync runs immediately and then every 30s; an individual cycle is
+        # bounded at 60s. Allow that documented cycle to publish its report, but
+        # do not retry authentication, process, identity, or transport failures.
+        agent_sync_deadline = time.monotonic() + 90
+        reconnect_diagnostic = None
+        status_exit_code = None
+        status_timed_out = False
+        reconnect_attempt = 0
+        while True:
+            reconnect_attempt += 1
+            (reconnected, reconnect_elapsed, status_exit_code, status_timed_out,
+             status_command_lifecycle) = browser.run_status_snapshot(
+                [str(tools), "status", "--state-dir", str(STATE)],
+            )
+            reconnect_diagnostic = sanitize_status_evidence(
+                reconnected, expected_cluster_ids=status_ids, elapsed_seconds=reconnect_elapsed,
+                process_exit_code=status_exit_code, timed_out=status_timed_out,
+                command_lifecycle=status_command_lifecycle,
+                freshness_baseline=agent_restart_ready_at,
+                freshness_cluster_ids={spokes[0]["clusterId"]},
+                freshness_max_age_seconds=90,
+            )
+            reconnect_diagnostic["restartRequestedAt"] = hub_agent_restart_started.isoformat()
+            reconnect_diagnostic["agentRestartReadyAt"] = agent_restart_ready_at.isoformat()
+            reconnect_diagnostic["attempt"] = reconnect_attempt
+            checkpoint_journey("hub_agent_restart", "post_restart_status_attempt", reconnect_diagnostic)
+            if not status_retryable_freshness(reconnect_diagnostic):
+                break
+            remaining = agent_sync_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(5.0, remaining))
+        assert reconnect_diagnostic is not None
         checkpoint_journey("hub_agent_restart", "post_restart_status", reconnect_diagnostic)
         if (status_exit_code != 0 or status_timed_out
                 or reconnect_diagnostic["clusterCount"] != len(SPOKES)
@@ -2296,7 +2320,9 @@ def main() -> int:
                 or not reconnect_diagnostic["clusterIdsMatchExpected"]
                 or not reconnect_diagnostic["allIdentityValid"]
                 or not reconnect_diagnostic["inventoryAdvancedAfterBaseline"]
-                or not reconnect_diagnostic["heartbeatAdvancedAfterBaseline"]):
+                or not reconnect_diagnostic["heartbeatAdvancedAfterBaseline"]
+                or not reconnect_diagnostic["allInventoryCurrent"]
+                or not reconnect_diagnostic["allHeartbeatsCurrent"]):
             raise RuntimeError("Agent did not reconnect with fresh inventory after Hub and Agent restarts")
         for spoke in SPOKES:
             deployment = get_spoke_agent_deployment(contexts[spoke])

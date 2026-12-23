@@ -51,14 +51,21 @@ def sanitize_status_evidence(result: object, *, expected_cluster_ids: set[str],
                              elapsed_seconds: float, process_exit_code: int | None = 0,
                              timed_out: bool = False,
                              command_lifecycle: object = None,
-                             freshness_baseline: datetime | None = None) -> dict[str, Any]:
+                             freshness_baseline: datetime | None = None,
+                             freshness_cluster_ids: set[str] | None = None,
+                             freshness_max_age_seconds: float | None = None,
+                             freshness_observed_at: datetime | None = None) -> dict[str, Any]:
     """Allow-list status fields and report restart reconciliation without IDs or secrets."""
     rows = result.get("clusters") if isinstance(result, dict) else None
     if not isinstance(rows, list):
         rows = []
     safe_rows: list[dict[str, Any]] = []
     seen_ids: list[str] = []
+    freshness_rows: list[dict[str, Any]] = []
     malformed_rows = 0
+    required_freshness_ids = (freshness_cluster_ids if freshness_cluster_ids is not None
+                              else expected_cluster_ids)
+    observed_at = freshness_observed_at or datetime.now(timezone.utc)
     for row in rows:
         if not isinstance(row, dict):
             malformed_rows += 1
@@ -77,6 +84,26 @@ def sanitize_status_evidence(result: object, *, expected_cluster_ids: set[str],
                 safe[key] = (value if isinstance(value, str) and value in STATUS_VALUES[key]
                              else "unrecognized")
         safe["idMatchesExpected"] = isinstance(cluster_id, str) and cluster_id in expected_cluster_ids
+        safe["freshnessRequired"] = (isinstance(cluster_id, str)
+                                     and cluster_id in required_freshness_ids)
+        safe["inventoryAdvancedAfterBaseline"] = (
+            safe["freshnessRequired"] and _timestamp_is_after(safe.get("observedAt"), freshness_baseline)
+        )
+        safe["heartbeatAdvancedAfterBaseline"] = (
+            safe["freshnessRequired"] and _timestamp_is_after(safe.get("lastHeartbeatAt"), freshness_baseline)
+        )
+        if freshness_max_age_seconds is not None:
+            safe["inventoryCurrent"] = _timestamp_is_current(
+                safe.get("observedAt"), observed_at, freshness_max_age_seconds,
+            )
+            safe["heartbeatCurrent"] = _timestamp_is_current(
+                safe.get("lastHeartbeatAt"), observed_at, freshness_max_age_seconds,
+            )
+        else:
+            safe["inventoryCurrent"] = None
+            safe["heartbeatCurrent"] = None
+        if safe["freshnessRequired"]:
+            freshness_rows.append(safe)
         safe_rows.append(safe)
     ids_unique = len(seen_ids) == len(set(seen_ids))
     ids_match = (malformed_rows == 0 and len(seen_ids) == len(expected_cluster_ids)
@@ -86,8 +113,16 @@ def sanitize_status_evidence(result: object, *, expected_cluster_ids: set[str],
     all_identity_valid = (malformed_rows == 0 and len(safe_rows) == len(expected_cluster_ids)
                           and all(row.get("registrationLifecycleState") == "Active"
                                   and row.get("agentIdentityStatus") == "Valid" for row in safe_rows))
-    inventory_after_baseline = _all_timestamps_after(safe_rows, "observedAt", freshness_baseline)
-    heartbeat_after_baseline = _all_timestamps_after(safe_rows, "lastHeartbeatAt", freshness_baseline)
+    inventory_after_baseline = bool(freshness_rows) and all(
+        row["inventoryAdvancedAfterBaseline"] for row in freshness_rows
+    )
+    heartbeat_after_baseline = bool(freshness_rows) and all(
+        row["heartbeatAdvancedAfterBaseline"] for row in freshness_rows
+    )
+    inventory_current = (freshness_max_age_seconds is not None and len(safe_rows) == len(expected_cluster_ids)
+                         and all(row["inventoryCurrent"] is True for row in safe_rows))
+    heartbeat_current = (freshness_max_age_seconds is not None and len(safe_rows) == len(expected_cluster_ids)
+                         and all(row["heartbeatCurrent"] is True for row in safe_rows))
     lifecycle = command_lifecycle if isinstance(command_lifecycle, dict) else {}
     safe_lifecycle = {
         "browserSignInRequested": lifecycle.get("browserSignInRequested") is True,
@@ -128,9 +163,9 @@ def sanitize_status_evidence(result: object, *, expected_cluster_ids: set[str],
         failed_boundary = "agent_identity"
     elif not all_connected:
         failed_boundary = "cluster_disconnected"
-    elif freshness_baseline is not None and not (
-        inventory_after_baseline and heartbeat_after_baseline
-    ):
+    elif freshness_baseline is not None and not (inventory_after_baseline and heartbeat_after_baseline):
+        failed_boundary = "inventory_freshness"
+    elif freshness_max_age_seconds is not None and not (inventory_current and heartbeat_current):
         failed_boundary = "inventory_freshness"
     else:
         failed_boundary = None
@@ -148,6 +183,11 @@ def sanitize_status_evidence(result: object, *, expected_cluster_ids: set[str],
         "allIdentityValid": all_identity_valid,
         "inventoryAdvancedAfterBaseline": inventory_after_baseline,
         "heartbeatAdvancedAfterBaseline": heartbeat_after_baseline,
+        "freshnessRequiredClusterCount": len(freshness_rows),
+        "allInventoryCurrent": inventory_current,
+        "allHeartbeatsCurrent": heartbeat_current,
+        "freshnessMaxAgeSeconds": (freshness_max_age_seconds
+                                   if freshness_max_age_seconds is not None else None),
         "clusters": safe_rows,
         "commandLifecycle": safe_lifecycle,
         "failedBoundary": failed_boundary,
@@ -278,22 +318,40 @@ def _safe_timestamp(value: object) -> str | None:
     return parsed.astimezone(timezone.utc).isoformat()
 
 
-def _all_timestamps_after(rows: list[dict[str, Any]], key: str,
-                          baseline: datetime | None) -> bool:
-    if baseline is None or baseline.tzinfo is None or not rows:
+def _timestamp_is_after(value: object, baseline: datetime | None) -> bool:
+    if not isinstance(value, str) or baseline is None or baseline.tzinfo is None:
         return False
-    baseline_utc = baseline.astimezone(timezone.utc)
-    for row in rows:
-        value = row.get(key)
-        if not isinstance(value, str):
-            return False
-        try:
-            timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        except ValueError:
-            return False
-        if timestamp.tzinfo is None or timestamp.astimezone(timezone.utc) <= baseline_utc:
-            return False
-    return True
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None and parsed.astimezone(timezone.utc) > baseline.astimezone(timezone.utc)
+
+
+def _timestamp_is_current(value: object, observed_at: datetime, maximum_age_seconds: float) -> bool:
+    if not isinstance(value, str) or observed_at.tzinfo is None or maximum_age_seconds < 0:
+        return False
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if parsed.tzinfo is None:
+        return False
+    age_seconds = (observed_at.astimezone(timezone.utc) - parsed.astimezone(timezone.utc)).total_seconds()
+    return -5.0 <= age_seconds <= maximum_age_seconds
+
+
+def status_retryable_freshness(evidence: Mapping[str, Any]) -> bool:
+    """Only retry a successful, authenticated status payload awaiting fresh reports."""
+    return (
+        evidence.get("failedBoundary") == "inventory_freshness"
+        and evidence.get("processExitCode") == 0
+        and evidence.get("timedOut") is False
+        and evidence.get("statusPayloadValid") is True
+        and evidence.get("clusterIdsMatchExpected") is True
+        and evidence.get("allIdentityValid") is True
+        and evidence.get("allConnected") is True
+    )
 
 
 def write_partial_journey_evidence(

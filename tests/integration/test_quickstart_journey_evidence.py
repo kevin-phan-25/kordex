@@ -11,6 +11,7 @@ import unittest
 from tests.integration.quickstart_journey_evidence import (
     run_browser_aware_status_command,
     sanitize_status_evidence,
+    status_retryable_freshness,
 )
 
 
@@ -104,6 +105,72 @@ class QuickstartStatusEvidenceTests(unittest.TestCase):
                                            elapsed_seconds=0.1, freshness_baseline=baseline)
         self.assertFalse(expired["allIdentityValid"])
         self.assertEqual(expired["failedBoundary"], "agent_identity")
+
+    def test_single_agent_restart_requires_its_new_report_and_current_fleet_observations(self) -> None:
+        baseline = datetime(2026, 12, 23, 4, 0, tzinfo=timezone.utc)
+        observed_at = datetime(2026, 12, 23, 4, 1, tzinfo=timezone.utc)
+        rows = [
+            {"id": "restarted", "connected": True, "apiConnected": True,
+             "registrationLifecycleState": "Active", "agentIdentityStatus": "Valid",
+             "observedAt": "2026-12-23T04:00:40Z", "lastHeartbeatAt": "2026-12-23T04:00:42Z"},
+            {"id": "other-a", "connected": True, "apiConnected": True,
+             "registrationLifecycleState": "Active", "agentIdentityStatus": "Valid",
+             "observedAt": "2026-12-23T03:59:40Z", "lastHeartbeatAt": "2026-12-23T03:59:45Z"},
+            {"id": "other-b", "connected": True, "apiConnected": True,
+             "registrationLifecycleState": "Active", "agentIdentityStatus": "Valid",
+             "observedAt": "2026-12-23T04:00:35Z", "lastHeartbeatAt": "2026-12-23T04:00:38Z"},
+        ]
+        evidence = sanitize_status_evidence(
+            {"clusters": rows}, expected_cluster_ids={"restarted", "other-a", "other-b"},
+            elapsed_seconds=0.1, freshness_baseline=baseline,
+            freshness_cluster_ids={"restarted"}, freshness_max_age_seconds=90,
+            freshness_observed_at=observed_at,
+        )
+        self.assertTrue(evidence["inventoryAdvancedAfterBaseline"])
+        self.assertTrue(evidence["heartbeatAdvancedAfterBaseline"])
+        self.assertTrue(evidence["allInventoryCurrent"])
+        self.assertTrue(evidence["allHeartbeatsCurrent"])
+        self.assertEqual(evidence["freshnessRequiredClusterCount"], 1)
+        self.assertIsNone(evidence["failedBoundary"])
+        self.assertNotIn("restarted", repr(evidence))
+
+        rows[0]["observedAt"] = "2026-12-23T03:59:59Z"
+        stale_restart = sanitize_status_evidence(
+            {"clusters": rows}, expected_cluster_ids={"restarted", "other-a", "other-b"},
+            elapsed_seconds=0.1, freshness_baseline=baseline,
+            freshness_cluster_ids={"restarted"}, freshness_max_age_seconds=90,
+            freshness_observed_at=observed_at,
+        )
+        self.assertEqual(stale_restart["failedBoundary"], "inventory_freshness")
+        self.assertFalse(stale_restart["inventoryAdvancedAfterBaseline"])
+
+        rows[0]["observedAt"] = "2026-12-23T04:00:40Z"
+        rows[1]["lastHeartbeatAt"] = "2026-12-23T03:58:00Z"
+        stale_unrestarted_cluster = sanitize_status_evidence(
+            {"clusters": rows}, expected_cluster_ids={"restarted", "other-a", "other-b"},
+            elapsed_seconds=0.1, freshness_baseline=baseline,
+            freshness_cluster_ids={"restarted"}, freshness_max_age_seconds=90,
+            freshness_observed_at=observed_at,
+        )
+        self.assertEqual(stale_unrestarted_cluster["failedBoundary"], "inventory_freshness")
+        self.assertTrue(stale_unrestarted_cluster["inventoryAdvancedAfterBaseline"])
+        self.assertFalse(stale_unrestarted_cluster["allHeartbeatsCurrent"])
+
+    def test_only_authenticated_freshness_waits_are_retryable(self) -> None:
+        base = {
+            "failedBoundary": "inventory_freshness", "processExitCode": 0,
+            "timedOut": False, "statusPayloadValid": True,
+            "clusterIdsMatchExpected": True, "allIdentityValid": True,
+            "allConnected": True,
+        }
+        self.assertTrue(status_retryable_freshness(base))
+        for change in (
+            {"processExitCode": 1}, {"timedOut": True}, {"statusPayloadValid": False},
+            {"clusterIdsMatchExpected": False}, {"allIdentityValid": False},
+            {"allConnected": False}, {"failedBoundary": "browser_authentication"},
+        ):
+            with self.subTest(change=change):
+                self.assertFalse(status_retryable_freshness({**base, **change}))
 
 
 class BrowserAwareStatusCommandTests(unittest.TestCase):
