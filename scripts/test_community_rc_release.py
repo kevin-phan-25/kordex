@@ -260,6 +260,9 @@ def apk_database_oci_archive(
                 if entry_kind == "symlink":
                     member.type = tarfile.SYMTYPE
                     member.linkname = "nonexistent"
+                elif entry_kind == "hardlink":
+                    member.type = tarfile.LNKTYPE
+                    member.linkname = "nonexistent"
                 elif entry_kind == "directory":
                     member.type = tarfile.DIRTYPE
                 elif entry_kind != "file":
@@ -1534,6 +1537,24 @@ class SupportingImageEvidenceTests(unittest.TestCase):
                             archive, platform="linux/amd64", platform_manifest_digest=manifest,
                             config_digest=config, apk_virtual_package=binding,
                         )
+
+            for ancestor in ("lib", "lib/apk", "lib/apk/db"):
+                for entry_kind in ("file", "symlink", "hardlink"):
+                    ancestor_entry = (ancestor, b"not-a-directory", entry_kind)
+                    database_entry = (installed, package)
+                    for reverse in (False, True):
+                        entries = ([database_entry, ancestor_entry] if reverse
+                                   else [ancestor_entry, database_entry])
+                        with self.subTest(ancestor=ancestor, kind=entry_kind, reverse=reverse):
+                            archive = root / f"conflicting-{ancestor.replace('/', '-')}-{entry_kind}-{reverse}.oci.tar"
+                            manifest, config = apk_database_oci_archive(archive, [entries])
+                            with self.assertRaisesRegex(
+                                ComplianceError, "non-directory APK database ancestor",
+                            ):
+                                _verify_supporting_oci_archive(
+                                    archive, platform="linux/amd64", platform_manifest_digest=manifest,
+                                    config_digest=config, apk_virtual_package=binding,
+                                )
 
     def test_exact_locked_support_image_sboms_and_scans_are_bound(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
