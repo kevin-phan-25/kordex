@@ -117,14 +117,16 @@ def version_checks(bin_dir: Path) -> dict[str, str]:
         observed[name] = match.group(1)
     import yaml
     jsonschema_version = package_version("jsonschema")
+    packaging_version = package_version("packaging")
     if (sys.version_info[:2] != (3, 12) or yaml.__version__ != "6.0.2"
-            or jsonschema_version != "4.23.0"):
+            or jsonschema_version != "4.23.0" or packaging_version != "24.2"):
         raise CandidateError(
-            "Python 3.12, PyYAML 6.0.2, and jsonschema 4.23.0 are required by the release tooling"
+            "Python 3.12 and the pinned PyYAML, jsonschema, and packaging versions are required by release tooling"
         )
     observed["python"] = platform.python_version()
     observed["pyyaml"] = yaml.__version__
     observed["jsonschema"] = jsonschema_version
+    observed["packaging"] = packaging_version
     return observed
 
 

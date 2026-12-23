@@ -73,7 +73,7 @@ install -m 0755 "$COSIGN_RELEASE_BIN" "${BIN_DIR}/cosign"
 
 python3 -m venv "${STATE_DIR}/venv"
 "${STATE_DIR}/venv/bin/python" -m pip install --disable-pip-version-check \
-  "PyYAML==$(lock_value pyyaml)" "jsonschema==$(lock_value jsonschema)"
+  "PyYAML==$(lock_value pyyaml)" "jsonschema==$(lock_value jsonschema)" "packaging==$(lock_value packaging)"
 
 PATH="${BIN_DIR}:$(dirname "$(command -v buildah)"):${PATH}" \
   "${STATE_DIR}/venv/bin/python" - <<'PY'

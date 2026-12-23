@@ -11,6 +11,8 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+import io
+import shutil
 from pathlib import Path
 from unittest import mock
 
@@ -19,6 +21,11 @@ import yaml
 from scripts import community_rc_release as release
 from scripts import build_community_local_candidate as local_candidate
 from scripts import kordex_install_preflight as install_preflight
+from scripts.community_compliance import (
+    ComplianceError,
+    PROFILE_DISTRIBUTION_MODELS,
+    _verify_supporting_oci_archive,
+)
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -55,6 +62,324 @@ def evidence_fixture(directory: Path) -> Path:
         }
         (folder / "component.json").write_text(json.dumps(row))
     return root
+
+
+def compliance_fixture(directory: Path, *, status: str = "APPROVED_FOR_DISTRIBUTION",
+                       profile: str = "A", image_lock_path: Path | None = None) -> Path:
+    root = directory / "compliance-evidence"
+    root.mkdir(parents=True)
+    for name, value in (("LICENSE", "Owner-approved Community terms\n"),
+                        ("NOTICE", "Required notices\n"),
+                        ("THIRD_PARTY_NOTICES.md", "Third-party notices\n")):
+        (root / name).write_text(value, encoding="utf-8")
+    source = root / "compliance/sources/example/1.0/example-1.0.tar.gz"
+    source.parent.mkdir(parents=True)
+    with tarfile.open(source, "w:gz") as archive:
+        payload = b"fixture source\n"
+        member = tarfile.TarInfo("example-1.0/source.c")
+        member.size = len(payload)
+        archive.addfile(member, io.BytesIO(payload))
+    source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+    inventory = {
+        "spdxVersion": "SPDX-2.3", "releaseTag": release.RELEASE_TAG,
+        "productSourceRevision": release.SOURCE_COMMIT,
+        "summary": {"thirdPartyUnresolvedCount": 0},
+        "imageBindings": [
+            {
+                "scope": "application-image", "component": component,
+                "reference": f"{release.IMAGE_PREFIX + component}@sha256:{index:064x}",
+                "platform": release.ARCHITECTURE, "digest": f"sha256:{index:064x}",
+                "sbomSha256": hashlib.sha256(json.dumps(
+                    {"bomFormat": "CycloneDX", "components": [{"name": component}]},
+                ).encode()).hexdigest(),
+            }
+            for index, component in enumerate(release.COMPONENTS, 1)
+        ],
+        "components": [
+            {"scope": "application-image", "image": component, "platforms": ["linux/amd64"],
+             "name": "example" if component == "control-plane" else f"example-{component}",
+             "version": "1.0", "purlNormalized": "pkg:generic/example@1.0",
+             "spdxExpression": "Apache-2.0", "resolutionStatus": "resolved_from_upstream_repo",
+             "correspondingSourceRequiredIfRedistributed": component == "control-plane"}
+            for component in release.COMPONENTS
+        ],
+    }
+    source_manifest = {
+        "schemaVersion": 1, "status": "VERIFIED", "releaseTag": release.RELEASE_TAG,
+        "productSourceRevision": release.SOURCE_COMMIT,
+        "sources": [{"scope": "application-image", "name": "example", "version": "1.0",
+                     "platform": "linux/amd64", "purl": "pkg:generic/example@1.0",
+                     "spdxExpression": "Apache-2.0", "profiles": ["A", "B", "C"],
+                     "path": source.relative_to(root).as_posix(), "sha256": source_hash}],
+    }
+    def save(path: Path, value: dict) -> str:
+        data = json.dumps(value, sort_keys=True).encode()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return hashlib.sha256(data).hexdigest()
+    inventory_hash = save(root / "compliance/SPDX-INVENTORY.json", inventory)
+    source_manifest_hash = save(root / "compliance/CORRESPONDING-SOURCE-MANIFEST.json", source_manifest)
+    hashes = {name: hashlib.sha256((root / name).read_bytes()).hexdigest()
+              for name in ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md")}
+    hashes.update({"SPDX-INVENTORY.json": inventory_hash,
+                   "CORRESPONDING-SOURCE-MANIFEST.json": source_manifest_hash})
+    (root / "scripts").mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(image_lock_path or ROOT / "scripts/quickstart-images.lock.json",
+                    root / "scripts/quickstart-images.lock.json")
+    notice_bindings = [{
+        "scope": row["scope"], "image": row["image"], "platform": platform,
+        "name": row["name"], "version": row["version"], "purl": row["purlNormalized"],
+    } for row in inventory["components"] for platform in row["platforms"]]
+    save(root / "compliance/COMPLIANCE-EVIDENCE.json", {
+        "schemaVersion": 1, "status": status, "releaseTag": release.RELEASE_TAG,
+        "productSourceRevision": release.SOURCE_COMMIT, "profiles": ["A", "B", "C"],
+        "distributionModel": PROFILE_DISTRIBUTION_MODELS[profile],
+        "redistributedSupportingImages": [],
+        "firstPartyLicense": {
+            "status": "OWNER_APPROVED",
+            "path": "LICENSE", "sha256": hashes["LICENSE"],
+            "spdxExpression": "MIT", "authorizationReference": "fixture-owner-approval",
+        },
+        "thirdPartyNotices": {
+            "path": "THIRD_PARTY_NOTICES.md", "sha256": hashes["THIRD_PARTY_NOTICES.md"],
+        },
+        "thirdPartyNoticeBindings": notice_bindings,
+        "artifactSha256": hashes,
+    })
+    return root
+
+
+def profile_b_lock_and_archives(directory: Path) -> tuple[Path, dict[tuple[str, str], dict]]:
+    """Build digest-consistent synthetic locks and one-platform OCI exports."""
+    root = directory / "profile-b-inputs"
+    root.mkdir()
+    lock_path = root / "quickstart-images.lock.json"
+    images: dict[str, dict] = {}
+    archive_rows: dict[tuple[str, str], dict] = {}
+    for component in release.SUPPORT_COMPONENTS:
+        platform_data = {}
+        index_descriptors = []
+        for platform in release.SUPPORT_PLATFORMS:
+            arch = platform.removeprefix("linux/")
+            if component == "postgres" and arch == "amd64":
+                package_record = (
+                    "P:.postgresql-rundeps\nV:20261118.213219\nA:noarch\n"
+                    "T:PostgreSQL build dependencies\n"
+                ).encode()
+                layer_files = {"lib/apk/db/installed": package_record}
+            else:
+                layer_files = {f"usr/share/kordex-fixture/{component}-{arch}.txt": b"fixture payload\n"}
+            layer_stream = io.BytesIO()
+            with tarfile.open(fileobj=layer_stream, mode="w") as layer_archive:
+                for name, payload in layer_files.items():
+                    member = tarfile.TarInfo(name)
+                    member.size = len(payload)
+                    layer_archive.addfile(member, io.BytesIO(payload))
+            layer_bytes = layer_stream.getvalue()
+            layer_digest = "sha256:" + hashlib.sha256(layer_bytes).hexdigest()
+            config_bytes = json.dumps({"os": "linux", "architecture": arch},
+                                      sort_keys=True, separators=(",", ":")).encode()
+            config_digest = "sha256:" + hashlib.sha256(config_bytes).hexdigest()
+            manifest_bytes = json.dumps({
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "config": {"mediaType": "application/vnd.oci.image.config.v1+json",
+                           "digest": config_digest, "size": len(config_bytes)},
+                "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar",
+                            "digest": layer_digest, "size": len(layer_bytes)}],
+            }, sort_keys=True, separators=(",", ":")).encode()
+            manifest_digest = "sha256:" + hashlib.sha256(manifest_bytes).hexdigest()
+            platform_data[platform] = {
+                "manifestDigest": manifest_digest,
+                "configDigest": config_digest,
+                "manifestBase64": base64.b64encode(manifest_bytes).decode("ascii"),
+            }
+            index_descriptors.append({
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": manifest_digest, "size": len(manifest_bytes),
+                "platform": {"os": "linux", "architecture": arch},
+            })
+            archive_index = json.dumps({
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.index.v1+json",
+                "manifests": [index_descriptors[-1]],
+            }, sort_keys=True, separators=(",", ":")).encode()
+            archive_path = root / "oci" / component / arch / "image.oci.tar"
+            archive_path.parent.mkdir(parents=True, exist_ok=True)
+            with tarfile.open(archive_path, "w") as image_archive:
+                entries = {
+                    "oci-layout": b'{"imageLayoutVersion":"1.0.0"}',
+                    "index.json": archive_index,
+                    f"blobs/sha256/{manifest_digest.removeprefix('sha256:')}": manifest_bytes,
+                    f"blobs/sha256/{config_digest.removeprefix('sha256:')}": config_bytes,
+                    f"blobs/sha256/{layer_digest.removeprefix('sha256:')}": layer_bytes,
+                }
+                for name, payload in entries.items():
+                    member = tarfile.TarInfo(name)
+                    member.size = len(payload)
+                    image_archive.addfile(member, io.BytesIO(payload))
+            archive_rows[(component, platform)] = {
+                "path": archive_path,
+                "manifestDigest": manifest_digest,
+                "configDigest": config_digest,
+            }
+        index_bytes = json.dumps({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": index_descriptors,
+        }, sort_keys=True, separators=(",", ":")).encode()
+        index_digest = "sha256:" + hashlib.sha256(index_bytes).hexdigest()
+        images[component] = {
+            "reference": f"registry.example/kordex-fixture/{component}@{index_digest}",
+            "version": "17.12-fixture" if component == "postgres" else "fixture-1",
+            "architectures": ["amd64", "arm64"],
+            "indexManifestBase64": base64.b64encode(index_bytes).decode("ascii"),
+            "platforms": platform_data,
+        }
+    lock_path.write_text(json.dumps({"schemaVersion": 1, "images": images},
+                                    sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    return lock_path, archive_rows
+
+
+def apk_database_oci_archive(
+    path: Path, layers: list[list[tuple[str, bytes] | tuple[str, bytes, str]]],
+) -> tuple[str, str]:
+    """Write a real two-layer OCI fixture and return its manifest/config digests."""
+    config = json.dumps({"os": "linux", "architecture": "amd64"},
+                        sort_keys=True, separators=(",", ":")).encode()
+    config_digest = "sha256:" + hashlib.sha256(config).hexdigest()
+    layer_descriptors = []
+    layer_blobs: list[tuple[str, bytes]] = []
+    for entries in layers:
+        stream = io.BytesIO()
+        with tarfile.open(fileobj=stream, mode="w") as layer:
+            for entry in entries:
+                name, payload = entry[0], entry[1]
+                entry_kind = entry[2] if len(entry) == 3 else "file"
+                member = tarfile.TarInfo(name)
+                if entry_kind == "symlink":
+                    member.type = tarfile.SYMTYPE
+                    member.linkname = "nonexistent"
+                elif entry_kind == "directory":
+                    member.type = tarfile.DIRTYPE
+                elif entry_kind != "file":
+                    raise ValueError("unsupported OCI fixture member type")
+                else:
+                    member.size = len(payload)
+                layer.addfile(member, io.BytesIO(payload) if entry_kind == "file" else None)
+        blob = stream.getvalue()
+        digest = "sha256:" + hashlib.sha256(blob).hexdigest()
+        layer_descriptors.append({
+            "mediaType": "application/vnd.oci.image.layer.v1.tar",
+            "digest": digest, "size": len(blob),
+        })
+        layer_blobs.append((digest, blob))
+    manifest = json.dumps({
+        "schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {"mediaType": "application/vnd.oci.image.config.v1+json",
+                   "digest": config_digest, "size": len(config)},
+        "layers": layer_descriptors,
+    }, sort_keys=True, separators=(",", ":")).encode()
+    manifest_digest = "sha256:" + hashlib.sha256(manifest).hexdigest()
+    index = json.dumps({
+        "schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [{
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "digest": manifest_digest, "size": len(manifest),
+            "platform": {"os": "linux", "architecture": "amd64"},
+        }],
+    }, sort_keys=True, separators=(",", ":")).encode()
+    blobs = [(manifest_digest, manifest), (config_digest, config), *layer_blobs]
+    with tarfile.open(path, "w") as archive:
+        entries = [("oci-layout", b'{"imageLayoutVersion":"1.0.0"}'), ("index.json", index)]
+        entries.extend((f"blobs/sha256/{digest.removeprefix('sha256:')}", blob)
+                       for digest, blob in blobs)
+        for name, payload in entries:
+            member = tarfile.TarInfo(name)
+            member.size = len(payload)
+            archive.addfile(member, io.BytesIO(payload))
+    return manifest_digest, config_digest
+
+
+def add_profile_b_supporting_evidence(compliance_root: Path, lock_path: Path,
+                                      archive_rows: dict[tuple[str, str], dict],
+                                      support_evidence_dir: Path) -> None:
+    """Bind synthetic owner-approved Profile B records to the exact OCI fixtures."""
+    inventory_path = compliance_root / "compliance/SPDX-INVENTORY.json"
+    evidence_path = compliance_root / "compliance/COMPLIANCE-EVIDENCE.json"
+    inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
+    evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+    lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    inventory["imageBindings"] = [row for row in inventory["imageBindings"]
+                                  if row["scope"] != "supporting-image"]
+    redistributed = []
+    support_components = []
+    for component in release.SUPPORT_COMPONENTS:
+        image_lock = lock["images"][component]
+        index_digest = image_lock["reference"].rsplit("@", 1)[1]
+        for platform in release.SUPPORT_PLATFORMS:
+            arch = platform.removeprefix("linux/")
+            fixture = archive_rows[(component, platform)]
+            sbom = support_evidence_dir / "locked-support-sboms" / f"{component}-{arch}.cdx.json"
+            sbom_digest = hashlib.sha256(sbom.read_bytes()).hexdigest()
+            archive_rel = f"compliance/supporting-images/{component}/{arch}/image.oci.tar"
+            archive_target = compliance_root / archive_rel
+            archive_target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(fixture["path"], archive_target)
+            archive_digest = hashlib.sha256(archive_target.read_bytes()).hexdigest()
+            redistributed.append({
+                "component": component, "platform": platform,
+                "reference": image_lock["reference"], "digest": index_digest,
+                "platformManifestDigest": fixture["manifestDigest"],
+                "configDigest": fixture["configDigest"], "sbomSha256": sbom_digest,
+                "archivePath": archive_rel, "archiveSha256": archive_digest,
+            })
+            inventory["imageBindings"].append({
+                "scope": "supporting-image", "component": component,
+                "reference": image_lock["reference"], "platform": platform,
+                "digest": index_digest, "sbomSha256": sbom_digest,
+            })
+            if component == "postgres" and arch == "amd64":
+                name, version = ".postgresql-rundeps", "20261118.213219"
+                purl = "pkg:apk/alpine/.postgresql-rundeps@20261118.213219?arch=noarch&distro=3.24.4"
+                source_reference = "official postgres Alpine Dockerfile apk add --virtual .postgresql-rundeps"
+                record = (
+                    f"P:{name}\nV:{version}\nA:noarch\nT:PostgreSQL build dependencies\n"
+                ).encode()
+                component_row = {
+                    "scope": "supporting-image", "image": component, "platforms": [platform],
+                    "name": name, "version": version, "purlNormalized": purl,
+                    "spdxExpression": "NOASSERTION",
+                    "resolutionStatus": "virtual_metapackage_no_payload",
+                    "correspondingSourceRequiredIfRedistributed": False,
+                    "sourceReference": source_reference,
+                }
+            else:
+                name = f"fixture-{component}-{arch}"
+                version = "1.0"
+                purl = f"pkg:apk/alpine/{name}@{version}?arch={arch}"
+                component_row = {
+                    "scope": "supporting-image", "image": component, "platforms": [platform],
+                    "name": name, "version": version, "purlNormalized": purl,
+                    "spdxExpression": "Apache-2.0",
+                    "resolutionStatus": "resolved_from_upstream_repo",
+                    "correspondingSourceRequiredIfRedistributed": False,
+                }
+            support_components.append(component_row)
+    inventory["components"].extend(support_components)
+    inventory_path.write_text(json.dumps(inventory, sort_keys=True), encoding="utf-8")
+    evidence["distributionModel"] = PROFILE_DISTRIBUTION_MODELS["B"]
+    evidence["redistributedSupportingImages"] = redistributed
+    evidence["thirdPartyNoticeBindings"] = [
+        {"scope": row["scope"], "image": row["image"], "platform": platform,
+         "name": row["name"], "version": row["version"], "purl": row["purlNormalized"]}
+        for row in inventory["components"]
+        if row.get("resolutionStatus") != "virtual_metapackage_no_payload"
+        for platform in row["platforms"]
+    ]
+    evidence["artifactSha256"]["SPDX-INVENTORY.json"] = hashlib.sha256(
+        inventory_path.read_bytes()).hexdigest()
+    evidence_path.write_text(json.dumps(evidence, sort_keys=True), encoding="utf-8")
 
 
 def candidate_evidence_fixture(directory: Path, *, private_layer_path: str | None = None) -> Path:
@@ -124,11 +449,12 @@ def candidate_evidence_fixture(directory: Path, *, private_layer_path: str | Non
 
 def support_image_evidence_fixture(directory: Path, *, mutate: str | None = None,
                                    policy_fail: bool = True,
-                                   database_now: datetime | None = None) -> Path:
+                                   database_now: datetime | None = None,
+                                   image_lock_path: Path | None = None) -> Path:
     root = directory / "support-image-evidence"
     sbom_dir = root / "locked-support-sboms"
     sbom_dir.mkdir(parents=True)
-    lock = json.loads((SOURCE_ROOT / "scripts/quickstart-images.lock.json").read_text())
+    lock = json.loads((image_lock_path or SOURCE_ROOT / "scripts/quickstart-images.lock.json").read_text())
     index_rows = []
     scan_rows = []
     for component in release.SUPPORT_COMPONENTS:
@@ -225,6 +551,33 @@ def support_image_evidence_fixture(directory: Path, *, mutate: str | None = None
 
 
 class CommunityReleaseContractTests(unittest.TestCase):
+    def test_release_json_reader_rejects_duplicate_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "manifest.json"
+            path.write_text('{"sourceRevision":"a","sourceRevision":"b"}\n', encoding="utf-8")
+            with self.assertRaisesRegex(release.ReleaseError, "invalid release evidence JSON"):
+                release._read_json(path)
+
+    def test_compliance_bindings_include_only_support_images_in_bundle(self) -> None:
+        app = [{
+            "component": "agent", "reference": "registry.example/agent@sha256:" + "a" * 64,
+            "platform": "linux/amd64", "digest": "sha256:" + "a" * 64,
+            "sbomSha256": "b" * 64,
+        }]
+        redistributed = [{
+            "component": "postgres", "reference": "docker.io/library/postgres@sha256:" + "c" * 64,
+            "platform": "linux/amd64", "digest": "sha256:" + "c" * 64,
+            "sbomSha256": "d" * 64,
+        }]
+
+        bindings = release.distribution_compliance_image_bindings(app, redistributed)
+
+        self.assertEqual([row["component"] for row in bindings], ["agent", "postgres"])
+        self.assertEqual([row["scope"] for row in bindings], ["application-image", "supporting-image"])
+        self.assertEqual(len(release.distribution_compliance_image_bindings(app, [])), 1)
+        with self.assertRaisesRegex(release.ReleaseError, "incomplete compliance identity"):
+            release.distribution_compliance_image_bindings(app, [{"component": "postgres"}])
+
     def test_source_tree_and_oci_layer_reject_private_material(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -687,10 +1040,12 @@ class CommunityReleaseContractTests(unittest.TestCase):
             temp_path = Path(temp)
             evidence = evidence_fixture(temp_path)
             support_evidence = support_image_evidence_fixture(temp_path, policy_fail=False)
+            compliance = compliance_fixture(temp_path)
             output = temp_path / "release"
             manifest = release.build_release_package(SOURCE_ROOT, ROOT, evidence, output,
                                                     release.RELEASE_TAG, release.SOURCE_COMMIT,
-                                                    support_image_evidence_dir=support_evidence)
+                                                    support_image_evidence_dir=support_evidence,
+                                                    compliance_root=compliance, distribution_profile="A")
             self.assertEqual({item["component"] for item in manifest["components"]}, set(release.COMPONENTS))
             self.assertEqual(manifest["architecture"], "linux/amd64")
             self.assertEqual(manifest["installers"]["startHere"], "START-HERE.md")
@@ -703,6 +1058,9 @@ class CommunityReleaseContractTests(unittest.TestCase):
             self.assertEqual(support_record["policyResult"], "PASS")
             self.assertEqual(len(support_record["images"]), 6)
             self.assertTrue((output / "supporting-image-evidence.json").is_file())
+            self.assertTrue((output / "LICENSE").is_file())
+            self.assertTrue((output / "compliance/COMPLIANCE-EVIDENCE.json").is_file())
+            self.assertEqual(manifest["distributionCompliance"]["profile"], "A")
             self.assertEqual(len(list((output / "sboms/supporting").glob("*.cdx.json"))), 6)
             self.assertEqual(
                 hashlib.sha256((output / "tools/quickstart-images.lock.json").read_bytes()).hexdigest(),
@@ -714,7 +1072,6 @@ class CommunityReleaseContractTests(unittest.TestCase):
             )
             validated = release.validate_community_package(output)
             self.assertEqual(validated["privateEnterprisePathsFound"], 0)
-
 
             self.assertTrue((output / "START-HERE.md").is_file())
             start_here = (output / "START-HERE.md").read_text(encoding="utf-8")
@@ -729,6 +1086,7 @@ class CommunityReleaseContractTests(unittest.TestCase):
             self.assertNotIn("../deployments/helm/README.md", profile_doc)
             self.assertEqual(manifest["installers"]["deploymentProfiles"], "docs/deployment-profiles.md")
             self.assertTrue((output / "docs/community-release-supply-chain.md").is_file())
+            self.assertTrue((output / "docs/community-compliance-evidence.md").is_file())
             self.assertIn("--cluster-name eval-cluster-2", start_here)
             self.assertNotIn("Within ~30 seconds", start_here)
             for relative in ("tools/kordex", "tools/kordex-quickstart", "tools/kordex_quickstart.py"):
@@ -1121,6 +1479,62 @@ class CommunityReleaseContractTests(unittest.TestCase):
 
 
 class SupportingImageEvidenceTests(unittest.TestCase):
+    def test_virtual_apk_database_respects_ancestor_whiteouts_and_layer_order(self) -> None:
+        installed = "lib/apk/db/installed"
+        package = (
+            "P:.postgresql-rundeps\nV:20261118.213219\nA:noarch\n"
+            "T:PostgreSQL build dependencies\n"
+        ).encode()
+        binding = {"name": ".postgresql-rundeps", "version": "20261118.213219"}
+        ancestor_markers = (
+            ".wh.lib", "lib/.wh.apk", "lib/apk/.wh.db", "lib/apk/db/.wh.installed",
+            ".wh..wh..opq", "lib/.wh..wh..opq", "lib/apk/.wh..wh..opq",
+            "lib/apk/db/.wh..wh..opq",
+        )
+        with tempfile.TemporaryDirectory(prefix="kordex-apk-whiteout-") as temp:
+            root = Path(temp)
+            for index, marker in enumerate(ancestor_markers):
+                with self.subTest(marker=marker):
+                    archive = root / f"removed-{index}.oci.tar"
+                    manifest, config = apk_database_oci_archive(
+                        archive, [[(installed, package)], [(marker, b"")]],
+                    )
+                    with self.assertRaisesRegex(ComplianceError, "no final APK installed-package database"):
+                        _verify_supporting_oci_archive(
+                            archive, platform="linux/amd64", platform_manifest_digest=manifest,
+                            config_digest=config, apk_virtual_package=binding,
+                        )
+
+            opaque = "lib/apk/.wh..wh..opq"
+            for index, entries in enumerate((
+                [(opaque, b""), (installed, package)],
+                [(installed, package), (opaque, b"")],
+            )):
+                with self.subTest(same_layer_opaque_order=index):
+                    archive = root / f"replacement-{index}.oci.tar"
+                    manifest, config = apk_database_oci_archive(
+                        archive, [[(installed, package)], entries],
+                    )
+                    _verify_supporting_oci_archive(
+                        archive, platform="linux/amd64", platform_manifest_digest=manifest,
+                        config_digest=config, apk_virtual_package=binding,
+                    )
+
+            for entry_kind in ("symlink", "directory"):
+                with self.subTest(duplicate_installed_database=entry_kind):
+                    archive = root / f"duplicate-{entry_kind}.oci.tar"
+                    manifest, config = apk_database_oci_archive(
+                        archive,
+                        [[(installed, package)], [
+                            (installed, package), (installed, b"", entry_kind),
+                        ]],
+                    )
+                    with self.assertRaisesRegex(ComplianceError, "duplicate APK database path entries"):
+                        _verify_supporting_oci_archive(
+                            archive, platform="linux/amd64", platform_manifest_digest=manifest,
+                            config_digest=config, apk_virtual_package=binding,
+                        )
+
     def test_exact_locked_support_image_sboms_and_scans_are_bound(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             evidence_dir = support_image_evidence_fixture(Path(temp))
@@ -1166,6 +1580,104 @@ class SupportingImageEvidenceTests(unittest.TestCase):
                         evidence_dir, SOURCE_ROOT / "scripts/quickstart-images.lock.json",
                         release.RELEASE_TAG, release.SOURCE_COMMIT,
                     )
+
+    def test_profile_b_assembled_package_uses_packaged_lock_and_verified_oci_archives(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kordex-profile-b-package-") as temp:
+            temp_root = Path(temp)
+            lock_path, archive_rows = profile_b_lock_and_archives(temp_root)
+            support_evidence = support_image_evidence_fixture(
+                temp_root, policy_fail=False, image_lock_path=lock_path,
+            )
+            compliance = compliance_fixture(
+                temp_root, profile="B", image_lock_path=lock_path,
+            )
+            add_profile_b_supporting_evidence(compliance, lock_path, archive_rows, support_evidence)
+            output = temp_root / "profile-b-release"
+            manifest = release.build_release_package(
+                SOURCE_ROOT, ROOT, evidence_fixture(temp_root), output,
+                release.RELEASE_TAG, release.SOURCE_COMMIT,
+                support_image_evidence_dir=support_evidence,
+                compliance_root=compliance, distribution_profile="B",
+                image_lock_path=lock_path,
+            )
+            self.assertEqual(manifest["distributionCompliance"]["profile"], "B")
+            packaged_lock = output / "tools/quickstart-images.lock.json"
+            self.assertEqual(packaged_lock.read_bytes(), lock_path.read_bytes())
+            self.assertFalse((output / "scripts").exists(), "release package must not gain a source scripts directory")
+            self.assertEqual(len(manifest["redistributedSupportingImages"]), 6)
+            self.assertEqual(release.validate_community_package(output)["privateEnterprisePathsFound"], 0)
+
+            with self.subTest("missing packaged lock"):
+                packaged_lock.unlink()
+                with self.assertRaisesRegex(ComplianceError, "lock is missing or unsafe"):
+                    release.validate_distribution_evidence(
+                        output, manifest, release_tag=release.RELEASE_TAG,
+                        source_revision=release.SOURCE_COMMIT, profile="B",
+                        image_lock_path=packaged_lock,
+                    )
+                shutil.copyfile(lock_path, packaged_lock)
+
+            with self.subTest("locked digest mismatch"):
+                invalid_lock = json.loads(packaged_lock.read_text())
+                invalid_lock["images"]["postgres"]["reference"] = (
+                    invalid_lock["images"]["postgres"]["reference"][:-1] + "0"
+                )
+                packaged_lock.write_text(json.dumps(invalid_lock), encoding="utf-8")
+                with self.assertRaisesRegex(ComplianceError, "OCI digest chain is invalid"):
+                    release.validate_distribution_evidence(
+                        output, manifest, release_tag=release.RELEASE_TAG,
+                        source_revision=release.SOURCE_COMMIT, profile="B",
+                        image_lock_path=packaged_lock,
+                    )
+                shutil.copyfile(lock_path, packaged_lock)
+
+            with self.subTest("tampered supporting OCI archive"):
+                archive = output / manifest["redistributedSupportingImages"][0]["archivePath"]
+                archive.write_bytes(archive.read_bytes() + b"tamper")
+                with self.assertRaisesRegex(ComplianceError, "archive checksum mismatch"):
+                    release.validate_distribution_evidence(
+                        output, manifest, release_tag=release.RELEASE_TAG,
+                        source_revision=release.SOURCE_COMMIT, profile="B",
+                        image_lock_path=packaged_lock,
+                    )
+
+    def test_profile_c_customer_managed_package_still_validates(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kordex-profile-c-package-") as temp:
+            temp_root = Path(temp)
+            output = temp_root / "profile-c-release"
+            manifest = release.build_release_package(
+                SOURCE_ROOT, ROOT, evidence_fixture(temp_root), output,
+                release.RELEASE_TAG, release.SOURCE_COMMIT,
+                support_image_evidence_dir=support_image_evidence_fixture(
+                    temp_root, policy_fail=False,
+                ),
+                compliance_root=compliance_fixture(temp_root, profile="C"),
+                distribution_profile="C",
+            )
+            self.assertEqual(manifest["distributionCompliance"]["profile"], "C")
+            self.assertEqual(manifest["redistributedSupportingImages"], [])
+            self.assertEqual(release.validate_community_package(output)["privateEnterprisePathsFound"], 0)
+            unexpected = output / "compliance/unapproved/vendor"
+            unexpected.mkdir(parents=True)
+            with self.assertRaisesRegex(release.ReleaseError, "strict allowlist"):
+                release.validate_community_package(output)
+
+    def test_compliance_bundle_directory_allowlist_matches_nested_file_policy(self) -> None:
+        for parts in (
+            ("compliance", "sources", "vendor", "package"),
+            ("compliance", "licenses", "upstream", "component"),
+            ("compliance", "supporting-images", "postgres", "amd64"),
+        ):
+            with self.subTest(parts=parts):
+                self.assertTrue(release._allowed_bundle_directory(parts, candidate=False))
+        for parts in (
+            ("compliance", "unexpected"),
+            ("compliance", "sources", ".."),
+            ("Enterprise", "sources"),
+        ):
+            with self.subTest(parts=parts):
+                self.assertFalse(release._allowed_bundle_directory(parts, candidate=False))
+
 
     def test_support_image_scan_requires_java_database_identity_and_freshness(self) -> None:
         for mutation in ("missing-java-database", "missing-java-db-freshness",
@@ -1219,6 +1731,20 @@ class SupportingImageEvidenceTests(unittest.TestCase):
             self.assertFalse((root / "missing-support").exists())
             self.assertFalse((root / "failed-policy").exists())
 
+    def test_public_release_fails_closed_without_owner_approved_distribution_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            evidence = evidence_fixture(root)
+            support = support_image_evidence_fixture(root, policy_fail=False)
+            pending = compliance_fixture(root, status="DRAFT_UNCOMMITTED_PENDING_OWNER_APPROVAL")
+            output = root / "blocked-public-release"
+            with self.assertRaisesRegex(release.ReleaseError, "distribution compliance preflight failed"):
+                release.build_release_package(
+                    SOURCE_ROOT, ROOT, evidence, output, release.RELEASE_TAG, release.SOURCE_COMMIT,
+                    support_image_evidence_dir=support, compliance_root=pending, distribution_profile="A",
+                )
+            self.assertFalse(output.exists())
+
 
 class CommunityReleaseWorkflowTests(unittest.TestCase):
     @classmethod
@@ -1235,6 +1761,12 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(inputs["publish_images"]["default"], "false")
         self.assertEqual(inputs["confirm_public_visibility"]["default"], "false")
         self.assertEqual(inputs["support_image_evidence_run_id"]["required"], "false")
+        self.assertNotIn("compliance_evidence_run_id", inputs)
+        self.assertEqual(inputs["distribution_profile"]["required"], "false")
+        preflight_text = "\n".join(step.get("run", "") for step in self.workflow["jobs"]["preflight"]["steps"])
+        self.assertIn('[[ "$DISTRIBUTION_PROFILE" =~ ^(A|B|C)$ ]]', preflight_text)
+        self.assertIn("validate-compliance-source", preflight_text)
+        self.assertIn("--source-root release-source", preflight_text)
         self.assertEqual(self.workflow["jobs"]["publication-approval"]["environment"]["name"],
                          "community-release-publication")
 
@@ -1263,6 +1795,11 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
         package_step = next(step for step in assembler["steps"]
                             if step.get("name") == "Assemble digest-pinned installers after all registry images verify")
         self.assertIn("--support-image-evidence-dir \"$RUNNER_TEMP/support-image-evidence\"", package_step["run"])
+        self.assertIn("--compliance-root release-source", package_step["run"])
+        self.assertIn("--distribution-profile \"$DISTRIBUTION_PROFILE\"", package_step["run"])
+        self.assertFalse(any("compliance evidence producer" in step.get("name", "").lower()
+                             or "community-compliance-evidence" in step.get("with", {}).get("name", "")
+                             for job in jobs.values() for step in job.get("steps", [])))
         self.assertEqual(assembler["permissions"].get("actions"), "read")
 
     def test_ci_helm_gate_installs_pinned_offline_sbom_validator_dependencies(self) -> None:
@@ -1278,6 +1815,7 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("PyYAML==6.0.2", command)
         self.assertIn("jsonschema==4.23.0", command)
         self.assertIn("referencing==0.35.1", command)
+        self.assertIn("packaging==24.2", command)
 
     def test_public_package_command_requires_support_image_evidence_input(self) -> None:
         import contextlib
@@ -1292,6 +1830,7 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
             release.main(args)
         self.assertEqual(raised.exception.code, 2)
         self.assertIn("--support-image-evidence-dir", output.getvalue())
+        self.assertIn("--compliance-root", output.getvalue())
 
     def test_public_workflow_requires_two_explicit_gates_before_candidate_upload(self) -> None:
         jobs = self.workflow["jobs"]
