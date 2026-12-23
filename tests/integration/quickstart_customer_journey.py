@@ -337,6 +337,7 @@ def relay_runtime_snapshot(
         ]
         pods.append({
             "name": metadata.get("name"), "uid": metadata.get("uid"),
+            "podIP": status.get("podIP"),
             "createdAt": metadata.get("creationTimestamp"),
             "deletionTimestamp": metadata.get("deletionTimestamp"),
             "phase": status.get("phase"),
@@ -363,6 +364,8 @@ def relay_runtime_snapshot(
             "replicas": deployment.get("spec", {}).get("replicas"),
             "readyReplicas": deployment_status.get("readyReplicas", 0),
             "updatedReplicas": deployment_status.get("updatedReplicas", 0),
+            "terminationGracePeriodSeconds": deployment.get("spec", {}).get(
+                "template", {}).get("spec", {}).get("terminationGracePeriodSeconds", 30),
         },
         "pods": pods,
         "service": service,
@@ -2120,7 +2123,14 @@ def main() -> int:
              f"deployment/{relay_deployment_name}"])
         run(["kubectl", "--context", f"kind-{HUB}", "-n", RELAY_NAMESPACE, "rollout", "status",
              f"deployment/{relay_deployment_name}", "--timeout=180s"], timeout=220)
-        relay_convergence_deadline = time.monotonic() + 30
+        # rollout status confirms the new ReplicaSet is ready, but Kubernetes
+        # can still be terminating the previous Pod. Bound the follow-up by
+        # that Pod's configured grace period plus a small EndpointSlice/API
+        # propagation allowance; do not treat deletionTimestamp as termination.
+        configured_grace = relay_before_restart["deployment"].get("terminationGracePeriodSeconds")
+        if type(configured_grace) is not int or configured_grace < 0:
+            raise RuntimeError("Relay Deployment has no valid termination grace period")
+        relay_convergence_deadline = time.monotonic() + configured_grace + 5
         relay_after_restart: dict[str, Any] | None = None
         relay_after_snapshot: dict[str, Any] | None = None
         relay_restart_state: dict[str, Any] = {"accepted": False}
@@ -2150,7 +2160,9 @@ def main() -> int:
         assert relay_after_restart is not None and relay_after_snapshot is not None
         checkpoint_journey("relay_restart", "replacement_ready_and_routed", relay_after_snapshot)
         if not relay_restart_state["accepted"]:
-            raise RuntimeError("Relay restart did not replace the serving Pod with one Ready Service endpoint")
+            raise RuntimeError(
+                "Relay restart did not terminate the prior process and route the Ready endpoint to the replacement Pod"
+            )
         spoke_c_deployment = get_spoke_agent_deployment(contexts[SPOKES[2]])
         post_relay_restart, reconnect_summary = run_bounded_relay_connectivity_check(
             context=contexts[SPOKES[2]], agent_deployment=spoke_c_deployment,

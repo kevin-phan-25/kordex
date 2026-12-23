@@ -138,9 +138,14 @@ def support_image_evidence_fixture(directory: Path, *, mutate: str | None = None
             arch = platform_name.removeprefix("linux/")
             filename = f"{component}-{arch}.cdx.json"
             sbom_path = sbom_dir / filename
-            sbom_path.write_text(json.dumps({"bomFormat": "CycloneDX", "components": [
-                {"name": component, "version": image["version"]}
-            ]}))
+            sbom_document = {"bomFormat": "CycloneDX", "specVersion": "1.7", "version": 1,
+                             "components": [{"type": "container", "name": component,
+                                             "version": image["version"]}]}
+            if mutate == "sbom-unsupported-version" and component == "postgres" and arch == "amd64":
+                sbom_document["specVersion"] = "1.8"
+            if mutate == "sbom-missing-required-field" and component == "postgres" and arch == "amd64":
+                sbom_document["components"] = [{"name": component}]
+            sbom_path.write_text(json.dumps(sbom_document))
             platform_digest = image["platforms"][platform_name]["manifestDigest"]
             if mutate == "index-digest" and component == "postgres" and arch == "amd64":
                 index_digest = "sha256:" + "f" * 64
@@ -1146,6 +1151,16 @@ class SupportingImageEvidenceTests(unittest.TestCase):
                         release.RELEASE_TAG, release.SOURCE_COMMIT,
                     )
 
+    def test_support_image_evidence_requires_complete_supported_cyclonedx_schema(self) -> None:
+        for mutation in ("sbom-unsupported-version", "sbom-missing-required-field"):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as temp:
+                evidence_dir = support_image_evidence_fixture(Path(temp), mutate=mutation)
+                with self.assertRaisesRegex(release.ReleaseError, "schema validation"):
+                    release.collect_support_image_evidence(
+                        evidence_dir, SOURCE_ROOT / "scripts/quickstart-images.lock.json",
+                        release.RELEASE_TAG, release.SOURCE_COMMIT,
+                    )
+
     def test_support_image_scan_requires_java_database_identity_and_freshness(self) -> None:
         for mutation in ("missing-java-database", "missing-java-db-freshness",
                          "malformed-java-db-freshness", "expired-java-db-freshness"):
@@ -1213,8 +1228,50 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
         self.assertNotIn("default", inputs["release_tag"])
         self.assertEqual(inputs["publish_images"]["default"], "false")
         self.assertEqual(inputs["confirm_public_visibility"]["default"], "false")
+        self.assertEqual(inputs["support_image_evidence_run_id"]["required"], "false")
         self.assertEqual(self.workflow["jobs"]["publication-approval"]["environment"]["name"],
                          "community-release-publication")
+
+    def test_public_assembly_downloads_and_passes_explicit_support_image_evidence(self) -> None:
+        jobs = self.workflow["jobs"]
+        preflight = jobs["preflight"]
+        self.assertEqual(preflight["permissions"].get("actions"), "read")
+        self.assertTrue(any(
+            step.get("name") == "Require the supporting-image evidence producer run to have succeeded"
+            and "SUPPORT_EVIDENCE_RUN_ID" in step.get("env", {})
+            and "gh run view" in step.get("run", "")
+            and "[[ \"$SUPPORT_EVIDENCE_RUN_ID\" =~ ^[0-9]+$ ]]" in step.get("run", "")
+            for step in preflight["steps"]
+        ))
+        assembler = jobs["assemble-community-installer"]
+        self.assertTrue(any(
+            step.get("name") == "Install pinned package and SBOM validation dependencies"
+            and "jsonschema==4.23.0 referencing==0.35.1" in step.get("run", "")
+            for step in assembler["steps"]
+        ))
+        download = next(step for step in assembler["steps"]
+                        if step.get("name") == "Download the explicitly selected supporting-image evidence")
+        self.assertEqual(download["with"]["name"], "kordex-quickstart-support-image-evidence")
+        self.assertEqual(download["with"]["run-id"], "${{ inputs.support_image_evidence_run_id }}")
+        self.assertEqual(download["with"]["repository"], "${{ github.repository }}")
+        package_step = next(step for step in assembler["steps"]
+                            if step.get("name") == "Assemble digest-pinned installers after all registry images verify")
+        self.assertIn("--support-image-evidence-dir \"$RUNNER_TEMP/support-image-evidence\"", package_step["run"])
+        self.assertEqual(assembler["permissions"].get("actions"), "read")
+
+    def test_public_package_command_requires_support_image_evidence_input(self) -> None:
+        import contextlib
+        import io
+
+        output = io.StringIO()
+        args = ["package", "--release-tag", release.RELEASE_TAG,
+                "--source-commit", release.SOURCE_COMMIT,
+                "--source-root", str(SOURCE_ROOT), "--docs-root", str(ROOT),
+                "--evidence-dir", "/missing/evidence", "--output-dir", "/tmp/kordex-missing-support"]
+        with contextlib.redirect_stderr(output), self.assertRaises(SystemExit) as raised:
+            release.main(args)
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("--support-image-evidence-dir", output.getvalue())
 
     def test_public_workflow_requires_two_explicit_gates_before_candidate_upload(self) -> None:
         jobs = self.workflow["jobs"]

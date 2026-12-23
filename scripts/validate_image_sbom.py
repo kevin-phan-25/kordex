@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 MAX_SBOM_BYTES = 64 * 1024 * 1024
-CYCLONEDX_SPEC_VERSIONS = {"1.4", "1.5", "1.6"}
+CYCLONEDX_SPEC_VERSIONS = {"1.4", "1.5", "1.6", "1.7"}
 CYCLONEDX_SCHEMA_SHA256 = {
     "1.4": {"bom.schema.json": "51b79463558376e6397802cce4fd792037a941cda89f9a7cc0abd1b5cbeb67b7",
             "spdx.schema.json": "07e151d41d749e81b868634c8b2b39d65798f1db0356fd98c9591e953c9f24ea",
@@ -24,7 +24,14 @@ CYCLONEDX_SCHEMA_SHA256 = {
     "1.6": {"bom.schema.json": "3e92dddbc30cf7f6a02b80f0942b1a4cfd4fb1c26f1dfc4310afa9d613cafb93",
             "spdx.schema.json": "baa9d3bd1ed57b6751b0887edead6b5063ff53ff7429cf85d476c6c94af0166e",
             "jsf-0.82.schema.json": "8bae002c25e723db7ee1f26afde680ae1a2b1a8f6b4b4b0fd65dc3becb090aae"},
+    "1.7": {
+        "bom-1.7.schema.json": "73308edec3ab2d38bfffd993e96a042b594314143b6971a6e9ed98bbb6bd76ce",
+        "spdx.schema.json": "4b345e2329f209f34e960ae2a8e7cb46a166907e6a45e94978565925dc47b359",
+        "jsf-0.82.schema.json": "8bae002c25e723db7ee1f26afde680ae1a2b1a8f6b4b4b0fd65dc3becb090aae",
+        "cryptography-defs.schema.json": "027b059a729a06d591bac79a584ef04f83fc32d91a826fdba6ad3c98a10e5b44",
+    },
 }
+CYCLONEDX_17_PROVENANCE_SHA256 = "560403615e72f18ce04a300ee3ba6e7a2a01884e9b9af0852110e3b99eac7d86"
 
 
 class SBOMError(ValueError):
@@ -49,10 +56,39 @@ def _validate_official_schema(document: dict[str, Any], version: str) -> None:
         if hashlib.sha256(raw).hexdigest() != expected_digest:
             raise SBOMError("pinned CycloneDX schema digest mismatch")
         schemas[name] = schema
+    if version == "1.7":
+        provenance_path = directory / "UPSTREAM.json"
+        try:
+            provenance_bytes = provenance_path.read_bytes()
+            provenance = json.loads(provenance_bytes.decode("utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise SBOMError("pinned CycloneDX 1.7 schema provenance is unavailable or invalid") from exc
+        if hashlib.sha256(provenance_bytes).hexdigest() != CYCLONEDX_17_PROVENANCE_SHA256:
+            raise SBOMError("pinned CycloneDX 1.7 schema provenance digest mismatch")
+        expected_files = {
+            **CYCLONEDX_SCHEMA_SHA256[version],
+            "LICENSE": "6c29f22a4a7385285c6f579ec9f33c5e989f00739d6b257243a0b082ec9447ae",
+        }
+        if (provenance.get("upstreamProject") != "CycloneDX/specification"
+                or provenance.get("upstreamReleaseTag") != "1.7.2"
+                or provenance.get("upstreamCommit") != "349314a9d7671d7d2ca5b711a725f49a73979da6"
+                or provenance.get("license") != "Apache-2.0"
+                or provenance.get("files") != expected_files):
+            raise SBOMError("pinned CycloneDX 1.7 schema provenance does not match the vendored files")
+        license_path = directory / "LICENSE"
+        try:
+            license_bytes = license_path.read_bytes()
+        except OSError as exc:
+            raise SBOMError("CycloneDX 1.7 schema license notice is unavailable") from exc
+        if hashlib.sha256(license_bytes).hexdigest() != expected_files["LICENSE"]:
+            raise SBOMError("CycloneDX 1.7 schema license notice digest mismatch")
     registry = Registry().with_resources(
         (schema["$id"], Resource.from_contents(schema)) for schema in schemas.values())
+    bom_schema_name = next((name for name in schemas if name.startswith("bom")), None)
+    if bom_schema_name is None:
+        raise SBOMError("pinned CycloneDX BOM schema is unavailable")
     try:
-        errors = list(Draft7Validator(schemas["bom.schema.json"], registry=registry,
+        errors = list(Draft7Validator(schemas[bom_schema_name], registry=registry,
                                       format_checker=FormatChecker()).iter_errors(document))
     except Exception as exc:
         raise SBOMError("CycloneDX JSON Schema evaluation failed") from exc
@@ -113,7 +149,7 @@ def validate_sbom_document(document: Any) -> int:
     if document.get("bomFormat") != "CycloneDX":
         raise SBOMError("SBOM bomFormat must be CycloneDX")
     if document.get("specVersion") not in CYCLONEDX_SPEC_VERSIONS:
-        raise SBOMError("SBOM specVersion must be a supported CycloneDX 1.4, 1.5, or 1.6 version")
+        raise SBOMError("SBOM specVersion must be a supported CycloneDX 1.4, 1.5, 1.6, or 1.7 version")
     _validate_official_schema(document, document["specVersion"])
     version = document.get("version")
     if isinstance(version, bool) or not isinstance(version, int) or version < 1:

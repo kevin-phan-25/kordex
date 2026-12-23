@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from scripts.validate_image_sbom import SBOMError, validate_sbom
 
@@ -31,6 +32,13 @@ class ImageSBOMValidationTests(unittest.TestCase):
     def test_accepts_nonempty_cyclonedx_inventory(self) -> None:
         self.write_document(valid_sbom())
         self.assertEqual(validate_sbom(self.path), 1)
+
+    def test_accepts_offline_pinned_official_cyclonedx_17_schema(self) -> None:
+        document = valid_sbom()
+        document["specVersion"] = "1.7"
+        self.write_document(document)
+        with mock.patch("socket.create_connection", side_effect=AssertionError("network access is forbidden")):
+            self.assertEqual(validate_sbom(self.path), 1)
 
     def test_rejects_non_cyclonedx_or_empty_inventory(self) -> None:
         document = valid_sbom()
@@ -63,6 +71,23 @@ class ImageSBOMValidationTests(unittest.TestCase):
         document["unexpectedRootField"] = "not permitted by the CycloneDX schema"
         self.write_document(document)
         with self.assertRaisesRegex(SBOMError, "official CycloneDX JSON Schema"):
+            validate_sbom(self.path)
+
+    def test_cyclonedx_17_rejects_invalid_documents_unsupported_versions_and_missing_fields(self) -> None:
+        invalid_cases = (
+            {"bomFormat": "CycloneDX", "specVersion": "1.7", "version": 1,
+             "components": [{"name": "missing-type"}]},
+            {"bomFormat": "CycloneDX", "specVersion": "1.7", "components": []},
+        )
+        for document in invalid_cases:
+            with self.subTest(document=document):
+                self.write_document(document)
+                with self.assertRaises(SBOMError):
+                    validate_sbom(self.path)
+        document = valid_sbom()
+        document["specVersion"] = "1.8"
+        self.write_document(document)
+        with self.assertRaisesRegex(SBOMError, "supported CycloneDX"):
             validate_sbom(self.path)
 
         document = valid_sbom()

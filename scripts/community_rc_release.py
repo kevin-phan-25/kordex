@@ -16,6 +16,11 @@ import subprocess
 import sys
 import tarfile
 
+try:
+    from validate_image_sbom import SBOMError, validate_sbom
+except ImportError:
+    from scripts.validate_image_sbom import SBOMError, validate_sbom
+
 RELEASE_SOURCE_CONTRACT = Path(__file__).with_name("community-release-sources.json")
 COMPONENTS = ("control-plane", "dashboard", "agent", "agent-relay", "operator")
 SUPPORT_COMPONENTS = ("postgres", "keycloak", "edge")
@@ -294,6 +299,12 @@ def collect_support_image_evidence(evidence_dir: Path, image_lock_path: Path,
             if (sbom_path.is_symlink() or not sbom_path.is_file()
                     or _hash(sbom_path) != row.get("sbomSha256")):
                 raise ReleaseError(f"supporting-image SBOM checksum is invalid: {component}/{arch}")
+            try:
+                validate_sbom(sbom_path)
+            except SBOMError as exc:
+                raise ReleaseError(
+                    f"supporting-image SBOM schema validation failed: {component}/{arch}"
+                ) from exc
             sbom = _read_json(sbom_path)
             if sbom.get("bomFormat") != "CycloneDX":
                 raise ReleaseError(f"supporting-image SBOM is not CycloneDX: {component}/{arch}")
@@ -2171,7 +2182,7 @@ def main(argv: list[str] | None = None) -> int:
     package.add_argument("--docs-root", type=Path, required=True)
     package.add_argument("--evidence-dir", type=Path, required=True)
     package.add_argument("--output-dir", type=Path, required=True)
-    package.add_argument("--support-image-evidence-dir", type=Path)
+    package.add_argument("--support-image-evidence-dir", type=Path, required=True)
     candidate_package = sub.add_parser("package-candidate", help="assemble a nonpublic installer from verified private candidates")
     candidate_package.add_argument("--release-tag", required=True)
     candidate_package.add_argument("--source-commit", required=True)
