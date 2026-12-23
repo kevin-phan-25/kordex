@@ -1259,6 +1259,20 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("--support-image-evidence-dir \"$RUNNER_TEMP/support-image-evidence\"", package_step["run"])
         self.assertEqual(assembler["permissions"].get("actions"), "read")
 
+    def test_ci_helm_gate_installs_pinned_offline_sbom_validator_dependencies(self) -> None:
+        ci_workflow = yaml.load(
+            (ROOT / ".github/workflows/ci.yaml").read_text(), Loader=yaml.BaseLoader
+        )
+        helm_steps = ci_workflow["jobs"]["helm"]["steps"]
+        install_step = next(
+            step for step in helm_steps
+            if step.get("name") == "Install pinned YAML and SBOM validation dependencies"
+        )
+        command = install_step["run"]
+        self.assertIn("PyYAML==6.0.2", command)
+        self.assertIn("jsonschema==4.23.0", command)
+        self.assertIn("referencing==0.35.1", command)
+
     def test_public_package_command_requires_support_image_evidence_input(self) -> None:
         import contextlib
         import io
