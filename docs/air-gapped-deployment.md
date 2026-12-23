@@ -1,5 +1,11 @@
 # Air-gapped and private-network deployment
 
+This is Profile B. For the connected evaluation path and the customer-managed
+production path, see [KORDEX deployment profiles](deployment-profiles.md).
+The offline artifacts described here do not imply that every optional support
+image or identity provider is included; use the exact bundle manifest and
+dependency inventory.
+
 The repository's optional disposable Ubuntu/K3s qualification lab uses public
 internet for first-boot downloads. It is not part of the customer bundle and
 does not represent an air-gapped installation.

@@ -32,18 +32,18 @@
     "arm64": [
       {
         "name": "busybox",
-        "version": "1.38.0-r9",
-        "sha256": "9ec4c152b81251fa39f8897a0c58843e5ba822447ace4413c23222be92e50c0b"
+        "version": "1.38.0-r13",
+        "sha256": "ddae26ba793cbfcea0a9617e116537aa0d79c297b87cf3a9bdf4c56a89e2ff8e"
       },
       {
         "name": "busybox-binsh",
-        "version": "1.38.0-r9",
-        "sha256": "6bd0c2c1416bde9743e767ee9c453ca68aa3ecbb501931f95ff4eff73e05620d"
+        "version": "1.38.0-r13",
+        "sha256": "834184c1dce3e3d47b2b3e3ef7fd81159be0da50f5c97ce4e0991bfe000d4e3a"
       },
       {
         "name": "ssl_client",
-        "version": "1.38.0-r9",
-        "sha256": "ee6b193efe41d79828f122f7b38f76743ddce378d726296bb01b413c3933662d"
+        "version": "1.38.0-r13",
+        "sha256": "aa4b0ca60a286aec057f73f7a3d3078bb352ef3892d64c9e7f7236fccd6e7de7"
       },
       {
         "name": "libcrypto3",

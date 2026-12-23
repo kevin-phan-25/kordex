@@ -16,13 +16,23 @@ scope.
   context.
 - Helm for chart installation; Kustomize is included in `kubectl` for the
   manifest path.
-- A trusted HTTPS endpoint, TLS certificate, and an OIDC provider for a
-  self-hosted hub. PostgreSQL, identity, ingress, DNS, and secret storage are
-  customer-managed prerequisites.
+- A verified Quickstart bundle and outbound access to the digest-pinned
+  Community and upstream supporting images named by its release manifest.
+- A trusted browser path to the installer-provided HTTPS endpoint. Quickstart
+  provisions its evaluation TLS, PostgreSQL, and Keycloak OIDC dependencies;
+  it does not require customers to create database grants, signing keys, or
+  bearer tokens manually.
 - Permission to install the selected Kordex resources. Read-only enrollment
   does not grant node maintenance mutation permissions. Maintenance execution
   requires a separate explicit configuration and the operator/admission
   components.
+
+This is **Profile A: Connected Quickstart**. For production deployments that
+reuse customer-managed PostgreSQL, OIDC, ingress, certificates, and secret
+storage, use the existing Helm or Kustomize production path instead; see
+[KORDEX deployment profiles](deployment-profiles.md). Quickstart's bundled
+services are for evaluation and do not provide the customer's HA, backup,
+retention, or identity-provider operations.
 
 ## Verify the candidate
 
@@ -42,12 +52,14 @@ image and its signed mirror record cannot be verified.
 
 ## Install and connect
 
-Follow the candidate's `INSTALLATION.md` for the supported hub and managed
-cluster path. It provisions no customer secrets: prepare PostgreSQL, OIDC,
-TLS, and secret references through your existing services. Helm values must
-contain secret references, not secret contents. The Kustomize guided enrollment
-uses a short-lived token and a packaged helper to initialize the agent's public
-empty-state marker.
+Follow the candidate's `INSTALLATION.md` for the selected profile. Profile A
+uses the bundled evaluation PostgreSQL and Keycloak path described above.
+Profile C provisions no customer secrets: prepare PostgreSQL, OIDC, TLS, and
+secret references through your existing services. Helm values must contain
+secret references, not secret contents. The Kustomize guided enrollment uses a
+short-lived token and a packaged helper to initialize the agent's public
+empty-state marker. See [deployment profiles](deployment-profiles.md) for the
+dependency owner and limitations of each path.
 
 For Kustomize, keep the `observe` component set for inventory-only operation.
 To enable supported maintenance in a private copy of the self-managed overlay,

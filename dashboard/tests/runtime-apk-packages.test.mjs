@@ -16,7 +16,7 @@ test("runtime APK lock pins the fixed package set for both release architectures
     assert.deepEqual(lock.architectures[architecture].map((pkg) => pkg.name), packageNames);
     assert.deepEqual(lock.architectures[architecture].map((pkg) => pkg.version), architecture === "x64"
       ? ["1.38.0-r13", "1.38.0-r13", "1.38.0-r13", "3.5.10-r0", "3.5.10-r0"]
-      : ["1.38.0-r9", "1.38.0-r9", "1.38.0-r9", "3.5.10-r0", "3.5.10-r0"]);
+      : ["1.38.0-r13", "1.38.0-r13", "1.38.0-r13", "3.5.10-r0", "3.5.10-r0"]);
     for (const pkg of lock.architectures[architecture]) assert.match(pkg.sha256, /^[a-f0-9]{64}$/);
   }
 });
@@ -50,13 +50,13 @@ test("rejects package content that does not match the lock hash", async () => {
     const testLock = {
       schemaVersion: 1,
       repository: lock.repository,
-      architectures: { arm64: [{ name: "busybox", version: "1.38.0-r9", sha256: "0".repeat(64) }] },
+      architectures: { arm64: [{ name: "busybox", version: "1.38.0-r13", sha256: "0".repeat(64) }] },
     };
     await assert.rejects(
       fetchRuntimeApks(testLock, "arm64", directory, async () => new Response("tampered")),
       /SHA-256 mismatch/,
     );
-    await assert.rejects(readFile(path.join(directory, "busybox-1.38.0-r9.apk")), { code: "ENOENT" });
+    await assert.rejects(readFile(path.join(directory, "busybox-1.38.0-r13.apk")), { code: "ENOENT" });
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

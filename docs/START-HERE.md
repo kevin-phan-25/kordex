@@ -105,6 +105,7 @@ Safe uninstall removes the Hub Helm release while preserving CRDs and safety sta
 ---
 
 ## Next Guides (When You Need Them)
+- **Choose deployment dependencies:** [KORDEX deployment profiles](deployment-profiles.md)
 - **Troubleshooting:** [Community troubleshooting](community-troubleshooting.md) · [KORDEX Doctor](kordex-doctor.md)
 - **Upgrade boundary:** [Community upgrade status](community-upgrades.md)
 - **Backup and restore:** [Community backup/restore](community-backup-restore.md)
