@@ -1995,6 +1995,7 @@ def _get_admin_id_token_via_pkce(oidc_issuer: str, ca_crt: Path, redirect_uri: s
     verifier = secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
     state = secrets.token_urlsafe(24)
+    nonce = secrets.token_urlsafe(24)
     callback: Dict[str, str] = {}
 
     class Handler(BaseHTTPRequestHandler):
@@ -2026,6 +2027,7 @@ def _get_admin_id_token_via_pkce(oidc_issuer: str, ca_crt: Path, redirect_uri: s
         "scope": "openid profile email",
         "redirect_uri": redirect_uri,
         "state": state,
+        "nonce": nonce,
         "code_challenge": challenge,
         "code_challenge_method": "S256",
     })
@@ -2079,6 +2081,8 @@ def _get_admin_id_token_via_pkce(oidc_issuer: str, ca_crt: Path, redirect_uri: s
         audience = [audience]
     if claims.get("iss", "").rstrip("/") != oidc_issuer.rstrip("/") or "kordex-dashboard" not in audience:
         raise RuntimeError("OIDC ID token issuer or audience did not match the configured Quickstart client")
+    if not isinstance(claims.get("nonce"), str) or not secrets.compare_digest(claims["nonce"], nonce):
+        raise RuntimeError("OIDC ID token nonce did not match the Quickstart authorization request")
     if int(claims.get("exp", 0)) <= int(_time.time()) or not claims.get("sub"):
         raise RuntimeError("OIDC ID token expiry or subject validation failed")
     access_token = tok.get("access_token", "")

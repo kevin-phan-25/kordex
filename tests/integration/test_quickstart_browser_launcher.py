@@ -100,6 +100,10 @@ class BrowserDiagnosticTests(unittest.TestCase):
         self.assertIsNone(oidc_authorization_request_observation(
             url.replace("keycloak.localhost", "attacker.invalid"), issuer,
         ))
+        no_nonce = url.replace("&nonce=private-nonce", "")
+        no_nonce_observation = oidc_authorization_request_observation(no_nonce, issuer)
+        self.assertIsNotNone(no_nonce_observation)
+        self.assertFalse(no_nonce_observation["noncePresent"])
 
     def test_oidc_error_response_classification_is_allowlisted(self) -> None:
         body = "<html>We are sorry. Invalid parameter: redirect_uri. token=private-value</html>"

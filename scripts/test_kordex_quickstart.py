@@ -626,7 +626,8 @@ class TestKordexQuickstart(unittest.TestCase):
                 self.assertEqual(form["code"], "synthetic-code")
                 self.assertTrue(form["code_verifier"])
                 self.assertNotIn("password", form)
-                payload = {"iss": issuer, "aud": "kordex-dashboard", "exp": int(time.time()) + 60, "sub": "synthetic-subject"}
+                payload = {"iss": issuer, "aud": "kordex-dashboard", "exp": int(time.time()) + 60,
+                           "sub": "synthetic-subject", "nonce": captured["nonce"][0]}
                 encoded = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
                 return 200, {"id_token": f"e30.{encoded}.synthetic", "access_token": "synthetic-access"}
             self.assertTrue(url.endswith("/protocol/openid-connect/userinfo"))
@@ -642,7 +643,32 @@ class TestKordexQuickstart(unittest.TestCase):
         self.assertEqual(subject, "synthetic-subject")
         self.assertEqual(captured["response_type"], ["code"])
         self.assertEqual(captured["code_challenge_method"], ["S256"])
+        self.assertEqual(len(captured["nonce"][0]), 32)
         self.assertNotIn("password", captured)
+
+    def test_pkce_browser_flow_rejects_id_token_with_wrong_nonce(self) -> None:
+        issuer = "https://id.example.test/realms/kordex"
+        ca = Path("/dev/null")
+        captured: dict[str, str] = {}
+
+        def browser_open(url: str, **_kwargs: object) -> bool:
+            captured.update(urllib.parse.parse_qs(urllib.parse.urlsplit(url).query))
+            query = urllib.parse.urlencode({"code": "synthetic-code", "state": captured["state"][0]})
+            urllib.request.urlopen(f"http://127.0.0.1:8765/callback?{query}", timeout=5).read()
+            return True
+
+        def http_json(method: str, url: str, _ca: Path, **_kwargs: object):
+            if url.endswith("/protocol/openid-connect/token"):
+                payload = {"iss": issuer, "aud": "kordex-dashboard", "exp": int(time.time()) + 60,
+                           "sub": "synthetic-subject", "nonce": "wrong-nonce"}
+                encoded = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+                return 200, {"id_token": f"e30.{encoded}.synthetic", "access_token": "synthetic-access"}
+            return 200, {"sub": "synthetic-subject"}
+
+        with mock.patch.object(qs.webbrowser, "open", side_effect=browser_open), \
+                mock.patch.object(qs, "_http_json", side_effect=http_json), \
+                self.assertRaisesRegex(RuntimeError, "nonce did not match"):
+            qs._get_admin_id_token_via_pkce(issuer, ca)
 
     def test_bootstrap_job_and_pvc_use_supported_contract(self) -> None:
         src = Path(qs.__file__).read_text(encoding="utf-8")

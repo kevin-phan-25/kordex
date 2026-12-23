@@ -58,11 +58,16 @@ from tests.integration.quickstart_relay_fixture import (  # noqa: E402
     find_helm_owned_relay_deployment,
     is_transient_relay_transport_failure,
     ready_relay_endpoint_observations,
+    relay_restart_recovery_state,
     relay_release_selector,
     validate_relay_nodeport_service,
 )
 from tests.integration.quickstart_journey_evidence import (  # noqa: E402
+    classify_keycloak_auth_log,
+    run_browser_aware_status_command,
     sanitize_connectivity_evidence,
+    sanitize_status_evidence,
+    status_retryable_freshness,
     write_partial_journey_evidence,
 )
 from scripts.kordex_relay_profile import render_relay_manifests  # noqa: E402
@@ -332,6 +337,7 @@ def relay_runtime_snapshot(
         ]
         pods.append({
             "name": metadata.get("name"), "uid": metadata.get("uid"),
+            "podIP": status.get("podIP"),
             "createdAt": metadata.get("creationTimestamp"),
             "deletionTimestamp": metadata.get("deletionTimestamp"),
             "phase": status.get("phase"),
@@ -358,6 +364,8 @@ def relay_runtime_snapshot(
             "replicas": deployment.get("spec", {}).get("replicas"),
             "readyReplicas": deployment_status.get("readyReplicas", 0),
             "updatedReplicas": deployment_status.get("updatedReplicas", 0),
+            "terminationGracePeriodSeconds": deployment.get("spec", {}).get(
+                "template", {}).get("spec", {}).get("terminationGracePeriodSeconds", 30),
         },
         "pods": pods,
         "service": service,
@@ -993,6 +1001,29 @@ class OIDCBrowser:
             except Exception:
                 page_closed = True
             browser_closed = not browser.is_connected()
+            keycloak_log_observation: dict[str, Any]
+            try:
+                keycloak_logs = subprocess.run(
+                    ["kubectl", "--context", f"kind-{HUB}", "-n", NAMESPACE, "logs",
+                     "deployment/kordex-keycloak", "--since=5m", "--tail=300"],
+                    text=True, capture_output=True, timeout=10, check=False,
+                )
+                keycloak_log_observation = classify_keycloak_auth_log(
+                    keycloak_logs.stdout, query_succeeded=keycloak_logs.returncode == 0,
+                )
+                if keycloak_logs.returncode != 0:
+                    keycloak_log_observation["queryFailureClass"] = "kubectl_error"
+            except subprocess.TimeoutExpired:
+                keycloak_log_observation = {
+                    "querySucceeded": False, "relevantLineCount": 0,
+                    "errorCategories": [], "queryFailureClass": "timeout",
+                }
+            except OSError as exc:
+                keycloak_log_observation = {
+                    "querySucceeded": False, "relevantLineCount": 0,
+                    "errorCategories": [],
+                    "queryFailureClass": "FileNotFoundError" if isinstance(exc, FileNotFoundError) else "Other",
+                }
             document_state: dict[str, Any] = {"capture": "unavailable"}
             if page is not None and not page_closed:
                 try:
@@ -1038,6 +1069,7 @@ class OIDCBrowser:
                 "authorizationResponses": authorization_responses,
                 "documentState": document_state,
                 "oidcEndpointProbe": endpoint_probe(),
+                "keycloakAuthLogObservation": keycloak_log_observation,
             }
             (OUT / "cli-oidc-failure.json").write_text(
                 json.dumps(diagnostic, indent=2, sort_keys=True) + "\n", encoding="utf-8",
@@ -1079,6 +1111,8 @@ class OIDCBrowser:
         authorization_request = oidc_authorization_request_observation(authorization_url, issuer_url)
         if authorization_request is None:
             raise RuntimeError("CLI OIDC navigation could not be safely summarized")
+        if authorization_request.get("noncePresent") is not True:
+            raise RuntimeError("CLI OIDC authorization request did not include a fresh nonce")
 
         page = context.new_page()
         attach_page(page)
@@ -1173,6 +1207,18 @@ class OIDCBrowser:
         except json.JSONDecodeError as exc:
             raise RuntimeError(f"Quickstart command returned no machine-readable result: {output[-1000:]}") from exc
         return payload, round(time.monotonic() - started, 2)
+
+    def run_status_snapshot(self, command: list[str], *, timeout: int = 180) -> tuple[
+        dict[str, Any], float, int | None, bool, dict[str, Any]
+    ]:
+        """Run status through the same browser-aware OIDC path as other CLI calls."""
+        return run_browser_aware_status_command(
+            command,
+            cwd=PACKAGE,
+            env=self.env,
+            on_browser_signin=lambda remaining: self.complete_pkce(timeout=remaining),
+            timeout=float(timeout),
+        )
 
     def dashboard_login(self, dashboard_url: str, oidc_issuer: str, ca_cert: Path) -> dict[str, Any]:
         started = time.monotonic()
@@ -2077,32 +2123,46 @@ def main() -> int:
              f"deployment/{relay_deployment_name}"])
         run(["kubectl", "--context", f"kind-{HUB}", "-n", RELAY_NAMESPACE, "rollout", "status",
              f"deployment/{relay_deployment_name}", "--timeout=180s"], timeout=220)
-        relay_after_restart = discover_relay_deployment(f"kind-{HUB}")
-        relay_after_snapshot = relay_runtime_snapshot(f"kind-{HUB}", relay_after_restart)
-        new_ready_pods = [pod for pod in relay_after_snapshot["pods"] if pod.get("ready") is True]
-        new_ready_uids = {pod.get("uid") for pod in new_ready_pods if pod.get("uid")}
-        endpoint_pod_names = {item.get("targetName") for item in relay_after_snapshot["service"]["endpoints"]}
-        deployment_state = relay_after_snapshot["deployment"]
-        deployment_reconciled = (
-            deployment_state.get("observedGeneration") == deployment_state.get("generation")
-            and deployment_state.get("replicas") == 1
-            and deployment_state.get("readyReplicas") == 1
-            and deployment_state.get("updatedReplicas") == 1
-        )
-        old_pod_uids_active = active_old_relay_pod_uids(old_pod_uids, relay_after_snapshot["pods"])
-        relay_after_snapshot["restart"] = {
-            "requestedAt": relay_restart_requested_at.isoformat(),
-            "oldPodTerminated": not old_pod_uids_active,
-            "oldPodUIDsStillActive": old_pod_uids_active,
-            "replacementPodReady": len(new_ready_pods) == 1 and len(new_ready_uids) == 1,
-            "deploymentReconciled": deployment_reconciled,
-            "endpointTargetsReplacement": len(new_ready_pods) == 1
-            and new_ready_pods[0].get("name") in endpoint_pod_names,
-        }
+        # rollout status confirms the new ReplicaSet is ready, but Kubernetes
+        # can still be terminating the previous Pod. Bound the follow-up by
+        # that Pod's configured grace period plus a small EndpointSlice/API
+        # propagation allowance; do not treat deletionTimestamp as termination.
+        configured_grace = relay_before_restart["deployment"].get("terminationGracePeriodSeconds")
+        if type(configured_grace) is not int or configured_grace < 0:
+            raise RuntimeError("Relay Deployment has no valid termination grace period")
+        relay_convergence_deadline = time.monotonic() + configured_grace + 5
+        relay_after_restart: dict[str, Any] | None = None
+        relay_after_snapshot: dict[str, Any] | None = None
+        relay_restart_state: dict[str, Any] = {"accepted": False}
+        relay_convergence_attempt = 0
+        while True:
+            relay_convergence_attempt += 1
+            relay_after_restart = discover_relay_deployment(f"kind-{HUB}")
+            relay_after_snapshot = relay_runtime_snapshot(
+                f"kind-{HUB}", relay_after_restart, require_ready_service=False,
+            )
+            relay_restart_state = relay_restart_recovery_state(relay_after_snapshot, old_pod_uids)
+            old_pod_uids_active = active_old_relay_pod_uids(old_pod_uids, relay_after_snapshot["pods"])
+            relay_after_snapshot["restart"] = {
+                "requestedAt": relay_restart_requested_at.isoformat(),
+                "attempt": relay_convergence_attempt,
+                "oldPodTerminated": not old_pod_uids_active,
+                "oldPodUIDsStillActive": old_pod_uids_active,
+                **relay_restart_state,
+            }
+            checkpoint_journey("relay_restart", "replacement_endpoint_convergence_attempt", relay_after_snapshot)
+            if relay_restart_state["accepted"]:
+                break
+            remaining = relay_convergence_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(1.0, remaining))
+        assert relay_after_restart is not None and relay_after_snapshot is not None
         checkpoint_journey("relay_restart", "replacement_ready_and_routed", relay_after_snapshot)
-        if (not deployment_reconciled or len(new_ready_pods) != 1 or old_pod_uids_active
-                or new_ready_pods[0].get("name") not in endpoint_pod_names):
-            raise RuntimeError("Relay restart did not replace the serving Pod with one Ready Service endpoint")
+        if not relay_restart_state["accepted"]:
+            raise RuntimeError(
+                "Relay restart did not terminate the prior process and route the Ready endpoint to the replacement Pod"
+            )
         spoke_c_deployment = get_spoke_agent_deployment(contexts[SPOKES[2]])
         post_relay_restart, reconnect_summary = run_bounded_relay_connectivity_check(
             context=contexts[SPOKES[2]], agent_deployment=spoke_c_deployment,
@@ -2239,6 +2299,11 @@ def main() -> int:
             "kubectl", "--context", contexts[HUB], "-n", NAMESPACE,
             "get", "pvc", "kordex-postgres-data", "-o", "json",
         ]).stdout)["metadata"]["uid"]
+        hub_agent_restart_started = datetime.now(timezone.utc)
+        checkpoint_journey("hub_agent_restart", "restart_sequence_started", {
+            "expectedClusterCount": len(status_ids),
+            "postgresPersistentVolumePresent": True,
+        })
         run(["kubectl", "--context", contexts[HUB], "-n", NAMESPACE,
              "rollout", "restart", "deployment/kordex-postgres"])
         run(["kubectl", "--context", contexts[HUB], "-n", NAMESPACE, "rollout", "status",
@@ -2249,16 +2314,66 @@ def main() -> int:
         ]).stdout)["metadata"]["uid"]
         if postgres_pvc_after != postgres_pvc_before:
             raise RuntimeError("Hub database restart did not preserve the PostgreSQL persistent volume")
+        checkpoint_journey("hub_agent_restart", "database_restart_ready", {
+            "persistentVolumePreserved": postgres_pvc_after == postgres_pvc_before,
+        })
         run(["kubectl", "--context", contexts[HUB], "-n", NAMESPACE, "rollout", "restart", "deployment/kordex-api"])
         run(["kubectl", "--context", contexts[HUB], "-n", NAMESPACE, "rollout", "status", "deployment/kordex-api", "--timeout=180s"], timeout=240)
+        checkpoint_journey("hub_agent_restart", "api_restart_ready", {"rolloutReady": True})
         first_agent_name = spokes[0]["agentDeploymentName"]
         run(["kubectl", "--context", contexts[SPOKES[0]], "-n", "kordex-system", "rollout", "restart", f"deployment/{first_agent_name}"])
         run(["kubectl", "--context", contexts[SPOKES[0]], "-n", "kordex-system", "rollout", "status", f"deployment/{first_agent_name}", "--timeout=180s"], timeout=240)
-        reconnected, reconnect_elapsed = browser.run_cli([str(tools), "status", "--state-dir", str(STATE)])
-        if (len(reconnected.get("clusters", [])) != len(SPOKES)
-                or not all(row.get("connected") for row in reconnected["clusters"])
-                or {row.get("id") for row in reconnected["clusters"]} != status_ids):
-            raise RuntimeError("Agent did not reconnect with fresh inventory after Hub and Agent restarts")
+        checkpoint_journey("hub_agent_restart", "agent_restart_ready", {"rolloutReady": True})
+        agent_restart_ready_at = datetime.now(timezone.utc)
+        # Agent sync runs immediately and then every 30s; an individual cycle is
+        # bounded at 60s. Allow a valid, identity-authenticated disconnect or
+        # stale report to recover within this fixed deadline. Authentication,
+        # process, identity, and malformed-payload failures remain terminal.
+        agent_sync_deadline = time.monotonic() + 90
+        reconnect_diagnostic = None
+        status_exit_code = None
+        status_timed_out = False
+        reconnect_attempt = 0
+        while True:
+            reconnect_attempt += 1
+            (reconnected, reconnect_elapsed, status_exit_code, status_timed_out,
+             status_command_lifecycle) = browser.run_status_snapshot(
+                [str(tools), "status", "--state-dir", str(STATE)],
+            )
+            reconnect_diagnostic = sanitize_status_evidence(
+                reconnected, expected_cluster_ids=status_ids, elapsed_seconds=reconnect_elapsed,
+                process_exit_code=status_exit_code, timed_out=status_timed_out,
+                command_lifecycle=status_command_lifecycle,
+                freshness_baseline=agent_restart_ready_at,
+                freshness_cluster_ids={spokes[0]["clusterId"]},
+                freshness_max_age_seconds=90,
+            )
+            reconnect_diagnostic["restartRequestedAt"] = hub_agent_restart_started.isoformat()
+            reconnect_diagnostic["agentRestartReadyAt"] = agent_restart_ready_at.isoformat()
+            reconnect_diagnostic["attempt"] = reconnect_attempt
+            checkpoint_journey("hub_agent_restart", "post_restart_status_attempt", reconnect_diagnostic)
+            if not status_retryable_freshness(reconnect_diagnostic):
+                break
+            remaining = agent_sync_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(5.0, remaining))
+        assert reconnect_diagnostic is not None
+        checkpoint_journey("hub_agent_restart", "post_restart_status", reconnect_diagnostic)
+        if (status_exit_code != 0 or status_timed_out
+                or reconnect_diagnostic["clusterCount"] != len(SPOKES)
+                or not reconnect_diagnostic["allConnected"]
+                or not reconnect_diagnostic["clusterIdsMatchExpected"]
+                or not reconnect_diagnostic["allIdentityValid"]
+                or not reconnect_diagnostic["inventoryAdvancedAfterBaseline"]
+                or not reconnect_diagnostic["heartbeatAdvancedAfterBaseline"]
+                or not reconnect_diagnostic["allInventoryCurrent"]
+                or not reconnect_diagnostic["allHeartbeatsCurrent"]):
+            failed_boundary = reconnect_diagnostic.get("failedBoundary") or "post_restart_health"
+            raise RuntimeError(
+                "Post-restart status did not prove authenticated fresh inventory "
+                f"(failedBoundary={failed_boundary})"
+            )
         for spoke in SPOKES:
             deployment = get_spoke_agent_deployment(contexts[spoke])
             if deployment.get("status", {}).get("readyReplicas") != 1:

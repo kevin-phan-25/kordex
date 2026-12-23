@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import io
 import json
@@ -15,8 +16,15 @@ import subprocess
 import sys
 import tarfile
 
+try:
+    from validate_image_sbom import SBOMError, validate_sbom
+except ImportError:
+    from scripts.validate_image_sbom import SBOMError, validate_sbom
+
 RELEASE_SOURCE_CONTRACT = Path(__file__).with_name("community-release-sources.json")
 COMPONENTS = ("control-plane", "dashboard", "agent", "agent-relay", "operator")
+SUPPORT_COMPONENTS = ("postgres", "keycloak", "edge")
+SUPPORT_PLATFORMS = ("linux/amd64", "linux/arm64")
 ARCHITECTURE = "linux/amd64"
 IMAGE_PREFIX = "ghcr.io/kevin-phan-25/kordex-"
 DIGEST_RE = re.compile(r"sha256:[a-f0-9]{64}\Z")
@@ -151,6 +159,202 @@ def collect_candidate_evidence(evidence_dir: Path, tag: str, source_commit: str)
     if set(result) != set(COMPONENTS):
         raise ReleaseError("private installer candidate set is incomplete")
     return result
+
+
+def _validate_support_scan_database_freshness(database: dict, *, database_name: str,
+                                               now: datetime | None = None) -> None:
+    """Require each Trivy vulnerability database to be downloaded and unexpired."""
+    metadata = database.get("metadata")
+    if not isinstance(metadata, dict):
+        raise ReleaseError(f"supporting-image {database_name} vulnerability database freshness metadata is missing")
+
+    parsed: dict[str, datetime] = {}
+    for field in ("UpdatedAt", "DownloadedAt", "NextUpdate"):
+        value = metadata.get(field)
+        if not isinstance(value, str) or not value:
+            raise ReleaseError(f"supporting-image {database_name} vulnerability database {field} timestamp is missing")
+        try:
+            timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ReleaseError(f"supporting-image {database_name} vulnerability database {field} timestamp is invalid") from exc
+        if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+            raise ReleaseError(f"supporting-image {database_name} vulnerability database {field} timestamp has no timezone")
+        parsed[field] = timestamp.astimezone(timezone.utc)
+
+    reference_time = now or datetime.now(timezone.utc)
+    if reference_time.tzinfo is None or reference_time.utcoffset() is None:
+        raise ValueError("support-image scan validation time must be timezone-aware")
+    reference_time = reference_time.astimezone(timezone.utc)
+    if parsed["UpdatedAt"] > reference_time or parsed["DownloadedAt"] > reference_time:
+        raise ReleaseError(f"supporting-image {database_name} vulnerability database timestamps are in the future")
+    if parsed["DownloadedAt"] < parsed["UpdatedAt"]:
+        raise ReleaseError(f"supporting-image {database_name} vulnerability database was downloaded before it was updated")
+    if parsed["NextUpdate"] <= parsed["UpdatedAt"]:
+        raise ReleaseError(f"supporting-image {database_name} vulnerability database update window is invalid")
+    if parsed["NextUpdate"] <= reference_time:
+        raise ReleaseError(f"supporting-image {database_name} vulnerability database is stale")
+
+
+def collect_support_image_evidence(evidence_dir: Path, image_lock_path: Path,
+                                   tag: str, source_commit: str,
+                                   *, now: datetime | None = None) -> dict:
+    """Validate and sanitize the SBOM/scan evidence for Quickstart's locked images."""
+    if evidence_dir.is_symlink() or not evidence_dir.is_dir():
+        raise ReleaseError("supporting-image evidence directory is missing or unsafe")
+    index_path = evidence_dir / "all-distributed-image-sbom-index.json"
+    scans_path = evidence_dir / "scan-evidence.json"
+    index = _read_json(index_path)
+    scans = _read_json(scans_path)
+    lock = _read_json(image_lock_path)
+    if (index.get("schemaVersion") != 1 or index.get("releaseIdentifier") != tag
+            or index.get("productSourceRevision") != source_commit
+            or lock.get("schemaVersion") != 1
+            or not isinstance(lock.get("images"), dict)
+            or set(lock["images"]) != set(SUPPORT_COMPONENTS)):
+        raise ReleaseError("supporting-image evidence does not bind the exact release source and image lock")
+    scanner = scans.get("scannerVersion")
+    scanner_digest = scans.get("scannerImageDigest")
+    vulnerability_db = scans.get("vulnerabilityDatabase")
+    java_db = scans.get("javaDatabase")
+    policy = scans.get("scanPolicy")
+    if (not isinstance(scanner, str) or not scanner
+            or not isinstance(scanner_digest, str) or not DIGEST_RE.fullmatch(scanner_digest)
+            or not isinstance(vulnerability_db, dict)
+            or not isinstance(policy, str) or not policy):
+        raise ReleaseError("supporting-image scan identity or policy is incomplete")
+    if not isinstance(java_db, dict):
+        raise ReleaseError("supporting-image Java vulnerability database identity is incomplete")
+    for database_name, database in (("OS", vulnerability_db), ("Java", java_db)):
+        if (not isinstance(database.get("registryManifestDigest"), str)
+                or not DIGEST_RE.fullmatch(database["registryManifestDigest"])
+                or not isinstance(database.get("fileSha256"), str)
+                or not re.fullmatch(r"[a-f0-9]{64}", database["fileSha256"])):
+            raise ReleaseError(f"supporting-image {database_name} vulnerability database identity is incomplete")
+        _validate_support_scan_database_freshness(database, database_name=database_name, now=now)
+
+    index_rows = [row for row in index.get("components", [])
+                  if isinstance(row, dict) and row.get("scope") == "quickstart-support-image"]
+    all_scan_rows = scans.get("scans")
+    scan_rows = ([row for row in all_scan_rows if isinstance(row, dict)
+                  and row.get("image") in SUPPORT_COMPONENTS
+                  and row.get("platform") in SUPPORT_PLATFORMS]
+                 if isinstance(all_scan_rows, list) else [])
+    if (len(index_rows) != len(SUPPORT_COMPONENTS) * len(SUPPORT_PLATFORMS)
+            or len(scan_rows) != len(SUPPORT_COMPONENTS) * len(SUPPORT_PLATFORMS)):
+        raise ReleaseError("supporting-image evidence must cover every locked image on both platforms")
+
+    indexed = {}
+    for row in index_rows:
+        key = (row.get("component"), row.get("platform"))
+        if key in indexed or key[0] not in SUPPORT_COMPONENTS or key[1] not in SUPPORT_PLATFORMS:
+            raise ReleaseError("supporting-image SBOM index has an unexpected or duplicate image platform")
+        indexed[key] = row
+    scanned = {}
+    for row in scan_rows:
+        if not isinstance(row, dict):
+            raise ReleaseError("supporting-image scan evidence contains a malformed row")
+        key = (row.get("image"), row.get("platform"))
+        if key in scanned or key not in indexed:
+            raise ReleaseError("supporting-image scan evidence has an unexpected or duplicate image platform")
+        scanned[key] = row
+
+    output = {
+        "schemaVersion": 1,
+        "releaseTag": tag,
+        "productSourceRevision": source_commit,
+        "scan": {
+            "scanner": scanner,
+            "scannerImageDigest": scanner_digest,
+            "vulnerabilityDatabase": vulnerability_db,
+            "javaDatabase": java_db,
+            "policy": policy,
+        },
+        "images": [],
+    }
+    for component in SUPPORT_COMPONENTS:
+        image = lock["images"][component]
+        reference = image.get("reference") if isinstance(image, dict) else None
+        match = re.fullmatch(r"([a-z0-9./:-]+)@(sha256:[a-f0-9]{64})", reference or "")
+        platforms = image.get("platforms") if isinstance(image, dict) else None
+        if not match or not isinstance(platforms, dict):
+            raise ReleaseError(f"Quickstart supporting image lock is invalid: {component}")
+        for platform_name in SUPPORT_PLATFORMS:
+            arch = platform_name.removeprefix("linux/")
+            key = (component, platform_name)
+            row = scanned[key]
+            indexed_row = indexed[key]
+            platform_lock = platforms.get(platform_name)
+            expected_sbom = f"{component}-{arch}.cdx.json"
+            if (not isinstance(platform_lock, dict)
+                    or platform_lock.get("manifestDigest") != row.get("platformManifestDigest")
+                    or row.get("indexDigest") != match.group(2)
+                    or indexed_row.get("indexDigest") != match.group(2)
+                    or indexed_row.get("platformManifestDigest") != platform_lock.get("manifestDigest")
+                    or indexed_row.get("sbomSha256") != row.get("sbomSha256")
+                    or Path(str(indexed_row.get("sbomPath", ""))).name != expected_sbom
+                    or row.get("sbomFile") != expected_sbom
+                    or row.get("scanExitCode") != 0):
+                raise ReleaseError(f"supporting-image SBOM/scan does not match the locked digest: {component}/{arch}")
+            sbom_path = evidence_dir / "locked-support-sboms" / expected_sbom
+            if (sbom_path.is_symlink() or not sbom_path.is_file()
+                    or _hash(sbom_path) != row.get("sbomSha256")):
+                raise ReleaseError(f"supporting-image SBOM checksum is invalid: {component}/{arch}")
+            try:
+                validate_sbom(sbom_path)
+            except SBOMError as exc:
+                raise ReleaseError(
+                    f"supporting-image SBOM schema validation failed: {component}/{arch}"
+                ) from exc
+            sbom = _read_json(sbom_path)
+            if sbom.get("bomFormat") != "CycloneDX":
+                raise ReleaseError(f"supporting-image SBOM is not CycloneDX: {component}/{arch}")
+            counts = row.get("severityCounts")
+            findings = row.get("findings")
+            secret_count = row.get("secretFindingCount")
+            unique_count = row.get("uniqueVulnerabilityCount")
+            severities = {"CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"}
+            if (not isinstance(counts, dict) or set(counts) != severities
+                    or any(type(value) is not int or value < 0 for value in counts.values())
+                    or not isinstance(findings, list)
+                    or type(secret_count) is not int or secret_count < 0
+                    or type(unique_count) is not int or unique_count != len(findings)):
+                raise ReleaseError(f"supporting-image scan result is incomplete: {component}/{arch}")
+            safe_findings = []
+            for finding in findings:
+                if (not isinstance(finding, dict)
+                        or not all(isinstance(finding.get(key), str) for key in
+                                   ("id", "package", "installedVersion", "severity"))
+                        or finding["severity"] not in severities):
+                    raise ReleaseError(f"supporting-image finding is malformed: {component}/{arch}")
+                safe_findings.append({key: finding.get(key) for key in
+                                      ("id", "package", "installedVersion", "fixedVersion", "severity")
+                                      if finding.get(key) is not None})
+            observed_counts = {severity: sum(1 for finding in safe_findings
+                                             if finding["severity"] == severity)
+                               for severity in severities}
+            if observed_counts != counts:
+                raise ReleaseError(f"supporting-image finding counts do not match the scan summary: {component}/{arch}")
+            output["images"].append({
+                "component": component,
+                "reference": reference,
+                "indexDigest": match.group(2),
+                "platform": platform_name,
+                "platformManifestDigest": platform_lock["manifestDigest"],
+                "sbomFile": f"sboms/supporting/{expected_sbom}",
+                "sbomSha256": _hash(sbom_path),
+                "scanExitCode": 0,
+                "severityCounts": counts,
+                "uniqueVulnerabilityCount": unique_count,
+                "secretFindingCount": secret_count,
+                "findings": safe_findings,
+            })
+    output["policyResult"] = (
+        "PASS" if all(row["severityCounts"].get("CRITICAL", 0) == 0
+                       and row["severityCounts"].get("HIGH", 0) == 0
+                       and row["secretFindingCount"] == 0 for row in output["images"])
+        else "FAIL_POLICY"
+    )
+    return output
 
 
 def verify_cosign_output(path: Path, image: str, digest: str, expected_identity: str) -> None:
@@ -576,6 +780,7 @@ _BUNDLE_ROOT_FILES = {
     "INSTALLATION.md", "RELEASE_NOTES.md", "SHA256SUMS", "SHA256SUMS.sigstore.json",
     "community-artifact-isolation.json",
     "START-HERE.md", "release-manifest.json", "release-manifest.sigstore.json",
+    "supporting-image-evidence.json",
 }
 _BUNDLE_ROOT_DIRS = {"charts", "control-plane", "docs", "hub", "installers", "kustomize", "sboms", "tools"}
 _CANDIDATE_ROOT_FILES = {"builder-environment.json"}
@@ -647,7 +852,10 @@ def _allowed_bundle_file(parts: tuple[str, ...], release_tag: str, *, candidate:
             f"kordex-{component}-{release_tag.removeprefix('v')}.tgz" for component in COMPONENTS
         }
     if root == "sboms":
-        return len(parts) == 2 and parts[1] in {f"{component}.cdx.json" for component in COMPONENTS}
+        return ((len(parts) == 2 and parts[1] in {f"{component}.cdx.json" for component in COMPONENTS})
+                or (len(parts) == 3 and parts[1] == "supporting"
+                    and parts[2] in {f"{component}-{arch}.cdx.json"
+                                     for component in SUPPORT_COMPONENTS for arch in ("amd64", "arm64")}))
     if root == "docs":
         return len(parts) == 2 and parts[1] in _BUNDLE_DOCUMENTS
     if root == "control-plane":
@@ -713,6 +921,8 @@ def _allowed_bundle_directory(parts: tuple[str, ...], *, candidate: bool) -> boo
         return parts[0] in root_dirs
     if parts[0] == "control-plane":
         return parts == ("control-plane", "migrations")
+    if parts[0] == "sboms":
+        return parts == ("sboms", "supporting")
     if parts[0] == "hub":
         return (parts in {("hub", "base"), ("hub", "base", "crds"),
                         ("hub", "components"), ("hub", "components", "private-ca"),
@@ -1065,6 +1275,58 @@ def validate_community_package(output_dir: Path, *, candidate: bool = False,
                 or _hash(output_dir / relative) != digest):
             raise ReleaseError("release manifest file digest does not match packaged content")
 
+    supporting_evidence = manifest.get("supportingImageEvidence")
+    support_sboms = sorted(path for path in actual if path.startswith("sboms/supporting/"))
+    if supporting_evidence is None:
+        if not candidate:
+            raise ReleaseError("Community release is missing supporting-image SBOM and scan evidence")
+        if support_sboms or "supporting-image-evidence.json" in actual:
+            raise ReleaseError("supporting-image SBOMs are not bound by the release manifest")
+    else:
+        evidence_path = supporting_evidence.get("path") if isinstance(supporting_evidence, dict) else None
+        evidence_rows = supporting_evidence.get("images") if isinstance(supporting_evidence, dict) else None
+        if (evidence_path != "supporting-image-evidence.json"
+                or evidence_path not in actual
+                or not isinstance(evidence_rows, list)
+                or len(evidence_rows) != len(SUPPORT_COMPONENTS) * len(SUPPORT_PLATFORMS)
+                or supporting_evidence.get("sha256") != declared.get(evidence_path)):
+            raise ReleaseError("supporting-image evidence manifest is incomplete or unbound")
+        expected_support_paths = {
+            f"sboms/supporting/{component}-{platform.removeprefix('linux/')}.cdx.json"
+            for component in SUPPORT_COMPONENTS for platform in SUPPORT_PLATFORMS
+        }
+        if set(support_sboms) != expected_support_paths:
+            raise ReleaseError("Community bundle does not contain the complete supporting-image SBOM set")
+        evidence_doc = _read_json(output_dir / evidence_path)
+        if evidence_doc.get("schemaVersion") != 1 or evidence_doc.get("releaseTag") != release_tag:
+            raise ReleaseError("supporting-image evidence document has the wrong schema or release tag")
+        if evidence_doc.get("productSourceRevision") != manifest.get("sourceRevision"):
+            raise ReleaseError(
+                "supporting-image evidence source revision differs from the release manifest "
+                f"(evidence={evidence_doc.get('productSourceRevision')!r}, "
+                f"manifest={manifest.get('sourceRevision')!r})"
+            )
+        if evidence_doc.get("images") != evidence_rows:
+            raise ReleaseError("supporting-image evidence rows do not match the signed release manifest")
+        if evidence_doc.get("policyResult") != supporting_evidence.get("policyResult"):
+            raise ReleaseError("supporting-image policy result differs from the signed release manifest")
+        if not candidate and supporting_evidence.get("policyResult") != "PASS":
+            raise ReleaseError("Community release contains supporting-image scan findings above policy")
+        for row in evidence_rows:
+            if not isinstance(row, dict):
+                raise ReleaseError("supporting-image evidence row is malformed")
+            component, platform_name = row.get("component"), row.get("platform")
+            expected_path = (f"sboms/supporting/{component}-{platform_name.removeprefix('linux/')}.cdx.json"
+                             if component in SUPPORT_COMPONENTS and platform_name in SUPPORT_PLATFORMS else None)
+            if (expected_path is None or row.get("sbomFile") != expected_path
+                    or declared.get(expected_path) != row.get("sbomSha256")):
+                raise ReleaseError("supporting-image SBOM digest is not bound to the signed manifest")
+        observed_pairs = {(row.get("component"), row.get("platform")) for row in evidence_rows}
+        expected_pairs = {(component, platform_name)
+                          for component in SUPPORT_COMPONENTS for platform_name in SUPPORT_PLATFORMS}
+        if observed_pairs != expected_pairs or len(observed_pairs) != len(evidence_rows):
+            raise ReleaseError("supporting-image evidence has missing or duplicate component/platform rows")
+
     checksum_paths: set[str] = set()
     for line in (output_dir / "SHA256SUMS").read_text(encoding="ascii").splitlines():
         match = re.fullmatch(r"([a-f0-9]{64})  ([A-Za-z0-9._/-]+)", line)
@@ -1151,9 +1413,18 @@ def validate_community_package(output_dir: Path, *, candidate: bool = False,
 
 
 def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path, output_dir: Path,
-                          tag: str, source_commit: str, *, candidate: bool = False) -> dict:
+                          tag: str, source_commit: str, *, candidate: bool = False,
+                          support_image_evidence_dir: Path | None = None) -> dict:
     evidence = (collect_candidate_evidence(evidence_dir, tag, source_commit) if candidate
                 else collect_evidence(evidence_dir, tag, source_commit))
+    support_image_evidence = (collect_support_image_evidence(
+        support_image_evidence_dir, source_root / "scripts" / "quickstart-images.lock.json", tag, source_commit
+    ) if support_image_evidence_dir is not None else None)
+    if not candidate and support_image_evidence is None:
+        raise ReleaseError("release package requires SBOM and scan evidence for all Quickstart supporting images")
+    if (not candidate and support_image_evidence is not None
+            and support_image_evidence["policyResult"] != "PASS"):
+        raise ReleaseError("release package is blocked by Quickstart supporting-image scan findings")
     if output_dir.exists():
         raise ReleaseError("output directory already exists; refusing to overwrite release artifacts")
     output_dir.mkdir(parents=True)
@@ -1161,6 +1432,20 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
     charts_dir.mkdir()
     sboms_dir = output_dir / "sboms"
     sboms_dir.mkdir()
+    if support_image_evidence is not None:
+        supporting_sboms_dir = sboms_dir / "supporting"
+        supporting_sboms_dir.mkdir()
+        for component in SUPPORT_COMPONENTS:
+            for platform_name in SUPPORT_PLATFORMS:
+                arch = platform_name.removeprefix("linux/")
+                filename = f"{component}-{arch}.cdx.json"
+                shutil.copyfile(
+                    support_image_evidence_dir / "locked-support-sboms" / filename,
+                    supporting_sboms_dir / filename,
+                )
+        (output_dir / "supporting-image-evidence.json").write_text(
+            json.dumps(support_image_evidence, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
     helm_source = output_dir / ".helm-source"
     helm_source.mkdir()
 
@@ -1391,6 +1676,12 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
         "sourceRevision": source_commit,
         "architecture": ARCHITECTURE,
         "components": images,
+        **({"supportingImageEvidence": {
+            "path": "supporting-image-evidence.json",
+            "sha256": files["supporting-image-evidence.json"],
+            "policyResult": support_image_evidence["policyResult"],
+            "images": support_image_evidence["images"],
+        }} if support_image_evidence is not None else {}),
         "installers": {
             "helmCharts": [entry["helmChart"] for entry in images],
             "kustomize": f"installers/kustomize-community-{tag}.tar.gz",
@@ -1398,6 +1689,8 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
             "startHere": "START-HERE.md",
             "quickstartCommand": "tools/kordex",
             "quickstartSupportingImages": "tools/quickstart-images.lock.json",
+            **({"quickstartSupportingImageEvidence": "supporting-image-evidence.json"}
+               if support_image_evidence is not None else {}),
             "keyGenerator": "tools/kordex-keygen",
             "instructions": "INSTALLATION.md",
             "quickstart": "docs/community-quickstart.md",
@@ -1889,6 +2182,7 @@ def main(argv: list[str] | None = None) -> int:
     package.add_argument("--docs-root", type=Path, required=True)
     package.add_argument("--evidence-dir", type=Path, required=True)
     package.add_argument("--output-dir", type=Path, required=True)
+    package.add_argument("--support-image-evidence-dir", type=Path, required=True)
     candidate_package = sub.add_parser("package-candidate", help="assemble a nonpublic installer from verified private candidates")
     candidate_package.add_argument("--release-tag", required=True)
     candidate_package.add_argument("--source-commit", required=True)
@@ -1896,6 +2190,7 @@ def main(argv: list[str] | None = None) -> int:
     candidate_package.add_argument("--docs-root", type=Path, required=True)
     candidate_package.add_argument("--evidence-dir", type=Path, required=True)
     candidate_package.add_argument("--output-dir", type=Path, required=True)
+    candidate_package.add_argument("--support-image-evidence-dir", type=Path, required=True)
     package_check = sub.add_parser("verify-community-package", help="enforce package allowlist and integrity")
     package_check.add_argument("--output-dir", type=Path, required=True)
     package_check.add_argument("--candidate", action="store_true")
@@ -1972,11 +2267,13 @@ def main(argv: list[str] | None = None) -> int:
             print("exact-source non-publishing development candidate: PASS")
         elif args.command == "package":
             manifest = build_release_package(args.source_root, args.docs_root, args.evidence_dir, args.output_dir,
-                                             args.release_tag, args.source_commit)
+                                             args.release_tag, args.source_commit,
+                                             support_image_evidence_dir=args.support_image_evidence_dir)
             print(f"packaged {len(manifest['components'])} Community images for {manifest['architecture']}")
         elif args.command == "package-candidate":
             manifest = build_release_package(args.source_root, args.docs_root, args.evidence_dir, args.output_dir,
-                                             args.release_tag, args.source_commit, candidate=True)
+                                             args.release_tag, args.source_commit, candidate=True,
+                                             support_image_evidence_dir=args.support_image_evidence_dir)
             print(f"packaged private candidate installers for {len(manifest['components'])} Community images")
         elif args.command == "verify-community-package":
             report = validate_community_package(args.output_dir, candidate=args.candidate,

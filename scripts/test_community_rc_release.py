@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import base64
+from datetime import datetime, timedelta, timezone
 import io
 import json
 import os
@@ -118,6 +119,108 @@ def candidate_evidence_fixture(directory: Path, *, private_layer_path: str | Non
         for proof in ("cosign-bundle.json", "provenance.bundle.jsonl",
                       "sbom-attestation.bundle.jsonl", "source-attestation.bundle.jsonl"):
             (folder / proof).write_text("test fixture; cryptographic verification is covered by the workflow")
+    return root
+
+
+def support_image_evidence_fixture(directory: Path, *, mutate: str | None = None,
+                                   policy_fail: bool = True,
+                                   database_now: datetime | None = None) -> Path:
+    root = directory / "support-image-evidence"
+    sbom_dir = root / "locked-support-sboms"
+    sbom_dir.mkdir(parents=True)
+    lock = json.loads((SOURCE_ROOT / "scripts/quickstart-images.lock.json").read_text())
+    index_rows = []
+    scan_rows = []
+    for component in release.SUPPORT_COMPONENTS:
+        image = lock["images"][component]
+        index_digest = image["reference"].split("@", 1)[1]
+        for platform_name in release.SUPPORT_PLATFORMS:
+            arch = platform_name.removeprefix("linux/")
+            filename = f"{component}-{arch}.cdx.json"
+            sbom_path = sbom_dir / filename
+            sbom_document = {"bomFormat": "CycloneDX", "specVersion": "1.7", "version": 1,
+                             "components": [{"type": "container", "name": component,
+                                             "version": image["version"]}]}
+            if mutate == "sbom-unsupported-version" and component == "postgres" and arch == "amd64":
+                sbom_document["specVersion"] = "1.8"
+            if mutate == "sbom-missing-required-field" and component == "postgres" and arch == "amd64":
+                sbom_document["components"] = [{"name": component}]
+            sbom_path.write_text(json.dumps(sbom_document))
+            platform_digest = image["platforms"][platform_name]["manifestDigest"]
+            if mutate == "index-digest" and component == "postgres" and arch == "amd64":
+                index_digest = "sha256:" + "f" * 64
+            if mutate == "platform-digest" and component == "postgres" and arch == "amd64":
+                platform_digest = "sha256:" + "e" * 64
+            sbom_hash = hashlib.sha256(sbom_path.read_bytes()).hexdigest()
+            index_rows.append({
+                "component": component, "scope": "quickstart-support-image",
+                "platform": platform_name, "indexDigest": index_digest,
+                "platformManifestDigest": platform_digest,
+                "sbomPath": str(sbom_path), "sbomSha256": sbom_hash,
+            })
+            scan_rows.append({
+                "image": component, "platform": platform_name, "indexDigest": index_digest,
+                "platformManifestDigest": platform_digest, "sbomFile": filename,
+                "sbomSha256": sbom_hash, "scanExitCode": 0,
+                "severityCounts": {"CRITICAL": 0, "HIGH": 1 if policy_fail and component == "postgres" else 0,
+                                   "MEDIUM": 0, "LOW": 0, "UNKNOWN": 0},
+                "uniqueVulnerabilityCount": 1 if policy_fail and component == "postgres" else 0,
+                "secretFindingCount": 0,
+                "findings": ([{"id": "CVE-2099-0001", "package": "fixture-package",
+                               "installedVersion": "1.0", "fixedVersion": "1.1",
+                               "severity": "HIGH"}] if policy_fail and component == "postgres" else []),
+            })
+    if mutate == "missing-row":
+        index_rows.pop()
+    if mutate == "sbom-digest":
+        index_rows[0]["sbomSha256"] = "0" * 64
+    (root / "all-distributed-image-sbom-index.json").write_text(json.dumps({
+        "schemaVersion": 1, "releaseIdentifier": release.RELEASE_TAG,
+        "productSourceRevision": release.SOURCE_COMMIT, "components": index_rows,
+    }))
+    if mutate == "missing-scan-row":
+        scan_rows.pop()
+    if mutate == "extra-alternative-scan":
+        scan_rows.append({"image": "postgres-alpine-current", "platform": "linux/amd64"})
+    db_now = database_now or datetime.now(timezone.utc)
+    db_metadata = {
+        "UpdatedAt": (db_now - timedelta(hours=2)).isoformat().replace("+00:00", "Z"),
+        "DownloadedAt": (db_now - timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+        "NextUpdate": (db_now + timedelta(hours=23)).isoformat().replace("+00:00", "Z"),
+    }
+    java_db_metadata = {
+        "UpdatedAt": (db_now - timedelta(hours=3)).isoformat().replace("+00:00", "Z"),
+        "DownloadedAt": (db_now - timedelta(hours=2)).isoformat().replace("+00:00", "Z"),
+        "NextUpdate": (db_now + timedelta(hours=48)).isoformat().replace("+00:00", "Z"),
+    }
+    if mutate == "missing-db-freshness":
+        db_metadata = {}
+    elif mutate == "malformed-db-freshness":
+        db_metadata["UpdatedAt"] = "not-a-timestamp"
+    elif mutate == "future-db-freshness":
+        db_metadata["UpdatedAt"] = (db_now + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    elif mutate == "expired-db-freshness":
+        db_metadata["NextUpdate"] = (db_now - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+    elif mutate == "unordered-db-freshness":
+        db_metadata["DownloadedAt"] = (db_now - timedelta(hours=3)).isoformat().replace("+00:00", "Z")
+    if mutate == "missing-java-db-freshness":
+        java_db_metadata = {}
+    elif mutate == "malformed-java-db-freshness":
+        java_db_metadata["UpdatedAt"] = "not-a-timestamp"
+    elif mutate == "expired-java-db-freshness":
+        java_db_metadata["NextUpdate"] = (db_now - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+    scan_evidence = {
+        "schemaVersion": 1, "scannerVersion": "Trivy 0.77.0",
+        "scannerImageDigest": "sha256:" + "a" * 64,
+        "vulnerabilityDatabase": {"registryManifestDigest": "sha256:" + "b" * 64,
+                                "fileSha256": "c" * 64, "metadata": db_metadata},
+        "javaDatabase": {"registryManifestDigest": "sha256:" + "d" * 64,
+                         "fileSha256": "e" * 64, "metadata": java_db_metadata},
+        "scanPolicy": "all severities; no suppressions", "scans": scan_rows,
+    }
+    if mutate == "missing-java-database":
+        scan_evidence.pop("javaDatabase")
+    (root / "scan-evidence.json").write_text(json.dumps(scan_evidence))
     return root
 
 
@@ -275,18 +378,22 @@ class CommunityReleaseContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             temp_path = Path(temp)
             evidence = candidate_evidence_fixture(temp_path)
+            support_evidence = support_image_evidence_fixture(temp_path)
             previous_cwd = Path.cwd()
             try:
                 os.chdir(temp_path)
                 relative_output = Path("private-candidate")
                 manifest = release.build_release_package(SOURCE_ROOT, ROOT, evidence, relative_output,
                                                          release.RELEASE_TAG, release.SOURCE_COMMIT,
-                                                         candidate=True)
+                                                         candidate=True,
+                                                         support_image_evidence_dir=support_evidence)
             finally:
                 os.chdir(previous_cwd)
             output = temp_path / "private-candidate"
             self.assertEqual(manifest["artifactStage"], "private-candidate")
             self.assertEqual(len(manifest["components"]), 5)
+            self.assertEqual(manifest["supportingImageEvidence"]["policyResult"], "FAIL_POLICY")
+            self.assertEqual(len(list((output / "sboms/supporting").glob("*.cdx.json"))), 6)
             keygen = output / manifest["installers"]["keyGenerator"]
             self.assertTrue(keygen.is_file())
             identity_seed = output / manifest["tools"]["seed_agent_identity_secret"]["path"]
@@ -579,9 +686,11 @@ class CommunityReleaseContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             temp_path = Path(temp)
             evidence = evidence_fixture(temp_path)
+            support_evidence = support_image_evidence_fixture(temp_path, policy_fail=False)
             output = temp_path / "release"
             manifest = release.build_release_package(SOURCE_ROOT, ROOT, evidence, output,
-                                                    release.RELEASE_TAG, release.SOURCE_COMMIT)
+                                                    release.RELEASE_TAG, release.SOURCE_COMMIT,
+                                                    support_image_evidence_dir=support_evidence)
             self.assertEqual({item["component"] for item in manifest["components"]}, set(release.COMPONENTS))
             self.assertEqual(manifest["architecture"], "linux/amd64")
             self.assertEqual(manifest["installers"]["startHere"], "START-HERE.md")
@@ -590,6 +699,11 @@ class CommunityReleaseContractTests(unittest.TestCase):
             self.assertEqual(quickstart["sourceRevision"], release.SOURCE_COMMIT)
             self.assertFalse(quickstart["maintenanceEnabledByDefault"])
             self.assertEqual(set(quickstart["supportingImages"]), {"postgres", "keycloak", "edge"})
+            support_record = manifest["supportingImageEvidence"]
+            self.assertEqual(support_record["policyResult"], "PASS")
+            self.assertEqual(len(support_record["images"]), 6)
+            self.assertTrue((output / "supporting-image-evidence.json").is_file())
+            self.assertEqual(len(list((output / "sboms/supporting").glob("*.cdx.json"))), 6)
             self.assertEqual(
                 hashlib.sha256((output / "tools/quickstart-images.lock.json").read_bytes()).hexdigest(),
                 quickstart["supportingImagesSha256"],
@@ -598,6 +712,10 @@ class CommunityReleaseContractTests(unittest.TestCase):
                 hashlib.sha256((output / quickstart["path"]).read_bytes()).hexdigest(),
                 quickstart["sha256"],
             )
+            validated = release.validate_community_package(output)
+            self.assertEqual(validated["privateEnterprisePathsFound"], 0)
+
+
             self.assertTrue((output / "START-HERE.md").is_file())
             start_here = (output / "START-HERE.md").read_text(encoding="utf-8")
             self.assertIn("sha256sum -c SHA256SUMS", start_here)
@@ -996,6 +1114,106 @@ class CommunityReleaseContractTests(unittest.TestCase):
                 self.assertEqual(hashlib.sha256((output / relative).read_bytes()).hexdigest(), digest)
 
 
+class SupportingImageEvidenceTests(unittest.TestCase):
+    def test_exact_locked_support_image_sboms_and_scans_are_bound(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            evidence_dir = support_image_evidence_fixture(Path(temp))
+            evidence = release.collect_support_image_evidence(
+                evidence_dir, SOURCE_ROOT / "scripts/quickstart-images.lock.json",
+                release.RELEASE_TAG, release.SOURCE_COMMIT,
+            )
+            self.assertEqual(len(evidence["images"]), 6)
+            self.assertEqual(evidence["policyResult"], "FAIL_POLICY")
+            self.assertIn("javaDatabase", evidence["scan"])
+            postgres = next(row for row in evidence["images"]
+                            if row["component"] == "postgres" and row["platform"] == "linux/amd64")
+            self.assertEqual(postgres["findings"][0]["fixedVersion"], "1.1")
+
+    def test_unlocked_alternative_image_scans_do_not_replace_or_duplicate_locked_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            evidence_dir = support_image_evidence_fixture(
+                Path(temp), mutate="extra-alternative-scan", policy_fail=False,
+            )
+            evidence = release.collect_support_image_evidence(
+                evidence_dir, SOURCE_ROOT / "scripts/quickstart-images.lock.json",
+                release.RELEASE_TAG, release.SOURCE_COMMIT,
+            )
+            self.assertEqual(len(evidence["images"]), 6)
+            self.assertFalse(any(row["component"] == "postgres-alpine-current" for row in evidence["images"]))
+
+    def test_support_image_evidence_rejects_missing_or_mismatched_inputs(self) -> None:
+        for mutation in ("missing-row", "missing-scan-row", "index-digest", "platform-digest", "sbom-digest"):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as temp:
+                evidence_dir = support_image_evidence_fixture(Path(temp), mutate=mutation)
+                with self.assertRaises(release.ReleaseError):
+                    release.collect_support_image_evidence(
+                        evidence_dir, SOURCE_ROOT / "scripts/quickstart-images.lock.json",
+                        release.RELEASE_TAG, release.SOURCE_COMMIT,
+                    )
+
+    def test_support_image_evidence_requires_complete_supported_cyclonedx_schema(self) -> None:
+        for mutation in ("sbom-unsupported-version", "sbom-missing-required-field"):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as temp:
+                evidence_dir = support_image_evidence_fixture(Path(temp), mutate=mutation)
+                with self.assertRaisesRegex(release.ReleaseError, "schema validation"):
+                    release.collect_support_image_evidence(
+                        evidence_dir, SOURCE_ROOT / "scripts/quickstart-images.lock.json",
+                        release.RELEASE_TAG, release.SOURCE_COMMIT,
+                    )
+
+    def test_support_image_scan_requires_java_database_identity_and_freshness(self) -> None:
+        for mutation in ("missing-java-database", "missing-java-db-freshness",
+                         "malformed-java-db-freshness", "expired-java-db-freshness"):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as temp:
+                evidence_dir = support_image_evidence_fixture(Path(temp), mutate=mutation)
+                with self.assertRaisesRegex(release.ReleaseError, "Java.*(identity|database)"):
+                    release.collect_support_image_evidence(
+                        evidence_dir, SOURCE_ROOT / "scripts/quickstart-images.lock.json",
+                        release.RELEASE_TAG, release.SOURCE_COMMIT,
+                    )
+
+    def test_support_image_scan_rejects_missing_stale_future_and_malformed_database_freshness(self) -> None:
+        for mutation in ("missing-db-freshness", "malformed-db-freshness", "future-db-freshness",
+                         "expired-db-freshness", "unordered-db-freshness"):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as temp:
+                evidence_dir = support_image_evidence_fixture(Path(temp), mutate=mutation)
+                with self.assertRaisesRegex(release.ReleaseError, "vulnerability database"):
+                    release.collect_support_image_evidence(
+                        evidence_dir, SOURCE_ROOT / "scripts/quickstart-images.lock.json",
+                        release.RELEASE_TAG, release.SOURCE_COMMIT,
+                    )
+
+    def test_support_image_scan_database_freshness_is_deterministic(self) -> None:
+        now = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as temp:
+            evidence_dir = support_image_evidence_fixture(Path(temp), database_now=now)
+            evidence = release.collect_support_image_evidence(
+                evidence_dir, SOURCE_ROOT / "scripts/quickstart-images.lock.json",
+                release.RELEASE_TAG, release.SOURCE_COMMIT, now=now,
+            )
+            self.assertEqual(len(evidence["images"]), 6)
+            self.assertTrue(evidence["scan"]["vulnerabilityDatabase"]["metadata"]["NextUpdate"])
+
+    def test_public_release_fails_closed_without_complete_passing_support_scans(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            app_evidence = evidence_fixture(root)
+            with self.assertRaisesRegex(release.ReleaseError, "requires SBOM and scan evidence"):
+                release.build_release_package(
+                    SOURCE_ROOT, ROOT, app_evidence, root / "missing-support",
+                    release.RELEASE_TAG, release.SOURCE_COMMIT,
+                )
+            failing_support = support_image_evidence_fixture(root / "failure", policy_fail=True)
+            with self.assertRaisesRegex(release.ReleaseError, "supporting-image scan findings"):
+                release.build_release_package(
+                    SOURCE_ROOT, ROOT, app_evidence, root / "failed-policy",
+                    release.RELEASE_TAG, release.SOURCE_COMMIT,
+                    support_image_evidence_dir=failing_support,
+                )
+            self.assertFalse((root / "missing-support").exists())
+            self.assertFalse((root / "failed-policy").exists())
+
+
 class CommunityReleaseWorkflowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -1010,8 +1228,64 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
         self.assertNotIn("default", inputs["release_tag"])
         self.assertEqual(inputs["publish_images"]["default"], "false")
         self.assertEqual(inputs["confirm_public_visibility"]["default"], "false")
+        self.assertEqual(inputs["support_image_evidence_run_id"]["required"], "false")
         self.assertEqual(self.workflow["jobs"]["publication-approval"]["environment"]["name"],
                          "community-release-publication")
+
+    def test_public_assembly_downloads_and_passes_explicit_support_image_evidence(self) -> None:
+        jobs = self.workflow["jobs"]
+        preflight = jobs["preflight"]
+        self.assertEqual(preflight["permissions"].get("actions"), "read")
+        self.assertTrue(any(
+            step.get("name") == "Require the supporting-image evidence producer run to have succeeded"
+            and "SUPPORT_EVIDENCE_RUN_ID" in step.get("env", {})
+            and "gh run view" in step.get("run", "")
+            and "[[ \"$SUPPORT_EVIDENCE_RUN_ID\" =~ ^[0-9]+$ ]]" in step.get("run", "")
+            for step in preflight["steps"]
+        ))
+        assembler = jobs["assemble-community-installer"]
+        self.assertTrue(any(
+            step.get("name") == "Install pinned package and SBOM validation dependencies"
+            and "jsonschema==4.23.0 referencing==0.35.1" in step.get("run", "")
+            for step in assembler["steps"]
+        ))
+        download = next(step for step in assembler["steps"]
+                        if step.get("name") == "Download the explicitly selected supporting-image evidence")
+        self.assertEqual(download["with"]["name"], "kordex-quickstart-support-image-evidence")
+        self.assertEqual(download["with"]["run-id"], "${{ inputs.support_image_evidence_run_id }}")
+        self.assertEqual(download["with"]["repository"], "${{ github.repository }}")
+        package_step = next(step for step in assembler["steps"]
+                            if step.get("name") == "Assemble digest-pinned installers after all registry images verify")
+        self.assertIn("--support-image-evidence-dir \"$RUNNER_TEMP/support-image-evidence\"", package_step["run"])
+        self.assertEqual(assembler["permissions"].get("actions"), "read")
+
+    def test_ci_helm_gate_installs_pinned_offline_sbom_validator_dependencies(self) -> None:
+        ci_workflow = yaml.load(
+            (ROOT / ".github/workflows/ci.yaml").read_text(), Loader=yaml.BaseLoader
+        )
+        helm_steps = ci_workflow["jobs"]["helm"]["steps"]
+        install_step = next(
+            step for step in helm_steps
+            if step.get("name") == "Install pinned YAML and SBOM validation dependencies"
+        )
+        command = install_step["run"]
+        self.assertIn("PyYAML==6.0.2", command)
+        self.assertIn("jsonschema==4.23.0", command)
+        self.assertIn("referencing==0.35.1", command)
+
+    def test_public_package_command_requires_support_image_evidence_input(self) -> None:
+        import contextlib
+        import io
+
+        output = io.StringIO()
+        args = ["package", "--release-tag", release.RELEASE_TAG,
+                "--source-commit", release.SOURCE_COMMIT,
+                "--source-root", str(SOURCE_ROOT), "--docs-root", str(ROOT),
+                "--evidence-dir", "/missing/evidence", "--output-dir", "/tmp/kordex-missing-support"]
+        with contextlib.redirect_stderr(output), self.assertRaises(SystemExit) as raised:
+            release.main(args)
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("--support-image-evidence-dir", output.getvalue())
 
     def test_public_workflow_requires_two_explicit_gates_before_candidate_upload(self) -> None:
         jobs = self.workflow["jobs"]

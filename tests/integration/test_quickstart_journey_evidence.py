@@ -1,0 +1,323 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+from tests.integration.quickstart_journey_evidence import (
+    classify_keycloak_auth_log,
+    run_browser_aware_status_command,
+    sanitize_status_evidence,
+    status_retryable_freshness,
+)
+
+
+class QuickstartStatusEvidenceTests(unittest.TestCase):
+    def test_keycloak_auth_log_diagnostic_keeps_only_allowlisted_error_categories(self) -> None:
+        evidence = classify_keycloak_auth_log(
+            'type=LOGIN_ERROR error="invalid_redirect_uri" user=private-user token=private-token\n'
+            'type=LOGIN_ERROR error="made_up_code" authorization=private-value\n'
+            'ordinary request completed\n'
+        )
+        self.assertEqual(evidence, {
+            "querySucceeded": True,
+            "relevantLineCount": 2,
+            "errorCategories": ["invalid_redirect_uri", "unclassified_auth_rejection"],
+        })
+        serialized = repr(evidence)
+        for sensitive in ("private-user", "private-token", "private-value", "made_up_code"):
+            self.assertNotIn(sensitive, serialized)
+        self.assertFalse(classify_keycloak_auth_log("ignored", query_succeeded=False)["querySucceeded"])
+
+    def test_status_diagnostic_records_restart_state_without_cluster_ids_or_secrets(self) -> None:
+        expected_ids = {"cluster-a", "cluster-b"}
+        sanitized = sanitize_status_evidence({
+            "clusters": [
+                {"id": "cluster-a", "name": "customer-sensitive-name", "state": "connected",
+                 "connected": True, "apiConnected": True, "registrationLifecycleState": "Active",
+                 "agentIdentityStatus": "Valid", "observedAt": "2026-12-23T04:20:00Z",
+                 "lastHeartbeatAt": "2026-12-23T04:19:59+00:00", "privateKey": "never-write"},
+                {"id": "cluster-b", "name": "another-sensitive-name", "state": "stale_or_disconnected",
+                 "connected": False, "apiConnected": False, "registrationLifecycleState": "Active",
+                 "agentIdentityStatus": "Valid", "observedAt": "not-a-time", "bearerToken": "never-write"},
+            ]
+        }, expected_cluster_ids=expected_ids, elapsed_seconds=1.25, process_exit_code=0)
+
+        self.assertEqual(sanitized["processExitCode"], 0)
+        self.assertTrue(sanitized["statusPayloadValid"])
+        self.assertEqual(sanitized["clusterCount"], 2)
+        self.assertTrue(sanitized["clusterIdsMatchExpected"])
+        self.assertTrue(sanitized["clusterIdsUnique"])
+        self.assertFalse(sanitized["allConnected"])
+        self.assertEqual(sanitized["clusters"][0]["observedAt"], "2026-12-23T04:20:00+00:00")
+        self.assertIsNone(sanitized["clusters"][1]["observedAt"])
+        encoded = repr(sanitized)
+        for private_value in (*expected_ids, "customer-sensitive-name", "another-sensitive-name",
+                              "never-write", "privateKey", "bearerToken"):
+            self.assertNotIn(private_value, encoded)
+
+    def test_status_diagnostic_reports_missing_changed_duplicate_and_malformed_rows(self) -> None:
+        expected_ids = {"expected-a", "expected-b"}
+        cases = [
+            ({"clusters": []}, {"clusterCount": 0, "clusterIdsMatchExpected": False, "allConnected": False}),
+            ({"clusters": [{"id": "wrong", "connected": True}]},
+             {"clusterCount": 1, "clusterIdsMatchExpected": False, "allConnected": False}),
+            ({"clusters": [{"id": "expected-a", "connected": True},
+                            {"id": "expected-a", "connected": True}]},
+             {"clusterIdsUnique": False, "clusterIdsMatchExpected": False}),
+            ({"clusters": [{"id": "expected-a", "connected": True}, None]},
+             {"malformedRowCount": 1, "clusterIdsMatchExpected": False, "allConnected": False}),
+            ({"clusters": "invalid"}, {"statusPayloadValid": False, "clusterCount": 0}),
+        ]
+        for payload, expected in cases:
+            with self.subTest(payload=payload):
+                result = sanitize_status_evidence(payload, expected_cluster_ids=expected_ids,
+                                                  elapsed_seconds=0.1, process_exit_code=0)
+                for key, value in expected.items():
+                    self.assertEqual(result[key], value)
+
+    def test_process_failure_is_preserved_without_serializing_process_output(self) -> None:
+        result = sanitize_status_evidence({"clusters": []}, expected_cluster_ids={"expected"},
+                                          elapsed_seconds=2.5, process_exit_code=7)
+        self.assertEqual(result["processExitCode"], 7)
+        self.assertFalse(result["clusterIdsMatchExpected"])
+        self.assertNotIn("stdout", result)
+        self.assertNotIn("stderr", result)
+
+    def test_timeout_is_not_misreported_as_a_process_exit_code(self) -> None:
+        result = sanitize_status_evidence({}, expected_cluster_ids={"expected"},
+                                          elapsed_seconds=180.0, process_exit_code=None, timed_out=True)
+        self.assertIsNone(result["processExitCode"])
+        self.assertTrue(result["timedOut"])
+        self.assertFalse(result["statusPayloadValid"])
+        self.assertEqual(result["failedBoundary"], "status_command_timeout")
+
+    def test_restart_acceptance_requires_fresh_inventory_heartbeat_and_valid_identity(self) -> None:
+        baseline = datetime(2026, 12, 23, 4, 0, tzinfo=timezone.utc)
+        rows = [{
+            "id": "cluster-a", "connected": True, "apiConnected": True,
+            "registrationLifecycleState": "Active", "agentIdentityStatus": "Valid",
+            "observedAt": "2026-12-23T04:01:00Z", "lastHeartbeatAt": "2026-12-23T04:00:30Z",
+        }]
+        fresh = sanitize_status_evidence({"clusters": rows}, expected_cluster_ids={"cluster-a"},
+                                         elapsed_seconds=0.1, freshness_baseline=baseline)
+        self.assertTrue(fresh["allIdentityValid"])
+        self.assertTrue(fresh["inventoryAdvancedAfterBaseline"])
+        self.assertTrue(fresh["heartbeatAdvancedAfterBaseline"])
+        self.assertIsNone(fresh["failedBoundary"])
+
+        rows[0]["observedAt"] = "2026-12-23T03:59:59Z"
+        stale = sanitize_status_evidence({"clusters": rows}, expected_cluster_ids={"cluster-a"},
+                                         elapsed_seconds=0.1, freshness_baseline=baseline)
+        self.assertFalse(stale["inventoryAdvancedAfterBaseline"])
+        self.assertTrue(stale["heartbeatAdvancedAfterBaseline"])
+
+        rows[0]["observedAt"] = "2026-12-23T04:01:00Z"
+        rows[0]["agentIdentityStatus"] = "Expired"
+        expired = sanitize_status_evidence({"clusters": rows}, expected_cluster_ids={"cluster-a"},
+                                           elapsed_seconds=0.1, freshness_baseline=baseline)
+        self.assertFalse(expired["allIdentityValid"])
+        self.assertEqual(expired["failedBoundary"], "agent_identity")
+
+    def test_single_agent_restart_requires_its_new_report_and_current_fleet_observations(self) -> None:
+        baseline = datetime(2026, 12, 23, 4, 0, tzinfo=timezone.utc)
+        observed_at = datetime(2026, 12, 23, 4, 1, tzinfo=timezone.utc)
+        rows = [
+            {"id": "restarted", "connected": True, "apiConnected": True,
+             "registrationLifecycleState": "Active", "agentIdentityStatus": "Valid",
+             "observedAt": "2026-12-23T04:00:40Z", "lastHeartbeatAt": "2026-12-23T04:00:42Z"},
+            {"id": "other-a", "connected": True, "apiConnected": True,
+             "registrationLifecycleState": "Active", "agentIdentityStatus": "Valid",
+             "observedAt": "2026-12-23T03:59:40Z", "lastHeartbeatAt": "2026-12-23T03:59:45Z"},
+            {"id": "other-b", "connected": True, "apiConnected": True,
+             "registrationLifecycleState": "Active", "agentIdentityStatus": "Valid",
+             "observedAt": "2026-12-23T04:00:35Z", "lastHeartbeatAt": "2026-12-23T04:00:38Z"},
+        ]
+        evidence = sanitize_status_evidence(
+            {"clusters": rows}, expected_cluster_ids={"restarted", "other-a", "other-b"},
+            elapsed_seconds=0.1, freshness_baseline=baseline,
+            freshness_cluster_ids={"restarted"}, freshness_max_age_seconds=90,
+            freshness_observed_at=observed_at,
+        )
+        self.assertTrue(evidence["inventoryAdvancedAfterBaseline"])
+        self.assertTrue(evidence["heartbeatAdvancedAfterBaseline"])
+        self.assertTrue(evidence["allInventoryCurrent"])
+        self.assertTrue(evidence["allHeartbeatsCurrent"])
+        self.assertEqual(evidence["freshnessRequiredClusterCount"], 1)
+        self.assertIsNone(evidence["failedBoundary"])
+        self.assertNotIn("restarted", repr(evidence))
+
+        rows[0]["observedAt"] = "2026-12-23T03:59:59Z"
+        stale_restart = sanitize_status_evidence(
+            {"clusters": rows}, expected_cluster_ids={"restarted", "other-a", "other-b"},
+            elapsed_seconds=0.1, freshness_baseline=baseline,
+            freshness_cluster_ids={"restarted"}, freshness_max_age_seconds=90,
+            freshness_observed_at=observed_at,
+        )
+        self.assertEqual(stale_restart["failedBoundary"], "inventory_freshness")
+        self.assertFalse(stale_restart["inventoryAdvancedAfterBaseline"])
+
+        rows[0]["observedAt"] = "2026-12-23T04:00:40Z"
+        rows[1]["lastHeartbeatAt"] = "2026-12-23T03:58:00Z"
+        stale_unrestarted_cluster = sanitize_status_evidence(
+            {"clusters": rows}, expected_cluster_ids={"restarted", "other-a", "other-b"},
+            elapsed_seconds=0.1, freshness_baseline=baseline,
+            freshness_cluster_ids={"restarted"}, freshness_max_age_seconds=90,
+            freshness_observed_at=observed_at,
+        )
+        self.assertEqual(stale_unrestarted_cluster["failedBoundary"], "inventory_freshness")
+        self.assertTrue(stale_unrestarted_cluster["inventoryAdvancedAfterBaseline"])
+        self.assertFalse(stale_unrestarted_cluster["allHeartbeatsCurrent"])
+
+    def test_only_authenticated_freshness_waits_are_retryable(self) -> None:
+        base = {
+            "failedBoundary": "inventory_freshness", "processExitCode": 0,
+            "timedOut": False, "statusPayloadValid": True,
+            "clusterIdsMatchExpected": True, "allIdentityValid": True,
+            "allConnected": True,
+        }
+        self.assertTrue(status_retryable_freshness(base))
+
+        # A Hub/API restart may make a still-valid Agent briefly appear
+        # disconnected while it retries its next sync. The journey retries this
+        # only inside its existing fixed deadline and still requires a fresh,
+        # connected final snapshot.
+        disconnected = sanitize_status_evidence(
+            {"clusters": [
+                {"id": "restart-target", "connected": True, "apiConnected": True,
+                 "registrationLifecycleState": "Active", "agentIdentityStatus": "Valid",
+                 "observedAt": "2026-12-23T04:00:40Z", "lastHeartbeatAt": "2026-12-23T04:00:42Z"},
+                {"id": "temporarily-disconnected", "connected": False, "apiConnected": False,
+                 "registrationLifecycleState": "Active", "agentIdentityStatus": "Valid",
+                 "observedAt": "2026-12-23T03:59:40Z", "lastHeartbeatAt": "2026-12-23T03:59:45Z"},
+            ]},
+            expected_cluster_ids={"restart-target", "temporarily-disconnected"},
+            elapsed_seconds=0.1,
+            freshness_baseline=datetime(2026, 12, 23, 4, 0, tzinfo=timezone.utc),
+            freshness_cluster_ids={"restart-target"}, freshness_max_age_seconds=90,
+            freshness_observed_at=datetime(2026, 12, 23, 4, 1, tzinfo=timezone.utc),
+        )
+        self.assertEqual(disconnected["failedBoundary"], "cluster_disconnected")
+        self.assertTrue(disconnected["allIdentityValid"])
+        self.assertTrue(status_retryable_freshness(disconnected))
+
+        for change in (
+            {"processExitCode": 1}, {"timedOut": True}, {"statusPayloadValid": False},
+            {"clusterIdsMatchExpected": False}, {"allIdentityValid": False},
+            {"failedBoundary": "browser_authentication"},
+            {"failedBoundary": "agent_identity"},
+            {"failedBoundary": "status_command_timeout"},
+        ):
+            with self.subTest(change=change):
+                self.assertFalse(status_retryable_freshness({**base, **change}))
+
+
+class BrowserAwareStatusCommandTests(unittest.TestCase):
+    def _run(self, script: str, *, timeout: float = 3.0, callback=None):
+        return run_browser_aware_status_command(
+            [sys.executable, "-c", script], cwd=Path.cwd(), env=os.environ.copy(),
+            on_browser_signin=callback or (lambda _timeout: None), timeout=timeout,
+        )
+
+    def test_status_command_reuses_browser_authentication_flow(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "authenticated"
+            script = (
+                "import json, pathlib, sys, time\n"
+                "marker = pathlib.Path(sys.argv[1])\n"
+                "print('Waiting for browser sign-in on 127.0.0.1:8765', flush=True)\n"
+                "deadline = time.monotonic() + 2\n"
+                "while not marker.exists() and time.monotonic() < deadline: time.sleep(.01)\n"
+                "if not marker.exists(): sys.exit(9)\n"
+                "print(json.dumps({'clusters':[{'id':'cluster-a','connected':True}]}), flush=True)\n"
+            )
+            callbacks: list[int] = []
+
+            def authenticate(remaining: int) -> None:
+                callbacks.append(remaining)
+                marker.write_text("completed", encoding="utf-8")
+
+            result, _elapsed, exit_code, timed_out, lifecycle = run_browser_aware_status_command(
+                [sys.executable, "-c", script, str(marker)], cwd=Path(directory),
+                env=os.environ.copy(), on_browser_signin=authenticate, timeout=3.0,
+            )
+        self.assertEqual(exit_code, 0)
+        self.assertFalse(timed_out)
+        self.assertEqual(result["clusters"][0]["id"], "cluster-a")
+        self.assertEqual(len(callbacks), 1)
+        self.assertTrue(lifecycle["browserSignInRequested"])
+        self.assertTrue(lifecycle["browserAuthFlowCompleted"])
+        sanitized = sanitize_status_evidence(
+            result, expected_cluster_ids={"cluster-a"}, elapsed_seconds=0,
+            process_exit_code=exit_code, timed_out=timed_out, command_lifecycle=lifecycle,
+        )
+        self.assertTrue(sanitized["commandLifecycle"]["browserSignInRequested"])
+        self.assertTrue(sanitized["commandLifecycle"]["browserAuthFlowCompleted"])
+
+    def test_command_timeout_has_no_synthetic_status_or_exit_code(self) -> None:
+        result, elapsed, exit_code, timed_out, lifecycle = self._run(
+            "import time; time.sleep(5)", timeout=0.15,
+        )
+        self.assertEqual(result, {})
+        self.assertLess(elapsed, 2.0)
+        self.assertIsNone(exit_code)
+        self.assertTrue(timed_out)
+        self.assertTrue(lifecycle["commandTimedOut"])
+        evidence = sanitize_status_evidence(result, expected_cluster_ids={"cluster-a"},
+                                            elapsed_seconds=elapsed, process_exit_code=exit_code,
+                                            timed_out=timed_out, command_lifecycle=lifecycle)
+        self.assertEqual(evidence["failedBoundary"], "status_command_timeout")
+
+    def test_invalid_output_is_distinct_from_disconnected_cluster_response(self) -> None:
+        invalid, _, invalid_exit, invalid_timeout, _ = self._run("print('not-json')")
+        self.assertEqual(invalid, {})
+        self.assertEqual(invalid_exit, 0)
+        self.assertFalse(invalid_timeout)
+        invalid_evidence = sanitize_status_evidence(
+            invalid, expected_cluster_ids={"cluster-a"}, elapsed_seconds=0,
+            process_exit_code=invalid_exit, timed_out=invalid_timeout,
+        )
+        self.assertFalse(invalid_evidence["statusPayloadValid"])
+        self.assertEqual(invalid_evidence["failedBoundary"], "status_output_invalid")
+
+        disconnected = {"clusters": [{
+            "id": "cluster-a", "state": "stale_or_disconnected", "connected": False,
+            "apiConnected": False, "registrationLifecycleState": "Active",
+            "agentIdentityStatus": "Valid", "observedAt": "2026-12-23T04:01:00Z",
+            "lastHeartbeatAt": "2026-12-23T03:59:00Z",
+        }]}
+        encoded_disconnected = json.dumps(disconnected)
+        script = f"import json; print(json.dumps(json.loads({encoded_disconnected!r})))"
+        actual, _, actual_exit, actual_timeout, _ = self._run(script)
+        evidence = sanitize_status_evidence(
+            actual, expected_cluster_ids={"cluster-a"}, elapsed_seconds=0,
+            process_exit_code=actual_exit, timed_out=actual_timeout,
+            freshness_baseline=datetime(2026, 12, 23, 4, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(actual_exit, 0)
+        self.assertFalse(actual_timeout)
+        self.assertTrue(evidence["statusPayloadValid"])
+        self.assertTrue(evidence["clusterIdsMatchExpected"])
+        self.assertFalse(evidence["allConnected"])
+        self.assertFalse(evidence["heartbeatAdvancedAfterBaseline"])
+        self.assertEqual(evidence["failedBoundary"], "cluster_disconnected")
+
+    def test_unexpected_password_prompt_fails_closed_without_returning_output(self) -> None:
+        _result, _elapsed, exit_code, timed_out, lifecycle = self._run(
+            "print('Choose the initial KORDEX administrator password', flush=True); import time; time.sleep(1)",
+        )
+        self.assertIsNone(exit_code)
+        self.assertFalse(timed_out)
+        self.assertTrue(lifecycle["unexpectedCredentialPrompt"])
+        evidence = sanitize_status_evidence({}, expected_cluster_ids={"cluster-a"}, elapsed_seconds=0,
+                                            process_exit_code=exit_code, timed_out=timed_out,
+                                            command_lifecycle=lifecycle)
+        self.assertEqual(evidence["failedBoundary"], "unexpected_credential_prompt")
+
+
+if __name__ == "__main__":
+    unittest.main()
