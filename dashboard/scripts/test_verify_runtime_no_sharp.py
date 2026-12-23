@@ -85,6 +85,26 @@ class RuntimeSharpVerificationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "SBOM contains"):
                 VERIFY.verify_sbom(path)
 
+    def test_sbom_checks_nested_metadata_component_tree(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "dashboard.cdx.json"
+            path.write_text(json.dumps({"bomFormat": "CycloneDX", "components": [
+                {"name": "next", "purl": "pkg:npm/next@16.4.6"},
+            ], "metadata": {"component": {"name": "dashboard", "components": [
+                {"name": "sharp-libvips-linux-x64", "group": "@img"},
+            ]}}}))
+            with self.assertRaisesRegex(ValueError, "SBOM contains"):
+                VERIFY.verify_sbom(path)
+
+    def test_sbom_rejects_malformed_metadata_component_tree(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "dashboard.cdx.json"
+            path.write_text(json.dumps({"bomFormat": "CycloneDX", "components": [],
+                                       "metadata": {"component": {"name": "dashboard",
+                                                                     "components": None}}}))
+            with self.assertRaisesRegex(ValueError, "nested components"):
+                VERIFY.verify_sbom(path)
+
     def test_sbom_allows_unrelated_grouped_and_nested_packages(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "dashboard.cdx.json"

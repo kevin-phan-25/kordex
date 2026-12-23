@@ -100,7 +100,16 @@ def verify_sbom(path: Path) -> None:
     doc = json.loads(path.read_text(encoding="utf-8"))
     if doc.get("bomFormat") != "CycloneDX" or not isinstance(doc.get("components"), list):
         raise ValueError("Dashboard SBOM is not a CycloneDX component inventory")
-    for component in _visit_components(doc["components"]):
+    components = list(_visit_components(doc["components"]))
+    metadata = doc.get("metadata", {})
+    if not isinstance(metadata, dict):
+        raise ValueError("Dashboard SBOM metadata must be an object")
+    metadata_component = metadata.get("component")
+    if metadata_component is not None:
+        if not isinstance(metadata_component, dict):
+            raise ValueError("Dashboard SBOM metadata component must be an object")
+        components.extend(_visit_components([metadata_component]))
+    for component in components:
         if _is_sharp_component(component):
             raise ValueError("Dashboard SBOM contains an unused Sharp/libvips package")
 
