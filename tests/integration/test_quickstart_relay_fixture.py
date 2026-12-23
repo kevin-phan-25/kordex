@@ -16,6 +16,7 @@ from tests.integration.quickstart_relay_fixture import (
     find_helm_owned_relay_deployment,
     is_transient_relay_transport_failure,
     ready_relay_endpoint_observations,
+    relay_restart_recovery_state,
     validate_relay_nodeport_service,
 )
 from tests.integration.quickstart_journey_evidence import (
@@ -173,6 +174,85 @@ class RenderedRelayFixtureTests(unittest.TestCase):
 
 
 class JourneyFailureEvidenceTests(unittest.TestCase):
+    def _relay_restart_snapshot(self) -> dict[str, object]:
+        return {
+            "deployment": {
+                "generation": 2, "observedGeneration": 2,
+                "replicas": 1, "readyReplicas": 1, "updatedReplicas": 1,
+            },
+            "pods": [
+                {"uid": "old-uid", "name": "relay-old", "phase": "Running",
+                 "ready": True, "deletionTimestamp": "2026-12-23T14:26:45Z",
+                 "containers": [{"terminated": False}]},
+                {"uid": "new-uid", "name": "relay-new", "phase": "Running",
+                 "ready": True, "deletionTimestamp": None,
+                 "containers": [{"terminated": False}]},
+            ],
+            "service": {
+                "readyEndpoints": 1,
+                "endpoints": [{
+                    "targetKind": "Pod", "targetName": "relay-new", "targetUID": "new-uid",
+                    "ready": True, "serving": True, "terminating": False,
+                }],
+            },
+        }
+
+    def test_relay_rollout_accepts_serving_replacement_while_old_pod_drains(self) -> None:
+        snapshot = self._relay_restart_snapshot()
+        state = relay_restart_recovery_state(snapshot, {"old-uid"})
+        self.assertTrue(state["accepted"])
+        self.assertTrue(state["deploymentReconciled"])
+        self.assertTrue(state["replacementPodReady"])
+        self.assertTrue(state["endpointTargetsReplacement"])
+        self.assertEqual(state["replacementPodUID"], "new-uid")
+        self.assertEqual(state["oldPodNotDrainingUIDs"], [])
+
+    def test_relay_restart_rejects_old_pod_endpoint_after_replacement_is_ready(self) -> None:
+        snapshot = self._relay_restart_snapshot()
+        service = snapshot["service"]
+        assert isinstance(service, dict)
+        service["endpoints"] = [{
+            "targetKind": "Pod", "targetName": "relay-old", "targetUID": "old-uid",
+            "ready": True, "serving": True, "terminating": False,
+        }]
+        state = relay_restart_recovery_state(snapshot, {"old-uid"})
+        self.assertFalse(state["accepted"])
+        self.assertEqual(state["oldPodServingEndpointUIDs"], ["old-uid"])
+
+    def test_relay_restart_requires_exactly_one_ready_serving_replacement_endpoint(self) -> None:
+        for change in (
+            {"ready": False}, {"serving": False}, {"terminating": True}, {"targetUID": "stale-uid"},
+        ):
+            with self.subTest(change=change):
+                snapshot = self._relay_restart_snapshot()
+                service = snapshot["service"]
+                assert isinstance(service, dict)
+                service["endpoints"] = [{
+                    "targetKind": "Pod", "targetName": "relay-new", "targetUID": "new-uid",
+                    "ready": True, "serving": True, "terminating": False, **change,
+                }]
+                state = relay_restart_recovery_state(snapshot, {"old-uid"})
+                self.assertFalse(state["accepted"])
+        snapshot = self._relay_restart_snapshot()
+        service = snapshot["service"]
+        assert isinstance(service, dict)
+        service["readyEndpoints"] = 2
+        service["endpoints"] = [*service["endpoints"], dict(service["endpoints"][0])]
+        self.assertFalse(relay_restart_recovery_state(snapshot, {"old-uid"})["accepted"])
+
+    def test_relay_restart_requires_reconciled_deployment_and_old_pod_draining(self) -> None:
+        snapshot = self._relay_restart_snapshot()
+        deployment = snapshot["deployment"]
+        assert isinstance(deployment, dict)
+        deployment["observedGeneration"] = 1
+        self.assertFalse(relay_restart_recovery_state(snapshot, {"old-uid"})["accepted"])
+
+        snapshot = self._relay_restart_snapshot()
+        pods = snapshot["pods"]
+        assert isinstance(pods, list)
+        pods[0]["deletionTimestamp"] = None
+        self.assertFalse(relay_restart_recovery_state(snapshot, {"old-uid"})["accepted"])
+
     def test_connectivity_evidence_is_allowlisted_and_identifies_boundary(self) -> None:
         sanitized = sanitize_connectivity_evidence({
             "status": "relay_authorization_rejected",

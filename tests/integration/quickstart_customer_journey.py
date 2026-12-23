@@ -58,10 +58,12 @@ from tests.integration.quickstart_relay_fixture import (  # noqa: E402
     find_helm_owned_relay_deployment,
     is_transient_relay_transport_failure,
     ready_relay_endpoint_observations,
+    relay_restart_recovery_state,
     relay_release_selector,
     validate_relay_nodeport_service,
 )
 from tests.integration.quickstart_journey_evidence import (  # noqa: E402
+    classify_keycloak_auth_log,
     run_browser_aware_status_command,
     sanitize_connectivity_evidence,
     sanitize_status_evidence,
@@ -996,6 +998,29 @@ class OIDCBrowser:
             except Exception:
                 page_closed = True
             browser_closed = not browser.is_connected()
+            keycloak_log_observation: dict[str, Any]
+            try:
+                keycloak_logs = subprocess.run(
+                    ["kubectl", "--context", f"kind-{HUB}", "-n", NAMESPACE, "logs",
+                     "deployment/kordex-keycloak", "--since=5m", "--tail=300"],
+                    text=True, capture_output=True, timeout=10, check=False,
+                )
+                keycloak_log_observation = classify_keycloak_auth_log(
+                    keycloak_logs.stdout, query_succeeded=keycloak_logs.returncode == 0,
+                )
+                if keycloak_logs.returncode != 0:
+                    keycloak_log_observation["queryFailureClass"] = "kubectl_error"
+            except subprocess.TimeoutExpired:
+                keycloak_log_observation = {
+                    "querySucceeded": False, "relevantLineCount": 0,
+                    "errorCategories": [], "queryFailureClass": "timeout",
+                }
+            except OSError as exc:
+                keycloak_log_observation = {
+                    "querySucceeded": False, "relevantLineCount": 0,
+                    "errorCategories": [],
+                    "queryFailureClass": "FileNotFoundError" if isinstance(exc, FileNotFoundError) else "Other",
+                }
             document_state: dict[str, Any] = {"capture": "unavailable"}
             if page is not None and not page_closed:
                 try:
@@ -1041,6 +1066,7 @@ class OIDCBrowser:
                 "authorizationResponses": authorization_responses,
                 "documentState": document_state,
                 "oidcEndpointProbe": endpoint_probe(),
+                "keycloakAuthLogObservation": keycloak_log_observation,
             }
             (OUT / "cli-oidc-failure.json").write_text(
                 json.dumps(diagnostic, indent=2, sort_keys=True) + "\n", encoding="utf-8",
@@ -2092,31 +2118,36 @@ def main() -> int:
              f"deployment/{relay_deployment_name}"])
         run(["kubectl", "--context", f"kind-{HUB}", "-n", RELAY_NAMESPACE, "rollout", "status",
              f"deployment/{relay_deployment_name}", "--timeout=180s"], timeout=220)
-        relay_after_restart = discover_relay_deployment(f"kind-{HUB}")
-        relay_after_snapshot = relay_runtime_snapshot(f"kind-{HUB}", relay_after_restart)
-        new_ready_pods = [pod for pod in relay_after_snapshot["pods"] if pod.get("ready") is True]
-        new_ready_uids = {pod.get("uid") for pod in new_ready_pods if pod.get("uid")}
-        endpoint_pod_names = {item.get("targetName") for item in relay_after_snapshot["service"]["endpoints"]}
-        deployment_state = relay_after_snapshot["deployment"]
-        deployment_reconciled = (
-            deployment_state.get("observedGeneration") == deployment_state.get("generation")
-            and deployment_state.get("replicas") == 1
-            and deployment_state.get("readyReplicas") == 1
-            and deployment_state.get("updatedReplicas") == 1
-        )
-        old_pod_uids_active = active_old_relay_pod_uids(old_pod_uids, relay_after_snapshot["pods"])
-        relay_after_snapshot["restart"] = {
-            "requestedAt": relay_restart_requested_at.isoformat(),
-            "oldPodTerminated": not old_pod_uids_active,
-            "oldPodUIDsStillActive": old_pod_uids_active,
-            "replacementPodReady": len(new_ready_pods) == 1 and len(new_ready_uids) == 1,
-            "deploymentReconciled": deployment_reconciled,
-            "endpointTargetsReplacement": len(new_ready_pods) == 1
-            and new_ready_pods[0].get("name") in endpoint_pod_names,
-        }
+        relay_convergence_deadline = time.monotonic() + 30
+        relay_after_restart: dict[str, Any] | None = None
+        relay_after_snapshot: dict[str, Any] | None = None
+        relay_restart_state: dict[str, Any] = {"accepted": False}
+        relay_convergence_attempt = 0
+        while True:
+            relay_convergence_attempt += 1
+            relay_after_restart = discover_relay_deployment(f"kind-{HUB}")
+            relay_after_snapshot = relay_runtime_snapshot(
+                f"kind-{HUB}", relay_after_restart, require_ready_service=False,
+            )
+            relay_restart_state = relay_restart_recovery_state(relay_after_snapshot, old_pod_uids)
+            old_pod_uids_active = active_old_relay_pod_uids(old_pod_uids, relay_after_snapshot["pods"])
+            relay_after_snapshot["restart"] = {
+                "requestedAt": relay_restart_requested_at.isoformat(),
+                "attempt": relay_convergence_attempt,
+                "oldPodTerminated": not old_pod_uids_active,
+                "oldPodUIDsStillActive": old_pod_uids_active,
+                **relay_restart_state,
+            }
+            checkpoint_journey("relay_restart", "replacement_endpoint_convergence_attempt", relay_after_snapshot)
+            if relay_restart_state["accepted"]:
+                break
+            remaining = relay_convergence_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(1.0, remaining))
+        assert relay_after_restart is not None and relay_after_snapshot is not None
         checkpoint_journey("relay_restart", "replacement_ready_and_routed", relay_after_snapshot)
-        if (not deployment_reconciled or len(new_ready_pods) != 1 or old_pod_uids_active
-                or new_ready_pods[0].get("name") not in endpoint_pod_names):
+        if not relay_restart_state["accepted"]:
             raise RuntimeError("Relay restart did not replace the serving Pod with one Ready Service endpoint")
         spoke_c_deployment = get_spoke_agent_deployment(contexts[SPOKES[2]])
         post_relay_restart, reconnect_summary = run_bounded_relay_connectivity_check(
@@ -2324,7 +2355,11 @@ def main() -> int:
                 or not reconnect_diagnostic["heartbeatAdvancedAfterBaseline"]
                 or not reconnect_diagnostic["allInventoryCurrent"]
                 or not reconnect_diagnostic["allHeartbeatsCurrent"]):
-            raise RuntimeError("Agent did not reconnect with fresh inventory after Hub and Agent restarts")
+            failed_boundary = reconnect_diagnostic.get("failedBoundary") or "post_restart_health"
+            raise RuntimeError(
+                "Post-restart status did not prove authenticated fresh inventory "
+                f"(failedBoundary={failed_boundary})"
+            )
         for spoke in SPOKES:
             deployment = get_spoke_agent_deployment(contexts[spoke])
             if deployment.get("status", {}).get("readyReplicas") != 1:

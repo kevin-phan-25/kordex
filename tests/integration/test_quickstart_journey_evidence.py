@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 from tests.integration.quickstart_journey_evidence import (
+    classify_keycloak_auth_log,
     run_browser_aware_status_command,
     sanitize_status_evidence,
     status_retryable_freshness,
@@ -16,6 +17,22 @@ from tests.integration.quickstart_journey_evidence import (
 
 
 class QuickstartStatusEvidenceTests(unittest.TestCase):
+    def test_keycloak_auth_log_diagnostic_keeps_only_allowlisted_error_categories(self) -> None:
+        evidence = classify_keycloak_auth_log(
+            'type=LOGIN_ERROR error="invalid_redirect_uri" user=private-user token=private-token\n'
+            'type=LOGIN_ERROR error="made_up_code" authorization=private-value\n'
+            'ordinary request completed\n'
+        )
+        self.assertEqual(evidence, {
+            "querySucceeded": True,
+            "relevantLineCount": 2,
+            "errorCategories": ["invalid_redirect_uri", "unclassified_auth_rejection"],
+        })
+        serialized = repr(evidence)
+        for sensitive in ("private-user", "private-token", "private-value", "made_up_code"):
+            self.assertNotIn(sensitive, serialized)
+        self.assertFalse(classify_keycloak_auth_log("ignored", query_succeeded=False)["querySucceeded"])
+
     def test_status_diagnostic_records_restart_state_without_cluster_ids_or_secrets(self) -> None:
         expected_ids = {"cluster-a", "cluster-b"}
         sanitized = sanitize_status_evidence({

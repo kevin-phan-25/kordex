@@ -162,11 +162,100 @@ def ready_relay_endpoint_observations(endpoint_slices: object, service_name: str
                 "addresses": [address for address in endpoint["addresses"] if isinstance(address, str)],
                 "targetKind": target.get("kind"),
                 "targetName": target.get("name"),
+                "targetUID": target.get("uid"),
                 "ready": conditions.get("ready") is True,
                 "serving": conditions.get("serving"),
                 "terminating": conditions.get("terminating"),
             })
     return observations
+
+
+def relay_restart_recovery_state(snapshot: object, old_pod_uids: set[str]) -> dict[str, Any]:
+    """Require a reconciled replacement Pod to be the sole ready serving endpoint.
+
+    Kubernetes rolling updates can briefly retain the previous Ready Pod after
+    the replacement has become Ready and the Service has switched endpoints.
+    That draining Pod is safe only while it is terminating and is no longer a
+    ready Service endpoint. Do not confuse its API-object lifetime with the
+    identity of the process currently serving relay traffic.
+    """
+    if not isinstance(snapshot, Mapping):
+        raise RuntimeError("relay restart snapshot is invalid")
+    deployment = snapshot.get("deployment")
+    pods = snapshot.get("pods")
+    service = snapshot.get("service")
+    if not isinstance(deployment, Mapping) or not isinstance(pods, list) or not isinstance(service, Mapping):
+        raise RuntimeError("relay restart snapshot is incomplete")
+
+    deployment_reconciled = (
+        type(deployment.get("generation")) is int
+        and deployment.get("observedGeneration") == deployment.get("generation")
+        and deployment.get("replicas") == 1
+        and deployment.get("readyReplicas") == 1
+        and deployment.get("updatedReplicas") == 1
+    )
+    replacements = [
+        pod for pod in pods
+        if isinstance(pod, Mapping)
+        and isinstance(pod.get("uid"), str)
+        and pod.get("uid") not in old_pod_uids
+        and pod.get("phase") == "Running"
+        and pod.get("ready") is True
+        and pod.get("deletionTimestamp") is None
+    ]
+    replacement = replacements[0] if len(replacements) == 1 else None
+
+    old_pods = [
+        pod for pod in pods
+        if isinstance(pod, Mapping) and isinstance(pod.get("uid"), str) and pod.get("uid") in old_pod_uids
+    ]
+    old_not_draining = [
+        pod.get("uid") for pod in old_pods
+        if pod.get("phase") not in {"Succeeded", "Failed"}
+        and pod.get("deletionTimestamp") is None
+        and not (isinstance(pod.get("containers"), list) and pod["containers"]
+                 and all(isinstance(container, Mapping) and container.get("terminated") is True
+                         for container in pod["containers"]))
+    ]
+    old_active_draining = [
+        pod.get("uid") for pod in old_pods
+        if pod.get("phase") not in {"Succeeded", "Failed"}
+        and pod.get("deletionTimestamp") is not None
+        and not (isinstance(pod.get("containers"), list) and pod["containers"]
+                 and all(isinstance(container, Mapping) and container.get("terminated") is True
+                         for container in pod["containers"]))
+    ]
+    endpoints = service.get("endpoints")
+    if not isinstance(endpoints, list):
+        endpoints = []
+    endpoint_replacement = (
+        replacement is not None
+        and len(endpoints) == 1
+        and isinstance(endpoints[0], Mapping)
+        and endpoints[0].get("targetKind") == "Pod"
+        and endpoints[0].get("targetUID") == replacement.get("uid")
+        and endpoints[0].get("ready") is True
+        and endpoints[0].get("serving") is True
+        and endpoints[0].get("terminating") is not True
+        and service.get("readyEndpoints") == 1
+    )
+    old_endpoint_uids = sorted({
+        str(endpoint.get("targetUID")) for endpoint in endpoints
+        if isinstance(endpoint, Mapping) and isinstance(endpoint.get("targetUID"), str)
+        and endpoint.get("targetUID") in old_pod_uids
+    })
+    return {
+        "accepted": deployment_reconciled and replacement is not None and not old_not_draining and endpoint_replacement,
+        "deploymentReconciled": deployment_reconciled,
+        "replacementPodReady": replacement is not None,
+        "replacementPodUID": replacement.get("uid") if replacement is not None else None,
+        "readyServiceEndpointCount": service.get("readyEndpoints", 0),
+        "endpointTargetsReplacement": endpoint_replacement,
+        "oldPodStillRunningButDraining": bool(old_active_draining),
+        "oldPodDrainingUIDs": sorted(str(uid) for uid in old_active_draining),
+        "oldPodNotDrainingUIDs": sorted(str(uid) for uid in old_not_draining),
+        "oldPodServingEndpointUIDs": old_endpoint_uids,
+    }
 
 
 def active_old_relay_pod_uids(old_uids: set[str], pod_observations: object) -> list[str]:

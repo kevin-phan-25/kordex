@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import pexpect
+import re
 import time
 import tempfile
 from typing import Any, Callable, Mapping, Sequence
@@ -358,6 +359,39 @@ def status_retryable_freshness(evidence: Mapping[str, Any]) -> bool:
         and evidence.get("clusterIdsMatchExpected") is True
         and evidence.get("allIdentityValid") is True
     )
+
+
+def classify_keycloak_auth_log(log_text: object, *, query_succeeded: bool = True) -> dict[str, Any]:
+    """Keep only allowlisted Keycloak authorization rejection categories."""
+    if not query_succeeded or not isinstance(log_text, str):
+        return {"querySucceeded": False, "relevantLineCount": 0, "errorCategories": []}
+    category_patterns = (
+        (r"error[=\" ]+invalid_redirect_uri", "invalid_redirect_uri"),
+        (r"error[=\" ]+invalid_client", "invalid_client"),
+        (r"error[=\" ]+invalid_request", "invalid_request"),
+        (r"error[=\" ]+invalid_code_challenge", "invalid_code_challenge"),
+        (r"error[=\" ]+invalid_code_verifier", "invalid_code_verifier"),
+        (r"error[=\" ]+invalid_scope", "invalid_scope"),
+        (r"error[=\" ]+client_not_found", "client_not_found"),
+        (r"error[=\" ]+expired_code", "expired_code"),
+        (r"error[=\" ]+invalid_user_credentials", "invalid_user_credentials"),
+        (r"invalid parameter\s*:\s*redirect_uri", "invalid_parameter_redirect_uri"),
+        (r"invalid parameter\s*:\s*code_challenge", "invalid_parameter_code_challenge"),
+    )
+    relevant_lines = [
+        line.lower() for line in log_text.splitlines()[-300:]
+        if "login_error" in line.lower() or "failed authentication" in line.lower()
+        or "invalid parameter" in line.lower()
+    ]
+    categories: set[str] = set()
+    for line in relevant_lines:
+        category = next((name for pattern, name in category_patterns if re.search(pattern, line)), None)
+        categories.add(category or "unclassified_auth_rejection")
+    return {
+        "querySucceeded": True,
+        "relevantLineCount": len(relevant_lines),
+        "errorCategories": sorted(categories),
+    }
 
 
 def write_partial_journey_evidence(
