@@ -325,8 +325,10 @@ def build_candidate(args: argparse.Namespace) -> Path:
                                  release.IMAGE_PREFIX + component)
     release.verify_candidate_set(evidence_root, args.release_tag, args.source_commit)
     bundle = output / "bundle"
-    release.build_release_package(source_tree, REPOSITORY, evidence_root, bundle,
-                                  args.release_tag, args.source_commit, candidate=True)
+    release.build_release_package(
+        source_tree, REPOSITORY, evidence_root, bundle, args.release_tag, args.source_commit,
+        candidate=True, support_image_evidence_dir=args.support_image_evidence_dir,
+    )
     signing_dir = bundle / "signing"
     signing_dir.mkdir(mode=0o700)
     shutil.copyfile(args.signing_public_key, signing_dir / "community-local-candidate.pub")
@@ -387,6 +389,8 @@ def main() -> int:
     parser.add_argument("--signing-key", type=Path, required=True)
     parser.add_argument("--signing-public-key", type=Path, required=True)
     parser.add_argument("--password-file", type=Path, required=True)
+    parser.add_argument("--support-image-evidence-dir", type=Path, required=True,
+                        help="private scan/SBOM evidence for the exact locked Quickstart support images")
     args = parser.parse_args()
     try:
         output = build_candidate(args)

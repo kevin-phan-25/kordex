@@ -5,13 +5,11 @@ qualification workstation. It stores all archives and installer files under
 `~/.local/state/kordex/private-candidates/`. It does not use GitHub Actions
 artifacts, a registry, GCP, or Enterprise source.
 
-The next candidate is `v0.7.0-rc.15` from integrated product source
-`8975e4e139584fc5db1e760c87934d8cf63c206e`. It contains the reviewed
-customer-ready packaging and read-only authorization changes. RC8 through RC14
-remain unchanged historical candidates. The local release tool records its own
-source commit separately from the product source commit; the candidate
-provenance must identify `8975e4e139584fc5db1e760c87934d8cf63c206e` as product
-source even when the release-tooling commit is newer.
+The current private candidate is `v0.7.0-rc.16`, bound to product source
+`e608d924f3b1ad26030f41cc65dbb9a33f060f2d`. The release tool records its own
+revision separately; the candidate manifest and image provenance must continue
+to name the exact product source even when packaging tooling is newer. Keep
+those revisions distinct in the evidence.
 
 ## Install the pinned local tools
 
@@ -21,12 +19,10 @@ From a clean checkout of the protected release tooling:
 bash scripts/acquire_community_local_tools.sh
 ```
 
-The tool lock pins Buildah 1.45.2, Go 1.26.12, Helm 3.19.0, kubectl 1.36.4,
-Trivy 0.69.3, Cosign 3.1.4, Python 3.12, PyYAML 6.0.2, and jsonschema 4.23.0.
-The acquisition script verifies downloaded archive checksums and verifies the
-Cosign release with the Cosign installer bootstrap binary pinned by the
-Community workflow. The five application Dockerfiles continue to use the
-existing digest-pinned base images and `verify_container_base_lock.py` gate.
+The tool lock records the supported versions and checksums. The acquisition
+script verifies downloaded archive checksums and the Cosign release. The five
+application Dockerfiles continue to use digest-pinned base images and the
+`verify_container_base_lock.py` gate.
 
 ## Create a separate local candidate signer
 
@@ -48,21 +44,26 @@ ledger. Never copy the private key or password into a candidate bundle.
 
 ## Build and verify once
 
-Run this only after the CI correction and local-candidate contract tests pass
-on the protected, merged tooling commit:
+Run this only after the local-candidate contract tests pass on the integrated
+packaging-tool revision. `SUPPORT_IMAGE_EVIDENCE` must point to owner-private
+scan evidence for the exact images in the product source lock. The packager
+checks both platform SBOMs for each image against the locked index and platform
+manifest digests. A private candidate records failed vulnerability policy
+results for review; public packaging rejects those results.
 
 ```sh
 export PATH="$HOME/.local/state/kordex/private-candidates/tools/bin:$PATH"
-OUTPUT="$HOME/.local/state/kordex/private-candidates/v0.7.0-rc.15-8975e4e-$(date -u +%Y%m%dT%H%M%SZ)"
+OUTPUT="$HOME/.local/state/kordex/private-candidates/v0.7.0-rc.16-e608d92-$(date -u +%Y%m%dT%H%M%SZ)"
 "$HOME/.local/state/kordex/private-candidates/tools/venv/bin/python" \
   scripts/build_community_local_candidate.py \
-  --release-tag v0.7.0-rc.15 \
-  --source-commit 8975e4e139584fc5db1e760c87934d8cf63c206e \
+  --release-tag v0.7.0-rc.16 \
+  --source-commit e608d924f3b1ad26030f41cc65dbb9a33f060f2d \
   --source-root "$PWD" \
   --output "$OUTPUT" \
   --signing-key "$HOME/.local/state/kordex/private-candidates/signing/community-local-candidate.key" \
   --signing-public-key "$HOME/.local/state/kordex/private-candidates/signing/community-local-candidate.pub" \
-  --password-file "$HOME/.local/state/kordex/private-candidates/signing/community-local-candidate.password"
+  --password-file "$HOME/.local/state/kordex/private-candidates/signing/community-local-candidate.password" \
+  --support-image-evidence-dir "$SUPPORT_IMAGE_EVIDENCE"
 ```
 
 The build creates five OCI archives locally and derives each digest from its OCI
@@ -73,7 +74,9 @@ archive's image digest, validates the CycloneDX SBOM against the pinned schema,
 signs and verifies the image archive and source statement, and signs and
 verifies local in-toto provenance and the SBOM attestation. It then assembles
 the digest-pinned installer, signs `release-manifest.json`, and checks
-`SHA256SUMS`. Provenance names Buildah as the builder, records the host/tooling
+`SHA256SUMS`. The signed manifest includes the six supporting-image SBOMs,
+platform manifest digests, scan database identity and sanitized findings.
+Provenance names Buildah as the builder, records the host/tooling
 environment, exact product commit, pinned base-image materials, and local OCI
 archive method. It explicitly records that the candidate has no GitHub OIDC
 attestation.
@@ -91,11 +94,8 @@ sha256sum -c SHA256SUMS
   --bundle release-manifest.sigstore.json release-manifest.json
 ```
 
-Do not copy these files to public GitHub Actions artifacts. The public release
-workflow requires explicit visibility confirmation and a protected approval
-before staging the frozen RC8 archives; those Actions artifacts are readable by
-repository readers and are not private. That workflow does not build or accept
-the RC9 or RC10 local candidates. It no longer creates a “private” installer in the
-public repository. Public promotion of a local candidate requires separate
-owner approval for the exact manifest, followed by an explicitly approved
-publication process; this local build procedure performs no upload.
+Do not copy these files to public GitHub Actions artifacts. The workflow's
+artifacts are readable by repository readers and are not private. Public
+promotion requires the release gates and owner distribution authorization for
+the exact manifest, followed by the approved publication process; this local
+build procedure performs no upload.
