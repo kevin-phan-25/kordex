@@ -5,6 +5,7 @@ import base64
 import io
 import json
 import os
+import re
 import subprocess
 import tarfile
 import tempfile
@@ -525,6 +526,8 @@ class CommunityReleaseContractTests(unittest.TestCase):
             start_here = (output / "START-HERE.md").read_text(encoding="utf-8")
             self.assertIn("sha256sum -c SHA256SUMS", start_here)
             self.assertIn("does not identify who produced the archive", " ".join(start_here.split()))
+            self.assertIn("](docs/community-release-supply-chain.md)", start_here)
+            self.assertIn("](docs/community-known-limitations.md)", start_here)
             self.assertTrue((output / "docs/community-release-supply-chain.md").is_file())
             self.assertIn("--cluster-name eval-cluster-2", start_here)
             self.assertNotIn("Within ~30 seconds", start_here)
@@ -557,7 +560,9 @@ class CommunityReleaseContractTests(unittest.TestCase):
             connect_plan = json.loads(connect_dry_run.stdout)["plan"]["command"]
             agent_chart = next(row["helmChart"] for row in manifest["components"] if row["component"] == "agent")
             self.assertEqual(connect_plan[4], str(output / agent_chart))
-            self.assertFalse((output / "docs" / "START-HERE.md").exists())
+            self.assertTrue((output / "docs" / "START-HERE.md").is_file())
+            packaged_quickstart = (output / "docs/community-quickstart.md").read_text(encoding="utf-8")
+            self.assertIn("[START-HERE](START-HERE.md)", packaged_quickstart)
             self.assertFalse(any(output.rglob("__pycache__")), "packaged commands must not mutate the verified bundle")
             artifact_results = install_preflight.check_artifact_integrity(output, "linux/amd64")
             artifact_errors = [item for item in artifact_results if item.status == "ERROR"]
@@ -789,10 +794,38 @@ class CommunityReleaseContractTests(unittest.TestCase):
             self.assertTrue((output / "docs/community-quickstart.md").is_file())
             self.assertTrue((output / "docs/community-uninstall.md").is_file())
             self.assertTrue((output / "docs/community-capability-matrix.md").is_file())
+            for name in ("community-preview-readiness.md", "community-troubleshooting.md",
+                         "community-upgrades.md", "community-backup-restore.md",
+                         "community-known-limitations.md", "agent-registration-recovery.md"):
+                self.assertTrue((output / "docs" / name).is_file(), name)
+            for markdown in output.rglob("*.md"):
+                for target in re.findall(r"\[[^\]]*\]\(([^)]+)\)", markdown.read_text(encoding="utf-8")):
+                    target = target.split("#", 1)[0]
+                    if not target or target.startswith(("https://", "http://", "mailto:")):
+                        continue
+                    self.assertTrue((markdown.parent / target).resolve().exists(),
+                                    f"broken packaged link in {markdown.relative_to(output)}: {target}")
             self.assertTrue((output / "docs/secure-diagnostics.md").is_file())
             self.assertTrue((output / "docs/installer-preflight.md").is_file())
+            self.assertTrue((output / "tools/backup-postgres.sh").is_file())
+            self.assertTrue((output / "tools/restore-drill.sh").is_file())
+            for script_name in ("backup-postgres.sh", "restore-drill.sh"):
+                subprocess.run(["bash", "-n", str(output / "tools" / script_name)],
+                               check=True, capture_output=True, text=True)
+            self.assertEqual(manifest["tools"]["backupPostgres"]["sha256"],
+                             hashlib.sha256((output / "tools/backup-postgres.sh").read_bytes()).hexdigest())
+            migration_names = sorted(path.name for path in (output / "control-plane/migrations").glob("*.sql"))
+            migration_versions = [int(name.split("_", 1)[0]) for name in migration_names]
+            self.assertEqual(migration_versions, list(range(1, len(migration_names) + 1)))
+            self.assertEqual(manifest["tools"]["restoreDrill"]["migrationCount"], len(migration_names))
+            self.assertTrue((output / "control-plane/migrations/001_foundation.sql").is_file())
             self.assertEqual(manifest["installers"]["quickstart"], "docs/community-quickstart.md")
             self.assertEqual(manifest["installers"]["uninstall"], "docs/community-uninstall.md")
+            self.assertEqual(manifest["installers"]["previewReadiness"], "docs/community-preview-readiness.md")
+            self.assertEqual(manifest["installers"]["troubleshooting"], "docs/community-troubleshooting.md")
+            self.assertEqual(manifest["installers"]["upgradeStatus"], "docs/community-upgrades.md")
+            self.assertEqual(manifest["installers"]["backupRestore"], "docs/community-backup-restore.md")
+            self.assertEqual(manifest["installers"]["knownLimitations"], "docs/community-known-limitations.md")
             capability_matrix = (output / "docs/community-capability-matrix.md").read_text()
             self.assertIn(f"Candidate: `{release.RELEASE_TAG}`", capability_matrix)
             self.assertIn(f"Source revision: `{release.SOURCE_COMMIT}`", capability_matrix)

@@ -4,6 +4,12 @@ This guide is for a disposable evaluation cluster. Use only a published,
 verified Community candidate. Candidate qualification is not production
 qualification.
 
+For the packaged one-command path, start with [START-HERE](START-HERE.md). No
+Community bundle is currently authorized for public download. Check the
+[capability matrix](community-capability-matrix.md) and
+[known limitations](community-known-limitations.md) for the exact tested
+scope.
+
 ## Prerequisites
 
 - A supported Kubernetes cluster and `kubectl` configured for the intended

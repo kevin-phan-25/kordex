@@ -64,11 +64,15 @@ identity, database, registry, certificates, secrets, and signing keys.
 
 ## Current boundaries and missing proof
 
-- The repository has separate Helm charts for control plane, dashboard, agent,
-  and operator. The control-plane chart includes API/scheduler workloads and a
-  migration hook. PostgreSQL, OIDC, ingress controllers, certificates, and
-  customer secret management remain external; there is no umbrella chart or
-  single-command installer.
+- The Community evaluation bundle has a single-command Quickstart CLI for a
+  disposable Hub and read-only cluster enrollment; its exact-source journey is
+  recorded in [Community Preview readiness](community-preview-readiness.md).
+  This is not the production deployment path. Production still uses separate
+  Helm charts for control plane, dashboard, agent, and operator. The
+  control-plane chart includes API/scheduler workloads and a migration hook.
+  PostgreSQL, OIDC, ingress controllers, certificates, and customer secret
+  management remain external; a single-command installer for that
+  customer-provided production profile is not qualified.
 - Existing docs cover hub configuration, chart values, offline verification,
   enrollment, and operator operation. The sequence above still requires
   customer-specific values, secret provisioning, database services, ingress,

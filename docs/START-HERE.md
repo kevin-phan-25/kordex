@@ -2,6 +2,8 @@
 
 Get from a verified KORDEX bundle to your first live cluster inventory in one linear path. Run these commands from the extracted, verified release directory; no source checkout is required.
 
+**Release status:** no Community bundle is currently authorized for public download. Use only a privately approved, exact-source candidate. The tested Quickstart journey is disposable-environment evidence, not production qualification.
+
 > **Safety by default:** Quickstart installs KORDEX in **read-only Observer mode**. It never enables node maintenance, never prints generated secrets, never disables TLS verification, and never creates cloud resources.
 
 ---
@@ -25,7 +27,7 @@ sha256sum -c SHA256SUMS
 
 The checksum file detects changed or incomplete package contents; it does not
 identify who produced the archive. Verify the image signatures and provenance
-using [Community release supply-chain verification](docs/community-release-supply-chain.md)
+using [Community release supply-chain verification](community-release-supply-chain.md)
 before installing. Stop if a checksum, signature, provenance identity, or image
 digest does not match.
 
@@ -103,7 +105,11 @@ Safe uninstall removes the Hub Helm release while preserving CRDs and safety sta
 ---
 
 ## Next Guides (When You Need Them)
-- **Production & External Dependencies:** [Control-Plane Deployment](community-private-registry.md) · [Hardening Assessment](hardening-assessment.md)
+- **Troubleshooting:** [Community troubleshooting](community-troubleshooting.md) · [KORDEX Doctor](kordex-doctor.md)
+- **Upgrade boundary:** [Community upgrade status](community-upgrades.md)
+- **Backup and restore:** [Community backup/restore](community-backup-restore.md)
+- **Known limits and tested scope:** [Known limitations](community-known-limitations.md) · [Capability matrix](community-capability-matrix.md) · [Preview readiness evidence](community-preview-readiness.md)
+- **Production & External Dependencies:** [Control-Plane Deployment](community-private-registry.md)
 - **Air-Gapped & Offline Bundles:** [Air-Gapped Deployment](air-gapped-deployment.md)
 - **Disconnected Cluster Recovery:** [Agent Registration Recovery](agent-registration-recovery.md) · `./scripts/kordex-recover-cluster`
 - **Preflight & Diagnostics:** [Kordex Doctor](kordex-doctor.md) · [Installer Preflight](installer-preflight.md)
