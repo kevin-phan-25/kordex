@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import io
 import json
@@ -155,8 +156,43 @@ def collect_candidate_evidence(evidence_dir: Path, tag: str, source_commit: str)
     return result
 
 
+def _validate_support_scan_database_freshness(vulnerability_db: dict,
+                                               *, now: datetime | None = None) -> None:
+    """Require Trivy DB identity timestamps to show a downloaded, unexpired database."""
+    metadata = vulnerability_db.get("metadata")
+    if not isinstance(metadata, dict):
+        raise ReleaseError("supporting-image vulnerability database freshness metadata is missing")
+
+    parsed: dict[str, datetime] = {}
+    for field in ("UpdatedAt", "DownloadedAt", "NextUpdate"):
+        value = metadata.get(field)
+        if not isinstance(value, str) or not value:
+            raise ReleaseError(f"supporting-image vulnerability database {field} timestamp is missing")
+        try:
+            timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ReleaseError(f"supporting-image vulnerability database {field} timestamp is invalid") from exc
+        if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+            raise ReleaseError(f"supporting-image vulnerability database {field} timestamp has no timezone")
+        parsed[field] = timestamp.astimezone(timezone.utc)
+
+    reference_time = now or datetime.now(timezone.utc)
+    if reference_time.tzinfo is None or reference_time.utcoffset() is None:
+        raise ValueError("support-image scan validation time must be timezone-aware")
+    reference_time = reference_time.astimezone(timezone.utc)
+    if parsed["UpdatedAt"] > reference_time or parsed["DownloadedAt"] > reference_time:
+        raise ReleaseError("supporting-image vulnerability database timestamps are in the future")
+    if parsed["DownloadedAt"] < parsed["UpdatedAt"]:
+        raise ReleaseError("supporting-image vulnerability database was downloaded before it was updated")
+    if parsed["NextUpdate"] <= parsed["UpdatedAt"]:
+        raise ReleaseError("supporting-image vulnerability database update window is invalid")
+    if parsed["NextUpdate"] <= reference_time:
+        raise ReleaseError("supporting-image vulnerability database is stale")
+
+
 def collect_support_image_evidence(evidence_dir: Path, image_lock_path: Path,
-                                   tag: str, source_commit: str) -> dict:
+                                   tag: str, source_commit: str,
+                                   *, now: datetime | None = None) -> dict:
     """Validate and sanitize the SBOM/scan evidence for Quickstart's locked images."""
     if evidence_dir.is_symlink() or not evidence_dir.is_dir():
         raise ReleaseError("supporting-image evidence directory is missing or unsafe")
@@ -184,6 +220,7 @@ def collect_support_image_evidence(evidence_dir: Path, image_lock_path: Path,
             or not re.fullmatch(r"[a-f0-9]{64}", vulnerability_db["fileSha256"])
             or not isinstance(policy, str) or not policy):
         raise ReleaseError("supporting-image scan identity or policy is incomplete")
+    _validate_support_scan_database_freshness(vulnerability_db, now=now)
 
     index_rows = [row for row in index.get("components", [])
                   if isinstance(row, dict) and row.get("scope") == "quickstart-support-image"]

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import base64
+from datetime import datetime, timedelta, timezone
 import io
 import json
 import os
@@ -122,7 +123,8 @@ def candidate_evidence_fixture(directory: Path, *, private_layer_path: str | Non
 
 
 def support_image_evidence_fixture(directory: Path, *, mutate: str | None = None,
-                                   policy_fail: bool = True) -> Path:
+                                   policy_fail: bool = True,
+                                   database_now: datetime | None = None) -> Path:
     root = directory / "support-image-evidence"
     sbom_dir = root / "locked-support-sboms"
     sbom_dir.mkdir(parents=True)
@@ -175,11 +177,27 @@ def support_image_evidence_fixture(directory: Path, *, mutate: str | None = None
         scan_rows.pop()
     if mutate == "extra-alternative-scan":
         scan_rows.append({"image": "postgres-alpine-current", "platform": "linux/amd64"})
+    db_now = database_now or datetime.now(timezone.utc)
+    db_metadata = {
+        "UpdatedAt": (db_now - timedelta(hours=2)).isoformat().replace("+00:00", "Z"),
+        "DownloadedAt": (db_now - timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+        "NextUpdate": (db_now + timedelta(hours=23)).isoformat().replace("+00:00", "Z"),
+    }
+    if mutate == "missing-db-freshness":
+        db_metadata = {}
+    elif mutate == "malformed-db-freshness":
+        db_metadata["UpdatedAt"] = "not-a-timestamp"
+    elif mutate == "future-db-freshness":
+        db_metadata["UpdatedAt"] = (db_now + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    elif mutate == "expired-db-freshness":
+        db_metadata["NextUpdate"] = (db_now - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+    elif mutate == "unordered-db-freshness":
+        db_metadata["DownloadedAt"] = (db_now - timedelta(hours=3)).isoformat().replace("+00:00", "Z")
     (root / "scan-evidence.json").write_text(json.dumps({
         "schemaVersion": 1, "scannerVersion": "Trivy 0.77.0",
         "scannerImageDigest": "sha256:" + "a" * 64,
         "vulnerabilityDatabase": {"registryManifestDigest": "sha256:" + "b" * 64,
-                                "fileSha256": "c" * 64},
+                                "fileSha256": "c" * 64, "metadata": db_metadata},
         "scanPolicy": "all severities; no suppressions", "scans": scan_rows,
     }))
     return root
@@ -1110,6 +1128,28 @@ class SupportingImageEvidenceTests(unittest.TestCase):
                         evidence_dir, SOURCE_ROOT / "scripts/quickstart-images.lock.json",
                         release.RELEASE_TAG, release.SOURCE_COMMIT,
                     )
+
+    def test_support_image_scan_rejects_missing_stale_future_and_malformed_database_freshness(self) -> None:
+        for mutation in ("missing-db-freshness", "malformed-db-freshness", "future-db-freshness",
+                         "expired-db-freshness", "unordered-db-freshness"):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as temp:
+                evidence_dir = support_image_evidence_fixture(Path(temp), mutate=mutation)
+                with self.assertRaisesRegex(release.ReleaseError, "vulnerability database"):
+                    release.collect_support_image_evidence(
+                        evidence_dir, SOURCE_ROOT / "scripts/quickstart-images.lock.json",
+                        release.RELEASE_TAG, release.SOURCE_COMMIT,
+                    )
+
+    def test_support_image_scan_database_freshness_is_deterministic(self) -> None:
+        now = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as temp:
+            evidence_dir = support_image_evidence_fixture(Path(temp), database_now=now)
+            evidence = release.collect_support_image_evidence(
+                evidence_dir, SOURCE_ROOT / "scripts/quickstart-images.lock.json",
+                release.RELEASE_TAG, release.SOURCE_COMMIT, now=now,
+            )
+            self.assertEqual(len(evidence["images"]), 6)
+            self.assertTrue(evidence["scan"]["vulnerabilityDatabase"]["metadata"]["NextUpdate"])
 
     def test_public_release_fails_closed_without_complete_passing_support_scans(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
