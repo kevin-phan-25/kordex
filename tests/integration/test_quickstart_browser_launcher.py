@@ -16,6 +16,8 @@ from pathlib import Path
 from scripts.quickstart_browser_launcher import (
     browser_launcher_script,
     chromium_network_error_code,
+    oidc_authorization_request_observation,
+    oidc_http_error_category,
     oidc_response_observation,
     safe_browser_route,
     safe_oidc_document_state,
@@ -73,6 +75,38 @@ class BrowserDiagnosticTests(unittest.TestCase):
             issuer + "/protocol/openid-connect/auth?state=secret",
             issuer, 200, "application/octet-stream",
         )["contentType"], "other")
+
+    def test_oidc_authorization_request_diagnostic_never_emits_pkce_secrets(self) -> None:
+        issuer = "https://keycloak.localhost:30443/realms/kordex"
+        url = issuer + "/protocol/openid-connect/auth?" + (
+            "client_id=kordex-dashboard&response_type=code&scope=openid%20profile%20email"
+            "&redirect_uri=http%3A%2F%2F127.0.0.1%3A8765%2Fcallback%3Fsafe%3Dno"
+            "&state=private-state&nonce=private-nonce&code_challenge=" + "A" * 43
+            + "&code_challenge_method=S256"
+        )
+        observed = oidc_authorization_request_observation(url, issuer)
+        self.assertIsNotNone(observed)
+        assert observed is not None
+        self.assertTrue(observed["clientIdMatches"])
+        self.assertTrue(observed["responseTypeIsCode"])
+        self.assertEqual(observed["redirectUri"], "http://127.0.0.1:8765/callback")
+        self.assertTrue(observed["scopeContainsOpenid"])
+        self.assertTrue(observed["statePresent"])
+        self.assertTrue(observed["noncePresent"])
+        self.assertTrue(observed["codeChallengeLooksS256"])
+        serialized = json.dumps(observed)
+        for secret in ("private-state", "private-nonce", "A" * 43, "safe=no"):
+            self.assertNotIn(secret, serialized)
+        self.assertIsNone(oidc_authorization_request_observation(
+            url.replace("keycloak.localhost", "attacker.invalid"), issuer,
+        ))
+
+    def test_oidc_error_response_classification_is_allowlisted(self) -> None:
+        body = "<html>We are sorry. Invalid parameter: redirect_uri. token=private-value</html>"
+        self.assertEqual(oidc_http_error_category(400, body), "invalid_parameter_redirect_uri")
+        self.assertEqual(oidc_http_error_category(400, "Client not found: private-client"), "unknown_client")
+        self.assertEqual(oidc_http_error_category(400, "private arbitrary details"), "unclassified_http_4xx")
+        self.assertEqual(oidc_http_error_category(200, "invalid request"), "none")
 
     def test_oidc_document_diagnostic_only_keeps_allowlisted_markers(self) -> None:
         state = safe_oidc_document_state({

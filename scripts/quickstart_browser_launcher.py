@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import html
 import shlex
 import re
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 
 def safe_browser_route(url: str) -> str:
@@ -47,6 +48,83 @@ def oidc_response_observation(url: str, issuer_url: str, status: int,
     if media_type not in {"text/html", "application/json", "text/plain"}:
         media_type = "other"
     return {"route": safe_browser_route(url), "status": status, "contentType": media_type}
+
+
+def oidc_http_error_category(status: int, response_body: str) -> str:
+    """Classify only known, non-secret Keycloak authorization error markers."""
+    if type(status) is not int or not 400 <= status < 500:
+        return "none"
+    text = html.unescape(response_body[:8192]).lower()
+    parameter = re.search(r"invalid parameter\s*:\s*([a-z0-9_-]{1,40})", text)
+    if parameter:
+        known = {
+            "client_id", "redirect_uri", "response_type", "scope", "state",
+            "nonce", "code_challenge", "code_challenge_method", "response_mode",
+        }
+        name = parameter.group(1)
+        return f"invalid_parameter_{name}" if name in known else "invalid_parameter_other"
+    markers = (
+        ("invalid redirect uri", "invalid_redirect_uri"),
+        ("client not found", "unknown_client"),
+        ("invalid client", "invalid_client"),
+        ("unsupported response type", "unsupported_response_type"),
+        ("invalid scope", "invalid_scope"),
+        ("invalid request", "invalid_request"),
+    )
+    for marker, category in markers:
+        if marker in text:
+            return category
+    return "unclassified_http_4xx"
+
+
+def oidc_authorization_request_observation(url: str, issuer_url: str) -> dict[str, object] | None:
+    """Summarize PKCE request shape without emitting state, nonce, or challenge values."""
+    try:
+        parsed = urlsplit(url)
+        issuer = urlsplit(issuer_url)
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        issuer_port = issuer.port or (443 if issuer.scheme == "https" else 80)
+        params = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=64)
+    except (ValueError, TypeError):
+        return None
+    expected_path = f"{issuer.path.rstrip('/')}/protocol/openid-connect/auth"
+    if (parsed.scheme != "https" or issuer.scheme != "https"
+            or parsed.hostname != issuer.hostname or port != issuer_port
+            or parsed.path != expected_path):
+        return None
+
+    def one(name: str) -> str:
+        values = params.get(name, [])
+        return values[0] if len(values) == 1 else ""
+
+    known_names = {
+        "client_id", "redirect_uri", "response_type", "scope", "state", "nonce",
+        "code_challenge", "code_challenge_method", "prompt", "response_mode", "acr_values",
+    }
+    scope_values = one("scope").split()
+    challenge = one("code_challenge")
+    state = one("state")
+    nonce = one("nonce")
+    redirect_uri = one("redirect_uri")
+    challenge_method = one("code_challenge_method")
+    return {
+        "observedParameterNames": sorted(set(params) & known_names),
+        "duplicateParameterCount": sum(max(0, len(values) - 1) for values in params.values()),
+        "clientIdMatches": one("client_id") == "kordex-dashboard",
+        "responseTypeIsCode": one("response_type") == "code",
+        "redirectUri": safe_browser_route(redirect_uri) if redirect_uri else "missing",
+        "scopeContainsOpenid": "openid" in scope_values,
+        "unexpectedScopeCount": sum(value not in {"openid", "profile", "email"} for value in scope_values),
+        "statePresent": bool(state),
+        "stateLength": min(len(state), 256),
+        "noncePresent": bool(nonce),
+        "nonceLength": min(len(nonce), 256),
+        "codeChallengePresent": bool(challenge),
+        "codeChallengeLength": min(len(challenge), 256),
+        "codeChallengeLooksS256": challenge_method == "S256" and len(challenge) == 43
+        and re.fullmatch(r"[A-Za-z0-9_-]{43}", challenge) is not None,
+        "codeChallengeMethod": challenge_method if challenge_method in {"S256", "plain"} else "other",
+    }
 
 
 def safe_oidc_document_state(state: object) -> dict[str, object]:
