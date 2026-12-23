@@ -222,6 +222,26 @@ class CommunityReleaseContractTests(unittest.TestCase):
             path.write_text("# Kordex Community v0.7.0-rc.14\n\n## RC14 Candidate changes\n")
             release._validate_release_notes(path, "v0.7.0-rc.14")
 
+    def test_packaged_release_notes_contain_only_current_candidate_sections(self) -> None:
+        path = SOURCE_ROOT / "docs/releases/v0.7.0-rc.16.md"
+        packaged = release._package_current_release_notes(path, "v0.7.0-rc.16")
+        self.assertIn("## Candidate scope", packaged)
+        self.assertIn("## RC16 Candidate changes", packaged)
+        self.assertIn("## Qualification limits", packaged)
+        self.assertNotIn("## RC8 candidate changes", packaged)
+        self.assertNotIn("## RC7 candidate changes", packaged)
+        self.assertNotIn("## RC6 candidate changes", packaged)
+        self.assertNotIn("## RC5 candidate changes", packaged)
+        self.assertNotIn("Upgrade infrastructure. Not your risk.", packaged)
+        self.assertIn("Kubernetes Orchestrated Reliable Delegation with Enforced eXecution", packaged)
+        with tempfile.TemporaryDirectory() as temp:
+            altered = Path(temp) / "notes.md"
+            altered.write_text(path.read_text().replace(
+                "## Qualification limits", "## Unreviewed section\n\ntext\n\n## Qualification limits"
+            ))
+            with self.assertRaisesRegex(release.ReleaseError, "unexpected candidate sections"):
+                release._package_current_release_notes(altered, "v0.7.0-rc.16")
+
     def test_arm64_evidence_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             directory = evidence_fixture(Path(temp))
@@ -909,15 +929,11 @@ class CommunityReleaseContractTests(unittest.TestCase):
             self.assertTrue(release_notes.startswith(f"# Kordex Community {release.RELEASE_TAG}\n"))
             candidate_number = release.RELEASE_TAG.rsplit(".", 1)[1]
             self.assertIn(f"RC{candidate_number} Candidate changes", release_notes)
-            self.assertIn("RC7 candidate changes", release_notes)
-            self.assertIn("guided cluster onboarding flow as", release_notes)
-            self.assertIn("only `get` access to", release_notes)
-            self.assertIn("matches a fresh Metrics API observation", release_notes)
-            self.assertIn("unpaired private seed", release_notes)
-            self.assertIn("RC6 candidate changes", release_notes)
-            self.assertIn("bounded dashboard logout fallback", release_notes)
-            self.assertIn("RC5 still requires", release_notes)
-            self.assertIn("exact-artifact runtime verification", release_notes)
+            self.assertNotIn("## RC8 candidate changes", release_notes)
+            self.assertNotIn("## RC7 candidate changes", release_notes)
+            self.assertNotIn("## RC6 candidate changes", release_notes)
+            self.assertNotIn("## RC5 candidate changes", release_notes)
+            self.assertNotIn("Upgrade infrastructure. Not your risk.", release_notes)
             shell_blocks = installation.split("```sh\n")[1:]
             shell_blocks = [block.split("\n```", 1)[0] for block in shell_blocks]
             self.assertGreaterEqual(len(shell_blocks), 3)

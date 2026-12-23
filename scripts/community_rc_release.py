@@ -449,6 +449,65 @@ def _validate_release_notes(path: Path, tag: str) -> None:
         raise ReleaseError("release notes must contain a candidate-specific changes section")
 
 
+def _package_current_release_notes(path: Path, tag: str) -> str:
+    """Keep the candidate bundle's notes specific to its exact release tag.
+
+    Repository release notes may retain a historical narrative across RCs.
+    The customer bundle must not present previous RC sections as changes in
+    the current candidate. Preserve only the current scope, candidate changes,
+    and qualification limits; fail closed on unexpected level-two sections.
+    """
+    _validate_release_notes(path, tag)
+    text = path.read_text(encoding="utf-8")
+    match = re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+-rc\.([0-9]+)", tag)
+    if not match:
+        raise ReleaseError("release notes tag is not a candidate release")
+    expected_heading = f"RC{match.group(1)} Candidate changes"
+    lines = text.splitlines()
+    if not lines or lines[0] != f"# Kordex Community {tag}":
+        raise ReleaseError("release notes title does not match the candidate")
+    sections: list[tuple[str, list[str]]] = []
+    preamble: list[str] = []
+    current_title = ""
+    current_lines: list[str] = []
+    for line in lines[1:]:
+        if line.startswith("## "):
+            if current_title:
+                sections.append((current_title, current_lines))
+            current_title = line[3:].strip()
+            current_lines = []
+        elif current_title:
+            current_lines.append(line)
+        elif line.strip():
+            # Preserve factual product context but omit standalone marketing
+            # taglines from the customer bundle.
+            if not (line.startswith("**") and line.endswith("**")):
+                preamble.append(line)
+    if current_title:
+        sections.append((current_title, current_lines))
+    titles = [title for title, _ in sections]
+    unexpected = [title for title in titles
+                  if title not in {"Candidate scope", "Qualification limits"}
+                  and not re.fullmatch(r"RC[0-9]+ Candidate changes", title, re.IGNORECASE)]
+    if (unexpected
+            or titles.count(expected_heading) != 1
+            or titles.count("Candidate scope") != 1
+            or titles.count("Qualification limits") != 1):
+        raise ReleaseError("release notes contain missing, duplicate, or unexpected candidate sections")
+    output = [f"# Kordex Community {tag}", ""]
+    if preamble:
+        output.extend(preamble)
+        output.append("")
+    for title, content in sections:
+        if (re.fullmatch(r"RC[0-9]+ Candidate changes", title, re.IGNORECASE)
+                and title != expected_heading):
+            continue
+        output.extend((f"## {title}", "", *content))
+        if output[-1] != "":
+            output.append("")
+    return "\n".join(output).rstrip() + "\n"
+
+
 def _validate_assembled_metadata(output_dir: Path, tag: str, source_commit: str,
                                  images: list[dict]) -> None:
     import yaml
@@ -1263,8 +1322,8 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
         shutil.copyfile(migration, migrations_target / migration.name)
     shutil.copyfile(grants_source, tools_dir / "postgres-runtime-grants.sql")
     release_notes = docs_root / "docs" / "releases" / f"{tag}.md"
-    _validate_release_notes(release_notes, tag)
-    shutil.copyfile(release_notes, output_dir / "RELEASE_NOTES.md")
+    packaged_release_notes = _package_current_release_notes(release_notes, tag)
+    (output_dir / "RELEASE_NOTES.md").write_text(packaged_release_notes, encoding="utf-8")
     tools_dir = output_dir / "tools"
     tools_dir.mkdir(exist_ok=True)
     seed_source = source_root / "scripts" / "seed_agent_identity_secret.py"
