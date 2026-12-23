@@ -164,10 +164,36 @@ class QuickstartStatusEvidenceTests(unittest.TestCase):
             "allConnected": True,
         }
         self.assertTrue(status_retryable_freshness(base))
+
+        # A Hub/API restart may make a still-valid Agent briefly appear
+        # disconnected while it retries its next sync. The journey retries this
+        # only inside its existing fixed deadline and still requires a fresh,
+        # connected final snapshot.
+        disconnected = sanitize_status_evidence(
+            {"clusters": [
+                {"id": "restart-target", "connected": True, "apiConnected": True,
+                 "registrationLifecycleState": "Active", "agentIdentityStatus": "Valid",
+                 "observedAt": "2026-12-23T04:00:40Z", "lastHeartbeatAt": "2026-12-23T04:00:42Z"},
+                {"id": "temporarily-disconnected", "connected": False, "apiConnected": False,
+                 "registrationLifecycleState": "Active", "agentIdentityStatus": "Valid",
+                 "observedAt": "2026-12-23T03:59:40Z", "lastHeartbeatAt": "2026-12-23T03:59:45Z"},
+            ]},
+            expected_cluster_ids={"restart-target", "temporarily-disconnected"},
+            elapsed_seconds=0.1,
+            freshness_baseline=datetime(2026, 12, 23, 4, 0, tzinfo=timezone.utc),
+            freshness_cluster_ids={"restart-target"}, freshness_max_age_seconds=90,
+            freshness_observed_at=datetime(2026, 12, 23, 4, 1, tzinfo=timezone.utc),
+        )
+        self.assertEqual(disconnected["failedBoundary"], "cluster_disconnected")
+        self.assertTrue(disconnected["allIdentityValid"])
+        self.assertTrue(status_retryable_freshness(disconnected))
+
         for change in (
             {"processExitCode": 1}, {"timedOut": True}, {"statusPayloadValid": False},
             {"clusterIdsMatchExpected": False}, {"allIdentityValid": False},
-            {"allConnected": False}, {"failedBoundary": "browser_authentication"},
+            {"failedBoundary": "browser_authentication"},
+            {"failedBoundary": "agent_identity"},
+            {"failedBoundary": "status_command_timeout"},
         ):
             with self.subTest(change=change):
                 self.assertFalse(status_retryable_freshness({**base, **change}))

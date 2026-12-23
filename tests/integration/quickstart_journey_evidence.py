@@ -342,15 +342,21 @@ def _timestamp_is_current(value: object, observed_at: datetime, maximum_age_seco
 
 
 def status_retryable_freshness(evidence: Mapping[str, Any]) -> bool:
-    """Only retry a successful, authenticated status payload awaiting fresh reports."""
+    """Retry only valid, identity-authenticated freshness or reconnect observations.
+
+    A Hub restart can temporarily leave a cluster disconnected while its Agent
+    retries the next sync cycle. The caller must keep this inside its fixed
+    deadline and retain strict freshness/connected assertions on the final
+    snapshot. Authentication, identity, payload, process, and timeout failures
+    are never retryable here.
+    """
     return (
-        evidence.get("failedBoundary") == "inventory_freshness"
+        evidence.get("failedBoundary") in {"inventory_freshness", "cluster_disconnected"}
         and evidence.get("processExitCode") == 0
         and evidence.get("timedOut") is False
         and evidence.get("statusPayloadValid") is True
         and evidence.get("clusterIdsMatchExpected") is True
         and evidence.get("allIdentityValid") is True
-        and evidence.get("allConnected") is True
     )
 
 

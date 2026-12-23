@@ -2281,8 +2281,9 @@ def main() -> int:
         checkpoint_journey("hub_agent_restart", "agent_restart_ready", {"rolloutReady": True})
         agent_restart_ready_at = datetime.now(timezone.utc)
         # Agent sync runs immediately and then every 30s; an individual cycle is
-        # bounded at 60s. Allow that documented cycle to publish its report, but
-        # do not retry authentication, process, identity, or transport failures.
+        # bounded at 60s. Allow a valid, identity-authenticated disconnect or
+        # stale report to recover within this fixed deadline. Authentication,
+        # process, identity, and malformed-payload failures remain terminal.
         agent_sync_deadline = time.monotonic() + 90
         reconnect_diagnostic = None
         status_exit_code = None
