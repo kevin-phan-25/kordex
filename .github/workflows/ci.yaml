@@ -681,6 +681,15 @@ jobs:
           output: trivy-dashboard-${{ matrix.arch }}.json
           exit-code: '1'
           severity: HIGH,CRITICAL
+      - name: Capture scanner and vulnerability database metadata
+        if: always()
+        run: |
+          if command -v trivy >/dev/null 2>&1; then
+            trivy --version > "trivy-dashboard-${{ matrix.arch }}-version.txt"
+          else
+            printf 'Trivy binary unavailable; see failed scanner setup/scan step.\n' \
+              > "trivy-dashboard-${{ matrix.arch }}-version.txt"
+          fi
       - name: Generate CycloneDX SBOM for Dashboard runtime image
         uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
         with:
@@ -702,9 +711,9 @@ jobs:
             --component dashboard --source-commit "$GITHUB_SHA" \
             --image-config-digest "$image_config_digest" --sbom "$sbom" \
             --output "kordex-dashboard-${{ matrix.arch }}.sbom-manifest.json"
-          trivy --version > "trivy-dashboard-${{ matrix.arch }}-version.txt"
       - name: Retain Dashboard architecture qualification evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
         with:
           name: kordex-dashboard-${{ matrix.arch }}-runtime-${{ github.sha }}
           path: |
@@ -712,7 +721,7 @@ jobs:
             kordex-dashboard-${{ matrix.arch }}.sbom-manifest.json
             trivy-dashboard-${{ matrix.arch }}.json
             trivy-dashboard-${{ matrix.arch }}-version.txt
-          if-no-files-found: error
+          if-no-files-found: warn
 
   envtest:
     runs-on: ubuntu-latest
