@@ -21,7 +21,11 @@ import yaml
 from scripts import community_rc_release as release
 from scripts import build_community_local_candidate as local_candidate
 from scripts import kordex_install_preflight as install_preflight
-from scripts.community_compliance import ComplianceError, PROFILE_DISTRIBUTION_MODELS
+from scripts.community_compliance import (
+    ComplianceError,
+    PROFILE_DISTRIBUTION_MODELS,
+    _verify_supporting_oci_archive,
+)
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -235,6 +239,54 @@ def profile_b_lock_and_archives(directory: Path) -> tuple[Path, dict[tuple[str, 
     lock_path.write_text(json.dumps({"schemaVersion": 1, "images": images},
                                     sort_keys=True, indent=2) + "\n", encoding="utf-8")
     return lock_path, archive_rows
+
+
+def apk_database_oci_archive(path: Path, layers: list[list[tuple[str, bytes]]]) -> tuple[str, str]:
+    """Write a real two-layer OCI fixture and return its manifest/config digests."""
+    config = json.dumps({"os": "linux", "architecture": "amd64"},
+                        sort_keys=True, separators=(",", ":")).encode()
+    config_digest = "sha256:" + hashlib.sha256(config).hexdigest()
+    layer_descriptors = []
+    layer_blobs: list[tuple[str, bytes]] = []
+    for entries in layers:
+        stream = io.BytesIO()
+        with tarfile.open(fileobj=stream, mode="w") as layer:
+            for name, payload in entries:
+                member = tarfile.TarInfo(name)
+                member.size = len(payload)
+                layer.addfile(member, io.BytesIO(payload))
+        blob = stream.getvalue()
+        digest = "sha256:" + hashlib.sha256(blob).hexdigest()
+        layer_descriptors.append({
+            "mediaType": "application/vnd.oci.image.layer.v1.tar",
+            "digest": digest, "size": len(blob),
+        })
+        layer_blobs.append((digest, blob))
+    manifest = json.dumps({
+        "schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {"mediaType": "application/vnd.oci.image.config.v1+json",
+                   "digest": config_digest, "size": len(config)},
+        "layers": layer_descriptors,
+    }, sort_keys=True, separators=(",", ":")).encode()
+    manifest_digest = "sha256:" + hashlib.sha256(manifest).hexdigest()
+    index = json.dumps({
+        "schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [{
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "digest": manifest_digest, "size": len(manifest),
+            "platform": {"os": "linux", "architecture": "amd64"},
+        }],
+    }, sort_keys=True, separators=(",", ":")).encode()
+    blobs = [(manifest_digest, manifest), (config_digest, config), *layer_blobs]
+    with tarfile.open(path, "w") as archive:
+        entries = [("oci-layout", b'{"imageLayoutVersion":"1.0.0"}'), ("index.json", index)]
+        entries.extend((f"blobs/sha256/{digest.removeprefix('sha256:')}", blob)
+                       for digest, blob in blobs)
+        for name, payload in entries:
+            member = tarfile.TarInfo(name)
+            member.size = len(payload)
+            archive.addfile(member, io.BytesIO(payload))
+    return manifest_digest, config_digest
 
 
 def add_profile_b_supporting_evidence(compliance_root: Path, lock_path: Path,
@@ -1415,6 +1467,47 @@ class CommunityReleaseContractTests(unittest.TestCase):
 
 
 class SupportingImageEvidenceTests(unittest.TestCase):
+    def test_virtual_apk_database_respects_ancestor_whiteouts_and_layer_order(self) -> None:
+        installed = "lib/apk/db/installed"
+        package = (
+            "P:.postgresql-rundeps\nV:20261118.213219\nA:noarch\n"
+            "T:PostgreSQL build dependencies\n"
+        ).encode()
+        binding = {"name": ".postgresql-rundeps", "version": "20261118.213219"}
+        ancestor_markers = (
+            ".wh.lib", "lib/.wh.apk", "lib/apk/.wh.db", "lib/apk/db/.wh.installed",
+            ".wh..wh..opq", "lib/.wh..wh..opq", "lib/apk/.wh..wh..opq",
+            "lib/apk/db/.wh..wh..opq",
+        )
+        with tempfile.TemporaryDirectory(prefix="kordex-apk-whiteout-") as temp:
+            root = Path(temp)
+            for index, marker in enumerate(ancestor_markers):
+                with self.subTest(marker=marker):
+                    archive = root / f"removed-{index}.oci.tar"
+                    manifest, config = apk_database_oci_archive(
+                        archive, [[(installed, package)], [(marker, b"")]],
+                    )
+                    with self.assertRaisesRegex(ComplianceError, "no final APK installed-package database"):
+                        _verify_supporting_oci_archive(
+                            archive, platform="linux/amd64", platform_manifest_digest=manifest,
+                            config_digest=config, apk_virtual_package=binding,
+                        )
+
+            opaque = "lib/apk/.wh..wh..opq"
+            for index, entries in enumerate((
+                [(opaque, b""), (installed, package)],
+                [(installed, package), (opaque, b"")],
+            )):
+                with self.subTest(same_layer_opaque_order=index):
+                    archive = root / f"replacement-{index}.oci.tar"
+                    manifest, config = apk_database_oci_archive(
+                        archive, [[(installed, package)], entries],
+                    )
+                    _verify_supporting_oci_archive(
+                        archive, platform="linux/amd64", platform_manifest_digest=manifest,
+                        config_digest=config, apk_virtual_package=binding,
+                    )
+
     def test_exact_locked_support_image_sboms_and_scans_are_bound(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             evidence_dir = support_image_evidence_fixture(Path(temp))

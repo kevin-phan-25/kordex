@@ -306,6 +306,12 @@ def _verify_supporting_oci_archive(path: Path, *, platform: str,
             referenced_blobs = {f"blobs/sha256/{platform_manifest_digest.removeprefix('sha256:')}",
                                 f"blobs/sha256/{config_digest.removeprefix('sha256:')}"}
             apk_database: bytes | None = None
+            apk_scan_expanded_bytes = 0
+            apk_scan_entry_count = 0
+            apk_database_path = ("lib", "apk", "db", "installed")
+            apk_database_ancestors = {
+                apk_database_path[:index] for index in range(len(apk_database_path))
+            }
             for layer in layers:
                 layer_size = layer.get("size") if isinstance(layer, dict) else None
                 if (not isinstance(layer, dict) or not isinstance(layer.get("digest"), str)
@@ -320,30 +326,51 @@ def _verify_supporting_oci_archive(path: Path, *, platform: str,
                     layer_stream = archive.extractfile(layer_member)
                     if layer_stream is None:
                         raise ComplianceError("supporting OCI layer cannot be reopened for APK metadata verification")
+                    layer_apk_database: bytes | None = None
+                    layer_replaces_database = False
+                    layer_masks_lower_database = False
                     with tarfile.open(fileobj=layer_stream, mode="r|*") as layer_tar:
-                        expanded_layer_bytes = 0
-                        layer_entry_count = 0
                         for layer_entry in layer_tar:
-                            layer_entry_count += 1
-                            expanded_layer_bytes += max(layer_entry.size, 0)
-                            if (layer_entry_count > 100_000
-                                    or expanded_layer_bytes > OCI_LAYER_EXPANDED_SCAN_MAX_BYTES):
+                            apk_scan_entry_count += 1
+                            apk_scan_expanded_bytes += max(layer_entry.size, 0)
+                            if (apk_scan_entry_count > 100_000
+                                    or apk_scan_expanded_bytes > OCI_LAYER_EXPANDED_SCAN_MAX_BYTES):
                                 raise ComplianceError("supporting OCI layer exceeds APK metadata scan limits")
-                            layer_path = (layer_entry.name[2:] if layer_entry.name.startswith("./")
-                                          else layer_entry.name)
-                            if layer_path == "lib/apk/db/installed" and layer_entry.isfile():
-                                if layer_entry.size > OCI_METADATA_MAX_BYTES:
-                                    raise ComplianceError("APK installed database exceeds its metadata limit")
-                                db_stream = layer_tar.extractfile(layer_entry)
-                                if db_stream is None:
-                                    raise ComplianceError("APK installed database layer entry is unreadable")
-                                apk_database = db_stream.read(OCI_METADATA_MAX_BYTES + 1)
-                                if len(apk_database) > OCI_METADATA_MAX_BYTES:
-                                    raise ComplianceError("APK installed database exceeds its metadata limit")
-                            elif layer_path in {
-                                "lib/apk/db/.wh.installed", "lib/apk/db/.wh..wh..opq",
-                            }:
-                                apk_database = None
+                            raw_layer_path = layer_entry.name
+                            if (not raw_layer_path or raw_layer_path.startswith("/")
+                                    or "\\" in raw_layer_path
+                                    or any(part == ".." for part in raw_layer_path.split("/"))):
+                                raise ComplianceError("supporting OCI layer contains an unsafe path")
+                            layer_parts = tuple(part for part in raw_layer_path.split("/") if part not in {"", "."})
+                            if layer_parts == apk_database_path:
+                                layer_replaces_database = True
+                                if layer_entry.isfile():
+                                    if layer_entry.size > OCI_METADATA_MAX_BYTES:
+                                        raise ComplianceError("APK installed database exceeds its metadata limit")
+                                    db_stream = layer_tar.extractfile(layer_entry)
+                                    if db_stream is None:
+                                        raise ComplianceError("APK installed database layer entry is unreadable")
+                                    layer_apk_database = db_stream.read(OCI_METADATA_MAX_BYTES + 1)
+                                    if len(layer_apk_database) > OCI_METADATA_MAX_BYTES:
+                                        raise ComplianceError("APK installed database exceeds its metadata limit")
+                            if layer_parts and layer_parts[-1] == ".wh..wh..opq":
+                                opaque_directory = layer_parts[:-1]
+                                if opaque_directory in apk_database_ancestors:
+                                    layer_masks_lower_database = True
+                            elif layer_parts and layer_parts[-1].startswith(".wh."):
+                                deleted_name = layer_parts[-1][4:]
+                                deleted_path = (*layer_parts[:-1], deleted_name)
+                                if deleted_name and deleted_path in apk_database_ancestors | {apk_database_path}:
+                                    layer_masks_lower_database = True
+                            if layer_parts in apk_database_ancestors and layer_parts and not layer_entry.isdir():
+                                layer_masks_lower_database = True
+                    # OCI whiteouts and opaque markers affect only lower layers.
+                    # Process them after the whole layer so tar entry order cannot
+                    # erase a replacement database from this same layer.
+                    if layer_masks_lower_database:
+                        apk_database = None
+                    if layer_replaces_database:
+                        apk_database = layer_apk_database
             if blob_names != referenced_blobs:
                 raise ComplianceError("supporting OCI archive contains missing or unreferenced image blobs")
             if apk_virtual_package is not None:
