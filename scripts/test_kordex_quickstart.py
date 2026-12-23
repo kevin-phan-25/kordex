@@ -253,6 +253,60 @@ class TestKordexQuickstart(unittest.TestCase):
                         self.assertRegex(resolved["manifestDigest"], r"^sha256:[0-9a-f]{64}$")
                         self.assertRegex(resolved["configDigest"], r"^sha256:[0-9a-f]{64}$")
 
+    def test_quickstart_postgres_tls_ownership_uses_runtime_image_account(self) -> None:
+        command = qs.quickstart_postgres_tls_copy_command()
+        script = command[-1]
+        self.assertIn("uid=$(id -u postgres)", script)
+        self.assertIn("gid=$(id -g postgres)", script)
+        self.assertIn('chown "$uid:$gid"', script)
+
+        # Exercise the exact init-container shell path with harmless command
+        # stubs. This proves the image account is used for either UID family
+        # and that a root identity fails closed before changing file ownership.
+        for uid, gid in (("70", "70"), ("999", "999")):
+            with self.subTest(uid=uid, gid=gid), tempfile.TemporaryDirectory() as directory:
+                bin_dir = Path(directory) / "bin"
+                bin_dir.mkdir()
+                calls = Path(directory) / "calls"
+                id_script = bin_dir / "id"
+                id_script.write_text(
+                    "#!/bin/sh\n"
+                    "case \"$1:$2\" in\n"
+                    f"  -u:postgres) printf '%s\\n' '{uid}' ;;\n"
+                    f"  -g:postgres) printf '%s\\n' '{gid}' ;;\n"
+                    "  *) exit 2 ;;\n"
+                    "esac\n",
+                    encoding="utf-8",
+                )
+                for tool in ("cp", "chmod"):
+                    path = bin_dir / tool
+                    path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                    path.chmod(0o755)
+                chown = bin_dir / "chown"
+                chown.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$CALL_LOG\"\n", encoding="utf-8")
+                for path in (id_script, chown):
+                    path.chmod(0o755)
+                result = subprocess.run(
+                    ["/bin/sh", *command[1:]], check=False, capture_output=True, text=True,
+                    env={"PATH": str(bin_dir), "CALL_LOG": str(calls)},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"{uid}:{gid} /tls/server.key /tls/server.crt", calls.read_text())
+
+        with tempfile.TemporaryDirectory() as directory:
+            bin_dir = Path(directory) / "bin"
+            bin_dir.mkdir()
+            calls = Path(directory) / "calls"
+            id_script = bin_dir / "id"
+            id_script.write_text("#!/bin/sh\nprintf '0\\n'\n", encoding="utf-8")
+            id_script.chmod(0o755)
+            result = subprocess.run(
+                ["/bin/sh", *command[1:]], check=False, capture_output=True, text=True,
+                env={"PATH": str(bin_dir), "CALL_LOG": str(calls)},
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(calls.exists())
+
     def test_supporting_image_runtime_identity_binds_imported_alias_to_locked_oci_chain(self) -> None:
         lock = json.loads((Path(qs.ROOT) / "scripts/quickstart-images.lock.json").read_text())
         for name, entry in lock["images"].items():

@@ -18,7 +18,9 @@ from scripts.quickstart_browser_launcher import (
     chromium_network_error_code,
     oidc_authorization_request_observation,
     oidc_http_error_category,
+    oidc_response_correlation,
     oidc_response_observation,
+    safe_correlation_id,
     safe_browser_route,
     safe_oidc_document_state,
     select_oidc_flow_page,
@@ -56,12 +58,13 @@ class BrowserDiagnosticTests(unittest.TestCase):
         issuer = "https://keycloak.localhost:30443/realms/kordex"
         observed = oidc_response_observation(
             issuer + "/protocol/openid-connect/auth?client_id=private&state=secret",
-            issuer, 503, "text/html; charset=utf-8",
+            issuer, 503, "text/html; charset=utf-8", observed_at="2026-12-23T19:00:00Z",
         )
         self.assertEqual(observed, {
             "route": "https://keycloak.localhost:30443/realms/kordex/protocol/openid-connect/auth",
             "status": 503,
             "contentType": "text/html",
+            "observedAt": "2026-12-23T19:00:00Z",
         })
         self.assertIsNone(oidc_response_observation(
             "https://attacker.invalid/realms/kordex/protocol/openid-connect/auth?code=secret",
@@ -75,6 +78,24 @@ class BrowserDiagnosticTests(unittest.TestCase):
             issuer + "/protocol/openid-connect/auth?state=secret",
             issuer, 200, "application/octet-stream",
         )["contentType"], "other")
+
+    def test_oidc_response_retains_only_validated_correlation_identifiers(self) -> None:
+        request_id = "12345678-1234-4234-9234-123456789abc"
+        trace_id = "a" * 32
+        self.assertEqual(oidc_response_correlation({
+            "x-request-id": request_id,
+            "x-correlation-id": "state=secret",
+            "traceparent": f"00-{trace_id}-{'b' * 16}-01",
+            "set-cookie": "session=secret",
+        }), {"requestId": request_id, "traceId": trace_id})
+        self.assertIsNone(safe_correlation_id("state=secret"))
+        observed = oidc_response_observation(
+            "https://keycloak.localhost:30443/realms/kordex/protocol/openid-connect/auth",
+            "https://keycloak.localhost:30443/realms/kordex", 400, "text/html",
+            headers={"x-request-id": request_id, "set-cookie": "private"},
+        )
+        self.assertEqual(observed["requestId"], request_id)
+        self.assertNotIn("set-cookie", json.dumps(observed))
 
     def test_oidc_authorization_request_diagnostic_never_emits_pkce_secrets(self) -> None:
         issuer = "https://keycloak.localhost:30443/realms/kordex"
