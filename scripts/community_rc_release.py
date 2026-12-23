@@ -790,6 +790,7 @@ _BUNDLE_DOCUMENTS = {
     "community-backup-restore.md", "community-capability-matrix.md",
     "community-known-limitations.md", "community-preview-readiness.md",
     "community-private-registry.md", "community-quickstart.md",
+    "deployment-profiles.md",
     "community-release-supply-chain.md", "community-troubleshooting.md",
     "community-uninstall.md", "community-upgrades.md", "installer-preflight.md",
     "kordex-doctor.md", "kustomize-hub.md", "portable-private-relay.md",
@@ -1535,11 +1536,16 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
                  "air-gapped-deployment.md", "secure-diagnostics.md",
                  "installer-preflight.md", "remote-multisite-onboarding.md",
                  "portable-private-relay.md", "kordex-doctor.md",
-                 "agent-registration-recovery.md"):
+                 "agent-registration-recovery.md", "deployment-profiles.md"):
         source_doc = docs_root / "docs" / name
         if source_doc.is_symlink() or not source_doc.is_file():
             raise ReleaseError(f"customer-facing Community document is missing: {name}")
         shutil.copyfile(source_doc, docs_dir / name)
+    profile_doc = docs_dir / "deployment-profiles.md"
+    profile_text = profile_doc.read_text(encoding="utf-8")
+    profile_doc.write_text(profile_text.replace(
+        "[Helm](../deployments/helm/README.md)", "[Helm](../INSTALLATION.md)"
+    ), encoding="utf-8")
     start_here_source = docs_root / "docs" / "START-HERE.md"
     if start_here_source.is_symlink() or not start_here_source.is_file():
         raise ReleaseError("customer-facing START-HERE quickstart is missing")
@@ -1555,7 +1561,7 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
         "community-capability-matrix.md", "community-preview-readiness.md",
         "community-private-registry.md",
         "air-gapped-deployment.md", "agent-registration-recovery.md",
-        "installer-preflight.md",
+        "deployment-profiles.md", "installer-preflight.md",
     )
     packaged_start_here_text = start_here_text
     for name in start_here_links:
@@ -1704,6 +1710,7 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
             "privateRegistryGuide": "docs/community-private-registry.md",
             "supplyChainGuide": "docs/community-release-supply-chain.md",
             "airGappedGuide": "docs/air-gapped-deployment.md",
+            "deploymentProfiles": "docs/deployment-profiles.md",
             "secureDiagnosticsGuide": "docs/secure-diagnostics.md",
             "installerPreflightGuide": "docs/installer-preflight.md",
             "remoteOnboardingGuide": "docs/remote-multisite-onboarding.md",
