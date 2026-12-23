@@ -156,24 +156,24 @@ def collect_candidate_evidence(evidence_dir: Path, tag: str, source_commit: str)
     return result
 
 
-def _validate_support_scan_database_freshness(vulnerability_db: dict,
-                                               *, now: datetime | None = None) -> None:
-    """Require Trivy DB identity timestamps to show a downloaded, unexpired database."""
-    metadata = vulnerability_db.get("metadata")
+def _validate_support_scan_database_freshness(database: dict, *, database_name: str,
+                                               now: datetime | None = None) -> None:
+    """Require each Trivy vulnerability database to be downloaded and unexpired."""
+    metadata = database.get("metadata")
     if not isinstance(metadata, dict):
-        raise ReleaseError("supporting-image vulnerability database freshness metadata is missing")
+        raise ReleaseError(f"supporting-image {database_name} vulnerability database freshness metadata is missing")
 
     parsed: dict[str, datetime] = {}
     for field in ("UpdatedAt", "DownloadedAt", "NextUpdate"):
         value = metadata.get(field)
         if not isinstance(value, str) or not value:
-            raise ReleaseError(f"supporting-image vulnerability database {field} timestamp is missing")
+            raise ReleaseError(f"supporting-image {database_name} vulnerability database {field} timestamp is missing")
         try:
             timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
         except ValueError as exc:
-            raise ReleaseError(f"supporting-image vulnerability database {field} timestamp is invalid") from exc
+            raise ReleaseError(f"supporting-image {database_name} vulnerability database {field} timestamp is invalid") from exc
         if timestamp.tzinfo is None or timestamp.utcoffset() is None:
-            raise ReleaseError(f"supporting-image vulnerability database {field} timestamp has no timezone")
+            raise ReleaseError(f"supporting-image {database_name} vulnerability database {field} timestamp has no timezone")
         parsed[field] = timestamp.astimezone(timezone.utc)
 
     reference_time = now or datetime.now(timezone.utc)
@@ -181,13 +181,13 @@ def _validate_support_scan_database_freshness(vulnerability_db: dict,
         raise ValueError("support-image scan validation time must be timezone-aware")
     reference_time = reference_time.astimezone(timezone.utc)
     if parsed["UpdatedAt"] > reference_time or parsed["DownloadedAt"] > reference_time:
-        raise ReleaseError("supporting-image vulnerability database timestamps are in the future")
+        raise ReleaseError(f"supporting-image {database_name} vulnerability database timestamps are in the future")
     if parsed["DownloadedAt"] < parsed["UpdatedAt"]:
-        raise ReleaseError("supporting-image vulnerability database was downloaded before it was updated")
+        raise ReleaseError(f"supporting-image {database_name} vulnerability database was downloaded before it was updated")
     if parsed["NextUpdate"] <= parsed["UpdatedAt"]:
-        raise ReleaseError("supporting-image vulnerability database update window is invalid")
+        raise ReleaseError(f"supporting-image {database_name} vulnerability database update window is invalid")
     if parsed["NextUpdate"] <= reference_time:
-        raise ReleaseError("supporting-image vulnerability database is stale")
+        raise ReleaseError(f"supporting-image {database_name} vulnerability database is stale")
 
 
 def collect_support_image_evidence(evidence_dir: Path, image_lock_path: Path,
@@ -210,17 +210,22 @@ def collect_support_image_evidence(evidence_dir: Path, image_lock_path: Path,
     scanner = scans.get("scannerVersion")
     scanner_digest = scans.get("scannerImageDigest")
     vulnerability_db = scans.get("vulnerabilityDatabase")
+    java_db = scans.get("javaDatabase")
     policy = scans.get("scanPolicy")
     if (not isinstance(scanner, str) or not scanner
             or not isinstance(scanner_digest, str) or not DIGEST_RE.fullmatch(scanner_digest)
             or not isinstance(vulnerability_db, dict)
-            or not isinstance(vulnerability_db.get("registryManifestDigest"), str)
-            or not DIGEST_RE.fullmatch(vulnerability_db["registryManifestDigest"])
-            or not isinstance(vulnerability_db.get("fileSha256"), str)
-            or not re.fullmatch(r"[a-f0-9]{64}", vulnerability_db["fileSha256"])
             or not isinstance(policy, str) or not policy):
         raise ReleaseError("supporting-image scan identity or policy is incomplete")
-    _validate_support_scan_database_freshness(vulnerability_db, now=now)
+    if not isinstance(java_db, dict):
+        raise ReleaseError("supporting-image Java vulnerability database identity is incomplete")
+    for database_name, database in (("OS", vulnerability_db), ("Java", java_db)):
+        if (not isinstance(database.get("registryManifestDigest"), str)
+                or not DIGEST_RE.fullmatch(database["registryManifestDigest"])
+                or not isinstance(database.get("fileSha256"), str)
+                or not re.fullmatch(r"[a-f0-9]{64}", database["fileSha256"])):
+            raise ReleaseError(f"supporting-image {database_name} vulnerability database identity is incomplete")
+        _validate_support_scan_database_freshness(database, database_name=database_name, now=now)
 
     index_rows = [row for row in index.get("components", [])
                   if isinstance(row, dict) and row.get("scope") == "quickstart-support-image"]
@@ -256,6 +261,7 @@ def collect_support_image_evidence(evidence_dir: Path, image_lock_path: Path,
             "scanner": scanner,
             "scannerImageDigest": scanner_digest,
             "vulnerabilityDatabase": vulnerability_db,
+            "javaDatabase": java_db,
             "policy": policy,
         },
         "images": [],

@@ -183,6 +183,11 @@ def support_image_evidence_fixture(directory: Path, *, mutate: str | None = None
         "DownloadedAt": (db_now - timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
         "NextUpdate": (db_now + timedelta(hours=23)).isoformat().replace("+00:00", "Z"),
     }
+    java_db_metadata = {
+        "UpdatedAt": (db_now - timedelta(hours=3)).isoformat().replace("+00:00", "Z"),
+        "DownloadedAt": (db_now - timedelta(hours=2)).isoformat().replace("+00:00", "Z"),
+        "NextUpdate": (db_now + timedelta(hours=48)).isoformat().replace("+00:00", "Z"),
+    }
     if mutate == "missing-db-freshness":
         db_metadata = {}
     elif mutate == "malformed-db-freshness":
@@ -193,13 +198,24 @@ def support_image_evidence_fixture(directory: Path, *, mutate: str | None = None
         db_metadata["NextUpdate"] = (db_now - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
     elif mutate == "unordered-db-freshness":
         db_metadata["DownloadedAt"] = (db_now - timedelta(hours=3)).isoformat().replace("+00:00", "Z")
-    (root / "scan-evidence.json").write_text(json.dumps({
+    if mutate == "missing-java-db-freshness":
+        java_db_metadata = {}
+    elif mutate == "malformed-java-db-freshness":
+        java_db_metadata["UpdatedAt"] = "not-a-timestamp"
+    elif mutate == "expired-java-db-freshness":
+        java_db_metadata["NextUpdate"] = (db_now - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+    scan_evidence = {
         "schemaVersion": 1, "scannerVersion": "Trivy 0.77.0",
         "scannerImageDigest": "sha256:" + "a" * 64,
         "vulnerabilityDatabase": {"registryManifestDigest": "sha256:" + "b" * 64,
                                 "fileSha256": "c" * 64, "metadata": db_metadata},
+        "javaDatabase": {"registryManifestDigest": "sha256:" + "d" * 64,
+                         "fileSha256": "e" * 64, "metadata": java_db_metadata},
         "scanPolicy": "all severities; no suppressions", "scans": scan_rows,
-    }))
+    }
+    if mutate == "missing-java-database":
+        scan_evidence.pop("javaDatabase")
+    (root / "scan-evidence.json").write_text(json.dumps(scan_evidence))
     return root
 
 
@@ -1103,6 +1119,7 @@ class SupportingImageEvidenceTests(unittest.TestCase):
             )
             self.assertEqual(len(evidence["images"]), 6)
             self.assertEqual(evidence["policyResult"], "FAIL_POLICY")
+            self.assertIn("javaDatabase", evidence["scan"])
             postgres = next(row for row in evidence["images"]
                             if row["component"] == "postgres" and row["platform"] == "linux/amd64")
             self.assertEqual(postgres["findings"][0]["fixedVersion"], "1.1")
@@ -1124,6 +1141,17 @@ class SupportingImageEvidenceTests(unittest.TestCase):
             with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as temp:
                 evidence_dir = support_image_evidence_fixture(Path(temp), mutate=mutation)
                 with self.assertRaises(release.ReleaseError):
+                    release.collect_support_image_evidence(
+                        evidence_dir, SOURCE_ROOT / "scripts/quickstart-images.lock.json",
+                        release.RELEASE_TAG, release.SOURCE_COMMIT,
+                    )
+
+    def test_support_image_scan_requires_java_database_identity_and_freshness(self) -> None:
+        for mutation in ("missing-java-database", "missing-java-db-freshness",
+                         "malformed-java-db-freshness", "expired-java-db-freshness"):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as temp:
+                evidence_dir = support_image_evidence_fixture(Path(temp), mutate=mutation)
+                with self.assertRaisesRegex(release.ReleaseError, "Java.*(identity|database)"):
                     release.collect_support_image_evidence(
                         evidence_dir, SOURCE_ROOT / "scripts/quickstart-images.lock.json",
                         release.RELEASE_TAG, release.SOURCE_COMMIT,
