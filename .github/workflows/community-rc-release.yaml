@@ -4,12 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Frozen Community release-candidate version
+        description: Explicit release identifier authorized by the source contract
         type: string
         required: true
-        default: v0.7.0-rc.8
       source_commit:
-        description: Full immutable source SHA to validate; publication still requires a frozen tag-to-SHA mapping
+        description: Exact full source SHA required by the selected release identifier
         type: string
         required: true
       publish_images:
@@ -90,8 +89,7 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main' &&
       inputs.publish_images == true &&
-      inputs.confirm_public_visibility == true &&
-      inputs.release_tag == 'v0.7.0-rc.8'
+      inputs.confirm_public_visibility == true
     needs: [preflight]
     runs-on: ubuntu-latest
     environment:
@@ -103,15 +101,14 @@ jobs:
         run: |
           [[ "${{ inputs.publish_images }}" == true ]]
           [[ "${{ inputs.confirm_public_visibility }}" == true ]]
-          echo 'Public candidate artifact staging is explicitly approved for the frozen RC8 workflow.'
+          echo 'Public candidate artifact staging is explicitly approved after release-source validation.'
 
   validate-community-images:
     if: >-
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main' &&
       inputs.publish_images == true &&
-      inputs.confirm_public_visibility == true &&
-      inputs.release_tag == 'v0.7.0-rc.8'
+      inputs.confirm_public_visibility == true
     needs: [preflight, candidate-artifact-exposure-approval]
     runs-on: ubuntu-latest
     permissions:
@@ -413,8 +410,7 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main' &&
       inputs.publish_images == true &&
-      inputs.confirm_public_visibility == true &&
-      inputs.release_tag == 'v0.7.0-rc.8'
+      inputs.confirm_public_visibility == true
     needs: [preflight, validate-community-images]
     runs-on: ubuntu-latest
     permissions:
@@ -435,7 +431,7 @@ jobs:
       - name: Require exactly five completely validated candidates
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
-          SOURCE_SHA: 1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4
+          SOURCE_SHA: ${{ inputs.source_commit }}
         run: |
           python3 scripts/community_rc_release.py verify-candidate-set \
             --evidence-dir candidate-evidence --release-tag "$RELEASE_TAG" --source-commit "$SOURCE_SHA"
@@ -445,8 +441,7 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main' &&
       inputs.publish_images == true &&
-      inputs.confirm_public_visibility == true &&
-      inputs.release_tag == 'v0.7.0-rc.8'
+      inputs.confirm_public_visibility == true
     needs: [verify-five-candidates]
     runs-on: ubuntu-latest
     environment:
@@ -464,8 +459,7 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main' &&
       inputs.publish_images == true &&
-      inputs.confirm_public_visibility == true &&
-      inputs.release_tag == 'v0.7.0-rc.8'
+      inputs.confirm_public_visibility == true
     needs: [verify-five-candidates, publication-approval]
     runs-on: ubuntu-latest
     permissions:
@@ -480,10 +474,10 @@ jobs:
         component: [control-plane, dashboard, agent, agent-relay, operator]
     env:
       RELEASE_TAG: ${{ inputs.release_tag }}
-      SOURCE_SHA: 1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4
+      SOURCE_SHA: ${{ inputs.source_commit }}
       IMAGE: ghcr.io/${{ github.repository_owner }}/kordex-${{ matrix.component }}
       COMPONENT: ${{ matrix.component }}
-      CANDIDATE_TAG: rc8-${{ github.run_id }}-${{ github.run_attempt }}
+      CANDIDATE_TAG: candidate-${{ inputs.release_tag }}-${{ github.run_id }}-${{ github.run_attempt }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
@@ -493,7 +487,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
-          ref: 1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4
+          ref: ${{ inputs.source_commit }}
           path: release-source
           persist-credentials: false
       - name: Install pinned SBOM schema validator dependencies
@@ -674,13 +668,13 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main' &&
       inputs.publish_images == true &&
-      inputs.confirm_public_visibility == true &&
-      inputs.release_tag == 'v0.7.0-rc.8'
+      inputs.confirm_public_visibility == true
     needs: [publish-validated-images]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       actions: read
+      id-token: write
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
@@ -689,7 +683,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
-          ref: 1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4
+          ref: ${{ inputs.source_commit }}
           path: release-source
           persist-credentials: false
       - uses: azure/setup-helm@b9e51907a09c216f16ebe8536097933489208112 # v4.3.0
@@ -710,14 +704,35 @@ jobs:
       - name: Assemble digest-pinned installers after all registry images verify
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
-          SOURCE_SHA: 1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4
+          SOURCE_SHA: ${{ inputs.source_commit }}
         run: |
           set -euo pipefail
           python3 workflow-source/scripts/community_rc_release.py package \
             --release-tag "$RELEASE_TAG" --source-commit "$SOURCE_SHA" \
             --source-root release-source --docs-root workflow-source --evidence-dir final-evidence \
             --output-dir community-release
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        with:
+          cosign-release: v3.1.4
+      - name: Sign and independently verify the manifest and checksum inventory
+        run: |
+          set -euo pipefail
+          identity="https://github.com/$GITHUB_REPOSITORY/.github/workflows/community-rc-release.yaml@refs/heads/main"
+          cosign sign-blob --yes --bundle community-release/release-manifest.sigstore.json \
+            community-release/release-manifest.json
+          cosign sign-blob --yes --bundle community-release/SHA256SUMS.sigstore.json \
+            community-release/SHA256SUMS
+          cosign verify-blob --bundle community-release/release-manifest.sigstore.json \
+            --certificate-identity "$identity" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            community-release/release-manifest.json
+          cosign verify-blob --bundle community-release/SHA256SUMS.sigstore.json \
+            --certificate-identity "$identity" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            community-release/SHA256SUMS
           (cd community-release && sha256sum -c SHA256SUMS)
+          python3 workflow-source/scripts/community_rc_release.py verify-community-package \
+            --output-dir community-release --require-signatures
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kordex-community-release-${{ inputs.release_tag }}-${{ github.run_id }}-${{ github.run_attempt }}

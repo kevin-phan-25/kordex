@@ -39,6 +39,8 @@ from scripts.local_oidc_common import KeycloakAdmin, ensure_recovery_acr_configu
 from scripts.quickstart_browser_launcher import (  # noqa: E402
     browser_launcher_script,
     chromium_network_error_code,
+    oidc_authorization_request_observation,
+    oidc_http_error_category,
     oidc_response_observation,
     safe_browser_route,
     safe_oidc_document_state,
@@ -850,6 +852,7 @@ class OIDCBrowser:
         navigation_routes: list[str] = []
         network_failures: list[dict[str, str]] = []
         authorization_responses: list[dict[str, Any]] = []
+        authorization_request: dict[str, Any] | None = None
         tracked_pages: set[int] = set()
         listeners: list[tuple[Any, str, Any]] = []
 
@@ -882,6 +885,13 @@ class OIDCBrowser:
                 except Exception:
                     return
                 if observation is not None:
+                    if response.status >= 400:
+                        try:
+                            observation["errorCategory"] = oidc_http_error_category(
+                                response.status, response.text(),
+                            )
+                        except Exception as exc:
+                            observation["errorCategory"] = f"body_unavailable_{type(exc).__name__}"
                     authorization_responses.append(observation)
 
             for event, handler in (
@@ -1024,6 +1034,7 @@ class OIDCBrowser:
                 "pageRoutes": page_routes[:20],
                 "navigationRoutes": navigation_routes,
                 "chromiumNetworkFailures": network_failures,
+                "authorizationRequest": authorization_request,
                 "authorizationResponses": authorization_responses,
                 "documentState": document_state,
                 "oidcEndpointProbe": endpoint_probe(),
@@ -1065,6 +1076,9 @@ class OIDCBrowser:
                 or authorization.username is not None or authorization.password is not None
                 or not authorization.query or not context.pages):
             raise RuntimeError("CLI did not provide a valid Quickstart OIDC authorization navigation")
+        authorization_request = oidc_authorization_request_observation(authorization_url, issuer_url)
+        if authorization_request is None:
+            raise RuntimeError("CLI OIDC navigation could not be safely summarized")
 
         page = context.new_page()
         attach_page(page)

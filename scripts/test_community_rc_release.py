@@ -27,7 +27,7 @@ WORKFLOW_PATH = ROOT / ".github/workflows/community-rc-release.yaml"
 
 def evidence_fixture(directory: Path) -> Path:
     root = directory / "evidence"
-    root.mkdir()
+    root.mkdir(parents=True)
     for index, component in enumerate(release.COMPONENTS, 1):
         folder = root / component
         folder.mkdir()
@@ -56,22 +56,37 @@ def evidence_fixture(directory: Path) -> Path:
     return root
 
 
-def candidate_evidence_fixture(directory: Path) -> Path:
+def candidate_evidence_fixture(directory: Path, *, private_layer_path: str | None = None) -> Path:
     root = directory / "candidate-evidence"
-    root.mkdir()
+    root.mkdir(parents=True)
     for index, component in enumerate(release.COMPONENTS, 1):
         folder = root / component
         folder.mkdir()
         sbom_path = folder / f"{component}.cdx.json"
         sbom_path.write_text(json.dumps({"bomFormat": "CycloneDX", "components": [{"name": component}]}))
-        config = json.dumps({"architecture": "amd64", "os": "linux"}, separators=(",", ":")).encode()
+        config = json.dumps({
+            "architecture": "amd64", "os": "linux",
+            "config": {"Labels": {
+                "org.opencontainers.image.revision": release.SOURCE_COMMIT,
+                "org.opencontainers.image.version": release.RELEASE_TAG,
+            }},
+        }, separators=(",", ":")).encode()
         config_digest = "sha256:" + hashlib.sha256(config).hexdigest()
+        layer_stream = io.BytesIO()
+        with tarfile.open(fileobj=layer_stream, mode="w") as layer:
+            payload = b"fixture image payload"
+            member = tarfile.TarInfo(private_layer_path or "usr/share/kordex-fixture/payload.txt")
+            member.size = len(payload)
+            layer.addfile(member, io.BytesIO(payload))
+        layer_bytes = layer_stream.getvalue()
+        layer_digest = "sha256:" + hashlib.sha256(layer_bytes).hexdigest()
         manifest = json.dumps({
             "schemaVersion": 2,
             "mediaType": "application/vnd.oci.image.manifest.v1+json",
             "config": {"mediaType": "application/vnd.oci.image.config.v1+json",
                        "digest": config_digest, "size": len(config)},
-            "layers": [],
+            "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar", "digest": layer_digest,
+                        "size": len(layer_bytes)}],
         }, separators=(",", ":")).encode()
         manifest_digest = "sha256:" + hashlib.sha256(manifest).hexdigest()
         index = json.dumps({
@@ -82,9 +97,11 @@ def candidate_evidence_fixture(directory: Path) -> Path:
         }).encode()
         archive_path = folder / "image.oci.tar"
         with tarfile.open(archive_path, "w") as archive:
-            for name, content in (("index.json", index),
+            for name, content in (("oci-layout", b'{"imageLayoutVersion":"1.0.0"}'),
+                                  ("index.json", index),
                                   ("blobs/sha256/" + manifest_digest.removeprefix("sha256:"), manifest),
-                                  ("blobs/sha256/" + config_digest.removeprefix("sha256:"), config)):
+                                  ("blobs/sha256/" + config_digest.removeprefix("sha256:"), config),
+                                  ("blobs/sha256/" + layer_digest.removeprefix("sha256:"), layer_bytes)):
                 info = tarfile.TarInfo(name)
                 info.size = len(content)
                 archive.addfile(info, io.BytesIO(content))
@@ -105,6 +122,39 @@ def candidate_evidence_fixture(directory: Path) -> Path:
 
 
 class CommunityReleaseContractTests(unittest.TestCase):
+    def test_source_tree_and_oci_layer_reject_private_material(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source"
+            source.mkdir()
+            (source / "README.md").write_text("community source")
+            (source / "commercial").mkdir()
+            (source / "commercial" / "private.py").write_text("private")
+            with self.assertRaisesRegex(release.ReleaseError, "private or prohibited"):
+                release.validate_community_source_tree(source)
+
+            evidence = candidate_evidence_fixture(root / "fixture", private_layer_path="commercial/enterprise.py")
+            archive = evidence / "agent" / "image.oci.tar"
+            with self.assertRaisesRegex(release.ReleaseError, "private or prohibited"):
+                release.validate_community_oci_archive(
+                    archive, "agent", release.RELEASE_TAG, release.SOURCE_COMMIT
+                )
+
+    def test_helm_chart_allowlist_rejects_private_payload(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            archive_path = Path(temp) / "kordex-agent.tgz"
+            with tarfile.open(archive_path, "w:gz") as archive:
+                for name, data in (
+                    ("kordex-agent/Chart.yaml", b"name: kordex-agent\nversion: 0.7.0-rc.16\n"),
+                    ("kordex-agent/values.yaml", b"image:\n  requireDigest: true\n"),
+                    ("kordex-agent/templates/commercial/secret.yaml", b"private source probe\n"),
+                ):
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    archive.addfile(info, io.BytesIO(data))
+            with self.assertRaisesRegex(release.ReleaseError, "private or prohibited"):
+                release._validate_helm_chart_allowlist(archive_path, "agent", release.RELEASE_TAG)
+
     def test_exact_five_community_images_only(self) -> None:
         self.assertEqual(
             release.COMPONENTS,
@@ -113,25 +163,15 @@ class CommunityReleaseContractTests(unittest.TestCase):
         self.assertEqual(len(set(release.COMPONENTS)), 5)
 
     def test_exact_semver_rc_tag_and_source_commit(self) -> None:
-        release.validate_release("v0.7.0-rc.8", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.8"])
-        release.validate_release("v0.7.0-rc.9", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.9"])
-        release.validate_release("v0.7.0-rc.10", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.10"])
-        release.validate_release("v0.7.0-rc.11", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.11"])
-        release.validate_release("v0.7.0-rc.12", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.12"])
-        release.validate_release("v0.7.0-rc.13", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.13"])
-        release.validate_release("v0.7.0-rc.14", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.14"])
-        release.validate_release("v0.7.0-rc.15", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.15"])
-        self.assertEqual(release.RELEASE_TAG, "v0.7.0-rc.15")
+        self.assertEqual(release.RELEASE_SOURCE_COMMITS, {
+            "v0.7.0-rc.16": "e608d924f3b1ad26030f41cc65dbb9a33f060f2d",
+        })
+        release.validate_release("v0.7.0-rc.16", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.16"])
+        self.assertEqual(release.RELEASE_TAG, "v0.7.0-rc.16")
         self.assertEqual(release.SOURCE_COMMIT, release.RELEASE_SOURCE_COMMITS[release.RELEASE_TAG])
         for tag, sha in (("v0.7.0", release.SOURCE_COMMIT),
-                         ("v0.7.0-rc.8", release.SOURCE_COMMIT),
-                         ("v0.7.0-rc.9", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.8"]),
-                         ("v0.7.0-rc.10", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.9"]),
-                         ("v0.7.0-rc.11", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.10"]),
-                         ("v0.7.0-rc.12", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.11"]),
-                         ("v0.7.0-rc.13", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.12"]),
-                         ("v0.7.0-rc.14", release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.13"]),
-                         ("v0.7.0-rc.1", "cc131ab1b7a368457a3f328ba9675e29842e9722"),
+                         ("v0.7.0-rc.8", "1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4"),
+                         ("v0.7.0-rc.17", release.SOURCE_COMMIT),
                          (release.RELEASE_TAG, "0" * 40)):
             with self.subTest(tag=tag, sha=sha), self.assertRaises(release.ReleaseError):
                 release.validate_release(tag, sha)
@@ -181,6 +221,26 @@ class CommunityReleaseContractTests(unittest.TestCase):
                 release._validate_release_notes(path, "v0.7.0-rc.14")
             path.write_text("# Kordex Community v0.7.0-rc.14\n\n## RC14 Candidate changes\n")
             release._validate_release_notes(path, "v0.7.0-rc.14")
+
+    def test_packaged_release_notes_contain_only_current_candidate_sections(self) -> None:
+        path = SOURCE_ROOT / "docs/releases/v0.7.0-rc.16.md"
+        packaged = release._package_current_release_notes(path, "v0.7.0-rc.16")
+        self.assertIn("## Candidate scope", packaged)
+        self.assertIn("## RC16 Candidate changes", packaged)
+        self.assertIn("## Qualification limits", packaged)
+        self.assertNotIn("## RC8 candidate changes", packaged)
+        self.assertNotIn("## RC7 candidate changes", packaged)
+        self.assertNotIn("## RC6 candidate changes", packaged)
+        self.assertNotIn("## RC5 candidate changes", packaged)
+        self.assertNotIn("Upgrade infrastructure. Not your risk.", packaged)
+        self.assertIn("Kubernetes Orchestrated Reliable Delegation with Enforced eXecution", packaged)
+        with tempfile.TemporaryDirectory() as temp:
+            altered = Path(temp) / "notes.md"
+            altered.write_text(path.read_text().replace(
+                "## Qualification limits", "## Unreviewed section\n\ntext\n\n## Qualification limits"
+            ))
+            with self.assertRaisesRegex(release.ReleaseError, "unexpected candidate sections"):
+                release._package_current_release_notes(altered, "v0.7.0-rc.16")
 
     def test_arm64_evidence_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -268,11 +328,27 @@ class CommunityReleaseContractTests(unittest.TestCase):
             for line in (output / "SHA256SUMS").read_text().splitlines():
                 digest, relative = line.split("  ", 1)
                 self.assertEqual(hashlib.sha256((output / relative).read_bytes()).hexdigest(), digest)
+            isolation = json.loads((output / "community-artifact-isolation.json").read_text())
+            metadata_paths = {"release-manifest.json", "release-manifest.sigstore.json",
+                              "SHA256SUMS", "SHA256SUMS.sigstore.json"}
+            observed_paths = sorted(path.relative_to(output).as_posix() for path in output.rglob("*")
+                                    if path.is_file() and path.relative_to(output).as_posix() not in metadata_paths)
+            self.assertEqual(isolation["fileCount"], len(observed_paths))
+            self.assertEqual(isolation["pathsSha256"], hashlib.sha256(
+                "\n".join(observed_paths).encode()).hexdigest())
+            self.assertEqual(manifest["communityArtifactIsolation"]["inspectedPathSetSha256"],
+                             isolation["pathsSha256"])
+            with self.assertRaisesRegex(release.ReleaseError, "missing a signed"):
+                release.validate_community_package(output, candidate=True, require_signatures=True)
+            injected = output / "docs" / "unexpected-enterprise-source.md"
+            injected.write_text("private Enterprise source probe")
+            with self.assertRaisesRegex(release.ReleaseError, "strict allowlist"):
+                release.validate_community_package(output, candidate=True)
 
     def test_cosign_verification_rejects_wrong_identity_and_digest(self) -> None:
         image = release.IMAGE_PREFIX + "agent"
         digest = "sha256:" + "a" * 64
-        expected = "https://github.com/kevin-phan-25/kordex/.github/workflows/community-rc-release.yaml@refs/tags/v0.7.0-rc.8"
+        expected = "https://github.com/kevin-phan-25/kordex/.github/workflows/community-rc-release.yaml@refs/tags/v0.7.0-rc.16"
         valid = [{"critical": {"identity": {"docker-reference": image},
                                "image": {"docker-manifest-digest": digest}},
                   "optional": {"Subject": expected,
@@ -853,15 +929,11 @@ class CommunityReleaseContractTests(unittest.TestCase):
             self.assertTrue(release_notes.startswith(f"# Kordex Community {release.RELEASE_TAG}\n"))
             candidate_number = release.RELEASE_TAG.rsplit(".", 1)[1]
             self.assertIn(f"RC{candidate_number} Candidate changes", release_notes)
-            self.assertIn("RC7 candidate changes", release_notes)
-            self.assertIn("guided cluster onboarding flow as", release_notes)
-            self.assertIn("only `get` access to", release_notes)
-            self.assertIn("matches a fresh Metrics API observation", release_notes)
-            self.assertIn("unpaired private seed", release_notes)
-            self.assertIn("RC6 candidate changes", release_notes)
-            self.assertIn("bounded dashboard logout fallback", release_notes)
-            self.assertIn("RC5 still requires", release_notes)
-            self.assertIn("exact-artifact runtime verification", release_notes)
+            self.assertNotIn("## RC8 candidate changes", release_notes)
+            self.assertNotIn("## RC7 candidate changes", release_notes)
+            self.assertNotIn("## RC6 candidate changes", release_notes)
+            self.assertNotIn("## RC5 candidate changes", release_notes)
+            self.assertNotIn("Upgrade infrastructure. Not your risk.", release_notes)
             shell_blocks = installation.split("```sh\n")[1:]
             shell_blocks = [block.split("\n```", 1)[0] for block in shell_blocks]
             self.assertGreaterEqual(len(shell_blocks), 3)
@@ -933,7 +1005,9 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(set(self.workflow["on"]), {"workflow_dispatch"})
         inputs = self.workflow["on"]["workflow_dispatch"]["inputs"]
         self.assertEqual(inputs["source_commit"]["required"], "true")
-        self.assertIn("immutable source SHA", inputs["source_commit"]["description"])
+        self.assertIn("exact full source sha", inputs["source_commit"]["description"].lower())
+        self.assertEqual(inputs["release_tag"]["required"], "true")
+        self.assertNotIn("default", inputs["release_tag"])
         self.assertEqual(inputs["publish_images"]["default"], "false")
         self.assertEqual(inputs["confirm_public_visibility"]["default"], "false")
         self.assertEqual(self.workflow["jobs"]["publication-approval"]["environment"]["name"],
@@ -954,26 +1028,58 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
     def test_release_commit_component_set_arch_and_no_m3_images(self) -> None:
         workflow_text = WORKFLOW_PATH.read_text()
         release_job = self.workflow["jobs"]["validate-community-images"]
-        self.assertEqual(release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.13"],
-                         "8be292187529b7c7f9c3e16d807e12cc71a26619")
-        self.assertEqual(release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.14"],
-                         "ac901d55dc5fb4a448d702c11b31575b2a3772e9")
-        self.assertEqual(release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.15"],
-                         "8975e4e139584fc5db1e760c87934d8cf63c206e")
-        self.assertEqual(release.RELEASE_TAG, "v0.7.0-rc.15")
-        self.assertEqual(release.SOURCE_COMMIT, "8975e4e139584fc5db1e760c87934d8cf63c206e")
+        self.assertEqual(release.RELEASE_SOURCE_COMMITS["v0.7.0-rc.16"],
+                         "e608d924f3b1ad26030f41cc65dbb9a33f060f2d")
+        self.assertEqual(release.RELEASE_TAG, "v0.7.0-rc.16")
+        self.assertEqual(release.SOURCE_COMMIT, "e608d924f3b1ad26030f41cc65dbb9a33f060f2d")
         self.assertNotIn("6595b4a30773d18c3f689497d2b9f393d7dd8ad7", workflow_text)
-        self.assertIn("inputs.release_tag == 'v0.7.0-rc.8'", workflow_text)
-        self.assertNotIn("v0.7.0-rc.9", workflow_text)
+        self.assertNotIn("v0.7.0-rc.8", workflow_text)
+        self.assertNotIn("1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4", workflow_text)
+        self.assertIn("community_rc_release.py validate --release-tag", workflow_text)
+        self.assertIn("SOURCE_SHA: ${{ inputs.source_commit }}", workflow_text)
+        self.assertIn("ref: ${{ inputs.source_commit }}", workflow_text)
         self.assertEqual(release_job["strategy"]["matrix"]["component"],
                          ["control-plane", "dashboard", "agent", "agent-relay", "operator"])
-        self.assertIn("1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4", workflow_text)
+        self.assertNotIn("1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4", workflow_text)
         self.assertIn("ref: ${{ inputs.source_commit }}", workflow_text)
         self.assertIn("SOURCE_SHA: ${{ inputs.source_commit }}", workflow_text)
         self.assertIn("validate-development-source", workflow_text)
         self.assertIn("platforms: linux/amd64", workflow_text)
         for forbidden in ("ansible-ee", "postgres", "trust-state", "replay-registry"):
             self.assertNotIn(forbidden, release_job["strategy"]["matrix"]["component"])
+
+    def test_rc16_source_contract_is_shared_and_obsolete_release_is_rejected(self) -> None:
+        contract = json.loads(release.RELEASE_SOURCE_CONTRACT.read_text(encoding="utf-8"))
+        self.assertEqual(contract["currentReleaseTag"], "v0.7.0-rc.16")
+        self.assertEqual(contract["releases"], release.RELEASE_SOURCE_COMMITS)
+        self.assertEqual(contract["releases"]["v0.7.0-rc.16"],
+                         "e608d924f3b1ad26030f41cc65dbb9a33f060f2d")
+        release.validate_release("v0.7.0-rc.16", "e608d924f3b1ad26030f41cc65dbb9a33f060f2d")
+        with self.assertRaisesRegex(release.ReleaseError, "does not match"):
+            release.validate_release("v0.7.0-rc.16", "1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4")
+        with self.assertRaisesRegex(release.ReleaseError, "not an explicitly pinned"):
+            release.validate_release("v0.7.0-rc.8", "1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4")
+        workflow_text = WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("v0.7.0-rc.8", workflow_text)
+        self.assertNotIn("1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4", workflow_text)
+        self.assertIn("community_rc_release.py validate --release-tag", workflow_text)
+        self.assertIn("SOURCE_SHA: ${{ inputs.source_commit }}", workflow_text)
+        self.assertIn("ref: ${{ inputs.source_commit }}", workflow_text)
+        self.assertIn("candidate-${{ inputs.release_tag }}-${{ github.run_id }}", workflow_text)
+
+    def test_public_checksum_and_manifest_signing_is_keyless_and_gated(self) -> None:
+        job = self.workflow["jobs"]["assemble-community-installer"]
+        self.assertEqual(job["permissions"].get("id-token"), "write")
+        signing_step = next(step for step in job["steps"]
+                            if step.get("name") == "Sign and independently verify the manifest and checksum inventory")
+        self.assertIn("cosign sign-blob", signing_step["run"])
+        self.assertIn("SHA256SUMS.sigstore.json", signing_step["run"])
+        self.assertIn("release-manifest.sigstore.json", signing_step["run"])
+        self.assertIn("--certificate-identity \"$identity\"", signing_step["run"])
+        self.assertIn("--certificate-oidc-issuer https://token.actions.githubusercontent.com", signing_step["run"])
+        self.assertIn("--require-signatures", signing_step["run"])
+        self.assertTrue(job["if"].find("inputs.publish_images == true") >= 0)
+        self.assertTrue(job["if"].find("inputs.confirm_public_visibility == true") >= 0)
 
     def test_all_candidates_are_validated_before_registry_publication(self) -> None:
         workflow_text = WORKFLOW_PATH.read_text()
@@ -1159,7 +1265,7 @@ class LocalCommunityCandidateTests(unittest.TestCase):
         self.assertIn("inputs.publish_images == true", approval["if"])
         self.assertIn("inputs.confirm_public_visibility == true", approval["if"])
         self.assertNotIn("assemble-private-community-installer", jobs)
-        self.assertNotIn("v0.7.0-rc.9", WORKFLOW_PATH.read_text())
+        self.assertNotIn("v0.7.0-rc.8", WORKFLOW_PATH.read_text())
 
 
 if __name__ == "__main__":

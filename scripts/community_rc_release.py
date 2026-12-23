@@ -5,33 +5,45 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
 import sys
 import tarfile
 
-RELEASE_TAG = "v0.7.0-rc.15"
-SOURCE_COMMIT = "8975e4e139584fc5db1e760c87934d8cf63c206e"
-SOURCE_REF = f"commit:{SOURCE_COMMIT}"
-RELEASE_SOURCE_COMMITS = {
-    "v0.7.0-rc.8": "1f15538dc01c9fb1276c8cc0628e65e47e2cfcb4",
-    "v0.7.0-rc.9": "b9e5da2f3baaba972ad0acf10bca7fedd775d97f",
-    "v0.7.0-rc.10": "80e146d6053ec390e28a5e23480f2fb9a54ecac0",
-    "v0.7.0-rc.11": "5e64675aa2a6b2eb3ec27f55b8d693e06418d45d",
-    "v0.7.0-rc.12": "93f7c680aef6314af833ae56d3af953cf4ea7d78",
-    "v0.7.0-rc.13": "8be292187529b7c7f9c3e16d807e12cc71a26619",
-    "v0.7.0-rc.14": "ac901d55dc5fb4a448d702c11b31575b2a3772e9",
-    "v0.7.0-rc.15": "8975e4e139584fc5db1e760c87934d8cf63c206e",
-}
+RELEASE_SOURCE_CONTRACT = Path(__file__).with_name("community-release-sources.json")
 COMPONENTS = ("control-plane", "dashboard", "agent", "agent-relay", "operator")
 ARCHITECTURE = "linux/amd64"
 IMAGE_PREFIX = "ghcr.io/kevin-phan-25/kordex-"
 DIGEST_RE = re.compile(r"sha256:[a-f0-9]{64}\Z")
 COMMIT_RE = re.compile(r"[a-f0-9]{40}\Z")
+
+
+def _load_release_source_contract() -> tuple[str, dict[str, str]]:
+    try:
+        contract = json.loads(RELEASE_SOURCE_CONTRACT.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError("Community release source contract is unavailable or invalid") from exc
+    releases = contract.get("releases") if isinstance(contract, dict) else None
+    current = contract.get("currentReleaseTag") if isinstance(contract, dict) else None
+    tag_pattern = r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.(0|[1-9][0-9]*)"
+    if (not isinstance(contract, dict) or contract.get("schemaVersion") != 1
+            or not isinstance(releases, dict) or not releases
+            or not isinstance(current, str) or current not in releases
+            or any(not isinstance(tag, str) or not re.fullmatch(tag_pattern, tag)
+                   or not isinstance(commit, str) or not COMMIT_RE.fullmatch(commit)
+                   for tag, commit in releases.items())):
+        raise RuntimeError("Community release source contract has invalid bindings")
+    return current, dict(releases)
+
+
+RELEASE_TAG, RELEASE_SOURCE_COMMITS = _load_release_source_contract()
+SOURCE_COMMIT = RELEASE_SOURCE_COMMITS[RELEASE_TAG]
+SOURCE_REF = f"commit:{SOURCE_COMMIT}"
 
 
 class ReleaseError(ValueError):
@@ -338,7 +350,8 @@ def write_candidate_evidence(component: str, tag: str, source_commit: str, image
     output_path.write_text(json.dumps(row, sort_keys=True, indent=2) + "\n", encoding="utf-8")
 
 
-def verify_candidate(path: Path, component: str, tag: str, source_commit: str, image: str) -> dict:
+def verify_candidate(path: Path, component: str, tag: str, source_commit: str, image: str,
+                    archive_override: Path | None = None) -> dict:
     row = _read_json(path)
     validate_release(tag, source_commit)
     if (component not in COMPONENTS or row.get("component") != component
@@ -353,8 +366,9 @@ def verify_candidate(path: Path, component: str, tag: str, source_commit: str, i
     folder = path.parent
     sbom_path = folder / f"{component}.cdx.json"
     scan_path = folder / "trivy.json"
+    archive_path = archive_override or folder / "image.oci.tar"
     if (_hash(sbom_path) != row.get("sbomSha256") or _hash(scan_path) != row.get("scanSha256")
-            or oci_archive_digest(folder / "image.oci.tar") != row.get("digest")):
+            or validate_community_oci_archive(archive_path, component, tag, source_commit) != row.get("digest")):
         raise ReleaseError("candidate archive, scan, or SBOM differs from its evidence checksums")
     statement = folder / "source-statement.json"
     verify_digest_statement(statement, image, row["digest"], source_commit, tag, component)
@@ -435,6 +449,65 @@ def _validate_release_notes(path: Path, tag: str) -> None:
         raise ReleaseError("release notes must contain a candidate-specific changes section")
 
 
+def _package_current_release_notes(path: Path, tag: str) -> str:
+    """Keep the candidate bundle's notes specific to its exact release tag.
+
+    Repository release notes may retain a historical narrative across RCs.
+    The customer bundle must not present previous RC sections as changes in
+    the current candidate. Preserve only the current scope, candidate changes,
+    and qualification limits; fail closed on unexpected level-two sections.
+    """
+    _validate_release_notes(path, tag)
+    text = path.read_text(encoding="utf-8")
+    match = re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+-rc\.([0-9]+)", tag)
+    if not match:
+        raise ReleaseError("release notes tag is not a candidate release")
+    expected_heading = f"RC{match.group(1)} Candidate changes"
+    lines = text.splitlines()
+    if not lines or lines[0] != f"# Kordex Community {tag}":
+        raise ReleaseError("release notes title does not match the candidate")
+    sections: list[tuple[str, list[str]]] = []
+    preamble: list[str] = []
+    current_title = ""
+    current_lines: list[str] = []
+    for line in lines[1:]:
+        if line.startswith("## "):
+            if current_title:
+                sections.append((current_title, current_lines))
+            current_title = line[3:].strip()
+            current_lines = []
+        elif current_title:
+            current_lines.append(line)
+        elif line.strip():
+            # Preserve factual product context but omit standalone marketing
+            # taglines from the customer bundle.
+            if not (line.startswith("**") and line.endswith("**")):
+                preamble.append(line)
+    if current_title:
+        sections.append((current_title, current_lines))
+    titles = [title for title, _ in sections]
+    unexpected = [title for title in titles
+                  if title not in {"Candidate scope", "Qualification limits"}
+                  and not re.fullmatch(r"RC[0-9]+ Candidate changes", title, re.IGNORECASE)]
+    if (unexpected
+            or titles.count(expected_heading) != 1
+            or titles.count("Candidate scope") != 1
+            or titles.count("Qualification limits") != 1):
+        raise ReleaseError("release notes contain missing, duplicate, or unexpected candidate sections")
+    output = [f"# Kordex Community {tag}", ""]
+    if preamble:
+        output.extend(preamble)
+        output.append("")
+    for title, content in sections:
+        if (re.fullmatch(r"RC[0-9]+ Candidate changes", title, re.IGNORECASE)
+                and title != expected_heading):
+            continue
+        output.extend((f"## {title}", "", *content))
+        if output[-1] != "":
+            output.append("")
+    return "\n".join(output).rstrip() + "\n"
+
+
 def _validate_assembled_metadata(output_dir: Path, tag: str, source_commit: str,
                                  images: list[dict]) -> None:
     import yaml
@@ -499,6 +572,584 @@ def _validate_assembled_metadata(output_dir: Path, tag: str, source_commit: str,
             )
 
 
+_BUNDLE_ROOT_FILES = {
+    "INSTALLATION.md", "RELEASE_NOTES.md", "SHA256SUMS", "SHA256SUMS.sigstore.json",
+    "community-artifact-isolation.json",
+    "START-HERE.md", "release-manifest.json", "release-manifest.sigstore.json",
+}
+_BUNDLE_ROOT_DIRS = {"charts", "control-plane", "docs", "hub", "installers", "kustomize", "sboms", "tools"}
+_CANDIDATE_ROOT_FILES = {"builder-environment.json"}
+_CANDIDATE_ROOT_DIRS = {"candidate-images", "signing"}
+_BUNDLE_DOCUMENTS = {
+    "START-HERE.md", "agent-registration-recovery.md", "air-gapped-deployment.md",
+    "community-backup-restore.md", "community-capability-matrix.md",
+    "community-known-limitations.md", "community-preview-readiness.md",
+    "community-private-registry.md", "community-quickstart.md",
+    "community-release-supply-chain.md", "community-troubleshooting.md",
+    "community-uninstall.md", "community-upgrades.md", "installer-preflight.md",
+    "kordex-doctor.md", "kustomize-hub.md", "portable-private-relay.md",
+    "remote-multisite-onboarding.md", "secure-diagnostics.md",
+}
+_BUNDLE_TOOLS = {
+    "backup-postgres.sh", "community-local-build-tools.json", "kordex", "kordex-doctor",
+    "kordex-install-preflight", "kordex-keygen", "kordex-quickstart", "kordex-relay-profile",
+    "kordex-remote-onboard", "kordex-safe-diag", "kordex_doctor.py",
+    "kordex_host_executor_config.py", "kordex_install_preflight.py", "kordex_quickstart.py",
+    "kordex_relay_profile.py", "kordex_remote_onboard.py", "kordex_safe_diag.py",
+    "postgres-runtime-grants.sql", "quickstart-images.lock.json", "restore-drill.sh",
+    "seed_agent_identity_secret.py",
+}
+_BUNDLE_HUB_OVERLAYS = {
+    "self-hosted", "self-hosted-production", "self-hosted-migration", "self-hosted-bootstrap",
+    "self-hosted-private-ca", "self-hosted-migration-private-ca", "self-hosted-ingress",
+    "self-hosted-restricted-egress",
+}
+_FORBIDDEN_PACKAGE_SEGMENTS = {
+    ".codex", ".gemini", ".git", ".worktrees", "checkpoints", "commercial",
+    "credentials", "enterprise", "local-state", "private-checkpoint",
+}
+_FORBIDDEN_PACKAGE_NAMES = {
+    ".env", ".netrc", "authorized_keys", "credentials.json", "id_ed25519", "id_rsa",
+}
+_PRIVATE_KEY_SUFFIXES = {".key", ".kdbx", ".p12", ".pfx", ".p8"}
+
+
+def _normalized_archive_path(name: str) -> tuple[str, ...]:
+    if not isinstance(name, str) or "\\" in name or name.startswith("/"):
+        raise ReleaseError("archive contains an unsafe absolute or non-POSIX path")
+    parts = tuple(part for part in PurePosixPath(name).parts if part not in {"", "."})
+    if not parts or any(part == ".." for part in parts):
+        raise ReleaseError("archive contains an unsafe traversal path")
+    return parts
+
+
+def _reject_private_path(parts: tuple[str, ...]) -> None:
+    lowered = tuple(part.lower() for part in parts)
+    if any(part in _FORBIDDEN_PACKAGE_SEGMENTS or part in _FORBIDDEN_PACKAGE_NAMES for part in lowered):
+        raise ReleaseError("Community artifact contains a private or prohibited path")
+    leaf = lowered[-1]
+    if Path(leaf).suffix in _PRIVATE_KEY_SUFFIXES:
+        raise ReleaseError("Community artifact contains a private credential file")
+
+
+def _reject_private_key_payload(name: str, data: bytes) -> None:
+    if b"-----BEGIN " in data and b" PRIVATE KEY-----" in data:
+        raise ReleaseError(f"Community artifact contains private key material: {Path(name).name}")
+
+
+def _allowed_bundle_file(parts: tuple[str, ...], release_tag: str, *, candidate: bool) -> bool:
+    """Strict path allowlist for every distributed bundle file."""
+    if len(parts) == 1:
+        return parts[0] in (_BUNDLE_ROOT_FILES | (_CANDIDATE_ROOT_FILES if candidate else set()))
+    root = parts[0]
+    if root == "charts":
+        return len(parts) == 2 and parts[1] in {
+            f"kordex-{component}-{release_tag.removeprefix('v')}.tgz" for component in COMPONENTS
+        }
+    if root == "sboms":
+        return len(parts) == 2 and parts[1] in {f"{component}.cdx.json" for component in COMPONENTS}
+    if root == "docs":
+        return len(parts) == 2 and parts[1] in _BUNDLE_DOCUMENTS
+    if root == "control-plane":
+        return (len(parts) == 3 and parts[1] == "migrations"
+                and re.fullmatch(r"[0-9]{3}_[a-z0-9_]+\.sql", parts[2]) is not None)
+    if root == "installers":
+        return len(parts) == 2 and parts[1] in {
+            f"kustomize-community-{release_tag}.tar.gz", f"kustomize-hub-{release_tag}.tar.gz"
+        }
+    if root == "kustomize":
+        if len(parts) == 2 and parts[1] == "README.md":
+            return True
+        allowed_roots = {
+            "base", "base/crds", "bootstrap", "components/agent", "components/agent-maintenance",
+            "components/agent-recovery-ledger", "components/operator",
+            "components/private-management-ca", "overlays/observe", "overlays/self-managed",
+            "tools", "tools/lib", "tools/host-executor", "tools/host-executor/sudoers",
+        }
+        relative = "/".join(parts[1:-1])
+        known_extensionless = {
+            ("kustomize", "tools", "kordex-safe-diag"),
+            ("kustomize", "tools", "kordex-install-preflight"),
+            ("kustomize", "tools", "kordex-remote-onboard"),
+            ("kustomize", "tools", "kordex-relay-profile"),
+            ("kustomize", "tools", "kordex-doctor"),
+            ("kustomize", "tools", "host-executor", "install-host-executor.sh"),
+            ("kustomize", "tools", "host-executor", "sudoers", "kordex-host-executor"),
+        }
+        return (parts in known_extensionless or (len(parts) >= 3
+                and any(relative == base or relative.startswith(base + "/") for base in allowed_roots)
+                and Path(parts[-1]).suffix.lower() in {".yaml", ".yml", ".json", ".py", ".sh", ".md", ".sql"}))
+    if root == "tools":
+        return ((len(parts) == 2 and parts[1] in _BUNDLE_TOOLS)
+                or (len(parts) == 3 and parts[1:] == ("lib", "safe-diag.sh"))
+                or (len(parts) == 3 and parts[1:] == ("host-executor", "install-host-executor.sh"))
+                or (len(parts) == 4 and parts[1:] == ("host-executor", "sudoers", "kordex-host-executor")))
+    if root == "signing" and candidate:
+        return len(parts) == 2 and parts[1] == "community-local-candidate.pub"
+    if root == "candidate-images" and candidate:
+        allowed_evidence = {"candidate.json", "trivy.json", "source-statement.json", "digest.txt",
+                            "cosign-bundle.json", "provenance.bundle.jsonl",
+                            "sbom-attestation.bundle.jsonl", "source-attestation.bundle.jsonl",
+                            "provenance.intoto.json"} | {f"{name}.cdx.json" for name in COMPONENTS}
+        return ((len(parts) == 2 and parts[1] in {f"{name}.oci.tar" for name in COMPONENTS})
+                or (len(parts) == 4 and parts[1] == "evidence" and parts[2] in COMPONENTS
+                    and parts[3] in allowed_evidence))
+    if root == "hub":
+        if len(parts) == 3 and parts[1:] == ("tools", "postgres-runtime-grants.sql"):
+            return True
+        if len(parts) >= 3 and parts[1] in {"base", "components", "overlays"}:
+            if parts[1] == "components" and parts[2] != "private-ca":
+                return False
+            if parts[1] == "overlays" and parts[2] not in _BUNDLE_HUB_OVERLAYS:
+                return False
+            return Path(parts[-1]).suffix.lower() in {".yaml", ".yml"}
+        return False
+    return False
+
+
+def _allowed_bundle_directory(parts: tuple[str, ...], *, candidate: bool) -> bool:
+    root_dirs = _BUNDLE_ROOT_DIRS | (_CANDIDATE_ROOT_DIRS if candidate else set())
+    if len(parts) == 1:
+        return parts[0] in root_dirs
+    if parts[0] == "control-plane":
+        return parts == ("control-plane", "migrations")
+    if parts[0] == "hub":
+        return (parts in {("hub", "base"), ("hub", "base", "crds"),
+                        ("hub", "components"), ("hub", "components", "private-ca"),
+                        ("hub", "overlays"), ("hub", "tools")}
+                or (len(parts) == 3 and parts[1] == "overlays" and parts[2] in _BUNDLE_HUB_OVERLAYS))
+    if parts[0] == "tools":
+        return parts in {("tools", "lib"), ("tools", "host-executor"),
+                         ("tools", "host-executor", "sudoers")}
+    if parts[0] == "candidate-images" and candidate:
+        return (parts == ("candidate-images", "evidence")
+                or (len(parts) == 3 and parts[1] == "evidence" and parts[2] in COMPONENTS))
+    if parts == ("signing",) and candidate:
+        return True
+    if parts[0] == "kustomize":
+        permitted = {
+            ("kustomize", "base"), ("kustomize", "base", "crds"),
+            ("kustomize", "bootstrap"), ("kustomize", "components"),
+            ("kustomize", "components", "agent"), ("kustomize", "components", "agent-maintenance"),
+            ("kustomize", "components", "agent-recovery-ledger"),
+            ("kustomize", "components", "operator"),
+            ("kustomize", "components", "private-management-ca"),
+            ("kustomize", "overlays"), ("kustomize", "overlays", "observe"),
+            ("kustomize", "overlays", "self-managed"), ("kustomize", "tools"),
+            ("kustomize", "tools", "lib"), ("kustomize", "tools", "host-executor"),
+            ("kustomize", "tools", "host-executor", "sudoers"),
+        }
+        return parts in permitted
+    return False
+
+
+def _validate_installer_archive(path: Path, expected_root: str) -> dict:
+    """Inspect Kustomize archives as shipped, including unsafe and private paths."""
+    count = 0
+    try:
+        with tarfile.open(path, "r:gz") as archive:
+            for member in archive.getmembers():
+                parts = _normalized_archive_path(member.name)
+                _reject_private_path(parts)
+                if parts[0] != expected_root or not (member.isfile() or member.isdir()):
+                    raise ReleaseError("Kustomize installer archive has an unexpected path or file type")
+                if len(parts) == 1 and member.isdir():
+                    continue
+                if expected_root == "kustomize":
+                    allowed_roots = {
+                        "base", "base/crds", "bootstrap", "components/agent", "components/agent-maintenance",
+                        "components/agent-recovery-ledger", "components/operator",
+                        "components/private-management-ca", "overlays/observe", "overlays/self-managed",
+                        "tools", "tools/lib", "tools/host-executor", "tools/host-executor/sudoers",
+                    }
+                    relative = "/".join(parts[1:] if member.isdir() else parts[1:-1])
+                    if len(parts) == 2 and parts[1] == "README.md":
+                        pass
+                    elif member.isdir() and not any(base == relative or base.startswith(relative + "/")
+                                                    for base in allowed_roots):
+                        raise ReleaseError("Kustomize installer archive contains an unapproved directory")
+                    elif not member.isdir() and not any(relative == base or relative.startswith(base + "/")
+                                                        for base in allowed_roots):
+                        raise ReleaseError("Kustomize installer archive contains an unapproved directory")
+                elif expected_root == "hub":
+                    allowed = (len(parts) >= 2 and parts[1] in {"base", "components", "overlays", "tools"})
+                    if len(parts) >= 3 and parts[1] == "components":
+                        allowed = parts[2] == "private-ca"
+                    if len(parts) >= 3 and parts[1] == "overlays":
+                        allowed = parts[2] in _BUNDLE_HUB_OVERLAYS
+                    if not allowed:
+                        raise ReleaseError("Hub installer archive contains an unapproved directory")
+                else:
+                    raise ReleaseError("Kustomize installer archive root is not allowlisted")
+                if member.isdir():
+                    continue
+                extensionless = {"kordex-doctor", "kordex-install-preflight", "kordex-relay-profile",
+                                "kordex-remote-onboard", "kordex-safe-diag", "kordex-host-executor"}
+                if (Path(parts[-1]).suffix.lower() not in {".yaml", ".yml", ".json", ".py", ".sh", ".md", ".sql"}
+                        and parts[-1] not in extensionless):
+                    raise ReleaseError("Kustomize installer archive contains an unapproved file type")
+                if member.size <= 1_048_576 and Path(parts[-1]).suffix.lower() in {
+                    ".yaml", ".yml", ".json", ".sh", ".md", ".pem",
+                }:
+                    stream = archive.extractfile(member)
+                    if stream is not None:
+                        _reject_private_key_payload(member.name, stream.read())
+                count += 1
+    except (OSError, tarfile.TarError) as exc:
+        raise ReleaseError("Kustomize installer archive is unreadable") from exc
+    if count == 0:
+        raise ReleaseError("Kustomize installer archive has no files")
+    return {"path": path.name, "sha256": _hash(path), "fileCount": count}
+
+
+def refresh_community_isolation_record(output_dir: Path, manifest: dict) -> dict:
+    """Bind the isolation report to the final package path set after candidate-only additions."""
+    path = output_dir / "community-artifact-isolation.json"
+    if path.is_symlink() or not path.is_file():
+        raise ReleaseError("Community artifact isolation report is missing")
+    paths = _community_payload_paths(output_dir)
+    record = _read_json(path)
+    record.update({"fileCount": len(paths), "pathsSha256": hashlib.sha256("\n".join(paths).encode()).hexdigest(),
+                   "sourceRevision": manifest.get("sourceRevision"),
+                   "releaseTag": manifest.get("releaseTag")})
+    path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    manifest.setdefault("files", {})[path.name] = _hash(path)
+    manifest["communityArtifactIsolation"] = {
+        "path": path.name, "sha256": _hash(path), "inspectedPathSetSha256": record["pathsSha256"]
+    }
+    (output_dir / "release-manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    return record
+
+
+def _community_payload_paths(output_dir: Path) -> list[str]:
+    metadata = {"release-manifest.json", "release-manifest.sigstore.json",
+                "SHA256SUMS", "SHA256SUMS.sigstore.json"}
+    return sorted(item.relative_to(output_dir).as_posix() for item in output_dir.rglob("*")
+                  if item.is_file() and item.relative_to(output_dir).as_posix() not in metadata)
+
+
+def validate_community_source_tree(source_root: Path) -> dict:
+    """Reject private or local-only paths in an immutable public source archive."""
+    if source_root.is_symlink() or not source_root.is_dir():
+        raise ReleaseError("Community source tree is missing or unsafe")
+    files = 0
+    for path in source_root.rglob("*"):
+        relative = path.relative_to(source_root).as_posix()
+        parts = _normalized_archive_path(relative)
+        _reject_private_path(parts)
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise ReleaseError("Community source archive contains a symlink or special file")
+        if path.is_file():
+            files += 1
+            if path.stat().st_size <= 1_048_576 and path.suffix.lower() in {
+                ".pem", ".key", ".json", ".yaml", ".yml", ".txt", ".conf",
+            }:
+                _reject_private_key_payload(relative, path.read_bytes())
+    return {
+        "fileCount": files,
+        "pathsSha256": hashlib.sha256("\n".join(sorted(
+            path.relative_to(source_root).as_posix() for path in source_root.rglob("*") if path.is_file()
+        )).encode()).hexdigest(),
+        "privateEnterprisePathsFound": 0,
+        "privateStatePathsFound": 0,
+    }
+
+
+def _validate_helm_chart_source_allowlist(path: Path, component: str) -> None:
+    if path.is_symlink() or not path.is_dir():
+        raise ReleaseError(f"Community Helm chart source is missing or unsafe: {component}")
+    for item in path.rglob("*"):
+        relative = item.relative_to(path).as_posix()
+        parts = _normalized_archive_path(relative)
+        _reject_private_path(parts)
+        if item.is_symlink() or not (item.is_file() or item.is_dir()):
+            raise ReleaseError("Community Helm chart source contains a symlink or special file")
+        if item.is_dir() and len(parts) == 1 and parts[0] in {"templates", "crds"}:
+            continue
+        if item.is_file() and len(parts) == 1 and parts[0] in {
+            "Chart.yaml", "values.yaml", "values.schema.json", "values-production.yaml", "README.md",
+        }:
+            continue
+        if item.is_file() and len(parts) == 2 and parts[0] in {"templates", "crds"}:
+            valid_suffixes = {".yaml", ".yml", ".tpl"} if parts[0] == "templates" else {".yaml", ".yml"}
+            if Path(parts[1]).suffix in valid_suffixes:
+                continue
+        raise ReleaseError(f"Community Helm chart source is outside its allowlist: {relative}")
+
+
+def _validate_helm_chart_allowlist(path: Path, component: str, release_tag: str) -> dict:
+    expected_root = f"kordex-{component}"
+    seen: set[str] = set()
+    try:
+        with tarfile.open(path, "r:gz") as archive:
+            members = archive.getmembers()
+            for member in members:
+                parts = _normalized_archive_path(member.name)
+                _reject_private_path(parts)
+                if len(parts) == 1:
+                    if parts[0] != expected_root or not member.isdir():
+                        raise ReleaseError("Helm archive has an unexpected top-level entry")
+                    continue
+                if parts[0] != expected_root or not (member.isfile() or member.isdir()):
+                    raise ReleaseError("Helm archive has an unexpected path or special file")
+                if len(parts) == 2 and parts[1] in {
+                    "Chart.yaml", "values.yaml", "values.schema.json", "values-production.yaml", "README.md",
+                } and member.isfile():
+                    seen.add(parts[1])
+                    if parts[1] in {"Chart.yaml", "values.yaml"} and member.size > 128 * 1024:
+                        raise ReleaseError("Helm archive metadata is oversized")
+                    continue
+                if len(parts) == 2 and parts[1] in {"templates", "crds"} and member.isdir():
+                    continue
+                if (len(parts) == 3 and parts[1] == "templates" and member.isfile()
+                        and Path(parts[2]).suffix in {".yaml", ".yml", ".tpl"}):
+                    continue
+                if (len(parts) == 3 and parts[1] == "crds" and member.isfile()
+                        and Path(parts[2]).suffix in {".yaml", ".yml"}):
+                    continue
+                raise ReleaseError("Helm archive contains a file outside the Community chart allowlist")
+            if not {"Chart.yaml", "values.yaml"}.issubset(seen):
+                raise ReleaseError("Helm archive is missing required chart metadata")
+            chart_member = archive.extractfile(f"{expected_root}/Chart.yaml")
+            if chart_member is None:
+                raise ReleaseError("Helm archive metadata is unreadable")
+            chart = _read_yaml_bytes(chart_member.read(), "Chart.yaml")
+            if chart.get("name") != expected_root or chart.get("version") != release_tag.removeprefix("v"):
+                raise ReleaseError("Helm archive name or version does not match the candidate")
+    except (OSError, tarfile.TarError) as exc:
+        raise ReleaseError("Community Helm archive is unreadable") from exc
+    return {"path": path.name, "sha256": _hash(path), "chart": expected_root}
+
+
+def _read_yaml_bytes(raw: bytes, label: str) -> dict:
+    import yaml
+
+    try:
+        result = yaml.safe_load(raw.decode("utf-8"))
+    except (UnicodeError, yaml.YAMLError) as exc:
+        raise ReleaseError(f"invalid YAML in Community artifact: {label}") from exc
+    if not isinstance(result, dict):
+        raise ReleaseError(f"expected a YAML mapping in Community artifact: {label}")
+    return result
+
+
+def validate_community_oci_archive(path: Path, component: str, release_tag: str,
+                                   source_commit: str) -> str:
+    """Verify the exact OCI identity and reject private build-context material in image layers."""
+    if component not in COMPONENTS:
+        raise ReleaseError("OCI archive names an unsupported Community component")
+    manifest_digest, config_digest = _oci_archive_identity(path)
+    try:
+        with tarfile.open(path, "r:*") as archive:
+            members = {member.name: member for member in archive.getmembers()}
+            for name, member in members.items():
+                parts = _normalized_archive_path(name)
+                _reject_private_path(parts)
+                if not (member.isfile() or member.isdir()):
+                    raise ReleaseError("OCI archive contains an unsupported special file")
+                if (name not in {"oci-layout", "index.json", "blobs", "blobs/sha256"}
+                        and not re.fullmatch(r"blobs/sha256/[a-f0-9]{64}", name)):
+                    raise ReleaseError("OCI archive contains an entry outside the image layout allowlist")
+            manifest_blob = members.get(f"blobs/sha256/{manifest_digest.removeprefix('sha256:')}")
+            if manifest_blob is None or not manifest_blob.isfile():
+                raise ReleaseError("OCI archive is missing the selected image manifest")
+            manifest_bytes = archive.extractfile(manifest_blob).read()
+            manifest = json.loads(manifest_bytes)
+            config_blob = members[f"blobs/sha256/{config_digest.removeprefix('sha256:')}"]
+            config_bytes = archive.extractfile(config_blob).read()
+            config = json.loads(config_bytes)
+            labels = config.get("config", {}).get("Labels", {})
+            if (config.get("architecture") != "amd64" or config.get("os") != "linux"
+                    or labels.get("org.opencontainers.image.revision") != source_commit
+                    or labels.get("org.opencontainers.image.version") != release_tag):
+                raise ReleaseError("OCI image labels or platform do not match the authorized source")
+            layers = manifest.get("layers")
+            if not isinstance(layers, list) or not layers:
+                raise ReleaseError("Community OCI image has no filesystem layers to inspect")
+            inspected_layers = 0
+            for descriptor in layers:
+                digest = descriptor.get("digest") if isinstance(descriptor, dict) else None
+                if not isinstance(digest, str) or not DIGEST_RE.fullmatch(digest):
+                    raise ReleaseError("OCI layer digest is malformed")
+                blob = members.get(f"blobs/sha256/{digest.removeprefix('sha256:')}")
+                if blob is None or not blob.isfile():
+                    raise ReleaseError("OCI archive is missing a referenced filesystem layer")
+                raw = archive.extractfile(blob).read()
+                if hashlib.sha256(raw).hexdigest() != digest.removeprefix("sha256:"):
+                    raise ReleaseError("OCI filesystem layer failed digest verification")
+                try:
+                    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as layer:
+                        layer_members = layer.getmembers()
+                        if len(layer_members) > 100_000:
+                            raise ReleaseError("OCI filesystem layer has too many entries")
+                        for item in layer_members:
+                            if item.name == "." and item.isdir():
+                                continue
+                            parts = _normalized_archive_path(item.name)
+                            _reject_private_path(parts)
+                            if not (item.isfile() or item.isdir() or item.issym() or item.islnk()):
+                                raise ReleaseError("OCI filesystem layer contains a special file")
+                            if item.isfile() and item.size <= 1_048_576 and Path(item.name).suffix.lower() in {
+                                ".json", ".yaml", ".yml", ".conf", ".sh", ".txt", ".pem",
+                            }:
+                                content = layer.extractfile(item).read()
+                                _reject_private_key_payload(item.name, content)
+                        inspected_layers += len(layer_members)
+                except (OSError, tarfile.TarError) as exc:
+                    raise ReleaseError("OCI filesystem layer is not a readable tar archive") from exc
+            if inspected_layers == 0:
+                raise ReleaseError("OCI filesystem layer inspection produced no entries")
+    except (OSError, tarfile.TarError, json.JSONDecodeError, KeyError, TypeError) as exc:
+        if isinstance(exc, ReleaseError):
+            raise
+        raise ReleaseError("Community OCI archive is unreadable or malformed") from exc
+    return manifest_digest
+
+
+def validate_community_package(output_dir: Path, *, candidate: bool = False,
+                               require_signatures: bool = False,
+                               allow_incomplete_isolation: bool = False) -> dict:
+    """Enforce the Community-only release bundle path allowlist and exact manifests."""
+    if output_dir.is_symlink() or not output_dir.is_dir():
+        raise ReleaseError("Community package directory is missing or unsafe")
+    manifest = _read_json(output_dir / "release-manifest.json")
+    release_tag = manifest.get("releaseTag")
+    if not isinstance(release_tag, str):
+        raise ReleaseError("Community release manifest has no release identifier")
+    root_files = _BUNDLE_ROOT_FILES | (_CANDIDATE_ROOT_FILES if candidate else set())
+    root_dirs = _BUNDLE_ROOT_DIRS | (_CANDIDATE_ROOT_DIRS if candidate else set())
+    actual: set[str] = set()
+    for path in sorted(output_dir.rglob("*")):
+        relative = path.relative_to(output_dir).as_posix()
+        parts = _normalized_archive_path(relative)
+        _reject_private_path(parts)
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise ReleaseError("Community package contains a symlink or special file")
+        if path.is_dir():
+            if parts[0] not in root_dirs or not _allowed_bundle_directory(parts, candidate=candidate):
+                raise ReleaseError(f"Community package directory is outside the strict allowlist: {relative}")
+            continue
+        if not _allowed_bundle_file(parts, release_tag, candidate=candidate):
+            raise ReleaseError(f"Community package file is outside the strict allowlist: {relative}")
+        if parts[0] == "candidate-images" and not candidate:
+            raise ReleaseError("public release package must not contain private candidate archives")
+        if parts[0] == "signing" and relative != "signing/community-local-candidate.pub":
+            raise ReleaseError("Community package contains an unexpected signing file")
+        if parts[0] == "candidate-images":
+            valid = len(parts) == 2 and parts[1] in {f"{name}.oci.tar" for name in COMPONENTS}
+            valid = valid or (len(parts) == 4 and parts[1] == "evidence" and parts[2] in COMPONENTS
+                              and parts[3] in ({"candidate.json", "trivy.json", "source-statement.json",
+                                               "digest.txt", "cosign-bundle.json", "provenance.bundle.jsonl",
+                                               "sbom-attestation.bundle.jsonl", "source-attestation.bundle.jsonl",
+                                               "provenance.intoto.json"} | {f"{name}.cdx.json" for name in COMPONENTS}))
+            if not valid:
+                raise ReleaseError("candidate archive bundle contains an unapproved path")
+        actual.add(relative)
+    required = {"release-manifest.json", "SHA256SUMS"}
+    if not required.issubset(actual):
+        raise ReleaseError("Community package is missing its release manifest or checksum inventory")
+    if require_signatures and not {"release-manifest.sigstore.json", "SHA256SUMS.sigstore.json"}.issubset(actual):
+        raise ReleaseError("Community package is missing a signed release manifest or checksum inventory")
+
+    declared = manifest.get("files")
+    if not isinstance(declared, dict):
+        raise ReleaseError("Community release manifest has no file digest inventory")
+    signature_paths = {"release-manifest.sigstore.json", "SHA256SUMS.sigstore.json"}
+    expected_manifest_paths = actual - required - signature_paths
+    if set(declared) != expected_manifest_paths:
+        raise ReleaseError("release manifest does not cover the exact allowlisted package file set")
+    for relative, digest in declared.items():
+        if (not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
+                or _hash(output_dir / relative) != digest):
+            raise ReleaseError("release manifest file digest does not match packaged content")
+
+    checksum_paths: set[str] = set()
+    for line in (output_dir / "SHA256SUMS").read_text(encoding="ascii").splitlines():
+        match = re.fullmatch(r"([a-f0-9]{64})  ([A-Za-z0-9._/-]+)", line)
+        if not match:
+            raise ReleaseError("Community checksum inventory has a malformed row")
+        digest, relative = match.groups()
+        if relative in checksum_paths or relative not in actual or relative == "SHA256SUMS":
+            raise ReleaseError("Community checksum inventory includes an invalid or duplicate path")
+        if _hash(output_dir / relative) != digest:
+            raise ReleaseError("Community checksum inventory does not match packaged content")
+        checksum_paths.add(relative)
+    if checksum_paths != actual - {"SHA256SUMS", "SHA256SUMS.sigstore.json",
+                                  "release-manifest.sigstore.json"}:
+        raise ReleaseError("Community checksum inventory does not cover the exact package contents")
+
+    isolation_path = output_dir / "community-artifact-isolation.json"
+    if not (allow_incomplete_isolation and not isolation_path.exists()):
+        isolation = _read_json(isolation_path)
+        payload_paths = [relative for relative in sorted(actual) if relative not in {
+            "release-manifest.json", "release-manifest.sigstore.json", "SHA256SUMS", "SHA256SUMS.sigstore.json"
+        }]
+        observed_paths_hash = hashlib.sha256("\n".join(payload_paths).encode()).hexdigest()
+        isolation_binding = manifest.get("communityArtifactIsolation")
+        if (isolation.get("inspectionResult") != "PASS"
+                or isolation.get("privateEnterprisePathsFound") != 0
+                or isolation.get("privateStatePathsFound") != 0
+                or isolation.get("releaseTag") != release_tag
+                or isolation.get("sourceRevision") != manifest.get("sourceRevision")
+                or isolation.get("pathsSha256") != observed_paths_hash
+                or isolation.get("fileCount") != len(payload_paths)
+                or not isinstance(isolation_binding, dict)
+                or isolation_binding.get("path") != isolation_path.name
+                or isolation_binding.get("sha256") != _hash(isolation_path)
+                or isolation_binding.get("inspectedPathSetSha256") != observed_paths_hash):
+            raise ReleaseError("Community artifact isolation evidence does not bind the final package contents")
+
+    chart_paths = sorted((output_dir / "charts").glob("*.tgz")) if (output_dir / "charts").is_dir() else []
+    if len(chart_paths) != len(COMPONENTS):
+        raise ReleaseError("Community package must contain exactly five Helm charts")
+    expected_chart_names = {f"kordex-{name}-{str(manifest.get('releaseTag', '')).removeprefix('v')}.tgz"
+                            for name in COMPONENTS}
+    if {path.name for path in chart_paths} != expected_chart_names:
+        raise ReleaseError("Community Helm chart set does not match the release components")
+    charts = [_validate_helm_chart_allowlist(
+        output_dir / "charts" / f"kordex-{component}-{str(manifest.get('releaseTag', '')).removeprefix('v')}.tgz",
+        component, manifest.get("releaseTag", ""),
+    ) for component in COMPONENTS]
+    installers = [_validate_installer_archive(output_dir / "installers" / f"kustomize-community-{release_tag}.tar.gz",
+                                               "kustomize"),
+                  _validate_installer_archive(output_dir / "installers" / f"kustomize-hub-{release_tag}.tar.gz",
+                                               "hub")]
+    if candidate:
+        validate_release(str(manifest.get("releaseTag", "")), str(manifest.get("sourceRevision", "")))
+        manifest_components = {row.get("component"): row for row in manifest.get("components", [])
+                               if isinstance(row, dict)}
+        if set(manifest_components) != set(COMPONENTS):
+            raise ReleaseError("candidate manifest component list is incomplete")
+        for component in COMPONENTS:
+            row = manifest_components[component]
+            archive_path = output_dir / "candidate-images" / f"{component}.oci.tar"
+            candidate_evidence = output_dir / "candidate-images" / "evidence" / component / "candidate.json"
+            archive_digest = validate_community_oci_archive(
+                archive_path, component, manifest["releaseTag"], manifest["sourceRevision"]
+            )
+            if (_hash(archive_path) != row.get("candidateArchiveSha256")
+                    or row.get("candidateArchive") != f"candidate-images/{component}.oci.tar"
+                    or row.get("digest") != archive_digest):
+                raise ReleaseError("candidate archive digest differs from the signed manifest metadata")
+            verify_candidate(candidate_evidence, component, manifest["releaseTag"],
+                             manifest["sourceRevision"], IMAGE_PREFIX + component,
+                             archive_override=archive_path)
+    return {
+        "schemaVersion": 1,
+        "releaseTag": manifest.get("releaseTag"),
+        "sourceRevision": manifest.get("sourceRevision"),
+        "fileCount": len(actual),
+        "pathsSha256": hashlib.sha256("\n".join(sorted(actual)).encode()).hexdigest(),
+        "charts": charts,
+        "installers": installers,
+        "privateEnterprisePathsFound": 0,
+        "privateStatePathsFound": 0,
+        "signaturesRequired": require_signatures,
+    }
+
+
 def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path, output_dir: Path,
                           tag: str, source_commit: str, *, candidate: bool = False) -> dict:
     evidence = (collect_candidate_evidence(evidence_dir, tag, source_commit) if candidate
@@ -524,6 +1175,7 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
         target_chart = helm_source / chart_name
         if not source_chart.is_dir() or source_chart.is_symlink():
             raise ReleaseError(f"Community Helm chart is missing: {chart_name}")
+        _validate_helm_chart_source_allowlist(source_chart, name)
         shutil.copytree(source_chart, target_chart, symlinks=False)
         chart = _read_yaml(target_chart / "Chart.yaml")
         chart["version"] = tag.removeprefix("v")
@@ -670,8 +1322,8 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
         shutil.copyfile(migration, migrations_target / migration.name)
     shutil.copyfile(grants_source, tools_dir / "postgres-runtime-grants.sql")
     release_notes = docs_root / "docs" / "releases" / f"{tag}.md"
-    _validate_release_notes(release_notes, tag)
-    shutil.copyfile(release_notes, output_dir / "RELEASE_NOTES.md")
+    packaged_release_notes = _package_current_release_notes(release_notes, tag)
+    (output_dir / "RELEASE_NOTES.md").write_text(packaged_release_notes, encoding="utf-8")
     tools_dir = output_dir / "tools"
     tools_dir.mkdir(exist_ok=True)
     seed_source = source_root / "scripts" / "seed_agent_identity_secret.py"
@@ -853,6 +1505,22 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
     for path in sorted(p for p in output_dir.rglob("*") if p.is_file() and p.name != "SHA256SUMS"):
         checksum_rows.append(f"{_hash(path)}  {path.relative_to(output_dir).as_posix()}")
     (output_dir / "SHA256SUMS").write_text("\n".join(checksum_rows) + "\n", encoding="ascii")
+    isolation = validate_community_package(output_dir, candidate=candidate, require_signatures=False,
+                                           allow_incomplete_isolation=True)
+    isolation.update({"sourceRevision": source_commit, "releaseTag": tag,
+                      "inspectionScope": "assembled Community package paths, Helm archives, and candidate OCI layers",
+                      "inspectionResult": "PASS"})
+    isolation_path = output_dir / "community-artifact-isolation.json"
+    isolation_path.write_text(json.dumps(isolation, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    refresh_community_isolation_record(output_dir, manifest)
+    _validate_assembled_metadata(output_dir, tag, source_commit, images)
+    checksum_rows = [
+        f"{_hash(path)}  {path.relative_to(output_dir).as_posix()}"
+        for path in sorted(output_dir.rglob("*"))
+        if path.is_file() and path.name not in {"SHA256SUMS", "SHA256SUMS.sigstore.json"}
+    ]
+    (output_dir / "SHA256SUMS").write_text("\n".join(checksum_rows) + "\n", encoding="ascii")
+    validate_community_package(output_dir, candidate=candidate, require_signatures=False)
     return manifest
 
 
@@ -1228,6 +1896,17 @@ def main(argv: list[str] | None = None) -> int:
     candidate_package.add_argument("--docs-root", type=Path, required=True)
     candidate_package.add_argument("--evidence-dir", type=Path, required=True)
     candidate_package.add_argument("--output-dir", type=Path, required=True)
+    package_check = sub.add_parser("verify-community-package", help="enforce package allowlist and integrity")
+    package_check.add_argument("--output-dir", type=Path, required=True)
+    package_check.add_argument("--candidate", action="store_true")
+    package_check.add_argument("--require-signatures", action="store_true")
+    source_check = sub.add_parser("verify-community-source-tree", help="reject private paths in source archive")
+    source_check.add_argument("--source-root", type=Path, required=True)
+    oci_check = sub.add_parser("verify-community-oci", help="validate exact Community OCI image contents")
+    oci_check.add_argument("--archive", type=Path, required=True)
+    oci_check.add_argument("--component", required=True)
+    oci_check.add_argument("--release-tag", required=True)
+    oci_check.add_argument("--source-commit", required=True)
     cosign = sub.add_parser("verify-cosign-output", help="check verified Cosign identity and digest")
     cosign.add_argument("--verification-json", type=Path, required=True)
     cosign.add_argument("--image", required=True)
@@ -1299,6 +1978,16 @@ def main(argv: list[str] | None = None) -> int:
             manifest = build_release_package(args.source_root, args.docs_root, args.evidence_dir, args.output_dir,
                                              args.release_tag, args.source_commit, candidate=True)
             print(f"packaged private candidate installers for {len(manifest['components'])} Community images")
+        elif args.command == "verify-community-package":
+            report = validate_community_package(args.output_dir, candidate=args.candidate,
+                                                require_signatures=args.require_signatures)
+            print(json.dumps(report, sort_keys=True))
+        elif args.command == "verify-community-source-tree":
+            print(json.dumps(validate_community_source_tree(args.source_root), sort_keys=True))
+        elif args.command == "verify-community-oci":
+            digest = validate_community_oci_archive(args.archive, args.component,
+                                                    args.release_tag, args.source_commit)
+            print(digest)
         elif args.command == "verify-cosign-output":
             verify_cosign_output(args.verification_json, args.image, args.digest, args.expected_identity)
             print("Cosign digest and workflow identity: PASS")
