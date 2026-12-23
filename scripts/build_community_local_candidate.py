@@ -248,6 +248,7 @@ def build_candidate(args: argparse.Namespace) -> Path:
     source_tree.mkdir(mode=0o700)
     with tarfile.open(source_archive) as archive:
         archive.extractall(source_tree, filter="data")
+    source_isolation = release.validate_community_source_tree(source_tree)
     source_archive.unlink()
     run([sys.executable, str(source_tree / "scripts/verify_container_base_lock.py")])
     cosign = args.bin_dir / "cosign" if (args.bin_dir / "cosign").is_file() else Path(shutil.which("cosign") or "cosign")
@@ -264,6 +265,7 @@ def build_candidate(args: argparse.Namespace) -> Path:
         "toolVersions": tool_versions,
         "toolLockSha256": sha256(REPOSITORY / "scripts/community-local-build-tools.json"),
         "toolingCommit": tooling_commit,
+        "communitySourceIsolation": source_isolation,
     }
     environment["environmentSha256"] = hashlib.sha256(
         json.dumps(environment, sort_keys=True, separators=(",", ":")).encode()
@@ -347,6 +349,14 @@ def build_candidate(args: argparse.Namespace) -> Path:
         if path.is_file() and path.name not in {"release-manifest.json", "SHA256SUMS"}
     }
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    release.refresh_community_isolation_record(bundle, manifest)
+    sums = bundle / "SHA256SUMS"
+    sums.write_text("\n".join(
+        f"{sha256(path)}  {path.relative_to(bundle).as_posix()}"
+        for path in sorted(bundle.rglob("*"))
+        if path.is_file() and path.name not in {"SHA256SUMS", "release-manifest.sigstore.json",
+                                                "SHA256SUMS.sigstore.json"}
+    ) + "\n")
     signature_bundle = bundle / "release-manifest.sigstore.json"
     sign_env = os.environ.copy()
     sign_env["COSIGN_PASSWORD"] = password
@@ -354,12 +364,13 @@ def build_candidate(args: argparse.Namespace) -> Path:
          "--bundle", str(signature_bundle), str(manifest_path)], env=sign_env)
     run([str(cosign), "verify-blob", "--key", str(args.signing_public_key),
          "--bundle", str(signature_bundle), str(manifest_path)], env=sign_env)
-    sums = bundle / "SHA256SUMS"
-    sums.write_text("\n".join(
-        f"{sha256(path)}  {path.relative_to(bundle).as_posix()}"
-        for path in sorted(bundle.rglob("*")) if path.is_file() and path != sums
-    ) + "\n")
+    checksum_signature = bundle / "SHA256SUMS.sigstore.json"
+    run([str(cosign), "sign-blob", "--yes", "--key", str(args.signing_key),
+         "--bundle", str(checksum_signature), str(sums)], env=sign_env)
+    run([str(cosign), "verify-blob", "--key", str(args.signing_public_key),
+         "--bundle", str(checksum_signature), str(sums)], env=sign_env)
     run(["sha256sum", "-c", "SHA256SUMS"], cwd=bundle)
+    release.validate_community_package(bundle, candidate=True, require_signatures=True)
     shutil.rmtree(source_tree)
     shutil.rmtree(evidence_root)
     environment_record.unlink()

@@ -27,7 +27,7 @@ WORKFLOW_PATH = ROOT / ".github/workflows/community-rc-release.yaml"
 
 def evidence_fixture(directory: Path) -> Path:
     root = directory / "evidence"
-    root.mkdir()
+    root.mkdir(parents=True)
     for index, component in enumerate(release.COMPONENTS, 1):
         folder = root / component
         folder.mkdir()
@@ -56,22 +56,37 @@ def evidence_fixture(directory: Path) -> Path:
     return root
 
 
-def candidate_evidence_fixture(directory: Path) -> Path:
+def candidate_evidence_fixture(directory: Path, *, private_layer_path: str | None = None) -> Path:
     root = directory / "candidate-evidence"
-    root.mkdir()
+    root.mkdir(parents=True)
     for index, component in enumerate(release.COMPONENTS, 1):
         folder = root / component
         folder.mkdir()
         sbom_path = folder / f"{component}.cdx.json"
         sbom_path.write_text(json.dumps({"bomFormat": "CycloneDX", "components": [{"name": component}]}))
-        config = json.dumps({"architecture": "amd64", "os": "linux"}, separators=(",", ":")).encode()
+        config = json.dumps({
+            "architecture": "amd64", "os": "linux",
+            "config": {"Labels": {
+                "org.opencontainers.image.revision": release.SOURCE_COMMIT,
+                "org.opencontainers.image.version": release.RELEASE_TAG,
+            }},
+        }, separators=(",", ":")).encode()
         config_digest = "sha256:" + hashlib.sha256(config).hexdigest()
+        layer_stream = io.BytesIO()
+        with tarfile.open(fileobj=layer_stream, mode="w") as layer:
+            payload = b"fixture image payload"
+            member = tarfile.TarInfo(private_layer_path or "usr/share/kordex-fixture/payload.txt")
+            member.size = len(payload)
+            layer.addfile(member, io.BytesIO(payload))
+        layer_bytes = layer_stream.getvalue()
+        layer_digest = "sha256:" + hashlib.sha256(layer_bytes).hexdigest()
         manifest = json.dumps({
             "schemaVersion": 2,
             "mediaType": "application/vnd.oci.image.manifest.v1+json",
             "config": {"mediaType": "application/vnd.oci.image.config.v1+json",
                        "digest": config_digest, "size": len(config)},
-            "layers": [],
+            "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar", "digest": layer_digest,
+                        "size": len(layer_bytes)}],
         }, separators=(",", ":")).encode()
         manifest_digest = "sha256:" + hashlib.sha256(manifest).hexdigest()
         index = json.dumps({
@@ -82,9 +97,11 @@ def candidate_evidence_fixture(directory: Path) -> Path:
         }).encode()
         archive_path = folder / "image.oci.tar"
         with tarfile.open(archive_path, "w") as archive:
-            for name, content in (("index.json", index),
+            for name, content in (("oci-layout", b'{"imageLayoutVersion":"1.0.0"}'),
+                                  ("index.json", index),
                                   ("blobs/sha256/" + manifest_digest.removeprefix("sha256:"), manifest),
-                                  ("blobs/sha256/" + config_digest.removeprefix("sha256:"), config)):
+                                  ("blobs/sha256/" + config_digest.removeprefix("sha256:"), config),
+                                  ("blobs/sha256/" + layer_digest.removeprefix("sha256:"), layer_bytes)):
                 info = tarfile.TarInfo(name)
                 info.size = len(content)
                 archive.addfile(info, io.BytesIO(content))
@@ -105,6 +122,39 @@ def candidate_evidence_fixture(directory: Path) -> Path:
 
 
 class CommunityReleaseContractTests(unittest.TestCase):
+    def test_source_tree_and_oci_layer_reject_private_material(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source"
+            source.mkdir()
+            (source / "README.md").write_text("community source")
+            (source / "commercial").mkdir()
+            (source / "commercial" / "private.py").write_text("private")
+            with self.assertRaisesRegex(release.ReleaseError, "private or prohibited"):
+                release.validate_community_source_tree(source)
+
+            evidence = candidate_evidence_fixture(root / "fixture", private_layer_path="commercial/enterprise.py")
+            archive = evidence / "agent" / "image.oci.tar"
+            with self.assertRaisesRegex(release.ReleaseError, "private or prohibited"):
+                release.validate_community_oci_archive(
+                    archive, "agent", release.RELEASE_TAG, release.SOURCE_COMMIT
+                )
+
+    def test_helm_chart_allowlist_rejects_private_payload(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            archive_path = Path(temp) / "kordex-agent.tgz"
+            with tarfile.open(archive_path, "w:gz") as archive:
+                for name, data in (
+                    ("kordex-agent/Chart.yaml", b"name: kordex-agent\nversion: 0.7.0-rc.16\n"),
+                    ("kordex-agent/values.yaml", b"image:\n  requireDigest: true\n"),
+                    ("kordex-agent/templates/commercial/secret.yaml", b"private source probe\n"),
+                ):
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    archive.addfile(info, io.BytesIO(data))
+            with self.assertRaisesRegex(release.ReleaseError, "private or prohibited"):
+                release._validate_helm_chart_allowlist(archive_path, "agent", release.RELEASE_TAG)
+
     def test_exact_five_community_images_only(self) -> None:
         self.assertEqual(
             release.COMPONENTS,
@@ -258,6 +308,22 @@ class CommunityReleaseContractTests(unittest.TestCase):
             for line in (output / "SHA256SUMS").read_text().splitlines():
                 digest, relative = line.split("  ", 1)
                 self.assertEqual(hashlib.sha256((output / relative).read_bytes()).hexdigest(), digest)
+            isolation = json.loads((output / "community-artifact-isolation.json").read_text())
+            metadata_paths = {"release-manifest.json", "release-manifest.sigstore.json",
+                              "SHA256SUMS", "SHA256SUMS.sigstore.json"}
+            observed_paths = sorted(path.relative_to(output).as_posix() for path in output.rglob("*")
+                                    if path.is_file() and path.relative_to(output).as_posix() not in metadata_paths)
+            self.assertEqual(isolation["fileCount"], len(observed_paths))
+            self.assertEqual(isolation["pathsSha256"], hashlib.sha256(
+                "\n".join(observed_paths).encode()).hexdigest())
+            self.assertEqual(manifest["communityArtifactIsolation"]["inspectedPathSetSha256"],
+                             isolation["pathsSha256"])
+            with self.assertRaisesRegex(release.ReleaseError, "missing a signed"):
+                release.validate_community_package(output, candidate=True, require_signatures=True)
+            injected = output / "docs" / "unexpected-enterprise-source.md"
+            injected.write_text("private Enterprise source probe")
+            with self.assertRaisesRegex(release.ReleaseError, "strict allowlist"):
+                release.validate_community_package(output, candidate=True)
 
     def test_cosign_verification_rejects_wrong_identity_and_digest(self) -> None:
         image = release.IMAGE_PREFIX + "agent"
@@ -984,6 +1050,20 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("SOURCE_SHA: ${{ inputs.source_commit }}", workflow_text)
         self.assertIn("ref: ${{ inputs.source_commit }}", workflow_text)
         self.assertIn("candidate-${{ inputs.release_tag }}-${{ github.run_id }}", workflow_text)
+
+    def test_public_checksum_and_manifest_signing_is_keyless_and_gated(self) -> None:
+        job = self.workflow["jobs"]["assemble-community-installer"]
+        self.assertEqual(job["permissions"].get("id-token"), "write")
+        signing_step = next(step for step in job["steps"]
+                            if step.get("name") == "Sign and independently verify the manifest and checksum inventory")
+        self.assertIn("cosign sign-blob", signing_step["run"])
+        self.assertIn("SHA256SUMS.sigstore.json", signing_step["run"])
+        self.assertIn("release-manifest.sigstore.json", signing_step["run"])
+        self.assertIn("--certificate-identity \"$identity\"", signing_step["run"])
+        self.assertIn("--certificate-oidc-issuer https://token.actions.githubusercontent.com", signing_step["run"])
+        self.assertIn("--require-signatures", signing_step["run"])
+        self.assertTrue(job["if"].find("inputs.publish_images == true") >= 0)
+        self.assertTrue(job["if"].find("inputs.confirm_public_visibility == true") >= 0)
 
     def test_all_candidates_are_validated_before_registry_publication(self) -> None:
         workflow_text = WORKFLOW_PATH.read_text()
