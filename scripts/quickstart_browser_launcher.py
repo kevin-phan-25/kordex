@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+from datetime import datetime, timezone
 import shlex
 import re
 from pathlib import Path
@@ -22,6 +23,40 @@ def safe_browser_route(url: str) -> str:
         return "invalid-url"
 
 
+def safe_correlation_id(value: object) -> str | None:
+    """Retain only opaque request identifiers with a strict, bounded syntax."""
+    if not isinstance(value, str) or len(value) > 128:
+        return None
+    candidate = value.strip()
+    if re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}", candidate):
+        return candidate.lower()
+    if re.fullmatch(r"[0-9a-fA-F]{32}", candidate):
+        return candidate.lower()
+    return None
+
+
+def oidc_response_correlation(headers: object) -> dict[str, str]:
+    """Keep only validated correlation identifiers from an OIDC response."""
+    if not isinstance(headers, dict):
+        return {}
+    result: dict[str, str] = {}
+    for header, field in (("x-request-id", "requestId"), ("x-correlation-id", "correlationId")):
+        value = safe_correlation_id(headers.get(header))
+        if value is not None:
+            result[field] = value
+    traceparent = headers.get("traceparent")
+    if isinstance(traceparent, str) and re.fullmatch(
+        r"00-[0-9a-fA-F]{32}-[0-9a-fA-F]{16}-[0-9a-fA-F]{2}", traceparent.strip(),
+    ):
+        result["traceId"] = traceparent.strip().split("-")[1].lower()
+    return result
+
+
+def utc_timestamp() -> str:
+    """Return a UTC timestamp suitable for bounded diagnostics and kubectl logs."""
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
 def chromium_network_error_code(failure: str | None) -> str:
     """Return only Chromium's stable network error symbol, never free-form text."""
     match = re.search(r"(?:net::)?(ERR_[A-Z0-9_]+)", failure or "")
@@ -29,7 +64,8 @@ def chromium_network_error_code(failure: str | None) -> str:
 
 
 def oidc_response_observation(url: str, issuer_url: str, status: int,
-                              content_type: str) -> dict[str, object] | None:
+                              content_type: str, *, observed_at: str | None = None,
+                              headers: object = None) -> dict[str, object] | None:
     """Keep only safe HTTP metadata for the configured OIDC authorization endpoint."""
     try:
         parsed = urlsplit(url)
@@ -47,7 +83,12 @@ def oidc_response_observation(url: str, issuer_url: str, status: int,
     media_type = content_type.split(";", 1)[0].strip().lower()
     if media_type not in {"text/html", "application/json", "text/plain"}:
         media_type = "other"
-    return {"route": safe_browser_route(url), "status": status, "contentType": media_type}
+    result: dict[str, object] = {
+        "route": safe_browser_route(url), "status": status, "contentType": media_type,
+        "observedAt": observed_at or utc_timestamp(),
+    }
+    result.update(oidc_response_correlation(headers))
+    return result
 
 
 def oidc_http_error_category(status: int, response_body: str) -> str:

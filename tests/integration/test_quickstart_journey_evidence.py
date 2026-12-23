@@ -33,6 +33,48 @@ class QuickstartStatusEvidenceTests(unittest.TestCase):
             self.assertNotIn(sensitive, serialized)
         self.assertFalse(classify_keycloak_auth_log("ignored", query_succeeded=False)["querySucceeded"])
 
+    def test_keycloak_auth_log_window_excludes_unrelated_events_and_sanitizes_correlated_ids(self) -> None:
+        start = datetime(2026, 12, 23, 19, 0, 0, tzinfo=timezone.utc)
+        end = datetime(2026, 12, 23, 19, 0, 3, tzinfo=timezone.utc)
+        request_id = "12345678-1234-4234-9234-123456789abc"
+        event_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        logs = "\n".join((
+            '2026-12-23T18:59:59.999Z type="LOGIN_ERROR" error="invalid_user_credentials" username=old-user',
+            f'2026-12-23T19:00:01.125Z type="LOGIN_ERROR" error="invalid_request" eventId="{event_id}" requestId="{request_id}" username=private-user token=private-token',
+            '2026-12-23T19:00:03.001Z type="LOGIN_ERROR" error="invalid_redirect_uri" username=future-user',
+            'type="LOGIN_ERROR" error="invalid_client" un-timestamped-secret=private-value',
+        ))
+        evidence = classify_keycloak_auth_log(
+            logs, window_start=start, window_end=end,
+            response_correlation_ids={request_id},
+        )
+        self.assertEqual(evidence["errorCategories"], ["invalid_request"])
+        self.assertEqual(evidence["relevantLineCount"], 1)
+        self.assertEqual(evidence["outsideWindowLineCount"], 2)
+        self.assertEqual(evidence["missingTimestampLineCount"], 1)
+        self.assertEqual(evidence["correlationMode"], "response-id")
+        self.assertEqual(evidence["responseCorrelationMatchedEventCount"], 1)
+        self.assertEqual(evidence["events"], [{
+            "errorCategory": "invalid_request",
+            "timestamp": "2026-12-23T19:00:01.125Z",
+            "eventType": "LOGIN_ERROR",
+            "eventId": event_id,
+            "requestId": request_id,
+            "matchesAuthorizationResponse": True,
+        }])
+        serialized = json.dumps(evidence)
+        for secret in ("old-user", "private-user", "future-user", "private-token", "private-value"):
+            self.assertNotIn(secret, serialized)
+
+    def test_keycloak_auth_log_without_response_id_reports_temporal_correlation_only(self) -> None:
+        start = datetime(2026, 12, 23, 19, 0, 0, tzinfo=timezone.utc)
+        evidence = classify_keycloak_auth_log(
+            '2026-12-23T19:00:01Z type="LOGIN_ERROR" error="invalid_code_challenge"',
+            window_start=start, response_correlation_ids=set(),
+        )
+        self.assertEqual(evidence["correlationMode"], "timestamp-window-only")
+        self.assertEqual(evidence["events"][0]["errorCategory"], "invalid_code_challenge")
+
     def test_status_diagnostic_records_restart_state_without_cluster_ids_or_secrets(self) -> None:
         expected_ids = {"cluster-a", "cluster-b"}
         sanitized = sanitize_status_evidence({
