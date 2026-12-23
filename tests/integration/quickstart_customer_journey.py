@@ -1108,6 +1108,8 @@ class OIDCBrowser:
         authorization_request = oidc_authorization_request_observation(authorization_url, issuer_url)
         if authorization_request is None:
             raise RuntimeError("CLI OIDC navigation could not be safely summarized")
+        if authorization_request.get("noncePresent") is not True:
+            raise RuntimeError("CLI OIDC authorization request did not include a fresh nonce")
 
         page = context.new_page()
         attach_page(page)
