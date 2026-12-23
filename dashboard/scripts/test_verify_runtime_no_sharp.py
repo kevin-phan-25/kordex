@@ -66,6 +66,7 @@ class RuntimeSharpVerificationTests(unittest.TestCase):
             path = Path(temp) / "dashboard.cdx.json"
             for component in (
                 {"name": "@img/sharp-libvips-linux-x64"},
+                {"name": "sharp-libvips-linux-x64", "group": "@img"},
                 {"name": "sharp-linux-x64", "purl": "pkg:npm/%40img/sharp-linux-x64@1.0.0"},
                 {"name": "libvips", "purl": "pkg:npm/%40img%2Fsharp-libvips-linux-x64@1.0.0"},
                 {"name": "sharp", "purl": None},
@@ -73,6 +74,35 @@ class RuntimeSharpVerificationTests(unittest.TestCase):
                 path.write_text(json.dumps({"bomFormat": "CycloneDX", "components": [component]}))
                 with self.subTest(component=component), self.assertRaisesRegex(ValueError, "SBOM contains"):
                     VERIFY.verify_sbom(path)
+
+    def test_sbom_checks_component_group_and_nested_components(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "dashboard.cdx.json"
+            path.write_text(json.dumps({"bomFormat": "CycloneDX", "components": [
+                {"name": "next", "group": "vercel", "purl": "pkg:npm/next@16.4.6",
+                 "components": [{"name": "sharp-libvips-linux-x64", "group": "@img"}]},
+            ]}))
+            with self.assertRaisesRegex(ValueError, "SBOM contains"):
+                VERIFY.verify_sbom(path)
+
+    def test_sbom_allows_unrelated_grouped_and_nested_packages(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "dashboard.cdx.json"
+            path.write_text(json.dumps({"bomFormat": "CycloneDX", "components": [
+                {"name": "metadata", "group": "@img", "purl": None,
+                 "components": [{"name": "sharpie", "group": "example", "purl": "pkg:npm/sharpie@1.0.0"}]},
+                {"name": "unrelated", "group": "example", "purl": "pkg:npm/%40example%2Fsharp-tools@1.0.0"},
+            ]}))
+            VERIFY.verify_sbom(path)
+
+    def test_sbom_rejects_malformed_nested_component_collections(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "dashboard.cdx.json"
+            path.write_text(json.dumps({"bomFormat": "CycloneDX", "components": [
+                {"name": "next", "components": {"name": "sharp"}},
+            ]}))
+            with self.assertRaisesRegex(ValueError, "nested components"):
+                VERIFY.verify_sbom(path)
 
 
 if __name__ == "__main__":
