@@ -953,8 +953,8 @@ def _allowed_bundle_directory(parts: tuple[str, ...], *, candidate: bool) -> boo
     if parts[0] == "control-plane":
         return parts == ("control-plane", "migrations")
     if parts[0] == "compliance":
-        return parts in {("compliance", "sources"), ("compliance", "licenses"),
-                         ("compliance", "supporting-images")}
+        return (len(parts) >= 2 and parts[1] in {"sources", "licenses", "supporting-images"}
+                and all(part not in {"", ".", ".."} for part in parts[2:]))
     if parts[0] == "sboms":
         return parts == ("sboms", "supporting")
     if parts[0] == "hub":
@@ -1467,11 +1467,15 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
                           tag: str, source_commit: str, *, candidate: bool = False,
                           support_image_evidence_dir: Path | None = None,
                           compliance_root: Path | None = None,
-                          distribution_profile: str | None = None) -> dict:
+                          distribution_profile: str | None = None,
+                          image_lock_path: Path | None = None) -> dict:
+    selected_image_lock = image_lock_path or (source_root / "scripts" / "quickstart-images.lock.json")
+    if selected_image_lock.is_symlink() or not selected_image_lock.is_file():
+        raise ReleaseError("Quickstart supporting-image lock is missing or unsafe")
     evidence = (collect_candidate_evidence(evidence_dir, tag, source_commit) if candidate
                 else collect_evidence(evidence_dir, tag, source_commit))
     support_image_evidence = (collect_support_image_evidence(
-        support_image_evidence_dir, source_root / "scripts" / "quickstart-images.lock.json", tag, source_commit
+        support_image_evidence_dir, selected_image_lock, tag, source_commit
     ) if support_image_evidence_dir is not None else None)
     if not candidate and support_image_evidence is None:
         raise ReleaseError("release package requires SBOM and scan evidence for all Quickstart supporting images")
@@ -1485,7 +1489,7 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
         try:
             compliance_source = validate_distribution_source_evidence(
                 compliance_root, release_tag=tag, source_revision=source_commit,
-                profile=distribution_profile,
+                profile=distribution_profile, image_lock_path=selected_image_lock,
             )
         except ComplianceError as exc:
             raise ReleaseError(f"distribution compliance preflight failed: {exc}") from exc
@@ -1706,9 +1710,7 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
         target = tools_dir / package_name
         shutil.copyfile(source, target)
         target.chmod(0o755)
-    quickstart_image_lock = source_root / "scripts" / "quickstart-images.lock.json"
-    if quickstart_image_lock.is_symlink() or not quickstart_image_lock.is_file():
-        raise ReleaseError("Quickstart supporting-image lock is missing or unsafe")
+    quickstart_image_lock = selected_image_lock
     quickstart_image_lock_target = tools_dir / "quickstart-images.lock.json"
     shutil.copyfile(quickstart_image_lock, quickstart_image_lock_target)
     try:
@@ -1888,6 +1890,7 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
             validate_distribution_evidence(
                 output_dir, manifest, release_tag=tag, source_revision=source_commit,
                 profile=distribution_profile,
+                image_lock_path=output_dir / "tools" / "quickstart-images.lock.json",
             )
         except ComplianceError as exc:
             raise ReleaseError(f"packaged distribution compliance validation failed: {exc}") from exc

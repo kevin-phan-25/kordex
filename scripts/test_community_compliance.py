@@ -14,6 +14,8 @@ from unittest.mock import patch
 from scripts.community_compliance import (
     ComplianceError,
     PROFILE_DISTRIBUTION_MODELS,
+    _validate_spdx_expression,
+    _validate_virtual_metapackage_row,
     validate_distribution_evidence,
     validate_distribution_source_evidence,
 )
@@ -280,6 +282,40 @@ class CommunityComplianceTests(unittest.TestCase):
             validate_distribution_source_evidence(
                 self.root, release_tag="v0.7.0-rc.17", source_revision=SOURCE, profile="B",
             )
+
+    def test_virtual_metapackage_no_payload_exception_requires_bound_apk_proof(self) -> None:
+        image_digest = "sha256:" + "d" * 64
+        purl = "pkg:apk/alpine/.postgresql-rundeps@20261118.213219?arch=noarch&distro=3.24.4"
+        source_reference = "official postgres Alpine Dockerfile apk add --virtual .postgresql-rundeps"
+        row = {
+            "scope": "supporting-image", "image": "postgres", "platforms": ["linux/amd64"],
+            "name": ".postgresql-rundeps", "version": "20261118.213219", "purlNormalized": purl,
+            "spdxExpression": "NOASSERTION", "resolutionStatus": "virtual_metapackage_no_payload",
+            "correspondingSourceRequiredIfRedistributed": False, "sourceReference": source_reference,
+        }
+        image_bindings = {("supporting-image", "postgres", "linux/amd64"): image_digest}
+        self.assertEqual(
+            _validate_virtual_metapackage_row(row, image_bindings),
+            {"name": ".postgresql-rundeps", "version": "20261118.213219"},
+        )
+
+        ordinary_package = json.loads(json.dumps(row))
+        ordinary_package.update({"name": "zlib", "purlNormalized": "pkg:apk/alpine/zlib@1.3"})
+        with self.assertRaisesRegex(ComplianceError, "virtual metapackage lacks"):
+            _validate_virtual_metapackage_row(ordinary_package, image_bindings)
+
+        missing_provenance = json.loads(json.dumps(row))
+        missing_provenance.pop("sourceReference")
+        with self.assertRaisesRegex(ComplianceError, "virtual metapackage lacks"):
+            _validate_virtual_metapackage_row(missing_provenance, image_bindings)
+
+        contradictory_source = json.loads(json.dumps(row))
+        contradictory_source["correspondingSourceRequiredIfRedistributed"] = True
+        with self.assertRaisesRegex(ComplianceError, "virtual metapackage lacks"):
+            _validate_virtual_metapackage_row(contradictory_source, image_bindings)
+
+        with self.assertRaisesRegex(ComplianceError, "SPDX license expression"):
+            _validate_spdx_expression("NOASSERTION", "ordinary third-party package")
 
     def test_profile_must_be_explicitly_covered(self) -> None:
         with self.assertRaisesRegex(ComplianceError, "unknown Community distribution profile"):

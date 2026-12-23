@@ -63,6 +63,7 @@ OCI_ARCHITECTURES = {"linux/amd64": "amd64", "linux/arm64": "arm64"}
 OCI_ARCHIVE_MAX_BYTES = 16 * 1024 * 1024 * 1024
 OCI_BLOB_MAX_BYTES = 8 * 1024 * 1024 * 1024
 OCI_METADATA_MAX_BYTES = 16 * 1024 * 1024
+OCI_LAYER_EXPANDED_SCAN_MAX_BYTES = 8 * 1024 * 1024 * 1024
 SOURCE_ARCHIVE_MAX_BYTES = 2 * 1024 * 1024 * 1024
 SOURCE_ARCHIVE_MAX_ENTRIES = 100_000
 SOURCE_ARCHIVE_MAX_EXPANDED_BYTES = 8 * 1024 * 1024 * 1024
@@ -136,14 +137,16 @@ def _verify_source_delivery_archive(path: Path) -> None:
         raise ComplianceError("corresponding-source archive is malformed or unreadable") from exc
 
 
-def _locked_supporting_image_bindings(source_root: Path) -> dict[tuple[str, str], tuple[str, str, str]]:
+def _locked_supporting_image_bindings(image_lock_path: Path) -> dict[tuple[str, str], tuple[str, str, str]]:
     """Read exact locked index, platform-manifest, and config identities."""
     try:
         from kordex_quickstart import _verify_quickstart_image_lock_entry
     except ImportError:
         from scripts.kordex_quickstart import _verify_quickstart_image_lock_entry
 
-    lock = _read_json(source_root / "scripts" / "quickstart-images.lock.json", "Quickstart image lock")
+    if image_lock_path.is_symlink() or not image_lock_path.is_file():
+        raise ComplianceError("Quickstart image lock is missing or unsafe")
+    lock = _read_json(image_lock_path, "Quickstart image lock")
     images = lock.get("images")
     if lock.get("schemaVersion") != 1 or not isinstance(images, dict) or set(images) != {"postgres", "keycloak", "edge"}:
         raise ComplianceError("Quickstart supporting-image lock is missing or incomplete")
@@ -190,7 +193,8 @@ def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def _verify_supporting_oci_archive(path: Path, *, platform: str,
                                    platform_manifest_digest: str,
-                                   config_digest: str) -> None:
+                                   config_digest: str,
+                                   apk_virtual_package: dict[str, str] | None = None) -> None:
     """Verify the single-platform OCI archive graph against pinned scan evidence."""
     architecture = OCI_ARCHITECTURES.get(platform)
     if (architecture is None or not OCI_DIGEST_RE.fullmatch(platform_manifest_digest)
@@ -301,6 +305,7 @@ def _verify_supporting_oci_archive(path: Path, *, platform: str,
                 raise ComplianceError("supporting OCI archive config platform differs from scan evidence")
             referenced_blobs = {f"blobs/sha256/{platform_manifest_digest.removeprefix('sha256:')}",
                                 f"blobs/sha256/{config_digest.removeprefix('sha256:')}"}
+            apk_database: bytes | None = None
             for layer in layers:
                 layer_size = layer.get("size") if isinstance(layer, dict) else None
                 if (not isinstance(layer, dict) or not isinstance(layer.get("digest"), str)
@@ -310,8 +315,56 @@ def _verify_supporting_oci_archive(path: Path, *, platform: str,
                     raise ComplianceError("supporting OCI archive layer descriptor is malformed")
                 read_blob(layer["digest"], layer_size, limit=OCI_BLOB_MAX_BYTES)
                 referenced_blobs.add(f"blobs/sha256/{layer['digest'].removeprefix('sha256:')}")
+                if apk_virtual_package is not None:
+                    layer_member = members[f"blobs/sha256/{layer['digest'].removeprefix('sha256:')}"]
+                    layer_stream = archive.extractfile(layer_member)
+                    if layer_stream is None:
+                        raise ComplianceError("supporting OCI layer cannot be reopened for APK metadata verification")
+                    with tarfile.open(fileobj=layer_stream, mode="r|*") as layer_tar:
+                        expanded_layer_bytes = 0
+                        layer_entry_count = 0
+                        for layer_entry in layer_tar:
+                            layer_entry_count += 1
+                            expanded_layer_bytes += max(layer_entry.size, 0)
+                            if (layer_entry_count > 100_000
+                                    or expanded_layer_bytes > OCI_LAYER_EXPANDED_SCAN_MAX_BYTES):
+                                raise ComplianceError("supporting OCI layer exceeds APK metadata scan limits")
+                            layer_path = (layer_entry.name[2:] if layer_entry.name.startswith("./")
+                                          else layer_entry.name)
+                            if layer_path == "lib/apk/db/installed" and layer_entry.isfile():
+                                if layer_entry.size > OCI_METADATA_MAX_BYTES:
+                                    raise ComplianceError("APK installed database exceeds its metadata limit")
+                                db_stream = layer_tar.extractfile(layer_entry)
+                                if db_stream is None:
+                                    raise ComplianceError("APK installed database layer entry is unreadable")
+                                apk_database = db_stream.read(OCI_METADATA_MAX_BYTES + 1)
+                                if len(apk_database) > OCI_METADATA_MAX_BYTES:
+                                    raise ComplianceError("APK installed database exceeds its metadata limit")
+                            elif layer_path in {
+                                "lib/apk/db/.wh.installed", "lib/apk/db/.wh..wh..opq",
+                            }:
+                                apk_database = None
             if blob_names != referenced_blobs:
                 raise ComplianceError("supporting OCI archive contains missing or unreferenced image blobs")
+            if apk_virtual_package is not None:
+                if apk_database is None:
+                    raise ComplianceError("supporting OCI archive has no final APK installed-package database")
+                package_name = apk_virtual_package["name"]
+                package_version = apk_virtual_package["version"]
+                records = [record for record in apk_database.decode("utf-8").strip().split("\n\n")
+                           if record]
+                matching = [record for record in records
+                            if f"P:{package_name}" in record.splitlines()]
+                if len(matching) != 1:
+                    raise ComplianceError("APK package database does not uniquely prove the virtual package")
+                record_lines = matching[0].splitlines()
+                if (sum(line.startswith("P:") for line in record_lines) != 1
+                        or sum(line.startswith("V:") for line in record_lines) != 1
+                        or sum(line.startswith("A:") for line in record_lines) != 1
+                        or f"V:{package_version}" not in record_lines
+                        or "A:noarch" not in record_lines
+                        or any(line.startswith(("F:", "R:")) for line in record_lines)):
+                    raise ComplianceError("APK package database does not prove an empty virtual metapackage")
     except ComplianceError:
         raise
     except (OSError, tarfile.TarError, json.JSONDecodeError, UnicodeError, AttributeError, TypeError, KeyError) as exc:
@@ -354,6 +407,35 @@ def _validate_spdx_expression(value: Any, description: str) -> str:
 
 def _license_refs(expression: str) -> set[str]:
     return set(re.findall(r"\bLicenseRef-[A-Za-z0-9.-]+\b", expression))
+
+
+def _validate_virtual_metapackage_row(
+    row: dict[str, Any], image_binding_digests: dict[tuple[str, str, str], str],
+) -> dict[str, str]:
+    """Validate the inventory identity; the digest-bound OCI APK database proves no payload."""
+    name, purl, image = row.get("name"), row.get("purlNormalized"), row.get("image")
+    platforms = row.get("platforms")
+    version = row.get("version")
+    if (row.get("scope") != "supporting-image" or not isinstance(name, str) or not name.startswith(".")
+            or not isinstance(purl, str) or not purl.startswith(f"pkg:apk/alpine/{name}@")
+            or not isinstance(version, str) or not version
+            or purl.split("@", 1)[-1].split("?", 1)[0] != version
+            or not isinstance(image, str) or not image
+            or row.get("spdxExpression") != "NOASSERTION"
+            or row.get("correspondingSourceRequiredIfRedistributed") is not False
+            or not isinstance(row.get("sourceReference"), str)
+            or f"apk add --virtual {name}" not in row["sourceReference"]
+            or not isinstance(platforms, list) or len(platforms) != 1
+            or platforms[0] not in OCI_ARCHITECTURES):
+        raise ComplianceError("virtual metapackage lacks a supported no-payload identity or provenance")
+    platform = platforms[0]
+    image_digest = image_binding_digests.get(("supporting-image", image, platform))
+    if not isinstance(image_digest, str) or not OCI_DIGEST_RE.fullmatch(image_digest):
+        raise ComplianceError("virtual metapackage lacks an exact supporting-image digest binding")
+    # Keep this compatible with the actual SPDX inventory contract. The
+    # authoritative no-payload proof is read from the locked, digest-verified
+    # image's lib/apk/db/installed record below, not asserted by inventory JSON.
+    return {"name": name, "version": version}
 
 
 def _read_json(path: Path, description: str) -> dict[str, Any]:
@@ -474,7 +556,8 @@ def _inventory_binding_rows(inventory: dict[str, Any], profile: str) -> set[tupl
 
 
 def validate_distribution_source_evidence(source_root: Path, *, release_tag: str,
-                                         source_revision: str, profile: str) -> dict[str, Any]:
+                                         source_revision: str, profile: str,
+                                         image_lock_path: Path | None = None) -> dict[str, Any]:
     """Validate legal, attribution, and source inputs before expensive image builds.
 
     The evidence manifest must carry owner-approved status. This function only
@@ -544,11 +627,29 @@ def validate_distribution_source_evidence(source_root: Path, *, release_tag: str
     components_for_notices = inventory.get("components")
     if not isinstance(components_for_notices, list) or not isinstance(notice_bindings, list):
         raise ComplianceError("third-party notice evidence is missing its component inventory")
+    inventory_bindings = _inventory_binding_rows(inventory, profile)
+    image_binding_digests = {
+        (scope, component, platform): digest
+        for scope, component, _reference, platform, digest, _sbom in inventory_bindings
+    }
+    virtual_packages: dict[tuple[str, str], dict[str, str]] = {}
+    for component_row in components_for_notices:
+        if not isinstance(component_row, dict):
+            raise ComplianceError("SPDX inventory contains a malformed component")
+        if component_row.get("resolutionStatus") == "virtual_metapackage_no_payload":
+            proof = _validate_virtual_metapackage_row(component_row, image_binding_digests)
+            key = (component_row["image"], component_row["platforms"][0])
+            if key in virtual_packages:
+                raise ComplianceError("SPDX inventory duplicates a virtual-package proof for one image platform")
+            virtual_packages[key] = proof
     required_notice_keys: set[tuple[str, str, str, str, str, str]] = set()
     for component_row in components_for_notices:
         if not isinstance(component_row, dict):
             raise ComplianceError("SPDX inventory contains a malformed component")
-        if (component_row.get("resolutionStatus") in {"structural_non_package_node", "first_party_kordex_owned"}
+        if (component_row.get("resolutionStatus") in {
+                    "structural_non_package_node", "first_party_kordex_owned",
+                    "virtual_metapackage_no_payload",
+                }
                 or component_row.get("firstPartyStatus") == "FIRST_PARTY_KORDEX_LICENSE_APPROVED"
                 or component_row.get("scope") not in PROFILE_SCOPES[profile]):
             continue
@@ -579,7 +680,10 @@ def validate_distribution_source_evidence(source_root: Path, *, release_tag: str
             or notice_artifact.get("sha256") != _sha256(artifacts["THIRD_PARTY_NOTICES.md"])):
         raise ComplianceError("third-party notices are not bound to the exact compliance inventory")
     support_archive_files: set[str] = set()
-    locked_support = _locked_supporting_image_bindings(source_root) if profile == "B" else {}
+    # Source preflight has one deterministic default. Assembled packages must
+    # pass their packaged tools/ lock explicitly; never discover a fallback.
+    selected_image_lock = image_lock_path or (source_root / "scripts" / "quickstart-images.lock.json")
+    locked_support = _locked_supporting_image_bindings(selected_image_lock) if profile == "B" else {}
     observed_support: set[tuple[str, str]] = set()
     for row in redistributed_support:
         if not isinstance(row, dict):
@@ -614,6 +718,7 @@ def validate_distribution_source_evidence(source_root: Path, *, release_tag: str
         _verify_supporting_oci_archive(
             archive, platform=platform, platform_manifest_digest=platform_manifest_digest,
             config_digest=config_digest,
+            apk_virtual_package=virtual_packages.get(binding_key),
         )
         support_archive_files.add(archive.relative_to(source_root).as_posix())
     if profile == "B" and observed_support != set(locked_support):
@@ -642,6 +747,9 @@ def validate_distribution_source_evidence(source_root: Path, *, release_tag: str
             raise ComplianceError("SPDX inventory has no approved first-party license decision")
         if status == "first_party_kordex_owned" and row.get("spdxExpression") != approved_expression:
             raise ComplianceError("SPDX first-party component license differs from owner-approved LICENSE")
+        if status == "virtual_metapackage_no_payload":
+            _validate_virtual_metapackage_row(row, image_binding_digests)
+            continue
         if status == "structural_non_package_node":
             continue
         if (not isinstance(row.get("image"), str) or not row["image"]
@@ -749,10 +857,12 @@ def validate_distribution_source_evidence(source_root: Path, *, release_tag: str
 
 
 def validate_distribution_evidence(source_root: Path, release_manifest: dict[str, Any], *,
-                                   release_tag: str, source_revision: str, profile: str) -> dict[str, Any]:
+                                   release_tag: str, source_revision: str, profile: str,
+                                   image_lock_path: Path | None = None) -> dict[str, Any]:
     """Bind validated compliance inputs to the exact built OCI digests and SBOMs."""
     source_result = validate_distribution_source_evidence(
         source_root, release_tag=release_tag, source_revision=source_revision, profile=profile,
+        image_lock_path=image_lock_path,
     )
     if (release_manifest.get("releaseTag") != release_tag
             or release_manifest.get("sourceRevision") != source_revision):
