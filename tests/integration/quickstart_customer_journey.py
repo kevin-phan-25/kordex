@@ -45,6 +45,7 @@ from scripts.quickstart_browser_launcher import (  # noqa: E402
     safe_browser_route,
     safe_oidc_document_state,
     select_oidc_flow_page,
+    utc_timestamp,
 )
 from tests.integration.keycloak_totp import keycloak_totp  # noqa: E402
 from tests.integration.quickstart_recovery_auth import (  # noqa: E402
@@ -861,6 +862,7 @@ class OIDCBrowser:
         network_failures: list[dict[str, str]] = []
         authorization_responses: list[dict[str, Any]] = []
         authorization_request: dict[str, Any] | None = None
+        authorization_started_at: datetime | None = None
         tracked_pages: set[int] = set()
         listeners: list[tuple[Any, str, Any]] = []
 
@@ -889,6 +891,7 @@ class OIDCBrowser:
                     observation = oidc_response_observation(
                         response.url, issuer_url, response.status,
                         response.headers.get("content-type", ""),
+                        observed_at=utc_timestamp(), headers=dict(response.headers),
                     )
                 except Exception:
                     return
@@ -1002,28 +1005,53 @@ class OIDCBrowser:
                 page_closed = True
             browser_closed = not browser.is_connected()
             keycloak_log_observation: dict[str, Any]
-            try:
-                keycloak_logs = subprocess.run(
-                    ["kubectl", "--context", f"kind-{HUB}", "-n", NAMESPACE, "logs",
-                     "deployment/kordex-keycloak", "--since=5m", "--tail=300"],
-                    text=True, capture_output=True, timeout=10, check=False,
-                )
-                keycloak_log_observation = classify_keycloak_auth_log(
-                    keycloak_logs.stdout, query_succeeded=keycloak_logs.returncode == 0,
-                )
-                if keycloak_logs.returncode != 0:
-                    keycloak_log_observation["queryFailureClass"] = "kubectl_error"
-            except subprocess.TimeoutExpired:
+            log_query_started_at = datetime.now(timezone.utc)
+            if authorization_started_at is None:
                 keycloak_log_observation = {
                     "querySucceeded": False, "relevantLineCount": 0,
-                    "errorCategories": [], "queryFailureClass": "timeout",
+                    "errorCategories": [], "queryFailureClass": "authorization_start_unavailable",
                 }
-            except OSError as exc:
-                keycloak_log_observation = {
-                    "querySucceeded": False, "relevantLineCount": 0,
-                    "errorCategories": [],
-                    "queryFailureClass": "FileNotFoundError" if isinstance(exc, FileNotFoundError) else "Other",
-                }
+            else:
+                try:
+                    keycloak_logs = subprocess.run(
+                        ["kubectl", "--context", f"kind-{HUB}", "-n", NAMESPACE, "logs",
+                         "deployment/kordex-keycloak", "--since-time=" + authorization_started_at.isoformat(
+                             timespec="microseconds").replace("+00:00", "Z"),
+                         "--timestamps=true", "--tail=1000"],
+                        text=True, capture_output=True, timeout=10, check=False,
+                    )
+                    log_query_finished_at = datetime.now(timezone.utc)
+                    response_correlations = [
+                        {
+                            "responseIndex": index,
+                            **{key: response[key] for key in ("requestId", "correlationId", "traceId")
+                               if isinstance(response.get(key), str)},
+                        }
+                        for index, response in enumerate(authorization_responses)
+                        if isinstance(response.get("status"), int) and response["status"] >= 400
+                    ]
+                    keycloak_log_observation = classify_keycloak_auth_log(
+                        keycloak_logs.stdout, query_succeeded=keycloak_logs.returncode == 0,
+                        window_start=authorization_started_at, window_end=log_query_finished_at,
+                        response_correlations=response_correlations,
+                    )
+                    keycloak_log_observation["logQueryStartedAt"] = log_query_started_at.isoformat().replace("+00:00", "Z")
+                    keycloak_log_observation["logQueryFinishedAt"] = log_query_finished_at.isoformat().replace("+00:00", "Z")
+                    if keycloak_logs.returncode != 0:
+                        keycloak_log_observation["queryFailureClass"] = "kubectl_error"
+                except subprocess.TimeoutExpired:
+                    keycloak_log_observation = {
+                        "querySucceeded": False, "relevantLineCount": 0,
+                        "errorCategories": [], "queryFailureClass": "timeout",
+                        "logQueryStartedAt": log_query_started_at.isoformat().replace("+00:00", "Z"),
+                    }
+                except OSError as exc:
+                    keycloak_log_observation = {
+                        "querySucceeded": False, "relevantLineCount": 0,
+                        "errorCategories": [],
+                        "queryFailureClass": "FileNotFoundError" if isinstance(exc, FileNotFoundError) else "Other",
+                        "logQueryStartedAt": log_query_started_at.isoformat().replace("+00:00", "Z"),
+                    }
             document_state: dict[str, Any] = {"capture": "unavailable"}
             if page is not None and not page_closed:
                 try:
@@ -1066,6 +1094,8 @@ class OIDCBrowser:
                 "navigationRoutes": navigation_routes,
                 "chromiumNetworkFailures": network_failures,
                 "authorizationRequest": authorization_request,
+                "authorizationStartedAt": authorization_started_at.isoformat().replace("+00:00", "Z")
+                if authorization_started_at is not None else None,
                 "authorizationResponses": authorization_responses,
                 "documentState": document_state,
                 "oidcEndpointProbe": endpoint_probe(),
@@ -1116,6 +1146,7 @@ class OIDCBrowser:
 
         page = context.new_page()
         attach_page(page)
+        authorization_started_at = datetime.now(timezone.utc)
         try:
             page.goto(authorization_url, wait_until="commit", timeout=30000)
         except Exception as exc:

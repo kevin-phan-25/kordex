@@ -361,10 +361,29 @@ def status_retryable_freshness(evidence: Mapping[str, Any]) -> bool:
     )
 
 
-def classify_keycloak_auth_log(log_text: object, *, query_succeeded: bool = True) -> dict[str, Any]:
-    """Keep only allowlisted Keycloak authorization rejection categories."""
+def classify_keycloak_auth_log(
+    log_text: object, *, query_succeeded: bool = True,
+    window_start: datetime | None = None, window_end: datetime | None = None,
+    response_correlations: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Keep allowlisted Keycloak auth events and enforce an optional UTC time window.
+
+    With a window, only timestamp-prefixed `kubectl logs --timestamps` records
+    inside the authorization attempt are considered. Values from arbitrary log
+    fields are never copied; only known event types, error categories and
+    syntactically valid opaque IDs are retained.
+    """
     if not query_succeeded or not isinstance(log_text, str):
         return {"querySucceeded": False, "relevantLineCount": 0, "errorCategories": []}
+    timestamp_pattern = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s+(.*)$")
+    event_id_pattern = re.compile(r"\b(?:eventId|event_id)[=\" ]+([0-9a-fA-F-]{32,36})\b")
+    request_id_pattern = re.compile(r"\b(?:requestId|request_id)[=\" ]+([0-9a-fA-F-]{32,36})\b")
+    correlation_id_pattern = re.compile(r"\b(?:correlationId|correlation_id)[=\" ]+([0-9a-fA-F-]{32,36})\b")
+    trace_id_pattern = re.compile(r"\b(?:traceId|trace_id)[=\" ]+([0-9a-fA-F]{32})\b")
+    allowed_events = {
+        "LOGIN", "LOGIN_ERROR", "CODE_TO_TOKEN", "CODE_TO_TOKEN_ERROR",
+        "IDENTITY_PROVIDER_LOGIN", "IDENTITY_PROVIDER_LOGIN_ERROR",
+    }
     category_patterns = (
         (r"error[=\" ]+invalid_redirect_uri", "invalid_redirect_uri"),
         (r"error[=\" ]+invalid_client", "invalid_client"),
@@ -378,20 +397,117 @@ def classify_keycloak_auth_log(log_text: object, *, query_succeeded: bool = True
         (r"invalid parameter\s*:\s*redirect_uri", "invalid_parameter_redirect_uri"),
         (r"invalid parameter\s*:\s*code_challenge", "invalid_parameter_code_challenge"),
     )
-    relevant_lines = [
-        line.lower() for line in log_text.splitlines()[-300:]
-        if "login_error" in line.lower() or "failed authentication" in line.lower()
-        or "invalid parameter" in line.lower()
-    ]
+    relevant_lines: list[tuple[str | None, str, str | None, str | None, str | None, str | None]] = []
+    uncorrelated_timestamp_count = 0
+    outside_window_count = 0
+    for line in log_text.splitlines()[-1000:]:
+        timestamp: str | None = None
+        payload = line
+        if window_start is not None or window_end is not None:
+            match = timestamp_pattern.match(line)
+            if match is None:
+                uncorrelated_timestamp_count += 1
+                continue
+            timestamp, payload = match.groups()
+            try:
+                parsed_timestamp = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            except ValueError:
+                uncorrelated_timestamp_count += 1
+                continue
+            if parsed_timestamp.tzinfo is None:
+                uncorrelated_timestamp_count += 1
+                continue
+            if ((window_start is not None and parsed_timestamp < window_start)
+                    or (window_end is not None and parsed_timestamp > window_end)):
+                outside_window_count += 1
+                continue
+        lowered = payload.lower()
+        if not ("login_error" in lowered or "failed authentication" in lowered
+                or "invalid parameter" in lowered or "code_to_token_error" in lowered):
+            continue
+        event_match = re.search(r"\btype[=\" ]+([A-Za-z_]+)", payload)
+        event_type = event_match.group(1).upper() if event_match else None
+        if event_type not in allowed_events:
+            event_type = "OTHER_AUTH_FAILURE"
+        event_match_id = event_id_pattern.search(payload)
+        request_match_id = request_id_pattern.search(payload)
+        correlation_match_id = correlation_id_pattern.search(payload)
+        trace_match_id = trace_id_pattern.search(payload)
+        event_id = event_match_id.group(1).lower() if event_match_id else None
+        request_id = request_match_id.group(1).lower() if request_match_id else None
+        correlation_id = correlation_match_id.group(1).lower() if correlation_match_id else None
+        trace_id = trace_match_id.group(1).lower() if trace_match_id else None
+        relevant_lines.append((timestamp, payload.lower(), event_id, request_id, correlation_id, trace_id))
     categories: set[str] = set()
-    for line in relevant_lines:
+    correlated_categories: set[str] = set()
+    event_records: list[dict[str, Any]] = []
+    correlated_event_count = 0
+    for timestamp, line, event_id, request_id, correlation_id, trace_id in relevant_lines:
         category = next((name for pattern, name in category_patterns if re.search(pattern, line)), None)
-        categories.add(category or "unclassified_auth_rejection")
-    return {
+        category = category or "unclassified_auth_rejection"
+        categories.add(category)
+        matched_response_indices = [
+            response.get("responseIndex", index) for index, response in enumerate(response_correlations or [])
+            if any(
+                field in {"requestId", "correlationId", "traceId"}
+                and isinstance(response.get(field), str)
+                and response[field].lower() == observed
+                for field, observed in (
+                    ("requestId", request_id),
+                    ("correlationId", correlation_id),
+                    ("traceId", trace_id),
+                )
+            )
+        ]
+        if matched_response_indices:
+            correlated_categories.add(category)
+        record: dict[str, Any] = {"errorCategory": category}
+        if timestamp is not None:
+            record["timestamp"] = timestamp
+        if "type=login_error" in line or 'type="login_error"' in line:
+            record["eventType"] = "LOGIN_ERROR"
+        elif "type=code_to_token_error" in line or 'type="code_to_token_error"' in line:
+            record["eventType"] = "CODE_TO_TOKEN_ERROR"
+        else:
+            record["eventType"] = "OTHER_AUTH_FAILURE"
+        if event_id is not None:
+            record["eventId"] = event_id
+        if request_id is not None:
+            record["requestId"] = request_id
+        if correlation_id is not None:
+            record["correlationId"] = correlation_id
+        if trace_id is not None:
+            record["traceId"] = trace_id
+        record["matchesAuthorizationResponse"] = bool(matched_response_indices)
+        if matched_response_indices:
+            record["matchedResponseIndices"] = matched_response_indices
+        correlated_event_count += int(record["matchesAuthorizationResponse"])
+        if len(event_records) < 20:
+            event_records.append(record)
+    evidence = {
         "querySucceeded": True,
         "relevantLineCount": len(relevant_lines),
         "errorCategories": sorted(categories),
     }
+    if window_start is not None or window_end is not None:
+        evidence.update({
+            # In a time-window query, errorCategories names only events matched
+            # to an authorization response. Other events remain explicitly
+            # temporal context and cannot be mistaken for this request's cause.
+            "errorCategories": sorted(correlated_categories),
+            "temporalErrorCategories": sorted(categories),
+            "responseMatchedErrorCategories": sorted(correlated_categories),
+            "windowStart": window_start.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+            if window_start is not None else None,
+            "windowEnd": window_end.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+            if window_end is not None else None,
+            "outsideWindowLineCount": outside_window_count,
+            "missingTimestampLineCount": uncorrelated_timestamp_count,
+            "events": event_records,
+            "responseCorrelationMatchedEventCount": correlated_event_count,
+            "correlationMode": "response-id" if correlated_event_count else "timestamp-window-only",
+        })
+    return evidence
 
 
 def write_partial_journey_evidence(

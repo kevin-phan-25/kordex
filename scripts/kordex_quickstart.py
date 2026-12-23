@@ -133,6 +133,17 @@ def _load_quickstart_images() -> Dict[str, str]:
     return result
 
 
+def quickstart_postgres_tls_copy_command() -> List[str]:
+    """Copy TLS files to the actual locked image's postgres account at runtime."""
+    return [
+        "sh", "-c",
+        "set -eu; uid=$(id -u postgres); gid=$(id -g postgres); "
+        "test \"$uid\" -gt 0 || exit 1; test \"$gid\" -gt 0 || exit 1; "
+        "cp /tls-src/tls.crt /tls/server.crt && cp /tls-src/tls.key /tls/server.key "
+        "&& chmod 0600 /tls/server.key && chown \"$uid:$gid\" /tls/server.key /tls/server.crt",
+    ]
+
+
 def _verify_quickstart_image_lock_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
     """Verify the embedded OCI index -> platform manifest -> config digest chain."""
     def normalize(value: str) -> str:
@@ -2199,7 +2210,7 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
                 "spec": {
                     "initContainers": [{
                         "name": "copy-tls", "image": QUICKSTART_IMAGES["postgres"], "imagePullPolicy": "IfNotPresent",
-                        "command": ["sh", "-c", "cp /tls-src/tls.crt /tls/server.crt && cp /tls-src/tls.key /tls/server.key && chmod 0600 /tls/server.key && chown 70:70 /tls/server.key /tls/server.crt"],
+                        "command": quickstart_postgres_tls_copy_command(),
                         "volumeMounts": [{"name": "tls-src", "mountPath": "/tls-src"}, {"name": "tls", "mountPath": "/tls"}],
                     }],
                     "containers": [{

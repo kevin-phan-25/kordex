@@ -29,3 +29,11 @@ images:
   - name: docker.io/nginxinc/nginx-unprivileged
     newName: us-east1-docker.pkg.dev/REPLACE_WITH_DISPOSABLE_PROJECT_ID/kordex-pmlab-images/nginx-unprivileged
     digest: sha256:REPLACE_WITH_MIRRORED_NGINX_IMAGE_DIGEST
+
+patches:
+  - path: postgres-security-context.patch.yaml
+    target:
+      group: apps
+      version: v1
+      kind: StatefulSet
+      name: kordex-postgres
