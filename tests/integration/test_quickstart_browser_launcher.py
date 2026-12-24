@@ -103,7 +103,7 @@ class BrowserDiagnosticTests(unittest.TestCase):
         trace_id = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
         body = (
             "<html><p>private message and token=do-not-retain</p>"
-            f'<p id="traceId">{trace_id}</p></html>'
+            f'<p class="instruction" id="traceId">Support ID: {trace_id}</p></html>'
         )
         observed = oidc_response_observation(
             issuer + "/protocol/openid-connect/auth?state=private-state", issuer,
@@ -122,6 +122,9 @@ class BrowserDiagnosticTests(unittest.TestCase):
         self.assertIsNone(keycloak_error_page_trace_id(f"<p>{trace_id}</p>"))
         self.assertIsNone(keycloak_error_page_trace_id(
             f'<p id="traceId">{trace_id}</p><p id="traceId">{trace_id}</p>',
+        ))
+        self.assertIsNone(keycloak_error_page_trace_id(
+            f'<p id="traceId">Support ID: {trace_id}; previous ID: {trace_id}</p>',
         ))
         self.assertIsNone(keycloak_error_page_trace_id(f'<p id="traceId">{trace_id}</p>' + "x" * 8193))
         success = oidc_response_observation(

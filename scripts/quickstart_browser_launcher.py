@@ -92,7 +92,13 @@ def keycloak_error_page_trace_id(response_body: object) -> str | None:
         return None
     if len(parser.matches) != 1 or parser.closed_matches != 1:
         return None
-    return safe_correlation_id("".join(parser.matches[0]).strip())
+    candidates = re.findall(
+        r"(?<![0-9a-fA-F])([0-9a-fA-F]{32})(?![0-9a-fA-F])",
+        "".join(parser.matches[0]),
+    )
+    if len(candidates) != 1:
+        return None
+    return safe_correlation_id(candidates[0])
 
 
 def utc_timestamp() -> str:
