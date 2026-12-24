@@ -933,6 +933,111 @@ def confirm_target_cluster_identity(kc: List[str], *, expected_uid: str, label: 
     return actual_uid
 
 
+def discover_cluster_registration_provider(
+    kube_context: str,
+    nodes: Dict[str, Any],
+    *,
+    gcp_project_id: str = "",
+    gcp_location: str = "",
+) -> Dict[str, Any]:
+    """Return conservative registration metadata from consistent Kubernetes node evidence.
+
+    GKE registration is useful metadata for provider-plan matching, but does not
+    authorize provider operations. Regional-versus-zonal location cannot always
+    be inferred from a single node, so custom/ambiguous contexts require the
+    operator to provide the exact GKE location explicitly.
+    """
+    items = nodes.get("items") if isinstance(nodes, dict) else None
+    if not isinstance(items, list):
+        raise RuntimeError("Target Kubernetes node inventory is invalid; provider metadata was not inferred")
+    if not items:
+        raise RuntimeError("Target Kubernetes cluster has no nodes to verify provider metadata; no cluster changes were made")
+
+    observed: List[Dict[str, str]] = []
+    gke_markers = 0
+    for item in items:
+        if not isinstance(item, dict):
+            raise RuntimeError("Target Kubernetes node inventory contains an invalid entry")
+        metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        labels = metadata.get("labels") if isinstance(metadata.get("labels"), dict) else {}
+        spec = item.get("spec") if isinstance(item.get("spec"), dict) else {}
+        provider_id = str(spec.get("providerID", ""))
+        pool = str(labels.get("cloud.google.com/gke-nodepool", ""))
+        # A GCE provider ID alone is not a GKE signal: self-managed kubeadm,
+        # K3s, and RKE2 clusters on Compute Engine use the same ID form.
+        if pool:
+            gke_markers += 1
+        match = re.fullmatch(r"gce://([a-z][a-z0-9-]{4,28}[a-z0-9])/([a-z]+-[a-z]+[0-9]+-[a-z])/([^/]+)", provider_id)
+        zone = str(labels.get("topology.kubernetes.io/zone", ""))
+        region = str(labels.get("topology.kubernetes.io/region", ""))
+        if match is None or not pool:
+            observed.append({"complete": "false", "providerId": provider_id, "pool": pool, "zone": zone, "region": region})
+            continue
+        project, provider_zone, _instance = match.groups()
+        if zone and zone != provider_zone:
+            raise RuntimeError("GKE node zone label conflicts with provider ID; provider metadata was not inferred")
+        if not region:
+            region_match = re.fullmatch(r"([a-z]+-[a-z]+[0-9]+)-[a-z]", provider_zone)
+            region = region_match.group(1) if region_match else ""
+        if not region or not re.fullmatch(r"[a-z]+-[a-z]+[0-9]+", region) or not provider_zone.startswith(region + "-"):
+            raise RuntimeError("GKE node region and zone could not be verified; provider metadata was not inferred")
+        observed.append({"complete": "true", "project": project, "zone": provider_zone, "region": region, "pool": pool})
+
+    if gke_markers == 0:
+        if gcp_project_id or gcp_location:
+            raise RuntimeError("GKE metadata was supplied but the target nodes do not identify a GKE cluster")
+        return {"provider": "self-managed"}
+    if gke_markers != len(items) or any(row.get("complete") != "true" for row in observed):
+        raise RuntimeError("Target nodes contain incomplete or mixed GKE provider evidence; provider metadata was not inferred")
+
+    projects = {row["project"] for row in observed}
+    regions = {row["region"] for row in observed}
+    if len(projects) != 1 or len(regions) != 1:
+        raise RuntimeError("Target nodes disagree on GKE project or region; provider metadata was not inferred")
+    project = next(iter(projects))
+    region = next(iter(regions))
+    if gcp_project_id and gcp_project_id != project:
+        raise RuntimeError("--gcp-project-id does not match the target nodes' verified GKE project")
+
+    # Node locations cannot distinguish a regional control plane from a zonal
+    # control plane with multi-zone node locations (or the reverse with a
+    # single-zone pool). Require the canonical gcloud context or explicit
+    # operator-supplied location, and only use Node evidence to validate region.
+    context_location = ""
+    parts = kube_context.split("_")
+    if len(parts) == 4 and parts[0] == "gke" and parts[1] == project:
+        context_location = parts[2]
+
+    def location_region(value: str) -> str:
+        zone_match = re.fullmatch(r"([a-z]+-[a-z]+[0-9]+)-[a-z]", value)
+        if zone_match:
+            return zone_match.group(1)
+        if re.fullmatch(r"[a-z]+-[a-z]+[0-9]+", value):
+            return value
+        return ""
+
+    if context_location and location_region(context_location) != region:
+        raise RuntimeError("Canonical GKE kube-context location conflicts with the target nodes' region")
+    if gcp_location and location_region(gcp_location) != region:
+        raise RuntimeError("--gcp-location does not match the target nodes' verified GKE region")
+    if context_location and gcp_location and context_location != gcp_location:
+        raise RuntimeError("--gcp-location conflicts with the canonical GKE kube-context location")
+    location = gcp_location or context_location
+    if not location:
+        raise RuntimeError("GKE was detected but its control-plane zone or region is ambiguous; rerun connect with --gcp-location")
+    return {"provider": "gke", "providerMetadata": {"gcpProjectId": project, "location": location}}
+
+
+def ensure_existing_registration_provider(existing: Dict[str, Any], discovered: Dict[str, Any]) -> None:
+    """Never silently reclassify or rewrite metadata on a permanent registration."""
+    if existing.get("provider") != discovered.get("provider"):
+        raise RuntimeError("Existing cluster registration has a different provider class; no registration was changed. Resolve the existing provider metadata with an authorized Hub administrator before reconnecting")
+    actual_metadata = existing.get("providerMetadata") or None
+    expected_metadata = discovered.get("providerMetadata") or None
+    if actual_metadata != expected_metadata:
+        raise RuntimeError("Existing cluster registration provider metadata differs from the target; no registration was changed. Resolve the metadata with an authorized Hub administrator before reconnecting")
+
+
 def write_private_json(path: Path, value: Dict[str, Any]) -> None:
     """Atomically persist non-secret installer identity without following a target symlink."""
     _validate_private_file_parents(path)
@@ -2573,6 +2678,16 @@ def execute_connect(args: argparse.Namespace) -> Dict[str, Any]:
     )
     if spoke_uid == hub_uid:
         raise RuntimeError("Refusing to enroll the Hub cluster as a separate managed cluster")
+    try:
+        target_nodes = json.loads(_run(spoke_kc + ["get", "nodes", "-o", "json"], timeout=60))
+    except (RuntimeError, OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        raise RuntimeError("Could not read target Kubernetes nodes to verify provider metadata; check cluster-wide node read permission. No cluster changes were made.") from None
+    provider_registration = discover_cluster_registration_provider(
+        args.spoke_context,
+        target_nodes,
+        gcp_project_id=getattr(args, "gcp_project_id", ""),
+        gcp_location=getattr(args, "gcp_location", ""),
+    )
 
     def apply_spoke(obj: Dict[str, Any]) -> None:
         verify_target_cluster_identity(spoke_kc, expected_uid=spoke_uid)
@@ -2595,13 +2710,20 @@ def execute_connect(args: argparse.Namespace) -> Dict[str, Any]:
         cluster_id = ""
         for c in existing.get("items", []):
             if c.get("name") == cname:
+                ensure_existing_registration_provider(c, provider_registration)
                 cluster_id = c["id"]
                 break
         if not cluster_id:
             verify_target_cluster_identity(hub_kc, expected_uid=hub_uid)
+            registration_body = {
+                "name": cname,
+                "siteId": meta["siteId"],
+                "fleetId": meta["fleetId"],
+                **provider_registration,
+            }
             _, created = _http_json(
                 "POST", f"{api_url}/v1/organizations/{org_id}/clusters", ca_crt, token=id_token,
-                body={"name": cname, "siteId": meta["siteId"], "fleetId": meta["fleetId"], "provider": "self-managed"},
+                body=registration_body,
             )
             cluster_id = created["id"]
 
@@ -2838,6 +2960,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_conn.add_argument("--hub-url", default="")
     p_conn.add_argument("--ca-cert", type=Path, default=None)
     p_conn.add_argument("--cluster-name", required=True)
+    p_conn.add_argument("--gcp-project-id", default="", help="Assert the detected GKE project when connecting a GKE cluster")
+    p_conn.add_argument("--gcp-location", default="", help="GKE zone or region; required when node metadata and a canonical gcloud context cannot distinguish it")
     p_conn.add_argument("--profile", choices=("observer", "maintenance"), default="observer")
     p_conn.add_argument("--agent-image-repo", default=None, help=argparse.SUPPRESS)
     p_conn.add_argument("--agent-image-tag", default=None, help=argparse.SUPPRESS)
