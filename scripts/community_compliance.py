@@ -329,6 +329,7 @@ def _verify_supporting_oci_archive(path: Path, *, platform: str,
                     layer_apk_database: bytes | None = None
                     layer_replaces_database = False
                     layer_masks_lower_database = False
+                    layer_non_directory_database_ancestors: set[tuple[str, ...]] = set()
                     seen_apk_sensitive_paths: set[tuple[str, ...]] = set()
                     with tarfile.open(fileobj=layer_stream, mode="r|*") as layer_tar:
                         for layer_entry in layer_tar:
@@ -377,6 +378,11 @@ def _verify_supporting_oci_archive(path: Path, *, platform: str,
                                 seen_apk_sensitive_paths.add(layer_parts)
                             if layer_parts in apk_database_ancestors and layer_parts and not layer_entry.isdir():
                                 layer_masks_lower_database = True
+                                layer_non_directory_database_ancestors.add(layer_parts)
+                    if layer_replaces_database and layer_non_directory_database_ancestors:
+                        raise ComplianceError(
+                            "supporting OCI layer has a non-directory APK database ancestor alongside its descendant"
+                        )
                     # OCI whiteouts and opaque markers affect only lower layers.
                     # Process them after the whole layer so tar entry order cannot
                     # erase a replacement database from this same layer.
