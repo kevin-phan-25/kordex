@@ -907,10 +907,18 @@ class OIDCBrowser:
         network_failures: list[dict[str, str]] = []
         authorization_responses: list[dict[str, Any]] = []
         authorization_request: dict[str, Any] | None = None
-        browser_cookie_state: dict[str, Any] = {"available": False, "issuerCookieCount": None}
+        browser_cookie_state_before_authorization: dict[str, Any] = {
+            "available": False, "issuerCookieCount": None,
+        }
         authorization_started_at: datetime | None = None
         tracked_pages: set[int] = set()
         listeners: list[tuple[Any, str, Any]] = []
+
+        def browser_cookie_state() -> dict[str, Any]:
+            try:
+                return summarize_oidc_browser_cookie_state(context.cookies(issuer_url))
+            except Exception as exc:
+                return {"available": False, "captureFailureClass": type(exc).__name__}
 
         def attach_page(candidate: Page) -> None:
             if id(candidate) in tracked_pages:
@@ -1123,6 +1131,7 @@ class OIDCBrowser:
                 if self.keycloak_diagnostic_context_start is not None:
                     keycloak_log_observation["contextStartAt"] = self.keycloak_diagnostic_context_start.isoformat().replace("+00:00", "Z")
             document_state: dict[str, Any] = {"capture": "unavailable"}
+            cookie_state_at_failure = browser_cookie_state()
             if page is not None and not page_closed:
                 try:
                     observed = page.evaluate("""() => {
@@ -1159,7 +1168,8 @@ class OIDCBrowser:
                 "browserInteractionErrorType": interaction_error,
                 "browserClosed": browser_closed,
                 "pageClosed": page_closed,
-                "browserCookieState": browser_cookie_state,
+                "browserCookieStateBeforeAuthorization": browser_cookie_state_before_authorization,
+                "browserCookieStateAtFailure": cookie_state_at_failure,
                 "pageCount": len(page_routes),
                 "pageRoutes": page_routes[:20],
                 "navigationRoutes": navigation_routes,
@@ -1215,10 +1225,7 @@ class OIDCBrowser:
         if authorization_request.get("noncePresent") is not True:
             raise RuntimeError("CLI OIDC authorization request did not include a fresh nonce")
 
-        try:
-            browser_cookie_state = summarize_oidc_browser_cookie_state(context.cookies(issuer_url))
-        except Exception as exc:
-            browser_cookie_state = {"available": False, "captureFailureClass": type(exc).__name__}
+        browser_cookie_state_before_authorization = browser_cookie_state()
 
         page = context.new_page()
         attach_page(page)
@@ -1226,7 +1233,7 @@ class OIDCBrowser:
         checkpoint_journey("keycloak_auth_timeline", "cli_oidc_authorization_started", {
             "authorizationStartedAt": authorization_started_at.isoformat().replace("+00:00", "Z"),
             "authorizationRequest": authorization_request,
-            "browserCookieState": browser_cookie_state,
+            "browserCookieStateBeforeAuthorization": browser_cookie_state_before_authorization,
             "browserConnected": browser.is_connected(),
             "pageCount": len(context.pages),
         })
@@ -1249,6 +1256,7 @@ class OIDCBrowser:
                     interaction_error = type(exc).__name__
                     fail("browser_target_unavailable")
                 if url.startswith("http://127.0.0.1:8765/callback"):
+                    cookie_state_at_callback = browser_cookie_state()
                     checkpoint_journey("keycloak_auth_timeline", "cli_oidc_callback_received", {
                         "authorizationStartedAt": authorization_started_at.isoformat().replace("+00:00", "Z")
                         if authorization_started_at is not None else None,
@@ -1256,7 +1264,8 @@ class OIDCBrowser:
                         "elapsedSeconds": round(timeout - max(0.0, deadline - time.monotonic()), 3),
                         "providerFormSeen": provider_form_seen,
                         "credentialsSubmitted": login_submitted,
-                        "browserCookieState": browser_cookie_state,
+                        "browserCookieStateBeforeAuthorization": browser_cookie_state_before_authorization,
+                        "browserCookieStateAtCallback": cookie_state_at_callback,
                         "authorizationResponses": authorization_responses,
                     })
                     return
