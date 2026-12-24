@@ -933,10 +933,12 @@ class OIDCBrowser:
                 if len(authorization_responses) >= 20:
                     return
                 try:
+                    response_body = response.text() if response.status >= 400 else None
                     observation = oidc_response_observation(
                         response.url, issuer_url, response.status,
                         response.headers.get("content-type", ""),
                         observed_at=utc_timestamp(), headers=dict(response.headers),
+                        response_body=response_body,
                     )
                 except Exception:
                     return
@@ -944,7 +946,7 @@ class OIDCBrowser:
                     if response.status >= 400:
                         try:
                             observation["errorCategory"] = oidc_http_error_category(
-                                response.status, response.text(),
+                                response.status, response_body or "",
                             )
                         except Exception as exc:
                             observation["errorCategory"] = f"body_unavailable_{type(exc).__name__}"

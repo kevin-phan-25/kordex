@@ -18,9 +18,36 @@ from tests.integration.quickstart_journey_evidence import (
     summarize_oidc_browser_cookie_state,
     status_retryable_freshness,
 )
+from scripts.quickstart_browser_launcher import oidc_response_observation
 
 
 class QuickstartStatusEvidenceTests(unittest.TestCase):
+    def test_keycloak_error_page_trace_id_correlates_only_the_matching_server_event(self) -> None:
+        issuer = "https://keycloak.localhost:30443/realms/kordex"
+        trace_id = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        response = oidc_response_observation(
+            issuer + "/protocol/openid-connect/auth", issuer, 400, "text/html",
+            response_body=f'<p id="traceId">{trace_id}</p>',
+        )
+        assert response is not None
+        logs = "\n".join((
+            f'2026-12-24T01:18:08Z type="LOGIN_ERROR" error="invalid_request" traceId="{trace_id}"',
+            '2026-12-24T01:18:08Z ERROR traceId="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" '
+            'org.postgresql.util.PSQLException: Connection refused SQLState=08001',
+        ))
+        evidence = classify_keycloak_auth_log(
+            logs,
+            window_start=datetime(2026, 12, 24, 1, 18, 0, tzinfo=timezone.utc),
+            response_correlations=[{"responseIndex": 0, "traceId": response["traceId"]}],
+        )
+        self.assertEqual(evidence["correlationMode"], "response-id")
+        self.assertEqual(evidence["responseCorrelationMatchedEventCount"], 1)
+        self.assertEqual(evidence["errorCategories"], ["invalid_request"])
+        self.assertEqual(evidence["temporalErrorCategories"], ["invalid_request"])
+        self.assertEqual(evidence["databaseRuntimeEventCount"], 1)
+        self.assertFalse(evidence["databaseRuntimeEvents"][0]["matchesAuthorizationResponse"])
+        self.assertTrue(evidence["events"][0]["matchesAuthorizationResponse"])
+
     def test_oidc_cookie_diagnostic_records_only_session_presence(self) -> None:
         observed = summarize_oidc_browser_cookie_state([
             {"name": "KEYCLOAK_SESSION", "value": "private-session-cookie"},

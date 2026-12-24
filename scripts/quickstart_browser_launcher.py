@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 import shlex
 import re
 from pathlib import Path
@@ -52,6 +53,48 @@ def oidc_response_correlation(headers: object) -> dict[str, str]:
     return result
 
 
+def keycloak_error_page_trace_id(response_body: object) -> str | None:
+    """Extract only Keycloak's opaque trace ID from its fixed error-page element."""
+    if not isinstance(response_body, str) or len(response_body) > 8192:
+        return None
+
+    class TraceIDParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=True)
+            self.matches: list[list[str]] = []
+            self.depth = 0
+            self.closed_matches = 0
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            if tag.lower() != "p":
+                return
+            if self.depth:
+                self.depth += 1
+                return
+            if dict(attrs).get("id") == "traceId":
+                self.matches.append([])
+                self.depth = 1
+
+        def handle_endtag(self, tag: str) -> None:
+            if self.depth and tag.lower() == "p":
+                self.depth = 0
+                self.closed_matches += 1
+
+        def handle_data(self, data: str) -> None:
+            if self.depth and self.matches:
+                self.matches[-1].append(data)
+
+    parser = TraceIDParser()
+    try:
+        parser.feed(response_body)
+        parser.close()
+    except (AssertionError, ValueError):
+        return None
+    if len(parser.matches) != 1 or parser.closed_matches != 1:
+        return None
+    return safe_correlation_id("".join(parser.matches[0]).strip())
+
+
 def utc_timestamp() -> str:
     """Return a UTC timestamp suitable for bounded diagnostics and kubectl logs."""
     return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
@@ -65,7 +108,8 @@ def chromium_network_error_code(failure: str | None) -> str:
 
 def oidc_response_observation(url: str, issuer_url: str, status: int,
                               content_type: str, *, observed_at: str | None = None,
-                              headers: object = None) -> dict[str, object] | None:
+                              headers: object = None,
+                              response_body: object = None) -> dict[str, object] | None:
     """Keep only safe HTTP metadata for the configured OIDC authorization endpoint."""
     try:
         parsed = urlsplit(url)
@@ -88,6 +132,15 @@ def oidc_response_observation(url: str, issuer_url: str, status: int,
         "observedAt": observed_at or utc_timestamp(),
     }
     result.update(oidc_response_correlation(headers))
+    if status >= 400 and media_type == "text/html":
+        page_trace_id = keycloak_error_page_trace_id(response_body)
+        if page_trace_id is not None:
+            header_trace_id = result.get("traceId")
+            if header_trace_id is None or header_trace_id == page_trace_id:
+                result["traceId"] = page_trace_id
+            else:
+                result.pop("traceId", None)
+                result["traceIdSourcesDisagree"] = True
     return result
 
 
