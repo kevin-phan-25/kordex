@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import test from 'node:test'
+import {scopedProxyTarget} from '../src/lib/proxy.ts'
 
 const globalsCss = readFileSync(new URL('../src/app/globals.css', import.meta.url), 'utf8')
 const shellSrc = readFileSync(new URL('../src/components/shell.tsx', import.meta.url), 'utf8')
@@ -32,4 +33,33 @@ test('production safety visualizer covers PDBs, local PVs, host constraints, sto
     assert.ok(safetySrc.includes(token), `Missing safety signal: ${token}`)
   }
   assert.match(safetySrc, /!fresh \? 'unknown'/)
+})
+
+test('hub transfer proxy routes are allowlisted and org-scoped without double organization prefix', () => {
+  const org = '11111111-1111-4111-8111-111111111111'
+  const cluster = '22222222-2222-4222-8222-222222222222'
+  const transfer = '33333333-3333-4333-8333-333333333333'
+  const api = 'http://kordex-api.local:8080'
+
+  assert.equal(
+    scopedProxyTarget(api, org, ['clusters', cluster, 'hub-registration-transfers'], 'POST', '').pathname,
+    `/v1/organizations/${org}/clusters/${cluster}/hub-registration-transfers`,
+  )
+  assert.equal(
+    scopedProxyTarget(api, org, ['clusters', cluster, 'hub-registration-transfers', transfer], 'GET', '').pathname,
+    `/v1/organizations/${org}/clusters/${cluster}/hub-registration-transfers/${transfer}`,
+  )
+  assert.equal(
+    scopedProxyTarget(api, org, ['clusters', cluster, 'hub-registration-transfers', transfer, 'approve'], 'POST', '').pathname,
+    `/v1/organizations/${org}/clusters/${cluster}/hub-registration-transfers/${transfer}/approve`,
+  )
+  assert.equal(
+    scopedProxyTarget(api, org, ['clusters', cluster, 'hub-registration-transfers', transfer, 'authorize'], 'POST', '').pathname,
+    `/v1/organizations/${org}/clusters/${cluster}/hub-registration-transfers/${transfer}/authorize`,
+  )
+  assert.equal(
+    scopedProxyTarget(api, org, ['hub-registration-transfer-imports'], 'POST', '').pathname,
+    `/v1/organizations/${org}/hub-registration-transfer-imports`,
+  )
+  assert.throws(() => scopedProxyTarget(api, org, ['organizations', org, 'recovery-policy'], 'GET', ''))
 })

@@ -20,10 +20,13 @@ type Transfer = {
 }
 type TransferPackage = {sourceHubPublicKey: string; sourceRelease: unknown; operatorConsent: unknown}
 
-async function request<T>(path: string, method: string, body?: unknown): Promise<T> {
+async function request<T>(path: string, method: string, organizationId: string, body?: unknown): Promise<T> {
   const response = await fetch(`/api/kordex/${path}`, {
     method,
-    headers: {'content-type': 'application/json'},
+    headers: {
+      'content-type': 'application/json',
+      ...(method !== 'GET' ? {'x-kordex-expected-organization': organizationId} : {}),
+    },
     body: body === undefined ? undefined : JSON.stringify(body),
     cache: 'no-store',
   })
@@ -71,7 +74,7 @@ export function HubTransferWorkflow({
 
   useEffect(() => {
     let active = true
-    void request<{mode: 'two_person' | 'single_owner'; enterpriseTwoPersonEnforced: boolean}>(`organizations/${encodeURIComponent(organizationId)}/recovery-policy`, 'GET')
+    void request<{mode: 'two_person' | 'single_owner'; enterpriseTwoPersonEnforced: boolean}>(`recovery-policy`, 'GET', organizationId)
       .then(value => { if (active) setGovernance(value) })
       .catch(() => { if (active) setGovernance(null) })
     return () => { active = false }
@@ -96,7 +99,7 @@ export function HubTransferWorkflow({
   async function refresh(id = transferId) {
     if (!clusterId || !id) return
     await act(async () => {
-      const result = await request<Transfer>(`organizations/${encodeURIComponent(organizationId)}/clusters/${encodeURIComponent(clusterId)}/hub-registration-transfers/${encodeURIComponent(id)}`, 'GET')
+      const result = await request<Transfer>(`clusters/${encodeURIComponent(clusterId)}/hub-registration-transfers/${encodeURIComponent(id)}`, 'GET', organizationId)
       setTransfer(result)
       setTransferId(result.transferId)
       if (result.sourceHubPublicKey && result.sourceRelease && result.operatorConsent) {
@@ -108,7 +111,7 @@ export function HubTransferWorkflow({
   async function beginTransfer() {
     if (!clusterId) return
     await act(async () => {
-      const result = await request<Transfer>(`organizations/${encodeURIComponent(organizationId)}/clusters/${encodeURIComponent(clusterId)}/hub-registration-transfers`, 'POST', {destinationHubKeyId: destinationKeyId.trim()})
+      const result = await request<Transfer>(`clusters/${encodeURIComponent(clusterId)}/hub-registration-transfers`, 'POST', organizationId, {destinationHubKeyId: destinationKeyId.trim()})
       setTransfer(result)
       setTransferId(result.transferId)
     })
@@ -117,7 +120,7 @@ export function HubTransferWorkflow({
   async function approveSource() {
     if (!clusterId || !transferId) return
     await act(async () => {
-      const result = await request<Transfer>(`organizations/${encodeURIComponent(organizationId)}/clusters/${encodeURIComponent(clusterId)}/hub-registration-transfers/${encodeURIComponent(transferId)}/approve`, 'POST', {})
+      const result = await request<Transfer>(`clusters/${encodeURIComponent(clusterId)}/hub-registration-transfers/${encodeURIComponent(transferId)}/approve`, 'POST', organizationId, {})
       setTransfer(result)
       if (result.sourceRelease && result.sourceHubPublicKey && result.operatorConsent) {
         setPackageText(JSON.stringify({sourceHubPublicKey: result.sourceHubPublicKey, sourceRelease: result.sourceRelease, operatorConsent: result.operatorConsent}, null, 2))
@@ -130,7 +133,7 @@ export function HubTransferWorkflow({
 	  let value: TransferPackage
 	  try { value = JSON.parse(importText) as TransferPackage } catch { throw new Error('transfer_package_is_not_valid_JSON') }
 	  if (!fleetId || !siteId || !name.trim()) throw new Error('choose_a_destination_fleet_site_and_cluster_name')
-      const result = await request<{cluster: {id: string}; transfer: Transfer}>(`organizations/${encodeURIComponent(organizationId)}/hub-registration-transfer-imports`, 'POST', {
+      const result = await request<{cluster: {id: string}; transfer: Transfer}>(`hub-registration-transfer-imports`, 'POST', organizationId, {
         fleetId, siteId, name: name.trim(), provider, ...value,
       })
       setClusterId(result.cluster.id)
@@ -142,7 +145,7 @@ export function HubTransferWorkflow({
   async function authorizeDestination() {
     if (!clusterId || !transferId) return
     await act(async () => {
-      const result = await request<Transfer>(`organizations/${encodeURIComponent(organizationId)}/clusters/${encodeURIComponent(clusterId)}/hub-registration-transfers/${encodeURIComponent(transferId)}/authorize`, 'POST', {})
+      const result = await request<Transfer>(`clusters/${encodeURIComponent(clusterId)}/hub-registration-transfers/${encodeURIComponent(transferId)}/authorize`, 'POST', organizationId, {})
       setTransfer(result)
     })
   }
