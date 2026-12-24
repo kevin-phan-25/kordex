@@ -32,6 +32,162 @@ STATUS_VALUES = {
 }
 
 
+def summarize_oidc_browser_cookie_state(cookies: object) -> dict[str, Any]:
+    """Record only presence booleans for Keycloak session cookies; never values or names."""
+    if not isinstance(cookies, list):
+        return {"available": False, "issuerCookieCount": None}
+    names = {
+        cookie.get("name") for cookie in cookies
+        if isinstance(cookie, Mapping) and isinstance(cookie.get("name"), str)
+    }
+    return {
+        "available": True,
+        "issuerCookieCount": len(cookies),
+        "ssoSessionCookiePresent": bool(names & {"KEYCLOAK_SESSION", "KEYCLOAK_IDENTITY"}),
+        "authenticationSessionCookiePresent": bool(names & {"AUTH_SESSION_ID", "AUTH_SESSION_ID_LEGACY"}),
+        "restartCookiePresent": "KC_RESTART" in names,
+    }
+
+
+def sanitize_auth_dependency_runtime(resources: Mapping[str, object]) -> dict[str, Any]:
+    """Summarize Keycloak/PostgreSQL Kubernetes readiness without resource identities or secrets."""
+    result: dict[str, Any] = {}
+    digest_pattern = re.compile(r"sha256:[0-9a-f]{64}")
+    safe_phases = {"Pending", "Running", "Succeeded", "Failed", "Unknown"}
+    for service_name in ("keycloak", "postgres"):
+        raw = resources.get(service_name)
+        if not isinstance(raw, Mapping):
+            result[service_name] = {"querySucceeded": False, "queryFailureClass": "unavailable"}
+            continue
+        if raw.get("queryFailureClass") is not None:
+            failure_class = raw.get("queryFailureClass")
+            result[service_name] = {
+                "querySucceeded": False,
+                "queryFailureClass": failure_class if isinstance(failure_class, str) and failure_class in {
+                    "timeout", "FileNotFoundError", "RuntimeError", "JSONDecodeError", "OSError",
+                } else "other",
+            }
+            continue
+        deployment = raw.get("deployment")
+        deployment = deployment if isinstance(deployment, Mapping) else {}
+        deployment_status = deployment.get("status")
+        deployment_status = deployment_status if isinstance(deployment_status, Mapping) else {}
+        deployment_spec = deployment.get("spec")
+        deployment_spec = deployment_spec if isinstance(deployment_spec, Mapping) else {}
+        def nonnegative_int(value: object) -> int | None:
+            return value if type(value) is int and value >= 0 else None
+
+        conditions = deployment_status.get("conditions")
+        condition_state: dict[str, str] = {}
+        if isinstance(conditions, list):
+            for item in conditions:
+                if not isinstance(item, Mapping) or not isinstance(item.get("type"), str) or item.get("type") not in {"Available", "Progressing", "ReplicaFailure"}:
+                    continue
+                state = item.get("status")
+                condition_state[item["type"]] = state if isinstance(state, str) and state in {"True", "False", "Unknown"} else "Unknown"
+        pods_doc = raw.get("pods")
+        pods = pods_doc.get("items", []) if isinstance(pods_doc, Mapping) else []
+        pod_count = ready_pod_count = restart_count = 0
+        pod_states: list[dict[str, Any]] = []
+        if isinstance(pods, list):
+            for pod in pods[:10]:
+                if not isinstance(pod, Mapping):
+                    continue
+                pod_count += 1
+                status = pod.get("status")
+                status = status if isinstance(status, Mapping) else {}
+                pod_conditions = status.get("conditions")
+                ready = isinstance(pod_conditions, list) and any(
+                    isinstance(item, Mapping) and item.get("type") == "Ready" and item.get("status") == "True"
+                    for item in pod_conditions
+                )
+                ready_pod_count += int(ready)
+                states = status.get("containerStatuses")
+                safe_containers = [item for item in states[:10] if isinstance(item, Mapping)] if isinstance(states, list) else []
+                restart_count += sum(nonnegative_int(item.get("restartCount")) or 0 for item in safe_containers)
+                image_digests = sorted({
+                    match.group(0)
+                    for item in safe_containers
+                    if isinstance(item.get("imageID"), str)
+                    for match in [digest_pattern.search(item["imageID"])] if match
+                })
+                pod_states.append({
+                    "phase": status.get("phase") if isinstance(status.get("phase"), str) and status.get("phase") in safe_phases else "Unknown",
+                    "ready": ready,
+                    "startedAt": status.get("startTime") if isinstance(status.get("startTime"), str) else None,
+                    "containerRestartCount": sum(nonnegative_int(item.get("restartCount")) or 0 for item in safe_containers),
+                    "imageDigests": image_digests,
+                })
+        endpoint_doc = raw.get("endpointSlices")
+        endpoint_items = endpoint_doc.get("items", []) if isinstance(endpoint_doc, Mapping) else []
+        ready_endpoints = 0
+        endpoint_count = 0
+        if isinstance(endpoint_items, list):
+            for endpoint_slice in endpoint_items:
+                if not isinstance(endpoint_slice, Mapping):
+                    continue
+                endpoints = endpoint_slice.get("endpoints", [])
+                if not isinstance(endpoints, list):
+                    continue
+                for endpoint in endpoints:
+                    if not isinstance(endpoint, Mapping):
+                        continue
+                    endpoint_count += 1
+                    conditions = endpoint.get("conditions")
+                    ready_endpoints += int(isinstance(conditions, Mapping) and conditions.get("ready") is True)
+        result[service_name] = {
+            "querySucceeded": True,
+            "deployment": {
+                "generation": nonnegative_int(deployment.get("metadata", {}).get("generation")) if isinstance(deployment.get("metadata"), Mapping) else None,
+                "observedGeneration": nonnegative_int(deployment_status.get("observedGeneration")),
+                "desiredReplicas": nonnegative_int(deployment_spec.get("replicas")),
+                "readyReplicas": nonnegative_int(deployment_status.get("readyReplicas", 0)),
+                "updatedReplicas": nonnegative_int(deployment_status.get("updatedReplicas", 0)),
+                "conditionStatus": condition_state,
+            },
+            "podCount": pod_count,
+            "readyPodCount": ready_pod_count,
+            "containerRestartCount": restart_count,
+            "pods": pod_states,
+            "serviceEndpoints": {"count": endpoint_count, "readyCount": ready_endpoints},
+        }
+    return result
+
+
+def keycloak_diagnostic_window_start(
+    authorization_started_at: datetime,
+    contextual_start_at: datetime | None,
+) -> tuple[datetime, str]:
+    """Use a prior known lifecycle boundary when collecting temporal context."""
+    if contextual_start_at is None:
+        return authorization_started_at, "authorization_attempt"
+    authorization_started_at = authorization_started_at.astimezone(timezone.utc)
+    contextual_start_at = contextual_start_at.astimezone(timezone.utc)
+    if contextual_start_at <= authorization_started_at:
+        return contextual_start_at, "hub_restart_sequence"
+    return authorization_started_at, "authorization_attempt"
+
+
+def keycloak_diagnostic_window_end(
+    authorization_responses: Sequence[Mapping[str, Any]],
+    fallback_at: datetime,
+) -> tuple[datetime, str]:
+    """Bound log comparison at the first failed authorization response when observed."""
+    for response in authorization_responses:
+        if type(response.get("status")) is not int or response["status"] < 400:
+            continue
+        observed_at = response.get("observedAt")
+        if not isinstance(observed_at, str):
+            continue
+        try:
+            parsed = datetime.fromisoformat(observed_at.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if parsed.tzinfo is not None:
+            return parsed.astimezone(timezone.utc), "first_failed_authorization_response"
+    return fallback_at.astimezone(timezone.utc), "failure_observed"
+
+
 def sanitize_connectivity_evidence(result: object, *, elapsed_seconds: float) -> dict[str, Any]:
     """Allow-list checker output; never persist arbitrary process output."""
     if not isinstance(result, dict):

@@ -10,13 +10,97 @@ import unittest
 
 from tests.integration.quickstart_journey_evidence import (
     classify_keycloak_auth_log,
+    keycloak_diagnostic_window_end,
+    keycloak_diagnostic_window_start,
     run_browser_aware_status_command,
+    sanitize_auth_dependency_runtime,
     sanitize_status_evidence,
+    summarize_oidc_browser_cookie_state,
     status_retryable_freshness,
 )
 
 
 class QuickstartStatusEvidenceTests(unittest.TestCase):
+    def test_oidc_cookie_diagnostic_records_only_session_presence(self) -> None:
+        observed = summarize_oidc_browser_cookie_state([
+            {"name": "KEYCLOAK_SESSION", "value": "private-session-cookie"},
+            {"name": "AUTH_SESSION_ID", "value": "private-auth-session"},
+            {"name": "unrelated", "value": "private-other-cookie"},
+        ])
+        self.assertEqual(observed, {
+            "available": True,
+            "issuerCookieCount": 3,
+            "ssoSessionCookiePresent": True,
+            "authenticationSessionCookiePresent": True,
+            "restartCookiePresent": False,
+        })
+        self.assertNotIn("private-session-cookie", json.dumps(observed))
+        self.assertNotIn("KEYCLOAK_SESSION", json.dumps(observed))
+        self.assertEqual(summarize_oidc_browser_cookie_state(None), {
+            "available": False, "issuerCookieCount": None,
+        })
+
+    def test_keycloak_log_window_covers_restart_to_failed_response_not_later_timeout(self) -> None:
+        restart = datetime(2026, 12, 24, 0, 30, 23, tzinfo=timezone.utc)
+        authorization = datetime(2026, 12, 24, 0, 31, 19, tzinfo=timezone.utc)
+        response_at = datetime(2026, 12, 24, 0, 31, 19, 487000, tzinfo=timezone.utc)
+        fallback = datetime(2026, 12, 24, 0, 33, 19, tzinfo=timezone.utc)
+        start, reason = keycloak_diagnostic_window_start(authorization, restart)
+        end, end_reason = keycloak_diagnostic_window_end([
+            {"status": 400, "observedAt": response_at.isoformat().replace("+00:00", "Z")},
+            {"status": 200, "observedAt": fallback.isoformat().replace("+00:00", "Z")},
+        ], fallback)
+        self.assertEqual((start, reason), (restart, "hub_restart_sequence"))
+        self.assertEqual((end, end_reason), (response_at, "first_failed_authorization_response"))
+        logs = "\n".join((
+            "2026-12-24T00:30:22Z type=LOGIN_ERROR error=invalid_scope",
+            "2026-12-24T00:30:28Z type=LOGIN_ERROR error=invalid_request requestId=11111111-2222-4333-8444-555555555555",
+            "2026-12-24T00:31:19.454Z type=LOGIN_ERROR error=invalid_user_credentials user=private-user",
+            "2026-12-24T00:31:19.500Z type=LOGIN_ERROR error=invalid_redirect_uri",
+        ))
+        evidence = classify_keycloak_auth_log(logs, window_start=start, window_end=end)
+        self.assertEqual(evidence["correlationMode"], "timestamp-window-only")
+        self.assertEqual(evidence["errorCategories"], [])
+        self.assertEqual(evidence["temporalErrorCategories"], [
+            "invalid_request", "invalid_user_credentials",
+        ])
+        self.assertEqual(evidence["outsideWindowLineCount"], 2)
+        self.assertNotIn("private-user", json.dumps(evidence))
+
+    def test_auth_dependency_runtime_snapshot_keeps_only_readiness_and_digest_evidence(self) -> None:
+        digest = "sha256:" + "a" * 64
+        observed = sanitize_auth_dependency_runtime({
+            "keycloak": {
+                "deployment": {
+                    "metadata": {"name": "secret-pod-name", "generation": 4,
+                                 "annotations": {"password": "private-password"}},
+                    "spec": {"replicas": 1},
+                    "status": {"observedGeneration": 4, "readyReplicas": 1, "updatedReplicas": 1,
+                               "conditions": [{"type": "Available", "status": "True",
+                                               "reason": "MinimumReplicasAvailable"}]},
+                },
+                "pods": {"items": [{"metadata": {"name": "secret-pod-name", "uid": "private-uid"},
+                         "status": {"phase": "Running", "startTime": "2026-12-24T00:00:00Z",
+                                    "podIP": "10.23.4.5", "conditions": [{"type": "Ready", "status": "True"}],
+                                    "containerStatuses": [{"name": "keycloak", "ready": True,
+                                        "restartCount": 2, "imageID": "registry.invalid/keycloak@" + digest,
+                                        "state": {"running": {}}}]}}]},
+                "endpointSlices": {"items": [{"endpoints": [{"addresses": ["10.23.4.5"],
+                    "conditions": {"ready": True}}]}]},
+            },
+            "postgres": {"queryFailureClass": "timeout"},
+        })
+        self.assertTrue(observed["keycloak"]["querySucceeded"])
+        self.assertEqual(observed["keycloak"]["deployment"]["observedGeneration"], 4)
+        self.assertEqual(observed["keycloak"]["readyPodCount"], 1)
+        self.assertEqual(observed["keycloak"]["containerRestartCount"], 2)
+        self.assertEqual(observed["keycloak"]["pods"][0]["imageDigests"], [digest])
+        self.assertEqual(observed["keycloak"]["serviceEndpoints"], {"count": 1, "readyCount": 1})
+        self.assertEqual(observed["postgres"], {"querySucceeded": False, "queryFailureClass": "timeout"})
+        serialized = json.dumps(observed)
+        for sensitive in ("secret-pod-name", "private-uid", "10.23.4.5", "private-password", "registry.invalid"):
+            self.assertNotIn(sensitive, serialized)
+
     def test_keycloak_auth_log_diagnostic_keeps_only_allowlisted_error_categories(self) -> None:
         evidence = classify_keycloak_auth_log(
             'type=LOGIN_ERROR error="invalid_redirect_uri" user=private-user token=private-token\n'
