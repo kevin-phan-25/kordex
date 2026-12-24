@@ -78,16 +78,27 @@ export function recoveryStepUpAuthorizationParameters(acrValue?: string): { prom
   return {prompt:'login',max_age:'0',acr_values:acr,claims:JSON.stringify({id_token:{acr:{essential:true,values:[acr]}}})}
 }
 
+const recoveryUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+
 export function safeRecoveryReturnTo(value?:string|null):string|null{
   if(!value)return null
   try{
     const target=new URL(value,'https://kordex.invalid')
-    if(target.origin!=='https://kordex.invalid'||target.pathname!=='/recovery/identity'||target.hash||
-      !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(target.searchParams.get('clusterId')??''))return null
-    const recoveryID=target.searchParams.get('recoveryId')
-    if(recoveryID!==null&&!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(recoveryID))return null
-    for(const key of target.searchParams.keys())if(key!=='clusterId'&&key!=='recoveryId')return null
-    return target.pathname+target.search
+    if(target.origin!=='https://kordex.invalid'||target.hash)return null
+    if(target.pathname==='/recovery/identity'){
+      if(!recoveryUUID.test(target.searchParams.get('clusterId')??''))return null
+      const recoveryID=target.searchParams.get('recoveryId')
+      if(recoveryID!==null&&!recoveryUUID.test(recoveryID))return null
+      for(const key of target.searchParams.keys())if(key!=='clusterId'&&key!=='recoveryId')return null
+      return target.pathname+target.search
+    }
+    if(target.pathname==='/hub-transfer'){
+      const clusterID=target.searchParams.get('clusterId')
+      if(clusterID!==null&&!recoveryUUID.test(clusterID))return null
+      for(const key of target.searchParams.keys())if(key!=='clusterId')return null
+      return target.pathname+target.search
+    }
+    return null
   }catch{return null}
 }
 

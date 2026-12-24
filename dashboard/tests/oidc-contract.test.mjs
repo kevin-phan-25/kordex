@@ -24,7 +24,9 @@ test('recovery step-up callback intent is explicit and fail-closed',()=>{
 
 test('step-up return path is restricted to the matching recovery workflow',()=>{
   assert.equal(safeRecoveryReturnTo('/recovery/identity?clusterId=90bd80f9-f097-4474-86f4-b80986fd5423&recoveryId=a0bd80f9-f097-4474-86f4-b80986fd5423'),'/recovery/identity?clusterId=90bd80f9-f097-4474-86f4-b80986fd5423&recoveryId=a0bd80f9-f097-4474-86f4-b80986fd5423')
-  for(const value of ['https://evil.example/','//evil.example/','/overview','/recovery/identity?clusterId=bad','/recovery/identity?clusterId=90bd80f9-f097-4474-86f4-b80986fd5423&next=https://evil.example'])assert.equal(safeRecoveryReturnTo(value),null)
+  assert.equal(safeRecoveryReturnTo('/hub-transfer'),'/hub-transfer')
+  assert.equal(safeRecoveryReturnTo('/hub-transfer?clusterId=90bd80f9-f097-4474-86f4-b80986fd5423'),'/hub-transfer?clusterId=90bd80f9-f097-4474-86f4-b80986fd5423')
+  for(const value of ['https://evil.example/','//evil.example/','/overview','/recovery/identity?clusterId=bad','/recovery/identity?clusterId=90bd80f9-f097-4474-86f4-b80986fd5423&next=https://evil.example','/hub-transfer?clusterId=bad','/hub-transfer?next=https://evil.example','/hub-transfer#frag'])assert.equal(safeRecoveryReturnTo(value),null)
 })
 
 test('callback token exchange uses the configured canonical redirect URI and preserves only response query', () => {
