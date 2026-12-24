@@ -35,7 +35,7 @@ export default async function HubTransferPage({searchParams}: {searchParams: Pro
       ? <HubTransferWorkflow
           organizationId={session.organizationID}
           actor={session.sub}
-          clusters={clusters.value.items.map(cluster => ({id: cluster.id, name: cluster.name, provider: cluster.provider}))}
+          clusters={clusters.value.items.map(cluster => ({id: cluster.id, name: cluster.name, provider: cluster.provider, connected: cluster.connected}))}
           fleets={fleets.value.items}
           sites={sites.value.items}
           initialClusterId={query.clusterId ?? ''}
