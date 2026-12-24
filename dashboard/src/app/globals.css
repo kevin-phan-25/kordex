@@ -740,17 +740,17 @@ tbody tr:hover { background: var(--surface-hover); }
 .search { display: flex; min-width: 210px; flex: 1; align-items: center; gap: 8px; padding: 0 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); height: 34px; font-size: 12.5px; }
 .search input { width: 100%; height: 32px; border: 0; outline: 0; background: transparent; color: var(--text); font-size: 12.5px; }
 .search:focus-within { border-color: var(--focus); box-shadow: 0 0 0 2px var(--accent-soft); }
-.select, .text-input, .form-select, .form-textarea {
+.select, .input, .text-input, .form-select, .form-textarea {
   min-height: 34px;
   padding: 6px 10px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
-  background: var(--surface);
+  background: var(--surface-muted);
   color: var(--text);
   font-size: 12.5px;
 }
 .select { min-width: 136px; }
-.text-input, .form-select, .form-textarea { width: 100%; }
+.input, .text-input, .form-select, .form-textarea { width: 100%; }
 .form-textarea { min-height: 88px; resize: vertical; }
 .form-label { display: block; margin-bottom: 5px; color: var(--text-secondary); font-size: 11.5px; font-weight: 600; }
 .form-field { min-width: 0; margin-bottom: 12px; }
