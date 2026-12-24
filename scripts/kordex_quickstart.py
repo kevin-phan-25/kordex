@@ -1005,7 +1005,7 @@ def discover_cluster_registration_provider(
     # operator-supplied location, and only use Node evidence to validate region.
     context_location = ""
     parts = kube_context.split("_")
-    if len(parts) >= 4 and parts[0] == "gke" and parts[1] == project:
+    if len(parts) == 4 and parts[0] == "gke" and parts[1] == project:
         context_location = parts[2]
 
     def location_region(value: str) -> str:

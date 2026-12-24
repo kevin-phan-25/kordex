@@ -72,6 +72,17 @@ class TestKordexQuickstart(unittest.TestCase):
             )["providerMetadata"]["location"],
             "us-east1",
         )
+        # Only the exact gcloud context shape is canonical. Extra suffixes are
+        # aliases and cannot establish a zonal-versus-regional control plane.
+        alias = "gke_kordex-project-123_us-east1_gke-test_alias"
+        with self.assertRaisesRegex(RuntimeError, "zone or region is ambiguous"):
+            qs.discover_cluster_registration_provider(alias, regional_one_zone)
+        self.assertEqual(
+            qs.discover_cluster_registration_provider(
+                alias, regional_one_zone, gcp_project_id="kordex-project-123", gcp_location="us-east1",
+            )["providerMetadata"]["location"],
+            "us-east1",
+        )
 
     def test_gke_registration_refuses_ambiguous_or_conflicting_provider_metadata(self) -> None:
         one_zone = {"items": [self._gke_node("kordex-project-123", "us-east1-b")]}
