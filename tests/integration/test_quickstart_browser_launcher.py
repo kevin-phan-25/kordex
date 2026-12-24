@@ -24,7 +24,28 @@ from scripts.quickstart_browser_launcher import (
     safe_browser_route,
     safe_oidc_document_state,
     select_oidc_flow_page,
+    _nss_ca_trust_commands,
 )
+
+
+def free_loopback_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+def install_fake_openssl(binary_dir: Path) -> None:
+    fake = binary_dir / "openssl"
+    fake.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "input=\n"
+        "while (($#)); do if [[ $1 == -in ]]; then input=$2; shift 2; else shift; fi; done\n"
+        "if [[ -n $input ]]; then fp=$(sha256sum \"$input\" | cut -d' ' -f1); else fp=$(sha256sum | cut -d' ' -f1); fi\n"
+        "printf 'SHA256 Fingerprint=%s\\n' \"$fp\"\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o700)
 
 
 class BrowserDiagnosticTests(unittest.TestCase):
@@ -166,16 +187,75 @@ class BrowserDiagnosticTests(unittest.TestCase):
     "requires Linux PTYs, /proc, and setsid",
 )
 class QuickstartBrowserLauncherTests(unittest.TestCase):
+    def test_nss_quickstart_ca_is_replaced_only_when_fingerprint_changes(self) -> None:
+        """A regenerated test CA must replace the old certificate with the same NSS nickname."""
+        if not shutil.which("certutil") or not shutil.which("openssl"):
+            self.skipTest("requires NSS certutil and OpenSSL")
+        with tempfile.TemporaryDirectory(prefix="kordex-browser-ca-rotation-") as temp:
+            root = Path(temp)
+            ca_file = root / "current-ca.crt"
+            key_file = root / "test-ca.key"
+            launcher = root / "sync-ca"
+            nss_db = root / "browser-home/.pki/nssdb"
+            launcher.write_text(
+                "#!/usr/bin/env bash\nset -euo pipefail\n"
+                f"mkdir -p {nss_db}\n"
+                + _nss_ca_trust_commands(nss_db, ca_file),
+                encoding="utf-8",
+            )
+            launcher.chmod(0o700)
+
+            def issue_ca(common_name: str) -> Path:
+                certificate = root / f"{common_name}.crt"
+                subprocess.run([
+                    "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-subj", f"/CN={common_name}", "-keyout", str(key_file), "-out", str(certificate),
+                ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return certificate
+
+            def stored_fingerprint() -> str:
+                cert = subprocess.run(
+                    ["certutil", "-L", "-d", "sql:" + str(nss_db), "-n", "KORDEX Quickstart ephemeral CA", "-a"],
+                    capture_output=True, check=True,
+                )
+                fingerprint = subprocess.run(
+                    ["openssl", "x509", "-noout", "-fingerprint", "-sha256"],
+                    input=cert.stdout, capture_output=True, check=True,
+                ).stdout.decode().strip().split("=", 1)[1].replace(":", "").lower()
+                return fingerprint
+
+            ca_a = issue_ca("KORDEX-test-CA-A")
+            ca_file.write_bytes(ca_a.read_bytes())
+            fingerprint_a = subprocess.run(
+                ["openssl", "x509", "-in", str(ca_a), "-noout", "-fingerprint", "-sha256"],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip().split("=", 1)[1].replace(":", "").lower()
+
+            subprocess.run([str(launcher)], check=True, capture_output=True, text=True)
+            self.assertEqual(stored_fingerprint(), fingerprint_a)
+            subprocess.run([str(launcher)], check=True, capture_output=True, text=True)
+            self.assertEqual(stored_fingerprint(), fingerprint_a)
+
+            ca_file.write_text("invalid certificate\n", encoding="ascii")
+            invalid = subprocess.run([str(launcher)], capture_output=True, text=True, check=False)
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertEqual(stored_fingerprint(), fingerprint_a)
+
+            ca_b = issue_ca("KORDEX-test-CA-B")
+            ca_file.write_bytes(ca_b.read_bytes())
+            fingerprint_b = subprocess.run(
+                ["openssl", "x509", "-in", str(ca_b), "-noout", "-fingerprint", "-sha256"],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip().split("=", 1)[1].replace(":", "").lower()
+            subprocess.run([str(launcher)], check=True, capture_output=True, text=True)
+            self.assertEqual(stored_fingerprint(), fingerprint_b)
+
     def test_repeated_oidc_launch_stages_navigation_for_instrumented_browser(self) -> None:
         """A later CLI sign-in must reuse Chrome and defer navigation until observation."""
         chrome = os.environ.get("PLAYWRIGHT_CHROMIUM") or shutil.which("google-chrome")
         if not chrome or not Path(chrome).is_file():
             self.skipTest("requires an installed Chromium browser")
-        try:
-            with socket.socket() as probe:
-                probe.bind(("127.0.0.1", 9222))
-        except OSError:
-            self.skipTest("loopback Chromium DevTools port 9222 is already in use")
+        debugging_port = free_loopback_port()
 
         with tempfile.TemporaryDirectory(prefix="kordex-browser-reuse-") as temp:
             root = Path(temp)
@@ -194,6 +274,7 @@ class QuickstartBrowserLauncherTests(unittest.TestCase):
                 encoding="utf-8",
             )
             fake_certutil.chmod(0o700)
+            install_fake_openssl(binary_dir)
             profile = root / "chromium-profile"
             nss_db = root / "browser-home/.pki/nssdb"
             pending_url = root / "browser-pending-url"
@@ -201,7 +282,8 @@ class QuickstartBrowserLauncherTests(unittest.TestCase):
             ca_file.write_text("test-only CA fixture\n", encoding="ascii")
             launcher = root / "launch-browser"
             launcher.write_text(
-                browser_launcher_script(str(fake_chrome), nss_db, profile, ca_file, pending_url),
+                browser_launcher_script(str(fake_chrome), nss_db, profile, ca_file, pending_url,
+                                        debugging_port=debugging_port),
                 encoding="utf-8",
             )
             launcher.chmod(0o700)
@@ -210,12 +292,12 @@ class QuickstartBrowserLauncherTests(unittest.TestCase):
             chrome_args = [
                 chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
                 "--remote-allow-origins=*", "--remote-debugging-address=127.0.0.1",
-                "--remote-debugging-port=9222", f"--user-data-dir={profile}", "data:text/html,first",
+                f"--remote-debugging-port={debugging_port}", f"--user-data-dir={profile}", "data:text/html,first",
             ]
             browser = subprocess.Popen(
                 chrome_args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
             )
-            base = "http://127.0.0.1:9222"
+            base = f"http://127.0.0.1:{debugging_port}"
             try:
                 deadline = time.monotonic() + 10
                 pages: list[str] = []
@@ -257,6 +339,7 @@ class QuickstartBrowserLauncherTests(unittest.TestCase):
         """A browser opened by the CLI must outlive pexpect closing its PTY."""
         with tempfile.TemporaryDirectory(prefix="kordex-browser-pty-") as temp:
             root = Path(temp)
+            debugging_port = free_loopback_port()
             binary_dir = root / "bin"
             binary_dir.mkdir()
             pid_file = root / "browser.pid"
@@ -283,13 +366,15 @@ class QuickstartBrowserLauncherTests(unittest.TestCase):
                 encoding="utf-8",
             )
             fake_certutil.chmod(0o700)
+            install_fake_openssl(binary_dir)
             ca_file = root / "ca.crt"
             ca_file.write_text("test-only CA fixture\n", encoding="ascii")
             nss_db = root / "browser-home/.pki/nssdb"
             profile = root / "chromium-profile"
             launcher = root / "launch-browser"
             launcher.write_text(
-                browser_launcher_script(str(fake_chrome), nss_db, profile, ca_file, root / "browser-pending-url"),
+                browser_launcher_script(str(fake_chrome), nss_db, profile, ca_file,
+                                        root / "browser-pending-url", debugging_port=debugging_port),
                 encoding="utf-8",
             )
             launcher.chmod(0o700)

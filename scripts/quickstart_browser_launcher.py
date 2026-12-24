@@ -217,9 +217,29 @@ def select_oidc_flow_page(pages: list[object], *, ignore_callback_page_ids: set[
     return None
 
 
+def _nss_ca_trust_commands(nss_db: Path, ca_file: Path) -> str:
+    """Create or rotate only the named NSS trust entry to match the current CA."""
+    q = shlex.quote
+    database = q("sql:" + str(nss_db))
+    nickname = "KORDEX Quickstart ephemeral CA"
+    return (
+        f"if [[ ! -f {q(str(nss_db / 'pkcs11.txt'))} ]]; then certutil -N -d {database} --empty-password; fi\n"
+        f"expected_ca_fingerprint=$(openssl x509 -in {q(str(ca_file))} -noout -fingerprint -sha256 | sed 's/^.*=//' | tr -d ':' | tr '[:upper:]' '[:lower:]')\n"
+        "[[ \"$expected_ca_fingerprint\" =~ ^[0-9a-f]{64}$ ]] || { echo 'invalid Quickstart CA certificate' >&2; exit 1; }\n"
+        "current_ca_fingerprint=\n"
+        f"if current_ca_pem=$(certutil -L -d {database} -n {q(nickname)} -a 2>/dev/null); then\n"
+        "  if current_ca_fingerprint=$(printf '%s\\n' \"$current_ca_pem\" | openssl x509 -noout -fingerprint -sha256 2>/dev/null | sed 's/^.*=//' | tr -d ':' | tr '[:upper:]' '[:lower:]'); then :; else current_ca_fingerprint=; fi\n"
+        "fi\n"
+        "if [[ \"$current_ca_fingerprint\" != \"$expected_ca_fingerprint\" ]]; then\n"
+        f"  if [[ -n \"$current_ca_pem\" ]]; then certutil -D -d {database} -n {q(nickname)}; fi\n"
+        f"  certutil -A -d {database} -n {q(nickname)} -t 'C,,' -i {q(str(ca_file))}\n"
+        "fi\n"
+    )
+
+
 def browser_launcher_script(
     chrome: str, nss_db: Path, profile: Path, ca_file: Path,
-    pending_url_file: Path | None = None,
+    pending_url_file: Path | None = None, *, debugging_port: int = 9222,
 ) -> str:
     """Return a launcher that survives PTY teardown and stages real navigation.
 
@@ -231,6 +251,8 @@ def browser_launcher_script(
     This preserves the CLI-generated PKCE request while avoiding a race where a
     fast browser failure happens before Playwright can record its network error.
     """
+    if not 1 <= debugging_port <= 65535:
+        raise ValueError("Chromium debugging port must be between 1 and 65535")
     q = shlex.quote
     pending_url_file = pending_url_file or profile.parent / "browser-pending-url"
     chrome_command = " ".join(q(value) for value in (
@@ -241,7 +263,7 @@ def browser_launcher_script(
         "--disable-dev-shm-usage",
         "--remote-allow-origins=*",
         "--remote-debugging-address=127.0.0.1",
-        "--remote-debugging-port=9222",
+        f"--remote-debugging-port={debugging_port}",
         f"--user-data-dir={profile}",
     ))
     return (
@@ -249,11 +271,8 @@ def browser_launcher_script(
         "set -euo pipefail\n"
         f"mkdir -p {q(str(nss_db))} {q(str(profile))}\n"
         f"mkdir -p {q(str(pending_url_file.parent))}\n"
-        f"if [[ ! -f {q(str(nss_db / 'pkcs11.txt'))} ]]; then certutil -N -d {q('sql:' + str(nss_db))} --empty-password; fi\n"
-        f"if ! certutil -L -d {q('sql:' + str(nss_db))} -n 'KORDEX Quickstart ephemeral CA' >/dev/null 2>&1; then\n"
-        f"  certutil -A -d {q('sql:' + str(nss_db))} -n 'KORDEX Quickstart ephemeral CA' -t 'C,,' -i {q(str(ca_file))}\n"
-        "fi\n"
-        "python3 - \"$1\" " + q(str(pending_url_file)) + " <<'PY'\n"
+        + _nss_ca_trust_commands(nss_db, ca_file)
+        + "python3 - \"$1\" " + q(str(pending_url_file)) + " <<'PY'\n"
         "import os, pathlib, sys\n"
         "target = sys.argv[1]\n"
         "destination = pathlib.Path(sys.argv[2])\n"
@@ -270,7 +289,7 @@ def browser_launcher_script(
         "PY\n"
         "if python3 - >/dev/null 2>&1 <<'PY'\n"
         "import urllib.request\n"
-        "with urllib.request.urlopen('http://127.0.0.1:9222/json/version', timeout=0.5):\n"
+        f"with urllib.request.urlopen('http://127.0.0.1:{debugging_port}/json/version', timeout=0.5):\n"
         "    pass\n"
         "PY\n"
         "then exit 0; fi\n"
