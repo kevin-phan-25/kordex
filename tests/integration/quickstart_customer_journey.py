@@ -71,6 +71,7 @@ from tests.integration.quickstart_journey_evidence import (  # noqa: E402
     sanitize_auth_dependency_runtime,
     sanitize_connectivity_evidence,
     sanitize_status_evidence,
+    summarize_bounded_log_capture,
     summarize_oidc_browser_cookie_state,
     status_retryable_freshness,
     write_partial_journey_evidence,
@@ -1065,15 +1066,19 @@ class OIDCBrowser:
                 log_window_end, log_window_end_reason = keycloak_diagnostic_window_end(
                     authorization_responses, datetime.now(timezone.utc),
                 )
+                keycloak_log_output = ""
+                log_query_succeeded = False
                 try:
                     keycloak_logs = subprocess.run(
                         ["kubectl", "--context", f"kind-{HUB}", "-n", NAMESPACE, "logs",
                          "deployment/kordex-keycloak", "--since-time=" + diagnostic_window_start.isoformat(
                              timespec="microseconds").replace("+00:00", "Z"),
-                         "--timestamps=true", "--tail=1000"],
+                         "--timestamps=true", "--limit-bytes=10485760"],
                         text=True, capture_output=True, timeout=10, check=False,
                     )
                     log_query_finished_at = datetime.now(timezone.utc)
+                    keycloak_log_output = keycloak_logs.stdout or ""
+                    log_query_succeeded = keycloak_logs.returncode == 0
                     response_correlations = [
                         {
                             "responseIndex": index,
@@ -1084,7 +1089,7 @@ class OIDCBrowser:
                         if isinstance(response.get("status"), int) and response["status"] >= 400
                     ]
                     keycloak_log_observation = classify_keycloak_auth_log(
-                        keycloak_logs.stdout, query_succeeded=keycloak_logs.returncode == 0,
+                        keycloak_log_output, query_succeeded=log_query_succeeded,
                         window_start=diagnostic_window_start, window_end=log_window_end,
                         response_correlations=response_correlations,
                     )
@@ -1105,6 +1110,11 @@ class OIDCBrowser:
                         "queryFailureClass": "FileNotFoundError" if isinstance(exc, FileNotFoundError) else "Other",
                         "logQueryStartedAt": log_query_started_at.isoformat().replace("+00:00", "Z"),
                     }
+                keycloak_log_observation.update(summarize_bounded_log_capture(
+                    keycloak_log_output,
+                    output_limit_bytes=10 * 1024 * 1024,
+                    query_succeeded=log_query_succeeded,
+                ))
                 keycloak_log_observation["windowStartAt"] = diagnostic_window_start.isoformat().replace("+00:00", "Z")
                 keycloak_log_observation["windowEndAt"] = log_window_end.isoformat().replace("+00:00", "Z")
                 keycloak_log_observation["windowStartReason"] = diagnostic_window_reason

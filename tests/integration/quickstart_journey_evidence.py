@@ -215,6 +215,27 @@ def keycloak_diagnostic_window_end(
     return fallback_at.astimezone(timezone.utc), "failure_observed"
 
 
+def summarize_bounded_log_capture(
+    output: object, *, output_limit_bytes: int, query_succeeded: bool,
+) -> dict[str, Any]:
+    """Describe bounded log-capture completeness without retaining log content."""
+    if type(output_limit_bytes) is not int or output_limit_bytes <= 0:
+        raise ValueError("output_limit_bytes must be positive")
+    output_bytes = len(output.encode("utf-8", "replace")) if isinstance(output, str) else 0
+    truncated = output_bytes >= output_limit_bytes
+    complete = query_succeeded and not truncated
+    return {
+        "logOutputLimitBytes": output_limit_bytes,
+        "logOutputBytes": output_bytes,
+        "logOutputTruncated": truncated,
+        "logWindowComplete": complete,
+        "logWindowCompleteness": (
+            "complete_within_time_window" if complete else
+            "byte_limit_reached" if truncated else "query_incomplete"
+        ),
+    }
+
+
 def sanitize_connectivity_evidence(result: object, *, elapsed_seconds: float) -> dict[str, Any]:
     """Allow-list checker output; never persist arbitrary process output."""
     if not isinstance(result, dict):

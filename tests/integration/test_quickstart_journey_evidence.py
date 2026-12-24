@@ -17,11 +17,27 @@ from tests.integration.quickstart_journey_evidence import (
     sanitize_status_evidence,
     summarize_oidc_browser_cookie_state,
     status_retryable_freshness,
+    summarize_bounded_log_capture,
 )
 from scripts.quickstart_browser_launcher import oidc_response_observation
 
 
 class QuickstartStatusEvidenceTests(unittest.TestCase):
+    def test_bounded_keycloak_log_capture_reports_completeness_without_log_content(self) -> None:
+        under_limit = summarize_bounded_log_capture(
+            "sanitized test line", output_limit_bytes=64, query_succeeded=True,
+        )
+        self.assertTrue(under_limit["logWindowComplete"])
+        self.assertFalse(under_limit["logOutputTruncated"])
+        self.assertEqual(under_limit["logWindowCompleteness"], "complete_within_time_window")
+        at_limit = summarize_bounded_log_capture("x" * 64, output_limit_bytes=64, query_succeeded=True)
+        self.assertFalse(at_limit["logWindowComplete"])
+        self.assertTrue(at_limit["logOutputTruncated"])
+        failed = summarize_bounded_log_capture("", output_limit_bytes=64, query_succeeded=False)
+        self.assertFalse(failed["logWindowComplete"])
+        self.assertEqual(failed["logWindowCompleteness"], "query_incomplete")
+        self.assertNotIn("sanitized test line", json.dumps(under_limit))
+
     def test_keycloak_error_page_trace_id_correlates_only_the_matching_server_event(self) -> None:
         issuer = "https://keycloak.localhost:30443/realms/kordex"
         trace_id = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
