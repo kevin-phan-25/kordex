@@ -67,6 +67,34 @@ class QuickstartStatusEvidenceTests(unittest.TestCase):
         self.assertEqual(evidence["outsideWindowLineCount"], 2)
         self.assertNotIn("private-user", json.dumps(evidence))
 
+    def test_keycloak_database_log_evidence_is_allowlisted_and_request_correlated(self) -> None:
+        request_id = "12345678-1234-4234-9234-123456789abc"
+        start = datetime(2026, 12, 24, 0, 30, 0, tzinfo=timezone.utc)
+        end = datetime(2026, 12, 24, 0, 31, 0, tzinfo=timezone.utc)
+        logs = "\n".join((
+            f'2026-12-24T00:30:10Z ERROR requestId="{request_id}" org.postgresql.util.PSQLException: '
+            'Connection refused SQLState=08001 username=private-user password=private-password',
+            '2026-12-24T00:30:11Z WARN timeout acquiring connection token=private-token',
+        ))
+        evidence = classify_keycloak_auth_log(
+            logs, window_start=start, window_end=end,
+            response_correlations=[{"responseIndex": 0, "requestId": request_id}],
+        )
+        self.assertEqual(evidence["databaseRuntimeEventCount"], 2)
+        self.assertEqual(evidence["databaseRuntimeEvents"][0], {
+            "eventType": "DATABASE_RUNTIME",
+            "errorCategory": "database_transport_failure",
+            "matchesAuthorizationResponse": True,
+            "timestamp": "2026-12-24T00:30:10Z",
+            "requestId": request_id,
+            "sqlState": "08001",
+            "matchedResponseIndices": [0],
+        })
+        self.assertFalse(evidence["databaseRuntimeEvents"][1]["matchesAuthorizationResponse"])
+        serialized = json.dumps(evidence)
+        for sensitive in ("private-user", "private-password", "private-token", "Connection refused"):
+            self.assertNotIn(sensitive, serialized)
+
     def test_auth_dependency_runtime_snapshot_keeps_only_readiness_and_digest_evidence(self) -> None:
         digest = "sha256:" + "a" * 64
         observed = sanitize_auth_dependency_runtime({
@@ -74,7 +102,9 @@ class QuickstartStatusEvidenceTests(unittest.TestCase):
                 "deployment": {
                     "metadata": {"name": "secret-pod-name", "generation": 4,
                                  "annotations": {"password": "private-password"}},
-                    "spec": {"replicas": 1},
+                    "spec": {"replicas": 1, "template": {"spec": {"containers": [
+                        {"name": "keycloak", "readinessProbe": {"tcpSocket": {"port": 8443}}},
+                    ]}}},
                     "status": {"observedGeneration": 4, "readyReplicas": 1, "updatedReplicas": 1,
                                "conditions": [{"type": "Available", "status": "True",
                                                "reason": "MinimumReplicasAvailable"}]},
@@ -94,12 +124,21 @@ class QuickstartStatusEvidenceTests(unittest.TestCase):
         self.assertEqual(observed["keycloak"]["deployment"]["observedGeneration"], 4)
         self.assertEqual(observed["keycloak"]["readyPodCount"], 1)
         self.assertEqual(observed["keycloak"]["containerRestartCount"], 2)
+        self.assertEqual(observed["keycloak"]["pods"][0]["startedAt"], "2026-12-24T00:00:00+00:00")
         self.assertEqual(observed["keycloak"]["pods"][0]["imageDigests"], [digest])
+        self.assertEqual(observed["keycloak"]["deployment"]["readinessProbe"], {"type": "tcpSocket", "port": 8443})
         self.assertEqual(observed["keycloak"]["serviceEndpoints"], {"count": 1, "readyCount": 1})
         self.assertEqual(observed["postgres"], {"querySucceeded": False, "queryFailureClass": "timeout"})
         serialized = json.dumps(observed)
         for sensitive in ("secret-pod-name", "private-uid", "10.23.4.5", "private-password", "registry.invalid"):
             self.assertNotIn(sensitive, serialized)
+
+    def test_auth_dependency_runtime_snapshot_rejects_non_timestamp_start_times(self) -> None:
+        observed = sanitize_auth_dependency_runtime({
+            "keycloak": {"pods": {"items": [{"status": {"startTime": "password=private-value"}}]}},
+        })
+        self.assertIsNone(observed["keycloak"]["pods"][0]["startedAt"])
+        self.assertNotIn("private-value", json.dumps(observed))
 
     def test_keycloak_auth_log_diagnostic_keeps_only_allowlisted_error_categories(self) -> None:
         evidence = classify_keycloak_auth_log(

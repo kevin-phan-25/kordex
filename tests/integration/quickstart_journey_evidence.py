@@ -74,8 +74,33 @@ def sanitize_auth_dependency_runtime(resources: Mapping[str, object]) -> dict[st
         deployment_status = deployment_status if isinstance(deployment_status, Mapping) else {}
         deployment_spec = deployment.get("spec")
         deployment_spec = deployment_spec if isinstance(deployment_spec, Mapping) else {}
+        template = deployment_spec.get("template")
+        template_spec = template.get("spec") if isinstance(template, Mapping) else None
+        template_spec = template_spec if isinstance(template_spec, Mapping) else {}
+        deployment_containers = template_spec.get("containers")
+        main_container = deployment_containers[0] if (
+            isinstance(deployment_containers, list) and deployment_containers
+            and isinstance(deployment_containers[0], Mapping)
+        ) else {}
         def nonnegative_int(value: object) -> int | None:
             return value if type(value) is int and value >= 0 else None
+
+        def probe_summary(probe: object) -> dict[str, Any]:
+            if not isinstance(probe, Mapping):
+                return {"type": "missing"}
+            for probe_type in ("tcpSocket", "httpGet", "exec", "grpc"):
+                config = probe.get(probe_type)
+                if isinstance(config, Mapping):
+                    summary: dict[str, Any] = {"type": probe_type}
+                    port = config.get("port")
+                    if type(port) is int and 1 <= port <= 65535:
+                        summary["port"] = port
+                    if probe_type == "httpGet":
+                        summary["path"] = "/health/ready" if config.get("path") == "/health/ready" else "other"
+                        scheme = config.get("scheme")
+                        summary["scheme"] = scheme if isinstance(scheme, str) and scheme in {"HTTP", "HTTPS"} else "other"
+                    return summary
+            return {"type": "unknown"}
 
         conditions = deployment_status.get("conditions")
         condition_state: dict[str, str] = {}
@@ -114,7 +139,7 @@ def sanitize_auth_dependency_runtime(resources: Mapping[str, object]) -> dict[st
                 pod_states.append({
                     "phase": status.get("phase") if isinstance(status.get("phase"), str) and status.get("phase") in safe_phases else "Unknown",
                     "ready": ready,
-                    "startedAt": status.get("startTime") if isinstance(status.get("startTime"), str) else None,
+                    "startedAt": _safe_timestamp(status.get("startTime")),
                     "containerRestartCount": sum(nonnegative_int(item.get("restartCount")) or 0 for item in safe_containers),
                     "imageDigests": image_digests,
                 })
@@ -144,6 +169,8 @@ def sanitize_auth_dependency_runtime(resources: Mapping[str, object]) -> dict[st
                 "readyReplicas": nonnegative_int(deployment_status.get("readyReplicas", 0)),
                 "updatedReplicas": nonnegative_int(deployment_status.get("updatedReplicas", 0)),
                 "conditionStatus": condition_state,
+                "readinessProbe": probe_summary(main_container.get("readinessProbe")),
+                "startupProbe": probe_summary(main_container.get("startupProbe")),
             },
             "podCount": pod_count,
             "readyPodCount": ready_pod_count,
@@ -553,7 +580,14 @@ def classify_keycloak_auth_log(
         (r"invalid parameter\s*:\s*redirect_uri", "invalid_parameter_redirect_uri"),
         (r"invalid parameter\s*:\s*code_challenge", "invalid_parameter_code_challenge"),
     )
+    database_patterns = (
+        (r"connection refused|connection reset|connection timed out|could not connect to server", "database_transport_failure"),
+        (r"database system is starting up|database is shutting down|not yet accepting connections", "database_not_ready"),
+        (r"timeout acquiring connection|failed to acquire connection|unable to acquire jdbc connection|connection pool.*(?:exhausted|unavailable)", "database_pool_unavailable"),
+        (r"psqlexception|sqltransientconnectionexception", "database_driver_exception"),
+    )
     relevant_lines: list[tuple[str | None, str, str | None, str | None, str | None, str | None]] = []
+    database_lines: list[tuple[str | None, str, str | None, str | None, str | None, str | None]] = []
     uncorrelated_timestamp_count = 0
     outside_window_count = 0
     for line in log_text.splitlines()[-1000:]:
@@ -578,6 +612,19 @@ def classify_keycloak_auth_log(
                 outside_window_count += 1
                 continue
         lowered = payload.lower()
+        database_category = next((name for pattern, name in database_patterns if re.search(pattern, lowered)), None)
+        if database_category:
+            request_match_id = request_id_pattern.search(payload)
+            correlation_match_id = correlation_id_pattern.search(payload)
+            trace_match_id = trace_id_pattern.search(payload)
+            sql_state_match = re.search(r"\bsqlstate[=: ]+['\"]?([0-9A-Z]{5})\b", payload, re.IGNORECASE)
+            database_lines.append((
+                timestamp, database_category,
+                request_match_id.group(1).lower() if request_match_id else None,
+                correlation_match_id.group(1).lower() if correlation_match_id else None,
+                trace_match_id.group(1).lower() if trace_match_id else None,
+                sql_state_match.group(1).upper() if sql_state_match else None,
+            ))
         if not ("login_error" in lowered or "failed authentication" in lowered
                 or "invalid parameter" in lowered or "code_to_token_error" in lowered):
             continue
@@ -663,6 +710,34 @@ def classify_keycloak_auth_log(
             "responseCorrelationMatchedEventCount": correlated_event_count,
             "correlationMode": "response-id" if correlated_event_count else "timestamp-window-only",
         })
+        database_events: list[dict[str, Any]] = []
+        for timestamp, category, request_id, correlation_id, trace_id, sql_state in database_lines[:20]:
+            matched_response_indices = [
+                response.get("responseIndex", index) for index, response in enumerate(response_correlations or [])
+                if any(
+                    isinstance(response.get(field), str) and response[field].lower() == observed
+                    for field, observed in (
+                        ("requestId", request_id), ("correlationId", correlation_id), ("traceId", trace_id),
+                    ) if observed is not None
+                )
+            ]
+            event: dict[str, Any] = {"eventType": "DATABASE_RUNTIME", "errorCategory": category,
+                                     "matchesAuthorizationResponse": bool(matched_response_indices)}
+            if timestamp is not None:
+                event["timestamp"] = timestamp
+            if request_id is not None:
+                event["requestId"] = request_id
+            if correlation_id is not None:
+                event["correlationId"] = correlation_id
+            if trace_id is not None:
+                event["traceId"] = trace_id
+            if sql_state is not None:
+                event["sqlState"] = sql_state
+            if matched_response_indices:
+                event["matchedResponseIndices"] = matched_response_indices
+            database_events.append(event)
+        evidence["databaseRuntimeEventCount"] = len(database_lines)
+        evidence["databaseRuntimeEvents"] = database_events
     return evidence
 
 
