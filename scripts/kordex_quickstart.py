@@ -960,8 +960,8 @@ def discover_cluster_registration_provider(
             raise RuntimeError("Target Kubernetes node inventory contains an invalid entry")
         metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
         labels = metadata.get("labels") if isinstance(metadata.get("labels"), dict) else {}
-        status = item.get("status") if isinstance(item.get("status"), dict) else {}
-        provider_id = str(status.get("nodeInfo", {}).get("providerID", "")) if isinstance(status.get("nodeInfo"), dict) else ""
+        spec = item.get("spec") if isinstance(item.get("spec"), dict) else {}
+        provider_id = str(spec.get("providerID", ""))
         pool = str(labels.get("cloud.google.com/gke-nodepool", ""))
         # A GCE provider ID alone is not a GKE signal: self-managed kubeadm,
         # K3s, and RKE2 clusters on Compute Engine use the same ID form.
@@ -992,7 +992,6 @@ def discover_cluster_registration_provider(
 
     projects = {row["project"] for row in observed}
     regions = {row["region"] for row in observed}
-    zones = {row["zone"] for row in observed}
     if len(projects) != 1 or len(regions) != 1:
         raise RuntimeError("Target nodes disagree on GKE project or region; provider metadata was not inferred")
     project = next(iter(projects))
@@ -1000,26 +999,32 @@ def discover_cluster_registration_provider(
     if gcp_project_id and gcp_project_id != project:
         raise RuntimeError("--gcp-project-id does not match the target nodes' verified GKE project")
 
-    # A multi-zone node set proves a regional cluster location. With one zone,
-    # use either explicit metadata or the canonical gcloud context; custom
-    # aliases cannot distinguish a regional one-zone pool from a zonal cluster.
-    location = ""
-    if len(zones) > 1:
-        location = region
-    else:
-        only_zone = next(iter(zones))
-        if gcp_location:
-            if gcp_location not in {region, only_zone}:
-                raise RuntimeError("--gcp-location does not match the target nodes' verified GKE region or zone")
-            location = gcp_location
-        else:
-            parts = kube_context.split("_")
-            if len(parts) >= 4 and parts[0] == "gke" and parts[1] == project and parts[2] in {region, only_zone}:
-                location = parts[2]
-            else:
-                raise RuntimeError("GKE was detected but its zonal or regional location is ambiguous; rerun connect with --gcp-location")
-    if gcp_location and len(zones) > 1 and gcp_location != region:
-        raise RuntimeError("--gcp-location must be the verified region for this multi-zone GKE cluster")
+    # Node locations cannot distinguish a regional control plane from a zonal
+    # control plane with multi-zone node locations (or the reverse with a
+    # single-zone pool). Require the canonical gcloud context or explicit
+    # operator-supplied location, and only use Node evidence to validate region.
+    context_location = ""
+    parts = kube_context.split("_")
+    if len(parts) >= 4 and parts[0] == "gke" and parts[1] == project:
+        context_location = parts[2]
+
+    def location_region(value: str) -> str:
+        zone_match = re.fullmatch(r"([a-z]+-[a-z]+[0-9]+)-[a-z]", value)
+        if zone_match:
+            return zone_match.group(1)
+        if re.fullmatch(r"[a-z]+-[a-z]+[0-9]+", value):
+            return value
+        return ""
+
+    if context_location and location_region(context_location) != region:
+        raise RuntimeError("Canonical GKE kube-context location conflicts with the target nodes' region")
+    if gcp_location and location_region(gcp_location) != region:
+        raise RuntimeError("--gcp-location does not match the target nodes' verified GKE region")
+    if context_location and gcp_location and context_location != gcp_location:
+        raise RuntimeError("--gcp-location conflicts with the canonical GKE kube-context location")
+    location = gcp_location or context_location
+    if not location:
+        raise RuntimeError("GKE was detected but its control-plane zone or region is ambiguous; rerun connect with --gcp-location")
     return {"provider": "gke", "providerMetadata": {"gcpProjectId": project, "location": location}}
 
 

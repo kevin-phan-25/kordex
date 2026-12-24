@@ -71,9 +71,10 @@ Run the command again for a second cluster using its own Kubernetes context:
 
 The connector records a provider class from consistent target-node metadata.
 For GKE, it verifies the GKE node-pool label and GCE provider IDs before
-recording the project and location. A custom kube-context may not reveal
-whether a one-zone node set belongs to a zonal or regional cluster; in that
-case, supply `--gcp-location <zone-or-region>` (and optionally
+recording the project and location. Node zones do not establish whether the
+GKE control plane is zonal or regional. When the kube-context is a custom alias
+or does not provide a consistent canonical GKE location, supply
+`--gcp-location <zone-or-region>` (and optionally
 `--gcp-project-id <project-id>`). Existing registrations are never silently
 reclassified. This metadata identifies the infrastructure class; it does not
 enable GKE lifecycle operations, which remain separately gated and unqualified.

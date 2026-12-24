@@ -34,7 +34,7 @@ class TestKordexQuickstart(unittest.TestCase):
                 "topology.kubernetes.io/region": region,
                 "topology.kubernetes.io/zone": zone,
             }},
-            "status": {"nodeInfo": {"providerID": f"gce://{project}/{zone}/gke-test-{pool}-abc123"}},
+            "spec": {"providerID": f"gce://{project}/{zone}/gke-test-{pool}-abc123"},
         }
 
     def test_gke_registration_provider_requires_consistent_node_identity(self) -> None:
@@ -47,31 +47,50 @@ class TestKordexQuickstart(unittest.TestCase):
             "providerMetadata": {"gcpProjectId": "kordex-project-123", "location": "us-east1-b"},
         })
 
-        regional = {"items": [
+        zonal_multi_zone = {"items": [
             self._gke_node("kordex-project-123", "us-east1-b"),
             self._gke_node("kordex-project-123", "us-east1-c", pool="batch"),
         ]}
         self.assertEqual(
-            qs.discover_cluster_registration_provider("custom-context", regional),
+            qs.discover_cluster_registration_provider("gke_kordex-project-123_us-east1-b_gke-test", zonal_multi_zone),
+            {"provider": "gke", "providerMetadata": {"gcpProjectId": "kordex-project-123", "location": "us-east1-b"}},
+        )
+        self.assertEqual(
+            qs.discover_cluster_registration_provider(
+                "custom-context", zonal_multi_zone, gcp_project_id="kordex-project-123", gcp_location="us-east1-b",
+            )["providerMetadata"]["location"],
+            "us-east1-b",
+        )
+        regional_one_zone = {"items": [self._gke_node("kordex-project-123", "us-east1-b")]}
+        self.assertEqual(
+            qs.discover_cluster_registration_provider("gke_kordex-project-123_us-east1_gke-test", regional_one_zone),
             {"provider": "gke", "providerMetadata": {"gcpProjectId": "kordex-project-123", "location": "us-east1"}},
         )
         self.assertEqual(
             qs.discover_cluster_registration_provider(
-                "custom-context", one_zone, gcp_project_id="kordex-project-123", gcp_location="us-east1",
+                "custom-context", regional_one_zone, gcp_project_id="kordex-project-123", gcp_location="us-east1",
             )["providerMetadata"]["location"],
             "us-east1",
         )
 
     def test_gke_registration_refuses_ambiguous_or_conflicting_provider_metadata(self) -> None:
         one_zone = {"items": [self._gke_node("kordex-project-123", "us-east1-b")]}
-        with self.assertRaisesRegex(RuntimeError, "location is ambiguous"):
+        with self.assertRaisesRegex(RuntimeError, "zone or region is ambiguous"):
             qs.discover_cluster_registration_provider("custom-context", one_zone)
+        with self.assertRaisesRegex(RuntimeError, "conflicts with the canonical"):
+            qs.discover_cluster_registration_provider(
+                "gke_kordex-project-123_us-east1-b_gke-test", one_zone, gcp_location="us-east1",
+            )
+        with self.assertRaisesRegex(RuntimeError, "conflicts with the target nodes' region"):
+            qs.discover_cluster_registration_provider(
+                "gke_kordex-project-123_us-west1-b_gke-test", one_zone,
+            )
         with self.assertRaisesRegex(RuntimeError, "does not match.*project"):
             qs.discover_cluster_registration_provider(
                 "gke_kordex-project-123_us-east1-b_gke-test", one_zone,
                 gcp_project_id="other-project-123",
             )
-        with self.assertRaisesRegex(RuntimeError, "does not match.*region or zone"):
+        with self.assertRaisesRegex(RuntimeError, "does not match.*verified GKE region"):
             qs.discover_cluster_registration_provider(
                 "custom-context", one_zone, gcp_location="us-west1",
             )
@@ -90,7 +109,7 @@ class TestKordexQuickstart(unittest.TestCase):
     def test_non_gke_provider_remains_provider_neutral_and_existing_registration_is_not_reclassified(self) -> None:
         generic = {"items": [{"metadata": {"labels": {}}, "status": {"nodeInfo": {"providerID": ""}}}]}
         self.assertEqual(qs.discover_cluster_registration_provider("private-context", generic), {"provider": "self-managed"})
-        self_managed_gce = {"items": [{"metadata": {"labels": {}}, "status": {"nodeInfo": {"providerID": "gce://kordex-project-123/us-east1-b/k3s-node-1"}}}]}
+        self_managed_gce = {"items": [{"metadata": {"labels": {}}, "spec": {"providerID": "gce://kordex-project-123/us-east1-b/k3s-node-1"}}]}
         self.assertEqual(qs.discover_cluster_registration_provider("private-context", self_managed_gce), {"provider": "self-managed"})
         with self.assertRaisesRegex(RuntimeError, "do not identify a GKE cluster"):
             qs.discover_cluster_registration_provider(
