@@ -1695,6 +1695,22 @@ func main() { _, key, err := ed25519.GenerateKey(rand.Reader); if err != nil { p
             return next((op for op in call('GET', operations_path)['items']
                          if op.get('campaignId')==campaign['id'] and op['deliveredAt']), None)
         offered = wait_for(offered_cancel_operation)
+        def local_cancel_operation():
+            try:
+                return json.loads(k('-n', namespace, 'get', 'nodemaintenance',
+                                    'op-'+offered['id'], '-o', 'json'))
+            except RuntimeError as error:
+                # Hub deliveredAt means the Agent received the command response;
+                # it does not prove the Agent has applied the NodeMaintenance CR
+                # yet. Wait for that concrete cluster-side boundary before
+                # testing cancellation of already-delivered work.
+                if 'not found' in str(error).lower():
+                    return None
+                raise
+        applied_cancel_operation = wait_for(local_cancel_operation)
+        if applied_cancel_operation.get('metadata', {}).get('annotations', {}).get(
+                'operations.kordex.local/cancellation'):
+            raise RuntimeError('newly delivered NodeMaintenance already has cancellation evidence')
         def request_cancel():
             current = call('GET', cancel_path)
             try:
@@ -1705,7 +1721,9 @@ func main() { _, key, err := ed25519.GenerateKey(rand.Reader); if err != nil { p
                 raise
         cancelled = wait_for(request_cancel)
         assert cancelled['phase']=='Cancelling', 'offered work was released without local acknowledgment'
-        wait_for(lambda: json.loads(k('-n', namespace, 'get', 'nodemaintenance', 'op-'+offered['id'], '-o', 'json'))['metadata'].get('annotations', {}).get('operations.kordex.local/cancellation'))
+        wait_for(lambda: (obj if (obj := local_cancel_operation())
+            and obj.get('metadata', {}).get('annotations', {}).get(
+                'operations.kordex.local/cancellation') else None))
         start_operator()
         wait_for(lambda: call('GET', cancel_path)['phase']=='Cancelled')
         cancelled_operation = next(op for op in call('GET', operations_path)['items'] if op['id']==offered['id'])
