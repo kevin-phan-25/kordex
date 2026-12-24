@@ -1,3 +1,4 @@
+import {LockKeyhole} from 'lucide-react'
 import {Mark} from '../../components/brand'
 import {appURL, publicBrand} from '../../lib/auth'
 
@@ -28,19 +29,22 @@ export default async function Login({searchParams}: {searchParams: Promise<{erro
 
   return (
     <main className="login-shell">
-      <section className="login-card">
+      <section className="login-card" aria-labelledby="login-heading">
         <div className="brand">
           <Mark />
           <span>{publicBrand()}</span>
         </div>
         <div className="eyebrow">Operations Console</div>
-        <h1>Sign in</h1>
-        <p>Authenticate with your organization identity provider to monitor infrastructure health, assess readiness, and authorize maintenance.</p>
+        <h1 id="login-heading">Sign in to your fleet</h1>
+        <p>Authenticate with your organization identity provider to monitor cluster health, assess maintenance safety, and authorize operations.</p>
         {message && <div className="banner error" role="alert">{message}</div>}
         <a className="button primary" href={`${appURL()}/api/auth/login`} style={{width: '100%', padding: '10px 14px'}}>
           Continue with organization SSO
         </a>
-        <div className="login-meta">Protected by OIDC &amp; encrypted HTTP-only session cookies.</div>
+        <div className="login-meta">
+          <LockKeyhole size={12} aria-hidden="true" />
+          <span>OIDC PKCE &amp; encrypted HTTP-only session cookies</span>
+        </div>
       </section>
     </main>
   )

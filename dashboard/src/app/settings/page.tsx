@@ -35,7 +35,6 @@ export default async function SettingsPage() {
     || clustersRes.status === 'rejected'
     || concurrencyRes.status === 'rejected'
 
-  // Bounded read-only fetch of cluster policy catalogs for trust/signing & feature capability display (no private keys).
   const catalogResults = await Promise.allSettled(
     clusters.slice(0, 25).map(async cluster => {
       const catalog = await api<PolicyCatalog>(session, `/clusters/${encodeURIComponent(cluster.id)}/maintenance-policies`)
@@ -51,14 +50,12 @@ export default async function SettingsPage() {
   const expiredIdentities = clusters.filter(c => c.agentIdentityStatus === 'Expired').length
   const revokedIdentities = clusters.filter(c => c.agentIdentityStatus === 'Revoked').length
   const renewalPending = clusters.filter(c => c.agentRenewalStatus === 'RenewalPending').length
-  const renewalExpired = clusters.filter(c => c.agentRenewalStatus === 'Expired').length
-  const renewalRejected = clusters.filter(c => c.agentRenewalStatus === 'RenewalRejected').length
   const recoveryRequired = clusters.filter(c =>
-    c.agentRenewalStatus === 'RecoveryRequired' ||
-    c.agentRenewalStatus === 'RenewalRejected' ||
-    c.agentIdentityStatus === 'Revoked' ||
-    c.agentIdentityStatus === 'NotEnrolled' ||
-    c.agentIdentityStatus === 'Expired' && c.agentRenewalStatus !== 'RenewalPending'
+    c.agentRenewalStatus === 'RecoveryRequired'
+    || c.agentRenewalStatus === 'RenewalRejected'
+    || c.agentIdentityStatus === 'Revoked'
+    || c.agentIdentityStatus === 'NotEnrolled'
+    || (c.agentIdentityStatus === 'Expired' && c.agentRenewalStatus !== 'RenewalPending'),
   ).length
   const maintenanceCapableCount = [...catalogs.values()].filter(c => c.fresh && c.maintenanceDeliveryEnabled).length
   const hostUpgradeCapableCount = [...catalogs.values()].filter(c => c.fresh && c.operatorCapabilities?.hostUpgrades).length
@@ -74,16 +71,20 @@ export default async function SettingsPage() {
       organizationName={session.organizationName}
     >
       <PageHeader
-        eyebrow="Settings"
-        title="Settings & governance"
-        subtitle="Session identity, organization defaults, topology (sites & fleets), concurrency ceilings, trust posture, and advertised capabilities."
+        eyebrow="Fleet Control / Settings"
+        title="Settings & administration"
+        subtitle="Session authentication, RBAC roles, topology (sites & fleets), trust posture, Hub transfers, and compatibility."
         actions={
-          isAdmin ? (
-            <Link className="button primary" href="/settings/admin">
-              <Shield size={14} />
-              Organization administration
-            </Link>
-          ) : undefined
+          <>
+            <Link className="button" href="/hub-transfer">Hub transfer</Link>
+            <Link className="button" href="/compatibility">Compatibility</Link>
+            {isAdmin && (
+              <Link className="button primary" href="/settings/admin">
+                <Shield size={14} />
+                Organization administration
+              </Link>
+            )}
+          </>
         }
       />
 
@@ -98,8 +99,8 @@ export default async function SettingsPage() {
         <section className="card">
           <div className="card-head">
             <div>
-              <h2 className="card-title">Profile &amp; session</h2>
-              <div className="card-description">Authenticated OIDC identity and active organization scope</div>
+              <h2 className="card-title">Authentication &amp; session</h2>
+              <div className="card-description">OIDC identity and active organization boundary</div>
             </div>
             <UserCheck size={15} color="var(--muted)" />
           </div>
@@ -118,19 +119,44 @@ export default async function SettingsPage() {
         <section className="card">
           <div className="card-head">
             <div>
-              <h2 className="card-title">Concurrency defaults</h2>
-              <div className="card-description">Organization-wide upper bounds enforced by the fleet scheduler</div>
+              <h2 className="card-title">Trust &amp; signing posture</h2>
+              <div className="card-description">Public Agent identity lifecycle status (no private keys displayed)</div>
             </div>
-            <Link className="table-link" href="/settings/concurrency">
-              {isAdmin ? 'Configure' : 'Inspect'} <ArrowRight size={12} />
+            <KeyRound size={15} color="var(--muted)" />
+          </div>
+          <div className="card-body">
+            <dl className="kv-list">
+              <div className="kv-row"><dt>Valid Ed25519 agent identities</dt><dd className="monospace">{validIdentities} / {clusters.length}</dd></div>
+              <div className="kv-row">
+                <dt>Expired identities</dt>
+                <dd>{expiredIdentities > 0 ? <Status value="Expired" label={`${expiredIdentities} expired`} /> : <Status value="Healthy" label="0 expired" />}</dd>
+              </div>
+              <div className="kv-row"><dt>Revoked identities</dt><dd className="monospace">{revokedIdentities}</dd></div>
+              <div className="kv-row">
+                <dt>Automatic renewals pending</dt>
+                <dd>{renewalPending > 0 ? <Status value="RenewalPending" label={`${renewalPending} pending`} /> : <Status value="Healthy" label="0 pending" />}</dd>
+              </div>
+              <div className="kv-row"><dt>Registration recovery required</dt><dd className="monospace">{recoveryRequired}</dd></div>
+              <div className="kv-row"><dt>Audit snapshot signing</dt><dd>Signed high-water chain (Ed25519)</dd></div>
+            </dl>
+          </div>
+        </section>
+
+        <section className="card">
+          <div className="card-head">
+            <div>
+              <h2 className="card-title">Concurrency &amp; safety policies</h2>
+              <div className="card-description">Organization blast-radius ceilings managed under Policies</div>
+            </div>
+            <Link className="table-link" href="/policies">
+              Open Policies <ArrowRight size={12} />
             </Link>
           </div>
           <div className="card-body">
             {concurrency ? (
               <dl className="kv-list">
                 <div className="kv-row"><dt>Organization ceiling</dt><dd className="monospace">{concurrency.limits.organization}</dd></div>
-                <div className="kv-row"><dt>Fleet ceiling</dt><dd className="monospace">{concurrency.limits.fleet}</dd></div>
-                <div className="kv-row"><dt>Site ceiling</dt><dd className="monospace">{concurrency.limits.site}</dd></div>
+                <div className="kv-row"><dt>Fleet / Site ceiling</dt><dd className="monospace">{concurrency.limits.fleet} / {concurrency.limits.site}</dd></div>
                 <div className="kv-row"><dt>Max unavailable / site</dt><dd className="monospace">{concurrency.limits.maxUnavailablePerSite}</dd></div>
                 <div className="kv-row"><dt>Cluster / node ceiling</dt><dd className="monospace">Fixed at 1 / 1</dd></div>
                 <div className="kv-row"><dt>Policy revision</dt><dd className="monospace">rev {concurrency.revision}</dd></div>
@@ -144,47 +170,8 @@ export default async function SettingsPage() {
         <section className="card">
           <div className="card-head">
             <div>
-              <h2 className="card-title">Trust &amp; signing posture</h2>
-              <div className="card-description">Public identity lifecycle status across registered clusters (no private keys displayed)</div>
-            </div>
-            <KeyRound size={15} color="var(--muted)" />
-          </div>
-          <div className="card-body">
-            <dl className="kv-list">
-              <div className="kv-row"><dt>Valid Ed25519 agent identities</dt><dd className="monospace">{validIdentities} / {clusters.length}</dd></div>
-              <div className="kv-row">
-                <dt>Expired identities</dt>
-                <dd>{expiredIdentities > 0 ? <Status value="Expired" label={`${expiredIdentities} expired`} /> : <Status value="Healthy" label="0 expired" />}</dd>
-              </div>
-              <div className="kv-row">
-                <dt>Revoked identities</dt>
-                <dd className="monospace">{revokedIdentities}</dd>
-              </div>
-              <div className="kv-row">
-                <dt>Automatic renewals pending</dt>
-                <dd>{renewalPending > 0 ? <Status value="RenewalPending" label={`${renewalPending} pending`} /> : <Status value="Healthy" label="0 pending" />}</dd>
-              </div>
-              <div className="kv-row"><dt>Renewal credentials expired</dt><dd className="monospace">{renewalExpired}</dd></div>
-              <div className="kv-row"><dt>Renewal credentials rejected</dt><dd className="monospace">{renewalRejected}</dd></div>
-              <div className="kv-row"><dt>Registration recovery required</dt><dd className="monospace">{recoveryRequired}</dd></div>
-              <div className="kv-row"><dt>Audit log export</dt><dd>Signed high-water snapshot (Ed25519)</dd></div>
-              <div className="kv-row"><dt>Local safety authority</dt><dd>Cluster-local Operator &amp; MaintenancePolicy</dd></div>
-            </dl>
-            {isAdmin && (
-              <div style={{marginTop: 12}}>
-                <Link className="button small" href="/settings/admin?tab=policies">
-                  Policy &amp; exclusion audit <ArrowRight size={12} />
-                </Link>
-              </div>
-            )}
-          </div>
-        </section>
-
-        <section className="card">
-          <div className="card-head">
-            <div>
-              <h2 className="card-title">Feature flags &amp; capabilities</h2>
-              <div className="card-description">Runtime edition and operator capabilities advertised by connected clusters</div>
+              <h2 className="card-title">Edition &amp; advertised capabilities</h2>
+              <div className="card-description">Runtime distribution and operator capabilities reported by connected clusters</div>
             </div>
             <SlidersHorizontal size={15} color="var(--muted)" />
           </div>
@@ -192,10 +179,10 @@ export default async function SettingsPage() {
             <dl className="kv-list">
               <div className="kv-row"><dt>Console edition</dt><dd className="monospace">{publicEdition()}</dd></div>
               <div className="kv-row"><dt>Maintenance-capable clusters</dt><dd className="monospace">{maintenanceCapableCount} / {clusters.length}</dd></div>
-              <div className="kv-row"><dt>Host OS package upgrades</dt><dd className="monospace">{hostUpgradeCapableCount} clusters advertised</dd></div>
-              <div className="kv-row"><dt>GKE node-pool upgrades</dt><dd className="monospace">{gkeCapableCount} clusters advertised</dd></div>
-              <div className="kv-row"><dt>Native K3s upgrades</dt><dd className="monospace">{k3sCapableCount} clusters advertised</dd></div>
-              <div className="kv-row"><dt>Compatibility view</dt><dd><Link className="table-link" href="/compatibility">Inspect compatibility</Link></dd></div>
+              <div className="kv-row"><dt>Host OS package upgrades</dt><dd className="monospace">{hostUpgradeCapableCount} clusters</dd></div>
+              <div className="kv-row"><dt>GKE node-pool upgrades</dt><dd className="monospace">{gkeCapableCount} clusters</dd></div>
+              <div className="kv-row"><dt>Native K3s upgrades</dt><dd className="monospace">{k3sCapableCount} clusters</dd></div>
+              <div className="kv-row"><dt>Compatibility registry</dt><dd><Link className="table-link" href="/compatibility">Inspect matrix →</Link></dd></div>
             </dl>
           </div>
         </section>
@@ -205,7 +192,7 @@ export default async function SettingsPage() {
         <summary>
           <span style={{display: 'inline-flex', alignItems: 'center', gap: 8}}>
             <Layers size={14} aria-hidden="true" />
-            Advanced topology · Sites ({sites.length}) &amp; Fleets ({fleets.length})
+            Topology · Sites ({sites.length}) &amp; Fleets ({fleets.length})
           </span>
           {isAdmin && <span className="secondary-cell">Manage in Administration</span>}
         </summary>

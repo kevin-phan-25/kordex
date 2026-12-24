@@ -10,7 +10,7 @@ import {date, relative, shortID} from '../../lib/format'
 import {AuditExport} from '../../components/audit-export'
 
 export const dynamic = 'force-dynamic'
-export const metadata = {title: 'Audit'}
+export const metadata = {title: 'Activity'}
 
 const actionDescriptions: Record<string, string> = {
   'agent.enrolled': 'Cluster agent enrolled',
@@ -19,13 +19,13 @@ const actionDescriptions: Record<string, string> = {
   'cluster.created': 'Cluster registered',
   'cluster.abandoned': 'Cluster registration abandoned',
   'cluster.retired': 'Cluster registration retired',
-  'campaign.created': 'Maintenance draft created',
-  'campaign.started': 'Maintenance run started',
-  'campaign.approved': 'Maintenance stage approved',
-  'campaign.rejected': 'Maintenance approval rejected',
-  'campaign.paused': 'Maintenance run paused',
-  'campaign.resumed': 'Maintenance run resumed',
-  'campaign.cancelled': 'Maintenance run cancelled',
+  'campaign.created': 'Operation draft created',
+  'campaign.started': 'Operation started',
+  'campaign.approved': 'Operation stage approved',
+  'campaign.rejected': 'Operation approval rejected',
+  'campaign.paused': 'Operation paused',
+  'campaign.resumed': 'Operation resumed',
+  'campaign.cancelled': 'Operation cancelled',
   'operation.admitted': 'Node operation admitted',
   'operation.succeeded': 'Node operation succeeded',
   'operation.blocked': 'Node operation blocked by safety gate',
@@ -80,11 +80,11 @@ export default async function AuditPage({
   }
 
   const quickCategories = [
-    {label: 'All', value: ''},
-    {label: 'Maintenance', value: 'campaign'},
-    {label: 'Operations', value: 'operation'},
+    {label: 'All activity', value: ''},
+    {label: 'Operations', value: 'campaign'},
+    {label: 'Safety gates', value: 'operation'},
     {label: 'Clusters & agents', value: 'agent'},
-    {label: 'Access & policy', value: 'concurrency'},
+    {label: 'Policies & RBAC', value: 'concurrency'},
   ]
 
   return (
@@ -96,9 +96,9 @@ export default async function AuditPage({
       organizationName={session.organizationName}
     >
       <PageHeader
-        eyebrow="Audit"
-        title="Audit log"
-        subtitle="Durable record of approvals, maintenance actions, agent lifecycle changes, and administrative updates."
+        eyebrow="Fleet Control / Activity"
+        title="Activity & audit log"
+        subtitle="Durable, hash-chained record of approvals, maintenance operations, agent lifecycle events, and policy updates."
         actions={<AuditExport organizationId={session.organizationID} />}
       />
 
@@ -109,8 +109,20 @@ export default async function AuditPage({
         </div>
       )}
 
+      <div className="filter-chips" role="group" aria-label="Activity categories">
+        {quickCategories.map(item => (
+          <Link
+            key={item.label}
+            className={`filter-chip ${category === item.value && !search ? 'active' : ''}`}
+            href={item.value ? `/audit?category=${encodeURIComponent(item.value)}` : '/audit'}
+          >
+            {item.label}
+          </Link>
+        ))}
+      </div>
+
       <form className="toolbar" action="/audit">
-        <label className="sr-only" htmlFor="audit-search">Search audit log</label>
+        <label className="sr-only" htmlFor="audit-search">Search activity log</label>
         <input
           id="audit-search"
           className="search"
@@ -122,18 +134,6 @@ export default async function AuditPage({
           <Search size={13} />
           Search
         </button>
-        <span className="spacer" />
-        <div style={{display: 'flex', gap: 6, flexWrap: 'wrap'}}>
-          {quickCategories.map(item => (
-            <Link
-              key={item.label}
-              className={`button small ${category === item.value && !search ? 'primary' : ''}`}
-              href={item.value ? `/audit?category=${encodeURIComponent(item.value)}` : '/audit'}
-            >
-              {item.label}
-            </Link>
-          ))}
-        </div>
       </form>
 
       <section className="card">
@@ -147,7 +147,7 @@ export default async function AuditPage({
                   <th>Resource</th>
                   <th>Time</th>
                   <th>Integrity</th>
-                  <th>Raw detail</th>
+                  <th>Detail</th>
                 </tr>
               </thead>
               <tbody>
@@ -160,14 +160,14 @@ export default async function AuditPage({
                         <div className="secondary-cell monospace">{event.action}</div>
                       </td>
                       <td className="monospace">{event.actor}</td>
-                      <td className="monospace">{event.resourceId ? shortID(event.resourceId) : '—'}</td>
-                      <td>
+                      <td className="monospace table-nowrap">{event.resourceId ? shortID(event.resourceId) : '—'}</td>
+                      <td className="table-nowrap">
                         <div>{relative(event.occurredAt)}</div>
                         <div className="secondary-cell monospace">{date(event.occurredAt)}</div>
                       </td>
-                      <td>
+                      <td className="table-nowrap">
                         {event.eventHash ? (
-                          <Status value="Warning" label="Hash stored" />
+                          <Status value="Healthy" label="Hash stored" />
                         ) : (
                           <Status value="Unknown" label="No hash" />
                         )}
@@ -197,7 +197,7 @@ export default async function AuditPage({
             </table>
           ) : (
             <EmptyState
-              title="No matching audit events"
+              title="No matching activity events"
               description="Recorded approvals, maintenance runs, and cluster changes will appear here."
               icon={<Activity size={16} />}
             />
