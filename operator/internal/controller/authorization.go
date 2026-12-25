@@ -17,11 +17,8 @@ import (
 // authorizeBoundary repeats identity/ownership/freshness checks after potentially slow preflight reads.
 // Cross-resource health cannot be one atomic Kubernetes transaction; eviction still enforces its PDB.
 func (r *Reconciler) authorizeBoundary(ctx context.Context, m *operations.NodeMaintenance, p protocol.MaintenancePermit, phase string) (*corev1.Node, error) {
-	if r.LeaseProtection == nil {
-		return nil, fmt.Errorf("registration Lease admission protection is not configured")
-	}
-	if err := r.LeaseProtection.Check(ctx); err != nil {
-		return nil, fmt.Errorf("registration Lease admission protection is unavailable: %w", err)
+	if err := r.checkLeaseProtection(ctx); err != nil {
+		return nil, err
 	}
 	var current operations.NodeMaintenance
 	if err := r.Reader.Get(ctx, types.NamespacedName{Namespace: m.Namespace, Name: m.Name}, &current); err != nil {
@@ -112,6 +109,20 @@ func (r *Reconciler) authorizeBoundary(ctx context.Context, m *operations.NodeMa
 		return nil, r.abort(ctx, m, "AuthorizationExpired", false)
 	}
 	return &node, nil
+}
+
+// checkLeaseProtection verifies that the API-server Lease admission boundary
+// is configured and serving immediately before a new local or provider
+// mutation. It does not replace the signed permit, live Lease check, or the
+// admission webhook's atomic validation of individual Lease writes.
+func (r *Reconciler) checkLeaseProtection(ctx context.Context) error {
+	if r.LeaseProtection == nil {
+		return fmt.Errorf("registration Lease admission protection is not configured")
+	}
+	if err := r.LeaseProtection.Check(ctx); err != nil {
+		return fmt.Errorf("registration Lease admission protection is unavailable: %w", err)
+	}
+	return nil
 }
 
 func permitFreshForBoundary(m *operations.NodeMaintenance, p protocol.MaintenancePermit, phase string, now time.Time) bool {
