@@ -116,6 +116,33 @@ func TestCheckDestinationEligibilityNegativeAndPositiveCases(t *testing.T) {
 		}
 	})
 
+	t.Run("namespace selector union is not mistaken for explicit namespace list", func(t *testing.T) {
+		w1 := readyWorker("worker-1", now)
+		w1.Labels = map[string]string{"kubernetes.io/hostname": "worker-1"}
+		w2 := readyWorker("worker-2", now)
+		w2.Labels = map[string]string{"kubernetes.io/hostname": "worker-2"}
+		p := makePod("spread-0", "worker-1", map[string]string{"app": "spread"})
+		p.Spec.Affinity = &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{
+				LabelSelector:     &metav1.LabelSelector{MatchLabels: map[string]string{"app": "spread"}},
+				Namespaces:        []string{"explicit-ns"},
+				NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"team": "red"}},
+				TopologyKey:       "kubernetes.io/hostname",
+			}},
+		}}
+		conflict := makePod("spread-other", "worker-2", map[string]string{"app": "spread"})
+		conflict.Namespace = "selector-ns"
+		selectedNamespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "selector-ns", Labels: map[string]string{"team": "red"}}}
+		reader := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(
+			w1, w2, readyLease("worker-1", now), readyLease("worker-2", now), selectedNamespace,
+		).Build()
+		c := Checker{Reader: reader, API: readyAPIServer{}, Now: func() time.Time { return now }}
+		res, err := c.CheckDestinationEligibility(context.Background(), w1, &p, []corev1.Pod{p, conflict})
+		if err != nil || res.Allowed || res.Reason != "NoEligibleDestinationNode" {
+			t.Fatalf("got (%+v, %v), want fail-closed result for union namespace selector", res, err)
+		}
+	})
+
 	t.Run("eligible peer satisfying affinity and taint toleration passes", func(t *testing.T) {
 		w1 := readyWorker("worker-1", now)
 		w1.Labels = map[string]string{"pool": "dev"}
@@ -312,6 +339,33 @@ func TestEffectivePodRequestsIncludesInitSidecarsOverheadAndPodLevel(t *testing.
 	memory := requests[corev1.ResourceMemory]
 	if cpu.Cmp(resource.MustParse("1300m")) != 0 || memory.Cmp(resource.MustParse("1Gi")) != 0 {
 		t.Fatalf("effective requests omitted init sidecar, sequential init, overhead, or Pod-level request: known=%t requests=%v", known, requests)
+	}
+}
+
+func TestPodLevelRequestThenOverheadDoesNotUnderestimateReplacementCapacity(t *testing.T) {
+	candidate := &corev1.Pod{Spec: corev1.PodSpec{
+		Containers: []corev1.Container{{Name: "app", Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("500m"),
+		}}}},
+		Resources: &corev1.ResourceRequirements{Requests: corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("1"),
+		}},
+		Overhead: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("200m")},
+	}}
+	requests, known := effectivePodRequests(candidate)
+	cpuRequest := requests[corev1.ResourceCPU]
+	if !known || cpuRequest.Cmp(resource.MustParse("1200m")) != 0 {
+		t.Fatalf("effective request=%v known=%t, want 1200m after Pod-level override and overhead", requests, known)
+	}
+
+	peer := &corev1.Node{Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{
+		corev1.ResourceCPU:    resource.MustParse("1100m"),
+		corev1.ResourceMemory: resource.MustParse("1Gi"),
+		corev1.ResourcePods:   resource.MustParse("10"),
+	}}}
+	fits, known := replacementRequestFitsNode(candidate, peer, nil)
+	if !known || fits {
+		t.Fatalf("replacement capacity fit=%t known=%t, want known insufficient capacity", fits, known)
 	}
 }
 

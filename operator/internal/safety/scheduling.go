@@ -293,10 +293,6 @@ func effectivePodRequests(pod *corev1.Pod) (corev1.ResourceList, bool) {
 	addResourceList(steadyState, restartableInitRequests)
 	requests := copyResourceList(steadyState)
 	maxResourceList(requests, initPeak)
-	if !nonnegativeResourceList(pod.Spec.Overhead) {
-		return nil, false
-	}
-	addResourceList(requests, pod.Spec.Overhead)
 	if pod.Spec.Resources != nil {
 		if !nonnegativeResourceList(pod.Spec.Resources.Requests) {
 			return nil, false
@@ -307,6 +303,13 @@ func effectivePodRequests(pod *corev1.Pod) (corev1.ResourceList, bool) {
 			}
 		}
 	}
+	// Kubernetes applies the Pod-level request override before adding Pod
+	// overhead. Adding overhead before taking this maximum can undercount when
+	// the Pod-level request exceeds the container-derived request.
+	if !nonnegativeResourceList(pod.Spec.Overhead) {
+		return nil, false
+	}
+	addResourceList(requests, pod.Spec.Overhead)
 	for _, quantity := range requests {
 		if quantity.Sign() < 0 {
 			return nil, false
@@ -466,13 +469,17 @@ func podSatisfiesRequiredAntiAffinity(pod *corev1.Pod, peer *corev1.Node, allPod
 		allowedNS := map[string]bool{}
 		if len(term.Namespaces) == 0 && term.NamespaceSelector == nil {
 			allowedNS[pod.Namespace] = true
+		} else if term.NamespaceSelector != nil {
+			// NamespaceSelector applies to the union of matching namespaces
+			// and Namespaces. This screen does not read namespace labels, so it
+			// cannot safely decide whether a conflicting pod is selected even
+			// when Namespaces is populated. Fail closed instead of treating the
+			// explicit list as the complete namespace set.
+			return false, false
 		} else if len(term.Namespaces) > 0 {
 			for _, ns := range term.Namespaces {
 				allowedNS[ns] = true
 			}
-		} else {
-			// NamespaceSelector requires namespace list; fail closed if cross-namespace selector is set.
-			return false, false
 		}
 		for i := range allPods {
 			other := &allPods[i]
