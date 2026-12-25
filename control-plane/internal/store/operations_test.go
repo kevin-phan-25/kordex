@@ -42,6 +42,9 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err = db.SetMembership(ctx, org.ID, "test", "administrator", "test-fixture", store.NewID()); err != nil {
+		t.Fatal(err)
+	}
 	site, err := db.CreateSite(ctx, org.ID, "lab", "local", "test", requestID)
 	if err != nil {
 		t.Fatal(err)

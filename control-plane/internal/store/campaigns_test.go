@@ -101,6 +101,9 @@ func newCampaignLab(t *testing.T, n int) *campaignLab {
 	if e != nil {
 		t.Fatal(e)
 	}
+	if e = db.SetMembership(ctx, org.ID, "creator", "administrator", "test-fixture", store.NewID()); e != nil {
+		t.Fatal(e)
+	}
 	l := &campaignLab{t: t, ctx: ctx, db: db, dsn: parsed.String(), org: org.ID, hub: key}
 	t.Cleanup(func() {
 		_, e := db.Pool.Exec(context.Background(), "UPDATE campaigns SET phase='Cancelled' WHERE organization_id=$1", org.ID)
