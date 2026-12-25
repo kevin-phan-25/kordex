@@ -74,9 +74,9 @@ type MembershipListRepository interface {
 }
 
 type RegistrationRecoveryAgentRepository interface {
-	RecordRegistrationRecoveryEvidence(context.Context, protocol.RegistrationRecoveryEvidence) error
-	RegistrationRecoveryAuthorization(context.Context, string, string) (store.RegistrationRecoveryBundle, error)
-	CompleteRegistrationRecovery(context.Context, protocol.RegistrationRecoveryCompletion, string) error
+	RecordRegistrationRecoveryEvidence(context.Context, protocol.RegistrationRecoveryEvidence, string) error
+	RegistrationRecoveryAuthorization(context.Context, string, string, string) (store.RegistrationRecoveryBundle, error)
+	CompleteRegistrationRecovery(context.Context, protocol.RegistrationRecoveryCompletion, string, string) error
 }
 
 type RegistrationRecoveryRepository interface {
@@ -101,10 +101,10 @@ type RegistrationHubTransferAdminRepository interface {
 }
 
 type RegistrationHubTransferAgentRepository interface {
-	PendingSourceHubRegistrationTransfer(context.Context, string, string) (store.HubRegistrationTransfer, error)
-	RecordHubRegistrationTransferConsent(context.Context, string, string, protocol.SignedRegistrationTransferOperatorConsent) error
-	PendingDestinationHubRegistrationTransfer(context.Context, string, string, ed25519.PrivateKey) (store.HubRegistrationTransfer, error)
-	CompleteHubRegistrationTransfer(context.Context, protocol.SignedRegistrationTransferOperatorReceipt, string, ed25519.PublicKey) error
+	PendingSourceHubRegistrationTransfer(context.Context, string, string, string) (store.HubRegistrationTransfer, error)
+	RecordHubRegistrationTransferConsent(context.Context, string, string, string, protocol.SignedRegistrationTransferOperatorConsent, string) error
+	PendingDestinationHubRegistrationTransfer(context.Context, string, string, ed25519.PrivateKey, string) (store.HubRegistrationTransfer, error)
+	CompleteHubRegistrationTransfer(context.Context, protocol.SignedRegistrationTransferOperatorReceipt, string, string, ed25519.PublicKey, string) error
 }
 
 type RegistrationRetirementRepository interface {

@@ -101,7 +101,7 @@ func TestHubRegistrationTransferRelinquishesThenImportsIdempotently(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = source.RecordRegistrationRecoveryEvidence(ctx, evidence); err != nil {
+	if err = source.RecordRegistrationRecoveryEvidence(ctx, evidence, store.NewID()); err != nil {
 		t.Fatal(err)
 	}
 	sourceHubPublic, sourceHubPrivate, err := ed25519.GenerateKey(rand.Reader)
@@ -133,6 +133,13 @@ func TestHubRegistrationTransferRelinquishesThenImportsIdempotently(t *testing.T
 	}
 	if relinquished.State != "Relinquished" || relinquished.Release == nil || relinquished.Release.Release.SourceRetirementID == "" {
 		t.Fatalf("source authority was not durably relinquished: %+v", relinquished)
+	}
+	sourceReleaseNonce := store.NewID()
+	if _, err = source.PendingSourceHubRegistrationTransfer(ctx, evidence.NewClusterID, evidence.NewIdentityKeyID, sourceReleaseNonce); err != nil {
+		t.Fatalf("replacement Agent could not retrieve its source release: %v", err)
+	}
+	if _, err = source.PendingSourceHubRegistrationTransfer(ctx, evidence.NewClusterID, evidence.NewIdentityKeyID, sourceReleaseNonce); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("source release request replay was not rejected: %v", err)
 	}
 	if relinquished.Release.Release.ApprovalPolicy != protocol.RegistrationTransferSingleOwner || relinquished.Release.Release.InitiatedBy != "oidc:initiator" || relinquished.Release.Release.ApprovedBy != "oidc:initiator" {
 		t.Fatalf("single-owner source governance was not bound into signed release: %+v", relinquished.Release.Release)
@@ -171,6 +178,19 @@ func TestHubRegistrationTransferRelinquishesThenImportsIdempotently(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
+	consentNonce := store.NewID()
+	if err = source.RecordHubRegistrationTransferConsent(ctx, pending.ID, store.NewID(), evidence.NewIdentityKeyID, consent, store.NewID()); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("Operator consent was accepted under a mismatched candidate registration: %v", err)
+	}
+	if err = source.RecordHubRegistrationTransferConsent(ctx, pending.ID, evidence.NewClusterID, evidence.NewIdentityKeyID, consent, consentNonce); err != nil {
+		t.Fatalf("source rejected fresh Operator transfer consent: %v", err)
+	}
+	if err = source.RecordHubRegistrationTransferConsent(ctx, pending.ID, evidence.NewClusterID, evidence.NewIdentityKeyID, consent, consentNonce); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("Operator transfer consent request replay was not rejected: %v", err)
+	}
+	if err = source.RecordHubRegistrationTransferConsent(ctx, pending.ID, evidence.NewClusterID, evidence.NewIdentityKeyID, consent, store.NewID()); err != nil {
+		t.Fatalf("fresh-nonce identical Operator consent retry was not idempotent: %v", err)
+	}
 	if _, _, err = destination.ImportHubRegistrationTransfer(ctx, destinationOrg.ID, destinationFleet.ID, destinationSite.ID,
 		"migrated-cluster", "self-managed", "owner", "oidc:owner", request, sourceHubPublic, *relinquished.Release, consent, protocol.KeyID(destinationHubPublic)); !errors.Is(err, store.ErrUnauthorized) {
 		t.Fatalf("deployment-wide two-person lock accepted a single-owner destination policy: %v", err)
@@ -205,10 +225,14 @@ func TestHubRegistrationTransferRelinquishesThenImportsIdempotently(t *testing.T
 	}
 	firstAuthorization := *authorized.Authorization
 	destinationNow = destinationNow.Add(protocol.RegistrationTransferAuthLifetime + time.Second)
-	renewed, err := destination.PendingDestinationHubRegistrationTransfer(ctx, evidence.NewClusterID, evidence.NewIdentityKeyID, destinationHubPrivate)
+	destinationAuthorizationNonce := store.NewID()
+	renewed, err := destination.PendingDestinationHubRegistrationTransfer(ctx, evidence.NewClusterID, evidence.NewIdentityKeyID, destinationHubPrivate, destinationAuthorizationNonce)
 	if err != nil || renewed.Authorization == nil || renewed.DestinationHubPublicKey != protocol.EncodeKey(destinationHubPublic) ||
 		renewed.Authorization.Authorization.IssuedAt.Before(firstAuthorization.Authorization.ExpiresAt) || renewed.Authorization.Signature == firstAuthorization.Signature {
 		t.Fatalf("expired execution authorization was not safely renewed for the same approved transfer: transfer=%+v err=%v", renewed, err)
+	}
+	if _, err = destination.PendingDestinationHubRegistrationTransfer(ctx, evidence.NewClusterID, evidence.NewIdentityKeyID, destinationHubPrivate, destinationAuthorizationNonce); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("destination authorization request replay was not rejected: %v", err)
 	}
 	var archivedAuthorizations int
 	if err = destination.Pool.QueryRow(ctx, `SELECT count(*) FROM hub_registration_transfer_authorization_history WHERE transfer_id=$1`, pending.ID).Scan(&archivedAuthorizations); err != nil || archivedAuthorizations != 1 {
@@ -228,8 +252,18 @@ func TestHubRegistrationTransferRelinquishesThenImportsIdempotently(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = destination.CompleteHubRegistrationTransfer(ctx, receipt, pending.NewIdentityKeyID, destinationHubPublic); err != nil {
+	transferCompletionNonce := store.NewID()
+	if err = destination.CompleteHubRegistrationTransfer(ctx, receipt, store.NewID(), pending.NewIdentityKeyID, destinationHubPublic, store.NewID()); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("transfer receipt was accepted under a mismatched candidate registration: %v", err)
+	}
+	if err = destination.CompleteHubRegistrationTransfer(ctx, receipt, pending.NewRegistrationID, pending.NewIdentityKeyID, destinationHubPublic, transferCompletionNonce); err != nil {
 		t.Fatalf("destination rejected valid local Operator transfer receipt: %v", err)
+	}
+	if err = destination.CompleteHubRegistrationTransfer(ctx, receipt, pending.NewRegistrationID, pending.NewIdentityKeyID, destinationHubPublic, transferCompletionNonce); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("identical transfer-completion request replay was not rejected: %v", err)
+	}
+	if err = destination.CompleteHubRegistrationTransfer(ctx, receipt, pending.NewRegistrationID, pending.NewIdentityKeyID, destinationHubPublic, store.NewID()); err != nil {
+		t.Fatalf("fresh-nonce transfer-completion retry was not idempotent: %v", err)
 	}
 	if _, err = destination.AgentIdentity(ctx, evidence.NewClusterID); err != nil {
 		t.Fatalf("replacement identity did not become active after receipt validation: %v", err)
@@ -246,7 +280,7 @@ func TestHubRegistrationTransferRelinquishesThenImportsIdempotently(t *testing.T
 	if err != nil || retriedCluster.ID != imported.ID || retriedTransfer.ID != destinationTransfer.ID || retriedTransfer.State != "Applied" {
 		t.Fatalf("identical transfer retry was not idempotent: cluster=%+v transfer=%+v err=%v", retriedCluster, retriedTransfer, err)
 	}
-	if err = destination.CompleteHubRegistrationTransfer(ctx, receipt, pending.NewIdentityKeyID, destinationHubPublic); err != nil {
+	if err = destination.CompleteHubRegistrationTransfer(ctx, receipt, pending.NewRegistrationID, pending.NewIdentityKeyID, destinationHubPublic, store.NewID()); err != nil {
 		t.Fatalf("identical Operator receipt retry was not idempotent: %v", err)
 	}
 	wrongHub, _, err := ed25519.GenerateKey(rand.Reader)

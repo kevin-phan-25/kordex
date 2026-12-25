@@ -379,9 +379,14 @@ func (s *Store) GetHubRegistrationTransfer(ctx context.Context, org, cluster, id
 
 // PendingSourceHubRegistrationTransfer exposes a relinquished source release
 // only to the exact replacement Agent identity bound to that release.
-func (s *Store) PendingSourceHubRegistrationTransfer(ctx context.Context, registrationID, keyID string) (HubRegistrationTransfer, error) {
+func (s *Store) PendingSourceHubRegistrationTransfer(ctx context.Context, registrationID, keyID, nonce string) (HubRegistrationTransfer, error) {
 	var id, org, cluster string
-	err := s.Pool.QueryRow(ctx, `SELECT transfer_id::text,organization_id::text,cluster_id::text FROM hub_registration_transfers
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return HubRegistrationTransfer{}, err
+	}
+	defer tx.Rollback(ctx)
+	err = tx.QueryRow(ctx, `SELECT transfer_id::text,organization_id::text,cluster_id::text FROM hub_registration_transfers
 WHERE direction='Source' AND state='Relinquished' AND new_registration_id=$1 AND new_identity_key_id=$2`, registrationID, keyID).Scan(&id, &org, &cluster)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return HubRegistrationTransfer{}, ErrNotFound
@@ -389,18 +394,46 @@ WHERE direction='Source' AND state='Relinquished' AND new_registration_id=$1 AND
 	if err != nil {
 		return HubRegistrationTransfer{}, err
 	}
-	return scanHubRegistrationTransfer(ctx, s.Pool, id, org, cluster)
+	var lockedCluster string
+	if err = tx.QueryRow(ctx, `SELECT id::text FROM clusters WHERE id=$1 AND registration_retired_at IS NULL AND registration_abandoned_at IS NULL FOR UPDATE`, cluster).Scan(&lockedCluster); err != nil {
+		return HubRegistrationTransfer{}, err
+	}
+	if err = reserveAgentNonceTx(ctx, tx, cluster, nonce); err != nil {
+		return HubRegistrationTransfer{}, err
+	}
+	result, err := scanHubRegistrationTransfer(ctx, tx, id, org, cluster)
+	if err != nil {
+		return result, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return HubRegistrationTransfer{}, err
+	}
+	return result, nil
 }
 
 // RecordHubRegistrationTransferConsent stores one immutable local-Operator
 // consent for the replacement identity and source release.
-func (s *Store) RecordHubRegistrationTransferConsent(ctx context.Context, transferID, authenticatedKeyID string, consent protocol.SignedRegistrationTransferOperatorConsent) error {
+func (s *Store) RecordHubRegistrationTransferConsent(ctx context.Context, transferID, registrationID, authenticatedKeyID string, consent protocol.SignedRegistrationTransferOperatorConsent, nonce string) error {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
-	var state, org, cluster, destinationKeyID, candidateID, candidateKeyID string
+	var org, cluster string
+	if err = tx.QueryRow(ctx, `SELECT organization_id::text,cluster_id::text FROM hub_registration_transfers WHERE transfer_id=$1 AND direction='Source'`, transferID).Scan(&org, &cluster); errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	var lockedCluster string
+	if err = tx.QueryRow(ctx, `SELECT id::text FROM clusters WHERE id=$1 AND registration_retired_at IS NULL AND registration_abandoned_at IS NULL FOR UPDATE`, cluster).Scan(&lockedCluster); err != nil {
+		return err
+	}
+	if err = reserveAgentNonceTx(ctx, tx, cluster, nonce); err != nil {
+		return err
+	}
+	var state, destinationKeyID, candidateID, candidateKeyID string
 	var sourcePublic, releaseJSON, currentConsent []byte
 	err = tx.QueryRow(ctx, `SELECT state,organization_id::text,cluster_id::text,destination_hub_key_id,new_registration_id::text,new_identity_key_id,
 source_hub_public_key,source_release,operator_consent FROM hub_registration_transfers
@@ -411,7 +444,7 @@ WHERE transfer_id=$1 AND direction='Source' FOR UPDATE`, transferID).Scan(&state
 	if err != nil {
 		return err
 	}
-	if state != "Relinquished" || authenticatedKeyID != candidateKeyID {
+	if state != "Relinquished" || registrationID != candidateID || authenticatedKeyID != candidateKeyID {
 		return ErrUnauthorized
 	}
 	var release protocol.SignedRegistrationTransferRelease
@@ -446,7 +479,7 @@ WHERE transfer_id=$1 AND direction='Source' FOR UPDATE`, transferID).Scan(&state
 
 // PendingDestinationHubRegistrationTransfer returns the exact imported
 // authorization bundle only to its replacement Agent key.
-func (s *Store) PendingDestinationHubRegistrationTransfer(ctx context.Context, registrationID, keyID string, destinationSigningKey ed25519.PrivateKey) (HubRegistrationTransfer, error) {
+func (s *Store) PendingDestinationHubRegistrationTransfer(ctx context.Context, registrationID, keyID string, destinationSigningKey ed25519.PrivateKey, nonce string) (HubRegistrationTransfer, error) {
 	var id, org, cluster string
 	if len(destinationSigningKey) != ed25519.PrivateKeySize {
 		return HubRegistrationTransfer{}, ErrUnauthorized
@@ -464,6 +497,13 @@ WHERE direction='Destination' AND state='Imported' AND destination_authorization
 		return HubRegistrationTransfer{}, err
 	}
 	defer tx.Rollback(ctx)
+	var lockedCluster string
+	if err = tx.QueryRow(ctx, `SELECT id::text FROM clusters WHERE id=$1 AND registration_retired_at IS NULL AND registration_abandoned_at IS NULL FOR UPDATE`, cluster).Scan(&lockedCluster); err != nil {
+		return HubRegistrationTransfer{}, err
+	}
+	if err = reserveAgentNonceTx(ctx, tx, cluster, nonce); err != nil {
+		return HubRegistrationTransfer{}, err
+	}
 	var state, destinationKeyID string
 	var transferPolicy RecoveryApprovalMode
 	var sourcePublic, releaseJSON, consentJSON, authorizationJSON []byte
@@ -769,9 +809,9 @@ FROM hub_registration_transfers WHERE transfer_id=$1 AND organization_id=$2 AND 
 // CompleteHubRegistrationTransfer consumes the local Operator's signed proof
 // after its Lease CAS, activates only the candidate bound to the release, and
 // advances the destination's permanent fencing generation.
-func (s *Store) CompleteHubRegistrationTransfer(ctx context.Context, receipt protocol.SignedRegistrationTransferOperatorReceipt, authenticatedKeyID string, destinationHubPublic ed25519.PublicKey) error {
+func (s *Store) CompleteHubRegistrationTransfer(ctx context.Context, receipt protocol.SignedRegistrationTransferOperatorReceipt, registrationID, authenticatedKeyID string, destinationHubPublic ed25519.PublicKey, nonce string) error {
 	r := receipt.Receipt
-	if !r.Validate() || authenticatedKeyID == "" || len(destinationHubPublic) != ed25519.PublicKeySize {
+	if !r.Validate() || registrationID != r.NewRegistrationID || authenticatedKeyID == "" || len(destinationHubPublic) != ed25519.PublicKeySize {
 		return ErrUnauthorized
 	}
 	tx, err := s.Pool.Begin(ctx)
@@ -787,6 +827,16 @@ func (s *Store) CompleteHubRegistrationTransfer(ctx context.Context, receipt pro
 	}
 	if r.ManagedClusterID != cluster {
 		return ErrUnauthorized
+	}
+	var lockedOrg, clusterUID string
+	if err = tx.QueryRow(ctx, `SELECT organization_id::text,cluster_uid FROM clusters WHERE id=$1 AND registration_retired_at IS NULL AND registration_abandoned_at IS NULL FOR UPDATE`, cluster).Scan(&lockedOrg, &clusterUID); err != nil {
+		return err
+	}
+	if lockedOrg != org || clusterUID == "" {
+		return ErrUnauthorized
+	}
+	if err = reserveAgentNonceTx(ctx, tx, cluster, nonce); err != nil {
+		return err
 	}
 	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('agent-registration:'||$1,0))`, r.NewRegistrationID); err != nil {
 		return err

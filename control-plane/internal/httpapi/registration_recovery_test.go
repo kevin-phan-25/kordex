@@ -157,6 +157,7 @@ type recoveryAgentHTTPRepository struct {
 	keyID              string
 	completion         protocol.RegistrationRecoveryCompletion
 	completionKeyID    string
+	agentNonce         string
 	recordEvidenceErr  error
 }
 
@@ -164,7 +165,8 @@ func (r *recoveryAgentHTTPRepository) AgentIdentity(context.Context, string) (st
 	return store.AgentKey{}, store.ErrUnauthorized
 }
 
-func (r *recoveryAgentHTTPRepository) RecordRegistrationRecoveryEvidence(_ context.Context, evidence protocol.RegistrationRecoveryEvidence) error {
+func (r *recoveryAgentHTTPRepository) RecordRegistrationRecoveryEvidence(_ context.Context, evidence protocol.RegistrationRecoveryEvidence, nonce string) error {
+	r.agentNonce = nonce
 	if r.recordEvidenceErr != nil {
 		return r.recordEvidenceErr
 	}
@@ -172,13 +174,15 @@ func (r *recoveryAgentHTTPRepository) RecordRegistrationRecoveryEvidence(_ conte
 	return nil
 }
 
-func (r *recoveryAgentHTTPRepository) RegistrationRecoveryAuthorization(_ context.Context, registrationID, keyID string) (store.RegistrationRecoveryBundle, error) {
+func (r *recoveryAgentHTTPRepository) RegistrationRecoveryAuthorization(_ context.Context, registrationID, keyID, nonce string) (store.RegistrationRecoveryBundle, error) {
 	r.registrationID, r.keyID = registrationID, keyID
+	r.agentNonce = nonce
 	return store.RegistrationRecoveryBundle{}, nil
 }
 
-func (r *recoveryAgentHTTPRepository) CompleteRegistrationRecovery(_ context.Context, completion protocol.RegistrationRecoveryCompletion, authenticatedKeyID string) error {
+func (r *recoveryAgentHTTPRepository) CompleteRegistrationRecovery(_ context.Context, completion protocol.RegistrationRecoveryCompletion, authenticatedKeyID, nonce string) error {
 	r.completion, r.completionKeyID = completion, authenticatedKeyID
+	r.agentNonce = nonce
 	return nil
 }
 
@@ -230,6 +234,9 @@ func TestPendingRegistrationCanUseOnlyAuthenticatedRecoveryRoutes(t *testing.T) 
 	if response := request("POST", "/v1/agent/registration-recovery/evidence", evidence); response.Code != 202 {
 		t.Fatalf("pending identity could not submit signed recovery evidence: status=%d body=%s", response.Code, response.Body.String())
 	}
+	if repository.agentNonce == "" {
+		t.Fatal("recovery evidence route did not forward its signed nonce to the repository")
+	}
 	if repository.registeredEvidence.NewIdentityKeyID != protocol.KeyID(public) || repository.registeredEvidence.ManagedClusterID != managedID {
 		t.Fatal("recovery evidence handler did not preserve the pending key and permanent cluster binding")
 	}
@@ -243,6 +250,9 @@ func TestPendingRegistrationCanUseOnlyAuthenticatedRecoveryRoutes(t *testing.T) 
 	}
 	if repository.registrationID != newRegistration || repository.keyID != protocol.KeyID(public) {
 		t.Fatal("recovery authorization lookup was not scoped to the pending registration key")
+	}
+	if repository.agentNonce == "" {
+		t.Fatal("recovery authorization route did not forward its signed nonce to the repository")
 	}
 	completion := protocol.RegistrationRecoveryCompletion{
 		RecoveryID: store.NewID(), NewClusterID: newRegistration, ManagedClusterID: managedID,
@@ -268,6 +278,12 @@ func TestPendingRegistrationCanUseOnlyAuthenticatedRecoveryRoutes(t *testing.T) 
 	}
 	if repository.completion != completion || repository.completionKeyID != completion.NewIdentityKeyID {
 		t.Fatal("completion handler changed the recovery identity or lost the authenticated request key")
+	}
+	if repository.agentNonce == "" {
+		t.Fatal("recovery completion route did not forward its signed nonce to the repository")
+	}
+	if repository.agentNonce == "" {
+		t.Fatal("recovery completion route did not forward its signed nonce to the repository")
 	}
 	rotatedPublic, rotatedPrivate, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
