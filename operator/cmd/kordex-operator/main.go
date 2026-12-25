@@ -221,7 +221,7 @@ func run(logger *slog.Logger) error {
 		}
 	}()
 	checker := &safety.Checker{Reader: mgr.GetAPIReader(), Storage: safety.RookCephStorage{Reader: mgr.GetAPIReader(), Dynamic: dynamicClient, Metrics: safety.RookServiceMetrics{Reader: mgr.GetAPIReader(), TLSConfig: rookMetricsTLS}}, Quorum: quorum, API: apiHealth{Client: kube.Discovery().RESTClient()}}
-	reconciler := &controller.Reconciler{Client: mgr.GetClient(), Reader: mgr.GetAPIReader(), Checker: checker, Evictor: execution.KubernetesEvictor{Client: kube}, Upgrader: upgrader, Kured: kured, GKE: gkeUpgrader, K3sDynamic: dynamicClient, K3sExecutorEnabled: k3sExecutorEnabled, K3sAdmissionEnabled: webhookEnabled, Keys: keys, ClusterID: cluster, LeaseProtection: leaseProtection, Logger: logger}
+	reconciler := &controller.Reconciler{Client: mgr.GetClient(), Reader: mgr.GetAPIReader(), Checker: checker, Evictor: execution.KubernetesEvictor{Client: kube}, Upgrader: upgrader, Kured: kured, GKE: gkeUpgrader, K3sDynamic: dynamicClient, K3sExecutorEnabled: k3sExecutorEnabled, K3sAdmissionEnabled: webhookEnabled, Keys: keys, OperatorSigner: recoverySigner, ClusterID: cluster, LeaseProtection: leaseProtection, Logger: logger}
 	if err = reconciler.SetupWithManager(mgr); err != nil {
 		return err
 	}

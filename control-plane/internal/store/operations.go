@@ -243,6 +243,16 @@ FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&actual, &fleet, &site, &ui
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return empty, err
 	}
+	var operatorKey []byte
+	if err = tx.QueryRow(ctx, `SELECT recovery_operator_public_key FROM clusters WHERE id=$1`, cluster).Scan(&operatorKey); err != nil {
+		return empty, err
+	}
+	if len(operatorKey) != ed25519.PublicKeySize {
+		// Do not create work that cannot later produce an independently
+		// verifiable terminal safety receipt. Existing idempotent operations
+		// above remain readable so they can be completed after key provisioning.
+		return empty, ErrConflict
+	}
 	if uid == nil || !fresh {
 		return empty, ErrStale
 	}
@@ -407,6 +417,7 @@ func (s *Store) SyncNodeOperations(ctx context.Context, cluster, key, nonce stri
 	}
 	defer tx.Rollback(ctx)
 	var agentPublic ed25519.PublicKey
+	var operatorPublic ed25519.PublicKey
 	if len(input.Reports) > 0 {
 		var encoded []byte
 		if err = tx.QueryRow(ctx, `SELECT public_key FROM agent_identities WHERE cluster_id=$1 AND key_id=$2 AND revoked_at IS NULL AND expires_at>now()`, cluster, key).Scan(&encoded); err != nil {
@@ -416,6 +427,13 @@ func (s *Store) SyncNodeOperations(ctx context.Context, cluster, key, nonce stri
 			return result, ErrUnauthorized
 		}
 		agentPublic = ed25519.PublicKey(encoded)
+		var operatorEncoded []byte
+		if err = tx.QueryRow(ctx, `SELECT recovery_operator_public_key FROM clusters WHERE id=$1`, cluster).Scan(&operatorEncoded); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return result, err
+		}
+		if len(operatorEncoded) == ed25519.PublicKeySize {
+			operatorPublic = ed25519.PublicKey(operatorEncoded)
+		}
 	}
 	var lifecycleState string
 	err = tx.QueryRow(ctx, "SELECT state FROM lab_lifecycle WHERE cluster_id=$1", cluster).Scan(&lifecycleState)
@@ -446,7 +464,7 @@ func (s *Store) SyncNodeOperations(ctx context.Context, cluster, key, nonce stri
 		if err != nil {
 			return result, err
 		}
-		if err = validateOperationReportAttestation(op, report, agentPublic); err != nil {
+		if err = validateOperationReportAttestation(op, report, agentPublic, operatorPublic); err != nil {
 			return result, ErrUnauthorized
 		}
 		if report.Sequence < op.Sequence {
@@ -512,6 +530,12 @@ func (s *Store) SyncNodeOperations(ctx context.Context, cluster, key, nonce stri
 					return result, err
 				}
 				checkpoint["agentAttestation"] = report.AgentAttestation
+				if report.OperatorAttestation != nil {
+					checkpoint["operatorAttestation"] = report.OperatorAttestation
+				}
+				if report.SafetyEvidence != nil {
+					checkpoint["safetyEvidence"] = report.SafetyEvidence
+				}
 				metadata, err = json.Marshal(checkpoint)
 				if err != nil {
 					return result, err
@@ -594,23 +618,55 @@ func (s *Store) SyncNodeOperations(ctx context.Context, cluster, key, nonce stri
 	return result, tx.Commit(ctx)
 }
 
-func operationRequiresExecutionAttestation(action string) bool {
-	switch action {
-	case protocol.UpgradePackages, protocol.UpgradeK3s, protocol.UpgradeNodePool:
-		return true
-	default:
-		return false
-	}
-}
-
-func validateOperationReportAttestation(op NodeOperation, report protocol.OperationReport, public ed25519.PublicKey) error {
-	if !operationRequiresExecutionAttestation(op.Request.Action) && report.AgentAttestation == nil {
-		return nil
-	}
-	if !protocol.VerifyOperationReportAttestation(report, op.Command.Digest(), public) {
+func validateOperationReportAttestation(op NodeOperation, report protocol.OperationReport, agentPublic, operatorPublic ed25519.PublicKey) error {
+	permitDigest := op.Command.Digest()
+	if !protocol.VerifyOperationReportAttestation(report, permitDigest, agentPublic) {
 		return ErrUnauthorized
 	}
+	if !protocol.TerminalPhase(report.Phase) || report.Phase == "Failed" {
+		if report.OperatorAttestation != nil || report.SafetyEvidence != nil {
+			return ErrConflict
+		}
+		return nil
+	}
+	activeOperatorSignature := len(operatorPublic) == ed25519.PublicKeySize && protocol.VerifyOperatorOperationReportAttestation(report, permitDigest, operatorPublic)
+	if !activeOperatorSignature && !matchesPersistedTerminalOperatorReceipt(op, report) {
+		return ErrUnauthorized
+	}
+	if report.SafetyEvidence == nil {
+		return ErrUnauthorized
+	}
+	var permit protocol.MaintenancePermit
+	if json.Unmarshal([]byte(op.Command.Authorization), &permit) != nil || permit.ClusterID != op.ClusterID || permit.OperationID != op.ID || !reflect.DeepEqual(permit.MaintenanceRequest, op.Request) {
+		return ErrConflict
+	}
+	if err := protocol.ValidateOperationSafetyEvidence(*report.SafetyEvidence, report, permit, permitDigest); err != nil {
+		return ErrUnauthorized
+	}
+	if report.Phase == "Succeeded" {
+		want := protocol.OperationSafetyLocalRestored
+		if op.Request.Action == protocol.ValidateOnly {
+			want = protocol.OperationSafetyNoMutation
+		} else if op.Request.Action == protocol.UpgradeNodePool {
+			want = protocol.OperationSafetyProviderVerified
+		}
+		if report.SafetyEvidence.Kind != want {
+			return ErrUnauthorized
+		}
+	}
 	return nil
+}
+
+// A lost acknowledgement may cause an Agent to resend an already committed
+// terminal report after the Operator signing key has been rotated. Accept only
+// the exact Operator receipt previously committed with the identical report;
+// a revoked key cannot attest a new report or advance operation state.
+func matchesPersistedTerminalOperatorReceipt(op NodeOperation, report protocol.OperationReport) bool {
+	if op.Status == nil || op.Status.Sequence != report.Sequence || op.Status.Phase != report.Phase || !protocol.TerminalPhase(op.Status.Phase) ||
+		!sameOperationReportContent(report, op.Status) || report.OperatorAttestation == nil || op.Status.OperatorAttestation == nil {
+		return false
+	}
+	return *report.OperatorAttestation == *op.Status.OperatorAttestation
 }
 
 func sameOperationReportContent(incoming protocol.OperationReport, previous *protocol.OperationReport) bool {
@@ -618,8 +674,10 @@ func sameOperationReportContent(incoming protocol.OperationReport, previous *pro
 		return false
 	}
 	incoming.AgentAttestation = nil
+	incoming.OperatorAttestation = nil
 	prior := *previous
 	prior.AgentAttestation = nil
+	prior.OperatorAttestation = nil
 	incomingJSON, incomingErr := json.Marshal(incoming)
 	previousJSON, previousErr := json.Marshal(prior)
 	return incomingErr == nil && previousErr == nil && string(incomingJSON) == string(previousJSON)

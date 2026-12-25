@@ -75,6 +75,13 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 	if _, err = db.EnrollAgent(ctx, e, requestID); err != nil {
 		t.Fatal(err)
 	}
+	operatorPublic, operatorPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.RegisterRegistrationRecoveryOperatorKey(ctx, org.ID, cluster.ID, "test", "test", store.NewID(), operatorPublic); err != nil {
+		t.Fatal(err)
+	}
 	now := time.Now().UTC()
 	policy := protocol.PolicyReference{Name: "safe-workers", UID: "policy-uid", Generation: 1}
 	catalog := &protocol.MaintenancePolicyCatalog{ObservedAt: now, Items: []protocol.MaintenancePolicyCatalogEntry{{Policy: policy, AllowedActions: []string{protocol.ValidateOnly}}}}
@@ -132,6 +139,16 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 	disallowed := protocol.MaintenanceRequest{OperationID: store.NewID(), NodeName: "worker1", NodeUID: "worker-uid", Policy: policy, Action: protocol.DrainAndVerify}
 	if _, err = db.CreateNodeOperation(ctx, org.ID, cluster.ID, disallowed, hubPrivate, "test", requestID); !errors.Is(err, store.ErrUpgradeAdmission) {
 		t.Fatalf("central admission allowed an action missing from the policy catalog: %v", err)
+	}
+	if _, err = db.Pool.Exec(ctx, `UPDATE clusters SET recovery_operator_public_key=NULL WHERE id=$1`, cluster.ID); err != nil {
+		t.Fatal(err)
+	}
+	missingOperatorKey := protocol.MaintenanceRequest{OperationID: store.NewID(), NodeName: "worker1", NodeUID: "worker-uid", Policy: policy, Action: protocol.ValidateOnly}
+	if _, err = db.CreateNodeOperation(ctx, org.ID, cluster.ID, missingOperatorKey, hubPrivate, "test", requestID); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("maintenance admission proceeded without a pinned local Operator report signer: %v", err)
+	}
+	if _, err = db.Pool.Exec(ctx, `UPDATE clusters SET recovery_operator_public_key=$2 WHERE id=$1`, cluster.ID, []byte(operatorPublic)); err != nil {
+		t.Fatalf("could not restore the local Operator key after admission test: %v", err)
 	}
 	_, recoveryPrivate, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -287,6 +304,10 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 	for i, phase := range []string{"Pending", "Validating", "SafetyChecking", "Cordoning"} {
 		wrongAction.Events = append(wrongAction.Events, protocol.PhaseEvent{Sequence: int64(i + 1), Phase: phase, Reason: "test", Time: metav1.Now()})
 	}
+	wrongAction, err = protocol.SignOperationReport(wrongAction, op.Command.Digest(), agentPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err = db.SyncNodeOperations(ctx, cluster.ID, protocol.KeyID(agentPublic), "wrong-action-phases", protocol.OperationSync{Reports: []protocol.OperationReport{wrongAction}}, requestID); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("ValidateOnly operation accepted drain phases: %v", err)
 	}
@@ -294,8 +315,16 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 	future := status
 	future.Events = append([]protocol.PhaseEvent(nil), status.Events...)
 	future.Events[0].Time = metav1.NewTime(time.Now().Add(protocol.ClockSkew + time.Second))
+	future, err = protocol.SignOperationReport(future, op.Command.Digest(), agentPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err = db.SyncNodeOperations(ctx, cluster.ID, protocol.KeyID(agentPublic), "future-time", protocol.OperationSync{Reports: []protocol.OperationReport{future}}, requestID); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("future-dated operation report was accepted: %v", err)
+	}
+	status, err = protocol.SignOperationReport(status, op.Command.Digest(), agentPrivate)
+	if err != nil {
+		t.Fatal(err)
 	}
 	ack, err := db.SyncNodeOperations(ctx, cluster.ID, protocol.KeyID(agentPublic), "status-1", protocol.OperationSync{Reports: []protocol.OperationReport{status}}, requestID)
 	if err != nil || ack.Acknowledged[op.ID] != 1 {
@@ -309,6 +338,11 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 	tampered.Sequence = 2
 	tampered.Phase = "Validating"
 	tampered.Reason = "AuthorizationValidated"
+	tampered.AgentAttestation = nil
+	tampered, err = protocol.SignOperationReport(tampered, op.Command.Digest(), agentPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err = db.SyncNodeOperations(ctx, cluster.ID, protocol.KeyID(agentPublic), "tamper", protocol.OperationSync{Reports: []protocol.OperationReport{tampered}}, requestID); !errors.Is(err, store.ErrConflict) {
 		t.Fatal("audited event history rewritten")
 	}
@@ -317,6 +351,20 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 		status.Phase = phase
 		status.Reason = "Test" + phase
 		status.Events = append(status.Events, protocol.PhaseEvent{Sequence: status.Sequence, Phase: phase, Reason: status.Reason, Time: metav1.Now()})
+	}
+	permit, err = protocol.DecodeMaintenance(op.Command, map[string]ed25519.PublicKey{protocol.KeyID(hubPublic): hubPublic})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status.AgentAttestation = nil
+	status.SafetyEvidence = &protocol.OperationSafetyEvidence{Kind: protocol.OperationSafetyNoMutation, OperationID: permit.OperationID, ClusterID: permit.ClusterID, ClusterUID: permit.ClusterUID, TargetNodeName: permit.NodeName, TargetNodeUID: permit.NodeUID, Action: permit.Action, FencingGeneration: permit.FencingGeneration, Attempt: 1, PermitDigest: op.Command.Digest(), ReportSequence: status.Sequence, VerifiedAt: metav1.NewTime(time.Now().UTC()), Conditions: []string{"NoMutationObserved"}}
+	status, err = protocol.SignOperatorOperationReport(status, op.Command.Digest(), operatorPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err = protocol.SignOperationReport(status, op.Command.Digest(), agentPrivate)
+	if err != nil {
+		t.Fatal(err)
 	}
 	done, err := db.SyncNodeOperations(ctx, cluster.ID, protocol.KeyID(agentPublic), "complete", protocol.OperationSync{Reports: []protocol.OperationReport{status}}, requestID)
 	if err != nil || len(done.Commands) != 0 || done.Acknowledged[op.ID] != 4 {
@@ -348,15 +396,35 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 		drainStatus.Reason = reason
 		drainStatus.Events = append(drainStatus.Events, protocol.PhaseEvent{Sequence: drainStatus.Sequence, Phase: phase, Reason: reason, Time: metav1.NewTime(time.Now().UTC())})
 	}
+	drainPermit, err := protocol.DecodeMaintenance(drainOp.Command, map[string]ed25519.PublicKey{protocol.KeyID(hubPublic): hubPublic})
+	if err != nil {
+		t.Fatal(err)
+	}
+	drainStatus.SafetyEvidence = &protocol.OperationSafetyEvidence{Kind: protocol.OperationSafetyLocalRestored, OperationID: drainPermit.OperationID, ClusterID: drainPermit.ClusterID, ClusterUID: drainPermit.ClusterUID, TargetNodeName: drainPermit.NodeName, TargetNodeUID: drainPermit.NodeUID, Action: drainPermit.Action, FencingGeneration: drainPermit.FencingGeneration, Attempt: 1, PermitDigest: drainOp.Command.Digest(), ReportSequence: drainStatus.Sequence, VerifiedAt: metav1.NewTime(time.Now().UTC()), Conditions: []string{"CordonRestored", "NodeReady", "WorkloadsRecovered", "StorageHealthy", "QuorumHealthy"}}
+	drainStatus, err = protocol.SignOperatorOperationReport(drainStatus, drainOp.Command.Digest(), operatorPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drainStatus, err = protocol.SignOperationReport(drainStatus, drainOp.Command.Digest(), agentPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err = db.SyncNodeOperations(ctx, cluster.ID, protocol.KeyID(agentPublic), "drain-success", protocol.OperationSync{Reports: []protocol.OperationReport{drainStatus}}, requestID); err != nil {
 		t.Fatalf("record initial drain success: %v", err)
 	}
 	lateRecovery := drainStatus
 	lateRecovery.Events = append([]protocol.PhaseEvent(nil), drainStatus.Events...)
+	lateRecovery.AgentAttestation = nil
+	lateRecovery.OperatorAttestation = nil
+	lateRecovery.SafetyEvidence = nil
 	lateRecovery.Sequence++
 	lateRecovery.Phase = "RecoveryRequired"
 	lateRecovery.Reason = "TerminalRecoveryIncomplete"
 	lateRecovery.Events = append(lateRecovery.Events, protocol.PhaseEvent{Sequence: lateRecovery.Sequence, Phase: lateRecovery.Phase, Reason: lateRecovery.Reason, Time: metav1.NewTime(time.Now().UTC())})
+	lateRecovery, err = protocol.SignOperationReport(lateRecovery, drainOp.Command.Digest(), agentPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err = db.SyncNodeOperations(ctx, cluster.ID, protocol.KeyID(agentPublic), "late-terminal-recovery", protocol.OperationSync{Reports: []protocol.OperationReport{lateRecovery}}, requestID); err != nil {
 		t.Fatalf("protocol-authorized terminal recovery transition was rejected: %v", err)
 	}
@@ -376,6 +444,17 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 		recovered.Phase = recoveryPhase
 		recovered.Reason = "Recovered" + recoveryPhase
 		recovered.Events = append(recovered.Events, protocol.PhaseEvent{Sequence: recovered.Sequence, Phase: recoveryPhase, Reason: recovered.Reason, Time: metav1.NewTime(time.Now().UTC())})
+	}
+	recovered.AgentAttestation = nil
+	recovered.OperatorAttestation = nil
+	recovered.SafetyEvidence = &protocol.OperationSafetyEvidence{Kind: protocol.OperationSafetyLocalRestored, OperationID: drainPermit.OperationID, ClusterID: drainPermit.ClusterID, ClusterUID: drainPermit.ClusterUID, TargetNodeName: drainPermit.NodeName, TargetNodeUID: drainPermit.NodeUID, Action: drainPermit.Action, FencingGeneration: drainPermit.FencingGeneration, Attempt: 1, PermitDigest: drainOp.Command.Digest(), ReportSequence: recovered.Sequence, VerifiedAt: metav1.NewTime(time.Now().UTC()), Conditions: []string{"CordonRestored", "NodeReady", "WorkloadsRecovered", "StorageHealthy", "QuorumHealthy"}}
+	recovered, err = protocol.SignOperatorOperationReport(recovered, drainOp.Command.Digest(), operatorPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovered, err = protocol.SignOperationReport(recovered, drainOp.Command.Digest(), agentPrivate)
+	if err != nil {
+		t.Fatal(err)
 	}
 	if _, err = db.SyncNodeOperations(ctx, cluster.ID, protocol.KeyID(agentPublic), "terminal-recovery-complete", protocol.OperationSync{Reports: []protocol.OperationReport{recovered}}, requestID); err != nil {
 		t.Fatalf("recovered operation did not complete: %v", err)
@@ -435,6 +514,19 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 		raceReport := protocol.OperationReport{OperationID: raceInput.OperationID, Sequence: 4, Phase: "Succeeded", Reason: "RaceTestSucceeded"}
 		for i, phase := range []string{"Pending", "Validating", "SafetyChecking", "Succeeded"} {
 			raceReport.Events = append(raceReport.Events, protocol.PhaseEvent{Sequence: int64(i + 1), Phase: phase, Reason: "RaceTest" + phase, Time: metav1.Now()})
+		}
+		racePermit, decodeErr := protocol.DecodeMaintenance(op.Command, map[string]ed25519.PublicKey{protocol.KeyID(hubPublic): hubPublic})
+		if decodeErr != nil {
+			t.Fatal(decodeErr)
+		}
+		raceReport.SafetyEvidence = &protocol.OperationSafetyEvidence{Kind: protocol.OperationSafetyNoMutation, OperationID: racePermit.OperationID, ClusterID: racePermit.ClusterID, ClusterUID: racePermit.ClusterUID, TargetNodeName: racePermit.NodeName, TargetNodeUID: racePermit.NodeUID, Action: racePermit.Action, FencingGeneration: racePermit.FencingGeneration, Attempt: 1, PermitDigest: op.Command.Digest(), ReportSequence: raceReport.Sequence, VerifiedAt: metav1.Now(), Conditions: []string{"NoMutationObserved"}}
+		raceReport, err = protocol.SignOperatorOperationReport(raceReport, op.Command.Digest(), operatorPrivate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raceReport, err = protocol.SignOperationReport(raceReport, op.Command.Digest(), agentPrivate)
+		if err != nil {
+			t.Fatal(err)
 		}
 		if !raceReport.ValidateForAction(input.Action) || !raceReport.ValidateAt(time.Now(), protocol.ClockSkew) {
 			t.Fatal("test terminal report is not protocol-valid")

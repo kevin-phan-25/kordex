@@ -39,6 +39,7 @@ type Reconciler struct {
 	K3sExecutorEnabled  bool
 	K3sAdmissionEnabled bool
 	Keys                map[string]ed25519.PublicKey
+	OperatorSigner      ed25519.PrivateKey
 	ClusterID           string
 	LeaseProtection     LeaseAdmissionProtection
 	Logger              *slog.Logger
@@ -517,6 +518,11 @@ func (r *Reconciler) finish(ctx context.Context, m *operations.NodeMaintenance) 
 		// A completed operation must not adopt a later external cordon or a replacement node.
 		if err == nil && string(node.UID) == m.Status.TargetNodeUID && node.Annotations[execution.OwnerAnnotation] == string(m.UID) {
 			return r.abort(ctx, m, "TerminalRecoveryIncomplete", false)
+		}
+	}
+	if m.Status.Phase == "Succeeded" || m.Status.Phase == "Cancelled" {
+		if err := r.attestTerminalSafety(ctx, m); err != nil {
+			return err
 		}
 	}
 	if err := r.release(ctx, m); err != nil {
