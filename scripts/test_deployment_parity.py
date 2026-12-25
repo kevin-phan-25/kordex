@@ -458,6 +458,25 @@ class DeploymentParityTests(unittest.TestCase):
                 assert_shared_contract_requirements(self, component, kustomize)
                 self.assertEqual(kustomize, helm)
 
+    def test_terminal_receipt_api_rollout_does_not_mix_protocol_versions(self) -> None:
+        for name, deployment in (
+            ("Helm API", self.helm_workloads["api"]),
+            ("Kustomize API", self.kustom_workloads["api"]),
+        ):
+            with self.subTest(deployment=name):
+                self.assertEqual(deployment["spec"].get("strategy"), {"type": "Recreate"})
+
+        # The protocol constraint applies to terminal-report validation only;
+        # leave the independent scheduler's existing availability behavior intact.
+        self.assertNotEqual(
+            self.helm_workloads["scheduler"]["spec"].get("strategy", {}).get("type"),
+            "Recreate",
+        )
+        self.assertNotEqual(
+            self.kustom_workloads["scheduler"]["spec"].get("strategy", {}).get("type"),
+            "Recreate",
+        )
+
     def test_gke_lab_postgres_identity_is_image_specific_and_configurable(self) -> None:
         overlay = ROOT / "deployments/kustomize/hub/overlays/gke-private-lab"
         rendered = documents(run([self.kubectl, "kustomize", str(overlay)]))
