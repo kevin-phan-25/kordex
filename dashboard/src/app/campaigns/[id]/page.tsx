@@ -18,13 +18,28 @@ export const dynamic='force-dynamic'
 export default async function CampaignDetail({params}:{params:Promise<{id:string}>}) {
   const session=await requireSession()
   const {id}=await params
-  const [campaign,targets,approvals,eventPage]=await Promise.all([
+  const [campaign,targets,approvals]=await Promise.all([
     api<Campaign>(session,`/campaigns/${id}`),
     api<Page<Target>>(session,`/campaigns/${id}/targets?limit=200`),
     api<{items:Approval[];limit:number;offset:number}>(session,`/campaigns/${id}/approvals?limit=100`),
-    api<Page<CampaignEvent>>(session,`/campaigns/${id}/events?limit=500&offset=0`).catch(()=>undefined),
   ])
-  const participated=approvalBlockedByParticipation(campaign.createdBy,session.sub,eventPage?.items)
+  let events: CampaignEvent[] | undefined
+  let eventsComplete = false
+  try {
+    const collected: CampaignEvent[] = []
+    for (let offset = 0; offset < 2500; offset += 500) {
+      const page = await api<Page<CampaignEvent>>(session, `/campaigns/${id}/events?limit=500&offset=${offset}`)
+      collected.push(...page.items)
+      if (page.items.length < 500) {
+        eventsComplete = true
+        break
+      }
+    }
+    events = collected
+  } catch {
+    events = undefined
+  }
+  const participated=approvalBlockedByParticipation(campaign.createdBy,session.sub,events)
   const refreshing=campaign.progress.active>0||campaign.progress.pending>0||campaign.progress.retryWaiting>0||['Scheduled','Running','Cancelling'].includes(campaign.phase)
   const effectiveApproval=(approval:Approval)=>approval.planGeneration===campaign.planGeneration&&approval.digest===campaign.snapshotDigest&&(
     campaign.spec.approvalMode==='BeforeStart'&&!campaign.approvalRevalidationRequired
@@ -45,7 +60,7 @@ export default async function CampaignDetail({params}:{params:Promise<{id:string
         <LiveRefresh enabled={refreshing}/>
         <CampaignControls campaign={campaign} role={session.role}/>
         {campaign.phase==='Draft'&&['operator','administrator'].includes(session.role)&&<Link className="button primary" href={`/campaigns/${id}/start`}>Resolve targets and start</Link>}
-        {campaign.phase==='AwaitingApproval'&&['approver','administrator'].includes(session.role)&&(participated?<div className="banner warning" role="status">Independent approval required. You created, edited, or started this campaign; choose a separate authorized approver.</div>:eventPage&&eventPage.items.length<500?<ApprovalActions id={campaign.id} revision={campaign.revision}/>:<div className="banner warning" role="status">Approval controls are withheld because campaign participation could not be fully checked. Refresh the event history; the control plane remains authoritative.</div>)}
+        {campaign.phase==='AwaitingApproval'&&['approver','administrator'].includes(session.role)&&(participated?<div className="banner warning" role="status">Independent approval required. You created, edited, or started this campaign; choose a separate authorized approver.</div>:events&&eventsComplete?<ApprovalActions id={campaign.id} revision={campaign.revision}/>:<div className="banner warning" role="status">Approval controls are withheld because campaign participation could not be fully checked. Refresh the event history; the control plane remains authoritative.</div>)}
       </div>
     </div>
 
@@ -126,5 +141,26 @@ export default async function CampaignDetail({params}:{params:Promise<{id:string
         </div>
       </section>
     </div>
+
+    <section className="card" style={{marginTop:16}}>
+      <div className="card-head">
+        <div>
+          <h2 className="card-title">Campaign event timeline</h2>
+          <div className="card-description">Durable state transitions, approvals, and operator actions for this campaign</div>
+        </div>
+        <span className="status blue">{events?`${events.length} event${events.length===1?'':'s'}`:'Unavailable'}</span>
+      </div>
+      <div className="card-body">
+        {events&&events.length>0
+          ? [...events].slice(-50).reverse().map(ev=><div className="event" key={ev.id}>
+              <span className="event-marker"/>
+              <div>
+                <div className="event-title"><strong>{ev.kind}</strong> · rev {ev.revision}</div>
+                <div className="event-meta">{ev.actor} · {date(ev.createdAt)}</div>
+              </div>
+            </div>)
+          : <div className="empty"><strong>{events?'No campaign events recorded yet':'Campaign event history unavailable'}</strong>Lifecycle transitions appear here as the campaign progresses.</div>}
+      </div>
+    </section>
   </Shell>
 }

@@ -15,6 +15,7 @@ export function CampaignControls({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const op = role === 'operator' || role === 'administrator'
+  const canResume = op || role === 'approver'
   const base = `/api/kordex/campaigns/${campaign.id}`
   const availability = explainCampaignControlAvailability(campaign, role)
 
@@ -53,7 +54,7 @@ export function CampaignControls({
   )
 
   const showPause = ['Scheduled', 'Running'].includes(campaign.phase) && op
-  const showResume = campaign.phase === 'Paused' && op
+  const showResume = campaign.phase === 'Paused' && canResume
   const showCancel = !['Draft', 'Cancelled', 'Failed', 'Succeeded', 'CompletedWithFailures', 'Cancelling'].includes(campaign.phase) && op
 
   return (

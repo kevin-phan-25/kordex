@@ -55,6 +55,8 @@ async function request<T>(path: string, method: string, organizationId: string, 
 export function HubTransferWorkflow({
   organizationId,
   actor,
+  canTransfer = true,
+  localHubKeyId = null,
   clusters,
   fleets,
   sites,
@@ -62,6 +64,8 @@ export function HubTransferWorkflow({
 }: {
   organizationId: string
   actor: string
+  canTransfer?: boolean
+  localHubKeyId?: string | null
   clusters: Array<{id: string; name: string; provider: string; connected?: boolean}>
   fleets: Fleet[]
   sites: Site[]
@@ -88,6 +92,7 @@ export function HubTransferWorkflow({
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<{kind: 'success' | 'error'; text: string} | null>(null)
   const [copied, setCopied] = useState(false)
+  const [copiedLocalKey, setCopiedLocalKey] = useState(false)
   const [governance, setGovernance] = useState<{mode: 'two_person' | 'single_owner'; enterpriseTwoPersonEnforced: boolean} | null>(null)
   const [verification, setVerification] = useState<RecoveryVerification | null>(null)
 
@@ -233,6 +238,28 @@ export function HubTransferWorkflow({
       <ShieldAlert size={18} aria-hidden="true" />
     </div>
     <div className="card-body">
+    {!canTransfer && (
+      <div className="banner warning" role="status" style={{marginBottom: 14}}>
+        Read-only access: requesting, approving, importing, or authorizing Hub transfers requires the <strong>administrator</strong> role.
+      </div>
+    )}
+    {localHubKeyId && (
+      <div className="banner info" role="status" style={{display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 14}}>
+        <span>
+          <strong>This Hub&apos;s Destination Signing Key ID: </strong>
+          <code className="monospace" style={{wordBreak: 'break-all'}}>{localHubKeyId}</code>
+          <span className="secondary-cell"> (Paste this into the source Hub when transferring a cluster here.)</span>
+        </span>
+        <button
+          className="button small"
+          type="button"
+          onClick={() => { void navigator.clipboard.writeText(localHubKeyId).then(() => setCopiedLocalKey(true)) }}
+        >
+          {copiedLocalKey ? <Check size={13} /> : <Clipboard size={13} />}
+          {copiedLocalKey ? 'Copied key ID' : 'Copy key ID'}
+        </button>
+      </div>
+    )}
     <div className={`banner ${verification?.status === 'active' ? 'success' : 'warning'}`} role="status" style={{display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 14}}>
       <span>
         <strong>Recovery MFA verification: </strong>
@@ -257,7 +284,7 @@ export function HubTransferWorkflow({
         <input id="transfer-dest-key-id" className="text-input monospace" value={destinationKeyId} onChange={event => {setDestinationKeyId(normalizeHexKey(event.target.value)); setMessage(null)}} placeholder="Paste 64-character hex key ID" autoComplete="off" />
       </div>
       <div className="form-field">
-        <button className="button primary" type="button" disabled={busy} onClick={() => void beginTransfer()}>
+        <button className="button primary" type="button" disabled={busy || !canTransfer} onClick={() => void beginTransfer()}>
           {busy ? <LoaderCircle size={14} /> : <ShieldCheck size={14} />}Request source release
         </button>
       </div>
@@ -271,7 +298,7 @@ export function HubTransferWorkflow({
         <button className="button" type="button" disabled={busy || !clusterId || !transferId} onClick={() => void refresh()}>
           {busy ? <LoaderCircle size={14} /> : <RefreshCw size={14} />}Refresh source status
         </button>
-        <button className="button primary" type="button" disabled={busy || !transfer || (sameInitiator && !maySelfApprove) || transfer.state !== 'PendingApproval'} onClick={() => void approveSource()}>
+        <button className="button primary" type="button" disabled={busy || !canTransfer || !transfer || (sameInitiator && !maySelfApprove) || transfer.state !== 'PendingApproval'} onClick={() => void approveSource()}>
           {busy ? <LoaderCircle size={14} /> : <ShieldCheck size={14} />}Approve source relinquishment
         </button>
       </div>
@@ -306,8 +333,8 @@ export function HubTransferWorkflow({
       <textarea id="transfer-import-json" className="form-textarea monospace" rows={8} value={importText} onChange={event => setImportText(event.target.value)} placeholder="Paste the signed source release and Operator consent package" />
     </div>
     <div style={{display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 12}}>
-      <button className="button primary" type="button" disabled={busy} onClick={() => void importTransfer()}>{busy ? <LoaderCircle size={14} /> : <ShieldCheck size={14} />}Import transfer</button>
-      {transfer?.direction === 'Destination' && <button className="button primary" type="button" disabled={busy || transfer.state !== 'Imported' || (sameInitiator && !maySelfApprove)} onClick={() => void authorizeDestination()}>{busy ? <LoaderCircle size={14} /> : <ShieldCheck size={14} />}Authorize destination</button>}
+      <button className="button primary" type="button" disabled={busy || !canTransfer} onClick={() => void importTransfer()}>{busy ? <LoaderCircle size={14} /> : <ShieldCheck size={14} />}Import transfer</button>
+      {transfer?.direction === 'Destination' && <button className="button primary" type="button" disabled={busy || !canTransfer || transfer.state !== 'Imported' || (sameInitiator && !maySelfApprove)} onClick={() => void authorizeDestination()}>{busy ? <LoaderCircle size={14} /> : <ShieldCheck size={14} />}Authorize destination</button>}
     </div>
     {transfer?.direction === 'Destination' && sameInitiator && transfer.state === 'Imported' && !maySelfApprove && <div className="banner warning">Destination activation requires a different administrator unless this organization explicitly uses permitted single-owner governance.</div>}
     {transfer?.direction === 'Destination' && sameInitiator && transfer.state === 'Imported' && maySelfApprove && <div className="banner info">Fresh recovery MFA is required for destination activation. The local Operator remains an independent veto.</div>}

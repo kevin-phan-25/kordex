@@ -64,6 +64,10 @@ export default async function CampaignList({
         subtitle="Assess cluster readiness, authorize policy-gated operations, and monitor durable checkpoint execution."
         actions={
           <>
+            <Link className="button" href="/readiness">
+              <CheckCheck size={14} />
+              Readiness &amp; dry-run
+            </Link>
             <Link className="button" href="/recovery">
               <ShieldAlert size={14} />
               Recovery &amp; blockers
@@ -174,8 +178,8 @@ export default async function CampaignList({
           Awaiting approval ({awaitingApprovalCount})
         </Link>
         <span className="spacer" />
-        <Link className="table-link" href="/clusters">
-          Check cluster readiness <ArrowRight size={12} />
+        <Link className="table-link" href="/readiness">
+          Assess fleet readiness &amp; dry-run <ArrowRight size={12} />
         </Link>
       </div>
 

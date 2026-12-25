@@ -66,10 +66,15 @@ export default async function NodesPage({
         title="Nodes"
         subtitle="Global inventory across all managed clusters with OS, kernel, architecture, readiness, and scheduling visibility."
         actions={
-          <Link className="button primary" href="/campaigns/new">
-            <Wrench size={14} />
-            Schedule operation
-          </Link>
+          <>
+            <Link className="button" href="/readiness">Readiness &amp; dry-run</Link>
+            {['operator', 'administrator'].includes(session.role) && (
+              <Link className="button primary" href="/campaigns/new">
+                <Wrench size={14} />
+                Schedule operation
+              </Link>
+            )}
+          </>
         }
       />
 

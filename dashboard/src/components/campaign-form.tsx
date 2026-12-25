@@ -304,12 +304,14 @@ export function CampaignForm({
   fleets,
   initialTarget,
   initialClusterId,
+  initialAction,
 }: {
   clusters: Cluster[]
   sites: Site[]
   fleets: Fleet[]
   initialTarget?: {clusterId: string; selector: string; nodeName: string; nodeUid: string}
   initialClusterId?: string
+  initialAction?: string
 }) {
   const router = useRouter()
   const [busy, setBusy] = useState(false)
@@ -317,7 +319,7 @@ export function CampaignForm({
   const [step, setStep] = useState(1)
   const [selectionError, setSelectionError] = useState('')
   const [name, setName] = useState(initialTarget ? `Maintenance · ${initialTarget.nodeName}` : '')
-  const [action, setAction] = useState(initialTarget ? 'DrainAndVerify' : 'ValidateOnly')
+  const [action, setAction] = useState(initialAction ?? (initialTarget ? 'DrainAndVerify' : 'ValidateOnly'))
   const [selected, setSelected] = useState<string[]>(
     initialTarget ? [initialTarget.clusterId] : initialClusterId && clusters.some(c => c.id === initialClusterId) ? [initialClusterId] : [],
   )
@@ -544,7 +546,7 @@ export function CampaignForm({
         const newChoice = chosenPolicy(id, current)
         const oldEntry = policiesForAction(old, action).find(item => item.policy.uid === oldChoice?.uid && item.policy.generation === Number(oldChoice?.generation))
         const newEntry = policiesForAction(current, action).find(item => item.policy.uid === newChoice?.uid && item.policy.generation === Number(newChoice?.generation))
-        if (!oldEntry || !newEntry || oldEntry.policy.uid !== newEntry.policy.uid || oldEntry.policy.generation !== newEntry.policy.generation || oldEntry.upgradePlanDigest !== newEntry.upgradePlanDigest || oldEntry.providerPlanDigest !== newEntry.providerPlanDigest) {
+        if (!oldEntry || !newEntry || oldEntry.policy.uid !== newEntry.policy.uid || oldEntry.policy.generation !== newEntry.policy.generation || oldEntry.upgradePlanDigest !== newEntry.upgradePlanDigest || oldEntry.providerPlanDigest !== newEntry.providerPlanDigest || oldEntry.k3sUpgradePlanDigest !== newEntry.k3sUpgradePlanDigest) {
           throw new Error('The discovered policy or signed execution plan changed after assessment. Refresh and rerun.')
         }
       }

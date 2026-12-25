@@ -26,11 +26,14 @@ const steps = [
 ] as const
 
 export function ConnectClusterWizard({sites, fleets, organizationID, role}: Props) {
-  const canRegister = role === 'administrator'
+  const canRegister = role === 'administrator' || role === 'operator'
   const [siteOptions, setSiteOptions] = useState(sites)
   const [fleetOptions, setFleetOptions] = useState(fleets)
   const [step, setStep] = useState(1)
   const [name, setName] = useState('')
+  const [provider, setProvider] = useState<'self-managed' | 'gke' | 'eks' | 'aks'>('self-managed')
+  const [gcpProjectId, setGcpProjectId] = useState('')
+  const [gcpLocation, setGcpLocation] = useState('')
   const [siteId, setSiteId] = useState(sites.length === 1 ? sites[0].id : '')
   const [fleetId, setFleetId] = useState(fleets.length === 1 ? fleets[0].id : '')
   const [method, setMethod] = useState<Method>('helm')
@@ -101,10 +104,14 @@ export function ConnectClusterWizard({sites, fleets, organizationID, role}: Prop
     setError('')
     try {
       const headers = {'content-type': 'application/json', 'x-kordex-expected-organization': organizationID}
+      const payload: Record<string, unknown> = {name: name.trim(), siteId, fleetId, provider}
+      if (provider === 'gke') {
+        payload.providerMetadata = {gcpProjectId: gcpProjectId.trim(), location: gcpLocation.trim()}
+      }
       const registration = await fetch('/api/kordex/clusters', {
         method: 'POST',
         headers,
-        body: JSON.stringify({name: name.trim(), siteId, fleetId, provider: 'self-managed'}),
+        body: JSON.stringify(payload),
         cache: 'no-store',
       })
       if (!registration.ok) {
@@ -188,7 +195,8 @@ export function ConnectClusterWizard({sites, fleets, organizationID, role}: Prop
   }
 
   const scopeReady = Boolean(siteId && fleetId)
-  const step1Ready = Boolean(canRegister && name.trim() && scopeReady && siteOptions.length && fleetOptions.length)
+  const providerReady = provider !== 'gke' || Boolean(gcpProjectId.trim() && gcpLocation.trim())
+  const step1Ready = Boolean(canRegister && name.trim() && scopeReady && providerReady && siteOptions.length && fleetOptions.length)
   const step2Ready = Boolean(validHTTPSOrigin(hubURL) && caValid && pullValid)
   const step3Ready = Boolean(step2Ready && repositoryValid && digestValid)
 
@@ -209,7 +217,7 @@ export function ConnectClusterWizard({sites, fleets, organizationID, role}: Prop
 
         {!canRegister && (
           <div className="banner warning" role="status">
-            Cluster registration requires an organization administrator. You can inspect existing clusters, or ask an administrator to complete onboarding.
+            Cluster registration requires an organization operator or administrator. You can inspect existing clusters, or ask an operator or administrator to complete onboarding.
           </div>
         )}
 
@@ -271,7 +279,51 @@ export function ConnectClusterWizard({sites, fleets, organizationID, role}: Prop
                   {fleetOptions.length === 1 ? 'Automatically selected (single fleet configured).' : 'Groups clusters for rollout targeting.'}
                 </div>
               </div>
+              <div className="form-field">
+                <label className="form-label" htmlFor="connect-cluster-provider">Infrastructure provider</label>
+                <select
+                  id="connect-cluster-provider"
+                  className="form-select"
+                  value={provider}
+                  onChange={e => setProvider(e.target.value as 'self-managed' | 'gke' | 'eks' | 'aks')}
+                  disabled={!canRegister}
+                >
+                  <option value="self-managed">Self-managed (K3s, kubeadm, RKE2, OpenShift, Talos, bare metal)</option>
+                  <option value="gke">Google Kubernetes Engine (GKE)</option>
+                  <option value="eks">Amazon EKS (observation)</option>
+                  <option value="aks">Azure AKS (observation)</option>
+                </select>
+                <div className="form-note">Select GKE to bind project/location metadata for optional node-pool workflows.</div>
+              </div>
             </div>
+            {provider === 'gke' && (
+              <div className="form-grid connect-form">
+                <div className="form-field">
+                  <label className="form-label" htmlFor="connect-gcp-project">GCP project ID</label>
+                  <input
+                    id="connect-gcp-project"
+                    className="text-input"
+                    value={gcpProjectId}
+                    onChange={e => setGcpProjectId(e.target.value)}
+                    placeholder="my-gcp-project-123"
+                    required
+                    disabled={!canRegister}
+                  />
+                </div>
+                <div className="form-field">
+                  <label className="form-label" htmlFor="connect-gcp-location">GKE location (zone or region)</label>
+                  <input
+                    id="connect-gcp-location"
+                    className="text-input"
+                    value={gcpLocation}
+                    onChange={e => setGcpLocation(e.target.value)}
+                    placeholder="us-east1-b"
+                    required
+                    disabled={!canRegister}
+                  />
+                </div>
+              </div>
+            )}
 
             {(!siteOptions.length || !fleetOptions.length) && (
               <div className="banner info">

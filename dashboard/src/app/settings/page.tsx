@@ -76,7 +76,7 @@ export default async function SettingsPage() {
         subtitle="Session authentication, RBAC roles, topology (sites & fleets), trust posture, Hub transfers, and compatibility."
         actions={
           <>
-            <Link className="button" href="/hub-transfer">Hub transfer</Link>
+            {isAdmin && <Link className="button" href="/hub-transfer">Hub transfer</Link>}
             <Link className="button" href="/compatibility">Compatibility</Link>
             {isAdmin && (
               <Link className="button primary" href="/settings/admin">

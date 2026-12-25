@@ -59,6 +59,10 @@ export default async function PoliciesPage() {
         subtitle="Organization concurrency ceilings, recovery approval governance, and cluster-local MaintenancePolicy contracts."
         actions={
           <>
+            <Link className="button" href="/readiness">
+              <ShieldCheck size={14} />
+              Readiness &amp; dry-run
+            </Link>
             <Link className="button" href="/settings/concurrency">
               <SlidersHorizontal size={14} />
               {isAdmin ? 'Configure concurrency' : 'Inspect concurrency'}

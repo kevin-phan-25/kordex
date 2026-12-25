@@ -23,8 +23,10 @@ import {
 import {ClusterDetailTabs, type ClusterTabId} from '../../../../components/cluster-detail-tabs'
 import {ProductionSafetyVisualizer} from '../../../../components/safety-visualizer'
 import {ClusterWorkloadSafetyPanel} from '../../../../components/workload-safety-panel'
+import {OperationCancelButton} from '../../../../components/operation-cancel-button'
 import {api} from '../../../../lib/api'
 import {publicBrand, publicEdition, requireSession} from '../../../../lib/auth'
+import {canPlanCampaign} from '../../../../lib/campaign-target'
 import {date, relative, shortID} from '../../../../lib/format'
 import {formatLabelSelector} from '../../../../lib/safety-visibility'
 import {activeApplicationSignals, topActionableBlockers} from '../../../../lib/maintenance-readiness-view'
@@ -37,6 +39,7 @@ import type {
   FleetWorkloadPage,
   InventoryNode,
   MaintenanceReadinessReport,
+  Operation,
   Page,
   PolicyCatalog,
   WorkloadInventorySnapshot,
@@ -90,9 +93,10 @@ export default async function ClusterDetailPage({
   let eventsUnavailable = false
   let readinessReport: MaintenanceReadinessReport | undefined
   let campaigns: Campaign[] = []
+  let clusterOperations: Operation[] = []
 
   if (cluster) {
-    const [nodeResult, policyResult, workloadResult, podResult, eventResult, readinessResult, campaignResult] = await Promise.allSettled([
+    const [nodeResult, policyResult, workloadResult, podResult, eventResult, readinessResult, campaignResult, operationResult] = await Promise.allSettled([
       api<Page<InventoryNode>>(session, `/nodes?clusterId=${encodeURIComponent(id)}&limit=500`),
       api<PolicyCatalog>(session, `/clusters/${encodeURIComponent(id)}/maintenance-policies`),
       api<WorkloadInventorySnapshot>(session, `/clusters/${encodeURIComponent(id)}/workloads`),
@@ -100,6 +104,7 @@ export default async function ClusterDetailPage({
       api<FleetEventPage>(session, `/workloads/events?clusterId=${encodeURIComponent(id)}&limit=25&offset=0`),
       api<MaintenanceReadinessReport>(session, `/clusters/${encodeURIComponent(id)}/maintenance-readiness`),
       api<Page<Campaign>>(session, '/campaigns?limit=50'),
+      api<Page<Operation>>(session, `/clusters/${encodeURIComponent(id)}/operations?limit=50`),
     ])
     if (nodeResult.status === 'fulfilled') nodes = nodeResult.value.items
     else nodesUnavailable = true
@@ -114,7 +119,12 @@ export default async function ClusterDetailPage({
     if (campaignResult.status === 'fulfilled') {
       campaigns = campaignResult.value.items.filter(c => c.spec.selection?.clusterIds?.includes(id))
     }
+    if (operationResult.status === 'fulfilled') {
+      clusterOperations = operationResult.value.items
+    }
   }
+  const canPlan = canPlanCampaign(session.role)
+  const canAdmin = session.role === 'administrator'
 
   const nodeCount = nodes.filter(item => item.present).length
   const controlPlaneCount = nodes.filter(item => item.present && item.node.controlPlane).length
@@ -304,7 +314,12 @@ export default async function ClusterDetailPage({
 
           {readinessReport && (
             <div style={{marginTop: 12}}>
-              <div className="secondary-cell" style={{marginBottom: 8}}>{readinessReport.notice}</div>
+              <div style={{display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 8}}>
+                <span className="secondary-cell">{readinessReport.notice}</span>
+                <Link className="table-link" href="/readiness">
+                  Simulate fleet dry-run plan <ArrowRight size={12} />
+                </Link>
+              </div>
               <div className="table-wrap">
                 <table>
                   <thead>
@@ -317,8 +332,10 @@ export default async function ClusterDetailPage({
                       <th>Authorization</th>
                       <th>Approval</th>
                       <th>Eligible</th>
+                      <th>Conditional</th>
                       <th>Blocked</th>
                       <th>Unknown</th>
+                      <th>Unsupported</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -332,8 +349,10 @@ export default async function ClusterDetailPage({
                         <td className="table-nowrap">{op.executionAuthorization}</td>
                         <td className="table-nowrap">{op.approvalRequirement}</td>
                         <td className="monospace">{op.eligibleNodes}</td>
+                        <td className="monospace">{op.conditionalNodes}</td>
                         <td className="monospace">{op.blockedNodes}</td>
                         <td className="monospace">{op.unknownNodes}</td>
+                        <td className="monospace">{op.unsupportedNodes}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -364,12 +383,14 @@ export default async function ClusterDetailPage({
       <section className="card">
         <div className="card-head">
           <div>
-            <h2 className="card-title">Recent operations targeting this cluster</h2>
+            <h2 className="card-title">Recent campaigns targeting this cluster</h2>
             <div className="card-description">Maintenance runs linked to {cluster?.name}</div>
           </div>
-          <Link className="table-link" href={`/campaigns/new?clusterId=${encodeURIComponent(id)}`}>
-            Schedule operation <ArrowRight size={12} />
-          </Link>
+          {canPlan && (
+            <Link className="table-link" href={`/campaigns/new?clusterId=${encodeURIComponent(id)}`}>
+              Schedule operation <ArrowRight size={12} />
+            </Link>
+          )}
         </div>
         {campaigns.length > 0 ? (
           <div className="table-wrap">
@@ -392,8 +413,59 @@ export default async function ClusterDetailPage({
           </div>
         ) : (
           <EmptyState
-            title="No operations recorded for this cluster"
+            title="No campaigns recorded for this cluster"
             description="Schedule a readiness validation or policy-gated maintenance run when ready."
+            icon={<Wrench size={16} />}
+          />
+        )}
+      </section>
+
+      <section className="card">
+        <div className="card-head">
+          <div>
+            <h2 className="card-title">Cluster node operations</h2>
+            <div className="card-description">Direct and campaign-dispatched operations reported for {cluster?.name}</div>
+          </div>
+          <span className="secondary-cell monospace">{clusterOperations.length} shown</span>
+        </div>
+        {clusterOperations.length > 0 ? (
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Operation</th><th>Node</th><th>Action</th><th>Phase</th><th>Reason</th><th>Created</th><th>Control</th></tr>
+              </thead>
+              <tbody>
+                {clusterOperations.map(op => (
+                  <tr key={op.id}>
+                    <td className="monospace">
+                      {op.campaignId
+                        ? <Link className="table-link" href={`/campaigns/${op.campaignId}/operations`}>{shortID(op.id)}</Link>
+                        : shortID(op.id)}
+                    </td>
+                    <td className="primary-cell">{op.request.nodeName}</td>
+                    <td className="monospace table-nowrap">{op.request.action}</td>
+                    <td><Status value={op.phase} /></td>
+                    <td className="secondary-cell">{op.status?.reason ?? '—'}</td>
+                    <td className="secondary-cell table-nowrap">{relative(op.createdAt)}</td>
+                    <td className="table-nowrap">
+                      <OperationCancelButton
+                        clusterId={id}
+                        operationId={op.id}
+                        organizationId={session.organizationID}
+                        phase={op.phase}
+                        cancelRequestedAt={op.cancelRequestedAt}
+                        role={session.role}
+                      />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <EmptyState
+            title="No cluster operations recorded"
+            description="Node-level operations issued to this cluster appear here with per-operation cancellation controls."
             icon={<Wrench size={16} />}
           />
         )}
@@ -453,7 +525,11 @@ export default async function ClusterDetailPage({
         <div className="card-head">
           <div>
             <h2 className="card-title">Operator execution capabilities</h2>
-            <div className="card-description">Explicitly enabled vs disabled local Operator adapters</div>
+            <div className="card-description">
+              {policyCatalog?.fresh
+                ? 'Explicitly enabled vs disabled local Operator adapters from the current fresh report'
+                : 'Operator capability evidence is stale or unavailable; capabilities are marked Unknown'}
+            </div>
           </div>
           <ModeBadge mode={mode} />
         </div>
@@ -461,23 +537,23 @@ export default async function ClusterDetailPage({
           <dl className="kv-list">
             <div className="kv-row">
               <dt>Maintenance delivery</dt>
-              <dd><Status value={deliveryLabel === 'Enabled' ? 'Healthy' : 'Disabled'} label={deliveryLabel} /></dd>
+              <dd><Status value={!policyCatalog?.fresh ? 'Unknown' : deliveryLabel === 'Enabled' ? 'Healthy' : 'Disabled'} label={!policyCatalog?.fresh ? 'Unknown (stale)' : deliveryLabel} /></dd>
             </div>
             <div className="kv-row">
               <dt>Node drain &amp; verify</dt>
-              <dd><Status value={policyCatalog?.operatorCapabilities?.nodeMaintenance ? 'Supported' : 'Unsupported'} label={policyCatalog?.operatorCapabilities?.nodeMaintenance ? 'Advertised' : 'Disabled'} /></dd>
+              <dd><Status value={!policyCatalog?.fresh ? 'Unknown' : policyCatalog.operatorCapabilities?.nodeMaintenance ? 'Supported' : 'Unsupported'} label={!policyCatalog?.fresh ? 'Unknown (stale)' : policyCatalog.operatorCapabilities?.nodeMaintenance ? 'Advertised' : 'Disabled'} /></dd>
             </div>
             <div className="kv-row">
               <dt>Host OS upgrades</dt>
-              <dd><Status value={policyCatalog?.operatorCapabilities?.hostUpgrades ? 'Conditional' : 'Unsupported'} label={policyCatalog?.operatorCapabilities?.hostUpgrades ? 'Advertised' : 'Disabled'} /></dd>
+              <dd><Status value={!policyCatalog?.fresh ? 'Unknown' : policyCatalog.operatorCapabilities?.hostUpgrades ? 'Conditional' : 'Unsupported'} label={!policyCatalog?.fresh ? 'Unknown (stale)' : policyCatalog.operatorCapabilities?.hostUpgrades ? 'Advertised' : 'Disabled'} /></dd>
             </div>
             <div className="kv-row">
               <dt>Native K3s upgrades</dt>
-              <dd><Status value={policyCatalog?.operatorCapabilities?.k3sUpgrade ? 'Conditional' : 'Unsupported'} label={policyCatalog?.operatorCapabilities?.k3sUpgrade ? 'Advertised' : 'Disabled'} /></dd>
+              <dd><Status value={!policyCatalog?.fresh ? 'Unknown' : policyCatalog.operatorCapabilities?.k3sUpgrade ? 'Conditional' : 'Unsupported'} label={!policyCatalog?.fresh ? 'Unknown (stale)' : policyCatalog.operatorCapabilities?.k3sUpgrade ? 'Advertised' : 'Disabled'} /></dd>
             </div>
             <div className="kv-row">
               <dt>GKE node-pool upgrades</dt>
-              <dd><Status value={policyCatalog?.operatorCapabilities?.gkeNodePoolUpgrade ? 'Conditional' : 'Unsupported'} label={policyCatalog?.operatorCapabilities?.gkeNodePoolUpgrade ? 'Advertised' : 'Disabled'} /></dd>
+              <dd><Status value={!policyCatalog?.fresh ? 'Unknown' : policyCatalog.operatorCapabilities?.gkeNodePoolUpgrade ? 'Conditional' : 'Unsupported'} label={!policyCatalog?.fresh ? 'Unknown (stale)' : policyCatalog.operatorCapabilities?.gkeNodePoolUpgrade ? 'Advertised' : 'Disabled'} /></dd>
             </div>
           </dl>
         </div>
@@ -608,13 +684,13 @@ export default async function ClusterDetailPage({
               <ArrowLeft size={14} />
               Clusters
             </Link>
-            {cluster && (
+            {cluster && canAdmin && (
               <Link className="button" href={`/hub-transfer?clusterId=${encodeURIComponent(id)}`}>
                 <Shield size={14} />
                 Transfer Hub
               </Link>
             )}
-            {cluster && (
+            {cluster && canPlan && (
               <Link className="button primary" href={`/campaigns/new?clusterId=${encodeURIComponent(id)}`}>
                 <Wrench size={14} />
                 Schedule operation
@@ -657,6 +733,20 @@ export default async function ClusterDetailPage({
             />
           )}
 
+          {cluster.agentIdentityStatus === 'Revoked' && (
+            <BlockedNotice
+              what="Agent management identity revoked"
+              why="This cluster's Agent identity has been revoked and cannot authenticate control-plane communication or maintenance commands."
+              kind="hard"
+              nextStep="Use the audited registration-recovery workflow if restoring authority, or verify permanent retirement in Administration."
+              action={
+                <Link className="button small primary" href={`/recovery/identity?clusterId=${encodeURIComponent(id)}`}>
+                  Open identity recovery
+                </Link>
+              }
+            />
+          )}
+
           {cluster.agentRenewalStatus === 'Expired' && cluster.agentIdentityStatus !== 'Expired' && (
             <BlockedNotice
               what="Agent renewal authority expired"
@@ -664,6 +754,20 @@ export default async function ClusterDetailPage({
               evidence="Renewal authority status is expired; credential material is not exposed."
               kind="temporary"
               nextStep="Use the audited identity-recovery workflow before the communication key expires."
+              action={
+                <Link className="button small primary" href={`/recovery/identity?clusterId=${encodeURIComponent(id)}`}>
+                  Start identity recovery
+                </Link>
+              }
+            />
+          )}
+
+          {(cluster.registrationLifecycleState === 'Retired' || cluster.registrationLifecycleState === 'Abandoned') && (
+            <BlockedNotice
+              what={`Cluster registration ${cluster.registrationLifecycleState.toLowerCase()}`}
+              why={`This registration is permanently ${cluster.registrationLifecycleState.toLowerCase()} and retains historical audit records only.`}
+              kind="hard"
+              nextStep="No operations can execute against this registration. Register a replacement cluster if needed."
             />
           )}
 

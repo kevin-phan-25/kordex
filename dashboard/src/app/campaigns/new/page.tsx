@@ -31,17 +31,19 @@ async function listAll<T>(
 export default async function NewCampaign({
   searchParams,
 }: {
-  searchParams: Promise<{clusterId?: string; nodeUid?: string}>
+  searchParams: Promise<{clusterId?: string; nodeUid?: string; action?: string}>
 }) {
   const session = await requireSession()
   if (!canPlanCampaign(session.role)) redirect('/campaigns')
 
-  const [{clusterId, nodeUid}, fleets, sites, clusters] = await Promise.all([
+  const [{clusterId, nodeUid, action}, fleets, sites, clusters] = await Promise.all([
     searchParams,
     listAll<Fleet>(session, '/dashboard/fleets'),
     listAll<Site>(session, '/dashboard/sites'),
     listAll<Cluster>(session, '/clusters'),
   ])
+  const allowedInitialActions = new Set(['ValidateOnly', 'DrainAndVerify', 'UpgradePackages', 'UpgradeK3s'])
+  const initialAction = action && allowedInitialActions.has(action) ? action : undefined
 
   let initialTarget: ReturnType<typeof exactNodeCampaignTarget>
   let targetNotice = ''
@@ -94,6 +96,7 @@ export default async function NewCampaign({
           sites={sites}
           initialTarget={initialTarget}
           initialClusterId={clusterId}
+          initialAction={initialAction}
         />
       )}
     </Shell>

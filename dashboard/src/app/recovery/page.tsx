@@ -2,6 +2,7 @@ import Link from 'next/link'
 import {ArrowLeft,ArrowRight,ShieldAlert} from 'lucide-react'
 import {Shell} from '../../components/shell'
 import {Status} from '../../components/status'
+import {OperationCancelButton} from '../../components/operation-cancel-button'
 import {api} from '../../lib/api'
 import {publicBrand,publicEdition,requireSession} from '../../lib/auth'
 import type {Cluster,Operation,Page} from '../../lib/types'
@@ -91,6 +92,7 @@ export default async function RecoveryPage({searchParams}:{searchParams:Promise<
           const event=operation.status?.events.at(-1)
           const checkpoint=operation.status?.upgradeCheckpoint
           const provider=operation.status?.providerUpgradeCheckpoint
+          const k3s=operation.status?.k3sUpgradeCheckpoint
           return <tr key={operation.id}>
             <td><div className="primary-cell">{operation.request.nodeName}</div><div className="secondary-cell monospace">{shortID(operation.request.nodeUid)} · {operation.request.action}</div><div className="secondary-cell monospace">Operation {shortID(operation.id)}</div></td>
             <td>{clusterNames.get(operation.clusterId)??shortID(operation.clusterId)}<div className="secondary-cell">{shortID(operation.clusterId)}</div></td>
@@ -101,9 +103,20 @@ export default async function RecoveryPage({searchParams}:{searchParams:Promise<
               <div className="secondary-cell">Inventory {operation.evidence?.inventoryFresh?'fresh':'stale or unknown'} · agent {operation.evidence?.agentConnected?'connected':'stale or unknown'}</div>
               {checkpoint&&<details><summary>Host checkpoint · {checkpoint.phase}</summary><div className="secondary-cell">Sequence {checkpoint.sequence} · {checkpoint.reason??'No checkpoint detail'}</div>{checkpoint.receipts?.map(receipt=><div className="secondary-cell" key={receipt.reference}>{receipt.phase} · sha256:{receipt.digest} · machine {receipt.machineId} · boot {receipt.bootIdBefore} → {receipt.bootIdAfter}</div>)}</details>}
               {provider&&<details><summary>Provider checkpoint · {provider.phase}</summary><div className="secondary-cell">{provider.resource} · {provider.initialVersion??'unknown'} → {provider.targetVersion}</div>{provider.reason&&<div className="secondary-cell">{provider.reason}</div>}</details>}
+              {k3s&&<details><summary>K3s SUC checkpoint · {k3s.phase}</summary><div className="secondary-cell">Plan {k3s.planName} · {k3s.runningVersion??'unknown'} → {k3s.targetVersion} · seq {k3s.sequence}</div>{k3s.mutationMayHaveStarted&&<div className="secondary-cell">Mutation may have started; automatic retry prohibited.</div>}</details>}
             </td>
             <td>{operation.campaignId?<Link className="table-link" href={`/campaigns/${operation.campaignId}/operations`}>Campaign operations <ArrowRight size={12}/></Link>:<span className="secondary-cell">Manual operation · inspect cluster-local status</span>}
               <div className="secondary-cell">Authorization expires {date(operation.expiresAt)}</div>
+              <div style={{marginTop:6}}>
+                <OperationCancelButton
+                  clusterId={operation.clusterId}
+                  operationId={operation.id}
+                  organizationId={session.organizationID}
+                  phase={operation.phase}
+                  cancelRequestedAt={operation.cancelRequestedAt}
+                  role={session.role}
+                />
+              </div>
             </td>
           </tr>
         })}

@@ -98,7 +98,7 @@ export function Shell({
       return pathname.startsWith('/nodes') || pathname.startsWith('/fleet/nodes')
     }
     if (item.id === 'operations') {
-      return pathname.startsWith('/campaigns') || pathname.startsWith('/recovery')
+      return pathname.startsWith('/campaigns') || pathname.startsWith('/recovery') || pathname.startsWith('/readiness')
     }
     if (item.id === 'policies') {
       return pathname.startsWith('/policies') || pathname.startsWith('/settings/concurrency')
@@ -126,6 +126,7 @@ export function Shell({
     if (pathname === '/campaigns/new') return {section: 'Operations', sectionHref: '/campaigns', detail: 'New operation'}
     if (pathname.startsWith('/campaigns/')) return {section: 'Operations', sectionHref: '/campaigns', detail: 'Operation detail'}
     if (pathname.startsWith('/campaigns')) return {section: 'Operations'}
+    if (pathname.startsWith('/readiness')) return {section: 'Operations', sectionHref: '/campaigns', detail: 'Readiness & dry-run'}
     if (pathname.startsWith('/recovery/identity')) return {section: 'Operations', sectionHref: '/recovery', detail: 'Identity recovery'}
     if (pathname.startsWith('/recovery')) return {section: 'Operations', sectionHref: '/campaigns', detail: 'Recovery & blockers'}
     if (pathname.startsWith('/policies')) return {section: 'Policies'}

@@ -3,6 +3,7 @@ import {ArrowLeft, ArrowRight} from 'lucide-react'
 import {Shell} from '../../../../components/shell'
 import {Status} from '../../../../components/status'
 import {LiveRefresh} from '../../../../components/live-refresh'
+import {OperationCancelButton} from '../../../../components/operation-cancel-button'
 import {api} from '../../../../lib/api'
 import {publicBrand,publicEdition,requireSession} from '../../../../lib/auth'
 import type {Campaign,Operation,Page} from '../../../../lib/types'
@@ -16,7 +17,19 @@ const pageSize=100
 function ReceiptDetails({operation}:{operation:Operation}) {
   const checkpoint=operation.status?.upgradeCheckpoint
   const provider=operation.status?.providerUpgradeCheckpoint
-  if (!checkpoint&&!provider) return null
+  const k3s=operation.status?.k3sUpgradeCheckpoint
+  if (!checkpoint&&!provider&&!k3s) return null
+  if (k3s) return <div className="secondary-cell">
+    K3s SUC {k3s.phase} · {k3s.runningVersion??'unknown'} → {k3s.targetVersion} · checkpoint {k3s.sequence} · {date(k3s.updatedAt)}
+    <div className="monospace">Plan: {k3s.planName}{k3s.jobName?` · Job: ${k3s.jobName}`:''}</div>
+    <div>
+      {k3s.nodeReady?'Node Ready':'Node not verified ready'}
+      {k3s.controlPlaneHealthy?' · Control plane healthy':''}
+      {k3s.workloadsRecovered?' · Workloads recovered':''}
+      {k3s.cleanupCompleted?' · Cleanup complete':''}
+    </div>
+    {k3s.mutationMayHaveStarted&&<div>Native upgrade mutation may have started; automatic retry is prohibited until verified.</div>}
+  </div>
   if (provider) return <div className="secondary-cell">
     GKE pool {provider.phase} · {provider.initialVersion??'unknown'} → {provider.targetVersion} · checkpoint {provider.sequence} · {date(provider.updatedAt)}
     <div className="monospace">{provider.resource}</div>
@@ -87,7 +100,7 @@ export default async function Operations({params,searchParams}:{params:Promise<{
     </div>
     <section className="card">
       <div className="table-wrap">
-        <table><thead><tr><th>Operation</th><th>Node</th><th>Cluster</th><th>Phase</th><th>Detail</th><th>Authorized until</th></tr></thead>
+        <table><thead><tr><th>Operation</th><th>Node</th><th>Cluster</th><th>Phase</th><th>Detail</th><th>Authorized until</th><th>Control</th></tr></thead>
           <tbody>{result.items.map(operation=><tr key={operation.id}>
             <td className="monospace">{shortID(operation.id)}</td>
             <td>{operation.request.nodeName}<div className="secondary-cell">{shortID(operation.request.nodeUid)}</div></td>
@@ -104,6 +117,16 @@ export default async function Operations({params,searchParams}:{params:Promise<{
               <RecentTransitions operation={operation}/>
             </td>
             <td>{date(operation.expiresAt)}</td>
+            <td className="table-nowrap">
+              <OperationCancelButton
+                clusterId={operation.clusterId}
+                operationId={operation.id}
+                organizationId={session.organizationID}
+                phase={operation.phase}
+                cancelRequestedAt={operation.cancelRequestedAt}
+                role={session.role}
+              />
+            </td>
           </tr>)}</tbody>
         </table>
         {!result.items.length&&<div className="empty"><strong>No operation records found</strong>Operations appear here when the campaign scheduler issues work.</div>}

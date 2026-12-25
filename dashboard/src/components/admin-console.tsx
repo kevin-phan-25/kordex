@@ -18,6 +18,7 @@ import {
 } from 'lucide-react'
 import {AuditExport} from './audit-export'
 import {ConcurrencyPolicyForm} from './concurrency-policy-form'
+import {GovernanceApprovalsPanel} from './governance-approvals-panel'
 import {Status} from './status'
 import type {ConcurrencyLimits} from '../lib/concurrency-policy'
 import {date,shortID} from '../lib/format'
@@ -90,7 +91,10 @@ export function AdminConsole({
 }: AdminConsoleProps) {
   const router = useRouter()
   const canEdit = role === 'administrator'
+  const canOperate = role === 'administrator' || role === 'operator'
   const [tab, setTab] = useState<AdminTab>(initialTab)
+  const [lastRetirementId, setLastRetirementId] = useState('')
+  const [lastRotationId, setLastRotationId] = useState('')
 
   const [sites, setSites] = useState<Site[]>(initialSites)
   const [fleets, setFleets] = useState<Fleet[]>(initialFleets)
@@ -151,7 +155,7 @@ export function AdminConsole({
 
   async function createSite(event: FormEvent) {
     event.preventDefault()
-    if (!canEdit) return
+    if (!canOperate) return
     setSiteBusy(true)
     setSiteStatus(null)
     try {
@@ -181,7 +185,7 @@ export function AdminConsole({
 
   async function createFleet(event: FormEvent) {
     event.preventDefault()
-    if (!canEdit) return
+    if (!canOperate) return
     setFleetBusy(true)
     setFleetStatus(null)
     try {
@@ -210,7 +214,7 @@ export function AdminConsole({
 
   async function registerCluster(event: FormEvent) {
     event.preventDefault()
-    if (!canEdit) return
+    if (!canOperate) return
     setClusterBusy(true)
     setClusterStatus(null)
     try {
@@ -251,7 +255,7 @@ export function AdminConsole({
   }
 
   async function issueEnrollmentToken(cluster: Cluster) {
-    if (!canEdit) return
+    if (!canOperate) return
     setAgentBusyId(cluster.id)
     setAgentMessage(null)
     setIssuedToken(null)
@@ -286,7 +290,7 @@ export function AdminConsole({
 
   async function confirmRevokeAgent(event: FormEvent) {
     event.preventDefault()
-    if (!canEdit || !revokeTarget || revokeConfirmName.trim() !== revokeTarget.name) return
+    if (!canOperate || !revokeTarget || revokeConfirmName.trim() !== revokeTarget.name) return
     setAgentBusyId(revokeTarget.id)
     setAgentMessage(null)
     try {
@@ -395,10 +399,11 @@ export function AdminConsole({
       }
       const created = await response.json() as {id?: string}
       const targetName = retireTarget.name
+      if (created.id) setLastRetirementId(created.id)
       setRetireTarget(null)
       setRetireRecoveryKeyId('')
       setRetireReason('')
-      setAgentMessage({kind: 'success', text: `Initiated two-person retirement ${created.id ? shortID(created.id) : ''} for ${targetName}. An independent approver must approve it before the cluster UID guard is released.`})
+      setAgentMessage({kind: 'success', text: `Initiated two-person retirement ${created.id ?? ''} for ${targetName}. An independent approver must approve it in the governance review panel below before the cluster UID guard is released.`})
       router.refresh()
     } catch {
       setAgentMessage({kind: 'error', text: `Failed to initiate retirement for ${retireTarget.name}.`})
@@ -430,12 +435,13 @@ export function AdminConsole({
       }
       const created = await response.json() as {id?: string}
       const targetName = rotateTarget.name
+      if (created.id) setLastRotationId(created.id)
       setRotateTarget(null)
       setRotateRequestId('')
       setRotatePublicKey('')
       setRotatePopSignature('')
       setRotateReason('')
-      setAgentMessage({kind: 'success', text: `Initiated recovery receipt key rotation ${created.id ? shortID(created.id) : ''} for ${targetName}. Independent approver sign-off is required to activate the replacement public key.`})
+      setAgentMessage({kind: 'success', text: `Initiated recovery receipt key rotation ${created.id ?? ''} for ${targetName}. Independent administrator approval is required in the governance review panel below to activate the replacement public key.`})
       router.refresh()
     } catch {
       setAgentMessage({kind: 'error', text: `Failed to initiate recovery key rotation for ${rotateTarget.name}.`})
@@ -525,7 +531,7 @@ export function AdminConsole({
   const totalPolicies = Object.values(initialCatalogs).reduce((sum, cat) => sum + (cat.items?.length ?? 0), 0)
 
   return <>
-    {!canEdit && <div className="banner warning" role="status"><ShieldAlert size={14}/>You are signed in as <strong>{role}</strong>. Administrative mutations require the <strong>administrator</strong> role; read-only inspection remains available.</div>}
+    {!canEdit && <div className="banner warning" role="status"><ShieldAlert size={14}/>You are signed in as <strong>{role}</strong>. {canOperate ? 'Operators may register sites, fleets, clusters, manage enrollment tokens, and revoke agents; governance, RBAC, and concurrency policy changes require administrator.' : role === 'approver' ? 'Approvers may review and approve/reject pending registration retirements; administrative mutations require administrator.' : 'Administrative mutations require the administrator role; read-only inspection remains available.'}</div>}
 
     <div className="metrics-grid">
       <div className="card metric">
@@ -669,6 +675,14 @@ export function AdminConsole({
         </div>
       </section>
 
+      <GovernanceApprovalsPanel
+        organizationID={organizationID}
+        role={role}
+        clusters={clusters}
+        initialRetirementId={lastRetirementId}
+        initialRotationId={lastRotationId}
+      />
+
       <div className="grid-two">
         <form className="card" onSubmit={registerCluster}>
           <div className="card-head"><div><h2 className="card-title">Register cluster</h2><div className="card-description">POST /v1/organizations/{shortID(organizationID)}/clusters</div></div></div>
@@ -676,24 +690,24 @@ export function AdminConsole({
             <div className="form-grid">
               <div className="form-field">
                 <label className="form-label" htmlFor="admin-cluster-name">Cluster name</label>
-                <input id="admin-cluster-name" className="text-input" required maxLength={128} value={clusterName} onChange={e => setClusterName(e.target.value)} placeholder="prod-eu-k3s-01" disabled={!canEdit || clusterBusy}/>
+                <input id="admin-cluster-name" className="text-input" required maxLength={128} value={clusterName} onChange={e => setClusterName(e.target.value)} placeholder="prod-eu-k3s-01" disabled={!canOperate || clusterBusy}/>
               </div>
               <div className="form-field">
                 <label className="form-label" htmlFor="admin-cluster-provider">Provider</label>
-                <select id="admin-cluster-provider" className="form-select" value={clusterProvider} onChange={e => setClusterProvider(e.target.value as (typeof providerOptions)[number])} disabled={!canEdit || clusterBusy}>
+                <select id="admin-cluster-provider" className="form-select" value={clusterProvider} onChange={e => setClusterProvider(e.target.value as (typeof providerOptions)[number])} disabled={!canOperate || clusterBusy}>
                   {providerOptions.map(p => <option key={p} value={p}>{p}</option>)}
                 </select>
               </div>
               <div className="form-field">
                 <label className="form-label" htmlFor="admin-cluster-fleet">Fleet</label>
-                <select id="admin-cluster-fleet" className="form-select" required value={clusterFleetId} onChange={e => setClusterFleetId(e.target.value)} disabled={!canEdit || clusterBusy}>
+                <select id="admin-cluster-fleet" className="form-select" required value={clusterFleetId} onChange={e => setClusterFleetId(e.target.value)} disabled={!canOperate || clusterBusy}>
                   <option value="">Select fleet…</option>
                   {fleets.map(f => <option key={f.id} value={f.id}>{f.name}</option>)}
                 </select>
               </div>
               <div className="form-field">
                 <label className="form-label" htmlFor="admin-cluster-site">Site</label>
-                <select id="admin-cluster-site" className="form-select" required value={clusterSiteId} onChange={e => setClusterSiteId(e.target.value)} disabled={!canEdit || clusterBusy}>
+                <select id="admin-cluster-site" className="form-select" required value={clusterSiteId} onChange={e => setClusterSiteId(e.target.value)} disabled={!canOperate || clusterBusy}>
                   <option value="">Select site…</option>
                   {sites.map(s => <option key={s.id} value={s.id}>{s.name} ({s.region})</option>)}
                 </select>
@@ -702,15 +716,15 @@ export function AdminConsole({
             {clusterProvider === 'gke' && <div className="form-grid">
               <div className="form-field">
                 <label className="form-label" htmlFor="admin-gcp-project">GCP project ID</label>
-                <input id="admin-gcp-project" className="text-input" required value={gcpProjectId} onChange={e => setGcpProjectId(e.target.value)} placeholder="my-gcp-project-123" disabled={!canEdit || clusterBusy}/>
+                <input id="admin-gcp-project" className="text-input" required value={gcpProjectId} onChange={e => setGcpProjectId(e.target.value)} placeholder="my-gcp-project-123" disabled={!canOperate || clusterBusy}/>
               </div>
               <div className="form-field">
                 <label className="form-label" htmlFor="admin-gcp-location">GKE location (region or zone)</label>
-                <input id="admin-gcp-location" className="text-input" required value={gcpLocation} onChange={e => setGcpLocation(e.target.value)} placeholder="us-east1-b" disabled={!canEdit || clusterBusy}/>
+                <input id="admin-gcp-location" className="text-input" required value={gcpLocation} onChange={e => setGcpLocation(e.target.value)} placeholder="us-east1-b" disabled={!canOperate || clusterBusy}/>
               </div>
             </div>}
             {clusterStatus && <div className={`banner ${clusterStatus.kind}`} role="status">{clusterStatus.text}</div>}
-            <button type="submit" className="button primary" disabled={!canEdit || clusterBusy || !clusterName.trim() || !clusterFleetId || !clusterSiteId}><Plus size={13}/>Register cluster</button>
+            <button type="submit" className="button primary" disabled={!canOperate || clusterBusy || !clusterName.trim() || !clusterFleetId || !clusterSiteId}><Plus size={13}/>Register cluster</button>
           </div>
         </form>
 
@@ -721,15 +735,15 @@ export function AdminConsole({
               <div className="form-grid">
                 <div className="form-field">
                   <label className="form-label" htmlFor="admin-site-name">Site name</label>
-                  <input id="admin-site-name" className="text-input" required maxLength={128} value={siteName} onChange={e => setSiteName(e.target.value)} placeholder="dc-ashburn-01" disabled={!canEdit || siteBusy}/>
+                  <input id="admin-site-name" className="text-input" required maxLength={128} value={siteName} onChange={e => setSiteName(e.target.value)} placeholder="dc-ashburn-01" disabled={!canOperate || siteBusy}/>
                 </div>
                 <div className="form-field">
                   <label className="form-label" htmlFor="admin-site-region">Region</label>
-                  <input id="admin-site-region" className="text-input" required maxLength={128} value={siteRegion} onChange={e => setSiteRegion(e.target.value)} placeholder="us-east1" disabled={!canEdit || siteBusy}/>
+                  <input id="admin-site-region" className="text-input" required maxLength={128} value={siteRegion} onChange={e => setSiteRegion(e.target.value)} placeholder="us-east1" disabled={!canOperate || siteBusy}/>
                 </div>
               </div>
               {siteStatus && <div className={`banner ${siteStatus.kind}`} role="status">{siteStatus.text}</div>}
-              <button type="submit" className="button primary" disabled={!canEdit || siteBusy || !siteName.trim() || !siteRegion.trim()}><Plus size={13}/>Create site</button>
+              <button type="submit" className="button primary" disabled={!canOperate || siteBusy || !siteName.trim() || !siteRegion.trim()}><Plus size={13}/>Create site</button>
             </div>
           </form>
 
@@ -738,10 +752,10 @@ export function AdminConsole({
             <div className="card-body">
               <div className="form-field">
                 <label className="form-label" htmlFor="admin-fleet-name">Fleet name</label>
-                <input id="admin-fleet-name" className="text-input" required maxLength={128} value={fleetName} onChange={e => setFleetName(e.target.value)} placeholder="edge-k3s-prod" disabled={!canEdit || fleetBusy}/>
+                <input id="admin-fleet-name" className="text-input" required maxLength={128} value={fleetName} onChange={e => setFleetName(e.target.value)} placeholder="edge-k3s-prod" disabled={!canOperate || fleetBusy}/>
               </div>
               {fleetStatus && <div className={`banner ${fleetStatus.kind}`} role="status">{fleetStatus.text}</div>}
-              <button type="submit" className="button primary" disabled={!canEdit || fleetBusy || !fleetName.trim()}><Plus size={13}/>Create fleet</button>
+              <button type="submit" className="button primary" disabled={!canOperate || fleetBusy || !fleetName.trim()}><Plus size={13}/>Create fleet</button>
             </div>
           </form>
         </div>

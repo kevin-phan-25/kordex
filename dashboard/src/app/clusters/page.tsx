@@ -124,10 +124,13 @@ export default async function ClustersPage({
         actions={
           <>
             <Link className="button" href="/workloads">Workloads</Link>
-            <Link className="button primary" href="/connect-cluster">
-              <Plus size={14} />
-              Connect cluster
-            </Link>
+            <Link className="button" href="/readiness">Readiness</Link>
+            {['operator', 'administrator'].includes(session.role) && (
+              <Link className="button primary" href="/connect-cluster">
+                <Plus size={14} />
+                Connect cluster
+              </Link>
+            )}
           </>
         }
       />

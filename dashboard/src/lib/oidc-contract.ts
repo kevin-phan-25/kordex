@@ -98,6 +98,13 @@ export function safeRecoveryReturnTo(value?:string|null):string|null{
       for(const key of target.searchParams.keys())if(key!=='clusterId')return null
       return target.pathname+target.search
     }
+    if(target.pathname==='/settings/admin'){
+      const tab=target.searchParams.get('tab')
+      const allowedTabs=new Set(['clusters','concurrency','policies','permissions','audit'])
+      if(tab!==null&&!allowedTabs.has(tab))return null
+      for(const key of target.searchParams.keys())if(key!=='tab')return null
+      return target.pathname+target.search
+    }
     return null
   }catch{return null}
 }

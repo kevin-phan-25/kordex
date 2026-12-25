@@ -256,14 +256,21 @@ export default async function Overview() {
         }
         actions={
           <>
-            <Link className="button" href="/campaigns/new">
-              <Wrench size={14} />
-              Schedule operation
+            <Link className="button" href="/readiness">
+              Readiness &amp; dry-run
             </Link>
-            <Link className="button primary" href="/connect-cluster">
-              <Plus size={14} />
-              Connect cluster
-            </Link>
+            {['operator', 'administrator'].includes(session.role) && (
+              <Link className="button" href="/campaigns/new">
+                <Wrench size={14} />
+                Schedule operation
+              </Link>
+            )}
+            {['operator', 'administrator'].includes(session.role) && (
+              <Link className="button primary" href="/connect-cluster">
+                <Plus size={14} />
+                Connect cluster
+              </Link>
+            )}
           </>
         }
       />
