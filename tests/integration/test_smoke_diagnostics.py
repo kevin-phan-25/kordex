@@ -47,6 +47,12 @@ class SmokeDiagnosticsTests(unittest.TestCase):
         self.assertTrue(admission_service_drained(
             [], [{'endpoints': []}, {'endpoints': [{'addresses': []}]}],
         ))
+        self.assertTrue(admission_service_drained(
+            [], [{'ports': [{'port': 9443}]}, {'endpoints': None}],
+        ))
+        self.assertFalse(admission_service_drained(
+            [], [{'endpoints': 'invalid'}],
+        ))
 
     def test_admission_snapshot_reports_only_bounded_endpoint_conditions(self) -> None:
         snapshot = admission_service_snapshot([], [{
@@ -59,6 +65,12 @@ class SmokeDiagnosticsTests(unittest.TestCase):
         self.assertFalse(snapshot['endpointsTruncated'])
         self.assertEqual(snapshot['endpoints'][0]['addressCount'], 1)
         self.assertNotIn('10.0.0.4', json.dumps(snapshot))
+
+    def test_admission_snapshot_treats_omitted_endpoint_list_as_empty(self) -> None:
+        snapshot = admission_service_snapshot([], [{'ports': [{'port': 9443}]}])
+        self.assertEqual(snapshot['endpointSliceCount'], 1)
+        self.assertEqual(snapshot['endpointCount'], 0)
+        self.assertFalse(snapshot['malformed'])
 
     def test_admission_snapshot_marks_endpoint_state_truncation(self) -> None:
         snapshot = admission_service_snapshot([], [{

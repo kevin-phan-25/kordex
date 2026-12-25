@@ -99,7 +99,9 @@ def admission_service_drained(pods: list[dict], endpoint_slices: list[dict]) -> 
     for endpoint_slice in endpoint_slices:
         if not isinstance(endpoint_slice, dict):
             return False
-        endpoints = endpoint_slice.get("endpoints")
+        endpoints = endpoint_slice.get("endpoints", [])
+        if endpoints is None:
+            endpoints = []
         if not isinstance(endpoints, list):
             return False
         for endpoint in endpoints:
@@ -131,10 +133,16 @@ def admission_service_snapshot(pods: list[dict], endpoint_slices: list[dict]) ->
     endpoint_states = []
     malformed = False
     for endpoint_slice in endpoint_slices if isinstance(endpoint_slices, list) else []:
-        if not isinstance(endpoint_slice, dict) or not isinstance(endpoint_slice.get("endpoints"), list):
+        if not isinstance(endpoint_slice, dict):
             malformed = True
             continue
-        for endpoint in endpoint_slice["endpoints"]:
+        endpoints = endpoint_slice.get("endpoints", [])
+        if endpoints is None:
+            endpoints = []
+        if not isinstance(endpoints, list):
+            malformed = True
+            continue
+        for endpoint in endpoints:
             if not isinstance(endpoint, dict) or not isinstance(endpoint.get("addresses"), list):
                 malformed = True
                 continue
