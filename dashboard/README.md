@@ -28,6 +28,12 @@ Set `KORDEX_DASHBOARD_URL=http://127.0.0.1:3000` for loopback development; the a
 | `KORDEX_SESSION_SECRET` | Random key material used to derive the AES-256-GCM session-cookie key |
 | `KORDEX_PRODUCT_NAME` | Configurable product label |
 | `KORDEX_EDITION` | Informational edition badge (`Community` by default; `Enterprise` for private Enterprise deployments). This value does not authorize features. |
+| `HTTPS_PROXY` / `https_proxy` | Optional outbound forward proxy (`http://` or `https://`) for server-side HTTPS OIDC discovery, JWKS retrieval, token exchange, logout discovery, and external API calls. Uppercase takes precedence over lowercase when non-empty. |
+| `HTTP_PROXY` / `http_proxy` | Optional outbound forward proxy for non-credentialed server-side HTTP requests. Uppercase takes precedence over lowercase when non-empty. |
+| `NO_PROXY` / `no_proxy` | Optional comma-separated bypass list (hosts, domain suffixes such as `.svc,.svc.cluster.local,.cluster.local`, `host:port`, IPv4/IPv6 addresses and CIDRs, or `*`). Uppercase takes precedence over lowercase when non-empty. |
+| `NODE_EXTRA_CA_CERTS` | Optional path to an enterprise PEM CA bundle added to Node.js TLS roots for OIDC providers, management APIs, and HTTPS forward proxies. |
+
+Server-side outbound proxy settings are never exposed to browser JavaScript. Direct connections remain the default when no proxy is configured. TLS certificate and hostname verification, OIDC issuer/audience/PKCE/state/nonce validation, and redirect refusal remain strictly enforced through proxies. Internal Hub and Kubernetes service endpoints should be listed in `NO_PROXY`; the dashboard refuses to transmit `Authorization` or `Cookie` headers over plaintext `http://` destinations through an external proxy. Authenticated forward proxies are supported via `proxy.secretName` in Helm or the optional `kordex-outbound-proxy` Secret in Kustomize so proxy credentials are never stored in values files or ConfigMaps.
 
 OIDC bearer tokens are stored only inside an authenticated encrypted, HTTP-only, secure, same-site cookie. Tokens are never exposed to React client state or browser local storage. The cookie key must be shared across replicas. Organization memberships and roles are checked by the management API on every request. The sidebar lists the signed-in user's authorized organizations; switching revalidates membership with the management API before replacing the encrypted session's active organization and role. The control plane remains the authorization authority.
 

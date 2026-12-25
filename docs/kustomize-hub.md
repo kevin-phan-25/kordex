@@ -109,6 +109,14 @@ overlays; they mount the CA read-only and configure Go and Node.js certificate
 trust. The Secret contains public trust anchors, not a private key, and must
 still be provisioned outside the release bundle.
 
+For enterprise forward-proxy environments, `kordex-dashboard` also supports an
+optional `kordex-outbound-proxy` Secret in `kordex-management` with optional
+keys `http-proxy`, `https-proxy`, and `no-proxy` (mapped to `HTTP_PROXY`,
+`HTTPS_PROXY`, and `NO_PROXY` via `optional: true`). Ordinary direct-egress
+deployments do not need to create this Secret. Include internal Kubernetes
+service suffixes and the internal Hub API host in `no-proxy` so internal traffic
+bypasses the proxy, and include any proxy CA in `kordex-management-ca`.
+
 The manifests intentionally contain no Kubernetes Secret payloads. Do not
 replace this with committed base64 data. Use the organization's secret
 operator, external secret integration, or a controlled pre-install process.

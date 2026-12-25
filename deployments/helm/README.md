@@ -142,6 +142,21 @@ default roots. This setting is optional and disabled by default. The equivalent
 Kustomize private-CA component uses the `kordex-management-ca` Secret. Do not
 put CA private keys or other secrets in Helm values.
 
+For enterprise environments that require an outbound forward proxy for external
+OIDC discovery, JWKS retrieval, token exchange, or logout discovery, the
+`kordex-dashboard` chart provides an optional `proxy` block (`proxy.httpProxy`,
+`proxy.httpsProxy`, `proxy.noProxy`, and `proxy.secretName`). Leave all fields
+empty for direct connections. Include internal Hub and Kubernetes cluster
+destinations in `proxy.noProxy` (for example,
+`localhost,127.0.0.1,::1,.svc,.svc.cluster.local,.cluster.local`) so internal
+management traffic bypasses the proxy. Never embed proxy passwords in Helm
+values; the chart rejects `@` in inline `proxy.httpProxy` and `proxy.httpsProxy`.
+For authenticated proxies, provision a Kubernetes Secret outside Helm with
+optional keys `http-proxy`, `https-proxy`, and `no-proxy` and set
+`proxy.secretName`. If the proxy uses an enterprise CA, include that CA in
+`caSecretName`. When `networkPolicy.egress.enabled=true`, add the proxy peer and
+port to `networkPolicy.egress.dashboardTo`.
+
 The API and scheduler in `kordex-control-plane`, and the dashboard in
 `kordex-dashboard`, each default to two replicas, a `minAvailable: 1`
 PodDisruptionBudget, and preferred anti-affinity across node hostnames. Keep at

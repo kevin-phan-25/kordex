@@ -1153,6 +1153,62 @@ class DeploymentParityTests(unittest.TestCase):
         ], cwd=ROOT, capture_output=True, text=True)
         self.assertNotEqual(rejected.returncode, 0, "agent OTLP endpoint credentials must be rejected by chart schema")
 
+    def test_dashboard_outbound_proxy_is_optional_and_rejects_inline_credentials(self) -> None:
+        default_env = self.helm_workloads["dashboard"]["spec"]["template"]["spec"]["containers"][0].get("env", [])
+        self.assertFalse(
+            any(env.get("name") in {"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"} for env in default_env),
+            "ordinary dashboard deployment must not emit proxy env vars by default",
+        )
+
+        base_args = [
+            self.helm, "template", "kordex-dashboard", "deployments/helm/kordex-dashboard",
+            "--namespace", "kordex-management",
+            "--set", "image.repository=kordex/dashboard",
+            "--set", "dashboardURL=https://dashboard.example",
+            "--set", "apiURL=https://api.example",
+            "--set", "oidc.issuer=https://identity.example",
+            "--set", "oidc.clientID=kordex",
+            "--set", "oidc.secretName=kordex-dashboard-identity",
+        ]
+
+        inline_docs = documents(run(base_args + [
+            "--set", "proxy.httpsProxy=http://proxy.corp.example:3128",
+            "--set", r"proxy.noProxy=localhost\,127.0.0.1\,.svc\,.cluster.local",
+        ]))
+        inline_env = deployment_components(inline_docs)["dashboard"]["spec"]["template"]["spec"]["containers"][0]["env"]
+        self.assertIn({"name": "HTTPS_PROXY", "value": "http://proxy.corp.example:3128"}, inline_env)
+        self.assertIn({"name": "NO_PROXY", "value": "localhost,127.0.0.1,.svc,.cluster.local"}, inline_env)
+
+        secret_docs = documents(run(base_args + [
+            "--set", "proxy.secretName=kordex-outbound-proxy",
+            "--set", r"proxy.noProxy=.svc\,.cluster.local",
+        ]))
+        secret_env = deployment_components(secret_docs)["dashboard"]["spec"]["template"]["spec"]["containers"][0]["env"]
+        self.assertIn({
+            "name": "HTTPS_PROXY",
+            "valueFrom": {"secretKeyRef": {"name": "kordex-outbound-proxy", "key": "https-proxy", "optional": True}},
+        }, secret_env)
+        self.assertIn({
+            "name": "HTTP_PROXY",
+            "valueFrom": {"secretKeyRef": {"name": "kordex-outbound-proxy", "key": "http-proxy", "optional": True}},
+        }, secret_env)
+        self.assertIn({"name": "NO_PROXY", "value": ".svc,.cluster.local"}, secret_env)
+
+        for bad_args, reason in [
+            (["--set", "proxy.httpsProxy=http://user:secret@proxy.corp.example:3128"], "inline proxy credentials"),
+            (["--set", "proxy.httpProxy=socks5://proxy.corp.example:1080"], "unsupported proxy scheme"),
+            (["--set", "proxy.secretName=kordex-outbound-proxy", "--set", "proxy.httpsProxy=http://proxy.corp.example:3128"], "conflicting secret and inline proxy"),
+        ]:
+            rejected = subprocess.run(base_args + bad_args, cwd=ROOT, capture_output=True, text=True)
+            self.assertNotEqual(rejected.returncode, 0, f"dashboard chart must reject {reason}")
+
+        kustom_env = self.kustom_hub_workloads["dashboard"]["spec"]["template"]["spec"]["containers"][0].get("env", [])
+        for env_name, key in [("HTTP_PROXY", "http-proxy"), ("HTTPS_PROXY", "https-proxy"), ("NO_PROXY", "no-proxy")]:
+            self.assertIn({
+                "name": env_name,
+                "valueFrom": {"secretKeyRef": {"name": "kordex-outbound-proxy", "key": key, "optional": True}},
+            }, kustom_env)
+
 
 if __name__ == "__main__":
     unittest.main()

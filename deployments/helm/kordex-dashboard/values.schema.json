@@ -11,6 +11,16 @@
       },
       "additionalProperties": true
     },
+    "proxy": {
+      "type": "object",
+      "properties": {
+        "httpProxy": {"type": "string", "anyOf": [{"const": ""}, {"pattern": "^https?://[^\\s@]+$"}]},
+        "httpsProxy": {"type": "string", "anyOf": [{"const": ""}, {"pattern": "^https?://[^\\s@]+$"}]},
+        "noProxy": {"type": "string"},
+        "secretName": {"type": "string"}
+      },
+      "additionalProperties": false
+    },
     "networkPolicy": {
       "type": "object",
       "properties": {

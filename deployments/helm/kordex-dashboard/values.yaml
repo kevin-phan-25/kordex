@@ -24,6 +24,14 @@ oidc:
   secretName: kordex-dashboard-identity
 # Optional Secret containing the customer trust bundle at key ca.crt.
 caSecretName: ""
+# Optional outbound forward proxy settings for server-side OIDC and external API traffic.
+# Leave empty for direct connections. Never place proxy credentials in values.yaml;
+# use proxy.secretName with optional keys http-proxy, https-proxy, and no-proxy for authenticated proxies.
+proxy:
+  httpProxy: ""
+  httpsProxy: ""
+  noProxy: ""
+  secretName: ""
 ingress:
   enabled: false
   className: ""

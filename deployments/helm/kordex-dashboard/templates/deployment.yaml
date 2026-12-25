@@ -4,6 +4,15 @@ kind: Deployment
 {{- if not (has $apiTokenMode (list "id_token" "access_token")) }}{{ fail "oidc.apiTokenMode must be id_token or access_token" }}{{- end }}
 {{- if and (eq $apiTokenMode "access_token") (not .Values.oidc.apiScopes) }}{{ fail "oidc.apiScopes is required for access_token mode" }}{{- end }}
 {{- if and (eq $apiTokenMode "id_token") .Values.oidc.apiScopes }}{{ fail "oidc.apiScopes requires access_token mode" }}{{- end }}
+{{- $proxy := .Values.proxy | default dict -}}
+{{- $httpProxy := default "" (get $proxy "httpProxy") -}}
+{{- $httpsProxy := default "" (get $proxy "httpsProxy") -}}
+{{- $noProxy := default "" (get $proxy "noProxy") -}}
+{{- $proxySecretName := default "" (get $proxy "secretName") -}}
+{{- if or (contains "@" $httpProxy) (contains "@" $httpsProxy) }}{{ fail "proxy.httpProxy and proxy.httpsProxy must not embed credentials in Helm values; use proxy.secretName" }}{{- end }}
+{{- if and $httpProxy (not (or (hasPrefix "http://" $httpProxy) (hasPrefix "https://" $httpProxy))) }}{{ fail "proxy.httpProxy must use http:// or https://" }}{{- end }}
+{{- if and $httpsProxy (not (or (hasPrefix "http://" $httpsProxy) (hasPrefix "https://" $httpsProxy))) }}{{ fail "proxy.httpsProxy must use http:// or https://" }}{{- end }}
+{{- if and $proxySecretName (or $httpProxy $httpsProxy) }}{{ fail "Set either proxy.secretName or inline proxy.httpProxy/proxy.httpsProxy, not both" }}{{- end }}
 metadata:
   name: {{ include "kordex-dashboard.fullname" . }}
   labels: {{- include "kordex-dashboard.labels" . | nindent 4 }}
@@ -50,6 +59,40 @@ spec:
             - {name: KORDEX_OIDC_CLIENT_ID, value: {{ required "oidc.clientID must be set" .Values.oidc.clientID | quote }}}
             {{- if .Values.caSecretName }}
             - {name: NODE_EXTRA_CA_CERTS, value: /var/run/kordex-ca/ca.crt}
+            {{- end }}
+            {{- if $proxySecretName }}
+            - name: HTTP_PROXY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $proxySecretName | quote }}
+                  key: http-proxy
+                  optional: true
+            - name: HTTPS_PROXY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $proxySecretName | quote }}
+                  key: https-proxy
+                  optional: true
+            {{- if $noProxy }}
+            - {name: NO_PROXY, value: {{ $noProxy | quote }}}
+            {{- else }}
+            - name: NO_PROXY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $proxySecretName | quote }}
+                  key: no-proxy
+                  optional: true
+            {{- end }}
+            {{- else }}
+            {{- if $httpProxy }}
+            - {name: HTTP_PROXY, value: {{ $httpProxy | quote }}}
+            {{- end }}
+            {{- if $httpsProxy }}
+            - {name: HTTPS_PROXY, value: {{ $httpsProxy | quote }}}
+            {{- end }}
+            {{- if $noProxy }}
+            - {name: NO_PROXY, value: {{ $noProxy | quote }}}
+            {{- end }}
             {{- end }}
             - {name: KORDEX_OIDC_API_TOKEN_MODE, value: {{ $apiTokenMode | quote }}}
             - {name: KORDEX_OIDC_API_SCOPES, value: {{ .Values.oidc.apiScopes | quote }}}
