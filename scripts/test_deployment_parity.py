@@ -776,11 +776,14 @@ class DeploymentParityTests(unittest.TestCase):
         variable = "KORDEX_REQUIRE_INDEPENDENT_MANUAL_MAINTENANCE_APPROVAL"
 
         def resolved_policy(objects: list[dict[str, Any]]) -> str:
-            deployment = deployment_components(objects)["api"]
             config_maps = {item["metadata"]["name"]: item.get("data", {})
                            for item in objects if item.get("kind") == "ConfigMap"}
-            env = next(item for item in deployment["spec"]["template"]["spec"]["containers"][0]["env"]
-                       if item["name"] == variable)
+            candidates = [env for deployment in objects if deployment.get("kind") == "Deployment"
+                          for container in deployment.get("spec", {}).get("template", {}).get("spec", {}).get("containers", [])
+                          for env in container.get("env", []) if env.get("name") == variable]
+            if len(candidates) != 1:
+                raise AssertionError(f"expected one API setting for {variable}, found {len(candidates)}")
+            env = candidates[0]
             if "value" in env:
                 return env["value"]
             reference = env["valueFrom"]["configMapKeyRef"]
@@ -792,6 +795,27 @@ class DeploymentParityTests(unittest.TestCase):
             self.kubectl, "kustomize", "deployments/kustomize/hub/overlays/gke-private-lab",
         ]))
         self.assertEqual(resolved_policy(kustom_gke_lab), "false")
+
+        def render_kustomize_with_policy_enabled(overlay: str) -> list[dict[str, Any]]:
+            with tempfile.TemporaryDirectory() as temp:
+                target = Path(temp) / "hub"
+                shutil.copytree(ROOT / "deployments/kustomize/hub", target)
+                settings = (target / "base/settings.yaml" if overlay == "self-hosted"
+                            else target / f"overlays/{overlay}/settings.yaml")
+                before = settings.read_text(encoding="utf-8")
+                after = before.replace(
+                    'requireIndependentManualMaintenanceApproval: "false"',
+                    'requireIndependentManualMaintenanceApproval: "true"',
+                )
+                if before == after:
+                    raise AssertionError(f"{overlay} has no explicit manual approval setting")
+                settings.write_text(after, encoding="utf-8")
+                return documents(run([
+                    self.kubectl, "kustomize", str(target / f"overlays/{overlay}"),
+                ]))
+
+        self.assertEqual(resolved_policy(render_kustomize_with_policy_enabled("self-hosted")), "true")
+        self.assertEqual(resolved_policy(render_kustomize_with_policy_enabled("gke-private-lab")), "true")
 
         enabled_helm = documents(run([
             self.helm, "template", "kordex-prod", "deployments/helm/kordex-control-plane",
