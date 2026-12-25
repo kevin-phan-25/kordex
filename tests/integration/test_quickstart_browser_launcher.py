@@ -4,6 +4,7 @@ import json
 import os
 import pty
 import shutil
+import shlex
 import socket
 import signal
 import subprocess
@@ -276,8 +277,11 @@ class QuickstartBrowserLauncherTests(unittest.TestCase):
                 owner = Path("/proc") / str(browser_pid)
                 self.assertEqual(str((owner / "exe").resolve()), str(Path(chrome).resolve()))
                 self.assertEqual(owner.stat().st_uid, os.getuid())
-                command = (owner / "cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
-                self.assertIn(f"--user-data-dir={profile}", command)
+                raw_args = (owner / "cmdline").read_bytes().split(b"\0")
+                process_args = [arg.decode("utf-8", "replace") for arg in raw_args if arg]
+                if f"--user-data-dir={profile}" not in process_args:
+                    process_args = shlex.split(" ".join(process_args))
+                self.assertIn(f"--user-data-dir={profile}", process_args)
 
                 launched = subprocess.run(
                     [str(launcher), "data:text/html,second"], env=env,
@@ -311,6 +315,22 @@ class QuickstartBrowserLauncherTests(unittest.TestCase):
                 self.assertEqual(rejected.returncode, 78, rejected.stderr)
                 self.assertIn("Refusing to reuse", rejected.stderr)
                 self.assertFalse(wrong_pending_url.exists(), "unverified browser must not receive staged authorization URL")
+
+                # A parent-directory prefix must not count as an exact
+                # --user-data-dir value for the running nested profile.
+                prefix_pending_url = root / "prefix-browser-pending-url"
+                prefix_launcher = root / "launch-prefix-browser"
+                prefix_launcher.write_text(
+                    browser_launcher_script(str(chrome), nss_db, root, ca_file, prefix_pending_url),
+                    encoding="utf-8",
+                )
+                prefix_launcher.chmod(0o700)
+                prefix_rejected = subprocess.run(
+                    [str(prefix_launcher), "https://keycloak.localhost/private?state=secret"],
+                    env=env, capture_output=True, text=True, timeout=10, check=False,
+                )
+                self.assertEqual(prefix_rejected.returncode, 78, prefix_rejected.stderr)
+                self.assertFalse(prefix_pending_url.exists(), "profile path prefix must not stage authorization URL")
             finally:
                 if browser_pid is not None:
                     try:
