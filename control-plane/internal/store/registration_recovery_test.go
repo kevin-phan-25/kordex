@@ -452,6 +452,18 @@ VALUES($1,$2,$3,$4,'Revoked',now(),'recovery approval race fixture')`, raceEvide
 	if retryErr != nil || retriedApproval != signed || retriedRecord.State != "Authorized" {
 		t.Fatalf("lost approval response was not idempotent: authorization=%+v record=%+v err=%v", retriedApproval, retriedRecord, retryErr)
 	}
+	recoveryAuthorizationNonce := store.NewID()
+	recoveryBundle, err := db.RegistrationRecoveryAuthorization(ctx, evidence.NewClusterID, evidence.NewIdentityKeyID, recoveryAuthorizationNonce)
+	if err != nil || recoveryBundle.Authorization != signed || recoveryBundle.Evidence.NewIdentityKeyID != evidence.NewIdentityKeyID {
+		t.Fatalf("authorized candidate could not retrieve its signed recovery authorization: bundle=%+v err=%v", recoveryBundle, err)
+	}
+	if _, err = db.RegistrationRecoveryAuthorization(ctx, evidence.NewClusterID, evidence.NewIdentityKeyID, recoveryAuthorizationNonce); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("identical signed recovery-authorization GET replay was accepted: %v", err)
+	}
+	freshAuthorizationRetry, err := db.RegistrationRecoveryAuthorization(ctx, evidence.NewClusterID, evidence.NewIdentityKeyID, store.NewID())
+	if err != nil || freshAuthorizationRetry.Authorization != signed || freshAuthorizationRetry.Evidence.NewIdentityKeyID != evidence.NewIdentityKeyID {
+		t.Fatalf("fresh-nonce authorization retry was not safely idempotent: bundle=%+v err=%v", freshAuthorizationRetry, err)
+	}
 	completion := protocol.RegistrationRecoveryCompletion{RecoveryID: recoveryID, NewClusterID: replacementID, ManagedClusterID: cluster.ID, NewIdentityKeyID: evidence.NewIdentityKeyID, ClusterUID: "cluster-uid", LeaseResourceVersion: "resource-version-2", FencingGeneration: 1}
 	if err = db.CompleteRegistrationRecovery(ctx, completion, evidence.NewIdentityKeyID, store.NewID()); !errors.Is(err, store.ErrUnauthorized) {
 		t.Fatalf("completion without local operator transfer receipt was accepted: %v", err)
