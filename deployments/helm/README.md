@@ -142,6 +142,11 @@ default roots. This setting is optional and disabled by default. The equivalent
 Kustomize private-CA component uses the `kordex-management-ca` Secret. Do not
 put CA private keys or other secrets in Helm values.
 
+Optional outbound HTTP proxy settings for the Hub, Agent, and Operator are
+documented in [Outbound proxy and Enterprise CA configuration](../../docs/outbound-proxy.md).
+They are disabled when `proxy.secretName` is empty; proxy credentials belong
+in a namespace-local Secret, not Helm values.
+
 The API and scheduler in `kordex-control-plane`, and the dashboard in
 `kordex-dashboard`, each default to two replicas, a `minAvailable: 1`
 PodDisruptionBudget, and preferred anti-affinity across node hostnames. Keep at

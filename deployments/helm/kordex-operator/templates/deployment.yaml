@@ -44,6 +44,23 @@ spec:
           env:
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: {{ .Values.telemetry.otlpEndpoint | quote }}
+{{- if .Values.proxy.secretName }}
+            - name: HTTP_PROXY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.proxy.secretName | quote }}
+                  key: http-proxy
+            - name: HTTPS_PROXY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.proxy.secretName | quote }}
+                  key: https-proxy
+            - name: NO_PROXY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.proxy.secretName | quote }}
+                  key: no-proxy
+{{- end }}
             - name: KORDEX_NAMESPACE
               valueFrom:
                 fieldRef:
