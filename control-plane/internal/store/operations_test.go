@@ -78,13 +78,6 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 	if _, err = db.EnrollAgent(ctx, e, requestID); err != nil {
 		t.Fatal(err)
 	}
-	operatorPublic, operatorPrivate, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = db.RegisterRegistrationRecoveryOperatorKey(ctx, org.ID, cluster.ID, "test", "test", store.NewID(), operatorPublic); err != nil {
-		t.Fatal(err)
-	}
 	now := time.Now().UTC()
 	policy := protocol.PolicyReference{Name: "safe-workers", UID: "policy-uid", Generation: 1}
 	catalog := &protocol.MaintenancePolicyCatalog{ObservedAt: now, Items: []protocol.MaintenancePolicyCatalogEntry{{Policy: policy, AllowedActions: []string{protocol.ValidateOnly}}}}
@@ -96,6 +89,17 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 		t.Fatalf("authenticated identity did not return the committed inventory version: version=%d err=%v", identity.SnapshotVersion, err)
 	}
 	hubPublic, hubPrivate, _ := ed25519.GenerateKey(rand.Reader)
+	missingOperatorKey := protocol.MaintenanceRequest{OperationID: store.NewID(), NodeName: "worker1", NodeUID: "worker-uid", Policy: policy, Action: protocol.ValidateOnly}
+	if _, err = db.CreateNodeOperation(ctx, org.ID, cluster.ID, missingOperatorKey, hubPrivate, "test", requestID); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("maintenance admission proceeded without a pinned local Operator report signer: %v", err)
+	}
+	operatorPublic, operatorPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.RegisterRegistrationRecoveryOperatorKey(ctx, org.ID, cluster.ID, "test", "test", store.NewID(), operatorPublic); err != nil {
+		t.Fatal(err)
+	}
 	// A signed K3s request with a valid local plan must still be rejected at
 	// hub admission while the operator does not advertise a verified executor.
 	k3sPolicy := protocol.K3sUpgradePolicy{
@@ -142,16 +146,6 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 	disallowed := protocol.MaintenanceRequest{OperationID: store.NewID(), NodeName: "worker1", NodeUID: "worker-uid", Policy: policy, Action: protocol.DrainAndVerify}
 	if _, err = db.CreateNodeOperation(ctx, org.ID, cluster.ID, disallowed, hubPrivate, "test", requestID); !errors.Is(err, store.ErrUpgradeAdmission) {
 		t.Fatalf("central admission allowed an action missing from the policy catalog: %v", err)
-	}
-	if _, err = db.Pool.Exec(ctx, `UPDATE clusters SET recovery_operator_public_key=NULL WHERE id=$1`, cluster.ID); err != nil {
-		t.Fatal(err)
-	}
-	missingOperatorKey := protocol.MaintenanceRequest{OperationID: store.NewID(), NodeName: "worker1", NodeUID: "worker-uid", Policy: policy, Action: protocol.ValidateOnly}
-	if _, err = db.CreateNodeOperation(ctx, org.ID, cluster.ID, missingOperatorKey, hubPrivate, "test", requestID); !errors.Is(err, store.ErrConflict) {
-		t.Fatalf("maintenance admission proceeded without a pinned local Operator report signer: %v", err)
-	}
-	if _, err = db.Pool.Exec(ctx, `UPDATE clusters SET recovery_operator_public_key=$2 WHERE id=$1`, cluster.ID, []byte(operatorPublic)); err != nil {
-		t.Fatalf("could not restore the local Operator key after admission test: %v", err)
 	}
 	_, recoveryPrivate, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {

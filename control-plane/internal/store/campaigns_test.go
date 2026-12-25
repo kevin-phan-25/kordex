@@ -1884,14 +1884,8 @@ func TestSiteCapacityIgnoresRetiredAndUnboundRegistrationHistory(t *testing.T) {
 	if err := l.db.SetMembership(l.ctx, l.org, "creator", "administrator", "creator", request); err != nil {
 		t.Fatal(err)
 	}
-	recoveryPublic, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = l.db.RegisterRegistrationRecoveryOperatorKey(l.ctx, l.org, retiredClusterID, "creator", "creator", request, recoveryPublic); err != nil {
-		t.Fatal(err)
-	}
-	if err = l.db.RevokeAgent(l.ctx, l.org, retiredClusterID, "creator", request); err != nil {
+	recoveryPublic := l.operatorPrivateKeys[1].Public().(ed25519.PublicKey)
+	if err := l.db.RevokeAgent(l.ctx, l.org, retiredClusterID, "creator", request); err != nil {
 		t.Fatal(err)
 	}
 	retirement, err := l.db.InitiateRegistrationRetirement(
