@@ -259,6 +259,29 @@ jobs:
           if skipped:
               raise SystemExit(f"trust-state Go tests unexpectedly skipped: {skipped}")
           PY
+      - name: Run recovery and transfer nonce tests against PostgreSQL under the race detector
+        run: |
+          set -euo pipefail
+          go test -C control-plane -json -race -count=1 \
+            -run '^(TestRegistrationRecoveryRequiresIndependentApprovalAndCommitsFencingGeneration|TestHubRegistrationTransferRelinquishesThenImportsIdempotently)$' \
+            ./internal/store | tee /tmp/recovery-transfer-store-go-test.jsonl
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          rows = [json.loads(line) for line in Path("/tmp/recovery-transfer-store-go-test.jsonl").read_text().splitlines()]
+          required = (
+              "TestRegistrationRecoveryRequiresIndependentApprovalAndCommitsFencingGeneration",
+              "TestHubRegistrationTransferRelinquishesThenImportsIdempotently",
+          )
+          for test in required:
+              if not any(row.get("Action") == "run" and row.get("Test") == test for row in rows):
+                  raise SystemExit(f"required PostgreSQL store test did not run: {test}")
+              if not any(row.get("Action") == "pass" and row.get("Test") == test for row in rows):
+                  raise SystemExit(f"required PostgreSQL store test did not pass: {test}")
+              if any(row.get("Action") == "skip" and row.get("Test") == test for row in rows):
+                  raise SystemExit(f"required PostgreSQL store test was skipped: {test}")
+          PY
       - name: Run installed-adapter HTTPS and conformance integration
         run: |
           set -euo pipefail
