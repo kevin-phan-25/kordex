@@ -81,6 +81,7 @@ from tests.integration.quickstart_journey_evidence import (  # noqa: E402
     sanitize_auth_dependency_runtime,
     sanitize_connectivity_evidence,
     sanitize_status_evidence,
+    summarize_agent_deployment_readiness,
     summarize_dashboard_inventory_observation,
     summarize_bounded_log_capture,
     summarize_oidc_browser_cookie_state,
@@ -1922,6 +1923,28 @@ def get_spoke_agent_deployment(context: str) -> dict[str, Any]:
     return candidates[0]
 
 
+def collect_agent_deployment_readiness(context: str, deployment: dict[str, Any]) -> dict[str, Any]:
+    """Capture sanitized Deployment and selected Pod readiness at the assertion boundary."""
+    spec = deployment.get("spec")
+    selector = spec.get("selector", {}).get("matchLabels", {}) if isinstance(spec, dict) else {}
+    if (not isinstance(selector, dict) or not selector
+            or any(not isinstance(key, str) or not isinstance(value, str)
+                   or "," in key or "," in value for key, value in selector.items())):
+        return summarize_agent_deployment_readiness(deployment, {}, pod_query_succeeded=False)
+    label_selector = ",".join(f"{key}={selector[key]}" for key in sorted(selector))
+    try:
+        result = run([
+            "kubectl", "--context", context, "-n", "kordex-system", "get", "pods",
+            "-l", label_selector, "-o", "json",
+        ], timeout=15, check=False)
+        if result.returncode != 0:
+            return summarize_agent_deployment_readiness(deployment, {}, pod_query_succeeded=False)
+        pods_document = json.loads(result.stdout)
+    except (subprocess.SubprocessError, OSError, json.JSONDecodeError):
+        return summarize_agent_deployment_readiness(deployment, {}, pod_query_succeeded=False)
+    return summarize_agent_deployment_readiness(deployment, pods_document, pod_query_succeeded=True)
+
+
 def kind_control_plane_node(cluster_name: str) -> str:
     nodes = run(["kind", "get", "nodes", "--name", cluster_name]).stdout.splitlines()
     if len(nodes) != 1:
@@ -2814,10 +2837,21 @@ def main() -> int:
                                  else api_auth_elapsed if "api" in selected
                                  else postgres_auth_elapsed)
         checkpoint_journey("hub_agent_restart", "post_restart_status", reconnect_diagnostic)
-        for spoke in SPOKES:
+        agent_readiness_failures = 0
+        for spoke_index, spoke in enumerate(SPOKES, start=1):
             deployment = get_spoke_agent_deployment(contexts[spoke])
-            if deployment.get("status", {}).get("readyReplicas") != 1:
-                raise RuntimeError(f"Agent in {spoke} did not return to Ready 1/1 after restart")
+            readiness = collect_agent_deployment_readiness(contexts[spoke], deployment)
+            checkpoint_journey("hub_agent_restart", "agent_deployment_readiness_snapshot", {
+                "managedClusterIndex": spoke_index,
+                **readiness,
+            })
+            if readiness.get("readyReplicas") != 1:
+                agent_readiness_failures += 1
+        if agent_readiness_failures:
+            raise RuntimeError(
+                "KORDEX Agent Deployment readiness assertion failed after restart "
+                f"for {agent_readiness_failures} managed cluster(s)"
+            )
         third_agent_spec = get_spoke_agent_deployment(contexts[SPOKES[2]]).get("spec", {}).get("template", {}).get("spec", {})
         third_agent_env = third_agent_spec.get("containers", [{}])[0].get("env", [])
         if any(item.get("name") == "KORDEX_ENABLE_MAINTENANCE" and item.get("value") == "true"

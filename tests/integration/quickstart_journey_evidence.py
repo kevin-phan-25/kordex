@@ -30,7 +30,102 @@ STATUS_VALUES = {
     "registrationLifecycleState": {"Active", "Recovering", "Retired", "Abandoned", "Unknown"},
     "agentIdentityStatus": {"Valid", "Expired", "Revoked", "NeverEnrolled", "NotEnrolled", "Unknown"},
 }
+AGENT_POD_PHASES = {"Pending", "Running", "Succeeded", "Failed", "Unknown"}
+AGENT_CONTAINER_WAIT_REASONS = {
+    "ContainerCreating", "CrashLoopBackOff", "ErrImagePull", "ImagePullBackOff",
+    "CreateContainerConfigError", "RunContainerError", "InvalidImageName", "ContainerCannotRun",
+}
+AGENT_CONTAINER_TERMINATION_REASONS = {"Completed", "Error", "OOMKilled", "DeadlineExceeded"}
+DEPLOYMENT_CONDITION_REASONS = {
+    "MinimumReplicasAvailable", "MinimumReplicasUnavailable", "NewReplicaSetAvailable",
+    "ProgressDeadlineExceeded", "ReplicaSetUpdated", "ReplicaFailure",
+}
 
+
+def summarize_agent_deployment_readiness(
+    deployment: object, pods_document: object, *, pod_query_succeeded: bool,
+) -> dict[str, Any]:
+    """Summarize Deployment and Pod readiness without names, addresses, or raw messages."""
+    deployment = deployment if isinstance(deployment, Mapping) else {}
+    metadata = deployment.get("metadata") if isinstance(deployment.get("metadata"), Mapping) else {}
+    spec = deployment.get("spec") if isinstance(deployment.get("spec"), Mapping) else {}
+    status = deployment.get("status") if isinstance(deployment.get("status"), Mapping) else {}
+
+    def count(value: object) -> int | None:
+        return value if type(value) is int and value >= 0 else None
+
+    raw_items = pods_document.get("items") if isinstance(pods_document, Mapping) else None
+    valid_document = isinstance(raw_items, list)
+    items = [item for item in raw_items if isinstance(item, Mapping)] if valid_document else []
+    pod_states = []
+    ready_count = unknown_count = 0
+    for pod in items[:16]:
+        pod_status = pod.get("status") if isinstance(pod.get("status"), Mapping) else {}
+        phase = pod_status.get("phase")
+        phase = phase if isinstance(phase, str) and phase in AGENT_POD_PHASES else "Unknown"
+        conditions = pod_status.get("conditions")
+        ready_condition = next((item for item in conditions if isinstance(item, Mapping)
+                                and item.get("type") == "Ready"), None) if isinstance(conditions, list) else None
+        value = ready_condition.get("status") if isinstance(ready_condition, Mapping) else None
+        ready = value == "True" if isinstance(value, str) and value in {"True", "False"} else None
+        ready_count += ready is True
+        unknown_count += ready is None
+        containers = []
+        container_statuses = pod_status.get("containerStatuses")
+        for container in container_statuses[:8] if isinstance(container_statuses, list) else []:
+            if not isinstance(container, Mapping):
+                continue
+            state = container.get("state") if isinstance(container.get("state"), Mapping) else {}
+            state_name = next((key for key in ("running", "waiting", "terminated")
+                               if isinstance(state.get(key), Mapping)), "unknown")
+            item: dict[str, Any] = {"state": state_name}
+            detail = state.get(state_name) if isinstance(state.get(state_name), Mapping) else {}
+            reason = detail.get("reason")
+            if state_name == "waiting" and isinstance(reason, str) and reason in AGENT_CONTAINER_WAIT_REASONS:
+                item["reason"] = reason
+            if state_name == "terminated":
+                if type(detail.get("exitCode")) is int:
+                    item["exitCode"] = detail["exitCode"]
+                if isinstance(reason, str) and reason in AGENT_CONTAINER_TERMINATION_REASONS:
+                    item["reason"] = reason
+            restart_count = count(container.get("restartCount"))
+            if restart_count is not None:
+                item["restartCount"] = restart_count
+            containers.append(item)
+        pod_states.append({"phase": phase, "ready": ready, "containers": containers})
+
+    condition_states = []
+    conditions = status.get("conditions")
+    if isinstance(conditions, list):
+        for condition in conditions:
+            if not isinstance(condition, Mapping) or not isinstance(condition.get("type"), str) or condition.get("type") not in {
+                "Available", "Progressing", "ReplicaFailure",
+            }:
+                continue
+            state = condition.get("status")
+            item = {"type": condition["type"],
+                    "status": state if isinstance(state, str) and state in {"True", "False", "Unknown"}
+                    else "Unknown"}
+            reason = condition.get("reason")
+            if isinstance(reason, str) and reason in DEPLOYMENT_CONDITION_REASONS:
+                item["reason"] = reason
+            condition_states.append(item)
+    return {
+        "deploymentGeneration": count(metadata.get("generation")),
+        "observedGeneration": count(status.get("observedGeneration")),
+        "desiredReplicas": count(spec.get("replicas")),
+        "replicas": count(status.get("replicas")),
+        "updatedReplicas": count(status.get("updatedReplicas")),
+        "readyReplicas": count(status.get("readyReplicas")),
+        "availableReplicas": count(status.get("availableReplicas")),
+        "deploymentConditions": condition_states[:8],
+        "podQuerySucceeded": pod_query_succeeded and valid_document,
+        "podCount": len(items) if valid_document else None,
+        "readyPodCount": ready_count if valid_document else None,
+        "unknownPodReadinessCount": unknown_count if valid_document else None,
+        "podsTruncated": len(items) > 16,
+        "pods": pod_states,
+    }
 
 def summarize_oidc_browser_cookie_state(cookies: object) -> dict[str, Any]:
     """Record only presence booleans for Keycloak session cookies; never values or names."""

@@ -13,6 +13,7 @@ from tests.integration.quickstart_journey_evidence import (
     keycloak_diagnostic_window_end,
     keycloak_diagnostic_window_start,
     run_browser_aware_status_command,
+    summarize_agent_deployment_readiness,
     sanitize_auth_dependency_runtime,
     sanitize_status_evidence,
     summarize_dashboard_inventory_observation,
@@ -24,6 +25,54 @@ from scripts.quickstart_browser_launcher import oidc_response_observation
 
 
 class QuickstartStatusEvidenceTests(unittest.TestCase):
+    def test_agent_deployment_readiness_snapshot_is_useful_and_sanitized(self) -> None:
+        deployment = {
+            "metadata": {"name": "private-agent-deployment", "generation": 7},
+            "spec": {"replicas": 1},
+            "status": {
+                "observedGeneration": 6, "replicas": 1, "updatedReplicas": 1,
+                "readyReplicas": 0, "availableReplicas": 0,
+                "conditions": [{
+                    "type": "Progressing", "status": "False",
+                    "reason": "ProgressDeadlineExceeded", "message": "sensitive detail",
+                }],
+            },
+        }
+        pods = {"items": [{
+            "metadata": {
+                "name": "private-pod-name", "uid": "private-pod-uid",
+                "namespace": "private-namespace", "podIP": "10.0.0.8", "nodeName": "private-node",
+            },
+            "status": {
+                "phase": "Running",
+                "conditions": [{"type": "Ready", "status": "False", "reason": "SecretLikeReason"}],
+                "containerStatuses": [{
+                    "image": "private/image:tag", "restartCount": 2,
+                    "state": {"waiting": {"reason": "CrashLoopBackOff", "message": "sensitive detail"}},
+                }],
+            },
+        }]}
+        summary = summarize_agent_deployment_readiness(deployment, pods, pod_query_succeeded=True)
+        self.assertEqual(summary["deploymentGeneration"], 7)
+        self.assertEqual(summary["observedGeneration"], 6)
+        self.assertEqual(summary["readyReplicas"], 0)
+        self.assertEqual(summary["readyPodCount"], 0)
+        self.assertEqual(summary["pods"][0]["containers"][0]["reason"], "CrashLoopBackOff")
+        for sensitive in (
+            "private-agent-deployment", "private-pod-name", "private-pod-uid",
+            "private-namespace", "10.0.0.8", "private-node", "private/image:tag", "sensitive detail",
+        ):
+            self.assertNotIn(sensitive, json.dumps(summary))
+
+    def test_agent_deployment_readiness_snapshot_marks_incomplete_pod_query(self) -> None:
+        summary = summarize_agent_deployment_readiness(
+            {"metadata": {"generation": 2}, "spec": {"replicas": 1},
+             "status": {"readyReplicas": 1}},
+            {}, pod_query_succeeded=False,
+        )
+        self.assertFalse(summary["podQuerySucceeded"])
+        self.assertIsNone(summary["podCount"])
+
     def test_dashboard_inventory_poll_requires_authenticated_unique_fresh_observation(self) -> None:
         baseline = datetime(2026, 12, 25, 5, 0, tzinfo=timezone.utc)
         fresh = summarize_dashboard_inventory_observation(
