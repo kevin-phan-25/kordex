@@ -469,12 +469,14 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 	raceInput := input
 	raceInput.OperationID = store.NewID()
 	raceErr := make(chan error, 1)
+	raceOperation := make(chan store.NodeOperation, 1)
 	stopResult := make(chan store.LabLifecycle, 1)
 	stopErr := make(chan error, 1)
 	start := make(chan struct{})
 	go func() {
 		<-start
-		_, e := db.CreateNodeOperation(ctx, org.ID, cluster.ID, raceInput, hubPrivate, "race-test", requestID)
+		created, e := db.CreateNodeOperation(ctx, org.ID, cluster.ID, raceInput, hubPrivate, "race-test", requestID)
+		raceOperation <- created
 		raceErr <- e
 	}()
 	go func() {
@@ -498,6 +500,7 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 	if errors.Is(createErr, store.ErrLabBarrier) && stopState.State != store.LabReadyToStop {
 		t.Fatalf("stop barrier did not fence admission: state=%+v", stopState)
 	}
+	raceOp := <-raceOperation
 	dbRestarted, err := store.Open(ctx, dsn)
 	if err != nil {
 		t.Fatal(err)
@@ -512,16 +515,16 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 		for i, phase := range []string{"Pending", "Validating", "SafetyChecking", "Succeeded"} {
 			raceReport.Events = append(raceReport.Events, protocol.PhaseEvent{Sequence: int64(i + 1), Phase: phase, Reason: "RaceTest" + phase, Time: metav1.Now()})
 		}
-		racePermit, decodeErr := protocol.DecodeMaintenance(op.Command, map[string]ed25519.PublicKey{protocol.KeyID(hubPublic): hubPublic})
+		racePermit, decodeErr := protocol.DecodeMaintenance(raceOp.Command, map[string]ed25519.PublicKey{protocol.KeyID(hubPublic): hubPublic})
 		if decodeErr != nil {
 			t.Fatal(decodeErr)
 		}
-		raceReport.SafetyEvidence = &protocol.OperationSafetyEvidence{Kind: protocol.OperationSafetyNoMutation, OperationID: racePermit.OperationID, ClusterID: racePermit.ClusterID, ClusterUID: racePermit.ClusterUID, TargetNodeName: racePermit.NodeName, TargetNodeUID: racePermit.NodeUID, Action: racePermit.Action, FencingGeneration: racePermit.FencingGeneration, Attempt: 1, PermitDigest: op.Command.Digest(), ReportSequence: raceReport.Sequence, VerifiedAt: metav1.Now(), Conditions: []string{"NoMutationObserved"}}
-		raceReport, err = protocol.SignOperatorOperationReport(raceReport, op.Command.Digest(), operatorPrivate)
+		raceReport.SafetyEvidence = &protocol.OperationSafetyEvidence{Kind: protocol.OperationSafetyNoMutation, OperationID: racePermit.OperationID, ClusterID: racePermit.ClusterID, ClusterUID: racePermit.ClusterUID, TargetNodeName: racePermit.NodeName, TargetNodeUID: racePermit.NodeUID, Action: racePermit.Action, FencingGeneration: racePermit.FencingGeneration, Attempt: 1, PermitDigest: raceOp.Command.Digest(), ReportSequence: raceReport.Sequence, VerifiedAt: metav1.Now(), Conditions: []string{"NoMutationObserved"}}
+		raceReport, err = protocol.SignOperatorOperationReport(raceReport, raceOp.Command.Digest(), operatorPrivate)
 		if err != nil {
 			t.Fatal(err)
 		}
-		raceReport, err = protocol.SignOperationReport(raceReport, op.Command.Digest(), agentPrivate)
+		raceReport, err = protocol.SignOperationReport(raceReport, raceOp.Command.Digest(), agentPrivate)
 		if err != nil {
 			t.Fatal(err)
 		}

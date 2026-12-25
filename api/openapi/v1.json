@@ -14296,6 +14296,15 @@
               },
               "providerUpgradeCheckpoint": {
                 "$ref": "#/components/schemas/ProviderUpgradeCheckpoint"
+              },
+              "safetyEvidence": {
+                "$ref": "#/components/schemas/OperationSafetyEvidence"
+              },
+              "agentAttestation": {
+                "$ref": "#/components/schemas/OperationReportAttestation"
+              },
+              "operatorAttestation": {
+                "$ref": "#/components/schemas/OperationReportAttestation"
               }
             },
             "required": [
