@@ -1265,6 +1265,48 @@ func TestSignedHubCancellationRecoversOwnedCordon(t *testing.T) {
 	}
 }
 
+func TestSignedCancellationBeforeFirstReconcileProducesAttestedNoMutationReceipt(t *testing.T) {
+	f := newFixture(t, protocol.DrainAndVerify)
+	m := f.get()
+	if m.Status.OperationID != "" || m.Status.Sequence != 0 {
+		t.Fatalf("fixture operation was reconciled before cancellation: status=%+v", m.Status)
+	}
+	control, err := protocol.SignCancellation(testOperation, testCluster, m.Spec.Command().Digest(), f.now, f.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(control)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Finalizers = append(m.Finalizers, Finalizer)
+	m.Annotations = map[string]string{protocol.CancellationAnnotation: string(data)}
+	if err := f.client.Update(f.ctx, &m); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := f.r.Reconcile(f.ctx, ctrl.Request{NamespacedName: f.name}); err != nil {
+		t.Fatal(err)
+	}
+	cancelled := f.get()
+	if cancelled.Status.Phase != "Cancelled" || cancelled.Status.OperationID != testOperation ||
+		cancelled.Status.TargetNodeName != "worker1" || cancelled.Status.TargetNodeUID != "worker1-uid" {
+		t.Fatalf("pre-mutation cancellation did not persist the signed operation identity: status=%+v", cancelled.Status)
+	}
+	if err := f.r.attestTerminalSafety(f.ctx, &cancelled); err != nil {
+		t.Fatalf("pre-mutation cancellation did not produce a terminal safety receipt: %v", err)
+	}
+	report := reportFromMaintenance(&cancelled)
+	if cancelled.Status.SafetyEvidence == nil || cancelled.Status.SafetyEvidence.Kind != protocol.OperationSafetyNoMutation ||
+		cancelled.Status.OperatorAttestation == nil || !protocol.VerifyOperatorOperationReportAttestation(
+		report, cancelled.Spec.Command().Digest(), f.r.OperatorSigner.Public().(ed25519.PublicKey)) {
+		t.Fatal("pre-mutation cancellation did not receive a correctly bound Operator attestation")
+	}
+	if f.node().Spec.Unschedulable || f.evictions != 0 {
+		t.Fatal("pre-mutation cancellation performed disruptive work")
+	}
+}
+
 func TestHostUpgradeDrainingCancellationRecoversCheckpoint(t *testing.T) {
 	for _, available := range []bool{true, false} {
 		for _, interlock := range []bool{false, true} {

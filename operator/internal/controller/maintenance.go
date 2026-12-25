@@ -109,6 +109,31 @@ func (r *Reconciler) Reconcile(ctx context.Context, request ctrl.Request) (recon
 		}
 		return retry, err
 	}
+	// A campaign can be cancelled after the Agent has durably delivered its CR
+	// but before this Operator has reconciled it once. In that case the signed
+	// cancellation arrives while the local operation identity is still empty.
+	// Validate the Hub permit and persist its target identity before creating a
+	// terminal report; otherwise the terminal safety receipt cannot be bound to
+	// the operation and the reservation must remain held forever.
+	if m.Annotations[protocol.CancellationAnnotation] != "" && m.Status.OperationID == "" {
+		permit, err := protocol.DecodeMaintenance(m.Spec.Command(), r.Keys)
+		if err != nil {
+			return retry, r.abort(ctx, &m, "InvalidAuthorization", false)
+		}
+		if permit.OperationID != id || permit.ClusterID != r.ClusterID {
+			return retry, r.abort(ctx, &m, "IdentityMismatch", false)
+		}
+		var cluster corev1.Namespace
+		if err := r.Reader.Get(ctx, types.NamespacedName{Name: "kube-system"}, &cluster); err != nil {
+			return retry, err
+		}
+		if string(cluster.UID) != permit.ClusterUID {
+			return retry, r.abort(ctx, &m, "ClusterIdentityChanged", false)
+		}
+		m.Status.OperationID = permit.OperationID
+		m.Status.TargetNodeName = permit.NodeName
+		m.Status.TargetNodeUID = permit.NodeUID
+	}
 	// K3s has a dedicated native-execution state machine. It must not pass
 	// through the package-upgrade path or be reported successful by the generic
 	// drain-only state machine.

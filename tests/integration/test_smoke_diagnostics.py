@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 from smoke_diagnostics import (
+    admission_service_drained,
     allocate_loopback_address,
     agent_inventory_sync_logged,
     create_private_evidence_directory,
@@ -24,6 +25,18 @@ from smoke_diagnostics import (
 
 
 class SmokeDiagnosticsTests(unittest.TestCase):
+    def test_admission_service_outage_waits_for_terminating_endpoints_to_disappear(self) -> None:
+        self.assertFalse(admission_service_drained(
+            [{'metadata': {'deletionTimestamp': 'now'}}],
+            [{'endpoints': []}],
+        ))
+        self.assertFalse(admission_service_drained(
+            [], [{'endpoints': [{'addresses': ['10.0.0.4'], 'conditions': {'ready': False}}]}],
+        ))
+        self.assertTrue(admission_service_drained(
+            [], [{'endpoints': []}, {'endpoints': [{'addresses': []}]}],
+        ))
+
     def test_maintenance_audit_correlates_repeated_phases_by_sequence(self) -> None:
         operation_id = 'operation-1'
         expected = [

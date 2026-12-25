@@ -92,6 +92,28 @@ def agent_inventory_sync_logged(log_text: str) -> bool:
     return False
 
 
+def admission_service_drained(pods: list[dict], endpoint_slices: list[dict]) -> bool:
+    """Prove the admission Service has no Pod or routable endpoint remaining."""
+    if not isinstance(pods, list) or not isinstance(endpoint_slices, list) or pods:
+        return False
+    for endpoint_slice in endpoint_slices:
+        if not isinstance(endpoint_slice, dict):
+            return False
+        endpoints = endpoint_slice.get("endpoints")
+        if not isinstance(endpoints, list):
+            return False
+        for endpoint in endpoints:
+            if not isinstance(endpoint, dict):
+                return False
+            addresses = endpoint.get("addresses")
+            if not isinstance(addresses, list) or addresses:
+                # ready=false alone is insufficient while a terminating Pod is
+                # still published; Kubernetes may route to terminating
+                # endpoints when all Service endpoints are terminating.
+                return False
+    return True
+
+
 def shutdown_evidence_root(configured: str | None = None, temporary_root: str | None = None) -> Path:
     """Choose a writable, configurable location for process-shutdown evidence."""
     if configured:

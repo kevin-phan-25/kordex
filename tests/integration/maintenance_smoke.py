@@ -28,6 +28,7 @@ import signal
 import ssl
 import yaml
 from smoke_diagnostics import (
+    admission_service_drained,
     agent_inventory_sync_logged,
     create_private_evidence_directory,
     inventory_label_absent,
@@ -379,9 +380,33 @@ def admission_service_ready():
             return True
     return False
 
+def admission_service_unavailable():
+    selector = 'app.kubernetes.io/name=kordex-operator,app.kubernetes.io/instance=smoke'
+    pod_result = subprocess.run([kubectl, '-n', namespace, 'get', 'pods', '-l', selector, '-o', 'json'],
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if pod_result.returncode != 0:
+        raise RuntimeError('could not query admission Pods: '+pod_result.stderr[-1000:])
+    slice_result = subprocess.run([kubectl, '-n', namespace, 'get', 'endpointslices.discovery.k8s.io',
+        '-l', 'kubernetes.io/service-name=smoke-operator-admission', '-o', 'json'],
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if slice_result.returncode != 0:
+        raise RuntimeError('could not query admission EndpointSlices: '+slice_result.stderr[-1000:])
+    try:
+        pod_list = json.loads(pod_result.stdout)
+        slice_list = json.loads(slice_result.stdout)
+        if not isinstance(pod_list, dict) or not isinstance(pod_list.get('items'), list):
+            raise ValueError('invalid Pod list')
+        if not isinstance(slice_list, dict) or not isinstance(slice_list.get('items'), list):
+            raise ValueError('invalid EndpointSlice list')
+        pods = pod_list['items']
+        endpoint_slices = slice_list['items']
+    except (json.JSONDecodeError, ValueError) as error:
+        raise RuntimeError('kubectl returned invalid admission availability JSON') from error
+    return admission_service_drained(pods, endpoint_slices)
+
 def stop_operator():
     k('-n', namespace, 'scale', 'deployment/smoke-operator', '--replicas=0')
-    wait_for(lambda: not admission_service_ready())
+    wait_for(admission_service_unavailable)
     # The API-server webhook is fail-closed even when the serving Pod is down.
     # Refresh the Lease object each attempt so a concurrent legitimate agent
     # renewal is reported as a conflict and does not mask the outage result.
