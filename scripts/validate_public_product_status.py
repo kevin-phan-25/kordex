@@ -21,6 +21,7 @@ SURFACE = {"AVAILABLE", "PARTIAL", "BLOCKED_BY_GATE", "NOT_AVAILABLE", "NOT_APPL
 FEATURE_GATE = {"ENABLED", "CONDITIONAL", "DISABLED", "NOT_APPLICABLE"}
 QUALIFICATION = {"HISTORICAL_SCOPED_EVIDENCE", "NOT_QUALIFIED", "UNSUPPORTED"}
 RELEASE_AUTHORIZATION = {"NOT_AUTHORIZED", "NOT_APPLICABLE"}
+OVERALL_QUALIFICATION = {"NOT_COMPLETE", "COMPLETE"}
 
 
 class StatusError(ValueError):
@@ -65,6 +66,51 @@ def _path_exists_at_revision(root: Path, revision: str, path: str) -> bool:
     ).returncode == 0
 
 
+def _blob_at_revision(root: Path, revision: str, path: str) -> bytes | None:
+    """Return a regular-file blob from the pinned tree, excluding symlinks."""
+    listing = subprocess.run(
+        ["git", "-C", str(root), "ls-tree", "-r", "-z", revision, "--", f":(literal){path}"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if listing.returncode != 0:
+        return None
+    entries = [entry for entry in listing.stdout.split(b"\0") if entry]
+    if len(entries) != 1:
+        return None
+    metadata, separator, entry_path = entries[0].partition(b"\t")
+    if not separator or entry_path != path.encode("utf-8"):
+        return None
+    mode, object_type, object_id = metadata.split(b" ", 2)
+    if mode not in {b"100644", b"100755"} or object_type != b"blob":
+        return None
+    blob = subprocess.run(
+        ["git", "-C", str(root), "cat-file", "blob", object_id.decode("ascii")],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return blob.stdout if blob.returncode == 0 else None
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise StatusError(f"duplicate JSON object key: {key}")
+        result[key] = value
+    return result
+
+
+def load_status_json(raw: str) -> Any:
+    """Parse the public snapshot without accepting parser-ambiguous duplicate keys."""
+    try:
+        return json.loads(raw, object_pairs_hook=_reject_duplicate_keys)
+    except json.JSONDecodeError as exc:
+        raise StatusError("product status is not valid JSON") from exc
+
+
 def validate_status(data: Any, root: Path = ROOT, *, check_git: bool = True) -> None:
     if not isinstance(data, dict) or data.get("schemaVersion") != 2:
         raise StatusError("product status must use schemaVersion 2")
@@ -88,41 +134,27 @@ def validate_status(data: Any, root: Path = ROOT, *, check_git: bool = True) -> 
         if current_head.returncode != 0 or not _is_ancestor(root, revision, current_head.stdout.strip()):
             raise StatusError("evidenceRevision is not an ancestor of the current source revision")
     snapshot_approval = data.get("snapshotApproval")
-    if snapshot_approval not in {"PENDING_OWNER_REVIEW", "APPROVED"}:
-        raise StatusError("snapshotApproval has an unknown state")
+    # The repository has no cryptographically verifiable owner-decision input.
+    # Hand-authored references and digests are not proof of owner authorization.
+    if snapshot_approval != "PENDING_OWNER_REVIEW":
+        raise StatusError("snapshotApproval cannot be promoted without a trusted owner-decision verifier")
     snapshot_approval_evidence = data.get("snapshotApprovalEvidence")
-    if snapshot_approval == "APPROVED":
-        if not isinstance(snapshot_approval_evidence, dict):
-            raise StatusError("approved snapshot requires an owner approval record")
-        if not all(isinstance(snapshot_approval_evidence.get(field), str)
-                   and snapshot_approval_evidence[field].strip()
-                   for field in ("decisionReference", "scope", "approvedAt", "decisionSha256")):
-            raise StatusError("snapshot owner approval record is incomplete")
-        _date(snapshot_approval_evidence["approvedAt"], "snapshotApprovalEvidence.approvedAt")
-        if not re.fullmatch(r"[0-9a-f]{64}", snapshot_approval_evidence["decisionSha256"]):
-            raise StatusError("snapshot approval must bind a SHA-256 decision digest")
-    elif snapshot_approval_evidence is not None:
+    if snapshot_approval_evidence is not None:
         raise StatusError("snapshot approval evidence cannot be attached while review is pending")
 
     authorization = data.get("releaseAuthorization")
     if not isinstance(authorization, dict):
         raise StatusError("releaseAuthorization is required")
     auth_status = authorization.get("status")
-    if auth_status not in {"NOT_AUTHORIZED", "AUTHORIZED"}:
-        raise StatusError("release authorization status is invalid")
-    if authorization.get("publicDistributionAllowed") is not (auth_status == "AUTHORIZED"):
+    # Public JSON is descriptive and cannot authenticate an owner decision. Keep
+    # distribution fail-closed until a separately verifiable authorization
+    # contract is introduced and reviewed.
+    if auth_status != "NOT_AUTHORIZED":
+        raise StatusError("release authorization cannot be granted by an unverified snapshot claim")
+    if authorization.get("publicDistributionAllowed") is not False:
         raise StatusError("publicDistributionAllowed must agree with release authorization")
     owner_approval = authorization.get("ownerApproval")
-    if auth_status == "AUTHORIZED":
-        if not isinstance(owner_approval, dict):
-            raise StatusError("authorized distribution requires an explicit owner approval record")
-        if not all(isinstance(owner_approval.get(field), str) and owner_approval[field].strip()
-                   for field in ("decisionReference", "scope", "approvedAt", "decisionSha256")):
-            raise StatusError("owner approval record is incomplete")
-        _date(owner_approval["approvedAt"], "ownerApproval.approvedAt")
-        if not re.fullmatch(r"[0-9a-f]{64}", owner_approval["decisionSha256"]):
-            raise StatusError("owner approval record must bind a SHA-256 decision digest")
-    elif owner_approval is not None:
+    if owner_approval is not None:
         raise StatusError("owner approval evidence cannot be attached to an unauthorized snapshot")
 
     qualification = data.get("qualification")
@@ -144,11 +176,14 @@ def validate_status(data: Any, root: Path = ROOT, *, check_git: bool = True) -> 
         raise StatusError("qualification matrix digest does not match its evidence")
     rows = qualification.get("acceptedRealHostRows")
     required_rows = qualification.get("requiredRealHostRows")
+    overall_qualification = qualification.get("status")
+    if overall_qualification not in OVERALL_QUALIFICATION:
+        raise StatusError("overall qualification status is unknown")
     if (not isinstance(rows, int) or isinstance(rows, bool) or rows < 0
             or not isinstance(required_rows, int) or isinstance(required_rows, bool)
             or required_rows <= 0 or rows > required_rows):
         raise StatusError("real-host qualification row counts are invalid")
-    if qualification.get("status") == "COMPLETE" and rows != required_rows:
+    if overall_qualification == "COMPLETE" and rows != required_rows:
         raise StatusError("M3 cannot be complete before all required host rows pass")
 
     gates = data.get("executionGates")
@@ -184,8 +219,8 @@ def validate_status(data: Any, root: Path = ROOT, *, check_git: bool = True) -> 
         for field, allowed in enums.items():
             if item.get(field) not in allowed:
                 raise StatusError(f"{capability_id}.{field} has an unknown status")
-        if item["featureGate"] == "DISABLED" and (
-            item["api"] == "AVAILABLE" or item["dashboard"] == "AVAILABLE"
+        if item["featureGate"] == "DISABLED" and any(
+            item[surface] == "AVAILABLE" for surface in ("api", "cli", "dashboard")
         ):
             raise StatusError(f"{capability_id} exposes an operation behind a disabled gate")
         if item["qualification"] == "HISTORICAL_SCOPED_EVIDENCE" and not any(
@@ -225,6 +260,15 @@ def validate_status(data: Any, root: Path = ROOT, *, check_git: bool = True) -> 
                 raise StatusError(f"{capability_id} evidence sourceRevision is outside the snapshot history")
             if check_git and not _path_exists_at_revision(root, entry_revision, path_value):
                 raise StatusError(f"{capability_id} evidence path is absent from its sourceRevision")
+            evidence_digest = entry.get("sha256")
+            if not isinstance(evidence_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", evidence_digest):
+                raise StatusError(f"{capability_id} evidence needs a pinned SHA-256 digest")
+            if check_git:
+                pinned_blob = _blob_at_revision(root, entry_revision, path_value)
+                if pinned_blob is None:
+                    raise StatusError(f"{capability_id} evidence is not a regular file in its sourceRevision")
+                if hashlib.sha256(pinned_blob).hexdigest() != evidence_digest:
+                    raise StatusError(f"{capability_id} evidence digest does not match its sourceRevision")
         if item["releaseAuthorization"] == "AUTHORIZED" and auth_status != "AUTHORIZED":
             raise StatusError(f"{capability_id} claims release authorization not granted globally")
 
@@ -247,7 +291,7 @@ def validate_status(data: Any, root: Path = ROOT, *, check_git: bool = True) -> 
 
 def main() -> int:
     try:
-        data = json.loads((ROOT / STATUS_PATH).read_text(encoding="utf-8"))
+        data = load_status_json((ROOT / STATUS_PATH).read_text(encoding="utf-8"))
         validate_status(data)
     except (OSError, UnicodeError, json.JSONDecodeError, StatusError) as exc:
         print(f"product status validation failed: {exc}", file=sys.stderr)

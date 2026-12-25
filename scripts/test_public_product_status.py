@@ -13,6 +13,7 @@ from scripts.validate_public_product_status import (
     ROOT,
     _is_ancestor,
     _path_exists_at_revision,
+    load_status_json,
     validate_status,
 )
 
@@ -44,6 +45,13 @@ class PublicProductStatusTests(unittest.TestCase):
         value = copy.deepcopy(self.status)
         capability = next(c for c in value["capabilities"] if c["id"] == "host-package-kernel-and-reboot-upgrades")
         capability["api"] = "AVAILABLE"
+        with self.assertRaisesRegex(StatusError, "disabled gate"):
+            self.validate(value)
+
+    def test_rejects_disabled_cli_operation_claimed_available(self) -> None:
+        value = copy.deepcopy(self.status)
+        capability = next(c for c in value["capabilities"] if c["id"] == "host-package-kernel-and-reboot-upgrades")
+        capability["cli"] = "AVAILABLE"
         with self.assertRaisesRegex(StatusError, "disabled gate"):
             self.validate(value)
 
@@ -79,23 +87,41 @@ class PublicProductStatusTests(unittest.TestCase):
         with self.assertRaisesRegex(StatusError, "all required host rows"):
             self.validate(value)
 
+    def test_rejects_unknown_overall_qualification_status(self) -> None:
+        value = copy.deepcopy(self.status)
+        value["qualification"]["status"] = "QUALIFIED"
+        with self.assertRaisesRegex(StatusError, "overall qualification status is unknown"):
+            self.validate(value)
+
     def test_rejects_release_authorization_boolean_mismatch(self) -> None:
         value = copy.deepcopy(self.status)
         value["releaseAuthorization"]["publicDistributionAllowed"] = True
         with self.assertRaisesRegex(StatusError, "agree with release authorization"):
             self.validate(value)
 
-    def test_rejects_release_authorization_without_owner_decision_evidence(self) -> None:
+    def test_rejects_release_authorization_claim_without_trusted_owner_verifier(self) -> None:
         value = copy.deepcopy(self.status)
         value["releaseAuthorization"]["status"] = "AUTHORIZED"
         value["releaseAuthorization"]["publicDistributionAllowed"] = True
-        with self.assertRaisesRegex(StatusError, "explicit owner approval"):
+        value["releaseAuthorization"]["ownerApproval"] = {
+            "decisionReference": "synthetic",
+            "scope": "all",
+            "approvedAt": "2026-12-25",
+            "decisionSha256": "0" * 64,
+        }
+        with self.assertRaisesRegex(StatusError, "unverified snapshot claim"):
             self.validate(value)
 
-    def test_rejects_snapshot_approval_without_owner_decision_evidence(self) -> None:
+    def test_rejects_snapshot_approval_claim_without_trusted_owner_verifier(self) -> None:
         value = copy.deepcopy(self.status)
         value["snapshotApproval"] = "APPROVED"
-        with self.assertRaisesRegex(StatusError, "approved snapshot requires"):
+        value["snapshotApprovalEvidence"] = {
+            "decisionReference": "synthetic",
+            "scope": "snapshot",
+            "approvedAt": "2026-12-25",
+            "decisionSha256": "0" * 64,
+        }
+        with self.assertRaisesRegex(StatusError, "trusted owner-decision verifier"):
             self.validate(value)
 
     def test_rejects_owner_snapshot_evidence_while_review_is_pending(self) -> None:
@@ -109,6 +135,16 @@ class PublicProductStatusTests(unittest.TestCase):
         value["capabilities"].append(copy.deepcopy(value["capabilities"][0]))
         with self.assertRaisesRegex(StatusError, "unique"):
             self.validate(value)
+
+    def test_rejects_duplicate_json_keys(self) -> None:
+        with self.assertRaisesRegex(StatusError, "duplicate JSON object key"):
+            load_status_json('{"schemaVersion": 2, "nested": {"status": "PENDING", "status": "APPROVED"}}')
+
+    def test_rejects_evidence_digest_mismatch_against_pinned_revision(self) -> None:
+        value = copy.deepcopy(self.status)
+        value["capabilities"][0]["evidence"][0]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(StatusError, "evidence digest does not match"):
+            validate_status(value, ROOT, check_git=True)
 
     def test_git_evidence_binding_rejects_unrelated_history(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

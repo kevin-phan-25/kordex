@@ -29,14 +29,21 @@ python3 scripts/validate_public_product_status.py
 python3 -m unittest scripts.test_public_product_status -v
 ```
 
-The validator checks required dimensions, evidence paths and revisions, the
-current host-matrix digest, disabled-gate consistency, and release-authorization
-consistency. It does not infer qualification from tests or merges, approve
-redistribution, or validate legal conclusions. `snapshotApproval` remains
-`PENDING_OWNER_REVIEW` until the owner approves that public snapshot. An
-`APPROVED` value requires a decision reference, scope, date, and SHA-256 digest
-of the owner's decision record. Each evidence revision must be an ancestor of
-the declared snapshot revision, and each cited path must exist in that exact
-Git tree. The CI job fetches full history only for these checks. Public release
-authorization is a separate explicit decision and remains `NOT_AUTHORIZED` in
-the current record.
+The validator checks required dimensions, evidence paths, source revisions and
+content digests, the current host-matrix digest, disabled-gate consistency, and
+known qualification states. It rejects duplicate JSON keys so parsers cannot
+disagree about a capability value. Each evidence revision must be an ancestor
+of the declared snapshot revision, and each cited regular-file blob and SHA-256
+must match that exact Git tree. The CI job fetches full history only for these
+checks. A digest proves which bytes are cited; it does not prove that the
+evidence is sufficient or that a human approved it.
+
+This schema currently supports only `PENDING_OWNER_REVIEW` and
+`NOT_AUTHORIZED`. The repository has no machine-verifiable owner-decision
+input, so the validator deliberately rejects hand-authored `APPROVED` or
+`AUTHORIZED` claims, even when accompanied by a reference and digest. An owner
+decision must be established through its approved review/release process; any
+future machine-readable approval state needs a separately reviewed,
+verifiable trust contract. The snapshot remains descriptive data, never an
+authorization mechanism. Validation does not infer qualification from tests
+or merges, approve redistribution, or validate legal conclusions.
