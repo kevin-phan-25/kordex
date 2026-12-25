@@ -1,3 +1,7 @@
 # Supply a reviewed SHA-256 image digest for each production release.
 image:
   requireDigest: true
+maintenance:
+  # Production operators use the independently approved campaign path for
+  # disruptive work; existing releases should review this behavior change.
+  requireIndependentManualApproval: true

@@ -791,6 +791,20 @@ class DeploymentParityTests(unittest.TestCase):
 
         self.assertEqual(resolved_policy(self.helm_objects["control-plane"]), "false")
         self.assertEqual(resolved_policy(self.kustom_hub), "false")
+        production_helm = documents(run([
+            self.helm, "template", "kordex-prod", "deployments/helm/kordex-control-plane",
+            "--values", "deployments/helm/kordex-control-plane/values-production.yaml",
+            "--namespace", "kordex-management",
+            "--set", "credentialsSecretName=kordex-hub-credentials",
+            "--set", "oidc.issuer=https://identity.example",
+            "--set", "oidc.audience=kordex",
+            "--set", "image.digest=sha256:" + "0" * 64,
+        ]))
+        self.assertEqual(resolved_policy(production_helm), "true")
+        production_kustomize = documents(run([
+            self.kubectl, "kustomize", "deployments/kustomize/hub/overlays/self-hosted-production",
+        ]))
+        self.assertEqual(resolved_policy(production_kustomize), "true")
         kustom_gke_lab = documents(run([
             self.kubectl, "kustomize", "deployments/kustomize/hub/overlays/gke-private-lab",
         ]))
