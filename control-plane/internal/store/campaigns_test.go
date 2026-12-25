@@ -349,7 +349,10 @@ func (l *campaignLab) finish(id, phase, reason string) {
 	}
 	var err error
 	events := make([]protocol.PhaseEvent, 0, len(phases))
-	startedAt := time.Now().UTC()
+	// Keep the synthetic execution timeline in the past so the terminal local
+	// safety verification is observed after the final reported phase. The Hub
+	// correctly rejects evidence whose VerifiedAt predates that final event.
+	startedAt := time.Now().UTC().Add(-time.Duration(len(phases)) * time.Second)
 	for i, eventPhase := range phases {
 		eventReason := "TestLifecycleProgress"
 		if i == len(phases)-1 {
