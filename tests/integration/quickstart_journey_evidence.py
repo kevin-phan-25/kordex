@@ -533,6 +533,41 @@ def _timestamp_is_after(value: object, baseline: datetime | None) -> bool:
     return parsed.tzinfo is not None and parsed.astimezone(timezone.utc) > baseline.astimezone(timezone.utc)
 
 
+def summarize_dashboard_inventory_observation(
+    http_status: object, payload: object, *, cluster_name: str, baseline: datetime,
+) -> dict[str, Any]:
+    """Summarize one authenticated Dashboard inventory read without returning cluster payloads."""
+    if type(http_status) is not int:
+        return {"apiStatus": None, "failedBoundary": "dashboard_inventory_transport"}
+    if http_status != 200:
+        boundary = "dashboard_session_expired" if http_status == 401 else (
+            "dashboard_authorization" if http_status == 403 else "dashboard_inventory_api"
+        )
+        return {"apiStatus": http_status, "failedBoundary": boundary}
+    if not isinstance(payload, Mapping) or not isinstance(payload.get("items"), list):
+        return {"apiStatus": http_status, "failedBoundary": "dashboard_inventory_payload_invalid"}
+    matches = [
+        row for row in payload["items"]
+        if isinstance(row, Mapping) and row.get("name") == cluster_name
+    ]
+    if len(matches) != 1:
+        return {
+            "apiStatus": http_status,
+            "matchedClusterCount": len(matches),
+            "failedBoundary": "dashboard_inventory_identity",
+        }
+    row = matches[0]
+    observed_at = _safe_timestamp(row.get("observedAt"))
+    return {
+        "apiStatus": http_status,
+        "matchedClusterCount": 1,
+        "connected": row.get("connected") is True,
+        "observedAt": observed_at,
+        "observationAdvancedAfterBaseline": _timestamp_is_after(observed_at, baseline),
+        "failedBoundary": None,
+    }
+
+
 def _timestamp_is_current(value: object, observed_at: datetime, maximum_age_seconds: float) -> bool:
     if not isinstance(value, str) or observed_at.tzinfo is None or maximum_age_seconds < 0:
         return False

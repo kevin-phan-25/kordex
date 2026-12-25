@@ -81,6 +81,7 @@ from tests.integration.quickstart_journey_evidence import (  # noqa: E402
     sanitize_auth_dependency_runtime,
     sanitize_connectivity_evidence,
     sanitize_status_evidence,
+    summarize_dashboard_inventory_observation,
     summarize_bounded_log_capture,
     summarize_oidc_browser_cookie_state,
     write_partial_journey_evidence,
@@ -2594,43 +2595,44 @@ def main() -> int:
             "restoredMappingAccepted": restored_mapping_summary,
         }
 
-        relay_status = None
-        relay_rows: dict[str, Any] = {}
+        inventory_page = browser._page(new=True)
+        inventory_page.goto(install["dashboardUrl"] + "/overview", wait_until="domcontentloaded", timeout=30000)
         fresh_inventory_deadline = time.monotonic() + 120
+        inventory_poll_started = time.monotonic()
+        inventory_poll_attempts = 0
+        inventory_observation: dict[str, Any] = {}
+        inventory_path = "/api/kordex/dashboard/clusters?limit=500"
         while time.monotonic() < fresh_inventory_deadline:
-            relay_status, _ = browser.run_cli([str(tools), "status", "--state-dir", str(STATE)])
-            relay_rows = {row.get("name"): row for row in relay_status.get("clusters", [])}
-            third_name = "quickstart-spoke-3"
-            third_row = relay_rows.get(third_name, {})
-            observed_text = third_row.get("observedAt")
-            try:
-                inventory_observed_at = datetime.fromisoformat(str(observed_text).replace("Z", "+00:00"))
-                inventory_observed_at = inventory_observed_at.replace(tzinfo=timezone.utc) if inventory_observed_at.tzinfo is None else inventory_observed_at
-            except ValueError:
-                inventory_observed_at = None
-            if (third_row.get("connected") is True and inventory_observed_at is not None
-                    and inventory_observed_at > route_interruption_at):
+            inventory_poll_attempts += 1
+            response = browser._dashboard_api(
+                inventory_page, inventory_path, organization_id=install["orgId"],
+            )
+            inventory_observation = summarize_dashboard_inventory_observation(
+                response.get("status"), response.get("payload"),
+                cluster_name="quickstart-spoke-3", baseline=route_interruption_at,
+            )
+            if inventory_observation.get("failedBoundary") is not None:
                 break
-            time.sleep(2)
-        final_relay_row = relay_rows.get("quickstart-spoke-3", {})
-        final_observed_at = final_relay_row.get("observedAt")
-        try:
-            final_inventory_time = datetime.fromisoformat(str(final_observed_at).replace("Z", "+00:00"))
-            final_inventory_time = final_inventory_time.replace(tzinfo=timezone.utc) if final_inventory_time.tzinfo is None else final_inventory_time
-        except ValueError:
-            final_inventory_time = None
+            if (inventory_observation.get("connected") is True
+                    and inventory_observation.get("observationAdvancedAfterBaseline") is True):
+                break
+            time.sleep(min(2.0, max(0.0, fresh_inventory_deadline - time.monotonic())))
         fresh_inventory_evidence = {
+            **inventory_observation,
             "clusterName": "quickstart-spoke-3",
-            "connected": final_relay_row.get("connected") is True,
-            "observedAt": final_observed_at,
             "routeInterruptionAt": route_interruption_at.isoformat(),
-            "observationAdvancedAfterInterruption": final_inventory_time is not None
-            and final_inventory_time > route_interruption_at,
+            "pollAttempts": inventory_poll_attempts,
+            "deadlineSeconds": 120,
+            "elapsedSeconds": round(time.monotonic() - inventory_poll_started, 3),
         }
         checkpoint_journey("fresh_inventory_recovery", "dashboard_inventory_observed", fresh_inventory_evidence)
-        if (not fresh_inventory_evidence["connected"]
-                or not fresh_inventory_evidence["observationAdvancedAfterInterruption"]):
-            raise RuntimeError("Dashboard inventory did not advance beyond the routed interruption")
+        if (fresh_inventory_evidence.get("failedBoundary") is not None
+                or fresh_inventory_evidence.get("connected") is not True
+                or fresh_inventory_evidence.get("observationAdvancedAfterBaseline") is not True):
+            raise RuntimeError(
+                "Authenticated Dashboard inventory did not advance after the routed interruption "
+                f"(failedBoundary={fresh_inventory_evidence.get('failedBoundary') or 'inventory_stale_or_disconnected'})"
+            )
         private_relay["freshInventoryAfterRecovery"] = fresh_inventory_evidence
 
         recovery_stepup = browser.verify_real_recovery_stepup(

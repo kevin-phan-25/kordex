@@ -15,6 +15,7 @@ from tests.integration.quickstart_journey_evidence import (
     run_browser_aware_status_command,
     sanitize_auth_dependency_runtime,
     sanitize_status_evidence,
+    summarize_dashboard_inventory_observation,
     summarize_oidc_browser_cookie_state,
     status_retryable_freshness,
     summarize_bounded_log_capture,
@@ -23,6 +24,45 @@ from scripts.quickstart_browser_launcher import oidc_response_observation
 
 
 class QuickstartStatusEvidenceTests(unittest.TestCase):
+    def test_dashboard_inventory_poll_requires_authenticated_unique_fresh_observation(self) -> None:
+        baseline = datetime(2026, 12, 25, 5, 0, tzinfo=timezone.utc)
+        fresh = summarize_dashboard_inventory_observation(
+            200,
+            {"items": [{"id": "private-cluster-id", "name": "quickstart-spoke-3",
+                        "connected": True, "observedAt": "2026-12-25T05:00:01Z",
+                        "secret": "never-retain-this"}]},
+            cluster_name="quickstart-spoke-3", baseline=baseline,
+        )
+        self.assertIsNone(fresh["failedBoundary"])
+        self.assertTrue(fresh["connected"])
+        self.assertTrue(fresh["observationAdvancedAfterBaseline"])
+        self.assertNotIn("private-cluster-id", json.dumps(fresh))
+        self.assertNotIn("never-retain-this", json.dumps(fresh))
+
+        stale = summarize_dashboard_inventory_observation(
+            200,
+            {"items": [{"name": "quickstart-spoke-3", "connected": True,
+                        "observedAt": "2026-12-25T04:59:59Z"}]},
+            cluster_name="quickstart-spoke-3", baseline=baseline,
+        )
+        self.assertFalse(stale["observationAdvancedAfterBaseline"])
+
+    def test_dashboard_inventory_poll_does_not_retry_auth_or_misclassify_bad_responses(self) -> None:
+        baseline = datetime(2026, 12, 25, 5, 0, tzinfo=timezone.utc)
+        cases = (
+            (401, {"items": []}, "dashboard_session_expired"),
+            (403, {"items": []}, "dashboard_authorization"),
+            (200, {"items": []}, "dashboard_inventory_identity"),
+            (200, {"items": [{"name": "quickstart-spoke-3"}] * 2}, "dashboard_inventory_identity"),
+            (200, {"items": "invalid"}, "dashboard_inventory_payload_invalid"),
+        )
+        for status, payload, expected_boundary in cases:
+            with self.subTest(status=status, expected_boundary=expected_boundary):
+                result = summarize_dashboard_inventory_observation(
+                    status, payload, cluster_name="quickstart-spoke-3", baseline=baseline,
+                )
+                self.assertEqual(result["failedBoundary"], expected_boundary)
+
     def test_bounded_keycloak_log_capture_reports_completeness_without_log_content(self) -> None:
         under_limit = summarize_bounded_log_capture(
             "sanitized test line", output_limit_bytes=64, query_succeeded=True,
