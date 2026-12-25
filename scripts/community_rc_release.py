@@ -902,7 +902,8 @@ def _allowed_bundle_file(parts: tuple[str, ...], release_tag: str, *, candidate:
             return True
         allowed_roots = {
             "base", "base/crds", "bootstrap", "components/agent", "components/agent-maintenance",
-            "components/agent-recovery-ledger", "components/operator",
+            "components/agent-recovery-ledger", "components/agent-outbound-proxy",
+            "components/operator", "components/operator-outbound-proxy",
             "components/private-management-ca", "overlays/observe", "overlays/self-managed",
             "tools", "tools/lib", "tools/host-executor", "tools/host-executor/sudoers",
         }
@@ -938,7 +939,7 @@ def _allowed_bundle_file(parts: tuple[str, ...], release_tag: str, *, candidate:
         if len(parts) == 3 and parts[1:] == ("tools", "postgres-runtime-grants.sql"):
             return True
         if len(parts) >= 3 and parts[1] in {"base", "components", "overlays"}:
-            if parts[1] == "components" and parts[2] != "private-ca":
+            if parts[1] == "components" and parts[2] not in {"private-ca", "outbound-proxy"}:
                 return False
             if parts[1] == "overlays" and parts[2] not in _BUNDLE_HUB_OVERLAYS:
                 return False
@@ -961,6 +962,7 @@ def _allowed_bundle_directory(parts: tuple[str, ...], *, candidate: bool) -> boo
     if parts[0] == "hub":
         return (parts in {("hub", "base"), ("hub", "base", "crds"),
                         ("hub", "components"), ("hub", "components", "private-ca"),
+                        ("hub", "components", "outbound-proxy"),
                         ("hub", "overlays"), ("hub", "tools")}
                 or (len(parts) == 3 and parts[1] == "overlays" and parts[2] in _BUNDLE_HUB_OVERLAYS))
     if parts[0] == "tools":
@@ -977,7 +979,9 @@ def _allowed_bundle_directory(parts: tuple[str, ...], *, candidate: bool) -> boo
             ("kustomize", "bootstrap"), ("kustomize", "components"),
             ("kustomize", "components", "agent"), ("kustomize", "components", "agent-maintenance"),
             ("kustomize", "components", "agent-recovery-ledger"),
+            ("kustomize", "components", "agent-outbound-proxy"),
             ("kustomize", "components", "operator"),
+            ("kustomize", "components", "operator-outbound-proxy"),
             ("kustomize", "components", "private-management-ca"),
             ("kustomize", "overlays"), ("kustomize", "overlays", "observe"),
             ("kustomize", "overlays", "self-managed"), ("kustomize", "tools"),
@@ -1003,7 +1007,8 @@ def _validate_installer_archive(path: Path, expected_root: str) -> dict:
                 if expected_root == "kustomize":
                     allowed_roots = {
                         "base", "base/crds", "bootstrap", "components/agent", "components/agent-maintenance",
-                        "components/agent-recovery-ledger", "components/operator",
+                        "components/agent-recovery-ledger", "components/agent-outbound-proxy",
+                        "components/operator", "components/operator-outbound-proxy",
                         "components/private-management-ca", "overlays/observe", "overlays/self-managed",
                         "tools", "tools/lib", "tools/host-executor", "tools/host-executor/sudoers",
                     }
@@ -1019,7 +1024,7 @@ def _validate_installer_archive(path: Path, expected_root: str) -> dict:
                 elif expected_root == "hub":
                     allowed = (len(parts) >= 2 and parts[1] in {"base", "components", "overlays", "tools"})
                     if len(parts) >= 3 and parts[1] == "components":
-                        allowed = parts[2] == "private-ca"
+                        allowed = parts[2] in {"private-ca", "outbound-proxy"}
                     if len(parts) >= 3 and parts[1] == "overlays":
                         allowed = parts[2] in _BUNDLE_HUB_OVERLAYS
                     if not allowed:
@@ -1981,8 +1986,8 @@ def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, di
     destination.mkdir()
     for relative in (
         "base", "bootstrap", "components/agent", "components/agent-maintenance",
-        "components/agent-recovery-ledger",
-        "components/operator", "components/private-management-ca",
+        "components/agent-recovery-ledger", "components/agent-outbound-proxy",
+        "components/operator", "components/operator-outbound-proxy", "components/private-management-ca",
         "overlays/observe", "overlays/self-managed",
     ):
         shutil.copytree(source / relative, destination / relative, symlinks=False)
@@ -2068,6 +2073,8 @@ def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, di
     shutil.copytree(hub_source / "base", hub_destination / "base", symlinks=False)
     shutil.copytree(hub_source / "components" / "private-ca",
                     hub_destination / "components" / "private-ca", symlinks=False)
+    shutil.copytree(hub_source / "components" / "outbound-proxy",
+                    hub_destination / "components" / "outbound-proxy", symlinks=False)
     hub_overlays = hub_destination / "overlays"
     hub_overlays.mkdir()
     customer_hub_overlays = (

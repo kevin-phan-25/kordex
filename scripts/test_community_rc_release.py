@@ -1356,6 +1356,60 @@ class CommunityReleaseContractTests(unittest.TestCase):
             self.assertTrue((output / "docs/community-uninstall.md").is_file())
             self.assertTrue((output / "docs/community-capability-matrix.md").is_file())
             self.assertTrue((output / "docs/outbound-proxy.md").is_file())
+            for path in (
+                "kustomize/components/agent-outbound-proxy/kustomization.yaml",
+                "kustomize/components/operator-outbound-proxy/kustomization.yaml",
+                "hub/components/outbound-proxy/kustomization.yaml",
+            ):
+                self.assertTrue((output / path).is_file(), path)
+            with tarfile.open(output / manifest["installers"]["kustomize"], "r:gz") as archive:
+                community_members = set(archive.getnames())
+            with tarfile.open(output / manifest["installers"]["hubKustomize"], "r:gz") as archive:
+                hub_members = set(archive.getnames())
+            self.assertIn("kustomize/components/agent-outbound-proxy/kustomization.yaml", community_members)
+            self.assertIn("kustomize/components/operator-outbound-proxy/kustomization.yaml", community_members)
+            self.assertIn("hub/components/outbound-proxy/kustomization.yaml", hub_members)
+            render_cases = (
+                ("kustomize", "overlays/self-managed/kustomization.yaml",
+                 ("../../components/agent-outbound-proxy", "../../components/operator-outbound-proxy"),
+                 {"kordex-agent": "agent", "kordex-operator": "operator"}),
+                ("hub", "overlays/self-hosted/kustomization.yaml",
+                 ("../../components/outbound-proxy",), {"kordex-api": "api", "kordex-scheduler": "scheduler"}),
+            )
+            for bundle_root, overlay_relative, components, deployments in render_cases:
+                render_root = temp_path / ("render-" + bundle_root)
+                shutil.copytree(output / bundle_root, render_root)
+                overlay_path = render_root / overlay_relative
+                if bundle_root == "kustomize":
+                    # The signed public key file is site-specific and is not
+                    # part of the Community archive. A harmless placeholder
+                    # is sufficient to validate component rendering here.
+                    (overlay_path.parent / "keys.json").write_text("{}\n", encoding="utf-8")
+                overlay_data = yaml.safe_load(overlay_path.read_text(encoding="utf-8"))
+                overlay_data.setdefault("components", []).extend(components)
+                overlay_path.write_text(yaml.safe_dump(overlay_data, sort_keys=False), encoding="utf-8")
+                rendered = subprocess.run(
+                    ["kubectl", "kustomize", str(overlay_path.parent)],
+                    check=False, capture_output=True, text=True,
+                )
+                self.assertEqual(rendered.returncode, 0, rendered.stderr)
+                objects = [item for item in yaml.safe_load_all(rendered.stdout) if isinstance(item, dict)]
+                for deployment_name, container_name in deployments.items():
+                    deployment = next(
+                        item for item in objects
+                        if item.get("kind") == "Deployment" and item.get("metadata", {}).get("name") == deployment_name
+                    )
+                    container = next(
+                        item for item in deployment["spec"]["template"]["spec"]["containers"]
+                        if item["name"] == container_name
+                    )
+                    proxy_env = {entry["name"]: entry for entry in container.get("env", [])}
+                    for variable, key in (("HTTP_PROXY", "http-proxy"),
+                                          ("HTTPS_PROXY", "https-proxy"), ("NO_PROXY", "no-proxy")):
+                        self.assertEqual(
+                            proxy_env[variable]["valueFrom"]["secretKeyRef"],
+                            {"name": "kordex-outbound-proxy", "key": key},
+                        )
             packaged_status = output / "docs/product-status.json"
             self.assertEqual(
                 packaged_status.read_bytes(),
@@ -1673,8 +1727,12 @@ class SupportingImageEvidenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="kordex-profile-c-package-") as temp:
             temp_root = Path(temp)
             output = temp_root / "profile-c-release"
+            docs_checkout = temp_root / "workflow-source"
+            shutil.copytree(ROOT / "docs", docs_checkout / "docs")
+            status_source = docs_checkout / "docs/public/product-status.json"
+            status_source.write_bytes(status_source.read_bytes() + b" ")
             manifest = release.build_release_package(
-                SOURCE_ROOT, ROOT, evidence_fixture(temp_root), output,
+                SOURCE_ROOT, docs_checkout, evidence_fixture(temp_root), output,
                 release.RELEASE_TAG, release.SOURCE_COMMIT,
                 support_image_evidence_dir=support_image_evidence_fixture(
                     temp_root, policy_fail=False,
@@ -1685,6 +1743,12 @@ class SupportingImageEvidenceTests(unittest.TestCase):
             self.assertEqual(manifest["distributionCompliance"]["profile"], "C")
             self.assertEqual(manifest["redistributedSupportingImages"], [])
             self.assertEqual(release.validate_community_package(output)["privateEnterprisePathsFound"], 0)
+            packaged_status = output / "docs/product-status.json"
+            self.assertEqual(packaged_status.read_bytes(), status_source.read_bytes())
+            self.assertNotEqual(
+                packaged_status.read_bytes(),
+                (SOURCE_ROOT / "docs/public/product-status.json").read_bytes(),
+            )
             unexpected = output / "compliance/unapproved/vendor"
             unexpected.mkdir(parents=True)
             with self.assertRaisesRegex(release.ReleaseError, "strict allowlist"):
