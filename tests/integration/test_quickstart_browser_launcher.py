@@ -11,13 +11,17 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
 from urllib.request import Request, urlopen
 from pathlib import Path
 
 from scripts.quickstart_browser_launcher import (
     browser_launcher_script,
+    chromium_process_identity,
     chromium_network_error_code,
     new_browser_isolation_dirs,
+    nss_ca_trust_evidence,
     oidc_authorization_request_observation,
     oidc_http_error_category,
     oidc_response_correlation,
@@ -31,6 +35,45 @@ from scripts.quickstart_browser_launcher import (
 
 
 class BrowserDiagnosticTests(unittest.TestCase):
+    def test_nss_trust_evidence_binds_the_exact_ca_and_trust_flags(self) -> None:
+        certificate = "-----BEGIN CERTIFICATE-----\nsynthetic-ca\n-----END CERTIFICATE-----\n"
+        with tempfile.TemporaryDirectory(prefix="kordex-nss-evidence-") as temp:
+            ca_file = Path(temp) / "ca.crt"
+            ca_file.write_text(certificate, encoding="ascii")
+            listing = SimpleNamespace(returncode=0, stdout="KORDEX Quickstart ephemeral CA C,,\n", stderr="")
+            exported = SimpleNamespace(
+                returncode=0, stdout=certificate, stderr="private=must-not-be-retained",
+            )
+            with patch("scripts.quickstart_browser_launcher.subprocess.run", side_effect=(listing, exported)), \
+                    patch("scripts.quickstart_browser_launcher.ssl.PEM_cert_to_DER_cert", return_value=b"exact-ca-der"):
+                evidence = nss_ca_trust_evidence(
+                    Path(temp) / "nssdb", ca_file, nickname="KORDEX Quickstart ephemeral CA",
+                )
+        self.assertTrue(evidence["verified"])
+        self.assertTrue(evidence["certificateMatches"])
+        self.assertEqual(evidence["trustFlags"], "C,,")
+        serialized = json.dumps(evidence)
+        self.assertNotIn("synthetic-ca", serialized)
+        self.assertNotIn("private=must-not-be-retained", serialized)
+
+    def test_nss_trust_evidence_rejects_wrong_certificate_and_non_ca_trust(self) -> None:
+        certificate = "-----BEGIN CERTIFICATE-----\nsynthetic-ca\n-----END CERTIFICATE-----\n"
+        with tempfile.TemporaryDirectory(prefix="kordex-nss-rejection-") as temp:
+            ca_file = Path(temp) / "ca.crt"
+            ca_file.write_text(certificate, encoding="ascii")
+            for trust_flags, imported_der in (("C,,", b"different-cert"), ("P,,", b"exact-ca-der")):
+                listing = SimpleNamespace(
+                    returncode=0, stdout=f"KORDEX Quickstart ephemeral CA {trust_flags}\n", stderr="",
+                )
+                exported = SimpleNamespace(returncode=0, stdout=certificate, stderr="")
+                with self.subTest(trust_flags=trust_flags, imported_der=imported_der), \
+                        patch("scripts.quickstart_browser_launcher.subprocess.run", side_effect=(listing, exported)), \
+                        patch("scripts.quickstart_browser_launcher.ssl.PEM_cert_to_DER_cert", side_effect=(b"exact-ca-der", imported_der)):
+                    evidence = nss_ca_trust_evidence(
+                        Path(temp) / "nssdb", ca_file, nickname="KORDEX Quickstart ephemeral CA",
+                    )
+                self.assertFalse(evidence["verified"])
+
     def test_browser_home_and_profile_are_unique_for_each_journey(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kordex-browser-paths-") as temp:
             parent = Path(temp)
@@ -328,6 +371,28 @@ class QuickstartBrowserLauncherTests(unittest.TestCase):
                 owner = Path("/proc") / str(browser_pid)
                 self.assertEqual(str((owner / "exe").resolve()), str(Path(chrome).resolve()))
                 self.assertEqual(owner.stat().st_uid, os.getuid())
+                identity = chromium_process_identity(
+                    expected_executable=chrome,
+                    profile=profile,
+                    expected_home=root / "browser-home",
+                )
+                self.assertTrue(identity["verified"], identity)
+                self.assertEqual(identity["pid"], browser_pid)
+                self.assertTrue(identity["profileMatches"])
+                self.assertTrue(identity["homeMatches"])
+                self.assertTrue(identity["tlsBypassFlagsAbsent"])
+                self.assertEqual(len(identity["executableSha256"]), 64)
+                serialized_identity = json.dumps(identity)
+                for unsafe_field in ("cmdline", "environment", "--user-data-dir=", "private-state"):
+                    self.assertNotIn(unsafe_field, serialized_identity)
+                wrong_process_identity = chromium_process_identity(
+                    expected_executable=chrome,
+                    profile=root / "stale-profile",
+                    expected_home=root / "browser-home",
+                )
+                self.assertFalse(wrong_process_identity["verified"])
+                self.assertFalse(wrong_process_identity.get("profileMatches", True))
+                self.assertNotIn("--user-data-dir", json.dumps(wrong_process_identity))
                 raw_args = (owner / "cmdline").read_bytes().split(b"\0")
                 process_args = [arg.decode("utf-8", "replace") for arg in raw_args if arg]
                 if f"--user-data-dir={profile}" not in process_args:

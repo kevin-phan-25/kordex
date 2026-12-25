@@ -13,6 +13,25 @@ on:
         type: boolean
         required: true
         default: false
+      restart_scenario:
+        description: Isolated Quickstart authentication restart condition (ignored unless this workflow is manually dispatched)
+        type: choice
+        required: true
+        default: combined
+        options:
+          - baseline
+          - postgres-only
+          - api-only
+          - agent-only
+          - combined
+      keycloak_variant:
+        description: Locked Quickstart Keycloak or isolated database-health diagnostic derivative
+        type: choice
+        required: true
+        default: locked
+        options:
+          - locked
+          - db-health
 permissions:
   contents: read
 jobs:
@@ -1094,6 +1113,8 @@ jobs:
           PY
       - name: Verify browser survives Quickstart CLI pseudo-terminal cleanup
         run: python3 -m unittest tests.integration.test_quickstart_browser_launcher -v
+      - name: Verify isolated restart-matrix selection fails closed
+        run: python3 -m unittest tests.integration.test_quickstart_restart_matrix -v
       - name: Verify Keycloak Quickstart TOTP seed handling
         run: python3 -m unittest tests.integration.test_keycloak_totp -v
       - name: Verify isolated async Playwright API TLS trust and rejection
@@ -1193,7 +1214,38 @@ jobs:
               json.dumps(records, sort_keys=True, indent=2) + "\n", encoding="utf-8",
           )
           PY
+      - name: Build isolated Keycloak database-health diagnostic derivative
+        if: github.event_name == 'workflow_dispatch' && inputs.keycloak_variant == 'db-health'
+        run: |
+          set -euo pipefail
+          locked_image="$(python3 - <<'PY'
+          import json
+          with open("scripts/quickstart-images.lock.json", encoding="utf-8") as source:
+              print(json.load(source)["images"]["keycloak"]["reference"])
+          PY
+          )"
+          [[ "$locked_image" =~ @sha256:[0-9a-f]{64}$ ]]
+          diagnostic_context="$RUNNER_TEMP/keycloak-db-health-context"
+          mkdir -p "$diagnostic_context"
+          printf 'FROM %s\nRUN /opt/keycloak/bin/kc.sh build --db=postgres --health-enabled=true --metrics-enabled=true\n' \
+            "$locked_image" > "$diagnostic_context/Containerfile"
+          docker buildx build --load \
+            -f "$diagnostic_context/Containerfile" \
+            -t localhost:5000/kordex-keycloak-diagnostic:ci "$diagnostic_context"
+          diagnostic_config="$(docker image inspect localhost:5000/kordex-keycloak-diagnostic:ci --format '{{.Id}}')"
+          [[ "$diagnostic_config" =~ ^sha256:[0-9a-f]{64}$ ]]
+          "$RUNNER_TEMP/kind" load docker-image localhost:5000/kordex-keycloak-diagnostic:ci --name kordex-qs-hub
+          hub_node="$("$RUNNER_TEMP/kind" get nodes --name kordex-qs-hub | head -n1)"
+          docker exec "$hub_node" crictl inspecti localhost:5000/kordex-keycloak-diagnostic:ci >/dev/null
+          {
+            echo "KORDEX_QS_KEYCLOAK_BASE_IMAGE=$locked_image"
+            echo "KORDEX_QS_KEYCLOAK_DIAGNOSTIC_IMAGE=localhost:5000/kordex-keycloak-diagnostic:ci"
+            echo "KORDEX_QS_KEYCLOAK_DIAGNOSTIC_CONFIG=$diagnostic_config"
+          } >> "$GITHUB_ENV"
       - name: "Exercise exact-source journey: browser login, three clusters, private route, mTLS relay, reconnect, uninstall"
+        env:
+          KORDEX_QS_RESTART_SCENARIO: ${{ github.event_name == 'workflow_dispatch' && inputs.restart_scenario || 'combined' }}
+          KORDEX_QS_KEYCLOAK_VARIANT: ${{ github.event_name == 'workflow_dispatch' && inputs.keycloak_variant || 'locked' }}
         run: python3 tests/integration/quickstart_customer_journey.py
       - name: Retain sanitized exact-source customer journey evidence
         if: always()
