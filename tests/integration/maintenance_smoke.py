@@ -29,6 +29,7 @@ import ssl
 import yaml
 from smoke_diagnostics import (
     admission_service_drained,
+    admission_service_snapshot,
     agent_inventory_sync_logged,
     create_private_evidence_directory,
     inventory_label_absent,
@@ -380,7 +381,10 @@ def admission_service_ready():
             return True
     return False
 
+last_admission_state = {}
+
 def admission_service_unavailable():
+    global last_admission_state
     selector = 'app.kubernetes.io/name=kordex-operator,app.kubernetes.io/instance=smoke'
     pod_result = subprocess.run([kubectl, '-n', namespace, 'get', 'pods', '-l', selector, '-o', 'json'],
         text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
@@ -402,11 +406,17 @@ def admission_service_unavailable():
         endpoint_slices = slice_list['items']
     except (json.JSONDecodeError, ValueError) as error:
         raise RuntimeError('kubectl returned invalid admission availability JSON') from error
+    last_admission_state = admission_service_snapshot(pods, endpoint_slices)
     return admission_service_drained(pods, endpoint_slices)
 
 def stop_operator():
     k('-n', namespace, 'scale', 'deployment/smoke-operator', '--replicas=0')
-    wait_for(admission_service_unavailable)
+    try:
+        wait_for(admission_service_unavailable)
+    except RuntimeError as error:
+        raise RuntimeError(
+            f'{error}; sanitized admission endpoint state={json.dumps(last_admission_state, sort_keys=True)}'
+        ) from error
     # The API-server webhook is fail-closed even when the serving Pod is down.
     # Refresh the Lease object each attempt so a concurrent legitimate agent
     # renewal is reported as a conflict and does not mask the outage result.
