@@ -184,7 +184,17 @@ func (s *Store) CreateNodeOperation(ctx context.Context, org, cluster string, in
 	if err != nil {
 		return NodeOperation{}, err
 	}
-	op, err := s.createOperationTx(ctx, tx, org, cluster, input, key, actor, requestID, admission{OrganizationLimits: policy.Limits})
+	op, err := s.createOperationTx(ctx, tx, org, cluster, input, key, actor, requestID, admission{
+		OrganizationLimits:               policy.Limits,
+		RequireIndependentManualApproval: s.RequireIndependentManualMaintenanceApproval,
+	})
+	if errors.Is(err, ErrIndependentApprovalRequired) {
+		// Persist the denial audit event while returning the stable policy error.
+		if commitErr := tx.Commit(ctx); commitErr != nil {
+			return op, commitErr
+		}
+		return op, err
+	}
 	if err != nil {
 		return op, err
 	}
@@ -242,6 +252,20 @@ FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&actual, &fleet, &site, &ui
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return empty, err
+	}
+	if options.RequireIndependentManualApproval && options.CampaignID == nil && input.Action != protocol.ValidateOnly {
+		metadata, marshalErr := json.Marshal(map[string]string{
+			"action":       input.Action,
+			"approvalPath": "campaign",
+			"decision":     "IndependentApprovalRequired",
+		})
+		if marshalErr != nil {
+			return empty, marshalErr
+		}
+		if auditErr := audit(ctx, tx, org, actor, "maintenance.manual_approval_required", input.OperationID, requestID, metadata); auditErr != nil {
+			return empty, auditErr
+		}
+		return empty, ErrIndependentApprovalRequired
 	}
 	if uid == nil || !fresh {
 		return empty, ErrStale

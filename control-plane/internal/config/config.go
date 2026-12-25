@@ -22,6 +22,7 @@ type Config struct {
 	OIDCAccessRequiredScopes                                      []string
 	RecoveryRequiredACR                                           string
 	RequireTwoPersonRecovery                                      bool
+	RequireIndependentManualMaintenanceApproval                   bool
 	AgentRenewalTrustLifetime                                     time.Duration
 	AllowBootstrap                                                bool
 }
@@ -65,6 +66,13 @@ func Load() (Config, error) {
 			return c, fmt.Errorf("KORDEX_REQUIRE_TWO_PERSON_RECOVERY must be true or false")
 		}
 		c.RequireTwoPersonRecovery = parsed
+	}
+	if value := os.Getenv("KORDEX_REQUIRE_INDEPENDENT_MANUAL_MAINTENANCE_APPROVAL"); value != "" {
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return c, fmt.Errorf("KORDEX_REQUIRE_INDEPENDENT_MANUAL_MAINTENANCE_APPROVAL must be true or false")
+		}
+		c.RequireIndependentManualMaintenanceApproval = parsed
 	}
 	if port := os.Getenv("PORT"); c.Address == "" && port != "" {
 		c.Address = ":" + port

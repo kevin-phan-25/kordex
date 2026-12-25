@@ -3831,6 +3831,7 @@
       },
       "post": {
         "operationId": "createNodeOperation",
+        "description": "When independent manual maintenance approval is enabled by the deployment, direct disruptive requests return 409 independent_approval_required and must use the independently approved campaign workflow. ValidateOnly remains available.",
         "security": [
           {
             "bootstrapBearer": []
@@ -3891,7 +3892,7 @@
             }
           },
           "409": {
-            "description": "Operation conflict or stale inventory",
+            "description": "Operation conflict, stale inventory, or independent approval required for direct disruptive maintenance",
             "content": {
               "application/json": {
                 "schema": {

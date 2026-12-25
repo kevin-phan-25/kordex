@@ -555,6 +555,9 @@ func TestK3sCampaignIssuesServersBeforeWorkersAndRefreshesSignedTransition(t *te
 	configureK3sCampaign(t, l, 2)
 	campaignRecord := l.create()
 	campaignRecord = l.control(campaignRecord, "approve", "independent-reviewer", "approver")
+	// The manual one-off guard must not bypass the campaign's existing
+	// operation-bound independent approval path.
+	l.db.RequireIndependentManualMaintenanceApproval = true
 
 	issueNext := func(wantNode, wantRole string, wantControlPlaneVersions []string) string {
 		t.Helper()
@@ -595,6 +598,45 @@ func TestK3sCampaignIssuesServersBeforeWorkersAndRefreshesSignedTransition(t *te
 	}
 	if got := l.get(campaignRecord.ID); got.Phase != "Succeeded" || got.Progress.Succeeded != 3 {
 		t.Fatalf("campaign did not reconcile all verified targets: %+v", got)
+	}
+}
+
+func TestManualDisruptiveOperationRequiresConfiguredIndependentApproval(t *testing.T) {
+	l := newCampaignLab(t, 1)
+	l.db.RequireIndependentManualMaintenanceApproval = true
+	cluster := l.clusters[0]
+	requestID := store.NewID()
+	disruptive := protocol.MaintenanceRequest{
+		OperationID: store.NewID(), NodeName: "worker", NodeUID: "node-" + cluster,
+		Action: protocol.DrainAndVerify, Policy: l.spec.Policies[0].Policy,
+	}
+	if _, err := l.db.CreateNodeOperation(l.ctx, l.org, cluster, disruptive, l.hub, "manual-operator", requestID); !errors.Is(err, store.ErrIndependentApprovalRequired) {
+		t.Fatalf("configured policy allowed direct disruptive operation: %v", err)
+	}
+	var operations, reservations int
+	if err := l.db.Pool.QueryRow(l.ctx, `SELECT count(*) FROM node_operations WHERE id=$1`, disruptive.OperationID).Scan(&operations); err != nil || operations != 0 {
+		t.Fatalf("blocked operation was persisted: count=%d err=%v", operations, err)
+	}
+	if err := l.db.Pool.QueryRow(l.ctx, `SELECT count(*) FROM operation_reservations WHERE cluster_id=$1 AND node_uid=$2 AND released_at IS NULL`, cluster, disruptive.NodeUID).Scan(&reservations); err != nil || reservations != 0 {
+		t.Fatalf("blocked operation created a reservation: count=%d err=%v", reservations, err)
+	}
+	var auditActor, auditAction, auditResource, auditRequest string
+	var metadataJSON []byte
+	if err := l.db.Pool.QueryRow(l.ctx, `SELECT actor,action,resource_id,request_id,metadata FROM audit_events WHERE organization_id=$1 AND action='maintenance.manual_approval_required' AND resource_id=$2`, l.org, disruptive.OperationID).Scan(&auditActor, &auditAction, &auditResource, &auditRequest, &metadataJSON); err != nil {
+		t.Fatal("approval denial was not durably audited:", err)
+	}
+	var metadata map[string]string
+	if err := json.Unmarshal(metadataJSON, &metadata); err != nil {
+		t.Fatal("decode approval denial audit metadata:", err)
+	}
+	if auditActor != "manual-operator" || auditAction != "maintenance.manual_approval_required" || auditResource != disruptive.OperationID || auditRequest != requestID || metadata["action"] != protocol.DrainAndVerify || metadata["approvalPath"] != "campaign" {
+		t.Fatalf("approval denial audit is not bound to the request: actor=%q action=%q resource=%q request=%q metadata=%v", auditActor, auditAction, auditResource, auditRequest, metadata)
+	}
+	validateOnly := disruptive
+	validateOnly.OperationID = store.NewID()
+	validateOnly.Action = protocol.ValidateOnly
+	if _, err := l.db.CreateNodeOperation(l.ctx, l.org, cluster, validateOnly, l.hub, "manual-operator", store.NewID()); err != nil {
+		t.Fatalf("ValidateOnly was incorrectly made dependent on independent approval: %v", err)
 	}
 }
 

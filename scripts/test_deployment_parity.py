@@ -772,6 +772,37 @@ class DeploymentParityTests(unittest.TestCase):
             values = resolved_env(objects, "agent")
             self.assertEqual(values.get("KORDEX_ENABLE_MAINTENANCE", "false"), "false")
 
+    def test_manual_independent_approval_policy_has_helm_kustomize_parity(self) -> None:
+        variable = "KORDEX_REQUIRE_INDEPENDENT_MANUAL_MAINTENANCE_APPROVAL"
+
+        def resolved_policy(objects: list[dict[str, Any]]) -> str:
+            deployment = deployment_components(objects)["api"]
+            config_maps = {item["metadata"]["name"]: item.get("data", {})
+                           for item in objects if item.get("kind") == "ConfigMap"}
+            env = next(item for item in deployment["spec"]["template"]["spec"]["containers"][0]["env"]
+                       if item["name"] == variable)
+            if "value" in env:
+                return env["value"]
+            reference = env["valueFrom"]["configMapKeyRef"]
+            return config_maps[reference["name"]][reference["key"]]
+
+        self.assertEqual(resolved_policy(self.helm_objects["control-plane"]), "false")
+        self.assertEqual(resolved_policy(self.kustom_hub), "false")
+        kustom_gke_lab = documents(run([
+            self.kubectl, "kustomize", "deployments/kustomize/hub/overlays/gke-private-lab",
+        ]))
+        self.assertEqual(resolved_policy(kustom_gke_lab), "false")
+
+        enabled_helm = documents(run([
+            self.helm, "template", "kordex-prod", "deployments/helm/kordex-control-plane",
+            "--namespace", "kordex-management",
+            "--set", "credentialsSecretName=kordex-hub-credentials",
+            "--set", "oidc.issuer=https://identity.example",
+            "--set", "oidc.audience=kordex",
+            "--set", "maintenance.requireIndependentManualApproval=true",
+        ]))
+        self.assertEqual(resolved_policy(enabled_helm), "true")
+
     def test_registration_replacement_keeps_permanent_cluster_identity(self) -> None:
         def selected_env(objects: list[dict[str, Any]], component: str, names: set[str]) -> dict[str, str]:
             deployment = deployment_components(objects).get(component)

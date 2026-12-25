@@ -8,6 +8,10 @@ ValidateOnly and DrainAndVerify are exposed by the default deployment, but campa
 
 ## Campaign contract
 
+### Direct one-off maintenance approval policy
+
+Deployments can opt in to independent approval for direct disruptive operation requests with `KORDEX_REQUIRE_INDEPENDENT_MANUAL_MAINTENANCE_APPROVAL=true` (Helm: `maintenance.requireIndependentManualApproval`; Kustomize: `requireIndependentManualMaintenanceApproval`). When enabled, the Hub rejects direct `POST /v1/organizations/{organizationID}/clusters/{clusterID}/operations` requests for actions other than `ValidateOnly` with HTTP 409 `independent_approval_required` and durably audits the decision. The caller must submit the action through the existing campaign workflow, whose approval binds to the plan generation, stage, epoch and target snapshot. The policy is enforced in Store admission, so API clients cannot bypass it. The setting defaults to `false` to preserve existing single-administrator deployments; explicitly setting it to `false` retains that mode. It does not gate observation, ValidateOnly, cancellation or authorized recovery, and it does not replace the Operator's local safety veto. This enforcement increment contributes to UPG-12 but does not complete that requirement or qualify an execution profile.
+
 POST `/v1/organizations/{org}/campaigns` accepts a caller-generated UUID `id` and `spec`. Repeating the same ID and normalized spec returns the existing campaign; another spec conflicts. PUT the campaign with its `revision` and replacement `spec` while Draft. Every mutation increments the revision and writes campaign history and organization audit records in the same transaction.
 
 GET `/v1/organizations/{org}/campaigns/{id}/operations` returns the campaign's signed operation records directly from the campaign relation, newest first, with standard `limit`/`offset` pagination. It covers cluster, fleet, and site target scopes without requiring the dashboard to fan out across clusters.

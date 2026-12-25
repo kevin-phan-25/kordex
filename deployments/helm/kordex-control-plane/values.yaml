@@ -31,6 +31,10 @@ recovery:
   # their audited policy. Enterprise deployments keep this enforcement locked.
   requireTwoPerson: true
   requiredACR: ""
+maintenance:
+  # When enabled, direct one-off disruptive requests must use the existing
+  # independently approved campaign workflow. ValidateOnly remains available.
+  requireIndependentManualApproval: false
 resources:
   requests:
     cpu: 100m
