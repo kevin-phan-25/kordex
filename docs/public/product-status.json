@@ -1,6 +1,9 @@
 {
-  "schemaVersion": 1,
-  "lastUpdated": "2026-12-02",
+  "schemaVersion": 2,
+  "lastUpdated": "2026-12-25",
+  "snapshotApproval": "PENDING_OWNER_REVIEW",
+  "evidenceRevision": "b05d2dedf3a88cdec3b8ac2901e91c9d3a8504c8",
+  "evidenceAsOf": "2026-12-25",
   "product": {
     "id": "kordex-fleet-platform",
     "name": "Kordex Fleet Platform",
@@ -10,6 +13,15 @@
       "role": "Authenticated infrastructure operations console"
     },
     "standalonePublicWebsiteRepository": "https://github.com/kevin-phan-25/kordex-dashboard"
+  },
+  "releaseAuthorization": {
+    "status": "NOT_AUTHORIZED",
+    "publicDistributionAllowed": false,
+    "ownerApproval": null,
+    "communityLicense": "PENDING_OWNER_DECISION",
+    "redistribution": "PENDING_OWNER_DECISION",
+    "formalLegalReview": "PENDING",
+    "correspondingSourceDelivery": "NOT_VERIFIED"
   },
   "qualification": {
     "milestone": "M3",
@@ -30,85 +42,147 @@
       "productionQualified": false
     }
   },
-  "implementedCapabilities": [
+  "capabilities": [
     {
       "id": "cluster-and-node-inventory",
       "implementation": "IMPLEMENTED",
-      "evidence": "README.md"
+      "api": "AVAILABLE",
+      "cli": "PARTIAL",
+      "dashboard": "AVAILABLE",
+      "featureGate": "CONDITIONAL",
+      "qualification": "HISTORICAL_SCOPED_EVIDENCE",
+      "releaseAuthorization": "NOT_AUTHORIZED",
+      "evidence": [
+        {"path": "README.md", "sourceRevision": "b05d2dedf3a88cdec3b8ac2901e91c9d3a8504c8", "asOf": "2026-12-25"},
+        {"path": "docs/community-preview-readiness.md", "sourceRevision": "ba62d8df9c32ac52da290a54e4a433969b8f3f80", "asOf": "2026-12-22"}
+      ],
+      "limitations": "Current-source packaged fleet qualification has not been re-established by this snapshot. CLI support is limited to onboarding and selected diagnostics."
     },
     {
       "id": "approval-driven-maintenance-campaigns",
       "implementation": "IMPLEMENTED",
-      "evidence": "docs/campaigns.md"
+      "api": "AVAILABLE",
+      "cli": "PARTIAL",
+      "dashboard": "AVAILABLE",
+      "featureGate": "CONDITIONAL",
+      "qualification": "HISTORICAL_SCOPED_EVIDENCE",
+      "releaseAuthorization": "NOT_AUTHORIZED",
+      "evidence": [
+        {"path": "docs/campaigns.md", "sourceRevision": "b05d2dedf3a88cdec3b8ac2901e91c9d3a8504c8", "asOf": "2026-12-25"},
+        {"path": "docs/community-preview-readiness.md", "sourceRevision": "ba62d8df9c32ac52da290a54e4a433969b8f3f80", "asOf": "2026-12-22"}
+      ],
+      "limitations": "Execution remains subject to signed authorization, local Operator safety, and the configured maintenance gates. CLI campaign parity is partial."
     },
     {
       "id": "stateless-worker-drain-and-recovery",
       "implementation": "IMPLEMENTED",
-      "evidence": "docs/campaign-verification.md"
+      "api": "AVAILABLE",
+      "cli": "PARTIAL",
+      "dashboard": "AVAILABLE",
+      "featureGate": "CONDITIONAL",
+      "qualification": "HISTORICAL_SCOPED_EVIDENCE",
+      "releaseAuthorization": "NOT_AUTHORIZED",
+      "evidence": [
+        {"path": "docs/campaign-verification.md", "sourceRevision": "b05d2dedf3a88cdec3b8ac2901e91c9d3a8504c8", "asOf": "2026-12-25"},
+        {"path": "docs/community-preview-readiness.md", "sourceRevision": "ba62d8df9c32ac52da290a54e4a433969b8f3f80", "asOf": "2026-12-22"}
+      ],
+      "limitations": "Historical disposable-Kind evidence is limited to its recorded scenario and source. It is not host, kernel, Kubernetes-version, or provider-upgrade qualification."
     },
     {
       "id": "workload-and-storage-safety-observations",
       "implementation": "IMPLEMENTED",
-      "evidence": "dashboard/README.md"
-    }
-  ],
-  "demonstratedCapabilities": [
-    {
-      "id": "stateless-worker-drain-and-recovery",
-      "demonstration": "DEMONSTRATED_ON_DISPOSABLE_KIND_CLUSTER",
-      "evidence": "docs/campaign-verification.md",
-      "qualification": "NOT_REAL_HOST_QUALIFICATION"
-    }
-  ],
-  "qualificationPendingCapabilities": [
-    {
-      "id": "debian-13-host-package-upgrade-and-recovery",
-      "qualification": "PENDING",
-      "requiredRealHostRows": 11
+      "api": "AVAILABLE",
+      "cli": "PARTIAL",
+      "dashboard": "AVAILABLE",
+      "featureGate": "CONDITIONAL",
+      "qualification": "HISTORICAL_SCOPED_EVIDENCE",
+      "releaseAuthorization": "NOT_AUTHORIZED",
+      "evidence": [
+        {"path": "dashboard/README.md", "sourceRevision": "b05d2dedf3a88cdec3b8ac2901e91c9d3a8504c8", "asOf": "2026-12-25"},
+        {"path": "docs/community-preview-readiness.md", "sourceRevision": "ba62d8df9c32ac52da290a54e4a433969b8f3f80", "asOf": "2026-12-22"}
+      ],
+      "limitations": "Observed safety signals do not establish application-specific quorum safety or prove that every workload can relocate."
     },
     {
-      "id": "genuine-rhel-9.8-plus-host-package-upgrade-and-recovery",
-      "qualification": "PENDING",
-      "requiredRealHostRows": 11
+      "id": "host-package-kernel-and-reboot-upgrades",
+      "implementation": "PARTIAL",
+      "api": "BLOCKED_BY_GATE",
+      "cli": "PARTIAL",
+      "dashboard": "BLOCKED_BY_GATE",
+      "featureGate": "DISABLED",
+      "qualification": "NOT_QUALIFIED",
+      "releaseAuthorization": "NOT_AUTHORIZED",
+      "evidence": [
+        {"path": "docs/production-upgrade-requirements.md", "sourceRevision": "b05d2dedf3a88cdec3b8ac2901e91c9d3a8504c8", "asOf": "2026-12-25"},
+        {"path": "docs/KORDEX-UPGRADE-QUALIFICATION.md", "sourceRevision": "b05d2dedf3a88cdec3b8ac2901e91c9d3a8504c8", "asOf": "2026-12-25"}
+      ],
+      "limitations": "Host execution is disabled by default; no upgrade executor is production-qualified. M3 remains 0/22 accepted real-host rows."
     },
     {
-      "id": "gke-node-pool-upgrade",
-      "qualification": "PENDING_AFTER_M3",
-      "evidence": "docs/production-upgrade-requirements.md"
+      "id": "gke-node-pool-upgrades",
+      "implementation": "PARTIAL",
+      "api": "BLOCKED_BY_GATE",
+      "cli": "NOT_AVAILABLE",
+      "dashboard": "BLOCKED_BY_GATE",
+      "featureGate": "DISABLED",
+      "qualification": "NOT_QUALIFIED",
+      "releaseAuthorization": "NOT_AUTHORIZED",
+      "evidence": [
+        {"path": "docs/production-upgrade-requirements.md", "sourceRevision": "b05d2dedf3a88cdec3b8ac2901e91c9d3a8504c8", "asOf": "2026-12-25"},
+        {"path": "docs/gke-maintenance-validation.md", "sourceRevision": "b05d2dedf3a88cdec3b8ac2901e91c9d3a8504c8", "asOf": "2026-12-25"}
+      ],
+      "limitations": "Provider discovery and ValidateOnly evidence do not authorize or qualify a GKE node-pool upgrade."
     },
     {
-      "id": "disconnected-host-package-upgrade",
-      "qualification": "PENDING",
-      "evidence": "docs/production-upgrade-requirements.md"
-    }
-  ],
-  "plannedCapabilities": [],
-  "unsupportedCapabilities": [
-    {
-      "id": "eks-node-pool-upgrade",
-      "status": "UNSUPPORTED",
-      "evidence": "docs/production-upgrade-requirements.md"
+      "id": "offline-installation",
+      "implementation": "PARTIAL",
+      "api": "NOT_APPLICABLE",
+      "cli": "PARTIAL",
+      "dashboard": "NOT_APPLICABLE",
+      "featureGate": "CONDITIONAL",
+      "qualification": "NOT_QUALIFIED",
+      "releaseAuthorization": "NOT_AUTHORIZED",
+      "evidence": [
+        {"path": "docs/air-gapped-deployment.md", "sourceRevision": "b05d2dedf3a88cdec3b8ac2901e91c9d3a8504c8", "asOf": "2026-12-25"},
+        {"path": "docs/community-capability-matrix.md", "sourceRevision": "b05d2dedf3a88cdec3b8ac2901e91c9d3a8504c8", "asOf": "2026-12-25"}
+      ],
+      "limitations": "Packaging and offline verification code exist; full source-free installation with external egress denied is not qualified."
     },
     {
-      "id": "aks-node-pool-upgrade",
-      "status": "UNSUPPORTED",
-      "evidence": "docs/production-upgrade-requirements.md"
+      "id": "eks-and-aks-provider-upgrades",
+      "implementation": "UNSUPPORTED",
+      "api": "NOT_AVAILABLE",
+      "cli": "NOT_AVAILABLE",
+      "dashboard": "NOT_AVAILABLE",
+      "featureGate": "DISABLED",
+      "qualification": "UNSUPPORTED",
+      "releaseAuthorization": "NOT_AUTHORIZED",
+      "evidence": [
+        {"path": "docs/production-upgrade-requirements.md", "sourceRevision": "b05d2dedf3a88cdec3b8ac2901e91c9d3a8504c8", "asOf": "2026-12-25"}
+      ],
+      "limitations": "No production-qualified EKS or AKS node-pool upgrade capability is provided."
     },
     {
-      "id": "ceph-osd-maintenance",
-      "status": "UNSUPPORTED",
-      "evidence": "docs/campaigns.md"
-    },
-    {
-      "id": "arbitrary-host-command-execution",
-      "status": "UNSUPPORTED",
-      "evidence": "docs/production-upgrade-requirements.md"
+      "id": "enterprise-governance-and-commercial-integrations",
+      "implementation": "UNSUPPORTED",
+      "api": "NOT_AVAILABLE",
+      "cli": "NOT_AVAILABLE",
+      "dashboard": "NOT_AVAILABLE",
+      "featureGate": "DISABLED",
+      "qualification": "UNSUPPORTED",
+      "releaseAuthorization": "NOT_AUTHORIZED",
+      "evidence": [
+        {"path": "README.md", "sourceRevision": "b05d2dedf3a88cdec3b8ac2901e91c9d3a8504c8", "asOf": "2026-12-25"},
+        {"path": "docs/community-capability-matrix.md", "sourceRevision": "b05d2dedf3a88cdec3b8ac2901e91c9d3a8504c8", "asOf": "2026-12-25"}
+      ],
+      "limitations": "Community does not include private Enterprise implementation or artifacts. Fundamental Community safety controls remain available."
     }
   ],
   "publicEvidenceReferences": [
     "docs/production-upgrade-requirements.md",
     "tests/integration/host_upgrade_failure_matrix.json",
     "scripts/m3_qualification.py",
-    "docs/campaign-verification.md"
+    "docs/community-capability-matrix.md",
+    "docs/community-preview-readiness.md"
   ]
 }
