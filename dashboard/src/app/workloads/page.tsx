@@ -209,10 +209,14 @@ export default async function WorkloadsPage({
               <StatTile
                 label="Unhealthy pods"
                 value={summary.unhealthyPods}
-                detail="Verified active issue evidence"
+                detail={
+                  summary.unhealthyPods > summary.affectedPods
+                    ? `${summary.affectedPods} active issue · ${summary.unhealthyPods - summary.affectedPods} retained failed`
+                    : 'Verified active issue evidence'
+                }
                 icon={<ShieldAlert size={14} />}
                 tone={summary.unhealthyPods > 0 ? 'critical' : 'healthy'}
-                href={podLinks(undefined, 'Unhealthy', 'Active')}
+                href={podLinks(undefined, 'Unhealthy', summary.unhealthyPods > summary.affectedPods ? 'All' : 'Active')}
               />
               <StatTile
                 label="Pending pods"

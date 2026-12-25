@@ -163,6 +163,7 @@ export function ProductionSafetyVisualizer({
   const signals = buildProductionSafetySignals({snapshot, readiness, controlPlaneCount})
   const blockingCount = signals.filter(s => s.state === 'blocked').length
   const warningCount = signals.filter(s => s.state === 'warning').length
+  const unknownCount = signals.filter(s => s.state === 'unknown').length
 
   return (
     <section className="card workload-section" aria-labelledby="production-safety-heading">
@@ -174,8 +175,8 @@ export function ProductionSafetyVisualizer({
           </div>
         </div>
         <Status
-          value={blockingCount > 0 ? 'Blocked' : warningCount > 0 ? 'Warning' : 'Healthy'}
-          label={blockingCount > 0 ? `${blockingCount} safety gate${blockingCount === 1 ? '' : 's'} blocking` : warningCount > 0 ? `${warningCount} advisory notice${warningCount === 1 ? '' : 's'}` : 'Preflight clear'}
+          value={blockingCount > 0 ? 'Blocked' : warningCount > 0 ? 'Warning' : unknownCount > 0 ? 'Unknown' : 'Healthy'}
+          label={blockingCount > 0 ? `${blockingCount} safety gate${blockingCount === 1 ? '' : 's'} blocking` : warningCount > 0 ? `${warningCount} advisory notice${warningCount === 1 ? '' : 's'}` : unknownCount > 0 ? 'Preflight unknown' : 'Preflight clear'}
         />
       </div>
       <div className="card-body">
@@ -227,10 +228,16 @@ export function ProductionSafetyVisualizer({
           </details>
         )}
 
-        {blockingCount === 0 && warningCount === 0 && (
+        {blockingCount === 0 && warningCount === 0 && unknownCount === 0 && (
           <div className="banner info" style={{marginTop: 12, marginBottom: 0}}>
             <CheckCircle2 size={14} aria-hidden="true" />
             <span>Advisory safety signals are clear. The cluster-local Operator always performs fresh live checks before any node drain or upgrade.</span>
+          </div>
+        )}
+        {blockingCount === 0 && warningCount === 0 && unknownCount > 0 && (
+          <div className="banner warning" style={{marginTop: 12, marginBottom: 0}}>
+            <AlertTriangle size={14} aria-hidden="true" />
+            <span>Safety signals cannot be verified while cluster observations are stale or incomplete. Unknown is not healthy; restore fresh Agent reporting before evaluating maintenance.</span>
           </div>
         )}
       </div>
