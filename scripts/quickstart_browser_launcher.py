@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-import html
 from datetime import datetime, timezone
-import shlex
+import html
 import re
+import shlex
+import shutil
+import tempfile
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -217,6 +219,17 @@ def select_oidc_flow_page(pages: list[object], *, ignore_callback_page_ids: set[
     return None
 
 
+def new_browser_isolation_dirs(parent: Path) -> tuple[Path, Path]:
+    """Allocate unique per-journey Chromium profile and HOME directories."""
+    profile = Path(tempfile.mkdtemp(prefix="chromium-profile-", dir=parent))
+    try:
+        browser_home = Path(tempfile.mkdtemp(prefix="browser-home-", dir=parent))
+    except OSError:
+        shutil.rmtree(profile, ignore_errors=True)
+        raise
+    return profile, browser_home
+
+
 def browser_launcher_script(
     chrome: str, nss_db: Path, profile: Path, ca_file: Path,
     pending_url_file: Path | None = None,
@@ -253,6 +266,81 @@ def browser_launcher_script(
         f"if ! certutil -L -d {q('sql:' + str(nss_db))} -n 'KORDEX Quickstart ephemeral CA' >/dev/null 2>&1; then\n"
         f"  certutil -A -d {q('sql:' + str(nss_db))} -n 'KORDEX Quickstart ephemeral CA' -t 'C,,' -i {q(str(ca_file))}\n"
         "fi\n"
+        "set +e\n"
+        "python3 - " + q(chrome) + " " + q(str(profile)) + " <<'PY'\n"
+        "import pathlib, re, socket, sys\n"
+        "expected_exe = str(pathlib.Path(sys.argv[1]).resolve())\n"
+        "expected_profile = str(pathlib.Path(sys.argv[2]).resolve())\n"
+        "port_hex = format(9222, '04X')\n"
+        "inodes = set()\n"
+        "try:\n"
+        "    rows = pathlib.Path('/proc/net/tcp').read_text(encoding='ascii').splitlines()[1:]\n"
+        "except OSError:\n"
+        "    sys.exit(20)\n"
+        "for row in rows:\n"
+        "    fields = row.split()\n"
+        "    if len(fields) > 9 and fields[1] == '0100007F:' + port_hex and fields[3] == '0A':\n"
+        "        inodes.add(fields[9])\n"
+        "if not inodes:\n"
+        "    probe = socket.socket()\n"
+        "    try:\n"
+        "        probe.bind(('127.0.0.1', 9222))\n"
+        "    except OSError:\n"
+        "        sys.exit(20)\n"
+        "    finally:\n"
+        "        probe.close()\n"
+        "    sys.exit(10)  # The loopback port is free; every other result fails closed.\n"
+        "owners = set()\n"
+        "for proc in pathlib.Path('/proc').iterdir():\n"
+        "    if not proc.name.isdigit():\n"
+        "        continue\n"
+        "    try:\n"
+        "        for fd in (proc / 'fd').iterdir():\n"
+        "            try:\n"
+        "                link = __import__('os').readlink(fd)\n"
+        "            except OSError:\n"
+        "                continue\n"
+        "            if link.startswith('socket:[') and link[8:-1] in inodes:\n"
+        "                owners.add(int(proc.name))\n"
+        "                break\n"
+        "    except (OSError, PermissionError):\n"
+        "        continue\n"
+        "if len(owners) != 1:\n"
+        "    sys.exit(21)\n"
+        "pid = owners.pop()\n"
+        "proc = pathlib.Path('/proc') / str(pid)\n"
+        "try:\n"
+        "    if proc.stat().st_uid != __import__('os').getuid():\n"
+        "        sys.exit(22)\n"
+        "    if str((proc / 'exe').resolve(strict=True)) != expected_exe:\n"
+        "        sys.exit(23)\n"
+        "    raw_arguments = (proc / 'cmdline').read_bytes().split(b'\\0')\n"
+        "    arguments = [value.decode('utf-8', 'replace') for value in raw_arguments if value]\n"
+        "except OSError:\n"
+        "    sys.exit(24)\n"
+        "expected_argument = '--user-data-dir=' + expected_profile\n"
+        "if expected_argument not in arguments:\n"
+        "    # Chromium may rewrite argv[0] into a single process-title string.\n"
+        "    title = ' '.join(arguments)\n"
+        "    boundary = r'(?:^|\\s)' + re.escape(expected_argument) + r'(?=\\s|$)'\n"
+        "    if not re.search(boundary, title):\n"
+        "        sys.exit(25)\n"
+        "sys.exit(0)\n"
+        "PY\n"
+        "owner_status=$?\n"
+        "set -e\n"
+        "if [[ $owner_status -eq 0 ]]; then\n"
+        "  python3 - <<'PY'\n"
+        "import json, urllib.request\n"
+        "with urllib.request.urlopen('http://127.0.0.1:9222/json/version', timeout=1) as response:\n"
+        "    version = json.load(response)\n"
+        "if not str(version.get('Browser', '')).startswith(('Chrome/', 'HeadlessChrome/')):\n"
+        "    raise SystemExit(1)\n"
+        "PY\n"
+        "elif [[ $owner_status -ne 10 ]]; then\n"
+        "  echo 'Refusing to reuse the local Chromium control port because its process or profile is not this Quickstart browser.' >&2\n"
+        "  exit 78\n"
+        "fi\n"
         "python3 - \"$1\" " + q(str(pending_url_file)) + " <<'PY'\n"
         "import os, pathlib, sys\n"
         "target = sys.argv[1]\n"
@@ -268,11 +356,6 @@ def browser_launcher_script(
         "finally:\n"
         "    temporary.unlink(missing_ok=True)\n"
         "PY\n"
-        "if python3 - >/dev/null 2>&1 <<'PY'\n"
-        "import urllib.request\n"
-        "with urllib.request.urlopen('http://127.0.0.1:9222/json/version', timeout=0.5):\n"
-        "    pass\n"
-        "PY\n"
-        "then exit 0; fi\n"
+        "if [[ $owner_status -eq 0 ]]; then exit 0; fi\n"
         f"exec setsid --fork --wait {chrome_command} about:blank </dev/null >/dev/null 2>&1\n"
     )

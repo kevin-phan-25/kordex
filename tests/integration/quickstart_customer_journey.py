@@ -38,6 +38,7 @@ from scripts import kordex_quickstart as quickstart  # noqa: E402
 from scripts.local_oidc_common import KeycloakAdmin, ensure_recovery_acr_configuration  # noqa: E402
 from scripts.quickstart_browser_launcher import (  # noqa: E402
     browser_launcher_script,
+    new_browser_isolation_dirs,
     chromium_network_error_code,
     oidc_authorization_request_observation,
     oidc_http_error_category,
@@ -395,8 +396,7 @@ class OIDCBrowser:
     def __init__(self, state_dir: Path):
         self.state_dir = state_dir
         self.launcher = OUT / "launch-browser"
-        self.profile = OUT / "chromium-profile"
-        self.browser_home = OUT / "browser-home"
+        self.profile, self.browser_home = new_browser_isolation_dirs(OUT)
         self.pending_browser_url = OUT / "browser-pending-url"
         chrome = os.environ["PLAYWRIGHT_CHROMIUM"]
         nss_db = self.browser_home / ".pki/nssdb"
