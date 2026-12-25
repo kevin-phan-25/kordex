@@ -1355,6 +1355,12 @@ class CommunityReleaseContractTests(unittest.TestCase):
             self.assertTrue((output / "docs/community-quickstart.md").is_file())
             self.assertTrue((output / "docs/community-uninstall.md").is_file())
             self.assertTrue((output / "docs/community-capability-matrix.md").is_file())
+            self.assertTrue((output / "docs/outbound-proxy.md").is_file())
+            packaged_status = output / "docs/product-status.json"
+            self.assertEqual(
+                packaged_status.read_bytes(),
+                (SOURCE_ROOT / "docs/public/product-status.json").read_bytes(),
+            )
             for name in ("community-preview-readiness.md", "community-troubleshooting.md",
                          "community-upgrades.md", "community-backup-restore.md",
                          "community-known-limitations.md", "agent-registration-recovery.md"):
@@ -1388,6 +1394,7 @@ class CommunityReleaseContractTests(unittest.TestCase):
             self.assertEqual(manifest["installers"]["backupRestore"], "docs/community-backup-restore.md")
             self.assertEqual(manifest["installers"]["knownLimitations"], "docs/community-known-limitations.md")
             capability_matrix = (output / "docs/community-capability-matrix.md").read_text()
+            self.assertIn("](product-status.json)", capability_matrix)
             self.assertIn(f"Candidate: `{release.RELEASE_TAG}`", capability_matrix)
             self.assertIn(f"Source revision: `{release.SOURCE_COMMIT}`", capability_matrix)
             self.assertIn("Kubernetes Orchestrated Reliable Delegation with Enforced eXecution",

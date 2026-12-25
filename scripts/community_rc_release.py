@@ -810,7 +810,8 @@ _BUNDLE_DOCUMENTS = {
     "community-release-supply-chain.md", "community-troubleshooting.md",
     "community-uninstall.md", "community-upgrades.md", "installer-preflight.md",
     "kordex-doctor.md", "kustomize-hub.md", "portable-private-relay.md",
-    "remote-multisite-onboarding.md", "secure-diagnostics.md",
+    "remote-multisite-onboarding.md", "secure-diagnostics.md", "product-status.json",
+    "outbound-proxy.md",
 }
 _BUNDLE_TOOLS = {
     "backup-postgres.sh", "community-local-build-tools.json", "kordex", "kordex-doctor",
@@ -1610,11 +1611,15 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
                  "installer-preflight.md", "remote-multisite-onboarding.md",
                  "portable-private-relay.md", "kordex-doctor.md",
                  "agent-registration-recovery.md", "deployment-profiles.md",
-                 "community-compliance-evidence.md"):
+                 "community-compliance-evidence.md", "outbound-proxy.md"):
         source_doc = docs_root / "docs" / name
         if source_doc.is_symlink() or not source_doc.is_file():
             raise ReleaseError(f"customer-facing Community document is missing: {name}")
         shutil.copyfile(source_doc, docs_dir / name)
+    status_source = docs_root / "docs" / "public" / "product-status.json"
+    if status_source.is_symlink() or not status_source.is_file():
+        raise ReleaseError("public product-status snapshot is missing or unsafe")
+    shutil.copyfile(status_source, docs_dir / "product-status.json")
     profile_doc = docs_dir / "deployment-profiles.md"
     profile_text = profile_doc.read_text(encoding="utf-8")
     profile_doc.write_text(profile_text.replace(
@@ -1654,6 +1659,9 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
         f"# Community Preview capability matrix\n\nCandidate: `{tag}`\n\n"
         f"Source revision: `{source_commit}`\n\n",
         1,
+    )
+    capability_text = capability_text.replace(
+        "(public/product-status.json)", "(product-status.json)", 1
     )
     (docs_dir / "community-capability-matrix.md").write_text(capability_text, encoding="utf-8")
     hub_guide = docs_root / "docs" / "kustomize-hub.md"
