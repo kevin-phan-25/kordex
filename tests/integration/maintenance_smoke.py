@@ -1148,6 +1148,16 @@ func main() { _, key, err := ed25519.GenerateKey(rand.Reader); if err != nil { p
 
         active_registration_id = cluster_id
         agent_runtime_env = agent_env
+        # New maintenance admission requires a cluster-pinned Operator key so
+        # the Hub can validate terminal safety receipts. Provision it for both
+        # the bootstrap and OIDC variants of this disposable smoke fixture.
+        # The bootstrap bearer is an API bootstrap principal, not an
+        # organization membership, so grant it the administrator role through
+        # the supported membership API before pinning the key.
+        call('PUT', prefix+'/memberships', {'subject': 'bootstrap-admin', 'role': 'administrator'})
+        recovery_public_key = command(['openssl', 'pkey', '-in', str(recovery_signer_key), '-pubout'])
+        call('PUT', prefix+'/clusters/'+cluster_id+'/registration-recovery-operator-key',
+             {'publicKeyPem': recovery_public_key})
         if os.environ.get('KORDEX_SMOKE_REQUIRE_AUTHORIZED_RECOVERY') == 'true':
             # Exercise the production OIDC verifier, not bootstrap-token actor
             # impersonation. The local test issuer signs distinct subjects; the
@@ -1157,17 +1167,10 @@ func main() { _, key, err := ed25519.GenerateKey(rand.Reader); if err != nil { p
             if database_query.get('sslmode') != ['verify-full'] or not database_query.get('sslrootcert'):
                 raise RuntimeError('authorized recovery smoke requires PostgreSQL sslmode=verify-full with sslrootcert')
             operator_subject, approver_subject = str(uuid.uuid4()), str(uuid.uuid4())
-            # The legacy loopback bootstrap bearer is an API bootstrap
-            # principal, not an organization membership. Grant it an explicit
-            # disposable organization administrator role through the supported
-            # membership API before calling the administrator-only key pinning
-            # endpoint. Recovery authorization below uses only OIDC subjects.
-            call('PUT', prefix+'/memberships', {'subject': 'bootstrap-admin', 'role': 'administrator'})
+            # Recovery authorization uses distinct OIDC subjects; only the
+            # disposable Operator-key pin above uses the bootstrap principal.
             call('PUT', prefix+'/memberships', {'subject': operator_subject, 'role': 'operator'})
             call('PUT', prefix+'/memberships', {'subject': approver_subject, 'role': 'approver'})
-            recovery_public_key = command(['openssl', 'pkey', '-in', str(recovery_signer_key), '-pubout'])
-            call('PUT', prefix+'/clusters/'+cluster_id+'/registration-recovery-operator-key',
-                 {'publicKeyPem': recovery_public_key})
             issuer, issuer_ca, issuer_tls = tls_test_issuer(directory)
             stop(control_process)
             oidc_env = dict(env, KORDEX_LOCAL_DEVELOPMENT='false', KORDEX_OIDC_ISSUER=issuer,
