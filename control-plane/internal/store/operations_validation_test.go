@@ -457,6 +457,40 @@ func TestOperationCheckpointAuditCapturesOnlyCheckpointChanges(t *testing.T) {
 	}
 }
 
+func TestTerminalPhaseAuditMetadataDurablyBindsSafetyReceipt(t *testing.T) {
+	report := validOperationReport("Succeeded", nil, nil)
+	report.AgentAttestation = &protocol.OperationReportAttestation{KeyID: "agent-key", Signature: "agent-signature"}
+	report.OperatorAttestation = &protocol.OperationReportAttestation{KeyID: "operator-key", Signature: "operator-signature"}
+	report.SafetyEvidence = &protocol.OperationSafetyEvidence{Kind: protocol.OperationSafetyNoMutation, OperationID: report.OperationID, ReportSequence: report.Sequence}
+
+	for _, event := range report.Events[:len(report.Events)-1] {
+		metadata, err := operationPhaseAuditMetadata(event, report)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]json.RawMessage
+		if err = json.Unmarshal(metadata, &fields); err != nil {
+			t.Fatal(err)
+		}
+		if _, exists := fields["safetyEvidence"]; exists {
+			t.Fatal("nonterminal phase audit unexpectedly contains terminal safety receipt")
+		}
+	}
+	metadata, err := operationPhaseAuditMetadata(report.Events[len(report.Events)-1], report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err = json.Unmarshal(metadata, &fields); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"safetyEvidence", "operatorAttestation", "agentAttestation"} {
+		if len(fields[key]) == 0 || string(fields[key]) == "null" {
+			t.Fatalf("terminal audit record omitted %s: %s", key, metadata)
+		}
+	}
+}
+
 func validOperationReport(phase string, checkpoint *protocol.UpgradeCheckpoint, previous *protocol.OperationReport) protocol.OperationReport {
 	report := protocol.OperationReport{OperationID: "123e4567-e89b-12d3-a456-426614174000", Sequence: 1, Phase: phase, Reason: "test"}
 	if previous != nil {

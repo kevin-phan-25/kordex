@@ -140,6 +140,35 @@ func operationCheckpointAudit(report protocol.OperationReport, previous *protoco
 	return action, json.RawMessage(encoded), true, nil
 }
 
+// operationPhaseAuditMetadata binds a terminal local safety receipt to the
+// immutable phase event in the organization audit chain. The receipt remains
+// verifiable after node_operations.status advances into later recovery state.
+func operationPhaseAuditMetadata(event protocol.PhaseEvent, report protocol.OperationReport) (json.RawMessage, error) {
+	metadata, err := json.Marshal(event)
+	if err != nil {
+		return nil, err
+	}
+	if event.Sequence != report.Sequence || event.Phase != report.Phase || !protocol.TerminalPhase(report.Phase) || report.SafetyEvidence == nil {
+		return metadata, nil
+	}
+	var fields map[string]json.RawMessage
+	if err = json.Unmarshal(metadata, &fields); err != nil {
+		return nil, err
+	}
+	for key, value := range map[string]any{
+		"agentAttestation":    report.AgentAttestation,
+		"operatorAttestation": report.OperatorAttestation,
+		"safetyEvidence":      report.SafetyEvidence,
+	} {
+		encoded, marshalErr := json.Marshal(value)
+		if marshalErr != nil {
+			return nil, marshalErr
+		}
+		fields[key] = encoded
+	}
+	return json.Marshal(fields)
+}
+
 const operationColumns = "id,organization_id,cluster_id,request,command,phase,sequence,status,expires_at,delivered_at,created_at,campaign_id,cancel_requested_at"
 
 func expireUndelivered(ctx context.Context, tx pgx.Tx, cluster, org, requestID string) error {
@@ -513,7 +542,7 @@ func (s *Store) SyncNodeOperations(ctx context.Context, cluster, key, nonce stri
 			if event.Sequence <= op.Sequence {
 				continue
 			}
-			metadata, err := json.Marshal(event)
+			metadata, err := operationPhaseAuditMetadata(event, report)
 			if err != nil {
 				return result, err
 			}

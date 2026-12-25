@@ -367,6 +367,15 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 	if err != nil || len(done.Commands) != 0 || done.Acknowledged[op.ID] != 4 {
 		t.Fatalf("completion did not release central capacity: %v", err)
 	}
+	var terminalAuditMetadata json.RawMessage
+	var terminalAuditHasHash bool
+	if err = db.Pool.QueryRow(ctx, `SELECT metadata,event_hash IS NOT NULL FROM audit_events WHERE resource_id=$1 AND action='maintenance.Succeeded' ORDER BY id DESC LIMIT 1`, op.ID).Scan(&terminalAuditMetadata, &terminalAuditHasHash); err != nil {
+		t.Fatalf("terminal safety receipt was not written to the durable audit chain: %v", err)
+	}
+	var terminalAuditFields map[string]json.RawMessage
+	if err = json.Unmarshal(terminalAuditMetadata, &terminalAuditFields); err != nil || !terminalAuditHasHash || len(terminalAuditFields["safetyEvidence"]) == 0 || len(terminalAuditFields["operatorAttestation"]) == 0 || len(terminalAuditFields["agentAttestation"]) == 0 {
+		t.Fatalf("terminal audit row lacks hash-bound safety receipt: hashed=%t metadata=%s err=%v", terminalAuditHasHash, terminalAuditMetadata, err)
+	}
 	if _, err = db.SyncNodeOperations(ctx, cluster.ID, protocol.KeyID(agentPublic), "complete-again", protocol.OperationSync{Reports: []protocol.OperationReport{status}}, requestID); err != nil {
 		t.Fatal(err)
 	}

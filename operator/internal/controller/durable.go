@@ -88,6 +88,12 @@ func (r *Reconciler) persist(ctx context.Context, m *operations.NodeMaintenance,
 	if phase != "Blocked" {
 		m.Status.ResumePhase = ""
 	}
+	// Safety evidence and the Operator signature bind to one exact report
+	// sequence. Never carry a terminal receipt into a later phase (notably the
+	// permitted Succeeded -> RecoveryRequired transition); the new report must
+	// be independently validated and, if terminal, receive a fresh receipt.
+	m.Status.SafetyEvidence = nil
+	m.Status.OperatorAttestation = nil
 	transitionAt := r.now()
 	if count := len(m.Status.Events); count > 0 {
 		previousEventTime := m.Status.Events[count-1].Time.Time

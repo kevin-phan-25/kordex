@@ -333,6 +333,97 @@ func TestDurableDeliveryAcknowledgementAndDisconnect(t *testing.T) {
 	}
 }
 
+func TestBridgeDeliversRecoveryAfterOperatorClearsTerminalReceipt(t *testing.T) {
+	ctx := context.Background()
+	const cluster = "11111111-1111-4111-8111-111111111111"
+	const operationID = "22222222-2222-4222-8222-222222222222"
+	const organization = "33333333-3333-4333-8333-333333333333"
+	_, hubPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, agentPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	command, err := protocol.SignMaintenance(protocol.MaintenancePermit{
+		OrganizationID: organization, ClusterID: cluster, ClusterUID: "cluster-uid",
+		MaintenanceRequest: protocol.MaintenanceRequest{OperationID: operationID, NodeName: "worker", NodeUID: "node-uid", Action: protocol.DrainAndVerify, Policy: protocol.PolicyReference{Name: "safe", UID: "policy-uid", Generation: 1}},
+		IssuedAt:           time.Now(), NotBefore: time.Now().Add(-time.Second), ExpiresAt: time.Now().Add(time.Minute),
+	}, hubPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, readErr := io.ReadAll(r.Body)
+		if readErr != nil || !protocol.Verify(r, agentPrivate.Public().(ed25519.PublicKey), body, time.Now()) {
+			t.Errorf("Agent sync request signature invalid: %v", readErr)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		var input protocol.OperationSync
+		if decodeErr := json.Unmarshal(body, &input); decodeErr != nil || len(input.Reports) != 1 {
+			t.Errorf("unexpected recovery sync payload: reports=%d err=%v", len(input.Reports), decodeErr)
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		report := input.Reports[0]
+		if report.Phase != "RecoveryRequired" || report.OperatorAttestation != nil || report.SafetyEvidence != nil || !report.Validate() {
+			t.Errorf("recovery report carried stale terminal receipt or failed validation: %+v", report)
+			http.Error(w, "invalid recovery report", http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(protocol.OperationSyncResult{ServerTime: time.Now().UTC(), Acknowledged: map[string]int64{operationID: report.Sequence}})
+	}))
+	defer server.Close()
+	remoteClient, err := remote.New(server.URL, cluster, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteClient.HTTP = server.Client()
+	scheme := runtime.NewScheme()
+	if err = operations.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	events := []protocol.PhaseEvent{}
+	eventBase := time.Now().UTC().Add(-10 * time.Second)
+	for i, phase := range []string{"Pending", "Validating", "SafetyChecking", "Cordoning", "Draining", "VerifyingNode", "VerifyingWorkloads", "Uncordoning", "Succeeded", "RecoveryRequired"} {
+		reason := "test-" + phase
+		if phase == "RecoveryRequired" {
+			reason = "TerminalRecoveryIncomplete"
+		}
+		events = append(events, protocol.PhaseEvent{Sequence: int64(i + 1), Phase: phase, Reason: reason, Time: metav1.NewTime(eventBase.Add(time.Duration(i) * time.Second))})
+	}
+	maintenance := &operations.NodeMaintenance{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "ops", Name: "op-" + operationID, Finalizers: []string{protocol.OperationFinalizer},
+		Labels:      map[string]string{protocol.OperationGroup + "/cluster-id": cluster},
+		Annotations: map[string]string{protocol.AckAnnotation: "9"},
+	}, Spec: operations.NodeMaintenanceSpec{Authorization: command.Authorization, Signature: command.Signature}, Status: operations.NodeMaintenanceStatus{
+		OperationID: operationID, Sequence: 10, Phase: "RecoveryRequired", Reason: "TerminalRecoveryIncomplete", Events: events,
+		// Operator.persist clears the previous terminal receipt when it appends
+		// this new nonterminal sequence; the bridge must deliver this exact state.
+		SafetyEvidence: nil, OperatorAttestation: nil,
+	}}
+	object, err := runtime.DefaultUnstructuredConverter.ToUnstructured(maintenance)
+	if err != nil {
+		t.Fatal(err)
+	}
+	object["apiVersion"] = protocol.OperationGroup + "/" + protocol.OperationVersion
+	object["kind"] = "NodeMaintenance"
+	dynamic := dynamicfake.NewSimpleDynamicClient(scheme, &unstructured.Unstructured{Object: object})
+	holder := cluster
+	leaseDuration := int32(protocol.ConnectionTTL.Seconds())
+	renewal := metav1.NewMicroTime(time.Now().UTC())
+	kube := kubefake.NewClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}},
+		&coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: protocol.ConnectionLease, Namespace: "ops", Annotations: map[string]string{protocol.RegistrationClusterUIDAnnotation: "cluster-uid", protocol.RegistrationFencingGenerationAnnotation: "0"}}, Spec: coordinationv1.LeaseSpec{HolderIdentity: &holder, LeaseDurationSeconds: &leaseDuration, RenewTime: &renewal}},
+	)
+	bridge := Bridge{Remote: remoteClient, Dynamic: dynamic, Kubernetes: kube, Namespace: "ops", ManagedClusterID: cluster}
+	if err = bridge.Sync(ctx, agentPrivate); err != nil {
+		t.Fatalf("Agent bridge rejected post-terminal recovery report: %v", err)
+	}
+}
+
 func TestConnectionLeaseReconnectRequiresSameClusterIdentity(t *testing.T) {
 	cluster := "11111111-1111-4111-8111-111111111111"
 	otherCluster := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
