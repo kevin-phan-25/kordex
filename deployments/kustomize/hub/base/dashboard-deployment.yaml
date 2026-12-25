@@ -95,24 +95,6 @@ spec:
                 secretKeyRef:
                   name: kordex-dashboard-identity
                   key: session-secret
-            - name: HTTP_PROXY
-              valueFrom:
-                secretKeyRef:
-                  name: kordex-outbound-proxy
-                  key: http-proxy
-                  optional: true
-            - name: HTTPS_PROXY
-              valueFrom:
-                secretKeyRef:
-                  name: kordex-outbound-proxy
-                  key: https-proxy
-                  optional: true
-            - name: NO_PROXY
-              valueFrom:
-                secretKeyRef:
-                  name: kordex-outbound-proxy
-                  key: no-proxy
-                  optional: true
           ports:
             - name: http
               containerPort: 3000

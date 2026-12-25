@@ -27,9 +27,7 @@ async function createEnterprisePKI() {
     return file
   }
 
-  // Root CA 1 (enterprise trusted CA)
   runOpenSSL(['req', '-x509', '-newkey', 'rsa:2048', '-keyout', 'ca.key', '-out', 'ca.crt', '-days', '2', '-nodes', '-subj', '/CN=Kordex Test Enterprise CA'])
-  // Root CA 2 (untrusted CA)
   runOpenSSL(['req', '-x509', '-newkey', 'rsa:2048', '-keyout', 'untrusted-ca.key', '-out', 'untrusted-ca.crt', '-days', '2', '-nodes', '-subj', '/CN=Untrusted Rogue CA'])
 
   const signLeaf = async (prefix, caPrefix, san) => {
@@ -65,6 +63,7 @@ async function createOIDCServer(tlsCreds, overrides = {}) {
   Object.assign(publicJWK, {kid: 'proxy-test-key', use: 'sig', alg: 'RS256'})
 
   const requests = []
+  let connectionCount = 0
   let issuer = ''
   const clientId = 'kordex-dashboard'
   const nonce = 'nonce-proxy-test'
@@ -122,6 +121,7 @@ async function createOIDCServer(tlsCreds, overrides = {}) {
     res.writeHead(404)
     res.end()
   })
+  server.on('connection', () => { connectionCount += 1 })
 
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   const {port} = server.address()
@@ -133,6 +133,7 @@ async function createOIDCServer(tlsCreds, overrides = {}) {
     clientId,
     nonce,
     requests,
+    get connectionCount() { return connectionCount },
     close: () => new Promise((resolve) => {
       server.closeAllConnections?.()
       server.close(resolve)
@@ -223,7 +224,15 @@ async function createForwardProxy(options = {}) {
   }
 }
 
-test('proxy env precedence is deterministic and NO_PROXY matches hosts, domains, ports, and CIDRs', () => {
+async function closedLocalPort() {
+  const server = net.createServer()
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const {port} = server.address()
+  await new Promise((resolve) => server.close(resolve))
+  return port
+}
+
+test('proxy env contract covers precedence, empty values, loopback, IPv4/IPv6, CIDR, suffixes, ports, wildcards, and K8s services', () => {
   // Uppercase takes precedence over lowercase (matching Go net/http.ProxyFromEnvironment)
   assert.equal(
     resolveProxyForURL('https://idp.example.com/.well-known/openid-configuration', {
@@ -246,11 +255,22 @@ test('proxy env precedence is deterministic and NO_PROXY matches hosts, domains,
     })?.href,
     'http://upper-http.corp:3128/',
   )
+  assert.equal(
+    resolveProxyForURL('http://api.example.com/v1/organizations', {
+      HTTP_PROXY: '',
+      http_proxy: 'http://lower-http.corp:3128',
+    })?.href,
+    'http://lower-http.corp:3128/',
+  )
   // HTTPS target does not silently fall back to HTTP_PROXY
   assert.equal(
     resolveProxyForURL('https://idp.example.com', {HTTP_PROXY: 'http://only-http.corp:3128'}),
     null,
   )
+  // Ordinary installation with empty proxy env stays direct
+  assert.equal(resolveProxyForURL('https://idp.example.com', {}), null)
+  assert.equal(resolveProxyForURL('https://idp.example.com', {HTTPS_PROXY: '', HTTP_PROXY: '', NO_PROXY: ''}), null)
+
   // NO_PROXY takes precedence over no_proxy
   assert.equal(
     resolveProxyForURL('https://kordex-api.kordex-management.svc.cluster.local/v1/summary', {
@@ -269,27 +289,72 @@ test('proxy env precedence is deterministic and NO_PROXY matches hosts, domains,
     'http://proxy.corp:3128/',
   )
 
-  // NO_PROXY edge cases
+  // Loopback is bypassed only when listed in NO_PROXY (intentional documented difference from Go)
+  assert.equal(
+    resolveProxyForURL('https://127.0.0.1:8443/realms/kordex', {HTTPS_PROXY: 'http://proxy.corp:3128'})?.href,
+    'http://proxy.corp:3128/',
+  )
+  assert.equal(
+    resolveProxyForURL('https://localhost:8443/realms/kordex', {
+      HTTPS_PROXY: 'http://proxy.corp:3128',
+      NO_PROXY: 'localhost,127.0.0.1,::1',
+    }),
+    null,
+  )
+  assert.equal(
+    resolveProxyForURL('https://[::1]:8443/realms/kordex', {
+      HTTPS_PROXY: 'http://proxy.corp:3128',
+      NO_PROXY: 'localhost,127.0.0.1,::1',
+    }),
+    null,
+  )
+
+  // NO_PROXY matching rules: suffixes, exact, trailing-dot FQDN, K8s services, ports, IPv4/IPv6, CIDR, wildcard
   assert.equal(shouldBypassProxy(new URL('https://kordex-api.kordex-management.svc.cluster.local:8443'), '.svc.cluster.local'), true)
+  assert.equal(shouldBypassProxy(new URL('https://kordex-api.kordex-management.svc'), '.svc'), true)
   assert.equal(shouldBypassProxy(new URL('https://evilsvc.cluster.local'), '.svc.cluster.local'), false)
+  assert.equal(shouldBypassProxy(new URL('https://idp.example.com.'), 'idp.example.com'), true)
   assert.equal(shouldBypassProxy(new URL('https://api.internal:8443'), 'api.internal:8443'), true)
   assert.equal(shouldBypassProxy(new URL('https://api.internal:9443'), 'api.internal:8443'), false)
   assert.equal(shouldBypassProxy(new URL('https://10.96.0.15/v1/summary'), '10.0.0.0/8'), true)
   assert.equal(shouldBypassProxy(new URL('https://11.0.0.1/v1/summary'), '10.0.0.0/8'), false)
+  assert.equal(shouldBypassProxy(new URL('https://127.0.0.1:8080/v1/summary'), '127.0.0.0/8'), true)
   assert.equal(shouldBypassProxy(new URL('https://[::1]:8443/v1/summary'), '[::1]:8443'), true)
+  assert.equal(shouldBypassProxy(new URL('https://[::1]:9443/v1/summary'), '[::1]:8443'), false)
   assert.equal(shouldBypassProxy(new URL('https://[fd00::12]/v1/summary'), 'fc00::/7'), true)
   assert.equal(shouldBypassProxy(new URL('https://anything.example.com'), '*'), true)
 
-  // Invalid proxy URL fails closed without leaking credentials
+  // Required proxy with empty values fails closed unless destination matches NO_PROXY
   assert.throws(
-    () => resolveProxyForURL('https://idp.example.com', {HTTPS_PROXY: 'socks5://alice:super-secret@proxy.corp:1080'}),
-    (error) => {
-      assert.ok(error instanceof OutboundProxyError)
-      assert.equal(error.code, 'invalid_proxy_configuration')
-      assert.equal(error.message.includes('super-secret'), false)
-      return true
-    },
+    () => resolveProxyForURL('https://idp.example.com', {KORDEX_PROXY_REQUIRED: 'true', HTTPS_PROXY: '', HTTP_PROXY: '', NO_PROXY: '.svc,.cluster.local'}),
+    (error) => error instanceof OutboundProxyError && error.code === 'invalid_proxy_configuration',
   )
+  assert.equal(
+    resolveProxyForURL('https://kordex-api.kordex-management.svc.cluster.local', {
+      KORDEX_PROXY_REQUIRED: 'true',
+      HTTPS_PROXY: '',
+      NO_PROXY: '.svc,.cluster.local',
+    }),
+    null,
+  )
+
+  // Invalid proxy URLs fail closed without leaking credentials
+  for (const badProxy of [
+    'socks5://alice:super-secret@proxy.corp:1080',
+    'not-a-valid-url',
+    'http://alice:super-secret@proxy.corp:3128/extra-path',
+    'http://alice:super-secret@proxy.corp:3128?q=1',
+  ]) {
+    assert.throws(
+      () => resolveProxyForURL('https://idp.example.com', {HTTPS_PROXY: badProxy}),
+      (error) => {
+        assert.ok(error instanceof OutboundProxyError)
+        assert.equal(error.code, 'invalid_proxy_configuration')
+        assert.equal(error.message.includes('super-secret'), false)
+        return true
+      },
+    )
+  }
 })
 
 test('direct OIDC discovery, token exchange, JWKS, and logout discovery remain functional without a proxy', async () => {
@@ -340,15 +405,18 @@ test('OIDC discovery, token exchange, JWKS retrieval, and logout discovery succe
     const endSession = await discoverEndSessionEndpoint(idp.issuer, fetcher)
     assert.equal(endSession, `${idp.issuer}/protocol/openid-connect/logout`)
 
-    // Verify discovery, token exchange, JWKS, and logout discovery all traversed CONNECT tunnel
+    // undici ProxyAgent pools keep-alive CONNECT tunnels: every TCP connection to
+    // the IdP must correspond to an authenticated CONNECT tunnel through the proxy.
     const connects = proxy.events.filter((e) => e.type === 'connect')
-    assert.ok(connects.length >= 4, `expected >= 4 proxied CONNECT tunnels, got ${connects.length}`)
+    assert.ok(connects.length >= 1, `expected >= 1 proxied CONNECT tunnel, got ${connects.length}`)
+    assert.equal(idp.connectionCount, connects.length, 'every IdP connection must arrive through the proxy')
     for (const c of connects) {
       assert.equal(c.url, `127.0.0.1:${idp.port}`)
       assert.match(c.headers['proxy-authorization'] ?? '', /^Basic /)
       assert.equal('authorization' in c.headers, false)
       assert.equal('cookie' in c.headers, false)
     }
+    assert.equal(idp.requests.filter((r) => r.url.endsWith('/.well-known/openid-configuration')).length, 2)
     assert.ok(idp.requests.some((r) => r.url.endsWith('/protocol/openid-connect/certs')))
     assert.ok(idp.requests.some((r) => r.url.endsWith('/protocol/openid-connect/token')))
   } finally {
@@ -358,21 +426,27 @@ test('OIDC discovery, token exchange, JWKS retrieval, and logout discovery succe
   }
 })
 
-test('NO_PROXY bypasses internal Hub API traffic while external targets still traverse the proxy', async () => {
+test('NO_PROXY intentionally permits direct Hub API connections with zero proxy attempts', async () => {
   const pki = await createEnterprisePKI()
   const proxy = await createForwardProxy()
   const hubRequests = []
+  let hubConnections = 0
   const hub = https.createServer({key: pki.trustedLeaf.key, cert: pki.trustedLeaf.cert}, (req, res) => {
     hubRequests.push({url: req.url, auth: req.headers.authorization})
     res.writeHead(200, {'content-type': 'application/json'})
     res.end(JSON.stringify({items: []}))
   })
+  hub.on('connection', () => { hubConnections += 1 })
   await new Promise((resolve) => hub.listen(0, '127.0.0.1', resolve))
   const hubPort = hub.address().port
 
   try {
     const fetcher = createOutboundFetch({
-      env: {HTTPS_PROXY: proxy.url, NO_PROXY: `127.0.0.1:${hubPort},.svc,.cluster.local`},
+      env: {
+        KORDEX_PROXY_REQUIRED: 'true',
+        HTTPS_PROXY: proxy.url,
+        NO_PROXY: `127.0.0.1:${hubPort},.svc,.cluster.local`,
+      },
       ca: pki.caPem,
     })
     const response = await fetchManagementNoRedirect(
@@ -381,12 +455,82 @@ test('NO_PROXY bypasses internal Hub API traffic while external targets still tr
       fetcher,
     )
     assert.equal(response.status, 200)
+    assert.equal(hubConnections, 1)
     assert.equal(hubRequests.length, 1)
     assert.equal(hubRequests[0].auth, 'Bearer internal-hub-token')
     assert.equal(proxy.events.length, 0)
   } finally {
-    await new Promise((resolve) => hub.close(resolve))
+    await new Promise((resolve) => {
+      hub.closeAllConnections?.()
+      hub.close(resolve)
+    })
     await proxy.close()
+    await pki.cleanup()
+  }
+})
+
+test('proxy failures (empty required, invalid URL, unreachable, 407 auth, untrusted proxy CA) fail closed with ZERO direct target connections', async () => {
+  const pki = await createEnterprisePKI()
+  const idp = await createOIDCServer(pki.trustedLeaf)
+  const authProxy = await createForwardProxy({credentials: {user: 'real-user', pass: 'real-pass'}})
+  const untrustedHttpsProxy = await createForwardProxy({tls: pki.untrustedProxy})
+  const unreachablePort = await closedLocalPort()
+
+  try {
+    const cases = [
+      {
+        name: 'empty required proxy config',
+        env: {KORDEX_PROXY_REQUIRED: 'true', HTTPS_PROXY: '', HTTP_PROXY: '', NO_PROXY: '.svc,.cluster.local'},
+        expectedCode: 'invalid_proxy_configuration',
+      },
+      {
+        name: 'invalid proxy URL',
+        env: {HTTPS_PROXY: 'socks5://user:pass@127.0.0.1:1080'},
+        expectedCode: 'invalid_proxy_configuration',
+      },
+      {
+        name: 'unreachable proxy',
+        env: {HTTPS_PROXY: `http://127.0.0.1:${unreachablePort}`},
+        expectedCode: 'proxy_unreachable',
+      },
+      {
+        name: 'proxy authentication failure (407)',
+        env: {HTTPS_PROXY: `http://wrong:bad-secret@127.0.0.1:${authProxy.port}`},
+        expectedCode: 'proxy_authentication_failed',
+      },
+      {
+        name: 'untrusted HTTPS proxy CA',
+        env: {HTTPS_PROXY: untrustedHttpsProxy.url},
+        expectedCode: 'proxy_tls_failed',
+      },
+    ]
+
+    for (const tc of cases) {
+      const beforeConns = idp.connectionCount
+      const beforeReqs = idp.requests.length
+      const fetcher = createOutboundFetch({env: tc.env, ca: pki.caPem})
+
+      await assert.rejects(
+        discoverOIDC(idp.issuer, idp.clientId, fetcher),
+        (error) => {
+          assert.equal(safeProxyErrorCode(error), tc.expectedCode, `${tc.name}: unexpected proxy error code`)
+          return true
+        },
+      )
+      await assert.rejects(
+        discoverEndSessionEndpoint(idp.issuer, fetcher),
+        (error) => {
+          assert.equal(safeProxyErrorCode(error), tc.expectedCode, `${tc.name}: logout unexpected proxy error code`)
+          return true
+        },
+      )
+      assert.equal(idp.connectionCount, beforeConns, `${tc.name}: direct TCP connection to IdP must NEVER be attempted`)
+      assert.equal(idp.requests.length, beforeReqs, `${tc.name}: direct HTTP request to IdP must NEVER be attempted`)
+    }
+  } finally {
+    await untrustedHttpsProxy.close()
+    await authProxy.close()
+    await idp.close()
     await pki.cleanup()
   }
 })
@@ -398,18 +542,16 @@ test('HTTPS proxy with untrusted CA fails closed and trusted enterprise CA succe
   const trustedHttpsProxy = await createForwardProxy({tls: pki.trustedProxy})
   const wrongHostIdp = await createOIDCServer(pki.wrongHostLeaf)
   try {
-    // 1. Untrusted HTTPS proxy CA fails closed with sanitized OutboundProxyError (wrapped in openid-client ClientError)
+    // 1. Untrusted HTTPS proxy CA fails closed with zero direct target connections
     const fetcherWithTrustedOnly = createOutboundFetch({
       env: {HTTPS_PROXY: untrustedHttpsProxy.url},
       ca: pki.caPem,
     })
     await assert.rejects(
       discoverOIDC(idp.issuer, idp.clientId, fetcherWithTrustedOnly),
-      (error) => {
-        assert.equal(safeProxyErrorCode(error), 'proxy_tls_failed')
-        return true
-      },
+      (error) => safeProxyErrorCode(error) === 'proxy_tls_failed',
     )
+    assert.equal(idp.connectionCount, 0)
 
     // 2. Hostname mismatch on target certificate behind proxy fails closed
     const fetcherTrustedProxy = createOutboundFetch({
@@ -419,9 +561,12 @@ test('HTTPS proxy with untrusted CA fails closed and trusted enterprise CA succe
     await assert.rejects(
       discoverOIDC(wrongHostIdp.issuer, wrongHostIdp.clientId, fetcherTrustedProxy),
       (error) => {
-        const cause = error && typeof error === 'object' ? Reflect.get(error, 'cause') : undefined
-        const code = cause && typeof cause === 'object' ? Reflect.get(cause, 'code') : undefined
-        return code === 'ERR_TLS_CERT_ALTNAME_INVALID'
+        let cur = error
+        while (cur && typeof cur === 'object') {
+          if (Reflect.get(cur, 'code') === 'ERR_TLS_CERT_ALTNAME_INVALID') return true
+          cur = Reflect.get(cur, 'cause')
+        }
+        return false
       },
     )
 
@@ -452,6 +597,7 @@ test('HTTPS proxy with untrusted CA fails closed and trusted enterprise CA succe
     assert.ok(trustedHttpsProxy.events.some((e) => e.type === 'connect' && e.url === `127.0.0.1:${idp.port}`))
 
     // 4. Real Node.js child process WITHOUT NODE_EXTRA_CA_CERTS fails closed against the same enterprise CA
+    const connsBefore = idp.connectionCount
     await assert.rejects(
       execFileAsync(
         process.execPath,
@@ -467,6 +613,7 @@ test('HTTPS proxy with untrusted CA fails closed and trusted enterprise CA succe
         },
       ),
     )
+    assert.equal(idp.connectionCount, connsBefore)
   } finally {
     await wrongHostIdp.close()
     await trustedHttpsProxy.close()
@@ -529,6 +676,7 @@ test('proxy authentication failure produces an actionable sanitized error withou
       status: 407,
       oauthCode: 'none',
     })
+    assert.equal(idp.connectionCount, 0)
     const cause = Reflect.get(capturedError, 'cause')
     assert.ok(cause instanceof OutboundProxyError)
     assert.equal(cause.code, 'proxy_authentication_failed')
@@ -563,6 +711,7 @@ test('proxy authentication failure produces an actionable sanitized error withou
     assert.equal(body.error, 'outbound_proxy_authentication_failed')
     assert.equal(JSON.stringify(body).includes(secretPass), false)
     assert.equal(JSON.stringify(body).includes('hub-secret-token'), false)
+    assert.equal(idp.connectionCount, 0)
   } finally {
     await proxy.close()
     await idp.close()
@@ -597,7 +746,7 @@ test('internal credentials are refused over plaintext HTTP proxies and proxy con
   for (const file of files) {
     if (!file.endsWith('.ts') && !file.endsWith('.tsx')) continue
     const content = await fs.readFile(path.join(componentsDir, file), 'utf8')
-    for (const forbidden of ['HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'https_proxy', 'http_proxy', 'no_proxy', 'NODE_EXTRA_CA_CERTS', 'outbound-http']) {
+    for (const forbidden of ['HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'https_proxy', 'http_proxy', 'no_proxy', 'KORDEX_PROXY_REQUIRED', 'NODE_EXTRA_CA_CERTS', 'outbound-http', 'undici']) {
       assert.equal(content.includes(forbidden), false, `${file} must not reference ${forbidden}`)
     }
   }
