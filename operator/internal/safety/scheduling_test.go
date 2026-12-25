@@ -8,9 +8,13 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	"kordex.local/api/lifecycle"
 )
 
 func TestCheckDestinationEligibilityNegativeAndPositiveCases(t *testing.T) {
@@ -182,4 +186,207 @@ func TestCheckDestinationEligibilityNegativeAndPositiveCases(t *testing.T) {
 			t.Fatalf("got (%+v, %v), want soft spread to remain eligible", res, err)
 		}
 	})
+}
+
+func TestReplacementCapacityUsesPerNodeAllocatableAndEffectiveRequests(t *testing.T) {
+	now := time.Now().UTC()
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := coordinationv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	makePod := func(name, node string, cpu, memory string) corev1.Pod {
+		p := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "demo", UID: types.UID(name)}, Spec: corev1.PodSpec{NodeName: node}}
+		p.Spec.Containers = []corev1.Container{{Name: "work", Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{}}}}
+		if cpu != "" {
+			p.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU] = resource.MustParse(cpu)
+		}
+		if memory != "" {
+			p.Spec.Containers[0].Resources.Requests[corev1.ResourceMemory] = resource.MustParse(memory)
+		}
+		return p
+	}
+	check := func(t *testing.T, nodes []*corev1.Node, pods []corev1.Pod, candidate *corev1.Pod, want string) {
+		t.Helper()
+		objects := make([]runtime.Object, 0, len(nodes)*2)
+		for _, n := range nodes {
+			objects = append(objects, n, readyLease(n.Name, now))
+		}
+		reader := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(objects...).Build()
+		checker := Checker{Reader: reader, API: readyAPIServer{}, Now: func() time.Time { return now }}
+		result, err := checker.CheckDestinationEligibility(context.Background(), nodes[0], candidate, pods)
+		if err != nil || result.Reason != want {
+			t.Fatalf("capacity check result=(%+v,%v), want reason %q", result, err, want)
+		}
+	}
+
+	t.Run("known per-node CPU shortage blocks despite free aggregate cluster capacity", func(t *testing.T) {
+		target := readyWorker("target", now)
+		peer := readyWorker("peer", now)
+		peer.Status.Allocatable[corev1.ResourceCPU] = resource.MustParse("1")
+		existing := makePod("bound", "peer", "750m", "512Mi")
+		candidate := makePod("replacement", "target", "500m", "512Mi")
+		check(t, []*corev1.Node{target, peer}, []corev1.Pod{existing, candidate}, &candidate, "InsufficientReplacementCapacity")
+	})
+
+	t.Run("one eligible peer with room is sufficient", func(t *testing.T) {
+		target := readyWorker("target", now)
+		full := readyWorker("full", now)
+		full.Status.Allocatable[corev1.ResourceCPU] = resource.MustParse("1")
+		open := readyWorker("open", now)
+		existing := makePod("bound", "full", "900m", "512Mi")
+		candidate := makePod("replacement", "target", "500m", "512Mi")
+		check(t, []*corev1.Node{target, full, open}, []corev1.Pod{existing, candidate}, &candidate, "SafetyPassed")
+	})
+
+	t.Run("extended resource shortage blocks", func(t *testing.T) {
+		target := readyWorker("target", now)
+		peer := readyWorker("peer", now)
+		candidate := makePod("gpu", "target", "100m", "128Mi")
+		candidate.Spec.Containers[0].Resources.Requests[corev1.ResourceName("example.com/gpu")] = resource.MustParse("1")
+		check(t, []*corev1.Node{target, peer}, []corev1.Pod{candidate}, &candidate, "InsufficientReplacementCapacity")
+	})
+
+	t.Run("pod capacity limit is enforced", func(t *testing.T) {
+		target := readyWorker("target", now)
+		peer := readyWorker("peer", now)
+		peer.Status.Allocatable[corev1.ResourcePods] = resource.MustParse("2")
+		bound := makePod("bound", "peer", "", "")
+		candidate := makePod("replacement", "target", "", "")
+		check(t, []*corev1.Node{target, peer}, []corev1.Pod{bound, candidate}, &candidate, "SafetyPassed")
+		boundTwo := makePod("bound-two", "peer", "", "")
+		check(t, []*corev1.Node{target, peer}, []corev1.Pod{bound, boundTwo, candidate}, &candidate, "InsufficientReplacementCapacity")
+	})
+
+	t.Run("missing allocatable evidence is unknown", func(t *testing.T) {
+		target := readyWorker("target", now)
+		peer := readyWorker("peer", now)
+		peer.Status.Allocatable = nil
+		candidate := makePod("replacement", "target", "100m", "128Mi")
+		check(t, []*corev1.Node{target, peer}, []corev1.Pod{candidate}, &candidate, "ReplacementCapacityUnknown")
+	})
+
+	t.Run("invalid negative allocatable evidence is unknown", func(t *testing.T) {
+		target := readyWorker("target", now)
+		peer := readyWorker("peer", now)
+		peer.Status.Allocatable[corev1.ResourceCPU] = resource.MustParse("-1")
+		candidate := makePod("replacement", "target", "100m", "128Mi")
+		check(t, []*corev1.Node{target, peer}, []corev1.Pod{candidate}, &candidate, "ReplacementCapacityUnknown")
+	})
+
+	t.Run("zero pod capacity is a known shortage", func(t *testing.T) {
+		target := readyWorker("target", now)
+		peer := readyWorker("peer", now)
+		peer.Status.Allocatable[corev1.ResourcePods] = resource.MustParse("0")
+		candidate := makePod("replacement", "target", "100m", "128Mi")
+		check(t, []*corev1.Node{target, peer}, []corev1.Pod{candidate}, &candidate, "InsufficientReplacementCapacity")
+	})
+
+	t.Run("K3s reserved node is not replacement capacity", func(t *testing.T) {
+		target := readyWorker("target", now)
+		reserved := readyWorker("reserved", now)
+		reserved.Labels = map[string]string{lifecycle.K3sUpgradeOperationLabel: "active-operation"}
+		candidate := makePod("replacement", "target", "100m", "128Mi")
+		check(t, []*corev1.Node{target, reserved}, []corev1.Pod{candidate}, &candidate, "NoEligibleDestinationNode")
+	})
+}
+
+func TestEffectivePodRequestsIncludesInitSidecarsOverheadAndPodLevel(t *testing.T) {
+	always := corev1.ContainerRestartPolicyAlways
+	pod := &corev1.Pod{Spec: corev1.PodSpec{
+		Containers: []corev1.Container{{Name: "app", Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")}}}},
+		InitContainers: []corev1.Container{
+			{Name: "sidecar", RestartPolicy: &always, Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("400m")}}},
+			{Name: "init", Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("800m")}}},
+		},
+		Overhead:  corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")},
+		Resources: &corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Gi")}},
+	}}
+	requests, known := effectivePodRequests(pod)
+	if !known {
+		t.Fatal("effective Pod resource requests were unexpectedly unknown")
+	}
+	cpu := requests[corev1.ResourceCPU]
+	memory := requests[corev1.ResourceMemory]
+	if cpu.Cmp(resource.MustParse("1300m")) != 0 || memory.Cmp(resource.MustParse("1Gi")) != 0 {
+		t.Fatalf("effective requests omitted init sidecar, sequential init, overhead, or Pod-level request: known=%t requests=%v", known, requests)
+	}
+}
+
+func TestEffectivePodRequestsRejectsNegativeInputsBeforeAggregation(t *testing.T) {
+	pod := &corev1.Pod{Spec: corev1.PodSpec{
+		Containers: []corev1.Container{{Name: "app", Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("1"),
+		}}}},
+		InitContainers: []corev1.Container{{Name: "invalid-init", Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("-500m"),
+		}}}},
+	}}
+	if _, known := effectivePodRequests(pod); known {
+		t.Fatal("negative input hidden by aggregation was treated as valid capacity evidence")
+	}
+}
+
+func TestDestinationScreenBlocksUnsupportedRequiredPodAffinity(t *testing.T) {
+	now := time.Now().UTC()
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := coordinationv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	target := readyWorker("target", now)
+	peer := readyWorker("peer", now)
+	candidate := &corev1.Pod{Spec: corev1.PodSpec{
+		Affinity: &corev1.Affinity{PodAffinity: &corev1.PodAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{TopologyKey: corev1.LabelHostname}},
+		}},
+	}}
+	reader := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(target, peer, readyLease(target.Name, now), readyLease(peer.Name, now)).Build()
+	checker := Checker{Reader: reader, API: readyAPIServer{}, Now: func() time.Time { return now }}
+	result, err := checker.CheckDestinationEligibility(context.Background(), target, candidate, nil)
+	if err != nil || result.Allowed || result.Reason != "RequiredPodAffinityRequiresManualReview" {
+		t.Fatalf("required Pod affinity result=(%+v,%v), want manual-review block", result, err)
+	}
+}
+
+func TestDestinationScreenAccountsForFixedHostPorts(t *testing.T) {
+	now := time.Now().UTC()
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := coordinationv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	makeCandidate := func(protocol corev1.Protocol, hostIP string) *corev1.Pod {
+		return &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Ports: []corev1.ContainerPort{{HostPort: 8080, Protocol: protocol, HostIP: hostIP}}}}}}
+	}
+	for _, tc := range []struct {
+		name        string
+		used        corev1.ContainerPort
+		candidateIP string
+		want        string
+	}{
+		{name: "same host port conflicts", used: corev1.ContainerPort{HostPort: 8080, Protocol: corev1.ProtocolTCP}, want: "InsufficientReplacementCapacity"},
+		{name: "different protocol is independent", used: corev1.ContainerPort{HostPort: 8080, Protocol: corev1.ProtocolUDP}, want: "SafetyPassed"},
+		{name: "disjoint explicit host IPs are independent", used: corev1.ContainerPort{HostPort: 8080, Protocol: corev1.ProtocolTCP, HostIP: "192.0.2.10"}, candidateIP: "192.0.2.11", want: "SafetyPassed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := readyWorker("target", now)
+			peer := readyWorker("peer", now)
+			used := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "port-user", Namespace: "demo"}, Spec: corev1.PodSpec{NodeName: peer.Name, Containers: []corev1.Container{{Ports: []corev1.ContainerPort{tc.used}}}}}
+			candidate := makeCandidate(corev1.ProtocolTCP, tc.candidateIP)
+			objects := []runtime.Object{target, peer, readyLease(target.Name, now), readyLease(peer.Name, now)}
+			reader := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(objects...).Build()
+			checker := Checker{Reader: reader, API: readyAPIServer{}, Now: func() time.Time { return now }}
+			result, err := checker.CheckDestinationEligibility(context.Background(), target, candidate, []corev1.Pod{*used})
+			if err != nil || result.Reason != tc.want {
+				t.Fatalf("host-port result=(%+v,%v), want %q", result, err, tc.want)
+			}
+		})
+	}
 }
