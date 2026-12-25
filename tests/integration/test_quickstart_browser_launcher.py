@@ -22,6 +22,7 @@ from scripts.quickstart_browser_launcher import (
     oidc_http_error_category,
     oidc_response_correlation,
     oidc_response_observation,
+    keycloak_error_page_trace_id,
     safe_correlation_id,
     safe_browser_route,
     safe_oidc_document_state,
@@ -110,6 +111,56 @@ class BrowserDiagnosticTests(unittest.TestCase):
         )
         self.assertEqual(observed["requestId"], request_id)
         self.assertNotIn("set-cookie", json.dumps(observed))
+
+    def test_keycloak_error_page_trace_id_is_extracted_without_retaining_page_text(self) -> None:
+        issuer = "https://keycloak.localhost:30443/realms/kordex"
+        trace_id = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        body = (
+            "<html><p>private message and token=do-not-retain</p>"
+            f'<p class="instruction" id="traceId">Support ID: {trace_id}</p></html>'
+        )
+        observed = oidc_response_observation(
+            issuer + "/protocol/openid-connect/auth?state=private-state", issuer,
+            400, "text/html; charset=utf-8", response_body=body,
+        )
+        self.assertIsNotNone(observed)
+        assert observed is not None
+        self.assertEqual(observed["traceId"], trace_id)
+        serialized = json.dumps(observed)
+        for private_value in (body, "private message", "do-not-retain", "private-state"):
+            self.assertNotIn(private_value, serialized)
+        self.assertEqual(keycloak_error_page_trace_id(body), trace_id)
+
+    def test_keycloak_error_page_trace_id_rejects_ambiguous_or_unbounded_content(self) -> None:
+        trace_id = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        self.assertIsNone(keycloak_error_page_trace_id(f"<p>{trace_id}</p>"))
+        self.assertIsNone(keycloak_error_page_trace_id(
+            f'<p id="traceId">{trace_id}</p><p id="traceId">{trace_id}</p>',
+        ))
+        self.assertIsNone(keycloak_error_page_trace_id(
+            f'<p id="traceId">Support ID: {trace_id}; previous ID: {trace_id}</p>',
+        ))
+        self.assertIsNone(keycloak_error_page_trace_id(f'<p id="traceId">{trace_id}</p>' + "x" * 8193))
+        success = oidc_response_observation(
+            "https://keycloak.localhost:30443/realms/kordex/protocol/openid-connect/auth",
+            "https://keycloak.localhost:30443/realms/kordex", 200, "text/html",
+            response_body=f'<p id="traceId">{trace_id}</p>',
+        )
+        self.assertNotIn("traceId", success)
+
+    def test_conflicting_response_trace_ids_are_not_used_for_correlation(self) -> None:
+        issuer = "https://keycloak.localhost:30443/realms/kordex"
+        body_trace = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        header_trace = "0a1b2c3d4e5f60718293a4b5c6d7e8f9"
+        observed = oidc_response_observation(
+            issuer + "/protocol/openid-connect/auth", issuer, 400, "text/html",
+            headers={"traceparent": f"00-{header_trace}-1234567890abcdef-01"},
+            response_body=f'<p id="traceId">{body_trace}</p>',
+        )
+        self.assertIsNotNone(observed)
+        assert observed is not None
+        self.assertTrue(observed["traceIdSourcesDisagree"])
+        self.assertNotIn("traceId", observed)
 
     def test_oidc_authorization_request_diagnostic_never_emits_pkce_secrets(self) -> None:
         issuer = "https://keycloak.localhost:30443/realms/kordex"
