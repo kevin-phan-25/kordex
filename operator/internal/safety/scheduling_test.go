@@ -366,19 +366,33 @@ func TestDestinationScreenAccountsForFixedHostPorts(t *testing.T) {
 		return &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Ports: []corev1.ContainerPort{{HostPort: 8080, Protocol: protocol, HostIP: hostIP}}}}}}
 	}
 	for _, tc := range []struct {
-		name        string
-		used        corev1.ContainerPort
-		candidateIP string
-		want        string
+		name          string
+		used          corev1.ContainerPort
+		initContainer bool
+		restartable   bool
+		candidateIP   string
+		want          string
 	}{
 		{name: "same host port conflicts", used: corev1.ContainerPort{HostPort: 8080, Protocol: corev1.ProtocolTCP}, want: "InsufficientReplacementCapacity"},
 		{name: "different protocol is independent", used: corev1.ContainerPort{HostPort: 8080, Protocol: corev1.ProtocolUDP}, want: "SafetyPassed"},
 		{name: "disjoint explicit host IPs are independent", used: corev1.ContainerPort{HostPort: 8080, Protocol: corev1.ProtocolTCP, HostIP: "192.0.2.10"}, candidateIP: "192.0.2.11", want: "SafetyPassed"},
+		{name: "restartable init sidecar reserves its host port", used: corev1.ContainerPort{HostPort: 8080, Protocol: corev1.ProtocolTCP}, initContainer: true, restartable: true, want: "InsufficientReplacementCapacity"},
+		{name: "completed init container host port is not a steady-state conflict", used: corev1.ContainerPort{HostPort: 8080, Protocol: corev1.ProtocolTCP}, initContainer: true, want: "SafetyPassed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			target := readyWorker("target", now)
 			peer := readyWorker("peer", now)
-			used := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "port-user", Namespace: "demo"}, Spec: corev1.PodSpec{NodeName: peer.Name, Containers: []corev1.Container{{Ports: []corev1.ContainerPort{tc.used}}}}}
+			used := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "port-user", Namespace: "demo"}, Spec: corev1.PodSpec{NodeName: peer.Name}}
+			container := corev1.Container{Ports: []corev1.ContainerPort{tc.used}}
+			if tc.initContainer {
+				if tc.restartable {
+					restartPolicy := corev1.ContainerRestartPolicyAlways
+					container.RestartPolicy = &restartPolicy
+				}
+				used.Spec.InitContainers = []corev1.Container{container}
+			} else {
+				used.Spec.Containers = []corev1.Container{container}
+			}
 			candidate := makeCandidate(corev1.ProtocolTCP, tc.candidateIP)
 			objects := []runtime.Object{target, peer, readyLease(target.Name, now), readyLease(peer.Name, now)}
 			reader := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(objects...).Build()

@@ -122,14 +122,14 @@ func (c *Checker) CheckDestinationEligibility(ctx context.Context, target *corev
 	return Block("NoEligibleDestinationNode"), nil
 }
 
-// hostPortConflict mirrors the scheduler's fixed host-port exclusion for the
-// supported regular-container case. Host-network workloads already on a peer
-// consume their container ports even if the API did not persist HostPort.
+// hostPortConflict mirrors the scheduler's fixed host-port exclusion for app
+// containers and restartable init sidecars. Kubernetes defaults HostPort for
+// host-network Pods before the Pod is persisted.
 func hostPortConflict(candidate *corev1.Pod, node *corev1.Node, allPods []corev1.Pod) bool {
 	if candidate == nil || node == nil {
 		return true
 	}
-	requested := podHostPorts(candidate, false)
+	requested := podHostPorts(candidate)
 	if len(requested) == 0 {
 		return false
 	}
@@ -138,7 +138,7 @@ func hostPortConflict(candidate *corev1.Pod, node *corev1.Node, allPods []corev1
 		if pod.Spec.NodeName != node.Name || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 			continue
 		}
-		for _, used := range podHostPorts(pod, pod.Spec.HostNetwork) {
+		for _, used := range podHostPorts(pod) {
 			for _, want := range requested {
 				if used.protocol == want.protocol && used.port == want.port &&
 					(used.hostIP == "" || want.hostIP == "" || used.hostIP == want.hostIP) {
@@ -156,27 +156,34 @@ type hostPort struct {
 	port     int32
 }
 
-func podHostPorts(pod *corev1.Pod, hostNetwork bool) []hostPort {
+func podHostPorts(pod *corev1.Pod) []hostPort {
 	if pod == nil {
 		return nil
 	}
 	ports := make([]hostPort, 0)
-	for i := range pod.Spec.Containers {
-		for _, containerPort := range pod.Spec.Containers[i].Ports {
-			port := containerPort.HostPort
-			if port == 0 && hostNetwork {
-				port = containerPort.ContainerPort
+	appendPorts := func(containers []corev1.Container) {
+		for i := range containers {
+			for _, containerPort := range containers[i].Ports {
+				if containerPort.HostPort <= 0 {
+					continue
+				}
+				protocol := containerPort.Protocol
+				if protocol == "" {
+					protocol = corev1.ProtocolTCP
+				}
+				ports = append(ports, hostPort{hostIP: containerPort.HostIP, protocol: protocol, port: containerPort.HostPort})
 			}
-			if port <= 0 {
-				continue
-			}
-			protocol := containerPort.Protocol
-			if protocol == "" {
-				protocol = corev1.ProtocolTCP
-			}
-			ports = append(ports, hostPort{hostIP: containerPort.HostIP, protocol: protocol, port: port})
 		}
 	}
+	restartableInit := make([]corev1.Container, 0, len(pod.Spec.InitContainers))
+	for i := range pod.Spec.InitContainers {
+		container := &pod.Spec.InitContainers[i]
+		if container.RestartPolicy != nil && *container.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+			restartableInit = append(restartableInit, *container)
+		}
+	}
+	appendPorts(restartableInit)
+	appendPorts(pod.Spec.Containers)
 	return ports
 }
 
