@@ -76,6 +76,27 @@ func TestCheckDestinationEligibilityNegativeAndPositiveCases(t *testing.T) {
 		}
 	})
 
+	t.Run("empty node selector value requires the label to exist", func(t *testing.T) {
+		w1 := readyWorker("worker-1", now)
+		w2 := readyWorker("worker-2", now)
+		p := makePod("empty-selector-0", "worker-1", map[string]string{"app": "empty-selector"})
+		p.Spec.NodeSelector = map[string]string{"maintenance.example/eligible": ""}
+		reader := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(w1, w2, readyLease("worker-1", now), readyLease("worker-2", now)).Build()
+		c := Checker{Reader: reader, API: readyAPIServer{}, Now: func() time.Time { return now }}
+		res, err := c.CheckDestinationEligibility(context.Background(), w1, &p, []corev1.Pod{p})
+		if err != nil || res.Allowed || res.Reason != "NoEligibleDestinationNode" {
+			t.Fatalf("missing empty-valued label treated as eligible: got (%+v, %v)", res, err)
+		}
+
+		w2.Labels = map[string]string{"maintenance.example/eligible": ""}
+		reader = fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(w1, w2, readyLease("worker-1", now), readyLease("worker-2", now)).Build()
+		c.Reader = reader
+		res, err = c.CheckDestinationEligibility(context.Background(), w1, &p, []corev1.Pod{p})
+		if err != nil || !res.Allowed {
+			t.Fatalf("present empty-valued label rejected: got (%+v, %v)", res, err)
+		}
+	})
+
 	t.Run("no eligible destination due to peer taint blocked", func(t *testing.T) {
 		w1 := readyWorker("worker-1", now)
 		w2 := readyWorker("worker-2", now)

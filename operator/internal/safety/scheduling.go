@@ -352,8 +352,10 @@ func maxResourceList(destination, candidate corev1.ResourceList) {
 }
 
 func podMatchesRequiredNodeConstraints(pod *corev1.Pod, node *corev1.Node) (matched, known bool) {
+	nodeLabels := labels.Set(node.Labels)
 	for key, expected := range pod.Spec.NodeSelector {
-		if node.Labels[key] != expected {
+		actual, exists := nodeLabels.Lookup(key)
+		if !exists || actual != expected {
 			return false, true
 		}
 	}
