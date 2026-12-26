@@ -142,6 +142,11 @@ default roots. This setting is optional and disabled by default. The equivalent
 Kustomize private-CA component uses the `kordex-management-ca` Secret. Do not
 put CA private keys or other secrets in Helm values.
 
+Optional outbound HTTP proxy settings for the Hub, Agent, and Operator are
+documented in [Outbound proxy and Enterprise CA configuration](../../docs/outbound-proxy.md).
+They are disabled when `proxy.secretName` is empty; proxy credentials belong
+in a namespace-local Secret, not Helm values.
+
 For enterprise environments that require an outbound forward proxy for external
 OIDC discovery, JWKS retrieval, token exchange, or logout discovery, the
 `kordex-dashboard` chart uses the same optional Secret contract as the core

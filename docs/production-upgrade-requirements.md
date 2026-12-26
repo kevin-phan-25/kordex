@@ -1,5 +1,7 @@
 # Production upgrade requirements and delivery plan
 
+# Public capability-status provenance guard — 2026-12-26 (supporting truthful qualification and release reporting; no UPG requirement is marked complete): the public status validator now fixes the M3 matrix path and 22-row requirement, hashes the matrix blob at `evidenceRevision`, and requires that revision to be an ancestor of the candidate source. Community packaging takes the status JSON from the candidate Git tree rather than the separate workflow documentation checkout. Regression tests reject a fabricated 1/1 M3 completion and a split-root status substitution. M3 remains 0/22; this metadata control is not qualification or release authorization.
+
 # Dashboard runtime closure and supporting-package CVE remediation — 2026-12-23
 # (partial UPG-19/UPG-25): the Dashboard does not use `next/image`; its
 # standalone trace excludes only the optional Sharp/libvips packages and the

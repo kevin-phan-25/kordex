@@ -48,6 +48,15 @@ def deployment_components(items: list[dict[str, Any]]) -> dict[str, dict[str, An
     return found
 
 
+def proxy_env(container: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    names = {"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"}
+    return {item.get("name"): item for item in container.get("env", []) if item.get("name") in names}
+
+
+def env_values(container: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {item.get("name"): item for item in container.get("env", [])}
+
+
 def cpu_quantity(value: Any) -> Decimal:
     raw = str(value)
     if raw.endswith("m"):
@@ -230,12 +239,14 @@ def assert_shared_contract_requirements(
 
 
 def render_spoke_kustomize(kubectl: str, *, overlay: str = "self-managed", maintenance: bool = False,
-                           private_ca: bool = False, namespace: str | None = None) -> str:
+                           private_ca: bool = False, outbound_proxy: bool = False,
+                           namespace: str | None = None) -> str:
     with tempfile.TemporaryDirectory() as temp:
         target_root = Path(temp) / "kustomize"
         source_root = ROOT / "deployments/kustomize"
         relatives = ["base", "components/agent", "components/agent-maintenance",
                      "components/agent-recovery-ledger",
+                     "components/agent-outbound-proxy", "components/operator-outbound-proxy",
                      "components/operator", "components/private-management-ca",
                      "overlays/observe", "overlays/observe-logs", "overlays/gke-inventory",
                      "overlays/self-managed", "overlays/self-managed-private-ca",
@@ -278,15 +289,31 @@ def render_spoke_kustomize(kubectl: str, *, overlay: str = "self-managed", maint
             )
             operator_settings.write_text(operator_data, encoding="utf-8")
         manifest = target_root / f"overlays/{overlay}/kustomization.yaml"
-        if maintenance or namespace:
+        if maintenance or namespace or outbound_proxy:
             rendered = yaml.safe_load(manifest.read_text(encoding="utf-8"))
             if maintenance and "../../components/agent-maintenance" not in rendered.get("components", []):
                 rendered.setdefault("components", []).append("../../components/agent-maintenance")
+            if outbound_proxy:
+                for component in ("agent-outbound-proxy", "operator-outbound-proxy"):
+                    reference = f"../../components/{component}"
+                    if reference not in rendered.get("components", []):
+                        rendered.setdefault("components", []).append(reference)
             if namespace:
                 rendered["namespace"] = namespace
             manifest.write_text(yaml.safe_dump(rendered, sort_keys=False), encoding="utf-8")
         target = target_root / ("overlays/self-managed-private-ca" if private_ca else f"overlays/{overlay}")
         return run([kubectl, "kustomize", str(target)])
+
+
+def render_hub_kustomize_with_proxy(kubectl: str) -> str:
+    with tempfile.TemporaryDirectory() as temp:
+        target = Path(temp) / "hub"
+        shutil.copytree(ROOT / "deployments/kustomize/hub", target)
+        manifest = target / "overlays/self-hosted/kustomization.yaml"
+        rendered = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+        rendered.setdefault("components", []).append("../../components/outbound-proxy")
+        manifest.write_text(yaml.safe_dump(rendered, sort_keys=False), encoding="utf-8")
+        return run([kubectl, "kustomize", str(target / "overlays/self-hosted")])
 
 
 class DeploymentParityTests(unittest.TestCase):
@@ -560,6 +587,73 @@ class DeploymentParityTests(unittest.TestCase):
                 metadata = yaml.safe_load(chart_path.read_text(encoding="utf-8"))
                 image = canonical_workload(self.helm_workloads[component], component)["imageTag"]
                 self.assertEqual(metadata["appVersion"], image)
+
+    def test_outbound_proxy_is_opt_in_and_helm_kustomize_secret_contract_matches(self) -> None:
+        expected_keys = {
+            "HTTP_PROXY": "http-proxy",
+            "HTTPS_PROXY": "https-proxy",
+            "NO_PROXY": "no-proxy",
+        }
+
+        def assert_secret_proxy(container: dict[str, Any]) -> None:
+            env = proxy_env(container)
+            self.assertEqual(set(env), set(expected_keys))
+            self.assertEqual(env_values(container)["KORDEX_PROXY_REQUIRED"].get("value"), "true")
+            for name, key in expected_keys.items():
+                with self.subTest(variable=name):
+                    reference = env[name]["valueFrom"]["secretKeyRef"]
+                    self.assertEqual(reference["name"], "kordex-outbound-proxy")
+                    self.assertEqual(reference["key"], key)
+                    self.assertIsNot(reference.get("optional", False), True)
+
+        for workloads in (self.helm_workloads, self.kustom_workloads):
+            for component in ("api", "scheduler", "agent", "operator"):
+                container = workloads[component]["spec"]["template"]["spec"]["containers"][0]
+                self.assertFalse(proxy_env(container))
+                self.assertNotIn("KORDEX_PROXY_REQUIRED", env_values(container))
+
+        cp = documents(run([
+            self.helm, "template", "kordex-prod", "deployments/helm/kordex-control-plane",
+            "--namespace", "kordex-management",
+            "--set", "credentialsSecretName=kordex-hub-credentials",
+            "--set", "oidc.issuer=https://identity.example",
+            "--set", "oidc.audience=kordex",
+            "--set", "proxy.secretName=kordex-outbound-proxy",
+        ]))
+        agent = documents(run([
+            self.helm, "template", "kordex-agent", "deployments/helm/kordex-agent",
+            "--namespace", "kordex-system",
+            "--set", "controlPlaneURL=https://hub.example",
+            "--set", f"clusterID={CLUSTER_ID}",
+            "--set", "enrollmentSecretName=kordex-enrollment",
+            "--set", "proxy.secretName=kordex-outbound-proxy",
+        ]))
+        operator = documents(run([
+            self.helm, "template", "kordex-operator", "deployments/helm/kordex-operator",
+            "--kube-version", "1.30.0",
+            "--namespace", "kordex-system",
+            "--set", f"clusterID={CLUSTER_ID}",
+            "--set", "hubPublicKeysConfigMap=kordex-hub-trust",
+            "--set-string", "registrationRecoveryAdmission.caBundle=TEST_CA_PEM",
+            "--set", "proxy.secretName=kordex-outbound-proxy",
+        ]))
+        for items, names in ((cp, ("api", "scheduler")), (agent, ("agent",)), (operator, ("operator",))):
+            workloads = deployment_components(items)
+            for name in names:
+                with self.subTest(renderer="Helm", component=name):
+                    container = workloads[name]["spec"]["template"]["spec"]["containers"][0]
+                    assert_secret_proxy(container)
+
+        kustom_hub = documents(render_hub_kustomize_with_proxy(self.kubectl))
+        hub_workloads = deployment_components(kustom_hub)
+        kustom_spoke = documents(render_spoke_kustomize(self.kubectl, outbound_proxy=True))
+        spoke_workloads = deployment_components(kustom_spoke)
+        for workloads, names in ((hub_workloads, ("api", "scheduler")),
+                                 (spoke_workloads, ("agent", "operator"))):
+            for name in names:
+                with self.subTest(renderer="Kustomize", component=name):
+                    container = workloads[name]["spec"]["template"]["spec"]["containers"][0]
+                    assert_secret_proxy(container)
 
     def test_namespace_and_customer_ca_configuration_are_semantically_available(self) -> None:
         hub_ca = documents(run([

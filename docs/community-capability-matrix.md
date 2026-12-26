@@ -6,6 +6,12 @@ capability marked **Runtime-qualified** passed only the named disposable
 scenario. Verify the exact release artifacts and their support matrix before
 using a capability.
 
+The [public product-status snapshot](public/product-status.json) provides
+separate implementation, API, CLI, Dashboard, gate, qualification, and release
+authorization fields. Its current snapshot is pending owner review. This matrix
+and the underlying evidence remain scoped to the exact revisions and scenarios
+listed below; a later source merge does not carry qualification forward.
+
 The authoritative evidence record is [Community Preview readiness](community-preview-readiness.md).
 
 | Capability | Status | Evidence and supported boundary |

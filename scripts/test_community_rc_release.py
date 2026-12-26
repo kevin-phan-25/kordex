@@ -1038,6 +1038,19 @@ class CommunityReleaseContractTests(unittest.TestCase):
                         f"customer overlay {overlay} must not reapply and clear the agent-owned identity Secret",
                     )
 
+    def test_hub_archive_rejects_missing_documented_dashboard_proxy_component(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            archive_path = Path(temp) / "hub.tar.gz"
+            with tarfile.open(archive_path, "w:gz") as archive:
+                content = b"apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\n"
+                member = tarfile.TarInfo("hub/base/kustomization.yaml")
+                member.size = len(content)
+                archive.addfile(member, io.BytesIO(content))
+            with self.assertRaisesRegex(
+                release.ReleaseError, "missing the Dashboard outbound proxy component",
+            ):
+                release._validate_installer_archive(archive_path, "hub")
+
     def test_generated_helm_and_kustomize_installers_pin_exact_digests(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             temp_path = Path(temp)
@@ -1355,6 +1368,126 @@ class CommunityReleaseContractTests(unittest.TestCase):
             self.assertTrue((output / "docs/community-quickstart.md").is_file())
             self.assertTrue((output / "docs/community-uninstall.md").is_file())
             self.assertTrue((output / "docs/community-capability-matrix.md").is_file())
+            self.assertTrue((output / "docs/outbound-proxy.md").is_file())
+            for path in (
+                "kustomize/components/agent-outbound-proxy/kustomization.yaml",
+                "kustomize/components/operator-outbound-proxy/kustomization.yaml",
+                "hub/components/outbound-proxy/kustomization.yaml",
+                "hub/components/dashboard-outbound-proxy/kustomization.yaml",
+            ):
+                self.assertTrue((output / path).is_file(), path)
+            with tarfile.open(output / manifest["installers"]["kustomize"], "r:gz") as archive:
+                community_members = set(archive.getnames())
+            with tarfile.open(output / manifest["installers"]["hubKustomize"], "r:gz") as archive:
+                hub_members = set(archive.getnames())
+            self.assertIn("kustomize/components/agent-outbound-proxy/kustomization.yaml", community_members)
+            self.assertIn("kustomize/components/operator-outbound-proxy/kustomization.yaml", community_members)
+            self.assertIn("hub/components/outbound-proxy/kustomization.yaml", hub_members)
+            dashboard_proxy_component = "hub/components/dashboard-outbound-proxy/kustomization.yaml"
+            self.assertIn(dashboard_proxy_component, hub_members)
+            with tarfile.open(output / manifest["installers"]["hubKustomize"], "r:gz") as archive:
+                packaged_component = archive.extractfile(dashboard_proxy_component).read()
+                embedded_proxy_secret = any(
+                    item.get("kind") == "Secret"
+                    and item.get("metadata", {}).get("name") == "kordex-outbound-proxy"
+                    for member in archive.getmembers()
+                    if member.isfile() and member.name.endswith((".yaml", ".yml"))
+                    for item in yaml.safe_load_all(archive.extractfile(member).read())
+                    if isinstance(item, dict)
+                )
+            self.assertEqual(
+                packaged_component,
+                (SOURCE_ROOT / "deployments/kustomize/hub/components/dashboard-outbound-proxy/kustomization.yaml").read_bytes(),
+            )
+            self.assertFalse(embedded_proxy_secret, "proxy credentials must be provisioned outside the archive")
+            render_cases = (
+                ("kustomize", "overlays/self-managed/kustomization.yaml",
+                 ("../../components/agent-outbound-proxy", "../../components/operator-outbound-proxy"),
+                 {"kordex-agent": "agent", "kordex-operator": "operator"}),
+                ("hub", "overlays/self-hosted/kustomization.yaml",
+                 ("../../components/outbound-proxy", "../../components/dashboard-outbound-proxy"),
+                 {"kordex-api": "api", "kordex-scheduler": "scheduler", "kordex-dashboard": "dashboard"}),
+            )
+            for bundle_root, overlay_relative, components, deployments in render_cases:
+                render_root = temp_path / ("render-" + bundle_root)
+                render_root.mkdir()
+                archive_rel = (manifest["installers"]["kustomize"] if bundle_root == "kustomize"
+                               else manifest["installers"]["hubKustomize"])
+                with tarfile.open(output / archive_rel, "r:gz") as archive:
+                    archive.extractall(render_root, filter="data")
+                packaged_root = render_root / bundle_root
+                overlay_path = packaged_root / overlay_relative
+                if bundle_root == "kustomize":
+                    # The signed public key file is site-specific and is not
+                    # part of the Community archive. A harmless placeholder
+                    # is sufficient to validate component rendering here.
+                    (overlay_path.parent / "keys.json").write_text("{}\n", encoding="utf-8")
+                overlay_data = yaml.safe_load(overlay_path.read_text(encoding="utf-8"))
+                if bundle_root == "hub":
+                    self.assertNotIn(
+                        "../../components/dashboard-outbound-proxy", overlay_data.get("components", []),
+                        "the packaged Hub default must keep direct egress unless the customer opts in",
+                    )
+                    default_rendered = subprocess.run(
+                        ["kubectl", "kustomize", str(overlay_path.parent)],
+                        check=False, capture_output=True, text=True,
+                    )
+                    self.assertEqual(default_rendered.returncode, 0, default_rendered.stderr)
+                    default_objects = [item for item in yaml.safe_load_all(default_rendered.stdout)
+                                       if isinstance(item, dict)]
+                    default_dashboard = next(
+                        item for item in default_objects
+                        if item.get("kind") == "Deployment"
+                        and item.get("metadata", {}).get("name") == "kordex-dashboard"
+                    )
+                    default_container = next(
+                        item for item in default_dashboard["spec"]["template"]["spec"]["containers"]
+                        if item["name"] == "dashboard"
+                    )
+                    self.assertFalse(
+                        {"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "KORDEX_PROXY_REQUIRED"}
+                        & {entry["name"] for entry in default_container.get("env", [])},
+                        "direct mode must not force proxy routing",
+                    )
+                overlay_data.setdefault("components", []).extend(components)
+                overlay_path.write_text(yaml.safe_dump(overlay_data, sort_keys=False), encoding="utf-8")
+                rendered = subprocess.run(
+                    ["kubectl", "kustomize", str(overlay_path.parent)],
+                    check=False, capture_output=True, text=True,
+                )
+                self.assertEqual(rendered.returncode, 0, rendered.stderr)
+                objects = [item for item in yaml.safe_load_all(rendered.stdout) if isinstance(item, dict)]
+                for deployment_name, container_name in deployments.items():
+                    deployment = next(
+                        item for item in objects
+                        if item.get("kind") == "Deployment" and item.get("metadata", {}).get("name") == deployment_name
+                    )
+                    container = next(
+                        item for item in deployment["spec"]["template"]["spec"]["containers"]
+                        if item["name"] == container_name
+                    )
+                    proxy_env = {entry["name"]: entry for entry in container.get("env", [])}
+                    self.assertEqual(proxy_env["KORDEX_PROXY_REQUIRED"].get("value"), "true")
+                    for variable, key in (("HTTP_PROXY", "http-proxy"),
+                                          ("HTTPS_PROXY", "https-proxy"), ("NO_PROXY", "no-proxy")):
+                        self.assertNotIn("value", proxy_env[variable])
+                        self.assertEqual(
+                            proxy_env[variable]["valueFrom"]["secretKeyRef"],
+                            {"name": "kordex-outbound-proxy", "key": key},
+                        )
+                        self.assertNotEqual(
+                            proxy_env[variable]["valueFrom"]["secretKeyRef"].get("optional"), True,
+                            "explicit proxy mode must fail closed when required Secret keys are absent",
+                        )
+            packaged_status = output / "docs/product-status.json"
+            pinned_status = subprocess.check_output(
+                ["git", "-C", str(SOURCE_ROOT), "cat-file", "blob",
+                 f"{release.SOURCE_COMMIT}:docs/public/product-status.json"]
+            )
+            self.assertEqual(
+                packaged_status.read_bytes(),
+                pinned_status,
+            )
             for name in ("community-preview-readiness.md", "community-troubleshooting.md",
                          "community-upgrades.md", "community-backup-restore.md",
                          "community-known-limitations.md", "agent-registration-recovery.md"):
@@ -1388,6 +1521,7 @@ class CommunityReleaseContractTests(unittest.TestCase):
             self.assertEqual(manifest["installers"]["backupRestore"], "docs/community-backup-restore.md")
             self.assertEqual(manifest["installers"]["knownLimitations"], "docs/community-known-limitations.md")
             capability_matrix = (output / "docs/community-capability-matrix.md").read_text()
+            self.assertIn("](product-status.json)", capability_matrix)
             self.assertIn(f"Candidate: `{release.RELEASE_TAG}`", capability_matrix)
             self.assertIn(f"Source revision: `{release.SOURCE_COMMIT}`", capability_matrix)
             self.assertIn("Kubernetes Orchestrated Reliable Delegation with Enforced eXecution",
@@ -1666,8 +1800,19 @@ class SupportingImageEvidenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="kordex-profile-c-package-") as temp:
             temp_root = Path(temp)
             output = temp_root / "profile-c-release"
+            docs_checkout = temp_root / "workflow-source"
+            shutil.copytree(ROOT / "docs", docs_checkout / "docs")
+            status_source = docs_checkout / "docs/public/product-status.json"
+            unbound_status = json.loads(status_source.read_text(encoding="utf-8"))
+            unbound_status["qualification"].update({
+                "authoritativeMatrix": "README.md",
+                "acceptedRealHostRows": 1,
+                "requiredRealHostRows": 1,
+                "status": "COMPLETE",
+            })
+            status_source.write_text(json.dumps(unbound_status), encoding="utf-8")
             manifest = release.build_release_package(
-                SOURCE_ROOT, ROOT, evidence_fixture(temp_root), output,
+                SOURCE_ROOT, docs_checkout, evidence_fixture(temp_root), output,
                 release.RELEASE_TAG, release.SOURCE_COMMIT,
                 support_image_evidence_dir=support_image_evidence_fixture(
                     temp_root, policy_fail=False,
@@ -1678,6 +1823,13 @@ class SupportingImageEvidenceTests(unittest.TestCase):
             self.assertEqual(manifest["distributionCompliance"]["profile"], "C")
             self.assertEqual(manifest["redistributedSupportingImages"], [])
             self.assertEqual(release.validate_community_package(output)["privateEnterprisePathsFound"], 0)
+            packaged_status = output / "docs/product-status.json"
+            pinned_status = subprocess.check_output(
+                ["git", "-C", str(SOURCE_ROOT), "cat-file", "blob",
+                 f"{release.SOURCE_COMMIT}:docs/public/product-status.json"]
+            )
+            self.assertEqual(packaged_status.read_bytes(), pinned_status)
+            self.assertNotEqual(packaged_status.read_bytes(), status_source.read_bytes())
             unexpected = output / "compliance/unapproved/vendor"
             unexpected.mkdir(parents=True)
             with self.assertRaisesRegex(release.ReleaseError, "strict allowlist"):
@@ -1837,6 +1989,16 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("jsonschema==4.23.0", command)
         self.assertIn("referencing==0.35.1", command)
         self.assertIn("packaging==24.2", command)
+
+    def test_helm_ci_has_history_for_candidate_bound_status_validation(self) -> None:
+        ci_workflow = yaml.load(
+            (ROOT / ".github/workflows/ci.yaml").read_text(), Loader=yaml.BaseLoader
+        )
+        checkout = next(
+            step for step in ci_workflow["jobs"]["helm"]["steps"]
+            if step.get("uses", "").startswith("actions/checkout@")
+        )
+        self.assertEqual(checkout.get("with", {}).get("fetch-depth"), "0")
 
     def test_public_package_command_requires_support_image_evidence_input(self) -> None:
         import contextlib
