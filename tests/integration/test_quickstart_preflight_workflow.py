@@ -27,6 +27,7 @@ class QuickstartPreflightWorkflowTests(unittest.TestCase):
         cls.restart_matrix_text = RESTART_MATRIX_PATH.read_text(encoding="utf-8")
 
     def test_normal_customer_journey_uses_locked_runtime_and_requires_preflight(self) -> None:
+        self.assertNotIn("env", self.job, "empty job-level env blocks workflow validation")
         diagnostic_build = next(
             step for step in self.job["steps"]
             if step.get("name") == "Build source-bound Keycloak database-health diagnostic derivative"
