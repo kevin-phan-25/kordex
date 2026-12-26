@@ -400,9 +400,15 @@ def keycloak_database_health_snapshot(
         def read_https(path: str, maximum: int) -> tuple[int, bytes]:
             # Bypass DNS and ambient proxy resolution for the private forward.
             # TLS still sends and verifies keycloak.localhost as SNI/hostname.
+            nonlocal probe_stage
+            endpoint = "readiness" if path == "/health/ready" else "metrics"
+            probe_stage = f"create_{endpoint}_https_connection"
             with LoopbackHTTPSConnection("keycloak.localhost", port=port, timeout=5, context=tls) as client:
+                probe_stage = f"send_{endpoint}_https_request"
                 client.request("GET", path, headers={"Connection": "close"})
+                probe_stage = f"receive_{endpoint}_https_response"
                 response = client.getresponse()
+                probe_stage = f"read_{endpoint}_https_body"
                 return response.status, response.read(maximum + 1)
 
         probe_stage = "request_readiness"

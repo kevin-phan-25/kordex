@@ -185,18 +185,22 @@ class QuickstartRestartMatrixTests(unittest.TestCase):
                     self.assertNotIn(sensitive, category)
 
     def test_unexpected_probe_evidence_contains_only_fixed_category_and_allowlisted_stage(self) -> None:
-        failure = management_probe_failure_snapshot(
-            TypeError("synthetic credential-bearing detail"), "request_readiness",
+        error = TypeError("synthetic credential-bearing detail")
+        stages = (
+            "create_readiness_https_connection", "send_readiness_https_request",
+            "receive_readiness_https_response", "read_readiness_https_body",
         )
-        self.assertEqual(failure, {
-            "mode": "db-health", "querySucceeded": False,
-            "failureClass": "management_probe_type_error", "probeStage": "request_readiness",
-        })
+        for stage in stages:
+            with self.subTest(stage=stage):
+                self.assertEqual(management_probe_failure_snapshot(error, stage), {
+                    "mode": "db-health", "querySucceeded": False,
+                    "failureClass": "management_probe_type_error", "probeStage": stage,
+                })
         self.assertEqual(
-            management_probe_failure_snapshot(TypeError("private detail"), "private-value")["probeStage"],
+            management_probe_failure_snapshot(error, "private-value")["probeStage"],
             "unknown_probe_stage",
         )
-        serialized = json.dumps(failure)
+        serialized = json.dumps(management_probe_failure_snapshot(error, stages[0]))
         for sensitive in ("credential-bearing", "private detail", "secret", "token"):
             self.assertNotIn(sensitive, serialized)
 
