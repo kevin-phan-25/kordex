@@ -227,6 +227,16 @@ def management_preflight_result_allows_full_journey(result: object) -> bool:
     return result == "PASS"
 
 
+def is_stale_terminal_runtime_pod(owner_kind: object, pod_phase: object) -> bool:
+    """Ignore terminal non-Job pods when collecting the current runtime image set.
+
+    Workload controllers can leave a replaced Pod visible after a rollout. Its
+    terminated container is historical evidence, not a running image identity
+    for the post-restart boundary. Completed Jobs remain part of the image set.
+    """
+    return pod_phase in {"Succeeded", "Failed"} and owner_kind != "Job"
+
+
 def diagnostic_keycloak_cli_source(source: object, image: object) -> str:
     """Use the optimized diagnostic image and its persisted health/metrics build options."""
     if (not isinstance(source, str) or not isinstance(image, str)

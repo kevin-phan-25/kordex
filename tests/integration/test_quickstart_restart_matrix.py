@@ -23,6 +23,7 @@ from tests.integration.quickstart_restart_matrix import (
     management_preflight_only,
     management_preflight_gate,
     management_preflight_result_allows_full_journey,
+    is_stale_terminal_runtime_pod,
     management_probe_failure_snapshot,
 )
 
@@ -41,6 +42,14 @@ class QuickstartRestartMatrixTests(unittest.TestCase):
 
     def test_default_scenario_keeps_existing_customer_journey_behavior(self) -> None:
         self.assertEqual(restart_scenario({}), "combined")
+
+    def test_runtime_image_collection_ignores_replaced_terminal_workload_pods(self) -> None:
+        self.assertTrue(is_stale_terminal_runtime_pod("ReplicaSet", "Succeeded"))
+        self.assertTrue(is_stale_terminal_runtime_pod("StatefulSet", "Failed"))
+        self.assertTrue(is_stale_terminal_runtime_pod(None, "Succeeded"))
+        self.assertFalse(is_stale_terminal_runtime_pod("ReplicaSet", "Running"))
+        self.assertFalse(is_stale_terminal_runtime_pod("Job", "Succeeded"))
+        self.assertFalse(is_stale_terminal_runtime_pod("Job", "Failed"))
 
     def test_unknown_scenario_fails_closed(self) -> None:
         with self.assertRaises(RestartExperimentError):

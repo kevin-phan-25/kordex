@@ -82,6 +82,7 @@ from tests.integration.quickstart_restart_matrix import (  # noqa: E402
     management_preflight_gate,
     management_preflight_only,
     management_preflight_result_allows_full_journey,
+    is_stale_terminal_runtime_pod,
     restart_components,
     restart_scenario,
     summarize_agroal_metrics,
@@ -1975,6 +1976,8 @@ def collect_runtime_images(context: str, cluster: str, namespace: str) -> list[d
         pod_uid = metadata.get("uid", "")
         owner_refs = metadata.get("ownerReferences", [])
         owner = next((ref for ref in owner_refs if ref.get("controller")), owner_refs[0] if owner_refs else {})
+        if is_stale_terminal_runtime_pod(owner.get("kind"), status.get("phase")):
+            continue
         for kind in ("initContainerStatuses", "containerStatuses", "ephemeralContainerStatuses"):
             for item in status.get(kind, []):
                 cid = str(item.get("containerID", ""))
