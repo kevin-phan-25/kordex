@@ -255,10 +255,10 @@ func ValidateOperationSafetyEvidence(e OperationSafetyEvidence, report Operation
 	}
 	switch e.Kind {
 	case OperationSafetyNoMutation:
-		if report.Phase != "Succeeded" && report.Phase != "Cancelled" {
+		if report.Phase != "Succeeded" && report.Phase != "Cancelled" && report.Phase != "Failed" {
 			return fmt.Errorf("no-mutation evidence requires a terminal report")
 		}
-		if permit.Action != ValidateOnly && report.Phase != "Cancelled" {
+		if permit.Action != ValidateOnly && report.Phase != "Cancelled" && report.Phase != "Failed" {
 			return fmt.Errorf("no-mutation evidence is not valid for this action outcome")
 		}
 		if len(e.Conditions) != 1 || e.Conditions[0] != "NoMutationObserved" {
@@ -271,7 +271,7 @@ func ValidateOperationSafetyEvidence(e OperationSafetyEvidence, report Operation
 			}
 		}
 	case OperationSafetyLocalRestored:
-		if report.Phase != "Succeeded" && report.Phase != "Cancelled" {
+		if report.Phase != "Succeeded" && report.Phase != "Cancelled" && report.Phase != "Failed" {
 			return fmt.Errorf("restoration evidence requires a terminal report")
 		}
 		if permit.Action == ValidateOnly || permit.Action == UpgradeNodePool {

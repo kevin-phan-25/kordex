@@ -197,6 +197,57 @@ func TestDrainCancellationRequiresMutationAwareSafetyEvidence(t *testing.T) {
 	}
 }
 
+func TestFailedOperationSafetyEvidenceRequiresNoMutationOrRestoration(t *testing.T) {
+	permit := MaintenancePermit{
+		OrganizationID: "11111111-1111-4111-8111-111111111111",
+		ClusterID:      "22222222-2222-4222-8222-222222222222", ClusterUID: "cluster-uid", FencingGeneration: 3,
+		MaintenanceRequest: MaintenanceRequest{OperationID: "33333333-3333-4333-8333-333333333333", NodeName: "worker-1", NodeUID: "node-uid", Action: DrainAndVerify},
+	}
+	digest := strings.Repeat("c", 64)
+	report := OperationReport{OperationID: permit.OperationID, Sequence: 4, Phase: "Failed", Reason: "PreflightFailed", Events: []PhaseEvent{
+		{Sequence: 1, Phase: "Pending", Reason: "Accepted", Time: metav1.Now()},
+		{Sequence: 2, Phase: "Validating", Reason: "AuthorizationValidated", Time: metav1.Now()},
+		{Sequence: 3, Phase: "SafetyChecking", Reason: "Preflight", Time: metav1.Now()},
+		{Sequence: 4, Phase: "Failed", Reason: "PreflightFailed", Time: metav1.Now()},
+	}}
+	report.SafetyEvidence = &OperationSafetyEvidence{
+		Kind: OperationSafetyNoMutation, OperationID: permit.OperationID, ClusterID: permit.ClusterID, ClusterUID: permit.ClusterUID,
+		TargetNodeName: permit.NodeName, TargetNodeUID: permit.NodeUID, Action: permit.Action, FencingGeneration: permit.FencingGeneration,
+		Attempt: 1, PermitDigest: digest, ReportSequence: report.Sequence, VerifiedAt: metav1.Now(), Conditions: []string{"NoMutationObserved"},
+	}
+	if err := ValidateOperationSafetyEvidence(*report.SafetyEvidence, report, permit, digest); err != nil {
+		t.Fatalf("operator-verified failed operation with no mutation was rejected: %v", err)
+	}
+	mutated := report
+	mutated.Events = append([]PhaseEvent(nil), report.Events...)
+	mutated.Events[2].Phase = "Cordoning"
+	if err := ValidateOperationSafetyEvidence(*mutated.SafetyEvidence, mutated, permit, digest); err == nil {
+		t.Fatal("failed operation with mutation phase passed no-mutation evidence")
+	}
+	restored := report
+	restored.Events = []PhaseEvent{
+		{Sequence: 1, Phase: "Pending", Reason: "Accepted", Time: metav1.Now()},
+		{Sequence: 2, Phase: "Validating", Reason: "AuthorizationValidated", Time: metav1.Now()},
+		{Sequence: 3, Phase: "SafetyChecking", Reason: "Preflight", Time: metav1.Now()},
+		{Sequence: 4, Phase: "Cordoning", Reason: "Cordon", Time: metav1.Now()},
+		{Sequence: 5, Phase: "Draining", Reason: "Drain", Time: metav1.Now()},
+		{Sequence: 6, Phase: "VerifyingNode", Reason: "Verify", Time: metav1.Now()},
+		{Sequence: 7, Phase: "VerifyingWorkloads", Reason: "VerifyWorkloads", Time: metav1.Now()},
+		{Sequence: 8, Phase: "Uncordoning", Reason: "Restore", Time: metav1.Now()},
+		{Sequence: 9, Phase: "Failed", Reason: "PostRestoreFailure", Time: metav1.Now()},
+	}
+	restored.Sequence = 9
+	restored.SafetyEvidence = &OperationSafetyEvidence{
+		Kind: OperationSafetyLocalRestored, OperationID: permit.OperationID, ClusterID: permit.ClusterID, ClusterUID: permit.ClusterUID,
+		TargetNodeName: permit.NodeName, TargetNodeUID: permit.NodeUID, Action: permit.Action, FencingGeneration: permit.FencingGeneration,
+		Attempt: 1, PermitDigest: digest, ReportSequence: restored.Sequence, VerifiedAt: metav1.Now(),
+		Conditions: []string{"CordonRestored", "NodeReady", "WorkloadsRecovered", "StorageHealthy", "QuorumHealthy"},
+	}
+	if err := ValidateOperationSafetyEvidence(*restored.SafetyEvidence, restored, permit, digest); err != nil {
+		t.Fatalf("operator-verified local restoration for failed operation was rejected: %v", err)
+	}
+}
+
 func TestGeneratedOfflineUpgradePolicyContract(t *testing.T) {
 	directory := os.Getenv("KORDEX_GENERATED_OFFLINE_POLICY_DIR")
 	if directory == "" {

@@ -51,3 +51,37 @@ func TestPersistClearsTerminalReceiptWhenOperationReentersRecovery(t *testing.T)
 		t.Fatalf("new nonterminal report retained stale terminal receipt: phase=%s safety=%+v operator=%+v", got.Status.Phase, got.Status.SafetyEvidence, got.Status.OperatorAttestation)
 	}
 }
+
+func TestFailedOperationGetsOperatorEvidenceOnlyWhenNoMutationOccurred(t *testing.T) {
+	f := newFixture(t, protocol.DrainAndVerify)
+	m := f.get()
+	m.Status.OperationID = testOperation
+	m.Status.TargetNodeName = "worker1"
+	m.Status.TargetNodeUID = "worker1-uid"
+	m.Status.Phase = "Failed"
+	m.Status.Reason = "PreflightFailed"
+	for i, phase := range []string{"Pending", "Validating", "SafetyChecking", "Failed"} {
+		reason := "test-" + phase
+		if phase == "Failed" {
+			reason = m.Status.Reason
+		}
+		m.Status.Events = append(m.Status.Events, protocol.PhaseEvent{Sequence: int64(i + 1), Phase: phase, Reason: reason, Time: metav1.NewTime(f.now.Add(time.Duration(i) * time.Second))})
+	}
+	m.Status.Sequence = int64(len(m.Status.Events))
+	command := m.Spec.Command()
+	permit, err := protocol.DecodeMaintenance(command, f.r.Keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := reportFromMaintenance(&m)
+	evidence, err := f.r.terminalSafetyEvidence(f.ctx, &m, permit, report)
+	if err != nil {
+		t.Fatalf("safe pre-mutation failure was not reconciled: %v", err)
+	}
+	if evidence.Kind != protocol.OperationSafetyNoMutation {
+		t.Fatalf("pre-mutation failure evidence kind = %q, want no-mutation", evidence.Kind)
+	}
+	if f.r.OperatorSigner == nil {
+		t.Fatal("fixture has no Operator signer")
+	}
+}

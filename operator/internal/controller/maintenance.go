@@ -545,7 +545,7 @@ func (r *Reconciler) finish(ctx context.Context, m *operations.NodeMaintenance) 
 			return r.abort(ctx, m, "TerminalRecoveryIncomplete", false)
 		}
 	}
-	if m.Status.Phase == "Succeeded" || m.Status.Phase == "Cancelled" {
+	if m.Status.Phase == "Succeeded" || m.Status.Phase == "Cancelled" || m.Status.Phase == "Failed" {
 		if err := r.attestTerminalSafety(ctx, m); err != nil {
 			return err
 		}

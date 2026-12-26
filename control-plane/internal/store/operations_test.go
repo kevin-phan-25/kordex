@@ -367,6 +367,60 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 	if err != nil || len(done.Commands) != 0 || done.Acknowledged[op.ID] != 4 {
 		t.Fatalf("completion did not release central capacity: %v", err)
 	}
+	// A delivered Failed report cannot release capacity from phase alone. The
+	// Hub rejects the Agent-only claim, retains the reservation, then accepts
+	// the same terminal history only after the pinned Operator attests that no
+	// mutation occurred.
+	failedInput := input
+	failedInput.OperationID = store.NewID()
+	failedOp, err := db.CreateNodeOperation(ctx, org.ID, cluster.ID, failedInput, hubPrivate, "test", requestID)
+	if err != nil {
+		t.Fatalf("create operation for failed-terminal reservation test: %v", err)
+	}
+	if _, err = db.SyncNodeOperations(ctx, cluster.ID, protocol.KeyID(agentPublic), "failed-operation-delivery", protocol.OperationSync{}, requestID); err != nil {
+		t.Fatalf("deliver operation for failed-terminal reservation test: %v", err)
+	}
+	failedReport := protocol.OperationReport{OperationID: failedOp.ID, Sequence: 4, Phase: "Failed", Reason: "PreflightFailed", Events: []protocol.PhaseEvent{
+		{Sequence: 1, Phase: "Pending", Reason: "Accepted", Time: metav1.Now()},
+		{Sequence: 2, Phase: "Validating", Reason: "AuthorizationValidated", Time: metav1.Now()},
+		{Sequence: 3, Phase: "SafetyChecking", Reason: "Preflight", Time: metav1.Now()},
+		{Sequence: 4, Phase: "Failed", Reason: "PreflightFailed", Time: metav1.Now()},
+	}}
+	failedPermit, err := protocol.DecodeMaintenance(failedOp.Command, map[string]ed25519.PublicKey{protocol.KeyID(hubPublic): hubPublic})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failedReport.SafetyEvidence = &protocol.OperationSafetyEvidence{
+		Kind: protocol.OperationSafetyNoMutation, OperationID: failedOp.ID, ClusterID: cluster.ID, ClusterUID: e.ClusterUID,
+		TargetNodeName: failedPermit.NodeName, TargetNodeUID: failedPermit.NodeUID, Action: failedPermit.Action,
+		FencingGeneration: failedPermit.FencingGeneration, Attempt: 1, PermitDigest: failedOp.Command.Digest(),
+		ReportSequence: failedReport.Sequence, VerifiedAt: metav1.Now(), Conditions: []string{"NoMutationObserved"},
+	}
+	agentOnlyFailure, err := protocol.SignOperationReport(failedReport, failedOp.Command.Digest(), agentPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.SyncNodeOperations(ctx, cluster.ID, protocol.KeyID(agentPublic), "failed-without-operator-receipt", protocol.OperationSync{Reports: []protocol.OperationReport{agentOnlyFailure}}, requestID); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("Agent-only failed terminal report was accepted: %v", err)
+	}
+	var retained bool
+	if err = db.Pool.QueryRow(ctx, `SELECT released_at IS NULL FROM operation_reservations WHERE operation_id=$1`, failedOp.ID).Scan(&retained); err != nil || !retained {
+		t.Fatalf("unattested failed report did not retain capacity: retained=%t err=%v", retained, err)
+	}
+	failedReport, err = protocol.SignOperatorOperationReport(failedReport, failedOp.Command.Digest(), operatorPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failedReport, err = protocol.SignOperationReport(failedReport, failedOp.Command.Digest(), agentPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.SyncNodeOperations(ctx, cluster.ID, protocol.KeyID(agentPublic), "failed-with-operator-receipt", protocol.OperationSync{Reports: []protocol.OperationReport{failedReport}}, requestID); err != nil {
+		t.Fatalf("Operator-attested no-mutation failure was rejected: %v", err)
+	}
+	if err = db.Pool.QueryRow(ctx, `SELECT released_at IS NOT NULL FROM operation_reservations WHERE operation_id=$1`, failedOp.ID).Scan(&retained); err != nil || !retained {
+		t.Fatalf("verified no-mutation failure did not release its reservation: released=%t err=%v", retained, err)
+	}
 	var terminalAuditMetadata json.RawMessage
 	var terminalAuditHasHash bool
 	if err = db.Pool.QueryRow(ctx, `SELECT metadata,event_hash IS NOT NULL FROM audit_events WHERE resource_id=$1 AND action='maintenance.Succeeded' ORDER BY id DESC LIMIT 1`, op.ID).Scan(&terminalAuditMetadata, &terminalAuditHasHash); err != nil {
@@ -653,6 +707,10 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var expiredReservationReleased bool
+	if err = db.Pool.QueryRow(ctx, `SELECT released_at IS NOT NULL FROM operation_reservations WHERE operation_id=$1`, next.ID).Scan(&expiredReservationReleased); err != nil || !expiredReservationReleased {
+		t.Fatalf("never-delivered expired command did not release its reservation: released=%t err=%v", expiredReservationReleased, err)
+	}
 	if _, err = db.SyncNodeOperations(ctx, cluster.ID, protocol.KeyID(agentPublic), "offered", protocol.OperationSync{}, requestID); err != nil {
 		t.Fatal(err)
 	}
@@ -696,6 +754,21 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 	incomplete, err := db2.RequestLabStop(ctx, org.ID, cluster.ID, "test", requestID)
 	if err != nil || incomplete.CanStop || !contains(incomplete.Blockers, "terminal_operation_report_not_finalized") || incomplete.UnreleasedReservations == 0 {
 		t.Fatalf("incomplete terminal evidence/reservation did not block shutdown: %+v %v", incomplete, err)
+	}
+	// Legacy or externally restored Failed state is not enough to release a
+	// delivered reservation. Admission and operational inventory continue to
+	// treat the unreleased reservation as fenced capacity.
+	if _, err = db.Pool.Exec(ctx, `UPDATE node_operations SET phase='Failed',terminal_at=now(),sequence=0,status='{}'::jsonb WHERE id=$1`, held.ID); err != nil {
+		t.Fatal(err)
+	}
+	blockedByFailed := input
+	blockedByFailed.OperationID = store.NewID()
+	if _, err = db2.CreateNodeOperation(ctx, org.ID, cluster.ID, blockedByFailed, hubPrivate, "test", requestID); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("unattested failed terminal phase did not retain cluster capacity: %v", err)
+	}
+	var failedReservationRetained bool
+	if err = db.Pool.QueryRow(ctx, `SELECT released_at IS NULL FROM operation_reservations WHERE operation_id=$1`, held.ID).Scan(&failedReservationRetained); err != nil || !failedReservationRetained {
+		t.Fatalf("unattested failed operation reservation was released: retained=%t err=%v", failedReservationRetained, err)
 	}
 }
 

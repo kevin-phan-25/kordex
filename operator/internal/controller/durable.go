@@ -3,7 +3,6 @@ package controller
 import (
 	"context"
 	"crypto/ed25519"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -285,9 +284,27 @@ func (r *Reconciler) attestTerminalSafety(ctx context.Context, m *operations.Nod
 		return errors.New("local Operator report signer is unavailable; terminal reservation remains held")
 	}
 	command := m.Spec.Command()
-	var permit protocol.MaintenancePermit
-	if err := json.Unmarshal([]byte(command.Authorization), &permit); err != nil || permit.OperationID != m.Status.OperationID || permit.ClusterID != r.ClusterID || permit.NodeName != m.Status.TargetNodeName || permit.NodeUID != m.Status.TargetNodeUID {
+	permit, err := protocol.DecodeMaintenance(command, r.Keys)
+	if err != nil || permit.ClusterID != r.ClusterID {
 		return errors.New("terminal report permit identity is invalid; reservation remains held")
+	}
+	if permit.OperationID != m.Status.OperationID {
+		if m.Status.Phase != "Failed" || !noMutationObserved(m) || m.Status.OperationID != "" {
+			return errors.New("terminal report operation identity is invalid; reservation remains held")
+		}
+		m.Status.OperationID = permit.OperationID
+	}
+	if permit.NodeName != m.Status.TargetNodeName || permit.NodeUID != m.Status.TargetNodeUID {
+		// A pre-mutation failure can happen before the executor copies the
+		// signed target into status. Bind that safe failure to the signed permit;
+		// restoration evidence still requires the observed target identity.
+		if m.Status.Phase != "Failed" || !noMutationObserved(m) ||
+			(m.Status.TargetNodeName != "" && m.Status.TargetNodeName != permit.NodeName) ||
+			(m.Status.TargetNodeUID != "" && m.Status.TargetNodeUID != permit.NodeUID) {
+			return errors.New("terminal report target identity is invalid; reservation remains held")
+		}
+		m.Status.TargetNodeName = permit.NodeName
+		m.Status.TargetNodeUID = permit.NodeUID
 	}
 	report := reportFromMaintenance(m)
 	if m.Status.SafetyEvidence != nil && m.Status.OperatorAttestation != nil {
@@ -345,7 +362,7 @@ func (r *Reconciler) terminalSafetyEvidence(ctx context.Context, m *operations.N
 	if evidence.Attempt < 1 {
 		evidence.Attempt = 1
 	}
-	if (permit.Action == protocol.ValidateOnly || report.Phase == "Cancelled") && noMutationObserved(m) {
+	if (permit.Action == protocol.ValidateOnly || report.Phase == "Cancelled" || report.Phase == "Failed") && noMutationObserved(m) {
 		evidence.Kind = protocol.OperationSafetyNoMutation
 		evidence.Conditions = []string{"NoMutationObserved"}
 		return evidence, nil

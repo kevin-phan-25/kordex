@@ -320,15 +320,17 @@ FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&actual, &fleet, &site, &ui
 	if err = expireUndelivered(ctx, tx, cluster, org, requestID); err != nil {
 		return empty, err
 	}
+	if err = cleanupReservations(ctx, tx, org); err != nil {
+		return empty, err
+	}
 	var busy bool
-	if err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM node_operations WHERE cluster_id=$1 AND phase NOT IN ('Succeeded','Failed','Cancelled'))", cluster).Scan(&busy); err != nil {
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(
+		SELECT 1 FROM node_operations WHERE cluster_id=$1 AND phase NOT IN ('Succeeded','Failed','Cancelled')
+		UNION ALL SELECT 1 FROM operation_reservations WHERE cluster_id=$1 AND released_at IS NULL)`, cluster).Scan(&busy); err != nil {
 		return empty, err
 	}
 	if busy {
 		return empty, ErrCapacity
-	}
-	if err = cleanupReservations(ctx, tx, org); err != nil {
-		return empty, err
 	}
 	if err = checkCapacity(ctx, tx, org, fleet, site, zone, cluster, input.NodeUID, options.OrganizationLimits, nil); err != nil {
 		return empty, err
@@ -581,7 +583,7 @@ func (s *Store) SyncNodeOperations(ctx context.Context, cluster, key, nonce stri
 		if _, err = tx.Exec(ctx, "UPDATE node_operations SET phase=$2,sequence=$3,status=$4,terminal_at=CASE WHEN $2 IN ('Succeeded','Failed','Cancelled') THEN now() ELSE NULL END WHERE id=$1", op.ID, report.Phase, report.Sequence, string(data)); err != nil {
 			return result, err
 		}
-		if err = releaseTerminalReservation(ctx, tx, op.ID, report.Phase); err != nil {
+		if err = releaseTerminalReservation(ctx, tx, op.ID, report); err != nil {
 			return result, err
 		}
 		result.Acknowledged[op.ID] = report.Sequence
@@ -652,11 +654,15 @@ func validateOperationReportAttestation(op NodeOperation, report protocol.Operat
 	if !protocol.VerifyOperationReportAttestation(report, permitDigest, agentPublic) {
 		return ErrUnauthorized
 	}
-	if !protocol.TerminalPhase(report.Phase) || report.Phase == "Failed" {
+	if !protocol.TerminalPhase(report.Phase) {
 		if report.OperatorAttestation != nil || report.SafetyEvidence != nil {
 			return ErrConflict
 		}
 		return nil
+	}
+	if report.Phase == "Failed" && (report.SafetyEvidence == nil ||
+		(report.SafetyEvidence.Kind != protocol.OperationSafetyNoMutation && report.SafetyEvidence.Kind != protocol.OperationSafetyLocalRestored)) {
+		return ErrUnauthorized
 	}
 	activeOperatorSignature := len(operatorPublic) == ed25519.PublicKeySize && protocol.VerifyOperatorOperationReportAttestation(report, permitDigest, operatorPublic)
 	if !activeOperatorSignature && !matchesPersistedTerminalOperatorReceipt(op, report) {
