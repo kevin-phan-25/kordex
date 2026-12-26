@@ -1,9 +1,50 @@
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 
-from registration_smoke_diagnostics import summarize_agent_readiness, summarize_cluster_registration
+from registration_smoke_diagnostics import (
+    summarize_agent_readiness,
+    summarize_child_process,
+    summarize_cluster_registration,
+)
 
 
 class RegistrationSmokeDiagnosticsTests(unittest.TestCase):
+    def test_smoke_harness_early_child_exit_preserves_only_sanitized_diagnostics(self):
+        smoke = Path(__file__).with_name("registration_smoke.py")
+        with tempfile.TemporaryDirectory(prefix="kordex-smoke-negative-") as directory:
+            binary = Path(directory) / "kordex-failing-control"
+            binary.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "if len(sys.argv) > 1 and sys.argv[1] == '-migrate':\n"
+                "    raise SystemExit(0)\n"
+                "print('database connection refused synthetic-secret', file=sys.stderr, flush=True)\n"
+                "raise SystemExit(23)\n",
+                encoding="utf-8",
+            )
+            binary.chmod(0o700)
+            env = dict(os.environ)
+            env.update({
+                "KORDEX_BINARY": str(binary),
+                "KORDEX_AGENT_BINARY": str(binary),
+                "KORDEX_TEST_DATABASE_URL": "postgres://fixture.invalid/kordex",
+            })
+            result = subprocess.run(
+                [sys.executable, str(smoke)], cwd=smoke.parent, env=env,
+                capture_output=True, text=True, timeout=8,
+            )
+
+        combined = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("database_dependency", combined)
+        self.assertIn("23", combined)
+        self.assertNotIn("synthetic-secret", combined)
+        self.assertNotIn("fixture.invalid", combined)
+
     def test_agent_summary_is_allowlisted_and_bounds_status_values(self):
         summarized = summarize_agent_readiness({
             "ready": True,
@@ -90,6 +131,30 @@ class RegistrationSmokeDiagnosticsTests(unittest.TestCase):
         })
         self.assertEqual(summarized, {"available": True, "connected": True, "snapshotVersion": 7})
         self.assertNotIn("synthetic-token-value", repr(summarized))
+
+    def test_child_startup_diagnostics_classify_bounded_failure_without_logs(self):
+        cases = (
+            ("database connection refused synthetic-secret", "database_dependency"),
+            ("listen tcp: address already in use", "bind_conflict"),
+            ("invalid configuration at synthetic-private-path", "configuration_error"),
+            ("out of memory", "resource_error_reported"),
+            ("unclassified synthetic-token-value", "unclassified"),
+        )
+        for message, expected in cases:
+            with self.subTest(expected=expected):
+                result = summarize_child_process("control-plane", 1, 2.5, message)
+                self.assertEqual(result["failureCategory"], expected)
+                self.assertEqual(result["exitStatus"], 1)
+                self.assertNotIn("synthetic-secret", repr(result))
+                self.assertNotIn("synthetic-private-path", repr(result))
+                self.assertNotIn("synthetic-token-value", repr(result))
+
+    def test_child_signal_and_unknown_role_are_bounded(self):
+        result = summarize_child_process("unexpected-role", -9, 1.2, b"")
+        self.assertEqual(result["role"], "unknown")
+        self.assertIsNone(result["exitStatus"])
+        self.assertEqual(result["signal"], 9)
+        self.assertEqual(result["failureCategory"], "process_signal")
 
 
 if __name__ == "__main__":

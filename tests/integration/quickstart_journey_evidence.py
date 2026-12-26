@@ -30,7 +30,128 @@ STATUS_VALUES = {
     "registrationLifecycleState": {"Active", "Recovering", "Retired", "Abandoned", "Unknown"},
     "agentIdentityStatus": {"Valid", "Expired", "Revoked", "NeverEnrolled", "NotEnrolled", "Unknown"},
 }
+AGENT_POD_PHASES = {"Pending", "Running", "Succeeded", "Failed", "Unknown"}
+AGENT_CONTAINER_WAIT_REASONS = {
+    "ContainerCreating", "CrashLoopBackOff", "ErrImagePull", "ImagePullBackOff",
+    "CreateContainerConfigError", "RunContainerError", "InvalidImageName", "ContainerCannotRun",
+}
+AGENT_CONTAINER_TERMINATION_REASONS = {"Completed", "Error", "OOMKilled", "DeadlineExceeded"}
+DEPLOYMENT_CONDITION_REASONS = {
+    "MinimumReplicasAvailable", "MinimumReplicasUnavailable", "NewReplicaSetAvailable",
+    "ProgressDeadlineExceeded", "ReplicaSetUpdated", "ReplicaFailure",
+}
 
+
+def summarize_agent_deployment_readiness(
+    deployment: object, pods_document: object, *, pod_query_succeeded: bool,
+) -> dict[str, Any]:
+    """Summarize Deployment and Pod readiness without names, addresses, or raw messages."""
+    deployment = deployment if isinstance(deployment, Mapping) else {}
+    metadata = deployment.get("metadata") if isinstance(deployment.get("metadata"), Mapping) else {}
+    spec = deployment.get("spec") if isinstance(deployment.get("spec"), Mapping) else {}
+    status = deployment.get("status") if isinstance(deployment.get("status"), Mapping) else {}
+
+    def count(value: object) -> int | None:
+        return value if type(value) is int and value >= 0 else None
+
+    raw_items = pods_document.get("items") if isinstance(pods_document, Mapping) else None
+    valid_document = isinstance(raw_items, list)
+    items = [item for item in raw_items if isinstance(item, Mapping)] if valid_document else []
+    pod_states = []
+    ready_count = unknown_count = 0
+    for pod in items[:16]:
+        pod_status = pod.get("status") if isinstance(pod.get("status"), Mapping) else {}
+        phase = pod_status.get("phase")
+        phase = phase if isinstance(phase, str) and phase in AGENT_POD_PHASES else "Unknown"
+        conditions = pod_status.get("conditions")
+        ready_condition = next((item for item in conditions if isinstance(item, Mapping)
+                                and item.get("type") == "Ready"), None) if isinstance(conditions, list) else None
+        value = ready_condition.get("status") if isinstance(ready_condition, Mapping) else None
+        ready = value == "True" if isinstance(value, str) and value in {"True", "False"} else None
+        ready_count += ready is True
+        unknown_count += ready is None
+        containers = []
+        container_statuses = pod_status.get("containerStatuses")
+        for container in container_statuses[:8] if isinstance(container_statuses, list) else []:
+            if not isinstance(container, Mapping):
+                continue
+            state = container.get("state") if isinstance(container.get("state"), Mapping) else {}
+            state_name = next((key for key in ("running", "waiting", "terminated")
+                               if isinstance(state.get(key), Mapping)), "unknown")
+            item: dict[str, Any] = {"state": state_name}
+            detail = state.get(state_name) if isinstance(state.get(state_name), Mapping) else {}
+            reason = detail.get("reason")
+            if state_name == "waiting" and isinstance(reason, str) and reason in AGENT_CONTAINER_WAIT_REASONS:
+                item["reason"] = reason
+            if state_name == "terminated":
+                if type(detail.get("exitCode")) is int:
+                    item["exitCode"] = detail["exitCode"]
+                if isinstance(reason, str) and reason in AGENT_CONTAINER_TERMINATION_REASONS:
+                    item["reason"] = reason
+            restart_count = count(container.get("restartCount"))
+            if restart_count is not None:
+                item["restartCount"] = restart_count
+            containers.append(item)
+        pod_states.append({"phase": phase, "ready": ready, "containers": containers})
+
+    condition_states = []
+    conditions = status.get("conditions")
+    if isinstance(conditions, list):
+        for condition in conditions:
+            if not isinstance(condition, Mapping) or not isinstance(condition.get("type"), str) or condition.get("type") not in {
+                "Available", "Progressing", "ReplicaFailure",
+            }:
+                continue
+            state = condition.get("status")
+            item = {"type": condition["type"],
+                    "status": state if isinstance(state, str) and state in {"True", "False", "Unknown"}
+                    else "Unknown"}
+            reason = condition.get("reason")
+            if isinstance(reason, str) and reason in DEPLOYMENT_CONDITION_REASONS:
+                item["reason"] = reason
+            condition_states.append(item)
+    return {
+        "deploymentGeneration": count(metadata.get("generation")),
+        "observedGeneration": count(status.get("observedGeneration")),
+        "desiredReplicas": count(spec.get("replicas")),
+        "replicas": count(status.get("replicas")),
+        "updatedReplicas": count(status.get("updatedReplicas")),
+        "readyReplicas": count(status.get("readyReplicas")),
+        "availableReplicas": count(status.get("availableReplicas")),
+        "deploymentConditions": condition_states[:8],
+        "podQuerySucceeded": pod_query_succeeded and valid_document,
+        "podCount": len(items) if valid_document else None,
+        "readyPodCount": ready_count if valid_document else None,
+        "unknownPodReadinessCount": unknown_count if valid_document else None,
+        "podsTruncated": len(items) > 16,
+        "pods": pod_states,
+    }
+
+
+def expected_supporting_runtime_images(
+    image_locks: object, *, keycloak_replaced_by_diagnostic: bool,
+) -> set[str]:
+    """Return locked supporting images expected to appear as workload runtimes.
+
+    The database-health diagnostic Keycloak image replaces the locked Keycloak
+    runtime. Its separate build evidence binds it to the locked base image, so
+    that base must not also be required as a running workload image.
+    """
+    if not isinstance(image_locks, Mapping) or not image_locks:
+        raise ValueError("Quickstart image locks are missing")
+    references = {
+        row.get("reference") for row in image_locks.values()
+        if isinstance(row, Mapping) and isinstance(row.get("reference"), str)
+    }
+    if len(references) != len(image_locks):
+        raise ValueError("Quickstart image locks contain an invalid reference")
+    if keycloak_replaced_by_diagnostic:
+        keycloak = image_locks.get("keycloak")
+        reference = keycloak.get("reference") if isinstance(keycloak, Mapping) else None
+        if not isinstance(reference, str) or reference not in references:
+            raise ValueError("Locked Keycloak image is unavailable for diagnostic replacement")
+        references.remove(reference)
+    return references
 
 def summarize_oidc_browser_cookie_state(cookies: object) -> dict[str, Any]:
     """Record only presence booleans for Keycloak session cookies; never values or names."""
@@ -347,6 +468,20 @@ def sanitize_status_evidence(result: object, *, expected_cluster_ids: set[str],
                                 if lifecycle.get("runnerFailureClass") in
                                 {"TimeoutError", "RuntimeError", "BrowserAutomationError", "Other"}
                                 else None),
+        "statusOutputClass": (lifecycle.get("statusOutputClass")
+                              if lifecycle.get("statusOutputClass") in {
+                                  "empty_output", "invalid_json", "non_object_json",
+                                  "clusters_field_missing", "clusters_field_not_array",
+                                  "empty_cluster_list", "cluster_list_present",
+                              } else None),
+    }
+    status_output_boundaries = {
+        "empty_output": "status_output_empty",
+        "invalid_json": "status_output_invalid_json",
+        "non_object_json": "status_output_non_object_json",
+        "clusters_field_missing": "status_output_clusters_field_missing",
+        "clusters_field_not_array": "status_output_clusters_field_not_array",
+        "empty_cluster_list": "status_output_empty_cluster_list",
     }
     if safe_lifecycle["spawnFailureClass"]:
         failed_boundary = "status_process_spawn"
@@ -360,6 +495,8 @@ def sanitize_status_evidence(result: object, *, expected_cluster_ids: set[str],
         failed_boundary = "status_command_runner"
     elif process_exit_code not in (None, 0):
         failed_boundary = "status_command_exit"
+    elif safe_lifecycle["statusOutputClass"] in status_output_boundaries:
+        failed_boundary = status_output_boundaries[safe_lifecycle["statusOutputClass"]]
     elif not (isinstance(result, dict) and isinstance(result.get("clusters"), list)):
         failed_boundary = "status_output_invalid"
     elif not ids_match:
@@ -473,8 +610,18 @@ def run_browser_aware_status_command(
         start = output.rfind("\n{")
         payload = json.loads(output[start + 1:] if start >= 0 else output)
         if not isinstance(payload, dict):
+            lifecycle["statusOutputClass"] = "non_object_json"
             payload = {}
+        elif "clusters" not in payload:
+            lifecycle["statusOutputClass"] = "clusters_field_missing"
+        elif not isinstance(payload.get("clusters"), list):
+            lifecycle["statusOutputClass"] = "clusters_field_not_array"
+        elif not payload["clusters"]:
+            lifecycle["statusOutputClass"] = "empty_cluster_list"
+        else:
+            lifecycle["statusOutputClass"] = "cluster_list_present"
     except json.JSONDecodeError:
+        lifecycle["statusOutputClass"] = "empty_output" if not output.strip() else "invalid_json"
         payload = {}
     return payload, round(time.monotonic() - started, 2), exit_code, timed_out, lifecycle
 
@@ -488,6 +635,45 @@ def _safe_failure_class(error: BaseException) -> str:
     if "Playwright" in name or "Error" == name:
         return "BrowserAutomationError"
     return "Other"
+
+
+def write_cli_oidc_failure_fallback(
+    output_dir: Path, *, source_commit: str, failure_class: str,
+) -> bool:
+    """Persist minimal sanitized evidence when detailed browser diagnostics failed to write."""
+    destination = output_dir / "cli-oidc-failure.json"
+    if destination.exists():
+        return False
+    commit = source_commit if re.fullmatch(r"[0-9a-f]{40}", source_commit) else "unknown"
+    safe_class = failure_class if failure_class in {
+        "TimeoutError", "RuntimeError", "BrowserAutomationError", "Other",
+    } else "Other"
+    report = {
+        "schemaVersion": 1,
+        "result": "FAIL",
+        "stage": "cli-oidc-pkce-callback",
+        "sourceCommit": commit,
+        "diagnosticCompleteness": "minimal_fallback",
+        "failureBoundary": "browser_authentication",
+        "failureClass": safe_class,
+    }
+    output_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, temporary_name = tempfile.mkstemp(prefix=".cli-oidc-failure-", suffix=".json", dir=output_dir)
+    temporary = Path(temporary_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(report, stream, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(temporary, destination)
+        except FileExistsError:
+            return False
+        return True
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 class _BoundedOutputBuffer(io.TextIOBase):
@@ -531,6 +717,164 @@ def _timestamp_is_after(value: object, baseline: datetime | None) -> bool:
     except ValueError:
         return False
     return parsed.tzinfo is not None and parsed.astimezone(timezone.utc) > baseline.astimezone(timezone.utc)
+
+
+def summarize_dashboard_inventory_observation(
+    http_status: object, payload: object, *, cluster_name: str, baseline: datetime,
+) -> dict[str, Any]:
+    """Summarize one authenticated Dashboard inventory read without returning cluster payloads."""
+    if type(http_status) is not int:
+        return {"apiStatus": None, "failedBoundary": "dashboard_inventory_transport"}
+    if http_status != 200:
+        boundary = "dashboard_session_expired" if http_status == 401 else (
+            "dashboard_authorization" if http_status == 403 else "dashboard_inventory_api"
+        )
+        return {"apiStatus": http_status, "failedBoundary": boundary}
+    if not isinstance(payload, Mapping) or not isinstance(payload.get("items"), list):
+        return {"apiStatus": http_status, "failedBoundary": "dashboard_inventory_payload_invalid"}
+    matches = [
+        row for row in payload["items"]
+        if isinstance(row, Mapping) and row.get("name") == cluster_name
+    ]
+    if len(matches) != 1:
+        return {
+            "apiStatus": http_status,
+            "matchedClusterCount": len(matches),
+            "failedBoundary": "dashboard_inventory_identity",
+        }
+    row = matches[0]
+    observed_at = _safe_timestamp(row.get("observedAt"))
+    return {
+        "apiStatus": http_status,
+        "matchedClusterCount": 1,
+        "connected": row.get("connected") is True,
+        "observedAt": observed_at,
+        "observationAdvancedAfterBaseline": _timestamp_is_after(observed_at, baseline),
+        "failedBoundary": None,
+    }
+
+
+def dashboard_cluster_snapshot_baseline(
+    http_status: object, payload: object, *, cluster_id: str, observed_at: datetime,
+    maximum_age_seconds: float = 90.0,
+) -> tuple[dict[str, Any], str | None]:
+    """Capture a current committed snapshot high-water and keep the UID out of evidence."""
+    if type(http_status) is not int:
+        return {"apiStatus": None, "failedBoundary": "dashboard_inventory_transport"}, None
+    if http_status != 200:
+        boundary = "dashboard_session_expired" if http_status == 401 else (
+            "dashboard_authorization" if http_status == 403 else "dashboard_inventory_api"
+        )
+        return {"apiStatus": http_status, "failedBoundary": boundary}, None
+    if not isinstance(payload, Mapping) or not isinstance(payload.get("items"), list):
+        return {"apiStatus": http_status, "failedBoundary": "dashboard_inventory_payload_invalid"}, None
+    matches = [row for row in payload["items"] if isinstance(row, Mapping) and row.get("id") == cluster_id]
+    if len(matches) != 1:
+        return {"apiStatus": http_status, "matchedClusterCount": len(matches),
+                "failedBoundary": "dashboard_inventory_identity"}, None
+    row = matches[0]
+    version = row.get("snapshotVersion")
+    if type(version) is not int or version < 0:
+        return {"apiStatus": http_status, "matchedClusterCount": 1,
+                "failedBoundary": "inventory_snapshot_version_invalid"}, None
+    uid = row.get("clusterUid")
+    if not isinstance(uid, str) or not uid:
+        return {"apiStatus": http_status, "matchedClusterCount": 1,
+                "failedBoundary": "inventory_cluster_uid_invalid"}, None
+    inventory_at = _safe_timestamp(row.get("observedAt"))
+    heartbeat_at = _safe_timestamp(row.get("lastHeartbeatAt"))
+    if inventory_at is None:
+        return {"apiStatus": http_status, "matchedClusterCount": 1,
+                "failedBoundary": "inventory_timestamp_invalid"}, None
+    if heartbeat_at is None:
+        return {"apiStatus": http_status, "matchedClusterCount": 1,
+                "failedBoundary": "heartbeat_timestamp_invalid"}, None
+    summary = {
+        "apiStatus": http_status,
+        "matchedClusterCount": 1,
+        "connected": row.get("connected") is True,
+        "snapshotVersion": version,
+        "clusterUidPresent": True,
+        "inventoryCurrent": _timestamp_is_current(inventory_at, observed_at, maximum_age_seconds),
+        "heartbeatCurrent": _timestamp_is_current(heartbeat_at, observed_at, maximum_age_seconds),
+        "failedBoundary": None,
+    }
+    if (summary["connected"] is not True or summary["inventoryCurrent"] is not True
+            or summary["heartbeatCurrent"] is not True):
+        summary["failedBoundary"] = "inventory_snapshot_baseline_not_current"
+        return summary, None
+    return summary, uid
+
+
+def summarize_dashboard_cluster_freshness(
+    http_status: object, payload: object, *, cluster_id: str, baseline: datetime,
+    observed_at: datetime, baseline_snapshot_version: int,
+    expected_cluster_uid: str, maximum_age_seconds: float = 90.0,
+) -> dict[str, Any]:
+    """Allowlist one committed snapshot generation and its inventory freshness."""
+    if type(baseline_snapshot_version) is not int or baseline_snapshot_version < 0:
+        return {"apiStatus": http_status if type(http_status) is int else None,
+                "failedBoundary": "inventory_snapshot_baseline_invalid"}
+    if not isinstance(expected_cluster_uid, str) or not expected_cluster_uid:
+        return {"apiStatus": http_status if type(http_status) is int else None,
+                "failedBoundary": "inventory_cluster_uid_baseline_invalid"}
+    if type(http_status) is not int:
+        return {"apiStatus": None, "failedBoundary": "dashboard_inventory_transport"}
+    if http_status != 200:
+        boundary = "dashboard_session_expired" if http_status == 401 else (
+            "dashboard_authorization" if http_status == 403 else "dashboard_inventory_api"
+        )
+        return {"apiStatus": http_status, "failedBoundary": boundary}
+    if not isinstance(payload, Mapping) or not isinstance(payload.get("items"), list):
+        return {"apiStatus": http_status, "failedBoundary": "dashboard_inventory_payload_invalid"}
+    matches = [row for row in payload["items"] if isinstance(row, Mapping) and row.get("id") == cluster_id]
+    if len(matches) != 1:
+        return {"apiStatus": http_status, "matchedClusterCount": len(matches),
+                "failedBoundary": "dashboard_inventory_identity"}
+    row = matches[0]
+    snapshot_version = row.get("snapshotVersion")
+    if type(snapshot_version) is not int or snapshot_version < 0:
+        return {"apiStatus": http_status, "matchedClusterCount": 1,
+                "failedBoundary": "inventory_snapshot_version_invalid"}
+    cluster_uid = row.get("clusterUid")
+    if not isinstance(cluster_uid, str) or not cluster_uid:
+        return {"apiStatus": http_status, "matchedClusterCount": 1,
+                "failedBoundary": "inventory_cluster_uid_invalid"}
+    if cluster_uid != expected_cluster_uid:
+        return {"apiStatus": http_status, "matchedClusterCount": 1,
+                "clusterUidMatchesBaseline": False,
+                "failedBoundary": "inventory_registration_generation_changed"}
+    if snapshot_version < baseline_snapshot_version:
+        # Enrollment/recovery resets this high-water mark. Do not compare the
+        # new epoch with the old one or treat a lower value as a fresh restart
+        # report; this journey expects the existing Agent registration.
+        return {"apiStatus": http_status, "matchedClusterCount": 1,
+                "clusterUidMatchesBaseline": True, "snapshotVersion": snapshot_version,
+                "failedBoundary": "inventory_registration_generation_changed"}
+    inventory_at = _safe_timestamp(row.get("observedAt"))
+    heartbeat_at = _safe_timestamp(row.get("lastHeartbeatAt"))
+    if inventory_at is None:
+        return {"apiStatus": http_status, "matchedClusterCount": 1,
+                "failedBoundary": "inventory_timestamp_invalid"}
+    if heartbeat_at is None:
+        return {"apiStatus": http_status, "matchedClusterCount": 1,
+                "failedBoundary": "heartbeat_timestamp_invalid"}
+    return {
+        "apiStatus": http_status,
+        "matchedClusterCount": 1,
+        "clusterIdMatchesExpected": True,
+        "clusterUidMatchesBaseline": True,
+        "connected": row.get("connected") is True,
+        "snapshotVersion": snapshot_version,
+        "snapshotVersionAdvancedAfterBaseline": snapshot_version > baseline_snapshot_version,
+        "inventoryObservedAt": inventory_at,
+        "heartbeatObservedAt": heartbeat_at,
+        "inventoryAdvancedAfterBaseline": _timestamp_is_after(inventory_at, baseline),
+        "heartbeatAdvancedAfterBaseline": _timestamp_is_after(heartbeat_at, baseline),
+        "inventoryCurrent": _timestamp_is_current(inventory_at, observed_at, maximum_age_seconds),
+        "heartbeatCurrent": _timestamp_is_current(heartbeat_at, observed_at, maximum_age_seconds),
+        "failedBoundary": None,
+    }
 
 
 def _timestamp_is_current(value: object, observed_at: datetime, maximum_age_seconds: float) -> bool:

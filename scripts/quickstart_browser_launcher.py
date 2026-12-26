@@ -3,14 +3,152 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import html
 from html.parser import HTMLParser
+import os
 import re
 import shlex
 import shutil
+import ssl
+import subprocess
 import tempfile
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+
+
+def nss_ca_trust_evidence(nss_database: Path, ca_file: Path, *, nickname: str) -> dict[str, object]:
+    """Verify the expected CA certificate and trust attributes in Chromium's NSS database."""
+    try:
+        expected_pem = ca_file.read_text(encoding="ascii")
+        expected_der = ssl.PEM_cert_to_DER_cert(expected_pem)
+        listing = subprocess.run(
+            ["certutil", "-L", "-d", f"sql:{nss_database}"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        if listing.returncode != 0:
+            return {"verified": False, "failureClass": "nss_list_failed"}
+        trust_flags = None
+        for line in listing.stdout.splitlines():
+            suffix = line[len(nickname):] if line.startswith(nickname) else ""
+            if suffix.startswith(" "):
+                fields = suffix.split()
+                if len(fields) == 1:
+                    trust_flags = fields[-1]
+                    break
+        exported = subprocess.run(
+            ["certutil", "-L", "-d", f"sql:{nss_database}", "-n", nickname, "-a"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        if exported.returncode != 0:
+            return {"verified": False, "failureClass": "nss_export_failed"}
+        pem_match = re.search(
+            r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
+            exported.stdout, re.DOTALL,
+        )
+        if pem_match is None:
+            return {"verified": False, "failureClass": "nss_certificate_missing"}
+        imported_der = ssl.PEM_cert_to_DER_cert(pem_match.group(0))
+        expected_digest = hashlib.sha256(expected_der).hexdigest()
+        imported_digest = hashlib.sha256(imported_der).hexdigest()
+        return {
+            "verified": trust_flags == "C,," and expected_digest == imported_digest,
+            "trustFlags": trust_flags if trust_flags in {"C,,", "P,,", "u,u,u", ",,"} else "other",
+            "expectedCertificateSha256": expected_digest,
+            "importedCertificateSha256": imported_digest,
+            "certificateMatches": expected_digest == imported_digest,
+        }
+    except (OSError, UnicodeError, ssl.SSLError, subprocess.TimeoutExpired, ValueError):
+        return {"verified": False, "failureClass": "nss_verification_failed"}
+
+
+def chromium_process_identity(
+    *, expected_executable: str, profile: Path, expected_home: Path,
+    port: int = 9222, proc_root: Path = Path("/proc"),
+) -> dict[str, object]:
+    """Identify the process serving the loopback CDP socket without persisting its arguments or environment."""
+    if type(port) is not int or not 1 <= port <= 65535:
+        return {"verified": False, "failureClass": "invalid_port"}
+    expected_exe = Path(expected_executable).resolve()
+    expected_profile = profile.resolve()
+    expected_home = expected_home.resolve()
+    try:
+        port_hex = format(port, "04X")
+        inodes: set[str] = set()
+        rows = (proc_root / "net/tcp").read_text(encoding="ascii").splitlines()[1:]
+        for row in rows:
+            fields = row.split()
+            if len(fields) > 9 and fields[1] == f"0100007F:{port_hex}" and fields[3] == "0A":
+                inodes.add(fields[9])
+        if not inodes:
+            return {"verified": False, "failureClass": "listener_missing", "port": port}
+        owners: set[int] = set()
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                for fd in (entry / "fd").iterdir():
+                    try:
+                        target = os.readlink(fd)
+                    except OSError:
+                        continue
+                    if target.startswith("socket:[") and target[8:-1] in inodes:
+                        owners.add(int(entry.name))
+                        break
+            except (OSError, PermissionError):
+                continue
+        if len(owners) != 1:
+            return {"verified": False, "failureClass": "listener_owner_ambiguous", "port": port,
+                    "listenerOwnerCount": len(owners)}
+        pid = owners.pop()
+        process = proc_root / str(pid)
+        executable = (process / "exe").resolve(strict=True)
+        arguments = [value.decode("utf-8", "replace") for value in
+                     (process / "cmdline").read_bytes().split(b"\0") if value]
+        profile_arg = "--user-data-dir=" + str(expected_profile)
+        profile_matches = profile_arg in arguments or bool(
+            re.search(r"(?:^|\s)" + re.escape(profile_arg) + r"(?=\s|$)", " ".join(arguments))
+        )
+        certificate_bypass_flags = (
+            "--ignore-certificate-errors", "--ignore-certificate-errors-spki-list",
+            "--allow-insecure-localhost", "--ignore-urlfetcher-cert-requests",
+        )
+        tls_bypass_flags_absent = not any(
+            argument.split("=", 1)[0] in certificate_bypass_flags for argument in arguments
+        )
+        environment = (process / "environ").read_bytes().split(b"\0")
+        home_value = next((item[5:].decode("utf-8", "replace") for item in environment
+                           if item.startswith(b"HOME=")), None)
+        home_matches = home_value is not None and Path(home_value).resolve() == expected_home
+        status = (process / "status").read_text(encoding="ascii", errors="replace")
+        uid = re.search(r"^Uid:\s+(\d+)\s+(\d+)", status, re.MULTILINE)
+        gid = re.search(r"^Gid:\s+(\d+)\s+(\d+)", status, re.MULTILINE)
+        parent = re.search(r"^PPid:\s+(\d+)", status, re.MULTILINE)
+        executable_matches = executable == expected_exe
+        if not (executable_matches and profile_matches and home_matches and tls_bypass_flags_absent
+                and uid and gid and parent):
+            return {
+                "verified": False, "failureClass": "process_binding_mismatch", "pid": pid,
+                "executableMatches": executable_matches, "profileMatches": profile_matches,
+                "homeMatches": home_matches, "tlsBypassFlagsAbsent": tls_bypass_flags_absent,
+                "port": port,
+            }
+        digest = hashlib.sha256()
+        with executable.open("rb") as binary:
+            for chunk in iter(lambda: binary.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return {
+            "verified": True, "pid": pid, "parentPid": int(parent.group(1)),
+            "effectiveUid": int(uid.group(2)), "effectiveGid": int(gid.group(2)),
+            "executableName": executable.name, "executableSha256": digest.hexdigest(),
+            "profileFingerprint": hashlib.sha256(str(expected_profile).encode()).hexdigest(),
+            "homeFingerprint": hashlib.sha256(str(expected_home).encode()).hexdigest(),
+            "cdpAddress": "127.0.0.1", "cdpPort": port,
+            "executableMatches": True, "profileMatches": True, "homeMatches": True,
+            "tlsBypassFlagsAbsent": True,
+        }
+    except (OSError, UnicodeError, ValueError, PermissionError):
+        return {"verified": False, "failureClass": "process_inspection_failed", "port": port}
 
 
 def safe_browser_route(url: str) -> str:
@@ -289,9 +427,38 @@ def new_browser_isolation_dirs(parent: Path) -> tuple[Path, Path]:
     return profile, browser_home
 
 
+def free_loopback_port() -> int:
+    """Choose an available loopback port for this isolated browser session."""
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        return int(listener.getsockname()[1])
+
+
+def _nss_ca_trust_commands(nss_db: Path, ca_file: Path) -> str:
+    """Refresh the one Quickstart NSS trust entry only when its CA fingerprint changes."""
+    q = shlex.quote
+    database = q("sql:" + str(nss_db))
+    nickname = "KORDEX Quickstart ephemeral CA"
+    return (
+        f"if [[ ! -f {q(str(nss_db / 'pkcs11.txt'))} ]]; then certutil -N -d {database} --empty-password; fi\n"
+        f"expected_ca_fingerprint=$(openssl x509 -in {q(str(ca_file))} -noout -fingerprint -sha256 | sed 's/^.*=//' | tr -d ':' | tr '[:upper:]' '[:lower:]')\n"
+        "[[ \"$expected_ca_fingerprint\" =~ ^[0-9a-f]{64}$ ]] || { echo 'invalid Quickstart CA certificate' >&2; exit 1; }\n"
+        "current_ca_fingerprint=\n"
+        f"if current_ca_pem=$(certutil -L -d {database} -n {q(nickname)} -a 2>/dev/null); then\n"
+        "  if current_ca_fingerprint=$(printf '%s\\n' \"$current_ca_pem\" | openssl x509 -noout -fingerprint -sha256 2>/dev/null | sed 's/^.*=//' | tr -d ':' | tr '[:upper:]' '[:lower:]'); then :; else current_ca_fingerprint=; fi\n"
+        "fi\n"
+        "if [[ \"$current_ca_fingerprint\" != \"$expected_ca_fingerprint\" ]]; then\n"
+        f"  if [[ -n \"$current_ca_pem\" ]]; then certutil -D -d {database} -n {q(nickname)}; fi\n"
+        f"  certutil -A -d {database} -n {q(nickname)} -t 'C,,' -i {q(str(ca_file))}\n"
+        "fi\n"
+    )
+
+
 def browser_launcher_script(
     chrome: str, nss_db: Path, profile: Path, ca_file: Path,
-    pending_url_file: Path | None = None,
+    pending_url_file: Path | None = None, *, debugging_port: int = 9222,
 ) -> str:
     """Return a launcher that survives PTY teardown and stages real navigation.
 
@@ -303,6 +470,8 @@ def browser_launcher_script(
     This preserves the CLI-generated PKCE request while avoiding a race where a
     fast browser failure happens before Playwright can record its network error.
     """
+    if type(debugging_port) is not int or not 1 <= debugging_port <= 65535:
+        raise ValueError("Chromium debugging port must be between 1 and 65535")
     q = shlex.quote
     pending_url_file = pending_url_file or profile.parent / "browser-pending-url"
     chrome_command = " ".join(q(value) for value in (
@@ -313,7 +482,7 @@ def browser_launcher_script(
         "--disable-dev-shm-usage",
         "--remote-allow-origins=*",
         "--remote-debugging-address=127.0.0.1",
-        "--remote-debugging-port=9222",
+        f"--remote-debugging-port={debugging_port}",
         f"--user-data-dir={profile}",
     ))
     return (
@@ -321,16 +490,14 @@ def browser_launcher_script(
         "set -euo pipefail\n"
         f"mkdir -p {q(str(nss_db))} {q(str(profile))}\n"
         f"mkdir -p {q(str(pending_url_file.parent))}\n"
-        f"if [[ ! -f {q(str(nss_db / 'pkcs11.txt'))} ]]; then certutil -N -d {q('sql:' + str(nss_db))} --empty-password; fi\n"
-        f"if ! certutil -L -d {q('sql:' + str(nss_db))} -n 'KORDEX Quickstart ephemeral CA' >/dev/null 2>&1; then\n"
-        f"  certutil -A -d {q('sql:' + str(nss_db))} -n 'KORDEX Quickstart ephemeral CA' -t 'C,,' -i {q(str(ca_file))}\n"
-        "fi\n"
-        "set +e\n"
-        "python3 - " + q(chrome) + " " + q(str(profile)) + " <<'PY'\n"
+        + _nss_ca_trust_commands(nss_db, ca_file)
+        + "set +e\n"
+        + "python3 - " + q(chrome) + " " + q(str(profile)) + f" {debugging_port} <<'PY'\n"
         "import pathlib, re, socket, sys\n"
         "expected_exe = str(pathlib.Path(sys.argv[1]).resolve())\n"
         "expected_profile = str(pathlib.Path(sys.argv[2]).resolve())\n"
-        "port_hex = format(9222, '04X')\n"
+        "port = int(sys.argv[3])\n"
+        "port_hex = format(port, '04X')\n"
         "inodes = set()\n"
         "try:\n"
         "    rows = pathlib.Path('/proc/net/tcp').read_text(encoding='ascii').splitlines()[1:]\n"
@@ -343,7 +510,7 @@ def browser_launcher_script(
         "if not inodes:\n"
         "    probe = socket.socket()\n"
         "    try:\n"
-        "        probe.bind(('127.0.0.1', 9222))\n"
+        "        probe.bind(('127.0.0.1', port))\n"
         "    except OSError:\n"
         "        sys.exit(20)\n"
         "    finally:\n"
@@ -391,7 +558,7 @@ def browser_launcher_script(
         "if [[ $owner_status -eq 0 ]]; then\n"
         "  python3 - <<'PY'\n"
         "import json, urllib.request\n"
-        "with urllib.request.urlopen('http://127.0.0.1:9222/json/version', timeout=1) as response:\n"
+        f"with urllib.request.urlopen('http://127.0.0.1:{debugging_port}/json/version', timeout=1) as response:\n"
         "    version = json.load(response)\n"
         "if not str(version.get('Browser', '')).startswith(('Chrome/', 'HeadlessChrome/')):\n"
         "    raise SystemExit(1)\n"

@@ -13,16 +13,257 @@ from tests.integration.quickstart_journey_evidence import (
     keycloak_diagnostic_window_end,
     keycloak_diagnostic_window_start,
     run_browser_aware_status_command,
+    dashboard_cluster_snapshot_baseline,
+    expected_supporting_runtime_images,
+    summarize_agent_deployment_readiness,
     sanitize_auth_dependency_runtime,
     sanitize_status_evidence,
+    summarize_dashboard_inventory_observation,
+    summarize_dashboard_cluster_freshness,
     summarize_oidc_browser_cookie_state,
     status_retryable_freshness,
     summarize_bounded_log_capture,
+    write_cli_oidc_failure_fallback,
 )
 from scripts.quickstart_browser_launcher import oidc_response_observation
 
 
 class QuickstartStatusEvidenceTests(unittest.TestCase):
+    def test_diagnostic_keycloak_replaces_locked_runtime_but_keeps_base_provenance_separate(self) -> None:
+        locks = {
+            "postgres": {"reference": "example/postgres@sha256:postgres"},
+            "keycloak": {"reference": "example/keycloak@sha256:keycloak"},
+            "edge": {"reference": "example/edge@sha256:edge"},
+        }
+        locked = expected_supporting_runtime_images(locks, keycloak_replaced_by_diagnostic=False)
+        diagnostic = expected_supporting_runtime_images(locks, keycloak_replaced_by_diagnostic=True)
+        self.assertEqual(locked, {row["reference"] for row in locks.values()})
+        self.assertEqual(diagnostic, {locks["postgres"]["reference"], locks["edge"]["reference"]})
+        self.assertNotIn(locks["keycloak"]["reference"], diagnostic)
+
+    def test_diagnostic_runtime_expected_images_fail_closed_without_locked_keycloak(self) -> None:
+        with self.assertRaises(ValueError):
+            expected_supporting_runtime_images(
+                {"postgres": {"reference": "example/postgres@sha256:postgres"}},
+                keycloak_replaced_by_diagnostic=True,
+            )
+
+    def test_minimal_oidc_failure_fallback_is_secret_free_and_preserves_detailed_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            self.assertTrue(write_cli_oidc_failure_fallback(
+                output, source_commit="a" * 40, failure_class="RuntimeError",
+            ))
+            diagnostic = output / "cli-oidc-failure.json"
+            report = json.loads(diagnostic.read_text(encoding="utf-8"))
+            self.assertEqual(report["diagnosticCompleteness"], "minimal_fallback")
+            self.assertEqual(report["failureBoundary"], "browser_authentication")
+            self.assertEqual(report["failureClass"], "RuntimeError")
+            self.assertEqual(diagnostic.stat().st_mode & 0o777, 0o600)
+            self.assertFalse(write_cli_oidc_failure_fallback(
+                output, source_commit="b" * 40, failure_class="synthetic-token",
+            ))
+            self.assertEqual(json.loads(diagnostic.read_text(encoding="utf-8")), report)
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            self.assertTrue(write_cli_oidc_failure_fallback(
+                output, source_commit="synthetic-secret", failure_class="synthetic-token",
+            ))
+            raw = (output / "cli-oidc-failure.json").read_text(encoding="utf-8")
+            self.assertNotIn("synthetic-secret", raw)
+            self.assertNotIn("synthetic-token", raw)
+            self.assertEqual(json.loads(raw)["failureClass"], "Other")
+
+    def test_dashboard_cluster_freshness_requires_target_inventory_and_heartbeat_after_baseline(self) -> None:
+        baseline = datetime(2026, 12, 26, 18, 0, tzinfo=timezone.utc)
+        now = datetime(2026, 12, 26, 18, 1, tzinfo=timezone.utc)
+        fresh = {"items": [{
+            "id": "target", "connected": True,
+            "clusterUid": "private-kubernetes-uid",
+            "snapshotVersion": 18,
+            "observedAt": "2026-12-26T18:00:30Z",
+            "lastHeartbeatAt": "2026-12-26T18:00:25Z",
+        }]}
+        result = summarize_dashboard_cluster_freshness(
+            200, fresh, cluster_id="target", baseline=baseline, observed_at=now,
+            baseline_snapshot_version=17, expected_cluster_uid="private-kubernetes-uid",
+        )
+        self.assertTrue(result["snapshotVersionAdvancedAfterBaseline"])
+        self.assertEqual(result["snapshotVersion"], 18)
+        self.assertTrue(result["clusterUidMatchesBaseline"])
+        self.assertNotIn("private-kubernetes-uid", repr(result))
+        self.assertTrue(result["inventoryAdvancedAfterBaseline"])
+        self.assertTrue(result["heartbeatAdvancedAfterBaseline"])
+        self.assertTrue(result["inventoryCurrent"])
+        self.assertTrue(result["heartbeatCurrent"])
+        self.assertTrue(result["connected"])
+        self.assertNotIn("target", repr({k: v for k, v in result.items() if k != "clusterIdMatchesExpected"}))
+
+        stale = summarize_dashboard_cluster_freshness(
+            200, {"items": [{**fresh["items"][0], "snapshotVersion": 17,
+                             "observedAt": "2026-12-26T17:59:59Z"}]},
+            cluster_id="target", baseline=baseline, observed_at=now,
+            baseline_snapshot_version=17, expected_cluster_uid="private-kubernetes-uid",
+        )
+        self.assertFalse(stale["snapshotVersionAdvancedAfterBaseline"])
+        self.assertFalse(stale["inventoryAdvancedAfterBaseline"])
+        self.assertTrue(stale["heartbeatAdvancedAfterBaseline"])
+
+    def test_snapshot_version_baseline_is_current_and_uid_is_not_retained(self) -> None:
+        now = datetime(2026, 12, 26, 18, 1, tzinfo=timezone.utc)
+        summary, uid = dashboard_cluster_snapshot_baseline(
+            200, {"items": [{
+                "id": "target", "connected": True, "clusterUid": "private-kubernetes-uid",
+                "snapshotVersion": 17, "observedAt": "2026-12-26T18:00:30Z",
+                "lastHeartbeatAt": "2026-12-26T18:00:25Z",
+            }]}, cluster_id="target", observed_at=now,
+        )
+        self.assertEqual(summary["snapshotVersion"], 17)
+        self.assertTrue(summary["clusterUidPresent"])
+        self.assertNotIn(uid, repr(summary))
+        self.assertEqual(uid, "private-kubernetes-uid")
+
+        invalid, invalid_uid = dashboard_cluster_snapshot_baseline(
+            200, {"items": [{"id": "target", "connected": True,
+                             "clusterUid": "private-kubernetes-uid", "snapshotVersion": True,
+                             "observedAt": "2026-12-26T18:00:30Z",
+                             "lastHeartbeatAt": "2026-12-26T18:00:25Z"}]},
+            cluster_id="target", observed_at=now,
+        )
+        self.assertEqual(invalid["failedBoundary"], "inventory_snapshot_version_invalid")
+        self.assertIsNone(invalid_uid)
+
+    def test_dashboard_cluster_freshness_fails_closed_on_missing_or_malformed_timestamps(self) -> None:
+        baseline = datetime(2026, 12, 26, 18, 0, tzinfo=timezone.utc)
+        now = datetime(2026, 12, 26, 18, 1, tzinfo=timezone.utc)
+        self.assertEqual(summarize_dashboard_cluster_freshness(
+            200, {"items": []}, cluster_id="target", baseline=baseline, observed_at=now,
+            baseline_snapshot_version=1, expected_cluster_uid="uid",
+        )["failedBoundary"], "dashboard_inventory_identity")
+        self.assertEqual(summarize_dashboard_cluster_freshness(
+            200, {"items": [{"id": "target", "clusterUid": "uid", "snapshotVersion": 2,
+                             "observedAt": "bad", "lastHeartbeatAt": "bad"}]},
+            cluster_id="target", baseline=baseline, observed_at=now,
+            baseline_snapshot_version=1, expected_cluster_uid="uid",
+        )["failedBoundary"], "inventory_timestamp_invalid")
+        for malformed in (None, True, -1, 1.0, "2"):
+            with self.subTest(snapshotVersion=malformed):
+                result = summarize_dashboard_cluster_freshness(
+                    200, {"items": [{"id": "target", "clusterUid": "uid",
+                                     "snapshotVersion": malformed,
+                                     "observedAt": "2026-12-26T18:00:30Z",
+                                     "lastHeartbeatAt": "2026-12-26T18:00:25Z"}]},
+                    cluster_id="target", baseline=baseline, observed_at=now,
+                    baseline_snapshot_version=1, expected_cluster_uid="uid",
+                )
+                self.assertEqual(result["failedBoundary"], "inventory_snapshot_version_invalid")
+
+    def test_snapshot_version_is_not_compared_across_uid_generation_change(self) -> None:
+        baseline = datetime(2026, 12, 26, 18, 0, tzinfo=timezone.utc)
+        observed_at = datetime(2026, 12, 26, 18, 1, tzinfo=timezone.utc)
+        for cluster_uid, version in (("new-generation", 1), ("old-generation", 1)):
+            with self.subTest(clusterUid=cluster_uid, version=version):
+                result = summarize_dashboard_cluster_freshness(
+                    200, {"items": [{"id": "target", "connected": True,
+                                     "clusterUid": cluster_uid, "snapshotVersion": version,
+                                     "observedAt": "2026-12-26T18:00:30Z",
+                                     "lastHeartbeatAt": "2026-12-26T18:00:25Z"}]},
+                    cluster_id="target", baseline=baseline, observed_at=observed_at,
+                    baseline_snapshot_version=900, expected_cluster_uid="old-generation",
+                )
+                self.assertEqual(result["failedBoundary"], "inventory_registration_generation_changed")
+                self.assertNotIn("snapshotVersionAdvancedAfterBaseline", result)
+                self.assertNotIn("old-generation", repr(result))
+                self.assertNotIn("new-generation", repr(result))
+
+    def test_agent_deployment_readiness_snapshot_is_useful_and_sanitized(self) -> None:
+        deployment = {
+            "metadata": {"name": "private-agent-deployment", "generation": 7},
+            "spec": {"replicas": 1},
+            "status": {
+                "observedGeneration": 6, "replicas": 1, "updatedReplicas": 1,
+                "readyReplicas": 0, "availableReplicas": 0,
+                "conditions": [{
+                    "type": "Progressing", "status": "False",
+                    "reason": "ProgressDeadlineExceeded", "message": "sensitive detail",
+                }],
+            },
+        }
+        pods = {"items": [{
+            "metadata": {
+                "name": "private-pod-name", "uid": "private-pod-uid",
+                "namespace": "private-namespace", "podIP": "10.0.0.8", "nodeName": "private-node",
+            },
+            "status": {
+                "phase": "Running",
+                "conditions": [{"type": "Ready", "status": "False", "reason": "SecretLikeReason"}],
+                "containerStatuses": [{
+                    "image": "private/image:tag", "restartCount": 2,
+                    "state": {"waiting": {"reason": "CrashLoopBackOff", "message": "sensitive detail"}},
+                }],
+            },
+        }]}
+        summary = summarize_agent_deployment_readiness(deployment, pods, pod_query_succeeded=True)
+        self.assertEqual(summary["deploymentGeneration"], 7)
+        self.assertEqual(summary["observedGeneration"], 6)
+        self.assertEqual(summary["readyReplicas"], 0)
+        self.assertEqual(summary["readyPodCount"], 0)
+        self.assertEqual(summary["pods"][0]["containers"][0]["reason"], "CrashLoopBackOff")
+        for sensitive in (
+            "private-agent-deployment", "private-pod-name", "private-pod-uid",
+            "private-namespace", "10.0.0.8", "private-node", "private/image:tag", "sensitive detail",
+        ):
+            self.assertNotIn(sensitive, json.dumps(summary))
+
+    def test_agent_deployment_readiness_snapshot_marks_incomplete_pod_query(self) -> None:
+        summary = summarize_agent_deployment_readiness(
+            {"metadata": {"generation": 2}, "spec": {"replicas": 1},
+             "status": {"readyReplicas": 1}},
+            {}, pod_query_succeeded=False,
+        )
+        self.assertFalse(summary["podQuerySucceeded"])
+        self.assertIsNone(summary["podCount"])
+
+    def test_dashboard_inventory_poll_requires_authenticated_unique_fresh_observation(self) -> None:
+        baseline = datetime(2026, 12, 25, 5, 0, tzinfo=timezone.utc)
+        fresh = summarize_dashboard_inventory_observation(
+            200,
+            {"items": [{"id": "private-cluster-id", "name": "quickstart-spoke-3",
+                        "connected": True, "observedAt": "2026-12-25T05:00:01Z",
+                        "secret": "never-retain-this"}]},
+            cluster_name="quickstart-spoke-3", baseline=baseline,
+        )
+        self.assertIsNone(fresh["failedBoundary"])
+        self.assertTrue(fresh["connected"])
+        self.assertTrue(fresh["observationAdvancedAfterBaseline"])
+        self.assertNotIn("private-cluster-id", json.dumps(fresh))
+        self.assertNotIn("never-retain-this", json.dumps(fresh))
+
+        stale = summarize_dashboard_inventory_observation(
+            200,
+            {"items": [{"name": "quickstart-spoke-3", "connected": True,
+                        "observedAt": "2026-12-25T04:59:59Z"}]},
+            cluster_name="quickstart-spoke-3", baseline=baseline,
+        )
+        self.assertFalse(stale["observationAdvancedAfterBaseline"])
+
+    def test_dashboard_inventory_poll_does_not_retry_auth_or_misclassify_bad_responses(self) -> None:
+        baseline = datetime(2026, 12, 25, 5, 0, tzinfo=timezone.utc)
+        cases = (
+            (401, {"items": []}, "dashboard_session_expired"),
+            (403, {"items": []}, "dashboard_authorization"),
+            (200, {"items": []}, "dashboard_inventory_identity"),
+            (200, {"items": [{"name": "quickstart-spoke-3"}] * 2}, "dashboard_inventory_identity"),
+            (200, {"items": "invalid"}, "dashboard_inventory_payload_invalid"),
+        )
+        for status, payload, expected_boundary in cases:
+            with self.subTest(status=status, expected_boundary=expected_boundary):
+                result = summarize_dashboard_inventory_observation(
+                    status, payload, cluster_name="quickstart-spoke-3", baseline=baseline,
+                )
+                self.assertEqual(result["failedBoundary"], expected_boundary)
+
     def test_bounded_keycloak_log_capture_reports_completeness_without_log_content(self) -> None:
         under_limit = summarize_bounded_log_capture(
             "sanitized test line", output_limit_bytes=64, query_succeeded=True,
@@ -496,6 +737,54 @@ class BrowserAwareStatusCommandTests(unittest.TestCase):
         self.assertTrue(sanitized["commandLifecycle"]["browserSignInRequested"])
         self.assertTrue(sanitized["commandLifecycle"]["browserAuthFlowCompleted"])
 
+    def test_status_output_classification_is_exact_and_never_persists_raw_output(self) -> None:
+        cases = (
+            ("", "empty_output"),
+            ("not-json synthetic-secret-DO-NOT-LEAK", "invalid_json"),
+            ("[]", "non_object_json"),
+            ('{"organization":"org"}', "clusters_field_missing"),
+            ('{"clusters":null}', "clusters_field_not_array"),
+            ('{"clusters":[]}', "empty_cluster_list"),
+            ('{"clusters":[{"id":"x"}]}', "cluster_list_present"),
+        )
+        for output, expected in cases:
+            with self.subTest(expected=expected):
+                script = "import sys; sys.stdout.write(sys.argv[1])"
+                # Pass each fixture through a child argument without retaining it in diagnostics.
+                payload, _, exit_code, timed_out, lifecycle = run_browser_aware_status_command(
+                    [sys.executable, "-c", script, output], cwd=Path.cwd(), env=os.environ.copy(),
+                    on_browser_signin=lambda _timeout: None, timeout=3.0,
+                )
+                self.assertEqual(lifecycle.get("statusOutputClass"), expected)
+                self.assertNotIn("synthetic-secret-DO-NOT-LEAK", repr(lifecycle))
+                self.assertNotIn("synthetic-secret-DO-NOT-LEAK", repr(payload))
+                self.assertEqual(exit_code, 0)
+                self.assertFalse(timed_out)
+                sanitized = sanitize_status_evidence(
+                    payload, expected_cluster_ids={"x"}, elapsed_seconds=0,
+                    process_exit_code=exit_code, timed_out=timed_out, command_lifecycle=lifecycle,
+                )
+                self.assertEqual(sanitized["commandLifecycle"]["statusOutputClass"], expected)
+                self.assertNotIn("synthetic-secret-DO-NOT-LEAK", repr(sanitized))
+
+    def test_status_payload_failure_boundary_preserves_invalid_payload_class(self) -> None:
+        cases = (
+            ("empty_output", {}, "status_output_empty"),
+            ("invalid_json", {}, "status_output_invalid_json"),
+            ("non_object_json", {}, "status_output_non_object_json"),
+            ("clusters_field_missing", {"organization": "org"}, "status_output_clusters_field_missing"),
+            ("clusters_field_not_array", {"clusters": "invalid"}, "status_output_clusters_field_not_array"),
+            ("empty_cluster_list", {"clusters": []}, "status_output_empty_cluster_list"),
+        )
+        for output_class, payload, expected_boundary in cases:
+            with self.subTest(output_class=output_class):
+                evidence = sanitize_status_evidence(
+                    payload, expected_cluster_ids={"expected"}, elapsed_seconds=0,
+                    process_exit_code=0, command_lifecycle={"statusOutputClass": output_class},
+                )
+                self.assertEqual(evidence["commandLifecycle"]["statusOutputClass"], output_class)
+                self.assertEqual(evidence["failedBoundary"], expected_boundary)
+
     def test_command_timeout_has_no_synthetic_status_or_exit_code(self) -> None:
         result, elapsed, exit_code, timed_out, lifecycle = self._run(
             "import time; time.sleep(5)", timeout=0.15,
@@ -518,9 +807,10 @@ class BrowserAwareStatusCommandTests(unittest.TestCase):
         invalid_evidence = sanitize_status_evidence(
             invalid, expected_cluster_ids={"cluster-a"}, elapsed_seconds=0,
             process_exit_code=invalid_exit, timed_out=invalid_timeout,
+            command_lifecycle={"statusOutputClass": "invalid_json"},
         )
         self.assertFalse(invalid_evidence["statusPayloadValid"])
-        self.assertEqual(invalid_evidence["failedBoundary"], "status_output_invalid")
+        self.assertEqual(invalid_evidence["failedBoundary"], "status_output_invalid_json")
 
         disconnected = {"clusters": [{
             "id": "cluster-a", "state": "stale_or_disconnected", "connected": False,
