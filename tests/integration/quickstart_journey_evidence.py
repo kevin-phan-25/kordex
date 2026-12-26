@@ -601,6 +601,45 @@ def _safe_failure_class(error: BaseException) -> str:
     return "Other"
 
 
+def write_cli_oidc_failure_fallback(
+    output_dir: Path, *, source_commit: str, failure_class: str,
+) -> bool:
+    """Persist minimal sanitized evidence when detailed browser diagnostics failed to write."""
+    destination = output_dir / "cli-oidc-failure.json"
+    if destination.exists():
+        return False
+    commit = source_commit if re.fullmatch(r"[0-9a-f]{40}", source_commit) else "unknown"
+    safe_class = failure_class if failure_class in {
+        "TimeoutError", "RuntimeError", "BrowserAutomationError", "Other",
+    } else "Other"
+    report = {
+        "schemaVersion": 1,
+        "result": "FAIL",
+        "stage": "cli-oidc-pkce-callback",
+        "sourceCommit": commit,
+        "diagnosticCompleteness": "minimal_fallback",
+        "failureBoundary": "browser_authentication",
+        "failureClass": safe_class,
+    }
+    output_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, temporary_name = tempfile.mkstemp(prefix=".cli-oidc-failure-", suffix=".json", dir=output_dir)
+    temporary = Path(temporary_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(report, stream, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(temporary, destination)
+        except FileExistsError:
+            return False
+        return True
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 class _BoundedOutputBuffer(io.TextIOBase):
     """Keep only a bounded tail of child output in memory for JSON parsing."""
 

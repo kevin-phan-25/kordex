@@ -21,11 +21,39 @@ from tests.integration.quickstart_journey_evidence import (
     summarize_oidc_browser_cookie_state,
     status_retryable_freshness,
     summarize_bounded_log_capture,
+    write_cli_oidc_failure_fallback,
 )
 from scripts.quickstart_browser_launcher import oidc_response_observation
 
 
 class QuickstartStatusEvidenceTests(unittest.TestCase):
+    def test_minimal_oidc_failure_fallback_is_secret_free_and_preserves_detailed_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            self.assertTrue(write_cli_oidc_failure_fallback(
+                output, source_commit="a" * 40, failure_class="RuntimeError",
+            ))
+            diagnostic = output / "cli-oidc-failure.json"
+            report = json.loads(diagnostic.read_text(encoding="utf-8"))
+            self.assertEqual(report["diagnosticCompleteness"], "minimal_fallback")
+            self.assertEqual(report["failureBoundary"], "browser_authentication")
+            self.assertEqual(report["failureClass"], "RuntimeError")
+            self.assertEqual(diagnostic.stat().st_mode & 0o777, 0o600)
+            self.assertFalse(write_cli_oidc_failure_fallback(
+                output, source_commit="b" * 40, failure_class="synthetic-token",
+            ))
+            self.assertEqual(json.loads(diagnostic.read_text(encoding="utf-8")), report)
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            self.assertTrue(write_cli_oidc_failure_fallback(
+                output, source_commit="synthetic-secret", failure_class="synthetic-token",
+            ))
+            raw = (output / "cli-oidc-failure.json").read_text(encoding="utf-8")
+            self.assertNotIn("synthetic-secret", raw)
+            self.assertNotIn("synthetic-token", raw)
+            self.assertEqual(json.loads(raw)["failureClass"], "Other")
+
     def test_dashboard_cluster_freshness_requires_target_inventory_and_heartbeat_after_baseline(self) -> None:
         baseline = datetime(2026, 12, 26, 18, 0, tzinfo=timezone.utc)
         now = datetime(2026, 12, 26, 18, 1, tzinfo=timezone.utc)

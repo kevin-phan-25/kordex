@@ -89,6 +89,39 @@ class QuickstartRestartMatrixTests(unittest.TestCase):
                                                       "activeCount": float("nan")},
         }))
 
+    def test_agroal_summarizer_output_is_accepted_by_database_readiness_predicate(self) -> None:
+        metrics = summarize_agroal_metrics("\n".join((
+            'agroal_active_count{pool="KeycloakPool"} 0.0',
+            'agroal_available_count{pool="KeycloakPool"} 2.0',
+            'agroal_awaiting_count{pool="KeycloakPool"} 0.0',
+        )))
+        snapshot = {
+            "querySucceeded": True, "tlsVerified": True,
+            "healthHttpStatus": 200, "metricsHttpStatus": 200,
+            "healthStatus": "UP", "databaseCheckPresent": True,
+            "databaseCheckStatus": "UP", "agroalMetricsPresent": True,
+            "agroalPoolMetrics": metrics,
+        }
+        self.assertEqual(metrics, {"activeCount": 0.0, "availableCount": 2.0, "awaitingCount": 0.0})
+        self.assertTrue(keycloak_database_readiness_is_up(snapshot))
+
+        for value in ("NaN", "Infinity", "+Inf", "1e999", "-1"):
+            with self.subTest(value=value), self.assertRaises(RestartExperimentError):
+                summarize_agroal_metrics(f"agroal_active_count {value}")
+        with self.assertRaises(RestartExperimentError):
+            summarize_agroal_metrics('agroal_active_count{pool="KeycloakPool"}')
+        self.assertFalse(keycloak_database_readiness_is_up({
+            **snapshot, "agroalPoolMetrics": {**metrics, "activeCount": True},
+        }))
+        for required in (
+            "querySucceeded", "tlsVerified", "healthHttpStatus", "metricsHttpStatus",
+            "healthStatus", "databaseCheckPresent", "databaseCheckStatus", "agroalMetricsPresent",
+        ):
+            with self.subTest(missing=required):
+                incomplete = dict(snapshot)
+                incomplete.pop(required)
+                self.assertFalse(keycloak_database_readiness_is_up(incomplete))
+
     def test_diagnostic_keycloak_runtime_requires_exact_reference_and_config(self) -> None:
         image = "localhost:5000/kordex-keycloak-diagnostic:ci"
         config = "sha256:" + "a" * 64

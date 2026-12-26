@@ -97,6 +97,7 @@ from tests.integration.quickstart_journey_evidence import (  # noqa: E402
     keycloak_diagnostic_window_end,
     keycloak_diagnostic_window_start,
     run_browser_aware_status_command,
+    write_cli_oidc_failure_fallback,
     sanitize_auth_dependency_runtime,
     sanitize_connectivity_evidence,
     sanitize_status_evidence,
@@ -3064,6 +3065,16 @@ def main() -> int:
             result, elapsed, exit_code, timed_out, lifecycle = browser.run_status_snapshot(
                 [str(tools), "status", "--state-dir", str(STATE)],
             )
+            browser_failure = lifecycle.get("browserAuthFailureClass")
+            if isinstance(browser_failure, str):
+                try:
+                    write_cli_oidc_failure_fallback(
+                        OUT, source_commit=SOURCE_SHA, failure_class=browser_failure,
+                    )
+                except OSError:
+                    checkpoint_journey("keycloak_auth_timeline", "cli_oidc_failure_artifact_write_failed", {
+                        "failureClass": "evidence_write_error",
+                    })
             evidence = sanitize_status_evidence(
                 result, expected_cluster_ids=status_ids, elapsed_seconds=elapsed,
                 process_exit_code=exit_code, timed_out=timed_out,
