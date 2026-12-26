@@ -35,10 +35,30 @@ export function canonicalLoginRedirect(requestURL: string | URL, configuredAppUR
   return new URL('/api/auth/login', app)
 }
 
-const oidcErrorTypes = new Set(['TypeError','ClientError','OperationProcessingError','AuthorizationResponseError','ResponseBodyError','WWWAuthenticateChallengeError'])
+const oidcErrorTypes = new Set(['TypeError','ClientError','OperationProcessingError','AuthorizationResponseError','ResponseBodyError','WWWAuthenticateChallengeError','OutboundProxyError'])
 const oauthErrorCodes = new Set(['access_denied','invalid_client','invalid_grant','invalid_request','invalid_scope','server_error','temporarily_unavailable','unauthorized_client','unsupported_grant_type'])
+const proxyErrorCodes = new Set(['invalid_proxy_configuration','proxy_authentication_failed','proxy_tunnel_failed','proxy_tls_failed','proxy_unreachable','proxy_plaintext_credentials_refused'])
+function findOutboundProxyError(error: unknown): {code: string; status: number} | null {
+  let current: unknown = error
+  for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth++) {
+    const name = Reflect.get(current, 'name')
+    const code = Reflect.get(current, 'code')
+    if (name === 'OutboundProxyError' && typeof code === 'string' && proxyErrorCodes.has(code)) {
+      const rawStatus = Reflect.get(current, 'status')
+      const status = typeof rawStatus === 'number' && Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599 ? rawStatus : 0
+      return {code, status}
+    }
+    current = Reflect.get(current, 'cause')
+  }
+  return null
+}
+export function safeProxyErrorCode(error: unknown): string {
+  return findOutboundProxyError(error)?.code ?? 'none'
+}
 export function safeOidcErrorDetails(error: unknown) {
   if (!error || typeof error !== 'object') return { type: 'OtherError', status: 0, oauthCode: 'none' }
+  const proxyError = findOutboundProxyError(error)
+  if (proxyError) return { type: 'OutboundProxyError', status: proxyError.status, oauthCode: 'none' }
   const value = error as { name?: unknown; status?: unknown; error?: unknown }
   const type = typeof value.name === 'string' && oidcErrorTypes.has(value.name) ? value.name : 'OtherError'
   const status = typeof value.status === 'number' && Number.isInteger(value.status) && value.status >= 400 && value.status <= 599 ? value.status : 0

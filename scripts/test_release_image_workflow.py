@@ -358,7 +358,7 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         self.assertNotIn("pkg:pypi/setuptools@84.2.1", json.dumps(statement))
 
     def test_ansible_runtime_locks_pin_fixed_sqlite_for_both_architectures(self) -> None:
-        expected_versions = {"amd64": "3.54.1-r1", "arm64": "3.54.1-r0"}
+        expected_versions = {"amd64": "3.54.1-r1", "arm64": "3.54.1-r1"}
         for architecture in ("amd64", "arm64"):
             lock = (ROOT / f"integrations/ansible-ee/apk-packages-{architecture}.lock").read_text(
                 encoding="utf-8")
@@ -381,6 +381,27 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
                     matches = [line for line in lock.splitlines() if line.startswith(package + " ")]
                     self.assertEqual(len(matches), 1)
                     self.assertRegex(matches[0], rf"^{re.escape(package)} {re.escape(version)} [a-f0-9]{{64}}$")
+
+    def test_ansible_runtime_locks_pin_available_signed_krb5_packages(self) -> None:
+        expected = {
+            "amd64": "krb5-libs 1.22.5-r0 983c76541fd9f466a2c37685e3b0c6214c5646284cfbfcb66a02e149ea87875b",
+            "arm64": "krb5-libs 1.22.5-r0 cd05d0c7b30814471f604e57a1beeec1a15a6021e078e670d30aef75550b340f",
+        }
+        for architecture, package_lock in expected.items():
+            lock = (ROOT / f"integrations/ansible-ee/apk-packages-{architecture}.lock").read_text(
+                encoding="utf-8")
+            with self.subTest(architecture=architecture):
+                self.assertEqual(
+                    next(line for line in lock.splitlines() if line.startswith("krb5-libs ")),
+                    package_lock,
+                )
+
+    def test_arm64_ansible_runtime_lock_pins_available_sqlite_package(self) -> None:
+        lock = (ROOT / "integrations/ansible-ee/apk-packages-arm64.lock").read_text(encoding="utf-8")
+        self.assertIn(
+            "sqlite-libs 3.54.1-r1 77338193d8602310a5b9ce34cba8c195af92831ef1aaf2edd14fb691d2da8425",
+            lock.splitlines(),
+        )
 
     def test_supporting_trust_state_release_evidence_is_separate_from_six_image_package(self) -> None:
         component_source = (ROOT / "scripts/assemble_m3_release_evidence.py").read_text()

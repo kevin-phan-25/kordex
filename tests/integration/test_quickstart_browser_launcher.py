@@ -4,6 +4,7 @@ import json
 import os
 import pty
 import shutil
+import shlex
 import socket
 import signal
 import subprocess
@@ -16,10 +17,12 @@ from pathlib import Path
 from scripts.quickstart_browser_launcher import (
     browser_launcher_script,
     chromium_network_error_code,
+    new_browser_isolation_dirs,
     oidc_authorization_request_observation,
     oidc_http_error_category,
     oidc_response_correlation,
     oidc_response_observation,
+    keycloak_error_page_trace_id,
     safe_correlation_id,
     safe_browser_route,
     safe_oidc_document_state,
@@ -28,6 +31,18 @@ from scripts.quickstart_browser_launcher import (
 
 
 class BrowserDiagnosticTests(unittest.TestCase):
+    def test_browser_home_and_profile_are_unique_for_each_journey(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kordex-browser-paths-") as temp:
+            parent = Path(temp)
+            first_profile, first_home = new_browser_isolation_dirs(parent)
+            second_profile, second_home = new_browser_isolation_dirs(parent)
+            self.assertNotEqual(first_profile, second_profile)
+            self.assertNotEqual(first_home, second_home)
+            self.assertTrue(first_profile.is_relative_to(parent))
+            self.assertTrue(first_home.is_relative_to(parent))
+            self.assertEqual(first_profile.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(first_home.stat().st_mode & 0o777, 0o700)
+
     def test_route_and_network_diagnostics_drop_query_secrets(self) -> None:
         self.assertEqual(
             safe_browser_route("https://idp.example:28443/realms/kordex?code=secret&state=private"),
@@ -96,6 +111,56 @@ class BrowserDiagnosticTests(unittest.TestCase):
         )
         self.assertEqual(observed["requestId"], request_id)
         self.assertNotIn("set-cookie", json.dumps(observed))
+
+    def test_keycloak_error_page_trace_id_is_extracted_without_retaining_page_text(self) -> None:
+        issuer = "https://keycloak.localhost:30443/realms/kordex"
+        trace_id = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        body = (
+            "<html><p>private message and token=do-not-retain</p>"
+            f'<p class="instruction" id="traceId">Support ID: {trace_id}</p></html>'
+        )
+        observed = oidc_response_observation(
+            issuer + "/protocol/openid-connect/auth?state=private-state", issuer,
+            400, "text/html; charset=utf-8", response_body=body,
+        )
+        self.assertIsNotNone(observed)
+        assert observed is not None
+        self.assertEqual(observed["traceId"], trace_id)
+        serialized = json.dumps(observed)
+        for private_value in (body, "private message", "do-not-retain", "private-state"):
+            self.assertNotIn(private_value, serialized)
+        self.assertEqual(keycloak_error_page_trace_id(body), trace_id)
+
+    def test_keycloak_error_page_trace_id_rejects_ambiguous_or_unbounded_content(self) -> None:
+        trace_id = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        self.assertIsNone(keycloak_error_page_trace_id(f"<p>{trace_id}</p>"))
+        self.assertIsNone(keycloak_error_page_trace_id(
+            f'<p id="traceId">{trace_id}</p><p id="traceId">{trace_id}</p>',
+        ))
+        self.assertIsNone(keycloak_error_page_trace_id(
+            f'<p id="traceId">Support ID: {trace_id}; previous ID: {trace_id}</p>',
+        ))
+        self.assertIsNone(keycloak_error_page_trace_id(f'<p id="traceId">{trace_id}</p>' + "x" * 8193))
+        success = oidc_response_observation(
+            "https://keycloak.localhost:30443/realms/kordex/protocol/openid-connect/auth",
+            "https://keycloak.localhost:30443/realms/kordex", 200, "text/html",
+            response_body=f'<p id="traceId">{trace_id}</p>',
+        )
+        self.assertNotIn("traceId", success)
+
+    def test_conflicting_response_trace_ids_are_not_used_for_correlation(self) -> None:
+        issuer = "https://keycloak.localhost:30443/realms/kordex"
+        body_trace = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        header_trace = "0a1b2c3d4e5f60718293a4b5c6d7e8f9"
+        observed = oidc_response_observation(
+            issuer + "/protocol/openid-connect/auth", issuer, 400, "text/html",
+            headers={"traceparent": f"00-{header_trace}-1234567890abcdef-01"},
+            response_body=f'<p id="traceId">{body_trace}</p>',
+        )
+        self.assertIsNotNone(observed)
+        assert observed is not None
+        self.assertTrue(observed["traceIdSourcesDisagree"])
+        self.assertNotIn("traceId", observed)
 
     def test_oidc_authorization_request_diagnostic_never_emits_pkce_secrets(self) -> None:
         issuer = "https://keycloak.localhost:30443/realms/kordex"
@@ -171,6 +236,14 @@ class QuickstartBrowserLauncherTests(unittest.TestCase):
         chrome = os.environ.get("PLAYWRIGHT_CHROMIUM") or shutil.which("google-chrome")
         if not chrome or not Path(chrome).is_file():
             self.skipTest("requires an installed Chromium browser")
+        chrome_path = Path(chrome).resolve()
+        # Some Linux distributions expose google-chrome as a shell wrapper.
+        # The Quickstart contract pins Chromium's executable, so exercise the
+        # underlying binary rather than treating the wrapper as the browser.
+        if chrome_path.is_file() and chrome_path.read_bytes()[:2] == b"#!":
+            bundled_binary = chrome_path.parent / "chrome"
+            if bundled_binary.is_file() and os.access(bundled_binary, os.X_OK):
+                chrome = str(bundled_binary)
         try:
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 9222))
@@ -181,9 +254,6 @@ class QuickstartBrowserLauncherTests(unittest.TestCase):
             root = Path(temp)
             binary_dir = root / "bin"
             binary_dir.mkdir()
-            fake_chrome = binary_dir / "must-not-launch-chrome"
-            fake_chrome.write_text("#!/usr/bin/env bash\nexit 97\n", encoding="utf-8")
-            fake_chrome.chmod(0o700)
             fake_certutil = binary_dir / "certutil"
             fake_certutil.write_text(
                 "#!/usr/bin/env bash\n"
@@ -201,33 +271,68 @@ class QuickstartBrowserLauncherTests(unittest.TestCase):
             ca_file.write_text("test-only CA fixture\n", encoding="ascii")
             launcher = root / "launch-browser"
             launcher.write_text(
-                browser_launcher_script(str(fake_chrome), nss_db, profile, ca_file, pending_url),
+                browser_launcher_script(str(chrome), nss_db, profile, ca_file, pending_url),
                 encoding="utf-8",
             )
             launcher.chmod(0o700)
             env = os.environ.copy()
             env["PATH"] = f"{binary_dir}:{env['PATH']}"
-            chrome_args = [
-                chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
-                "--remote-allow-origins=*", "--remote-debugging-address=127.0.0.1",
-                "--remote-debugging-port=9222", f"--user-data-dir={profile}", "data:text/html,first",
-            ]
-            browser = subprocess.Popen(
-                chrome_args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+            env["HOME"] = str(root / "browser-home")
+            env["XDG_CONFIG_HOME"] = str(root / "browser-home/.config")
+            env["XDG_CACHE_HOME"] = str(root / "browser-home/.cache")
+            browser_launch = subprocess.Popen(
+                [str(launcher), "data:text/html,first"],
+                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
             )
             base = "http://127.0.0.1:9222"
+            browser_pid: int | None = None
             try:
                 deadline = time.monotonic() + 10
                 pages: list[str] = []
                 while time.monotonic() < deadline:
+                    if browser_launch.poll() is not None:
+                        break
                     try:
                         with urlopen(base + "/json/list", timeout=0.5) as response:
                             pages = [item.get("url", "") for item in json.load(response) if item.get("type") == "page"]
-                        if "data:text/html,first" in pages:
+                        if pages == ["about:blank"]:
                             break
                     except OSError:
                         time.sleep(0.1)
-                self.assertIn("data:text/html,first", pages, "first Chromium page did not start")
+                self.assertEqual(browser_launch.poll(), None, "launcher must remain attached to its browser lifetime")
+                self.assertEqual(pages, ["about:blank"], "the launcher must stage, not navigate, the authorization URL")
+                self.assertEqual(pending_url.read_text(encoding="utf-8"), "data:text/html,first")
+
+                # Prove the service owning the configured loopback port is the
+                # Chromium process launched with this exact profile.
+                rows = Path("/proc/net/tcp").read_text(encoding="ascii").splitlines()[1:]
+                listener_inodes = {
+                    row.split()[9]
+                    for row in rows
+                    if len(row.split()) > 9 and row.split()[1] == "0100007F:2406" and row.split()[3] == "0A"
+                }
+                owners: set[int] = set()
+                for proc in Path("/proc").iterdir():
+                    if not proc.name.isdigit():
+                        continue
+                    try:
+                        if any(
+                            (link := os.readlink(fd)).startswith("socket:[") and link[8:-1] in listener_inodes
+                            for fd in (proc / "fd").iterdir()
+                        ):
+                            owners.add(int(proc.name))
+                    except OSError:
+                        continue
+                self.assertEqual(len(owners), 1, "CDP listener must have one verified owner")
+                browser_pid = owners.pop()
+                owner = Path("/proc") / str(browser_pid)
+                self.assertEqual(str((owner / "exe").resolve()), str(Path(chrome).resolve()))
+                self.assertEqual(owner.stat().st_uid, os.getuid())
+                raw_args = (owner / "cmdline").read_bytes().split(b"\0")
+                process_args = [arg.decode("utf-8", "replace") for arg in raw_args if arg]
+                if f"--user-data-dir={profile}" not in process_args:
+                    process_args = shlex.split(" ".join(process_args))
+                self.assertIn(f"--user-data-dir={profile}", process_args)
 
                 launched = subprocess.run(
                     [str(launcher), "data:text/html,second"], env=env,
@@ -236,22 +341,66 @@ class QuickstartBrowserLauncherTests(unittest.TestCase):
                 self.assertEqual(launched.returncode, 0, launched.stderr)
                 with urlopen(base + "/json/list", timeout=1) as response:
                     pages = [item.get("url", "") for item in json.load(response) if item.get("type") == "page"]
-                self.assertEqual(pages, ["data:text/html,first"], "launcher must defer navigation to the instrumented controller")
+                self.assertEqual(pages, ["about:blank"], "launcher must defer navigation to the instrumented controller")
                 self.assertEqual(pending_url.read_text(encoding="utf-8"), "data:text/html,second")
                 self.assertEqual(pending_url.stat().st_mode & 0o777, 0o600)
+
+                # A responding CDP port is not sufficient evidence that this
+                # is the browser whose isolated NSS trust and profile were
+                # inspected. A stale browser with another profile must fail
+                # closed before its authorization URL is staged.
+                wrong_profile = root / "stale-profile"
+                wrong_pending_url = root / "stale-browser-pending-url"
+                wrong_launcher = root / "launch-stale-browser"
+                wrong_launcher.write_text(
+                    browser_launcher_script(
+                        str(chrome), nss_db, wrong_profile, ca_file, wrong_pending_url,
+                    ),
+                    encoding="utf-8",
+                )
+                wrong_launcher.chmod(0o700)
+                rejected = subprocess.run(
+                    [str(wrong_launcher), "https://keycloak.localhost/private?state=secret"],
+                    env=env, capture_output=True, text=True, timeout=10, check=False,
+                )
+                self.assertEqual(rejected.returncode, 78, rejected.stderr)
+                self.assertIn("Refusing to reuse", rejected.stderr)
+                self.assertFalse(wrong_pending_url.exists(), "unverified browser must not receive staged authorization URL")
+
+                # A parent-directory prefix must not count as an exact
+                # --user-data-dir value for the running nested profile.
+                prefix_pending_url = root / "prefix-browser-pending-url"
+                prefix_launcher = root / "launch-prefix-browser"
+                prefix_launcher.write_text(
+                    browser_launcher_script(str(chrome), nss_db, root, ca_file, prefix_pending_url),
+                    encoding="utf-8",
+                )
+                prefix_launcher.chmod(0o700)
+                prefix_rejected = subprocess.run(
+                    [str(prefix_launcher), "https://keycloak.localhost/private?state=secret"],
+                    env=env, capture_output=True, text=True, timeout=10, check=False,
+                )
+                self.assertEqual(prefix_rejected.returncode, 78, prefix_rejected.stderr)
+                self.assertFalse(prefix_pending_url.exists(), "profile path prefix must not stage authorization URL")
             finally:
-                try:
-                    os.killpg(browser.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                try:
-                    browser.wait(timeout=5)
-                except subprocess.TimeoutExpired:
+                if browser_pid is not None:
                     try:
-                        os.killpg(browser.pid, signal.SIGKILL)
+                        os.kill(browser_pid, signal.SIGTERM)
                     except ProcessLookupError:
                         pass
-                    browser.wait(timeout=5)
+                try:
+                    browser_launch.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        if browser_pid is not None:
+                            os.killpg(browser_pid, signal.SIGKILL)
+                        else:
+                            browser_launch.kill()
+                    except ProcessLookupError:
+                        pass
+                    browser_launch.wait(timeout=5)
+                if browser_launch.stderr:
+                    browser_launch.stderr.close()
 
     def test_chromium_survives_cli_pty_close(self) -> None:
         """A browser opened by the CLI must outlive pexpect closing its PTY."""

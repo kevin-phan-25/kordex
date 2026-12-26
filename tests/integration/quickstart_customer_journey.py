@@ -38,6 +38,7 @@ from scripts import kordex_quickstart as quickstart  # noqa: E402
 from scripts.local_oidc_common import KeycloakAdmin, ensure_recovery_acr_configuration  # noqa: E402
 from scripts.quickstart_browser_launcher import (  # noqa: E402
     browser_launcher_script,
+    new_browser_isolation_dirs,
     chromium_network_error_code,
     oidc_authorization_request_observation,
     oidc_http_error_category,
@@ -65,9 +66,14 @@ from tests.integration.quickstart_relay_fixture import (  # noqa: E402
 )
 from tests.integration.quickstart_journey_evidence import (  # noqa: E402
     classify_keycloak_auth_log,
+    keycloak_diagnostic_window_end,
+    keycloak_diagnostic_window_start,
     run_browser_aware_status_command,
+    sanitize_auth_dependency_runtime,
     sanitize_connectivity_evidence,
     sanitize_status_evidence,
+    summarize_bounded_log_capture,
+    summarize_oidc_browser_cookie_state,
     status_retryable_freshness,
     write_partial_journey_evidence,
 )
@@ -269,6 +275,41 @@ def run(args: list[str], *, timeout: int = 300, check: bool = True,
     return result
 
 
+def auth_dependency_runtime_snapshot(context: str) -> dict[str, Any]:
+    """Capture bounded Keycloak/PostgreSQL rollout state without names, IPs, or secret data."""
+    try:
+        listing = json.loads(run([
+            "kubectl", "--context", context, "-n", NAMESPACE,
+            "get", "deployments,pods,endpointslices", "-o", "json",
+        ], timeout=10).stdout)
+        listed_items = listing.get("items", [])
+        items = [item for item in listed_items if isinstance(item, dict)] if isinstance(listed_items, list) else []
+        resources: dict[str, Any] = {}
+        for name, deployment_name, app_label, service_name in (
+            ("keycloak", "kordex-keycloak", "kordex-keycloak", "keycloak"),
+            ("postgres", "kordex-postgres", "kordex-postgres", "kordex-postgres"),
+        ):
+            deployment = next((item for item in items if item.get("kind") == "Deployment"
+                               and item.get("metadata", {}).get("name") == deployment_name), {})
+            pods = [item for item in items if item.get("kind") == "Pod"
+                    and item.get("metadata", {}).get("labels", {}).get("app") == app_label]
+            endpoints = [item for item in items if item.get("kind") == "EndpointSlice"
+                         and item.get("metadata", {}).get("labels", {}).get("kubernetes.io/service-name") == service_name]
+            resources[name] = {
+                "deployment": deployment,
+                "pods": {"items": pods},
+                "endpointSlices": {"items": endpoints},
+            }
+    except subprocess.TimeoutExpired:
+        resources = {name: {"queryFailureClass": "timeout"} for name in ("keycloak", "postgres")}
+    except (OSError, RuntimeError, json.JSONDecodeError) as exc:
+        resources = {name: {"queryFailureClass": type(exc).__name__} for name in ("keycloak", "postgres")}
+    return {
+        "capturedAt": utc_timestamp(),
+        "resources": sanitize_auth_dependency_runtime(resources),
+    }
+
+
 def discover_relay_deployment(context: str) -> dict[str, Any]:
     selector = relay_release_selector(RELAY_RELEASE)
     selector_text = ",".join(f"{key}={value}" for key, value in selector.items())
@@ -395,8 +436,7 @@ class OIDCBrowser:
     def __init__(self, state_dir: Path):
         self.state_dir = state_dir
         self.launcher = OUT / "launch-browser"
-        self.profile = OUT / "chromium-profile"
-        self.browser_home = OUT / "browser-home"
+        self.profile, self.browser_home = new_browser_isolation_dirs(OUT)
         self.pending_browser_url = OUT / "browser-pending-url"
         chrome = os.environ["PLAYWRIGHT_CHROMIUM"]
         nss_db = self.browser_home / ".pki/nssdb"
@@ -413,6 +453,11 @@ class OIDCBrowser:
         self.node_ca_bundle: Path | None = None
         self.browser: Browser | None = None
         self.login_count = 0
+        self.keycloak_diagnostic_context_start: datetime | None = None
+
+    def set_keycloak_diagnostic_context(self, started_at: datetime) -> None:
+        """Retain only a timestamp boundary for later sanitized restart diagnostics."""
+        self.keycloak_diagnostic_context_start = started_at.astimezone(timezone.utc)
 
     def _prepare_node_ca_bundle(self, ca_cert: Path) -> None:
         """Prepare a protected bundle for the isolated async Playwright worker."""
@@ -862,9 +907,18 @@ class OIDCBrowser:
         network_failures: list[dict[str, str]] = []
         authorization_responses: list[dict[str, Any]] = []
         authorization_request: dict[str, Any] | None = None
+        browser_cookie_state_before_authorization: dict[str, Any] = {
+            "available": False, "issuerCookieCount": None,
+        }
         authorization_started_at: datetime | None = None
         tracked_pages: set[int] = set()
         listeners: list[tuple[Any, str, Any]] = []
+
+        def browser_cookie_state() -> dict[str, Any]:
+            try:
+                return summarize_oidc_browser_cookie_state(context.cookies(issuer_url))
+            except Exception as exc:
+                return {"available": False, "captureFailureClass": type(exc).__name__}
 
         def attach_page(candidate: Page) -> None:
             if id(candidate) in tracked_pages:
@@ -888,10 +942,12 @@ class OIDCBrowser:
                 if len(authorization_responses) >= 20:
                     return
                 try:
+                    response_body = response.text() if response.status >= 400 else None
                     observation = oidc_response_observation(
                         response.url, issuer_url, response.status,
                         response.headers.get("content-type", ""),
                         observed_at=utc_timestamp(), headers=dict(response.headers),
+                        response_body=response_body,
                     )
                 except Exception:
                     return
@@ -899,7 +955,7 @@ class OIDCBrowser:
                     if response.status >= 400:
                         try:
                             observation["errorCategory"] = oidc_http_error_category(
-                                response.status, response.text(),
+                                response.status, response_body or "",
                             )
                         except Exception as exc:
                             observation["errorCategory"] = f"body_unavailable_{type(exc).__name__}"
@@ -1012,15 +1068,25 @@ class OIDCBrowser:
                     "errorCategories": [], "queryFailureClass": "authorization_start_unavailable",
                 }
             else:
+                diagnostic_window_start, diagnostic_window_reason = keycloak_diagnostic_window_start(
+                    authorization_started_at, self.keycloak_diagnostic_context_start,
+                )
+                log_window_end, log_window_end_reason = keycloak_diagnostic_window_end(
+                    authorization_responses, datetime.now(timezone.utc),
+                )
+                keycloak_log_output = ""
+                log_query_succeeded = False
                 try:
                     keycloak_logs = subprocess.run(
                         ["kubectl", "--context", f"kind-{HUB}", "-n", NAMESPACE, "logs",
-                         "deployment/kordex-keycloak", "--since-time=" + authorization_started_at.isoformat(
+                         "deployment/kordex-keycloak", "--since-time=" + diagnostic_window_start.isoformat(
                              timespec="microseconds").replace("+00:00", "Z"),
-                         "--timestamps=true", "--tail=1000"],
+                         "--timestamps=true", "--limit-bytes=10485760"],
                         text=True, capture_output=True, timeout=10, check=False,
                     )
                     log_query_finished_at = datetime.now(timezone.utc)
+                    keycloak_log_output = keycloak_logs.stdout or ""
+                    log_query_succeeded = keycloak_logs.returncode == 0
                     response_correlations = [
                         {
                             "responseIndex": index,
@@ -1031,8 +1097,8 @@ class OIDCBrowser:
                         if isinstance(response.get("status"), int) and response["status"] >= 400
                     ]
                     keycloak_log_observation = classify_keycloak_auth_log(
-                        keycloak_logs.stdout, query_succeeded=keycloak_logs.returncode == 0,
-                        window_start=authorization_started_at, window_end=log_query_finished_at,
+                        keycloak_log_output, query_succeeded=log_query_succeeded,
+                        window_start=diagnostic_window_start, window_end=log_window_end,
                         response_correlations=response_correlations,
                     )
                     keycloak_log_observation["logQueryStartedAt"] = log_query_started_at.isoformat().replace("+00:00", "Z")
@@ -1052,7 +1118,20 @@ class OIDCBrowser:
                         "queryFailureClass": "FileNotFoundError" if isinstance(exc, FileNotFoundError) else "Other",
                         "logQueryStartedAt": log_query_started_at.isoformat().replace("+00:00", "Z"),
                     }
+                keycloak_log_observation.update(summarize_bounded_log_capture(
+                    keycloak_log_output,
+                    output_limit_bytes=10 * 1024 * 1024,
+                    query_succeeded=log_query_succeeded,
+                ))
+                keycloak_log_observation["windowStartAt"] = diagnostic_window_start.isoformat().replace("+00:00", "Z")
+                keycloak_log_observation["windowEndAt"] = log_window_end.isoformat().replace("+00:00", "Z")
+                keycloak_log_observation["windowStartReason"] = diagnostic_window_reason
+                keycloak_log_observation["windowEndReason"] = log_window_end_reason
+                keycloak_log_observation["authorizationStartedAt"] = authorization_started_at.isoformat().replace("+00:00", "Z")
+                if self.keycloak_diagnostic_context_start is not None:
+                    keycloak_log_observation["contextStartAt"] = self.keycloak_diagnostic_context_start.isoformat().replace("+00:00", "Z")
             document_state: dict[str, Any] = {"capture": "unavailable"}
+            cookie_state_at_failure = browser_cookie_state()
             if page is not None and not page_closed:
                 try:
                     observed = page.evaluate("""() => {
@@ -1089,6 +1168,8 @@ class OIDCBrowser:
                 "browserInteractionErrorType": interaction_error,
                 "browserClosed": browser_closed,
                 "pageClosed": page_closed,
+                "browserCookieStateBeforeAuthorization": browser_cookie_state_before_authorization,
+                "browserCookieStateAtFailure": cookie_state_at_failure,
                 "pageCount": len(page_routes),
                 "pageRoutes": page_routes[:20],
                 "navigationRoutes": navigation_routes,
@@ -1144,9 +1225,18 @@ class OIDCBrowser:
         if authorization_request.get("noncePresent") is not True:
             raise RuntimeError("CLI OIDC authorization request did not include a fresh nonce")
 
+        browser_cookie_state_before_authorization = browser_cookie_state()
+
         page = context.new_page()
         attach_page(page)
         authorization_started_at = datetime.now(timezone.utc)
+        checkpoint_journey("keycloak_auth_timeline", "cli_oidc_authorization_started", {
+            "authorizationStartedAt": authorization_started_at.isoformat().replace("+00:00", "Z"),
+            "authorizationRequest": authorization_request,
+            "browserCookieStateBeforeAuthorization": browser_cookie_state_before_authorization,
+            "browserConnected": browser.is_connected(),
+            "pageCount": len(context.pages),
+        })
         try:
             page.goto(authorization_url, wait_until="commit", timeout=30000)
         except Exception as exc:
@@ -1166,6 +1256,18 @@ class OIDCBrowser:
                     interaction_error = type(exc).__name__
                     fail("browser_target_unavailable")
                 if url.startswith("http://127.0.0.1:8765/callback"):
+                    cookie_state_at_callback = browser_cookie_state()
+                    checkpoint_journey("keycloak_auth_timeline", "cli_oidc_callback_received", {
+                        "authorizationStartedAt": authorization_started_at.isoformat().replace("+00:00", "Z")
+                        if authorization_started_at is not None else None,
+                        "callbackReceivedAt": utc_timestamp(),
+                        "elapsedSeconds": round(timeout - max(0.0, deadline - time.monotonic()), 3),
+                        "providerFormSeen": provider_form_seen,
+                        "credentialsSubmitted": login_submitted,
+                        "browserCookieStateBeforeAuthorization": browser_cookie_state_before_authorization,
+                        "browserCookieStateAtCallback": cookie_state_at_callback,
+                        "authorizationResponses": authorization_responses,
+                    })
                     return
                 try:
                     title = page.title() if url else ""
@@ -2005,6 +2107,11 @@ def main() -> int:
             raise RuntimeError(f"Quickstart Hub installation exceeded the 10-minute target: {install_elapsed}s")
         if not all(install.get(field) for field in ("orgId", "siteId", "fleetId")):
             raise RuntimeError("Quickstart did not create or verify its default organization, site, and fleet")
+        checkpoint_journey("keycloak_auth_timeline", "post_install_runtime_state", {
+            "installerCompleted": True,
+            "oidcDiscoverySucceeded": True,
+            **auth_dependency_runtime_snapshot(contexts[HUB]),
+        })
         secret_dir = STATE / "secrets"
         pki_dir = STATE / "pki"
         private_files = [path for path in secret_dir.iterdir() if path.is_file()]
@@ -2031,6 +2138,12 @@ def main() -> int:
         dashboard = browser.dashboard_login(
             install["dashboardUrl"], install["oidcIssuer"], STATE / "pki/ca.crt",
         )
+        checkpoint_journey("keycloak_auth_timeline", "dashboard_oidc_completed", {
+            "result": dashboard.get("result"),
+            "elapsedSeconds": dashboard.get("elapsedSeconds"),
+            "sessionStatus": dashboard.get("sessionStatus"),
+            "loginFormSubmitted": dashboard.get("loginFormSubmitted"),
+        })
 
         private_cidr_text = os.environ.get("KORDEX_QS_PRIVATE_CIDR", "")
         try:
@@ -2296,6 +2409,12 @@ def main() -> int:
             install["dashboardUrl"], install["oidcIssuer"], spokes[0]["clusterId"],
             install["orgId"], STATE,
         )
+        checkpoint_journey("keycloak_auth_timeline", "recovery_stepup_completed", {
+            "result": recovery_stepup.get("result"),
+            "sessionVerification": recovery_stepup.get("sessionVerification"),
+            "requiredAcrRequested": recovery_stepup.get("requiredAcrRequested"),
+            "freshAuthTimeAccepted": recovery_stepup.get("freshAuthTimeAccepted"),
+        })
 
         first_inventory_seconds = install_elapsed + sum(connect_elapsed.values())
         if first_inventory_seconds >= 900:
@@ -2331,6 +2450,7 @@ def main() -> int:
             "get", "pvc", "kordex-postgres-data", "-o", "json",
         ]).stdout)["metadata"]["uid"]
         hub_agent_restart_started = datetime.now(timezone.utc)
+        browser.set_keycloak_diagnostic_context(hub_agent_restart_started)
         checkpoint_journey("hub_agent_restart", "restart_sequence_started", {
             "expectedClusterCount": len(status_ids),
             "postgresPersistentVolumePresent": True,
@@ -2348,6 +2468,8 @@ def main() -> int:
         checkpoint_journey("hub_agent_restart", "database_restart_ready", {
             "persistentVolumePreserved": postgres_pvc_after == postgres_pvc_before,
         })
+        checkpoint_journey("keycloak_auth_timeline", "runtime_state_after_database_restart",
+                           auth_dependency_runtime_snapshot(contexts[HUB]))
         run(["kubectl", "--context", contexts[HUB], "-n", NAMESPACE, "rollout", "restart", "deployment/kordex-api"])
         run(["kubectl", "--context", contexts[HUB], "-n", NAMESPACE, "rollout", "status", "deployment/kordex-api", "--timeout=180s"], timeout=240)
         checkpoint_journey("hub_agent_restart", "api_restart_ready", {"rolloutReady": True})
@@ -2356,6 +2478,8 @@ def main() -> int:
         run(["kubectl", "--context", contexts[SPOKES[0]], "-n", "kordex-system", "rollout", "status", f"deployment/{first_agent_name}", "--timeout=180s"], timeout=240)
         checkpoint_journey("hub_agent_restart", "agent_restart_ready", {"rolloutReady": True})
         agent_restart_ready_at = datetime.now(timezone.utc)
+        checkpoint_journey("keycloak_auth_timeline", "runtime_state_before_post_restart_cli_auth",
+                           auth_dependency_runtime_snapshot(contexts[HUB]))
         # Agent sync runs immediately and then every 30s; an individual cycle is
         # bounded at 60s. Allow a valid, identity-authenticated disconnect or
         # stale report to recover within this fixed deadline. Authentication,
@@ -2527,6 +2651,10 @@ def main() -> int:
             "schemaVersion": 1,
             "scope": "non-publishing exact-source Community Preview Quickstart qualification; not a signed release qualification",
             "sourceCommit": SOURCE_SHA,
+            "authenticationTimeline": [
+                event for event in JOURNEY_EVENTS
+                if event.get("stage") in {"keycloak_auth_timeline", "hub_agent_restart"}
+            ],
             "clusterUids": uids,
             "managedClusterNetworkRanges": network_ranges,
             "overlappingManagedClusterCIDRs": True,
