@@ -946,7 +946,9 @@ def _allowed_bundle_file(parts: tuple[str, ...], release_tag: str, *, candidate:
         if len(parts) == 3 and parts[1:] == ("tools", "postgres-runtime-grants.sql"):
             return True
         if len(parts) >= 3 and parts[1] in {"base", "components", "overlays"}:
-            if parts[1] == "components" and parts[2] not in {"private-ca", "outbound-proxy"}:
+            if parts[1] == "components" and parts[2] not in {
+                "private-ca", "outbound-proxy", "dashboard-outbound-proxy",
+            }:
                 return False
             if parts[1] == "overlays" and parts[2] not in _BUNDLE_HUB_OVERLAYS:
                 return False
@@ -970,6 +972,7 @@ def _allowed_bundle_directory(parts: tuple[str, ...], *, candidate: bool) -> boo
         return (parts in {("hub", "base"), ("hub", "base", "crds"),
                         ("hub", "components"), ("hub", "components", "private-ca"),
                         ("hub", "components", "outbound-proxy"),
+                        ("hub", "components", "dashboard-outbound-proxy"),
                         ("hub", "overlays"), ("hub", "tools")}
                 or (len(parts) == 3 and parts[1] == "overlays" and parts[2] in _BUNDLE_HUB_OVERLAYS))
     if parts[0] == "tools":
@@ -1002,6 +1005,7 @@ def _allowed_bundle_directory(parts: tuple[str, ...], *, candidate: bool) -> boo
 def _validate_installer_archive(path: Path, expected_root: str) -> dict:
     """Inspect Kustomize archives as shipped, including unsafe and private paths."""
     count = 0
+    files: set[str] = set()
     try:
         with tarfile.open(path, "r:gz") as archive:
             for member in archive.getmembers():
@@ -1031,7 +1035,9 @@ def _validate_installer_archive(path: Path, expected_root: str) -> dict:
                 elif expected_root == "hub":
                     allowed = (len(parts) >= 2 and parts[1] in {"base", "components", "overlays", "tools"})
                     if len(parts) >= 3 and parts[1] == "components":
-                        allowed = parts[2] in {"private-ca", "outbound-proxy"}
+                        allowed = parts[2] in {
+                            "private-ca", "outbound-proxy", "dashboard-outbound-proxy",
+                        }
                     if len(parts) >= 3 and parts[1] == "overlays":
                         allowed = parts[2] in _BUNDLE_HUB_OVERLAYS
                     if not allowed:
@@ -1040,6 +1046,7 @@ def _validate_installer_archive(path: Path, expected_root: str) -> dict:
                     raise ReleaseError("Kustomize installer archive root is not allowlisted")
                 if member.isdir():
                     continue
+                files.add("/".join(parts))
                 extensionless = {"kordex-doctor", "kordex-install-preflight", "kordex-relay-profile",
                                 "kordex-remote-onboard", "kordex-safe-diag", "kordex-host-executor"}
                 if (Path(parts[-1]).suffix.lower() not in {".yaml", ".yml", ".json", ".py", ".sh", ".md", ".sql"}
@@ -1056,6 +1063,8 @@ def _validate_installer_archive(path: Path, expected_root: str) -> dict:
         raise ReleaseError("Kustomize installer archive is unreadable") from exc
     if count == 0:
         raise ReleaseError("Kustomize installer archive has no files")
+    if expected_root == "hub" and "hub/components/dashboard-outbound-proxy/kustomization.yaml" not in files:
+        raise ReleaseError("Hub installer archive is missing the Dashboard outbound proxy component")
     return {"path": path.name, "sha256": _hash(path), "fileCount": count}
 
 
@@ -2086,6 +2095,8 @@ def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, di
                     hub_destination / "components" / "private-ca", symlinks=False)
     shutil.copytree(hub_source / "components" / "outbound-proxy",
                     hub_destination / "components" / "outbound-proxy", symlinks=False)
+    shutil.copytree(hub_source / "components" / "dashboard-outbound-proxy",
+                    hub_destination / "components" / "dashboard-outbound-proxy", symlinks=False)
     hub_overlays = hub_destination / "overlays"
     hub_overlays.mkdir()
     customer_hub_overlays = (
