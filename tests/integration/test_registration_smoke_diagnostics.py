@@ -1,3 +1,8 @@
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 
 from registration_smoke_diagnostics import (
@@ -8,6 +13,38 @@ from registration_smoke_diagnostics import (
 
 
 class RegistrationSmokeDiagnosticsTests(unittest.TestCase):
+    def test_smoke_harness_early_child_exit_preserves_only_sanitized_diagnostics(self):
+        smoke = Path(__file__).with_name("registration_smoke.py")
+        with tempfile.TemporaryDirectory(prefix="kordex-smoke-negative-") as directory:
+            binary = Path(directory) / "kordex-failing-control"
+            binary.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "if len(sys.argv) > 1 and sys.argv[1] == '-migrate':\n"
+                "    raise SystemExit(0)\n"
+                "print('database connection refused synthetic-secret', file=sys.stderr, flush=True)\n"
+                "raise SystemExit(23)\n",
+                encoding="utf-8",
+            )
+            binary.chmod(0o700)
+            env = dict(os.environ)
+            env.update({
+                "KORDEX_BINARY": str(binary),
+                "KORDEX_AGENT_BINARY": str(binary),
+                "KORDEX_TEST_DATABASE_URL": "postgres://fixture.invalid/kordex",
+            })
+            result = subprocess.run(
+                [sys.executable, str(smoke)], cwd=smoke.parent, env=env,
+                capture_output=True, text=True, timeout=8,
+            )
+
+        combined = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("database_dependency", combined)
+        self.assertIn("23", combined)
+        self.assertNotIn("synthetic-secret", combined)
+        self.assertNotIn("fixture.invalid", combined)
+
     def test_agent_summary_is_allowlisted_and_bounds_status_values(self):
         summarized = summarize_agent_readiness({
             "ready": True,

@@ -449,6 +449,14 @@ def sanitize_status_evidence(result: object, *, expected_cluster_ids: set[str],
                                   "empty_cluster_list", "cluster_list_present",
                               } else None),
     }
+    status_output_boundaries = {
+        "empty_output": "status_output_empty",
+        "invalid_json": "status_output_invalid_json",
+        "non_object_json": "status_output_non_object_json",
+        "clusters_field_missing": "status_output_clusters_field_missing",
+        "clusters_field_not_array": "status_output_clusters_field_not_array",
+        "empty_cluster_list": "status_output_empty_cluster_list",
+    }
     if safe_lifecycle["spawnFailureClass"]:
         failed_boundary = "status_process_spawn"
     elif safe_lifecycle["unexpectedCredentialPrompt"]:
@@ -461,6 +469,8 @@ def sanitize_status_evidence(result: object, *, expected_cluster_ids: set[str],
         failed_boundary = "status_command_runner"
     elif process_exit_code not in (None, 0):
         failed_boundary = "status_command_exit"
+    elif safe_lifecycle["statusOutputClass"] in status_output_boundaries:
+        failed_boundary = status_output_boundaries[safe_lifecycle["statusOutputClass"]]
     elif not (isinstance(result, dict) and isinstance(result.get("clusters"), list)):
         failed_boundary = "status_output_invalid"
     elif not ids_match:

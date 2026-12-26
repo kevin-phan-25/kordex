@@ -747,6 +747,24 @@ class BrowserAwareStatusCommandTests(unittest.TestCase):
                 self.assertEqual(sanitized["commandLifecycle"]["statusOutputClass"], expected)
                 self.assertNotIn("synthetic-secret-DO-NOT-LEAK", repr(sanitized))
 
+    def test_status_payload_failure_boundary_preserves_invalid_payload_class(self) -> None:
+        cases = (
+            ("empty_output", {}, "status_output_empty"),
+            ("invalid_json", {}, "status_output_invalid_json"),
+            ("non_object_json", {}, "status_output_non_object_json"),
+            ("clusters_field_missing", {"organization": "org"}, "status_output_clusters_field_missing"),
+            ("clusters_field_not_array", {"clusters": "invalid"}, "status_output_clusters_field_not_array"),
+            ("empty_cluster_list", {"clusters": []}, "status_output_empty_cluster_list"),
+        )
+        for output_class, payload, expected_boundary in cases:
+            with self.subTest(output_class=output_class):
+                evidence = sanitize_status_evidence(
+                    payload, expected_cluster_ids={"expected"}, elapsed_seconds=0,
+                    process_exit_code=0, command_lifecycle={"statusOutputClass": output_class},
+                )
+                self.assertEqual(evidence["commandLifecycle"]["statusOutputClass"], output_class)
+                self.assertEqual(evidence["failedBoundary"], expected_boundary)
+
     def test_command_timeout_has_no_synthetic_status_or_exit_code(self) -> None:
         result, elapsed, exit_code, timed_out, lifecycle = self._run(
             "import time; time.sleep(5)", timeout=0.15,
@@ -769,9 +787,10 @@ class BrowserAwareStatusCommandTests(unittest.TestCase):
         invalid_evidence = sanitize_status_evidence(
             invalid, expected_cluster_ids={"cluster-a"}, elapsed_seconds=0,
             process_exit_code=invalid_exit, timed_out=invalid_timeout,
+            command_lifecycle={"statusOutputClass": "invalid_json"},
         )
         self.assertFalse(invalid_evidence["statusPayloadValid"])
-        self.assertEqual(invalid_evidence["failedBoundary"], "status_output_invalid")
+        self.assertEqual(invalid_evidence["failedBoundary"], "status_output_invalid_json")
 
         disconnected = {"clusters": [{
             "id": "cluster-a", "state": "stale_or_disconnected", "connected": False,

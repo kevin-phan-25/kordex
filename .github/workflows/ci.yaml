@@ -1038,6 +1038,8 @@ jobs:
             agent/go.sum
             api/go.sum
             operator/go.sum
+      - name: Verify sanitized registration smoke early-exit diagnostics
+        run: PYTHONPATH=tests/integration python3 -m unittest tests.integration.test_registration_smoke_diagnostics -v
       - name: Install pinned YAML parser for real API authorization smoke
         run: python3 -m pip install --disable-pip-version-check PyYAML==6.0.2
       - run: make build
