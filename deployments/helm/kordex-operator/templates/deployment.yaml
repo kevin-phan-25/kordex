@@ -60,6 +60,8 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.proxy.secretName | quote }}
                   key: no-proxy
+            - name: KORDEX_PROXY_REQUIRED
+              value: "true"
 {{- end }}
             - name: KORDEX_NAMESPACE
               valueFrom:

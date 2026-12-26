@@ -99,6 +99,8 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.proxy.secretName | quote }}
                   key: no-proxy
+            - name: KORDEX_PROXY_REQUIRED
+              value: "true"
 {{- end }}
             - name: KORDEX_AGENT_RENEWAL_TRUST_ROTATION_WINDOW
               value: {{ .Values.renewalTrustRotationWindow | quote }}

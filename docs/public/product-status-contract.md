@@ -26,7 +26,7 @@ evidence, and run:
 
 ```sh
 python3 scripts/validate_public_product_status.py
-python3 -m unittest scripts.test_public_product_status -v
+python3 -m unittest scripts.test_product_status_contract -v
 ```
 
 The validator checks required dimensions, evidence paths, source revisions and

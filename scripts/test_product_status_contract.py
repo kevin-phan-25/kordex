@@ -29,7 +29,7 @@ class PublicProductStatusTests(unittest.TestCase):
     def test_current_snapshot_has_valid_evidence_bindings(self) -> None:
         self.validate(self.status)
 
-    def test_rejects_old_schema_without_independent_availability_dimensions(self) -> None:
+    def test_rejects_legacy_schema_without_independent_availability_dimensions(self) -> None:
         value = copy.deepcopy(self.status)
         value["schemaVersion"] = 1
         with self.assertRaisesRegex(StatusError, "schemaVersion 2"):

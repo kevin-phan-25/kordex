@@ -27,6 +27,7 @@ import (
 	controlleradmission "sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	operations "kordex.local/api/operations/v1alpha1"
+	"kordex.local/api/outboundproxy"
 	"kordex.local/api/protocol"
 	k3sadmission "kordex.local/operator/internal/admission"
 	"kordex.local/operator/internal/controller"
@@ -59,6 +60,9 @@ func envOrDefault(name, fallback string) string {
 }
 
 func run(logger *slog.Logger) error {
+	if _, err := outboundproxy.ConfigureDefaultTransport(); err != nil {
+		return fmt.Errorf("required outbound proxy configuration is invalid")
+	}
 	shutdownTracing, err := observability.SetupTracing(context.Background())
 	if err != nil {
 		return err
@@ -111,6 +115,13 @@ func run(logger *slog.Logger) error {
 	cfg, err := ctrl.GetConfig()
 	if err != nil {
 		return err
+	}
+	proxy, err := outboundproxy.KubernetesProxyFunc()
+	if err != nil {
+		return fmt.Errorf("required outbound proxy configuration is invalid")
+	}
+	if proxy != nil {
+		cfg.Proxy = proxy
 	}
 	cfg.Timeout = 15 * time.Second
 	cfg.QPS = 20

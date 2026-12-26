@@ -24,6 +24,7 @@ import (
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 
+	"kordex.local/api/outboundproxy"
 	"kordex.local/agent/internal/client"
 	"kordex.local/agent/internal/health"
 	"kordex.local/agent/internal/inventory"
@@ -42,6 +43,10 @@ func envOrDefault(name, fallback string) string {
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "connectivity-check" {
+		if _, err := outboundproxy.ConfigureDefaultTransport(); err != nil {
+			fmt.Fprintln(os.Stderr, "required outbound proxy configuration is invalid")
+			os.Exit(2)
+		}
 		os.Exit(runConnectivityCheck(os.Args[2:]))
 	}
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
@@ -51,6 +56,9 @@ func main() {
 	}
 }
 func run(logger *slog.Logger) error {
+	if _, err := outboundproxy.ConfigureDefaultTransport(); err != nil {
+		return fmt.Errorf("required outbound proxy configuration is invalid")
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	shutdownTracing, err := observability.SetupTracing(context.Background())
@@ -72,6 +80,13 @@ func run(logger *slog.Logger) error {
 	}
 	if err != nil {
 		return fmt.Errorf("Kubernetes client configuration unavailable")
+	}
+	proxy, err := outboundproxy.KubernetesProxyFunc()
+	if err != nil {
+		return errors.New("required outbound proxy configuration is invalid")
+	}
+	if proxy != nil {
+		cfg.Proxy = proxy
 	}
 	cfg.WrapTransport = func(next http.RoundTripper) http.RoundTripper {
 		return kubernetesErrorRoundTripper{next: next, logger: logger}

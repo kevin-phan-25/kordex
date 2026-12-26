@@ -34,3 +34,5 @@ patches:
                       secretKeyRef:
                         name: kordex-outbound-proxy
                         key: no-proxy
+                  - name: KORDEX_PROXY_REQUIRED
+                    value: "true"

@@ -1404,6 +1404,7 @@ class CommunityReleaseContractTests(unittest.TestCase):
                         if item["name"] == container_name
                     )
                     proxy_env = {entry["name"]: entry for entry in container.get("env", [])}
+                    self.assertEqual(proxy_env["KORDEX_PROXY_REQUIRED"].get("value"), "true")
                     for variable, key in (("HTTP_PROXY", "http-proxy"),
                                           ("HTTPS_PROXY", "https-proxy"), ("NO_PROXY", "no-proxy")):
                         self.assertEqual(

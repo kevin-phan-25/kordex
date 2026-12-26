@@ -65,7 +65,7 @@ jobs:
           python3 -m unittest scripts.test_prepare_offline_supporting_image -v
           python3 -m unittest scripts.test_release_image_workflow -v
           python3 scripts/validate_public_product_status.py
-          python3 -m unittest scripts.test_public_product_status -v
+          python3 -m unittest scripts.test_product_status_contract -v
           bash scripts/test_prepare_release_image_build_args.sh
           python3 -m unittest scripts.test_kyverno_image_policy -v
           bash scripts/test-kyverno-image-policy.sh

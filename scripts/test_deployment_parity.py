@@ -53,6 +53,10 @@ def proxy_env(container: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {item.get("name"): item for item in container.get("env", []) if item.get("name") in names}
 
 
+def env_values(container: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {item.get("name"): item for item in container.get("env", [])}
+
+
 def cpu_quantity(value: Any) -> Decimal:
     raw = str(value)
     if raw.endswith("m"):
@@ -594,6 +598,7 @@ class DeploymentParityTests(unittest.TestCase):
         def assert_secret_proxy(container: dict[str, Any]) -> None:
             env = proxy_env(container)
             self.assertEqual(set(env), set(expected_keys))
+            self.assertEqual(env_values(container)["KORDEX_PROXY_REQUIRED"].get("value"), "true")
             for name, key in expected_keys.items():
                 with self.subTest(variable=name):
                     reference = env[name]["valueFrom"]["secretKeyRef"]
@@ -603,7 +608,9 @@ class DeploymentParityTests(unittest.TestCase):
 
         for workloads in (self.helm_workloads, self.kustom_workloads):
             for component in ("api", "scheduler", "agent", "operator"):
-                self.assertFalse(proxy_env(workloads[component]["spec"]["template"]["spec"]["containers"][0]))
+                container = workloads[component]["spec"]["template"]["spec"]["containers"][0]
+                self.assertFalse(proxy_env(container))
+                self.assertNotIn("KORDEX_PROXY_REQUIRED", env_values(container))
 
         cp = documents(run([
             self.helm, "template", "kordex-prod", "deployments/helm/kordex-control-plane",
