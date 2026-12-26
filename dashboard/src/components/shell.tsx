@@ -6,8 +6,8 @@ import {useLayoutEffect, useRef, useState} from 'react'
 import {
   Activity,
   Command,
-  Grid2X2,
-  HardDrive,
+  Cpu,
+  LayoutGrid,
   LogOut,
   Menu,
   Monitor,
@@ -16,6 +16,7 @@ import {
   PanelLeftOpen,
   Server,
   Settings,
+  ShieldCheck,
   Sun,
   Wrench,
   X,
@@ -27,18 +28,19 @@ import {submitLogoutAsDocumentNavigation} from '../lib/logout-navigation'
 
 type Identity = {name: string; email: string; role: string; subject: string}
 type NavigationItem = {
-  id: 'overview' | 'infrastructure' | 'workloads' | 'maintenance' | 'audit' | 'settings'
+  id: 'overview' | 'clusters' | 'nodes' | 'operations' | 'policies' | 'activity' | 'settings'
   label: string
   href: string
-  Icon: typeof Grid2X2
+  Icon: typeof LayoutGrid
 }
 
 const navigation: NavigationItem[] = [
-  {id: 'overview', label: 'Overview', href: '/overview', Icon: Grid2X2},
-  {id: 'infrastructure', label: 'Infrastructure', href: '/fleet?tab=clusters', Icon: Server},
-  {id: 'workloads', label: 'Workloads', href: '/workloads', Icon: HardDrive},
-  {id: 'maintenance', label: 'Maintenance', href: '/campaigns', Icon: Wrench},
-  {id: 'audit', label: 'Audit', href: '/audit', Icon: Activity},
+  {id: 'overview', label: 'Overview', href: '/overview', Icon: LayoutGrid},
+  {id: 'clusters', label: 'Clusters', href: '/clusters', Icon: Server},
+  {id: 'nodes', label: 'Nodes', href: '/nodes', Icon: Cpu},
+  {id: 'operations', label: 'Operations', href: '/campaigns', Icon: Wrench},
+  {id: 'policies', label: 'Policies', href: '/policies', Icon: ShieldCheck},
+  {id: 'activity', label: 'Activity', href: '/audit', Icon: Activity},
   {id: 'settings', label: 'Settings', href: '/settings', Icon: Settings},
 ]
 
@@ -85,32 +87,54 @@ export function Shell({
 
   function isItemActive(item: NavigationItem) {
     if (item.id === 'overview') return pathname === '/overview' || pathname === '/'
-    if (item.id === 'infrastructure') {
-      return pathname.startsWith('/fleet') || pathname === '/connect-cluster' || pathname.startsWith('/compatibility')
+    if (item.id === 'clusters') {
+      return pathname.startsWith('/clusters')
+        || pathname === '/fleet'
+        || pathname.startsWith('/fleet/clusters')
+        || pathname === '/connect-cluster'
+        || pathname.startsWith('/workloads')
     }
-    if (item.id === 'workloads') return pathname.startsWith('/workloads')
-    if (item.id === 'maintenance') return pathname.startsWith('/campaigns') || pathname.startsWith('/recovery')
-    if (item.id === 'audit') return pathname.startsWith('/audit')
-    if (item.id === 'settings') return pathname.startsWith('/settings')
+    if (item.id === 'nodes') {
+      return pathname.startsWith('/nodes') || pathname.startsWith('/fleet/nodes')
+    }
+    if (item.id === 'operations') {
+      return pathname.startsWith('/campaigns') || pathname.startsWith('/recovery') || pathname.startsWith('/readiness')
+    }
+    if (item.id === 'policies') {
+      return pathname.startsWith('/policies') || pathname.startsWith('/settings/concurrency')
+    }
+    if (item.id === 'activity') {
+      return pathname.startsWith('/audit') || pathname.startsWith('/activity')
+    }
+    if (item.id === 'settings') {
+      return (pathname.startsWith('/settings') && !pathname.startsWith('/settings/concurrency'))
+        || pathname.startsWith('/compatibility')
+        || pathname.startsWith('/hub-transfer')
+    }
     return false
   }
 
-  function breadcrumb(): {section: string; detail?: string} {
-    if (pathname === '/connect-cluster') return {section: 'Infrastructure', detail: 'Connect cluster'}
-    if (pathname.startsWith('/fleet/clusters/')) return {section: 'Infrastructure', detail: 'Cluster'}
-    if (pathname.startsWith('/fleet/nodes/')) return {section: 'Infrastructure', detail: 'Node'}
-    if (pathname.startsWith('/compatibility')) return {section: 'Infrastructure', detail: 'Compatibility'}
-    if (pathname.startsWith('/fleet')) return {section: 'Infrastructure'}
-    if (pathname.startsWith('/workloads/pods/')) return {section: 'Workloads', detail: 'Pod'}
-    if (pathname.startsWith('/workloads')) return {section: 'Workloads'}
-    if (pathname === '/campaigns/new') return {section: 'Maintenance', detail: 'Plan'}
-    if (pathname.startsWith('/campaigns/')) return {section: 'Maintenance', detail: 'Run detail'}
-    if (pathname.startsWith('/campaigns')) return {section: 'Maintenance'}
-    if (pathname.startsWith('/recovery/identity')) return {section: 'Maintenance', detail: 'Identity recovery'}
-    if (pathname.startsWith('/recovery')) return {section: 'Maintenance', detail: 'Blocked & failed'}
-    if (pathname.startsWith('/audit')) return {section: 'Audit'}
-    if (pathname.startsWith('/settings/admin')) return {section: 'Settings', detail: 'Administration'}
-    if (pathname.startsWith('/settings/concurrency')) return {section: 'Settings', detail: 'Concurrency'}
+  function breadcrumb(): {section: string; sectionHref?: string; detail?: string} {
+    if (pathname === '/connect-cluster') return {section: 'Clusters', sectionHref: '/clusters', detail: 'Connect cluster'}
+    if (pathname.startsWith('/fleet/clusters/')) return {section: 'Clusters', sectionHref: '/clusters', detail: 'Cluster detail'}
+    if (pathname.startsWith('/clusters')) return {section: 'Clusters'}
+    if (pathname.startsWith('/fleet/nodes/')) return {section: 'Nodes', sectionHref: '/nodes', detail: 'Node detail'}
+    if (pathname.startsWith('/nodes')) return {section: 'Nodes'}
+    if (pathname.startsWith('/fleet')) return {section: 'Clusters'}
+    if (pathname.startsWith('/workloads/pods/')) return {section: 'Clusters', sectionHref: '/workloads', detail: 'Pod detail'}
+    if (pathname.startsWith('/workloads')) return {section: 'Clusters', sectionHref: '/clusters', detail: 'Workloads'}
+    if (pathname === '/campaigns/new') return {section: 'Operations', sectionHref: '/campaigns', detail: 'New operation'}
+    if (pathname.startsWith('/campaigns/')) return {section: 'Operations', sectionHref: '/campaigns', detail: 'Operation detail'}
+    if (pathname.startsWith('/campaigns')) return {section: 'Operations'}
+    if (pathname.startsWith('/readiness')) return {section: 'Operations', sectionHref: '/campaigns', detail: 'Readiness & dry-run'}
+    if (pathname.startsWith('/recovery/identity')) return {section: 'Operations', sectionHref: '/recovery', detail: 'Identity recovery'}
+    if (pathname.startsWith('/recovery')) return {section: 'Operations', sectionHref: '/campaigns', detail: 'Recovery & blockers'}
+    if (pathname.startsWith('/policies')) return {section: 'Policies'}
+    if (pathname.startsWith('/settings/concurrency')) return {section: 'Policies', sectionHref: '/policies', detail: 'Concurrency limits'}
+    if (pathname.startsWith('/audit') || pathname.startsWith('/activity')) return {section: 'Activity'}
+    if (pathname.startsWith('/settings/admin')) return {section: 'Settings', sectionHref: '/settings', detail: 'Administration'}
+    if (pathname.startsWith('/compatibility')) return {section: 'Settings', sectionHref: '/settings', detail: 'Compatibility'}
+    if (pathname.startsWith('/hub-transfer')) return {section: 'Settings', sectionHref: '/settings', detail: 'Hub transfer'}
     if (pathname.startsWith('/settings')) return {section: 'Settings'}
     return {section: 'Overview'}
   }
@@ -138,6 +162,7 @@ export function Shell({
           <span className="edition-badge">{edition}</span>
         </div>
 
+        <div className="nav-section-label">Fleet Control</div>
         <nav className="primary-navigation" aria-label="Console sections">
           {navigation.map(item => {
             const active = isItemActive(item)
@@ -190,7 +215,7 @@ export function Shell({
 
       <main id="main-content" className={`main ${collapsed ? 'collapsed' : ''}`} aria-hidden={signingOut || undefined}>
         <header className="topbar">
-          <div className="breadcrumbs">
+          <div className="breadcrumbs" aria-label="Breadcrumb">
             <button
               className="icon-button mobile-menu"
               type="button"
@@ -208,7 +233,11 @@ export function Shell({
             >
               {collapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
             </button>
-            <span className="breadcrumb-root">{crumb.section}</span>
+            {crumb.sectionHref ? (
+              <Link className="breadcrumb-root row-link" href={crumb.sectionHref}>{crumb.section}</Link>
+            ) : (
+              <span className="breadcrumb-root">{crumb.section}</span>
+            )}
             {crumb.detail && (
               <>
                 <span className="breadcrumb-sep" aria-hidden="true">/</span>
@@ -224,8 +253,8 @@ export function Shell({
               className="icon-button theme-button"
               type="button"
               onClick={cycleTheme}
-              aria-label="Cycle color theme (dark, light, system)"
-              title="Cycle color theme"
+              aria-label="Cycle color theme (system, dark, light)"
+              title="Cycle color theme (system, dark, light)"
             >
               <Monitor className="theme-icon theme-icon-system" size={16} />
               <Moon className="theme-icon theme-icon-dark" size={16} />
@@ -239,7 +268,7 @@ export function Shell({
           <footer className="footer-note">
             <span>{brand} Console</span>
             <span aria-hidden="true">·</span>
-            <span>Observations are read-only; local operator safety checks remain authoritative.</span>
+            <span>Read-only by default; cluster-local Operator safety gates remain authoritative.</span>
           </footer>
         </div>
       </main>

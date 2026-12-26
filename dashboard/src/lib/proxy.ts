@@ -11,7 +11,8 @@ export function fetchManagementNoRedirect(input: RequestInfo | URL, init: Reques
 const uuid = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}'
 const organizationID = new RegExp(`^${uuid}$`)
 const routes: Array<[RegExp, string[]]> = [
-  [/^(summary|identity|nodes|audit|lifecycle-drivers|kubernetes-compatibility|operations)$/, ['GET']],
+  [/^(summary|identity|nodes|audit|lifecycle-drivers|kubernetes-compatibility|operations|maintenance-readiness)$/, ['GET']],
+  [/^maintenance-plans\/dry-run$/, ['POST']],
   [/^audit\/export$/, ['GET']],
   [/^(sites|fleets|clusters|campaigns)$/, ['GET', 'POST']],
   [/^dashboard\/(sites|fleets|clusters)$/, ['GET']],
@@ -27,7 +28,7 @@ const routes: Array<[RegExp, string[]]> = [
   [new RegExp(`^campaigns/${uuid}/(targets|operations|events|approvals)$`), ['GET']],
   [new RegExp(`^campaigns/${uuid}/(start|approve|reject|pause|resume|cancel)$`), ['POST']],
   [new RegExp(`^campaigns/${uuid}/approvals/${uuid}/revoke$`), ['POST']],
-  [new RegExp(`^clusters/${uuid}/(nodes|maintenance-policies|workloads|workloads/pods)$`), ['GET']],
+  [new RegExp(`^clusters/${uuid}/(nodes|maintenance-policies|maintenance-readiness|workloads|workloads/pods)$`), ['GET']],
   [new RegExp(`^clusters/${uuid}/operations$`), ['GET', 'POST']],
   [new RegExp(`^clusters/${uuid}/(enrollment-tokens|revoke|abandon)$`), ['POST']],
   [new RegExp(`^clusters/${uuid}/enrollment-tokens/cancel$`), ['POST']],
@@ -43,6 +44,10 @@ const routes: Array<[RegExp, string[]]> = [
   [new RegExp(`^clusters/${uuid}/registration-recovery-candidates/retire$`), ['POST']],
   [new RegExp(`^clusters/${uuid}/registration-recoveries/${uuid}$`), ['GET']],
   [new RegExp(`^clusters/${uuid}/registration-recoveries/${uuid}/(approve|cancel)$`), ['POST']],
+  [new RegExp(`^clusters/${uuid}/hub-registration-transfers$`), ['POST']],
+  [new RegExp(`^clusters/${uuid}/hub-registration-transfers/${uuid}$`), ['GET']],
+  [new RegExp(`^clusters/${uuid}/hub-registration-transfers/${uuid}/(approve|authorize)$`), ['POST']],
+  [/^hub-registration-transfer-imports$/, ['POST']],
 ]
 export function scopedProxyTarget(origin: string, org: string, path: string[], method: string, search: string): URL {
   if (!organizationID.test(org)) throw new ProxyError(401, 'invalid_session')

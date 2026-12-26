@@ -681,6 +681,9 @@ jobs:
           push: false
           load: true
           tags: kordex:dashboard-${{ matrix.arch }}
+          build-args: |
+            KORDEX_SOURCE_REVISION=${{ github.sha }}
+            KORDEX_SOURCE_URL=https://github.com/${{ github.repository }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -689,6 +692,8 @@ jobs:
           set -euo pipefail
           image=kordex:dashboard-${{ matrix.arch }}
           test "$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')" = '${{ matrix.platform }}'
+          test "$(docker image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = '${{ github.sha }}'
+          docker image inspect "$image" --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -qx 'KORDEX_BUILD_REVISION=${{ github.sha }}'
           docker save "$image" -o "$RUNNER_TEMP/dashboard-${{ matrix.arch }}.tar"
           python3 dashboard/scripts/verify-runtime-no-sharp.py --docker-archive "$RUNNER_TEMP/dashboard-${{ matrix.arch }}.tar"
           docker run -d --name kordex-dashboard-smoke -p 127.0.0.1:3100:3000 "$image"
