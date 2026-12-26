@@ -223,7 +223,9 @@ export function ClustersTable({
                         {cluster.name}
                       </Link>
                       <div className="secondary-cell monospace">
-                        {cluster.distribution || 'Unknown'} · {cluster.provider || 'Unknown'} · {shortID(cluster.id)}
+                        {cluster.distribution || 'Distribution unverified'}
+                        {cluster.provider && !cluster.distribution.toLowerCase().includes(cluster.provider.toLowerCase()) ? ` · ${cluster.provider}` : ''}
+                        {' · '}{shortID(cluster.id)}
                       </div>
                     </td>
                     <td>

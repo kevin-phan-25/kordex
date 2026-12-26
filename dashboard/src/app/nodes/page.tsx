@@ -6,6 +6,7 @@ import {PageHeader} from '../../components/ui'
 import {api} from '../../lib/api'
 import {publicBrand, publicEdition, requireSession} from '../../lib/auth'
 import type {Cluster, InventoryNode, Page} from '../../lib/types'
+import {formatClusterDistribution} from '../../lib/format'
 import {nodeOperationalState} from '../../lib/node-health'
 
 export const dynamic = 'force-dynamic'
@@ -36,7 +37,7 @@ export default async function NodesPage({
       clusterId: item.clusterId,
       clusterName: item.clusterName,
       provider: cluster?.provider || 'Unknown',
-      distribution: item.node.lifecycle?.kubernetes.distribution || cluster?.compatibility?.distributionHints?.[0] || 'Unknown',
+      distribution: formatClusterDistribution(item.node.lifecycle?.kubernetes.distribution || cluster?.compatibility?.distributionHints?.[0], cluster?.provider),
       role: item.node.controlPlane ? 'control-plane' : item.node.lifecycle?.kubernetes.role || 'worker',
       controlPlane: Boolean(item.node.controlPlane),
       architecture: item.node.architecture || 'Unknown',

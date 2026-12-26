@@ -38,9 +38,50 @@ export function canonicalLoginRedirect(requestURL: string | URL, configuredAppUR
 const oidcErrorTypes = new Set(['TypeError','ClientError','OperationProcessingError','AuthorizationResponseError','ResponseBodyError','WWWAuthenticateChallengeError','OutboundProxyError'])
 const oauthErrorCodes = new Set(['access_denied','invalid_client','invalid_grant','invalid_request','invalid_scope','server_error','temporarily_unavailable','unauthorized_client','unsupported_grant_type'])
 const proxyErrorCodes = new Set(['invalid_proxy_configuration','proxy_authentication_failed','proxy_tunnel_failed','proxy_tls_failed','proxy_unreachable','proxy_plaintext_credentials_refused'])
+const dnsErrorCodes = new Set(['ENOTFOUND','EAI_AGAIN','EAI_NONAME','EAI_FAIL','EAI_NODATA'])
+const tlsErrorCodes = new Set([
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'CERT_HAS_EXPIRED',
+  'CERT_NOT_YET_VALID',
+  'CERT_UNTRUSTED',
+  'CERT_REJECTED',
+  'CERT_REVOKED',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+  'ERR_TLS_HANDSHAKE_TIMEOUT',
+  'UNABLE_TO_GET_ISSUER_CERT',
+  'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+  'HOSTNAME_MISMATCH',
+])
+const unavailableNetworkCodes = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EPIPE',
+  'ECONNABORTED',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_SOCKET',
+  'UND_ERR_ABORTED',
+])
+
+export type OidcProviderErrorCategory =
+  | 'oidc_provider_unavailable'
+  | 'oidc_dns_failed'
+  | 'oidc_tls_failed'
+  | 'oidc_issuer_mismatch'
+  | 'proxy_auth_failed'
+  | 'oidc_proxy_failed'
+  | 'oidc_provider_rejected'
+  | 'oidc_unavailable'
+
 function findOutboundProxyError(error: unknown): {code: string; status: number} | null {
   let current: unknown = error
-  for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth++) {
+  for (let depth = 0; depth < 5 && current && typeof current === 'object'; depth++) {
     const name = Reflect.get(current, 'name')
     const code = Reflect.get(current, 'code')
     if (name === 'OutboundProxyError' && typeof code === 'string' && proxyErrorCodes.has(code)) {
@@ -64,6 +105,58 @@ export function safeOidcErrorDetails(error: unknown) {
   const status = typeof value.status === 'number' && Number.isInteger(value.status) && value.status >= 400 && value.status <= 599 ? value.status : 0
   const oauthCode = typeof value.error === 'string' && oauthErrorCodes.has(value.error) ? value.error : 'none'
   return { type, status, oauthCode }
+}
+
+/**
+ * Classifies an OIDC discovery/token failure into a bounded sanitized category
+ * without exposing URLs, credentials, tokens, or raw provider error payloads.
+ */
+export function classifyOidcProviderError(error: unknown): OidcProviderErrorCategory {
+  const proxyError = findOutboundProxyError(error)
+  if (proxyError) {
+    if (proxyError.code === 'proxy_authentication_failed') return 'proxy_auth_failed'
+    if (proxyError.code === 'proxy_tls_failed') return 'oidc_tls_failed'
+    return 'oidc_proxy_failed'
+  }
+
+  let current: unknown = error
+  for (let depth = 0; depth < 5 && current && typeof current === 'object'; depth++) {
+    const name = Reflect.get(current, 'name')
+    const code = Reflect.get(current, 'code')
+    const message = Reflect.get(current, 'message')
+    const oauthErr = Reflect.get(current, 'error')
+    const status = Reflect.get(current, 'status')
+
+    if (typeof code === 'string') {
+      if (dnsErrorCodes.has(code)) return 'oidc_dns_failed'
+      if (tlsErrorCodes.has(code)) return 'oidc_tls_failed'
+      if (unavailableNetworkCodes.has(code)) return 'oidc_provider_unavailable'
+    }
+    if (name === 'TimeoutError' || name === 'AbortError') return 'oidc_provider_unavailable'
+
+    if (typeof message === 'string') {
+      const lower = message.toLowerCase()
+      if (
+        (name === 'OperationProcessingError' || name === 'ClientError' || name === 'ResponseBodyError' || code === 'OAUTH_JSON_ATTRIBUTE_COMPARISON_FAILED' || code === 'OAUTH_INVALID_RESPONSE')
+        && (lower.includes('unexpected "issuer"') || lower.includes('issuer mismatch') || lower.includes('unexpected issuer') || lower.includes('"iss" claim'))
+      ) {
+        return 'oidc_issuer_mismatch'
+      }
+    }
+
+    if (
+      (typeof oauthErr === 'string' && oauthErrorCodes.has(oauthErr))
+      || name === 'AuthorizationResponseError'
+      || name === 'WWWAuthenticateChallengeError'
+      || (name === 'ResponseBodyError' && typeof status === 'number' && status >= 400 && status <= 599)
+    ) {
+      return 'oidc_provider_rejected'
+    }
+
+    current = Reflect.get(current, 'cause')
+  }
+
+  return 'oidc_unavailable'
 }
 
 export function sessionCookieOptions(appUrl: string, nodeEnv: string | undefined, maxAge: number) {

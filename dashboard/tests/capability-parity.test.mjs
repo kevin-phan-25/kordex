@@ -4,6 +4,7 @@ import {resolve} from 'node:path'
 import {test} from 'node:test'
 import {proxyManagementRequest, scopedProxyTarget} from '../src/lib/proxy.ts'
 import {safeRecoveryReturnTo} from '../src/lib/oidc-contract.ts'
+import {formatClusterDistribution} from '../src/lib/format.ts'
 import {
   effectivePermissionsForRole,
   explainCampaignControlAvailability,
@@ -208,4 +209,18 @@ test('source-level capability parity & fail-closed safety invariants hold', () =
 
   const compatibilityPage = readFileSync(resolve(srcRoot, 'app/compatibility/page.tsx'), 'utf8')
   assert.match(compatibilityPage, /Capability, qualification, and release boundaries are separate/)
+
+  // 8. Distribution formatting presents self-managed Kubernetes only when supported by provider evidence
+  assert.equal(formatClusterDistribution('unknown', 'self-managed'), 'Self-managed Kubernetes (distribution unverified)')
+  assert.equal(formatClusterDistribution(undefined, 'self-managed'), 'Self-managed Kubernetes (distribution unverified)')
+  assert.equal(formatClusterDistribution('unknown', 'gke'), 'Distribution unverified')
+  assert.equal(formatClusterDistribution('unknown', undefined), 'Distribution unverified')
+  assert.equal(formatClusterDistribution('k3s', 'self-managed'), 'k3s')
+
+  // 9. Dashboard Dockerfile carries verifiable OCI source revision metadata
+  const dockerfile = readFileSync(resolve(srcRoot, '..', 'Dockerfile'), 'utf8')
+  assert.match(dockerfile, /ARG KORDEX_SOURCE_REVISION=/)
+  assert.match(dockerfile, /org\.opencontainers\.image\.revision=/)
+  assert.match(dockerfile, /org\.opencontainers\.image\.source=/)
+  assert.match(dockerfile, /KORDEX_BUILD_REVISION=/)
 })

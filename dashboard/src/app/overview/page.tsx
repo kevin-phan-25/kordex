@@ -15,8 +15,8 @@ import {EmptyState, PageHeader, StatTile} from '../../components/ui'
 import {api} from '../../lib/api'
 import {publicBrand, publicEdition, requireSession} from '../../lib/auth'
 import type {Audit, Campaign, Cluster, FleetPodObservation, FleetWorkloadPage, Page, Summary} from '../../lib/types'
-import {formatDistributionHint, relative, shortID} from '../../lib/format'
-import {assessClusterRecovery, EXPIRING_SOON_HOURS} from '../../lib/agent-recovery'
+import {formatClusterDistribution, relative, shortID} from '../../lib/format'
+import {assessClusterRecovery} from '../../lib/agent-recovery'
 import {fleetConnectivity} from '../../lib/fleet-connectivity'
 import {hasCompleteCurrentWorkloadCoverage, isFreshActivePodObservation} from '../../lib/workload-scope'
 import {aggregateWorkloadIssues, describeWorkloadImpact} from '../../lib/workload-aggregation'
@@ -303,9 +303,10 @@ export default async function Overview() {
           <AlertTriangle size={15} aria-hidden="true" />
           <span>
             <strong>
-              {atRiskExpiringClusters.length} Agent {atRiskExpiringClusters.length === 1 ? 'identity expires' : 'identities expire'} within {EXPIRING_SOON_HOURS} hours
+              {atRiskExpiringClusters.length} Agent {atRiskExpiringClusters.length === 1 ? 'identity requires' : 'identities require'} renewal attention
             </strong>{' '}
-            (past the normal automatic renewal window). Verify automatic renewal health and Hub reachability.
+            (renewal authority degraded/unconfigured or communication key expiry imminent).{' '}
+            <Link className="table-link" href="/recovery">Review renewal status</Link>
           </span>
         </div>
       )}
@@ -314,7 +315,7 @@ export default async function Overview() {
         <div className="banner warning" role="status">
           <AlertTriangle size={15} aria-hidden="true" />
           <span>
-            <strong>{summary.expiringIdentities} Agent {summary.expiringIdentities === 1 ? 'identity expires' : 'identities expire'} within 24 hours.</strong> Inspect cluster identity expiry to confirm automatic renewal is progressing.
+            <strong>{summary.expiringIdentities} Agent {summary.expiringIdentities === 1 ? 'identity expires' : 'identities expire'} within 24 hours.</strong> Routine short-lived key rotation is normal when renewal authority is valid; inspect <Link className="table-link" href="/clusters">Clusters</Link> to verify renewal status.
           </span>
         </div>
       )}
@@ -415,7 +416,7 @@ export default async function Overview() {
                           {cluster.name}
                         </Link>
                         <div className="secondary-cell monospace">
-                          {formatDistributionHint(cluster.compatibility?.distributionHints?.[0])} · {cluster.provider || 'Unknown'} · {shortID(cluster.id)}
+                          {formatClusterDistribution(cluster.compatibility?.distributionHints?.[0], cluster.provider)} · {shortID(cluster.id)}
                         </div>
                       </td>
                       <td>
@@ -590,7 +591,10 @@ export default async function Overview() {
                 <details className="event" key={group.id} style={{display: 'block', padding: '10px 0', borderBottom: '1px solid var(--border)'}}>
                   <summary style={{cursor: 'pointer', listStyle: 'none'}}>
                     <span className="event-title">
-                      <Status value={group.impact === 'Available' ? 'Warning' : group.impact === 'Unavailable' ? 'Critical' : group.impact === 'Degraded' ? 'Warning' : 'Unknown'} />{' '}
+                      <Status
+                        value={group.impact === 'Available' ? 'Warning' : group.impact === 'Unavailable' ? 'Critical' : group.impact === 'Degraded' ? 'Warning' : 'Unknown'}
+                        label={group.impact === 'NoControllerEvidence' ? 'Controller unknown' : undefined}
+                      />{' '}
                       {group.kind}/{group.name} · {group.podCount} affected pod{group.podCount === 1 ? '' : 's'}
                     </span>
                     <span className="event-meta" style={{display: 'block', marginTop: 3}}>

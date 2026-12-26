@@ -27,7 +27,7 @@ import {OperationCancelButton} from '../../../../components/operation-cancel-but
 import {api} from '../../../../lib/api'
 import {publicBrand, publicEdition, requireSession} from '../../../../lib/auth'
 import {canPlanCampaign} from '../../../../lib/campaign-target'
-import {date, relative, shortID} from '../../../../lib/format'
+import {date, formatClusterDistribution, relative, shortID} from '../../../../lib/format'
 import {formatLabelSelector} from '../../../../lib/safety-visibility'
 import {activeApplicationSignals, topActionableBlockers} from '../../../../lib/maintenance-readiness-view'
 import {maintenanceCatalogMessage, maintenanceCatalogState, maintenanceDeliveryLabel} from '../../../../lib/maintenance-readiness'
@@ -487,7 +487,11 @@ export default async function ClusterDetailPage({
           <dl className="kv-list">
             <div className="kv-row">
               <dt>Distribution</dt>
-              <dd className="monospace">{cluster?.compatibility?.distributionHints?.join(', ') || 'Unknown'}</dd>
+              <dd className="monospace">
+                {cluster?.compatibility?.distributionHints && cluster.compatibility.distributionHints.length > 1
+                  ? cluster.compatibility.distributionHints.map(hint => formatClusterDistribution(hint, cluster.provider)).join(', ')
+                  : formatClusterDistribution(cluster?.compatibility?.distributionHints?.[0], cluster?.provider)}
+              </dd>
             </div>
             <div className="kv-row">
               <dt>Compatibility status</dt>
@@ -667,7 +671,7 @@ export default async function ClusterDetailPage({
       <PageHeader
         eyebrow="Fleet Control / Cluster"
         title={cluster?.name ?? 'Cluster detail'}
-        subtitle={cluster ? `${cluster.compatibility?.distributionHints?.[0] || cluster.provider} · Kubernetes ${display(cluster.kubernetesVersion)}` : 'Cluster details'}
+        subtitle={cluster ? `${formatClusterDistribution(cluster.compatibility?.distributionHints?.[0], cluster.provider)} · Kubernetes ${display(cluster.kubernetesVersion)}` : 'Cluster details'}
         meta={
           cluster && (
             <>

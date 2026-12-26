@@ -46,10 +46,9 @@ export interface FleetRecoverySummary {
 }
 
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
-export const EXPIRING_SOON_HOURS = 6
-// Agent communication identities use a 24h lifetime and rotate automatically at 12h.
-// Warn only once remaining lifetime drops below 6h (past the normal automatic rotation window).
-const EXPIRING_SOON_MS = EXPIRING_SOON_HOURS * 60 * 60 * 1000
+const IMMINENT_EXPIRY_MS = 60 * 60 * 1000
+const UNCONFIGURED_RENEWAL_WARN_MS = 24 * 60 * 60 * 1000
+const FAILED_RENEWAL_STATUSES = new Set(['RenewalRejected', 'Rejected', 'Expired', 'RecoveryRequired'])
 
 export function isSafeIdentifier(value: string): boolean {
   return SAFE_ID_RE.test(value)
@@ -260,7 +259,10 @@ export function assessClusterRecovery(
   }
 
   if (identityStatus === 'Valid' && Number.isFinite(expiresMs) && expiresMs > nowMs && lifecycle === 'Active') {
-    if (expiresMs - nowMs <= EXPIRING_SOON_MS) {
+    const renewalStatus = cluster.agentRenewalStatus ?? 'Unknown'
+    const remainingMs = expiresMs - nowMs
+
+    if (FAILED_RENEWAL_STATUSES.has(renewalStatus)) {
       return {
         clusterId: cluster.id,
         clusterName: cluster.name,
@@ -269,20 +271,69 @@ export function assessClusterRecovery(
         severity: 'warning',
         requiresIndependentApprover: false,
         prohibitReEnrollment: true,
-        summary: `Agent identity expires within ${EXPIRING_SOON_HOURS} hours (${Math.max(1, hoursUntilExpiry ?? 1)}h remaining), past the normal automatic renewal window. Verify Agent renewal health and Hub reachability.`,
+        summary: `Agent automatic renewal authority is ${renewalStatus} (${Math.max(1, hoursUntilExpiry ?? 1)}h remaining on current communication key). Restore renewal authority or prepare audited recovery before expiry.`,
         identityStatus,
         expiresAt,
         hoursUntilExpiry,
         steps: [
           {
             actor: 'operator',
-            title: 'Monitor proactive Agent identity renewal',
-            detail: 'Confirm the Agent renews its client certificate automatically before expiration; if renewal fails, inspect Agent logs and relay trust.',
+            title: 'Inspect Agent renewal authority status on the Hub',
+            detail: 'Automatic renewal cannot complete while renewal authority is expired, rejected, or requires recovery. Resolve renewal status before the active communication key expires.',
           },
         ],
         safeCliTemplate: buildSafeRecoveryCliTemplate(cluster.organizationId, cluster.id, 'verify'),
       }
     }
+
+    if (remainingMs <= IMMINENT_EXPIRY_MS) {
+      return {
+        clusterId: cluster.id,
+        clusterName: cluster.name,
+        organizationId: cluster.organizationId,
+        category: 'ExpiringSoon',
+        severity: 'warning',
+        requiresIndependentApprover: false,
+        prohibitReEnrollment: true,
+        summary: 'Agent communication identity expires within 1 hour. Verify the Agent can reach the Hub to complete renewal before expiry.',
+        identityStatus,
+        expiresAt,
+        hoursUntilExpiry,
+        steps: [
+          {
+            actor: 'operator',
+            title: 'Check live Agent renewal logs and Hub connectivity',
+            detail: 'Inspect kordex-agent logs and relay trust to confirm key renewal succeeds before expiry.',
+          },
+        ],
+        safeCliTemplate: buildSafeRecoveryCliTemplate(cluster.organizationId, cluster.id, 'verify'),
+      }
+    }
+
+    if (renewalStatus !== 'Valid' && remainingMs <= UNCONFIGURED_RENEWAL_WARN_MS) {
+      return {
+        clusterId: cluster.id,
+        clusterName: cluster.name,
+        organizationId: cluster.organizationId,
+        category: 'ExpiringSoon',
+        severity: 'warning',
+        requiresIndependentApprover: false,
+        prohibitReEnrollment: true,
+        summary: `Agent communication identity expires within 24 hours (${Math.max(1, hoursUntilExpiry ?? 1)}h remaining) and renewal authority is ${renewalStatus}. Verify renewal configuration before expiry.`,
+        identityStatus,
+        expiresAt,
+        hoursUntilExpiry,
+        steps: [
+          {
+            actor: 'operator',
+            title: 'Verify Agent renewal configuration',
+            detail: 'Confirm the Hub reports valid renewal authority or monitor manual/automatic renewal before the active communication key expires.',
+          },
+        ],
+        safeCliTemplate: buildSafeRecoveryCliTemplate(cluster.organizationId, cluster.id, 'verify'),
+      }
+    }
+
     return {
       clusterId: cluster.id,
       clusterName: cluster.name,

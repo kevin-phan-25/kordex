@@ -24,6 +24,7 @@ function makeCluster(overrides = {}) {
     lastHeartbeatAt: '2026-12-14T14:05:00Z',
     registrationLifecycleState: 'Active',
     agentIdentityStatus: 'Valid',
+    agentRenewalStatus: 'Valid',
     agentIdentityExpiresAt: '2027-01-15T00:00:00Z',
     createdAt: '2026-12-01T00:00:00Z',
     connected: true,
@@ -52,30 +53,66 @@ test('expired Agent identity requires two-person guided recovery and prohibits r
   assert.ok(guidance.steps.some(step => /replacement.*fingerprint/i.test(step.detail) && /old exposed identity is rejected/i.test(step.detail)))
 })
 
-test('freshly rotated 24-hour Agent identity is healthy while expiry past normal 12h renewal window triggers warning', () => {
-  const fresh24h = assessClusterRecovery(
+test('distinguishes routine Agent rotation with valid renewal authority from renewal failures and imminent expiry', () => {
+  const routineShortLived = assessClusterRecovery(
     makeCluster({
       connected: true,
       agentIdentityStatus: 'Valid',
+      agentRenewalStatus: 'Valid',
       agentIdentityExpiresAt: '2026-12-19T17:30:00Z',
     }),
     NOW,
   )
-  assert.equal(fresh24h.category, 'Healthy')
-  assert.equal(fresh24h.severity, 'info')
+  assert.equal(routineShortLived.category, 'Healthy')
+  assert.equal(routineShortLived.severity, 'info')
 
-  const pastRenewalWindow = assessClusterRecovery(
+  const routineWithoutInferredSchedule = assessClusterRecovery(
     makeCluster({
       connected: true,
       agentIdentityStatus: 'Valid',
+      agentRenewalStatus: 'Valid',
       agentIdentityExpiresAt: '2026-12-18T22:00:00Z',
     }),
     NOW,
   )
-  assert.equal(pastRenewalWindow.category, 'ExpiringSoon')
-  assert.equal(pastRenewalWindow.severity, 'warning')
-  assert.equal(pastRenewalWindow.requiresIndependentApprover, false)
-  assert.equal(pastRenewalWindow.hoursUntilExpiry, 4)
+  assert.equal(routineWithoutInferredSchedule.category, 'Healthy')
+
+  const renewalRejected = assessClusterRecovery(
+    makeCluster({
+      connected: true,
+      agentIdentityStatus: 'Valid',
+      agentRenewalStatus: 'RenewalRejected',
+      agentIdentityExpiresAt: '2026-12-19T17:00:00Z',
+    }),
+    NOW,
+  )
+  assert.equal(renewalRejected.category, 'ExpiringSoon')
+  assert.equal(renewalRejected.severity, 'warning')
+  assert.match(renewalRejected.summary, /RenewalRejected/)
+
+  const imminentExpiry = assessClusterRecovery(
+    makeCluster({
+      connected: true,
+      agentIdentityStatus: 'Valid',
+      agentRenewalStatus: 'Valid',
+      agentIdentityExpiresAt: '2026-12-18T18:45:00Z',
+    }),
+    NOW,
+  )
+  assert.equal(imminentExpiry.category, 'ExpiringSoon')
+  assert.equal(imminentExpiry.severity, 'warning')
+
+  const unconfiguredRenewal = assessClusterRecovery(
+    makeCluster({
+      connected: true,
+      agentIdentityStatus: 'Valid',
+      agentRenewalStatus: 'NotConfigured',
+      agentIdentityExpiresAt: '2026-12-19T12:00:00Z',
+    }),
+    NOW,
+  )
+  assert.equal(unconfiguredRenewal.category, 'ExpiringSoon')
+  assert.match(unconfiguredRenewal.summary, /NotConfigured/)
 })
 
 test('disconnected cluster with valid non-expired identity directs connectivity triage without key rotation', () => {
@@ -120,7 +157,7 @@ test('fleet summary counts and orders attention clusters by severity while exclu
     makeCluster({ id: 'c-healthy', name: 'healthy-prod', connected: true, agentIdentityStatus: 'Valid' }),
     makeCluster({ id: 'c-disc', name: 'branch-edge', connected: false, agentIdentityStatus: 'Valid' }),
     makeCluster({ id: 'c-exp', name: 'alma-lab', connected: false, agentIdentityStatus: 'Expired', agentIdentityExpiresAt: '2026-12-15T00:00:00Z' }),
-    makeCluster({ id: 'c-soon', name: 'staging-k3s', connected: true, agentIdentityStatus: 'Valid', agentIdentityExpiresAt: '2026-12-18T21:00:00Z' }),
+    makeCluster({ id: 'c-soon', name: 'staging-k3s', connected: true, agentIdentityStatus: 'Valid', agentRenewalStatus: 'RenewalRejected', agentIdentityExpiresAt: '2026-12-19T12:00:00Z' }),
   ], NOW)
   assert.equal(summary.totalClusters, 4)
   assert.equal(summary.healthyCount, 1)

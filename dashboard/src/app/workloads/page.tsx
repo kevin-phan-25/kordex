@@ -381,11 +381,15 @@ export default async function WorkloadsPage({
                               <tr key={`${pod.clusterId}/${pod.namespace}/${pod.uid}`}>
                                 <td>
                                   <Status value={health} />
-                                  {pod.workloadController && (
+                                  {pod.workloadController ? (
                                     <div className="secondary-cell">
                                       {pod.workloadController.availableReplicas}/{pod.workloadController.replicas} available
                                     </div>
-                                  )}
+                                  ) : pod.ownerKind === 'VirtualMachineInstance' ? (
+                                    <div className="secondary-cell">
+                                      VM controller unconfirmed
+                                    </div>
+                                  ) : null}
                                 </td>
                                 <td>
                                   <Link
