@@ -112,6 +112,20 @@ func TestStaleK3sPermitCannotReachMutation(t *testing.T) {
 }
 
 func TestK3sMutationBoundariesRecheckLeaseProtection(t *testing.T) {
+	t.Run("cordon is blocked when Lease protection is absent", func(t *testing.T) {
+		f := newFixture(t, protocol.UpgradeK3s)
+		f.r.K3sExecutorEnabled, f.r.K3sAdmissionEnabled = true, true
+		f.r.K3sDynamic = dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{k3sSUCPlans: "PlanList"})
+		f.r.LeaseProtection = nil
+		err := reconcileUntilError(t, f)
+		if err == nil || !strings.Contains(err.Error(), "Lease admission protection") {
+			t.Fatalf("K3s cordon boundary allowed missing Lease protection: %v", err)
+		}
+		if node := f.node(); node.Spec.Unschedulable || f.evictions != 0 {
+			t.Fatalf("K3s mutated target without Lease protection: cordoned=%t evictions=%d", node.Spec.Unschedulable, f.evictions)
+		}
+	})
+
 	t.Run("cordon is blocked before reserving the target", func(t *testing.T) {
 		f := newFixture(t, protocol.UpgradeK3s)
 		f.r.K3sExecutorEnabled, f.r.K3sAdmissionEnabled = true, true
@@ -409,20 +423,30 @@ func newFixture(t *testing.T, action string) *fixture {
 	return f
 }
 
-func TestMaintenanceBoundaryFailsClosedWhenLeaseAdmissionIsUnavailable(t *testing.T) {
-	f := newFixture(t, protocol.DrainAndVerify)
-	f.r.LeaseProtection = testLeaseProtection{err: errors.New("admission configuration missing")}
-	m := f.get()
-	command := m.Spec.Command()
-	var permit protocol.MaintenancePermit
-	if err := json.Unmarshal([]byte(command.Authorization), &permit); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.r.authorizeBoundary(f.ctx, &m, permit, "Cordoning"); err == nil {
-		t.Fatal("maintenance boundary allowed disruption without Lease admission")
-	}
-	if f.node().Spec.Unschedulable || f.evictions != 0 {
-		t.Fatalf("missing admission protection caused a disruptive action: cordoned=%t evictions=%d", f.node().Spec.Unschedulable, f.evictions)
+func TestMaintenanceBoundaryFailsClosedWithoutLeaseAdmissionProtection(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		protection LeaseAdmissionProtection
+	}{
+		{name: "configuration missing"},
+		{name: "admission webhook unavailable", protection: testLeaseProtection{err: errors.New("admission configuration missing")}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newFixture(t, protocol.DrainAndVerify)
+			f.r.LeaseProtection = test.protection
+			m := f.get()
+			command := m.Spec.Command()
+			var permit protocol.MaintenancePermit
+			if err := json.Unmarshal([]byte(command.Authorization), &permit); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.r.authorizeBoundary(f.ctx, &m, permit, "Cordoning"); err == nil {
+				t.Fatal("maintenance boundary allowed disruption without Lease admission")
+			}
+			if f.node().Spec.Unschedulable || f.evictions != 0 {
+				t.Fatalf("missing admission protection caused a disruptive action: cordoned=%t evictions=%d", f.node().Spec.Unschedulable, f.evictions)
+			}
+		})
 	}
 }
 
