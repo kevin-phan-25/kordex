@@ -7,14 +7,17 @@ import {explainCampaignControlAvailability} from '../lib/safety-visibility'
 export function CampaignControls({
   campaign,
   role,
+  organizationID,
 }: {
   campaign: {id: string; phase: string; revision: number; progress: {failedAttempts: number}}
   role: string
+  organizationID: string
 }) {
   const router = useRouter()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const op = role === 'operator' || role === 'administrator'
+  const canResume = op || role === 'approver'
   const base = `/api/kordex/campaigns/${campaign.id}`
   const availability = explainCampaignControlAvailability(campaign, role)
 
@@ -24,7 +27,10 @@ export function CampaignControls({
     try {
       const response = await fetch(`${base}/${action}`, {
         method: 'POST',
-        headers: {'content-type': 'application/json'},
+        headers: {
+          'content-type': 'application/json',
+          'x-kordex-expected-organization': organizationID,
+        },
         body: JSON.stringify({
           revision: campaign.revision,
           ...(action === 'resume' ? {acknowledgedFailures: campaign.progress.failedAttempts} : {}),
@@ -53,7 +59,7 @@ export function CampaignControls({
   )
 
   const showPause = ['Scheduled', 'Running'].includes(campaign.phase) && op
-  const showResume = campaign.phase === 'Paused' && op
+  const showResume = campaign.phase === 'Paused' && canResume
   const showCancel = !['Draft', 'Cancelled', 'Failed', 'Succeeded', 'CompletedWithFailures', 'Cancelling'].includes(campaign.phase) && op
 
   return (

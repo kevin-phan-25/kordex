@@ -22,6 +22,39 @@ export type WorkloadIssueGroup={
 
 export type CorrelatedNodeEvent={nodeName:string;reason:string;type?:string;count:number;lastReportedAt:string}
 
+export type WorkloadImpactDescription={label:string;customControllerNote?:string}
+
+/**
+ * Separates controller-level availability evidence from pod-level active issues.
+ * Custom controllers (such as KubeVirt VirtualMachineInstance) have no built-in
+ * Kubernetes controller evidence and must never be assumed safe to evict or migrate.
+ */
+export function describeWorkloadImpact(impact:WorkloadImpact,kind:string):WorkloadImpactDescription{
+  switch(impact){
+    case 'Available':
+      return {label:'Controller available (replicas healthy)'}
+    case 'Degraded':
+      return {label:'Controller degraded'}
+    case 'Unavailable':
+      return {label:'Controller unavailable (0 available replicas)'}
+    case 'ScaledToZero':
+      return {label:'Scaled to zero'}
+    case 'Completed':
+      return {label:'Job completed'}
+    case 'NoControllerEvidence':
+      return {
+        label:'Controller impact unknown (no built-in controller evidence)',
+        customControllerNote:kind==='VirtualMachineInstance'
+          ? 'KubeVirt VirtualMachineInstance is a custom VM workload, not a built-in Kubernetes controller. Pod issues are reported directly; VM eviction or live migration safety is not assumed.'
+          : kind && kind!=='Pod' && kind!=='Standalone'
+            ? `Custom controller (${kind}) availability is not observed directly; pod issues are reported conservatively without assuming automated eviction safety.`
+            : undefined,
+      }
+    default:
+      return {label:'Current controller impact unknown'}
+  }
+}
+
 function severityRank(value:string):number{return value==='Critical'?3:value==='Warning'?2:1}
 
 function classifyGroupImpact(group:WorkloadIssueGroup):WorkloadImpact{

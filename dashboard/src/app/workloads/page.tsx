@@ -209,10 +209,14 @@ export default async function WorkloadsPage({
               <StatTile
                 label="Unhealthy pods"
                 value={summary.unhealthyPods}
-                detail="Verified active issue evidence"
+                detail={
+                  summary.unhealthyPods > summary.affectedPods
+                    ? `${summary.affectedPods} active issue · ${summary.unhealthyPods - summary.affectedPods} retained failed`
+                    : 'Verified active issue evidence'
+                }
                 icon={<ShieldAlert size={14} />}
                 tone={summary.unhealthyPods > 0 ? 'critical' : 'healthy'}
-                href={podLinks(undefined, 'Unhealthy', 'Active')}
+                href={podLinks(undefined, 'Unhealthy', summary.unhealthyPods > summary.affectedPods ? 'All' : 'Active')}
               />
               <StatTile
                 label="Pending pods"
@@ -377,11 +381,15 @@ export default async function WorkloadsPage({
                               <tr key={`${pod.clusterId}/${pod.namespace}/${pod.uid}`}>
                                 <td>
                                   <Status value={health} />
-                                  {pod.workloadController && (
+                                  {pod.workloadController ? (
                                     <div className="secondary-cell">
                                       {pod.workloadController.availableReplicas}/{pod.workloadController.replicas} available
                                     </div>
-                                  )}
+                                  ) : pod.ownerKind === 'VirtualMachineInstance' ? (
+                                    <div className="secondary-cell">
+                                      VM controller unconfirmed
+                                    </div>
+                                  ) : null}
                                 </td>
                                 <td>
                                   <Link

@@ -42,6 +42,9 @@ export default async function CompatibilityPage() {
     organization={session.organizationID} organizationName={session.organizationName}>
     <h1 className="page-title">Compatibility registry</h1>
     <p className="page-subtitle">A listed integration is not qualified by its presence in this registry. Empty version, operating system, and architecture fields mean no combination has passed Kordex qualification.</p>
+    <div className="banner info" role="status" style={{marginBottom: 16}}>
+      <strong>Capability, qualification, and release boundaries are separate:</strong> host package/kernel/reboot and provider node-pool upgrade executors are disabled by default and unqualified for production (M3 qualification incomplete; public release not authorized).
+    </div>
 
     <section className="card">
       <div className="card-head"><div><h2 className="card-title">Kubernetes distributions</h2><p className="card-description">Unknown and conflicting distribution evidence remains unqualified. Provider integrations are separate from Kubernetes API compatibility.</p></div></div>

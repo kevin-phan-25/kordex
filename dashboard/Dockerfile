@@ -16,8 +16,15 @@ COPY dashboard/runtime-apk-packages.lock.json ./
 COPY dashboard/scripts/fetch-runtime-apk-packages.mjs ./
 RUN node ./fetch-runtime-apk-packages.mjs
 FROM ${KORDEX_NODE_RUNTIME_BASE} AS runtime
+ARG KORDEX_SOURCE_REVISION=unknown
+ARG KORDEX_SOURCE_URL=https://github.com/kevin-phan-25/kordex
+ARG KORDEX_BUILD_TIME=unknown
+LABEL org.opencontainers.image.title="kordex-dashboard" \
+      org.opencontainers.image.source="${KORDEX_SOURCE_URL}" \
+      org.opencontainers.image.revision="${KORDEX_SOURCE_REVISION}" \
+      org.opencontainers.image.created="${KORDEX_BUILD_TIME}"
 WORKDIR /app
-ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 PORT=3000 HOSTNAME=0.0.0.0
+ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 PORT=3000 HOSTNAME=0.0.0.0 KORDEX_BUILD_REVISION="${KORDEX_SOURCE_REVISION}"
 # npm and Corepack are build tools and are not needed by the runtime server.
 # Removing them avoids carrying their vulnerable package trees into production.
 RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
