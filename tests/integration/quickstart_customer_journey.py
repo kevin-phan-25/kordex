@@ -39,6 +39,7 @@ from scripts.local_oidc_common import KeycloakAdmin, ensure_recovery_acr_configu
 from scripts.quickstart_browser_launcher import (  # noqa: E402
     browser_launcher_script,
     chromium_process_identity,
+    free_loopback_port,
     new_browser_isolation_dirs,
     chromium_network_error_code,
     oidc_authorization_request_observation,
@@ -618,10 +619,12 @@ class OIDCBrowser:
         self.profile, self.browser_home = new_browser_isolation_dirs(OUT)
         self.nss_db = self.browser_home / ".pki/nssdb"
         self.chrome = os.environ["PLAYWRIGHT_CHROMIUM"]
+        self.debugging_port = free_loopback_port()
         self.pending_browser_url = OUT / "browser-pending-url"
         self.launcher.write_text(
             browser_launcher_script(
                 self.chrome, self.nss_db, self.profile, state_dir / "pki/ca.crt", self.pending_browser_url,
+                debugging_port=self.debugging_port,
             ),
             encoding="utf-8",
         )
@@ -648,6 +651,7 @@ class OIDCBrowser:
             )
             process = chromium_process_identity(
                 expected_executable=self.chrome, profile=self.profile, expected_home=self.browser_home,
+                port=self.debugging_port,
             )
             return {
                 **process,
@@ -1073,7 +1077,9 @@ class OIDCBrowser:
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             try:
-                self.browser = self.pw.chromium.connect_over_cdp("http://127.0.0.1:9222", timeout=3000)
+                self.browser = self.pw.chromium.connect_over_cdp(
+                    f"http://127.0.0.1:{self.debugging_port}", timeout=3000,
+                )
                 return self.browser
             except Exception:
                 time.sleep(0.25)
