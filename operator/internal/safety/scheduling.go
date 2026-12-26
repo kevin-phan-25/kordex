@@ -6,6 +6,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+
+	"kordex.local/api/lifecycle"
 )
 
 // CheckDestinationEligibility verifies that a candidate pod can be rescheduled
@@ -24,6 +26,13 @@ func (c *Checker) CheckDestinationEligibility(ctx context.Context, target *corev
 		if constraint.WhenUnsatisfiable != corev1.ScheduleAnyway {
 			return Block("TopologySpreadConstraintRequiresManualReview"), nil
 		}
+	}
+	if pod.Spec.Affinity != nil && pod.Spec.Affinity.PodAffinity != nil &&
+		len(pod.Spec.Affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution) != 0 {
+		// Required pod affinity depends on namespace selectors and topology
+		// domains. Until this checker models those scheduler semantics, do not
+		// treat a resource-fit result as proof that a replacement can schedule.
+		return Block("RequiredPodAffinityRequiresManualReview"), nil
 	}
 	var nodeList corev1.NodeList
 	if err := c.Reader.List(ctx, &nodeList); err != nil {
@@ -72,9 +81,15 @@ func (c *Checker) CheckDestinationEligibility(ctx context.Context, target *corev
 		return Block("NoEligibleDestinationNode"), nil
 	}
 
-	// Filter affinity-matched peers by taints/tolerations and required pod anti-affinity.
+	// Filter affinity-matched peers by taints/tolerations, required pod
+	// anti-affinity, durable K3s reservations, and per-node scheduler requests.
+	unknownCapacity := false
+	knownInsufficientCapacity := false
 	for i := range affinityMatchedPeers {
 		peer := &affinityMatchedPeers[i]
+		if peer.Labels[lifecycle.K3sUpgradeOperationLabel] != "" {
+			continue
+		}
 		if !podToleratesNodeTaints(pod, peer) {
 			continue
 		}
@@ -83,15 +98,264 @@ func (c *Checker) CheckDestinationEligibility(ctx context.Context, target *corev
 			return Block("NoEligibleDestinationNode"), nil
 		}
 		if antiAffinityOK {
-			return Pass(), nil
+			if hostPortConflict(pod, peer, allPods) {
+				knownInsufficientCapacity = true
+				continue
+			}
+			fits, known := replacementRequestFitsNode(pod, peer, allPods)
+			if fits {
+				return Pass(), nil
+			}
+			if !known {
+				unknownCapacity = true
+			} else {
+				knownInsufficientCapacity = true
+			}
 		}
+	}
+	if unknownCapacity {
+		return Block("ReplacementCapacityUnknown"), nil
+	}
+	if knownInsufficientCapacity {
+		return Block("InsufficientReplacementCapacity"), nil
 	}
 	return Block("NoEligibleDestinationNode"), nil
 }
 
+// hostPortConflict mirrors the scheduler's fixed host-port exclusion for app
+// containers and restartable init sidecars. Kubernetes defaults HostPort for
+// host-network Pods before the Pod is persisted.
+func hostPortConflict(candidate *corev1.Pod, node *corev1.Node, allPods []corev1.Pod) bool {
+	if candidate == nil || node == nil {
+		return true
+	}
+	requested := podHostPorts(candidate)
+	if len(requested) == 0 {
+		return false
+	}
+	for i := range allPods {
+		pod := &allPods[i]
+		if pod.Spec.NodeName != node.Name || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		for _, used := range podHostPorts(pod) {
+			for _, want := range requested {
+				if used.protocol == want.protocol && used.port == want.port &&
+					(used.hostIP == "" || want.hostIP == "" || used.hostIP == want.hostIP) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+type hostPort struct {
+	hostIP   string
+	protocol corev1.Protocol
+	port     int32
+}
+
+func podHostPorts(pod *corev1.Pod) []hostPort {
+	if pod == nil {
+		return nil
+	}
+	ports := make([]hostPort, 0)
+	appendPorts := func(containers []corev1.Container) {
+		for i := range containers {
+			for _, containerPort := range containers[i].Ports {
+				if containerPort.HostPort <= 0 {
+					continue
+				}
+				protocol := containerPort.Protocol
+				if protocol == "" {
+					protocol = corev1.ProtocolTCP
+				}
+				ports = append(ports, hostPort{hostIP: containerPort.HostIP, protocol: protocol, port: containerPort.HostPort})
+			}
+		}
+	}
+	restartableInit := make([]corev1.Container, 0, len(pod.Spec.InitContainers))
+	for i := range pod.Spec.InitContainers {
+		container := &pod.Spec.InitContainers[i]
+		if container.RestartPolicy != nil && *container.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+			restartableInit = append(restartableInit, *container)
+		}
+	}
+	appendPorts(restartableInit)
+	appendPorts(pod.Spec.Containers)
+	return ports
+}
+
+// replacementRequestFitsNode is a conservative request-based screening
+// approximation of Kubernetes NodeResourcesFit. It never credits preemption,
+// ignores neither currently bound pods nor durable K3s reservations, and
+// reports incomplete capacity evidence as unknown. A pass is not proof of
+// actual scheduling or workload recovery; the scheduler and post-drain
+// verification remain authoritative.
+func replacementRequestFitsNode(candidate *corev1.Pod, node *corev1.Node, allPods []corev1.Pod) (fits, known bool) {
+	if candidate == nil || node == nil || len(node.Status.Allocatable) == 0 {
+		return false, false
+	}
+	candidateRequests, ok := effectivePodRequests(candidate)
+	if !ok {
+		return false, false
+	}
+	used := corev1.ResourceList{}
+	boundPods := int64(0)
+	for i := range allPods {
+		pod := &allPods[i]
+		if (candidate.UID != "" && pod.UID == candidate.UID) || pod.Spec.NodeName != node.Name || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		boundPods++
+		requests, valid := effectivePodRequests(pod)
+		if !valid {
+			return false, false
+		}
+		addResourceList(used, requests)
+	}
+	maxPods, hasPodLimit := node.Status.Allocatable[corev1.ResourcePods]
+	if !hasPodLimit || maxPods.Sign() < 0 {
+		return false, false
+	}
+	maxPodCount, integral := maxPods.AsInt64()
+	if !integral {
+		return false, false
+	}
+	if boundPods+1 > maxPodCount {
+		return false, true
+	}
+	for name, request := range candidateRequests {
+		if request.Sign() < 0 {
+			return false, false
+		}
+		allocatable, present := node.Status.Allocatable[name]
+		if !present {
+			// CPU and memory missing from Allocatable indicates incomplete Node
+			// evidence; other absent resources are known to have no advertised
+			// capacity on this node.
+			if name == corev1.ResourceCPU || name == corev1.ResourceMemory {
+				return false, false
+			}
+			if request.Sign() > 0 {
+				return false, true
+			}
+			continue
+		}
+		if allocatable.Sign() < 0 {
+			return false, false
+		}
+		available := allocatable.DeepCopy()
+		if current, present := used[name]; present {
+			available.Sub(current)
+		}
+		available.Sub(request)
+		if available.Sign() < 0 {
+			return false, true
+		}
+	}
+	return true, true
+}
+
+// effectivePodRequests follows scheduler accounting for app containers,
+// sequential init containers (including restartable init sidecars), pod
+// overhead, and pod-level resource requests. Pod-level requests are combined
+// conservatively with the computed container request using the larger value.
+func effectivePodRequests(pod *corev1.Pod) (corev1.ResourceList, bool) {
+	if pod == nil {
+		return nil, false
+	}
+	appRequests := corev1.ResourceList{}
+	for i := range pod.Spec.Containers {
+		requests := pod.Spec.Containers[i].Resources.Requests
+		if !nonnegativeResourceList(requests) {
+			return nil, false
+		}
+		addResourceList(appRequests, requests)
+	}
+
+	restartableInitRequests := corev1.ResourceList{}
+	initPeak := corev1.ResourceList{}
+	for i := range pod.Spec.InitContainers {
+		container := &pod.Spec.InitContainers[i]
+		if !nonnegativeResourceList(container.Resources.Requests) {
+			return nil, false
+		}
+		peak := copyResourceList(restartableInitRequests)
+		addResourceList(peak, container.Resources.Requests)
+		maxResourceList(initPeak, peak)
+		if container.RestartPolicy != nil && *container.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+			addResourceList(restartableInitRequests, container.Resources.Requests)
+		}
+	}
+	steadyState := copyResourceList(appRequests)
+	addResourceList(steadyState, restartableInitRequests)
+	requests := copyResourceList(steadyState)
+	maxResourceList(requests, initPeak)
+	if pod.Spec.Resources != nil {
+		if !nonnegativeResourceList(pod.Spec.Resources.Requests) {
+			return nil, false
+		}
+		for name, podRequest := range pod.Spec.Resources.Requests {
+			if current, exists := requests[name]; !exists || current.Cmp(podRequest) < 0 {
+				requests[name] = podRequest.DeepCopy()
+			}
+		}
+	}
+	// Kubernetes applies the Pod-level request override before adding Pod
+	// overhead. Adding overhead before taking this maximum can undercount when
+	// the Pod-level request exceeds the container-derived request.
+	if !nonnegativeResourceList(pod.Spec.Overhead) {
+		return nil, false
+	}
+	addResourceList(requests, pod.Spec.Overhead)
+	for _, quantity := range requests {
+		if quantity.Sign() < 0 {
+			return nil, false
+		}
+	}
+	return requests, true
+}
+
+func nonnegativeResourceList(resources corev1.ResourceList) bool {
+	for _, quantity := range resources {
+		if quantity.Sign() < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func copyResourceList(source corev1.ResourceList) corev1.ResourceList {
+	copy := corev1.ResourceList{}
+	for name, quantity := range source {
+		copy[name] = quantity.DeepCopy()
+	}
+	return copy
+}
+
+func addResourceList(destination, source corev1.ResourceList) {
+	for name, quantity := range source {
+		current := destination[name]
+		current.Add(quantity)
+		destination[name] = current
+	}
+}
+
+func maxResourceList(destination, candidate corev1.ResourceList) {
+	for name, quantity := range candidate {
+		if current, exists := destination[name]; !exists || current.Cmp(quantity) < 0 {
+			destination[name] = quantity.DeepCopy()
+		}
+	}
+}
+
 func podMatchesRequiredNodeConstraints(pod *corev1.Pod, node *corev1.Node) (matched, known bool) {
+	nodeLabels := labels.Set(node.Labels)
 	for key, expected := range pod.Spec.NodeSelector {
-		if node.Labels[key] != expected {
+		actual, exists := nodeLabels.Lookup(key)
+		if !exists || actual != expected {
 			return false, true
 		}
 	}
@@ -207,13 +471,17 @@ func podSatisfiesRequiredAntiAffinity(pod *corev1.Pod, peer *corev1.Node, allPod
 		allowedNS := map[string]bool{}
 		if len(term.Namespaces) == 0 && term.NamespaceSelector == nil {
 			allowedNS[pod.Namespace] = true
+		} else if term.NamespaceSelector != nil {
+			// NamespaceSelector applies to the union of matching namespaces
+			// and Namespaces. This screen does not read namespace labels, so it
+			// cannot safely decide whether a conflicting pod is selected even
+			// when Namespaces is populated. Fail closed instead of treating the
+			// explicit list as the complete namespace set.
+			return false, false
 		} else if len(term.Namespaces) > 0 {
 			for _, ns := range term.Namespaces {
 				allowedNS[ns] = true
 			}
-		} else {
-			// NamespaceSelector requires namespace list; fail closed if cross-namespace selector is set.
-			return false, false
 		}
 		for i := range allPods {
 			other := &allPods[i]

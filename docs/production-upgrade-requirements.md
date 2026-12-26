@@ -1,5 +1,7 @@
 # Production upgrade requirements and delivery plan
 
+# Operator-local replacement-capacity screening — 2026-12-25 (partial UPG-04/UPG-07/UPG-14): the Operator's live preflight screens each eligible peer independently using Node Allocatable, bound non-terminal Pod requests, Pod capacity, extended resources, restartable init sidecars, init-container peaks, Pod overhead, Pod-level requests, and fixed host-port conflicts. It distinguishes a known per-node shortage (`InsufficientReplacementCapacity`) from incomplete/invalid evidence (`ReplacementCapacityUnknown`). Required Pod affinity and hard topology spread remain explicit manual-review blockers; local/PVC storage checks retain their existing vetoes, and K3s-reserved nodes are excluded. The same preflight is repeated at existing local disruption boundaries; ValidateOnly continues to report blockers without bypassing them, and the Operator retains final veto authority. This request-based screen does not reproduce every scheduler plugin, does not guarantee the external scheduler will place a Pod after preflight, and cannot eliminate races with unrelated external scheduling changes. Post-drain workload verification remains authoritative. No GKE/K3s executor gate or production qualification status changed. `go test ./operator/... -count=1` and focused `-race` tests passed.
+
 # Dashboard runtime closure and supporting-package CVE remediation — 2026-12-23
 # (partial UPG-19/UPG-25): the Dashboard does not use `next/image`; its
 # standalone trace excludes only the optional Sharp/libvips packages and the
