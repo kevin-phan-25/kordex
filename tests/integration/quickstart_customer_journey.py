@@ -98,6 +98,7 @@ from tests.integration.quickstart_journey_evidence import (  # noqa: E402
     keycloak_diagnostic_window_start,
     run_browser_aware_status_command,
     dashboard_cluster_snapshot_baseline,
+    expected_supporting_runtime_images,
     write_cli_oidc_failure_fallback,
     sanitize_auth_dependency_runtime,
     sanitize_connectivity_evidence,
@@ -350,9 +351,7 @@ def auth_dependency_runtime_snapshot(context: str) -> dict[str, Any]:
 def keycloak_database_health_snapshot(
     context: str, *, include_negative_controls: bool = False,
 ) -> dict[str, Any]:
-    """Probe the diagnostic-only Keycloak DB readiness and pool metrics over verified private HTTPS."""
-    if KEYCLOAK_VARIANT != "db-health":
-        return {"mode": "not_enabled", "querySucceeded": False}
+    """Probe bundled Keycloak DB readiness and pool metrics over verified private HTTPS."""
     port = 0
     forward: subprocess.Popen[bytes] | None = None
     forward_stderr = bytearray()
@@ -598,9 +597,7 @@ def keycloak_management_negative_controls(port: int) -> dict[str, Any]:
     return {"cleartextProtocol": protocol, "unavailableEndpoint": unavailable}
 
 
-def record_keycloak_database_health(boundary: str) -> dict[str, Any] | None:
-    if KEYCLOAK_VARIANT != "db-health":
-        return None
+def record_keycloak_database_health(boundary: str) -> dict[str, Any]:
     snapshot = keycloak_database_health_snapshot(f"kind-{HUB}")
     snapshot["restartBoundary"] = boundary
     checkpoint_journey("keycloak_database_health", "private_management_probe", snapshot)
@@ -611,7 +608,7 @@ def record_keycloak_database_health(boundary: str) -> dict[str, Any] | None:
             or snapshot.get("agroalMetricsPresent") is not True
             or snapshot.get("tlsVerified") is not True):
         raise RuntimeError(
-            "Keycloak database-health diagnostic variant did not provide verified readiness and pool metrics "
+            "Bundled Keycloak did not provide verified database readiness and pool metrics "
             f"(restartBoundary={boundary}, failureClass={snapshot.get('failureClass', 'required_check_missing')})"
         )
     if (boundary == "before_selected_restarts"
@@ -2590,8 +2587,6 @@ def main() -> int:
     tools = copy_cli_fixture()
     cli_identity = cli_artifact_identity(tools)
     checkpoint_journey("environment_setup", "source_free_cli_identity", cli_identity)
-    if (MANAGEMENT_PREFLIGHT_ONLY or MANAGEMENT_PREFLIGHT_GATE) and KEYCLOAK_VARIANT != "db-health":
-        raise RuntimeError("Management preflight requires the explicitly enabled db-health image variant")
     contexts = {HUB: f"kind-{HUB}"}
     if not MANAGEMENT_PREFLIGHT_ONLY:
         contexts.update({name: f"kind-{name}" for name in SPOKES})
@@ -2666,12 +2661,35 @@ def main() -> int:
                 runtime_identity_failure = "runtime_image_identity_unavailable"
             diagnostic_keycloak = [item for item in runtime if item.get("container") == "keycloak"]
             expected_config = os.environ.get("KORDEX_QS_KEYCLOAK_DIAGNOSTIC_CONFIG", "")
-            runtime_image_verified = (
-                runtime_identity_failure is None
-                and len(diagnostic_keycloak) == 1
-                and bool(expected_config)
-                and diagnostic_keycloak[0].get("imageConfigDigest") == expected_config
-            )
+            runtime_image_verified = False
+            if runtime_identity_failure is None and len(diagnostic_keycloak) == 1:
+                keycloak_record = diagnostic_keycloak[0]
+                try:
+                    if KEYCLOAK_VARIANT == "db-health":
+                        runtime_image_verified = (
+                            bool(expected_config)
+                            and is_verified_diagnostic_keycloak_runtime(
+                                keycloak_record,
+                                expected_image=os.environ.get("KORDEX_QS_KEYCLOAK_DIAGNOSTIC_IMAGE", ""),
+                                expected_config_digest=expected_config,
+                                expected_source_revision=SOURCE_SHA,
+                            )
+                            and os.environ.get("KORDEX_QS_KEYCLOAK_BASE_IMAGE")
+                            == QUICKSTART_LOCK["images"]["keycloak"]["reference"]
+                        )
+                    else:
+                        quickstart.verify_quickstart_supporting_image_runtime(
+                            QUICKSTART_LOCK["images"]["keycloak"],
+                            declared_image=keycloak_record["declaredImage"],
+                            node_architecture=keycloak_record["nodeArchitecture"],
+                            runtime_image_ref=keycloak_record["imageRef"],
+                            kubernetes_image_id=keycloak_record["kubernetesImageID"],
+                            image_config_digest=keycloak_record["imageConfigDigest"],
+                            repo_digests=keycloak_record["repoDigests"],
+                        )
+                        runtime_image_verified = True
+                except (KeyError, TypeError, ValueError, RuntimeError):
+                    runtime_image_verified = False
             if runtime_identity_failure is None and not runtime_image_verified:
                 runtime_identity_failure = "runtime_image_identity_mismatch"
             try:
@@ -2703,7 +2721,7 @@ def main() -> int:
                 "installedCli": cli_identity,
                 "runningHubImages": runtime,
                 "expectedDiagnosticImageConfigDigest": expected_config or None,
-                "runningDiagnosticImageVerified": runtime_image_verified,
+                "keycloakImageVerified": runtime_image_verified,
                 "managementConfiguration": {
                     "scheme": "https (inherited from the main Keycloak TLS listener)",
                     "port": 9000,
@@ -3318,6 +3336,18 @@ def main() -> int:
                     f"(failedBoundary={first_failure['failedBoundary']}); readiness-control result was preserved"
                 )
         elif "postgres" in selected:
+            database_readiness = wait_for_keycloak_database_readiness(
+                boundary="postgres_restart_database_ready",
+            )
+            checkpoint_journey("keycloak_auth_timeline", "postgres_database_readiness_satisfied", {
+                "restartRequestedAt": postgres_restart_requested_at.isoformat(),
+                **database_readiness,
+            })
+            runtime_after_readiness = collect_journey_runtime_images(contexts)
+            checkpoint_journey("hub_agent_restart", "runtime_identities_after_database_readiness",
+                               runtime_after_readiness)
+            if not runtime_image_bundle_matches(runtime_bundle, runtime_after_readiness):
+                raise RuntimeError("Runtime image bundle changed during the database-readiness wait")
             postgres_auth, postgres_auth_elapsed = verify_auth_boundary("postgres_ready")
             checkpoint_journey("keycloak_auth_timeline", "postgres_restart_authentication", {
                 "result": "PASS", "elapsedSeconds": postgres_auth_elapsed,
@@ -3329,6 +3359,9 @@ def main() -> int:
             run(["kubectl", "--context", contexts[HUB], "-n", NAMESPACE, "rollout", "status", "deployment/kordex-api", "--timeout=180s"], timeout=240)
             checkpoint_journey("hub_agent_restart", "api_restart_ready", {"rolloutReady": True})
             record_keycloak_database_health("api_ready")
+            api_database_readiness = wait_for_keycloak_database_readiness(boundary="api_restart_authentication")
+            checkpoint_journey("keycloak_auth_timeline", "api_database_readiness_satisfied",
+                               api_database_readiness)
             checkpoint_journey("hub_agent_restart", "runtime_identities_after_api_restart",
                                collect_journey_runtime_images(contexts))
             api_auth, api_auth_elapsed = verify_auth_boundary("api_ready")
@@ -3369,6 +3402,11 @@ def main() -> int:
             run(["kubectl", "--context", contexts[SPOKES[0]], "-n", "kordex-system", "rollout", "status", f"deployment/{first_agent_name}", "--timeout=180s"], timeout=240)
             checkpoint_journey("hub_agent_restart", "agent_restart_ready", {"rolloutReady": True})
             record_keycloak_database_health("agent_ready")
+            agent_database_readiness = wait_for_keycloak_database_readiness(
+                boundary="agent_restart_authentication",
+            )
+            checkpoint_journey("keycloak_auth_timeline", "agent_database_readiness_satisfied",
+                               agent_database_readiness)
             checkpoint_journey("hub_agent_restart", "runtime_identities_after_agent_restart",
                                collect_journey_runtime_images(contexts))
             agent_auth, agent_auth_elapsed = verify_auth_boundary(
@@ -3531,8 +3569,9 @@ def main() -> int:
                     record,
                     expected_image=os.environ["KORDEX_QS_KEYCLOAK_DIAGNOSTIC_IMAGE"],
                     expected_config_digest=os.environ["KORDEX_QS_KEYCLOAK_DIAGNOSTIC_CONFIG"],
+                    expected_source_revision=SOURCE_SHA,
                 ):
-                    raise RuntimeError("Running Keycloak diagnostic image does not match its exact verified build")
+                    raise RuntimeError("Running Keycloak health image does not match its exact verified source build")
                 diagnostic_keycloak_records.append(record)
                 continue
             component = source_component(declared)
@@ -3563,7 +3602,10 @@ def main() -> int:
         supporting_in_runtime = {record["declaredImage"] for record in all_runtime
                                  if not source_component(record["declaredImage"])
                                  and record["declaredImage"] != os.environ.get("KORDEX_QS_KEYCLOAK_DIAGNOSTIC_IMAGE")}
-        locked_supporting = {row["reference"] for row in QUICKSTART_LOCK["images"].values()}
+        locked_supporting = expected_supporting_runtime_images(
+            QUICKSTART_LOCK["images"],
+            keycloak_replaced_by_diagnostic=KEYCLOAK_VARIANT == "db-health",
+        )
         if supporting_in_runtime != locked_supporting:
             raise RuntimeError("Runtime image verification did not cover exactly the three digest-pinned Quickstart dependencies")
         expected_build_revisions = {record["sourceRevision"] for record in all_runtime

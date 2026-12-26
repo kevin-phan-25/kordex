@@ -125,19 +125,31 @@ class QuickstartRestartMatrixTests(unittest.TestCase):
     def test_diagnostic_keycloak_runtime_requires_exact_reference_and_config(self) -> None:
         image = "localhost:5000/kordex-keycloak-diagnostic:ci"
         config = "sha256:" + "a" * 64
-        record = {"container": "keycloak", "declaredImage": image, "imageConfigDigest": config}
+        source = "a" * 40
+        record = {"container": "keycloak", "declaredImage": image, "imageConfigDigest": config,
+                  "sourceRevision": source}
         self.assertTrue(is_verified_diagnostic_keycloak_runtime(
-            record, expected_image=image, expected_config_digest=config,
+            record, expected_image=image, expected_config_digest=config, expected_source_revision=source,
         ))
         self.assertFalse(is_verified_diagnostic_keycloak_runtime(
             record, expected_image="localhost:5000/other:ci", expected_config_digest=config,
+            expected_source_revision=source,
         ))
         self.assertFalse(is_verified_diagnostic_keycloak_runtime(
             {**record, "imageConfigDigest": "sha256:" + "b" * 64},
-            expected_image=image, expected_config_digest=config,
+            expected_image=image, expected_config_digest=config, expected_source_revision=source,
         ))
         self.assertFalse(is_verified_diagnostic_keycloak_runtime(
             {**record, "container": "api"}, expected_image=image, expected_config_digest=config,
+            expected_source_revision=source,
+        ))
+        self.assertFalse(is_verified_diagnostic_keycloak_runtime(
+            {**record, "sourceRevision": "b" * 40}, expected_image=image,
+            expected_config_digest=config, expected_source_revision=source,
+        ))
+        self.assertFalse(is_verified_diagnostic_keycloak_runtime(
+            {**record, "sourceRevision": "b" * 40}, expected_image=image,
+            expected_config_digest=config, expected_source_revision=source,
         ))
 
     def test_runtime_bundle_comparison_binds_immutable_image_provenance(self) -> None:

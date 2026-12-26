@@ -14,6 +14,7 @@ from tests.integration.quickstart_journey_evidence import (
     keycloak_diagnostic_window_start,
     run_browser_aware_status_command,
     dashboard_cluster_snapshot_baseline,
+    expected_supporting_runtime_images,
     summarize_agent_deployment_readiness,
     sanitize_auth_dependency_runtime,
     sanitize_status_evidence,
@@ -28,6 +29,25 @@ from scripts.quickstart_browser_launcher import oidc_response_observation
 
 
 class QuickstartStatusEvidenceTests(unittest.TestCase):
+    def test_diagnostic_keycloak_replaces_locked_runtime_but_keeps_base_provenance_separate(self) -> None:
+        locks = {
+            "postgres": {"reference": "example/postgres@sha256:postgres"},
+            "keycloak": {"reference": "example/keycloak@sha256:keycloak"},
+            "edge": {"reference": "example/edge@sha256:edge"},
+        }
+        locked = expected_supporting_runtime_images(locks, keycloak_replaced_by_diagnostic=False)
+        diagnostic = expected_supporting_runtime_images(locks, keycloak_replaced_by_diagnostic=True)
+        self.assertEqual(locked, {row["reference"] for row in locks.values()})
+        self.assertEqual(diagnostic, {locks["postgres"]["reference"], locks["edge"]["reference"]})
+        self.assertNotIn(locks["keycloak"]["reference"], diagnostic)
+
+    def test_diagnostic_runtime_expected_images_fail_closed_without_locked_keycloak(self) -> None:
+        with self.assertRaises(ValueError):
+            expected_supporting_runtime_images(
+                {"postgres": {"reference": "example/postgres@sha256:postgres"}},
+                keycloak_replaced_by_diagnostic=True,
+            )
+
     def test_minimal_oidc_failure_fallback_is_secret_free_and_preserves_detailed_evidence(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)

@@ -127,6 +127,32 @@ def summarize_agent_deployment_readiness(
         "pods": pod_states,
     }
 
+
+def expected_supporting_runtime_images(
+    image_locks: object, *, keycloak_replaced_by_diagnostic: bool,
+) -> set[str]:
+    """Return locked supporting images expected to appear as workload runtimes.
+
+    The database-health diagnostic Keycloak image replaces the locked Keycloak
+    runtime. Its separate build evidence binds it to the locked base image, so
+    that base must not also be required as a running workload image.
+    """
+    if not isinstance(image_locks, Mapping) or not image_locks:
+        raise ValueError("Quickstart image locks are missing")
+    references = {
+        row.get("reference") for row in image_locks.values()
+        if isinstance(row, Mapping) and isinstance(row.get("reference"), str)
+    }
+    if len(references) != len(image_locks):
+        raise ValueError("Quickstart image locks contain an invalid reference")
+    if keycloak_replaced_by_diagnostic:
+        keycloak = image_locks.get("keycloak")
+        reference = keycloak.get("reference") if isinstance(keycloak, Mapping) else None
+        if not isinstance(reference, str) or reference not in references:
+            raise ValueError("Locked Keycloak image is unavailable for diagnostic replacement")
+        references.remove(reference)
+    return references
+
 def summarize_oidc_browser_cookie_state(cookies: object) -> dict[str, Any]:
     """Record only presence booleans for Keycloak session cookies; never values or names."""
     if not isinstance(cookies, list):

@@ -26,16 +26,19 @@ class QuickstartPreflightWorkflowTests(unittest.TestCase):
         cls.evidence_text = (ROOT / "tests/integration/quickstart_journey_evidence.py").read_text(encoding="utf-8")
         cls.restart_matrix_text = RESTART_MATRIX_PATH.read_text(encoding="utf-8")
 
-    def test_diagnostic_branch_builds_and_runs_db_health_preflight(self) -> None:
-        diagnostic_branch_selector = self.job["env"]["KORDEX_QS_DIAGNOSTIC_BRANCH_RUN"]
-        self.assertIn("integration/quickstart-restart-matrix", diagnostic_branch_selector)
-        self.assertIn("github.event_name == 'push'", diagnostic_branch_selector)
-        self.assertIn("github.head_ref == 'integration/quickstart-restart-matrix'", diagnostic_branch_selector)
+    def test_normal_customer_journey_uses_locked_runtime_and_requires_preflight(self) -> None:
         diagnostic_build = next(
             step for step in self.job["steps"]
-            if step.get("name") == "Build isolated Keycloak database-health diagnostic derivative"
+            if step.get("name") == "Build source-bound Keycloak database-health diagnostic derivative"
         )
-        self.assertIn("KORDEX_QS_DIAGNOSTIC_BRANCH_RUN", diagnostic_build["if"])
+        self.assertEqual(
+            diagnostic_build["if"],
+            "github.event_name == 'workflow_dispatch' && inputs.keycloak_variant == 'db-health'",
+        )
+        self.assertIn("health-enabled=true --metrics-enabled=true", diagnostic_build["run"])
+        self.assertIn("FROM %s", diagnostic_build["run"])
+        self.assertIn("org.opencontainers.image.revision=$GITHUB_SHA", diagnostic_build["run"])
+        self.assertIn("org.opencontainers.image.base.name=$locked_image", diagnostic_build["run"])
         journey = next(
             step for step in self.job["steps"]
             if step.get("run") == "python3 tests/integration/quickstart_customer_journey.py"
@@ -46,10 +49,21 @@ class QuickstartPreflightWorkflowTests(unittest.TestCase):
         self.assertFalse(any("continue-on-error" in step for step in self.job["steps"]))
         self.assertIn("KORDEX_QS_MANAGEMENT_PREFLIGHT_GATE", journey["env"])
         self.assertIn("KORDEX_QS_KEYCLOAK_VARIANT", journey["env"])
-        self.assertIn("env.KORDEX_QS_DIAGNOSTIC_BRANCH_RUN", journey["env"]["KORDEX_QS_MANAGEMENT_PREFLIGHT_GATE"])
+        event_config = self.workflow.get("on", self.workflow.get(True))
+        self.assertEqual(event_config["workflow_dispatch"]["inputs"]["keycloak_variant"]["default"], "locked")
+        self.assertEqual(journey["env"]["KORDEX_QS_KEYCLOAK_VARIANT"],
+                         "${{ github.event_name == 'workflow_dispatch' && inputs.keycloak_variant || 'locked' }}")
+        self.assertEqual(
+            journey["env"]["KORDEX_QS_MANAGEMENT_PREFLIGHT_GATE"],
+            "${{ (github.event_name != 'workflow_dispatch' || inputs.management_preflight_only == false) && 'true' || 'false' }}",
+        )
+        quickstart_source = (ROOT / "scripts/kordex_quickstart.py").read_text(encoding="utf-8")
+        self.assertIn('{"name": "KC_HEALTH_ENABLED", "value": "true"}', quickstart_source)
+        self.assertIn('{"name": "KC_METRICS_ENABLED", "value": "true"}', quickstart_source)
+        self.assertIn('"/health/ready", "port": "management", "scheme": "HTTPS"', quickstart_source)
 
     def test_manual_preflight_only_has_a_distinct_non_customer_check_name(self) -> None:
-        self.assertIn("Keycloak management DB-health preflight (diagnostic only)", self.job["name"])
+        self.assertIn("Keycloak management readiness preflight (diagnostic only)", self.job["name"])
         self.assertIn("Exact-source Quickstart customer journey", self.job["name"])
         self.assertIn("inputs.management_preflight_only == true", self.job["name"])
         artifact = next(step for step in self.job["steps"] if step.get("name") == "Retain sanitized exact-source customer journey evidence")
@@ -68,7 +82,7 @@ class QuickstartPreflightWorkflowTests(unittest.TestCase):
         self.assertIn('"keycloak-management-preflight.json"', self.journey_text)
         self.assertIn('"gate_passed_before_full_customer_journey"', self.journey_text)
 
-    def test_diagnostic_branch_runs_same_bundle_control_and_database_readiness_comparison(self) -> None:
+    def test_fault_comparison_is_an_explicit_experiment_and_normal_journey_uses_restart_scenario_input(self) -> None:
         event_config = self.workflow.get("on", self.workflow.get(True))
         dispatch = event_config["workflow_dispatch"]["inputs"]["restart_scenario"]
         self.assertIn("postgres-readiness-comparison", dispatch["options"])
@@ -77,14 +91,30 @@ class QuickstartPreflightWorkflowTests(unittest.TestCase):
             if step.get("run") == "python3 tests/integration/quickstart_customer_journey.py"
         )
         scenario_expression = journey["env"]["KORDEX_QS_RESTART_SCENARIO"]
-        self.assertIn("integration/quickstart-restart-matrix", self.job["env"]["KORDEX_QS_DIAGNOSTIC_BRANCH_RUN"])
-        self.assertIn("postgres-readiness-comparison", scenario_expression)
+        self.assertEqual(scenario_expression, "${{ github.event_name == 'workflow_dispatch' && inputs.restart_scenario || 'combined' }}")
+        self.assertEqual(dispatch["default"], "combined")
         self.assertIn("control_no_restart", self.journey_text)
         self.assertIn("postgres_restart_immediate", self.journey_text)
         self.assertIn("postgres_database_ready", self.journey_text)
         self.assertIn("wait_for_keycloak_database_readiness", self.journey_text)
         self.assertIn("Runtime image bundle changed", self.journey_text)
         self.assertIn("first_authorization_failure_preserved", self.journey_text)
+        self.assertNotIn("postgres-readiness-comparison') ||", scenario_expression)
+
+    def test_normal_restart_paths_wait_for_database_readiness_before_the_single_auth_attempt(self) -> None:
+        postgres_auth = self.journey_text.index('postgres_auth, postgres_auth_elapsed = verify_auth_boundary("postgres_ready")')
+        postgres_wait = self.journey_text.index('wait_for_keycloak_database_readiness(\n                boundary="postgres_restart_database_ready"', postgres_auth - 1400)
+        self.assertLess(postgres_wait, postgres_auth)
+        api_wait = self.journey_text.index('wait_for_keycloak_database_readiness(boundary="api_restart_authentication")')
+        api_auth = self.journey_text.index('api_auth, api_auth_elapsed = verify_auth_boundary("api_ready")')
+        self.assertLess(api_wait, api_auth)
+        agent_wait = self.journey_text.index(
+            'agent_database_readiness = wait_for_keycloak_database_readiness(\n'
+            '                boundary="agent_restart_authentication"'
+        )
+        agent_auth = self.journey_text.index('agent_auth, agent_auth_elapsed = verify_auth_boundary(')
+        self.assertLess(agent_wait, agent_auth)
+        self.assertIn('wait_for_keycloak_database_readiness(\n                boundary="postgres_restart_database_ready"', self.journey_text)
 
     def test_agent_restart_uses_one_cli_auth_check_then_authenticated_inventory_convergence(self) -> None:
         self.assertIn('verify_auth_boundary(\n                "agent_ready", enforce=False', self.journey_text)

@@ -6,7 +6,6 @@ from collections.abc import Callable, Mapping
 import http.client
 import json
 import math
-import math
 import re
 import socket
 import ssl
@@ -214,16 +213,20 @@ def keycloak_database_readiness_is_up(snapshot: Mapping[str, object]) -> bool:
 
 def is_verified_diagnostic_keycloak_runtime(
     record: Mapping[str, object], *, expected_image: str, expected_config_digest: str,
+    expected_source_revision: str,
 ) -> bool:
-    """Match only the explicitly built local diagnostic image by its verified config digest."""
+    """Match only the local health-enabled image with exact source and config identity."""
     return (
         isinstance(expected_image, str)
         and re.fullmatch(r"localhost:5000/kordex-keycloak-diagnostic:[A-Za-z0-9_.-]+", expected_image) is not None
         and isinstance(expected_config_digest, str)
         and re.fullmatch(r"sha256:[0-9a-f]{64}", expected_config_digest) is not None
+        and isinstance(expected_source_revision, str)
+        and re.fullmatch(r"[0-9a-f]{40}", expected_source_revision) is not None
         and record.get("container") == "keycloak"
         and record.get("declaredImage") == expected_image
         and record.get("imageConfigDigest") == expected_config_digest
+        and record.get("sourceRevision") == expected_source_revision
     )
 
 
