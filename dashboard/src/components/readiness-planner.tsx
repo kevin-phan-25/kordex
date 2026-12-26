@@ -53,9 +53,11 @@ export function executableCampaignActionForReadiness(op: ReadinessOperation): 'D
 export function ReadinessPlanner({
   initialSummary,
   canPlan,
+  organizationID,
 }: {
   initialSummary: FleetMaintenanceReadinessSummary | null
   canPlan: boolean
+  organizationID: string
 }) {
   const [operation, setOperation] = useState<ReadinessOperation>(initialSummary?.operation ?? 'DrainAndVerify')
   const [summary, setSummary] = useState<FleetMaintenanceReadinessSummary | null>(initialSummary)
@@ -113,7 +115,10 @@ export function ReadinessPlanner({
       }
       const response = await fetch('/api/kordex/maintenance-plans/dry-run', {
         method: 'POST',
-        headers: {'content-type': 'application/json'},
+        headers: {
+          'content-type': 'application/json',
+          'x-kordex-expected-organization': organizationID,
+        },
         body: JSON.stringify(payload),
       })
       const data = await response.json().catch(() => ({}))

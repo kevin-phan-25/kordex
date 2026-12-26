@@ -68,7 +68,7 @@ export default async function ReadinessPage({
           </>
         }
       />
-      <ReadinessPlanner initialSummary={initialSummary} canPlan={canPlan} />
+      <ReadinessPlanner initialSummary={initialSummary} canPlan={canPlan} organizationID={session.organizationID} />
     </Shell>
   )
 }

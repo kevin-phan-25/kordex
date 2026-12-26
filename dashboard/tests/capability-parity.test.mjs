@@ -164,10 +164,12 @@ test('source-level capability parity & fail-closed safety invariants hold', () =
   assert.match(campaignForm, /oldEntry\.k3sUpgradePlanDigest !== newEntry\.k3sUpgradePlanDigest/)
 
   // 3. Dry-run planner never allows NodeReboot or UpgradeKernel as standalone campaign actions
+  //    and binds dry-run POST requests to the active organization header
   const planner = readFileSync(resolve(srcRoot, 'components/readiness-planner.tsx'), 'utf8')
   assert.match(planner, /op === 'DrainAndVerify' \|\| op === 'UpgradePackages' \|\| op === 'UpgradeK3s'/)
   assert.match(planner, /\/api\/kordex\/maintenance-plans\/dry-run/)
   assert.match(planner, /\/api\/kordex\/maintenance-readiness/)
+  assert.match(planner, /'x-kordex-expected-organization':\s*organizationID/)
 
   // 4. Audit page preserves public key IDs while redacting real secrets
   const auditPage = readFileSync(resolve(srcRoot, 'app/audit/page.tsx'), 'utf8')
