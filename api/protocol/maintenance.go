@@ -186,16 +186,173 @@ type OperationReport struct {
 	UpgradeCheckpoint         *UpgradeCheckpoint         `json:"upgradeCheckpoint,omitempty"`
 	K3sUpgradeCheckpoint      *K3sUpgradeCheckpoint      `json:"k3sUpgradeCheckpoint,omitempty"`
 	ProviderUpgradeCheckpoint *ProviderUpgradeCheckpoint `json:"providerUpgradeCheckpoint,omitempty"`
+	SafetyEvidence            *OperationSafetyEvidence   `json:"safetyEvidence,omitempty"`
 	// AgentAttestation is a durable Ed25519 signature over this report and the
 	// digest of its exact signed maintenance permit. It authenticates the
 	// Agent's attestation of the Operator's accepted host evidence; it is not a
 	// host-held key or independent hardware attestation.
 	AgentAttestation *OperationReportAttestation `json:"agentAttestation,omitempty"`
+	// OperatorAttestation is a separate signature from the cluster-local
+	// Operator. It is required before terminal success or cancellation can
+	// release Hub reservations. It does not replace Agent authentication.
+	OperatorAttestation *OperationReportAttestation `json:"operatorAttestation,omitempty"`
+}
+
+// OperationSafetyEvidence is signed by the local Operator, whose public key is
+// pinned to the permanent cluster identity by the Hub. It binds the local
+// safety decision to the exact signed permit and terminal report sequence.
+// The evidence is an Operator assertion based on Kubernetes-local checks; it
+// is not hardware attestation.
+type OperationSafetyEvidence struct {
+	Kind              string      `json:"kind"`
+	OperationID       string      `json:"operationId"`
+	ClusterID         string      `json:"clusterId"`
+	ClusterUID        string      `json:"clusterUid"`
+	TargetNodeName    string      `json:"targetNodeName"`
+	TargetNodeUID     string      `json:"targetNodeUid"`
+	Action            string      `json:"action"`
+	FencingGeneration int64       `json:"fencingGeneration"`
+	Attempt           int         `json:"attempt"`
+	PermitDigest      string      `json:"permitDigest"`
+	ReportSequence    int64       `json:"reportSequence"`
+	VerifiedAt        metav1.Time `json:"verifiedAt"`
+	Conditions        []string    `json:"conditions"`
+}
+
+func (in *OperationSafetyEvidence) DeepCopyInto(out *OperationSafetyEvidence) {
+	*out = *in
+	if in.Conditions != nil {
+		out.Conditions = append([]string(nil), in.Conditions...)
+	}
+}
+
+func (in *OperationSafetyEvidence) DeepCopy() *OperationSafetyEvidence {
+	if in == nil {
+		return nil
+	}
+	out := new(OperationSafetyEvidence)
+	in.DeepCopyInto(out)
+	return out
+}
+
+const (
+	OperationSafetyNoMutation       = "NoMutation"
+	OperationSafetyLocalRestored    = "LocalSafetyRestored"
+	OperationSafetyProviderVerified = "ProviderStateVerified"
+)
+
+// ValidateOperationSafetyEvidence checks the structural bindings and the
+// action-specific safety claims. The Hub separately verifies the Operator
+// signature using the currently pinned cluster key.
+func ValidateOperationSafetyEvidence(e OperationSafetyEvidence, report OperationReport, permit MaintenancePermit, permitDigest string) error {
+	if e.OperationID != permit.OperationID || e.OperationID != report.OperationID ||
+		e.ClusterID != permit.ClusterID || e.ClusterUID != permit.ClusterUID ||
+		e.TargetNodeName != permit.NodeName || e.TargetNodeUID != permit.NodeUID ||
+		e.Action != permit.Action || e.FencingGeneration != permit.FencingGeneration ||
+		e.Attempt != operationAttempt(permit) || e.PermitDigest != permitDigest ||
+		e.ReportSequence != report.Sequence || e.VerifiedAt.IsZero() {
+		return fmt.Errorf("operation safety evidence binding mismatch")
+	}
+	switch e.Kind {
+	case OperationSafetyNoMutation:
+		if report.Phase != "Succeeded" && report.Phase != "Cancelled" && report.Phase != "Failed" {
+			return fmt.Errorf("no-mutation evidence requires a terminal report")
+		}
+		if permit.Action != ValidateOnly && report.Phase != "Cancelled" && report.Phase != "Failed" {
+			return fmt.Errorf("no-mutation evidence is not valid for this action outcome")
+		}
+		if len(e.Conditions) != 1 || e.Conditions[0] != "NoMutationObserved" {
+			return fmt.Errorf("no-mutation evidence conditions are invalid")
+		}
+		for _, event := range report.Events {
+			switch event.Phase {
+			case "Cordoning", "Draining", "Executing", "Rebooting", "VerifyingNode", "VerifyingWorkloads", "Uncordoning", "RecoveryRequired":
+				return fmt.Errorf("report contains a mutation or recovery phase")
+			}
+		}
+	case OperationSafetyLocalRestored:
+		if report.Phase != "Succeeded" && report.Phase != "Cancelled" && report.Phase != "Failed" {
+			return fmt.Errorf("restoration evidence requires a terminal report")
+		}
+		if permit.Action == ValidateOnly || permit.Action == UpgradeNodePool {
+			return fmt.Errorf("local restoration evidence is not valid for this action")
+		}
+		if !exactSafetyConditions(e.Conditions, "CordonRestored", "NodeReady", "WorkloadsRecovered", "StorageHealthy", "QuorumHealthy") {
+			return fmt.Errorf("local restoration evidence is incomplete")
+		}
+		if !reportContainsPhase(report, "Cordoning") || !reportContainsPhase(report, "Uncordoning") ||
+			(!reportContainsPhase(report, "VerifyingWorkloads") && !reportContainsPhase(report, "RecoveryRequired")) {
+			return fmt.Errorf("local restoration evidence lacks a mutation and recovery path")
+		}
+	case OperationSafetyProviderVerified:
+		if report.Phase != "Succeeded" && report.Phase != "Cancelled" || permit.Action != UpgradeNodePool {
+			return fmt.Errorf("provider evidence is not valid for this action outcome")
+		}
+		if !exactSafetyConditions(e.Conditions, "ProviderOperationTerminal", "ProviderVersionVerified", "WorkloadsRecovered") {
+			return fmt.Errorf("provider evidence is incomplete")
+		}
+		if !reportContainsPhase(report, "Executing") || !reportContainsPhase(report, "VerifyingWorkloads") {
+			return fmt.Errorf("provider evidence lacks operation verification phases")
+		}
+		if report.ProviderUpgradeCheckpoint == nil || report.ProviderUpgradeCheckpoint.Validate() != nil ||
+			(report.Phase == "Succeeded" && report.ProviderUpgradeCheckpoint.Phase != "Succeeded") ||
+			(report.Phase == "Cancelled" && report.ProviderUpgradeCheckpoint.Phase != "Cancelled") {
+			return fmt.Errorf("provider evidence lacks a matching terminal provider checkpoint")
+		}
+	default:
+		return fmt.Errorf("unknown operation safety evidence kind")
+	}
+	return nil
+}
+
+func reportContainsPhase(report OperationReport, phase string) bool {
+	for _, event := range report.Events {
+		if event.Phase == phase {
+			return true
+		}
+	}
+	return false
+}
+
+func exactSafetyConditions(got []string, want ...string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	seen := make(map[string]bool, len(got))
+	for _, value := range got {
+		if seen[value] {
+			return false
+		}
+		seen[value] = true
+	}
+	for _, value := range want {
+		if !seen[value] {
+			return false
+		}
+	}
+	return true
+}
+
+func operationAttempt(permit MaintenancePermit) int {
+	if permit.Attempt > 0 {
+		return permit.Attempt
+	}
+	return 1
+}
+
+func validMaintenanceAction(action string) bool {
+	switch action {
+	case ValidateOnly, DrainAndVerify, UpgradePackages, UpgradeNodePool, UpgradeK3s:
+		return true
+	default:
+		return false
+	}
 }
 
 // OperationReportAttestation makes a maintenance report independently
 // verifiable after the request's transport signature and nonce have expired.
-// The signing key is the existing short-lived Agent identity key.
+// AgentAttestation uses the Agent identity key; OperatorAttestation uses the
+// separately domain-separated cluster-local Operator key.
 type OperationReportAttestation struct {
 	KeyID        string `json:"keyId"`
 	PermitDigest string `json:"permitDigest"`
@@ -203,6 +360,7 @@ type OperationReportAttestation struct {
 }
 
 const OperationReportAttestationDomain = "kordex.operation-report.v1\n"
+const OperatorOperationReportAttestationDomain = "kordex.operation-report.operator.v1\n"
 
 type operationReportSigningEnvelope struct {
 	PermitDigest string          `json:"permitDigest"`
@@ -226,6 +384,22 @@ func SignOperationReport(report OperationReport, permitDigest string, key ed2551
 	return report, nil
 }
 
+// SignOperatorOperationReport adds the independent local Operator signature
+// used to authorize terminal reservation release.
+func SignOperatorOperationReport(report OperationReport, permitDigest string, key ed25519.PrivateKey) (OperationReport, error) {
+	if len(key) != ed25519.PrivateKeySize || !ValidSHA256Digest(permitDigest) || report.SafetyEvidence == nil {
+		return report, fmt.Errorf("invalid operation safety report signer or evidence")
+	}
+	public := key.Public().(ed25519.PublicKey)
+	keyID := KeyID(public)
+	payload, err := operationReportSigningBytes(report, permitDigest, keyID)
+	if err != nil {
+		return report, err
+	}
+	report.OperatorAttestation = &OperationReportAttestation{KeyID: keyID, PermitDigest: permitDigest, Signature: Proof(key, append([]byte(OperatorOperationReportAttestationDomain), payload...))}
+	return report, nil
+}
+
 // VerifyOperationReportAttestation checks the detached report signature using
 // the public key already registered for the authenticated Agent identity.
 func VerifyOperationReportAttestation(report OperationReport, permitDigest string, public ed25519.PublicKey) bool {
@@ -236,10 +410,17 @@ func VerifyOperationReportAttestation(report OperationReport, permitDigest strin
 	return err == nil && VerifyProof(public, append([]byte(OperationReportAttestationDomain), payload...), report.AgentAttestation.Signature)
 }
 
-func operationReportSigningBytes(report OperationReport, permitDigest, keyID string) ([]byte, error) {
-	if report.AgentAttestation != nil {
-		report.AgentAttestation = nil
+func VerifyOperatorOperationReportAttestation(report OperationReport, permitDigest string, public ed25519.PublicKey) bool {
+	if report.OperatorAttestation == nil || len(public) != ed25519.PublicKeySize || report.OperatorAttestation.KeyID != KeyID(public) || report.OperatorAttestation.PermitDigest != permitDigest {
+		return false
 	}
+	payload, err := operationReportSigningBytes(report, permitDigest, report.OperatorAttestation.KeyID)
+	return err == nil && VerifyProof(public, append([]byte(OperatorOperationReportAttestationDomain), payload...), report.OperatorAttestation.Signature)
+}
+
+func operationReportSigningBytes(report OperationReport, permitDigest, keyID string) ([]byte, error) {
+	report.AgentAttestation = nil
+	report.OperatorAttestation = nil
 	return json.Marshal(operationReportSigningEnvelope{PermitDigest: permitDigest, KeyID: keyID, Report: report})
 }
 
@@ -397,6 +578,26 @@ func (r OperationReport) Validate() bool {
 			return false
 		}
 	}
+	if r.OperatorAttestation != nil {
+		signature, err := base64.RawStdEncoding.DecodeString(r.OperatorAttestation.Signature)
+		if !ValidSHA256Digest(r.OperatorAttestation.KeyID) || !ValidSHA256Digest(r.OperatorAttestation.PermitDigest) || err != nil || len(signature) != ed25519.SignatureSize {
+			return false
+		}
+	}
+	if r.SafetyEvidence != nil {
+		e := r.SafetyEvidence
+		if e.Kind == "" || !ValidUUID(e.OperationID) || !ValidUUID(e.ClusterID) || e.ClusterUID == "" || len(e.ClusterUID) > 128 ||
+			!validName(e.TargetNodeName, 253) || e.TargetNodeUID == "" || len(e.TargetNodeUID) > 128 ||
+			!validMaintenanceAction(e.Action) || e.FencingGeneration < 0 || e.Attempt < 1 || !ValidSHA256Digest(e.PermitDigest) ||
+			e.ReportSequence < 1 || e.VerifiedAt.IsZero() || len(e.Conditions) > 8 {
+			return false
+		}
+		for _, condition := range e.Conditions {
+			if len(condition) == 0 || len(condition) > 64 {
+				return false
+			}
+		}
+	}
 	last := int64(0)
 	for i, e := range r.Events {
 		if e.Sequence != last+1 || e.Sequence > r.Sequence || !ValidPhase(e.Phase) || len(e.Reason) > 128 || len(e.ResourceUID) > 128 || e.Time.IsZero() {
@@ -465,6 +666,11 @@ func (r OperationReport) ValidateAt(now time.Time, allowedFutureSkew time.Durati
 		return false
 	}
 	latest := now.Add(allowedFutureSkew)
+	if r.SafetyEvidence != nil {
+		if r.SafetyEvidence.VerifiedAt.After(latest) || len(r.Events) == 0 || r.SafetyEvidence.VerifiedAt.Before(&r.Events[len(r.Events)-1].Time) {
+			return false
+		}
+	}
 	for _, event := range r.Events {
 		if event.Time.Time.After(latest) {
 			return false

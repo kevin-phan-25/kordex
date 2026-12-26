@@ -83,7 +83,13 @@ func (s *Store) SetConcurrencyPolicy(ctx context.Context, org string, expected i
 	return policy, tx.Commit(ctx)
 }
 func cleanupReservations(ctx context.Context, tx pgx.Tx, org string) error {
-	_, err := tx.Exec(ctx, `UPDATE operation_reservations r SET released_at=now() FROM node_operations o WHERE o.id=r.operation_id AND r.organization_id=$1 AND r.released_at IS NULL AND o.phase IN ('Succeeded','Failed','Cancelled')`, org)
+	// A terminal phase is not itself evidence that local or provider safety was
+	// restored. Cleanup is limited to commands that were never delivered and
+	// have no report; delivered operations release through validated report
+	// processing in SyncNodeOperations.
+	_, err := tx.Exec(ctx, `UPDATE operation_reservations r SET released_at=now() FROM node_operations o
+		WHERE o.id=r.operation_id AND r.organization_id=$1 AND r.released_at IS NULL
+		AND o.phase IN ('Failed','Cancelled') AND o.delivered_at IS NULL AND o.sequence=0`, org)
 	return err
 }
 
@@ -92,7 +98,7 @@ func cleanupReservations(ctx context.Context, tx pgx.Tx, org string) error {
 func checkCapacity(ctx context.Context, tx pgx.Tx, org, fleet, site, zone, cluster, node string, limits campaign.Limits, campaignID *string) error {
 	var organizationCount, fleetCount, siteCount, zoneCount, clusterCount, nodeCount int
 	err := tx.QueryRow(ctx, `SELECT count(*),count(*) FILTER(WHERE r.fleet_id=$2),count(*) FILTER(WHERE r.site_id=$3),count(*) FILTER(WHERE $4='' OR r.zone_id='' OR r.zone_id=$4),count(*) FILTER(WHERE r.cluster_id=$5),count(*) FILTER(WHERE r.cluster_id=$5 AND r.node_uid=$6)
- FROM operation_reservations r JOIN node_operations o ON o.id=r.operation_id WHERE r.organization_id=$1 AND r.released_at IS NULL AND o.phase NOT IN ('Succeeded','Failed','Cancelled') AND ($7::uuid IS NULL OR r.campaign_id=$7)`, org, fleet, site, zone, cluster, node, campaignID).Scan(&organizationCount, &fleetCount, &siteCount, &zoneCount, &clusterCount, &nodeCount)
+	 FROM operation_reservations r JOIN node_operations o ON o.id=r.operation_id WHERE r.organization_id=$1 AND r.released_at IS NULL AND ($7::uuid IS NULL OR r.campaign_id=$7)`, org, fleet, site, zone, cluster, node, campaignID).Scan(&organizationCount, &fleetCount, &siteCount, &zoneCount, &clusterCount, &nodeCount)
 	if err != nil {
 		return err
 	}
@@ -128,7 +134,7 @@ func checkCapacity(ctx context.Context, tx pgx.Tx, org, fleet, site, zone, clust
 	var already bool
 	err = tx.QueryRow(ctx, `WITH unavailable AS (
  SELECT n.cluster_id,n.uid FROM nodes n JOIN clusters c ON c.id=n.cluster_id WHERE c.organization_id=$1 AND c.site_id=$2 AND c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL AND n.present AND NOT coalesce((n.inventory->>'controlPlane')::boolean,false) AND NOT coalesce((n.inventory->>'ready')::boolean,false)
- UNION SELECT r.cluster_id,r.node_uid FROM operation_reservations r JOIN node_operations o ON o.id=r.operation_id WHERE r.organization_id=$1 AND r.site_id=$2 AND r.released_at IS NULL AND o.phase NOT IN ('Succeeded','Failed','Cancelled'))
+	 UNION SELECT r.cluster_id,r.node_uid FROM operation_reservations r WHERE r.organization_id=$1 AND r.site_id=$2 AND r.released_at IS NULL)
  SELECT count(*),coalesce(bool_or(cluster_id=$3 AND uid=$4),false) FROM unavailable`, org, site, cluster, node).Scan(&unavailable, &already)
 	if err != nil {
 		return err

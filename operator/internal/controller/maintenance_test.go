@@ -301,6 +301,10 @@ func newFixture(t *testing.T, action string) *fixture {
 		t.Fatal(err)
 	}
 	f.key = key
+	_, operatorSigner, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
 	request := protocol.MaintenanceRequest{OperationID: testOperation, NodeName: "worker1", NodeUID: "worker1-uid", Action: action, Policy: protocol.PolicyReference{Name: "safe-workers", UID: "policy-uid", Generation: 1}}
 	if action == protocol.UpgradeK3s {
 		request.K3sTransition = &protocol.K3sUpgradeTransition{NodeRole: "agent", CurrentNodeVersion: "v1.36.6+k3s1", TargetVersion: "v1.36.7+k3s1", ControlPlaneVersions: []string{"v1.36.7+k3s1"}}
@@ -317,7 +321,7 @@ func newFixture(t *testing.T, action string) *fixture {
 	f.client = fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&operations.NodeMaintenance{}, &operations.MaintenancePolicy{}, &corev1.Node{}, &corev1.Pod{}, &appsv1.Deployment{}, &policyv1.PodDisruptionBudget{}).WithObjects(objects...).Build()
 	f.name = client.ObjectKeyFromObject(m)
 	checker := &safety.Checker{Reader: f.client, Storage: safety.StatelessStorage{Reader: f.client}, Quorum: safety.WorkerOnlyQuorum{}, API: f.health, Now: func() time.Time { return f.now }}
-	f.r = &Reconciler{Client: f.client, Reader: f.client, Checker: checker, Evictor: testEvictor{f}, Keys: map[string]ed25519.PublicKey{protocol.KeyID(public): public}, ClusterID: testCluster, LeaseProtection: testLeaseProtection{}, Now: func() time.Time { return f.now }}
+	f.r = &Reconciler{Client: f.client, Reader: f.client, Checker: checker, Evictor: testEvictor{f}, Keys: map[string]ed25519.PublicKey{protocol.KeyID(public): public}, OperatorSigner: operatorSigner, ClusterID: testCluster, LeaseProtection: testLeaseProtection{}, Now: func() time.Time { return f.now }}
 	return f
 }
 
@@ -530,7 +534,12 @@ func (f *fixture) node() *corev1.Node {
 func TestValidationAndReplayReceipt(t *testing.T) {
 	f := newFixture(t, protocol.ValidateOnly)
 	m := f.until("Succeeded")
-	f.step()
+	m = f.step()
+	report := reportFromMaintenance(&m)
+	if m.Status.SafetyEvidence == nil || m.Status.SafetyEvidence.Kind != protocol.OperationSafetyNoMutation ||
+		m.Status.OperatorAttestation == nil || !protocol.VerifyOperatorOperationReportAttestation(report, m.Spec.Command().Digest(), f.r.OperatorSigner.Public().(ed25519.PublicKey)) {
+		t.Fatal("ValidateOnly completion was not independently attested before local reservation release")
+	}
 	if f.evictions != 0 || f.node().Spec.Unschedulable {
 		t.Fatal("validation performed a disruption")
 	}
@@ -547,6 +556,25 @@ func TestValidationAndReplayReceipt(t *testing.T) {
 	blocked := f.until("Failed")
 	if blocked.Status.Reason != "DuplicateOperation" {
 		t.Fatalf("replay not rejected: %+v", blocked.Status)
+	}
+}
+
+func TestTerminalSafetySignerUnavailableKeepsLocalReservation(t *testing.T) {
+	f := newFixture(t, protocol.ValidateOnly)
+	m := f.until("Succeeded")
+	f.r.OperatorSigner = nil
+	if err := f.r.finish(f.ctx, &m); err == nil {
+		t.Fatal("terminal operation released its reservation without an Operator signer")
+	}
+	var lease coordinationv1.Lease
+	if err := f.client.Get(f.ctx, types.NamespacedName{Namespace: protocol.SlotNamespace, Name: protocol.SlotLease}, &lease); err != nil {
+		t.Fatal(err)
+	}
+	if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != string(m.UID) {
+		t.Fatal("local maintenance reservation was released without signed safety evidence")
+	}
+	if m.Status.SafetyEvidence != nil || m.Status.OperatorAttestation != nil {
+		t.Fatal("missing signer caused synthetic Operator evidence to be written")
 	}
 }
 
@@ -1234,6 +1262,48 @@ func TestSignedHubCancellationRecoversOwnedCordon(t *testing.T) {
 	f.until("Cancelled")
 	if f.node().Spec.Unschedulable || f.evictions != 0 {
 		t.Fatal("cancellation did not safely recover without further eviction")
+	}
+}
+
+func TestSignedCancellationBeforeFirstReconcileProducesAttestedNoMutationReceipt(t *testing.T) {
+	f := newFixture(t, protocol.DrainAndVerify)
+	m := f.get()
+	if m.Status.OperationID != "" || m.Status.Sequence != 0 {
+		t.Fatalf("fixture operation was reconciled before cancellation: status=%+v", m.Status)
+	}
+	control, err := protocol.SignCancellation(testOperation, testCluster, m.Spec.Command().Digest(), f.now, f.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(control)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Finalizers = append(m.Finalizers, Finalizer)
+	m.Annotations = map[string]string{protocol.CancellationAnnotation: string(data)}
+	if err := f.client.Update(f.ctx, &m); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := f.r.Reconcile(f.ctx, ctrl.Request{NamespacedName: f.name}); err != nil {
+		t.Fatal(err)
+	}
+	cancelled := f.get()
+	if cancelled.Status.Phase != "Cancelled" || cancelled.Status.OperationID != testOperation ||
+		cancelled.Status.TargetNodeName != "worker1" || cancelled.Status.TargetNodeUID != "worker1-uid" {
+		t.Fatalf("pre-mutation cancellation did not persist the signed operation identity: status=%+v", cancelled.Status)
+	}
+	if err := f.r.attestTerminalSafety(f.ctx, &cancelled); err != nil {
+		t.Fatalf("pre-mutation cancellation did not produce a terminal safety receipt: %v", err)
+	}
+	report := reportFromMaintenance(&cancelled)
+	if cancelled.Status.SafetyEvidence == nil || cancelled.Status.SafetyEvidence.Kind != protocol.OperationSafetyNoMutation ||
+		cancelled.Status.OperatorAttestation == nil || !protocol.VerifyOperatorOperationReportAttestation(
+		report, cancelled.Spec.Command().Digest(), f.r.OperatorSigner.Public().(ed25519.PublicKey)) {
+		t.Fatal("pre-mutation cancellation did not receive a correctly bound Operator attestation")
+	}
+	if f.node().Spec.Unschedulable || f.evictions != 0 {
+		t.Fatal("pre-mutation cancellation performed disruptive work")
 	}
 }
 

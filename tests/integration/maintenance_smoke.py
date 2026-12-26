@@ -28,6 +28,8 @@ import signal
 import ssl
 import yaml
 from smoke_diagnostics import (
+    admission_service_drained,
+    admission_service_snapshot,
     agent_inventory_sync_logged,
     create_private_evidence_directory,
     inventory_label_absent,
@@ -379,9 +381,42 @@ def admission_service_ready():
             return True
     return False
 
+last_admission_state = {}
+
+def admission_service_unavailable():
+    global last_admission_state
+    selector = 'app.kubernetes.io/name=kordex-operator,app.kubernetes.io/instance=smoke'
+    pod_result = subprocess.run([kubectl, '-n', namespace, 'get', 'pods', '-l', selector, '-o', 'json'],
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if pod_result.returncode != 0:
+        raise RuntimeError('could not query admission Pods: '+pod_result.stderr[-1000:])
+    slice_result = subprocess.run([kubectl, '-n', namespace, 'get', 'endpointslices.discovery.k8s.io',
+        '-l', 'kubernetes.io/service-name=smoke-operator-admission', '-o', 'json'],
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if slice_result.returncode != 0:
+        raise RuntimeError('could not query admission EndpointSlices: '+slice_result.stderr[-1000:])
+    try:
+        pod_list = json.loads(pod_result.stdout)
+        slice_list = json.loads(slice_result.stdout)
+        if not isinstance(pod_list, dict) or not isinstance(pod_list.get('items'), list):
+            raise ValueError('invalid Pod list')
+        if not isinstance(slice_list, dict) or not isinstance(slice_list.get('items'), list):
+            raise ValueError('invalid EndpointSlice list')
+        pods = pod_list['items']
+        endpoint_slices = slice_list['items']
+    except (json.JSONDecodeError, ValueError) as error:
+        raise RuntimeError('kubectl returned invalid admission availability JSON') from error
+    last_admission_state = admission_service_snapshot(pods, endpoint_slices)
+    return admission_service_drained(pods, endpoint_slices)
+
 def stop_operator():
     k('-n', namespace, 'scale', 'deployment/smoke-operator', '--replicas=0')
-    wait_for(lambda: not admission_service_ready())
+    try:
+        wait_for(admission_service_unavailable)
+    except RuntimeError as error:
+        raise RuntimeError(
+            f'{error}; sanitized admission endpoint state={json.dumps(last_admission_state, sort_keys=True)}'
+        ) from error
     # The API-server webhook is fail-closed even when the serving Pod is down.
     # Refresh the Lease object each attempt so a concurrent legitimate agent
     # renewal is reported as a conflict and does not mask the outage result.
@@ -1148,6 +1183,16 @@ func main() { _, key, err := ed25519.GenerateKey(rand.Reader); if err != nil { p
 
         active_registration_id = cluster_id
         agent_runtime_env = agent_env
+        # New maintenance admission requires a cluster-pinned Operator key so
+        # the Hub can validate terminal safety receipts. Provision it for both
+        # the bootstrap and OIDC variants of this disposable smoke fixture.
+        # The bootstrap bearer is an API bootstrap principal, not an
+        # organization membership, so grant it the administrator role through
+        # the supported membership API before pinning the key.
+        call('PUT', prefix+'/memberships', {'subject': 'bootstrap-admin', 'role': 'administrator'})
+        recovery_public_key = command(['openssl', 'pkey', '-in', str(recovery_signer_key), '-pubout'])
+        call('PUT', prefix+'/clusters/'+cluster_id+'/registration-recovery-operator-key',
+             {'publicKeyPem': recovery_public_key})
         if os.environ.get('KORDEX_SMOKE_REQUIRE_AUTHORIZED_RECOVERY') == 'true':
             # Exercise the production OIDC verifier, not bootstrap-token actor
             # impersonation. The local test issuer signs distinct subjects; the
@@ -1157,17 +1202,10 @@ func main() { _, key, err := ed25519.GenerateKey(rand.Reader); if err != nil { p
             if database_query.get('sslmode') != ['verify-full'] or not database_query.get('sslrootcert'):
                 raise RuntimeError('authorized recovery smoke requires PostgreSQL sslmode=verify-full with sslrootcert')
             operator_subject, approver_subject = str(uuid.uuid4()), str(uuid.uuid4())
-            # The legacy loopback bootstrap bearer is an API bootstrap
-            # principal, not an organization membership. Grant it an explicit
-            # disposable organization administrator role through the supported
-            # membership API before calling the administrator-only key pinning
-            # endpoint. Recovery authorization below uses only OIDC subjects.
-            call('PUT', prefix+'/memberships', {'subject': 'bootstrap-admin', 'role': 'administrator'})
+            # Recovery authorization uses distinct OIDC subjects; only the
+            # disposable Operator-key pin above uses the bootstrap principal.
             call('PUT', prefix+'/memberships', {'subject': operator_subject, 'role': 'operator'})
             call('PUT', prefix+'/memberships', {'subject': approver_subject, 'role': 'approver'})
-            recovery_public_key = command(['openssl', 'pkey', '-in', str(recovery_signer_key), '-pubout'])
-            call('PUT', prefix+'/clusters/'+cluster_id+'/registration-recovery-operator-key',
-                 {'publicKeyPem': recovery_public_key})
             issuer, issuer_ca, issuer_tls = tls_test_issuer(directory)
             stop(control_process)
             oidc_env = dict(env, KORDEX_LOCAL_DEVELOPMENT='false', KORDEX_OIDC_ISSUER=issuer,
@@ -1695,6 +1733,22 @@ func main() { _, key, err := ed25519.GenerateKey(rand.Reader); if err != nil { p
             return next((op for op in call('GET', operations_path)['items']
                          if op.get('campaignId')==campaign['id'] and op['deliveredAt']), None)
         offered = wait_for(offered_cancel_operation)
+        def local_cancel_operation():
+            try:
+                return json.loads(k('-n', namespace, 'get', 'nodemaintenance',
+                                    'op-'+offered['id'], '-o', 'json'))
+            except RuntimeError as error:
+                # Hub deliveredAt means the Agent received the command response;
+                # it does not prove the Agent has applied the NodeMaintenance CR
+                # yet. Wait for that concrete cluster-side boundary before
+                # testing cancellation of already-delivered work.
+                if 'not found' in str(error).lower():
+                    return None
+                raise
+        applied_cancel_operation = wait_for(local_cancel_operation)
+        if applied_cancel_operation.get('metadata', {}).get('annotations', {}).get(
+                'operations.kordex.local/cancellation'):
+            raise RuntimeError('newly delivered NodeMaintenance already has cancellation evidence')
         def request_cancel():
             current = call('GET', cancel_path)
             try:
@@ -1705,7 +1759,9 @@ func main() { _, key, err := ed25519.GenerateKey(rand.Reader); if err != nil { p
                 raise
         cancelled = wait_for(request_cancel)
         assert cancelled['phase']=='Cancelling', 'offered work was released without local acknowledgment'
-        wait_for(lambda: json.loads(k('-n', namespace, 'get', 'nodemaintenance', 'op-'+offered['id'], '-o', 'json'))['metadata'].get('annotations', {}).get('operations.kordex.local/cancellation'))
+        wait_for(lambda: (obj if (obj := local_cancel_operation())
+            and obj.get('metadata', {}).get('annotations', {}).get(
+                'operations.kordex.local/cancellation') else None))
         start_operator()
         wait_for(lambda: call('GET', cancel_path)['phase']=='Cancelled')
         cancelled_operation = next(op for op in call('GET', operations_path)['items'] if op['id']==offered['id'])

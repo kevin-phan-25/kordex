@@ -92,6 +92,83 @@ def agent_inventory_sync_logged(log_text: str) -> bool:
     return False
 
 
+def admission_service_drained(pods: list[dict], endpoint_slices: list[dict]) -> bool:
+    """Prove the admission Service has no Pod or endpoint that can receive traffic."""
+    if not isinstance(pods, list) or not isinstance(endpoint_slices, list) or pods:
+        return False
+    for endpoint_slice in endpoint_slices:
+        if not isinstance(endpoint_slice, dict):
+            return False
+        endpoints = endpoint_slice.get("endpoints", [])
+        if endpoints is None:
+            endpoints = []
+        if not isinstance(endpoints, list):
+            return False
+        for endpoint in endpoints:
+            if not isinstance(endpoint, dict):
+                return False
+            addresses = endpoint.get("addresses")
+            if not isinstance(addresses, list) or addresses:
+                if not isinstance(addresses, list):
+                    return False
+                conditions = endpoint.get("conditions")
+                if not isinstance(conditions, dict):
+                    return False
+                # EndpointSlice defaults are ready=true, serving=true, and
+                # terminating=false when omitted. A not-ready terminating
+                # endpoint can still receive traffic when all endpoints are
+                # terminating, so that exception must remain unavailable.
+                ready = conditions.get("ready", True)
+                serving = conditions.get("serving", True)
+                terminating = conditions.get("terminating", False)
+                if not all(isinstance(value, bool) for value in (ready, serving, terminating)):
+                    return False
+                if ready or (terminating and serving):
+                    return False
+    return True
+
+
+def admission_service_snapshot(pods: list[dict], endpoint_slices: list[dict]) -> dict:
+    """Return bounded outage diagnostics without publishing endpoint IPs or Pod names."""
+    endpoint_states = []
+    malformed = False
+    for endpoint_slice in endpoint_slices if isinstance(endpoint_slices, list) else []:
+        if not isinstance(endpoint_slice, dict):
+            malformed = True
+            continue
+        endpoints = endpoint_slice.get("endpoints", [])
+        if endpoints is None:
+            endpoints = []
+        if not isinstance(endpoints, list):
+            malformed = True
+            continue
+        for endpoint in endpoints:
+            if not isinstance(endpoint, dict) or not isinstance(endpoint.get("addresses"), list):
+                malformed = True
+                continue
+            conditions = endpoint.get("conditions")
+            if not isinstance(conditions, dict):
+                malformed = True
+                conditions = {}
+            ready = conditions.get("ready", True)
+            serving = conditions.get("serving", True)
+            terminating = conditions.get("terminating", False)
+            endpoint_states.append({
+                "addressCount": len(endpoint["addresses"]),
+                "ready": ready if isinstance(ready, bool) else "unknown",
+                "serving": serving if isinstance(serving, bool) else "unknown",
+                "terminating": terminating if isinstance(terminating, bool) else "unknown",
+            })
+    return {
+        "podCount": len(pods) if isinstance(pods, list) else None,
+        "endpointSliceCount": len(endpoint_slices) if isinstance(endpoint_slices, list) else None,
+        "endpointCount": len(endpoint_states),
+        "endpointsTruncated": len(endpoint_states) > 32,
+        "malformed": malformed,
+        "endpoints": endpoint_states[:32],
+    }
+
+
 def shutdown_evidence_root(configured: str | None = None, temporary_root: str | None = None) -> Path:
     """Choose a writable, configurable location for process-shutdown evidence."""
     if configured:

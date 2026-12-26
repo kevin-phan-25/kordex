@@ -289,6 +289,15 @@ func (in *NodeMaintenanceStatus) DeepCopyInto(out *NodeMaintenanceStatus) {
 		in, out := &in.ProviderUpgradeCheckpoint, &out.ProviderUpgradeCheckpoint
 		*out = (*in).DeepCopy()
 	}
+	if in.SafetyEvidence != nil {
+		in, out := &in.SafetyEvidence, &out.SafetyEvidence
+		*out = (*in).DeepCopy()
+	}
+	if in.OperatorAttestation != nil {
+		in, out := &in.OperatorAttestation, &out.OperatorAttestation
+		*out = new(protocol.OperationReportAttestation)
+		**out = **in
+	}
 	if in.OriginalUnschedulable != nil {
 		in, out := &in.OriginalUnschedulable, &out.OriginalUnschedulable
 		*out = new(bool)

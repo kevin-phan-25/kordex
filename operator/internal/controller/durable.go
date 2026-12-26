@@ -2,8 +2,10 @@ package controller
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"reflect"
 	"strconv"
 	"time"
 
@@ -17,7 +19,9 @@ import (
 
 	operations "kordex.local/api/operations/v1alpha1"
 	"kordex.local/api/protocol"
+	"kordex.local/operator/internal/execution"
 	"kordex.local/operator/internal/observability"
+	"kordex.local/operator/internal/safety"
 )
 
 var ErrDuplicateOperation = errors.New("operation ID previously accepted by a different resource")
@@ -83,6 +87,12 @@ func (r *Reconciler) persist(ctx context.Context, m *operations.NodeMaintenance,
 	if phase != "Blocked" {
 		m.Status.ResumePhase = ""
 	}
+	// Safety evidence and the Operator signature bind to one exact report
+	// sequence. Never carry a terminal receipt into a later phase (notably the
+	// permitted Succeeded -> RecoveryRequired transition); the new report must
+	// be independently validated and, if terminal, receive a fresh receipt.
+	m.Status.SafetyEvidence = nil
+	m.Status.OperatorAttestation = nil
 	transitionAt := r.now()
 	if count := len(m.Status.Events); count > 0 {
 		previousEventTime := m.Status.Events[count-1].Time.Time
@@ -265,6 +275,167 @@ func (r *Reconciler) release(ctx context.Context, m *operations.NodeMaintenance)
 		if err := r.Client.Update(ctx, &lease); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func (r *Reconciler) attestTerminalSafety(ctx context.Context, m *operations.NodeMaintenance) error {
+	if len(r.OperatorSigner) != ed25519.PrivateKeySize {
+		return errors.New("local Operator report signer is unavailable; terminal reservation remains held")
+	}
+	command := m.Spec.Command()
+	permit, err := protocol.DecodeMaintenance(command, r.Keys)
+	if err != nil || permit.ClusterID != r.ClusterID {
+		return errors.New("terminal report permit identity is invalid; reservation remains held")
+	}
+	if permit.OperationID != m.Status.OperationID {
+		if m.Status.Phase != "Failed" || !noMutationObserved(m) || m.Status.OperationID != "" {
+			return errors.New("terminal report operation identity is invalid; reservation remains held")
+		}
+		m.Status.OperationID = permit.OperationID
+	}
+	if permit.NodeName != m.Status.TargetNodeName || permit.NodeUID != m.Status.TargetNodeUID {
+		// A pre-mutation failure can happen before the executor copies the
+		// signed target into status. Bind that safe failure to the signed permit;
+		// restoration evidence still requires the observed target identity.
+		if m.Status.Phase != "Failed" || !noMutationObserved(m) ||
+			(m.Status.TargetNodeName != "" && m.Status.TargetNodeName != permit.NodeName) ||
+			(m.Status.TargetNodeUID != "" && m.Status.TargetNodeUID != permit.NodeUID) {
+			return errors.New("terminal report target identity is invalid; reservation remains held")
+		}
+		m.Status.TargetNodeName = permit.NodeName
+		m.Status.TargetNodeUID = permit.NodeUID
+	}
+	report := reportFromMaintenance(m)
+	if m.Status.SafetyEvidence != nil && m.Status.OperatorAttestation != nil {
+		if protocol.VerifyOperatorOperationReportAttestation(report, command.Digest(), r.OperatorSigner.Public().(ed25519.PublicKey)) &&
+			protocol.ValidateOperationSafetyEvidence(*m.Status.SafetyEvidence, report, permit, command.Digest()) == nil {
+			return nil
+		}
+	}
+	evidence, err := r.terminalSafetyEvidence(ctx, m, permit, report)
+	if err != nil {
+		return err
+	}
+	if previous := m.Status.SafetyEvidence; previous != nil && sameSafetyEvidenceClaim(*previous, evidence) {
+		// Re-sign the identical durable report after approved Operator-key
+		// rotation. Keep the original verification time so the report content
+		// remains byte-for-byte idempotent at its existing sequence.
+		evidence.VerifiedAt = previous.VerifiedAt
+	}
+	report.SafetyEvidence = &evidence
+	report.OperatorAttestation = nil
+	if err = protocol.ValidateOperationSafetyEvidence(evidence, report, permit, command.Digest()); err != nil {
+		return err
+	}
+	signed, err := protocol.SignOperatorOperationReport(report, command.Digest(), r.OperatorSigner)
+	if err != nil {
+		return err
+	}
+	m.Status.SafetyEvidence = signed.SafetyEvidence
+	m.Status.OperatorAttestation = signed.OperatorAttestation
+	return r.Client.Status().Update(ctx, m)
+}
+
+func sameSafetyEvidenceClaim(a, b protocol.OperationSafetyEvidence) bool {
+	a.VerifiedAt = metav1.Time{}
+	b.VerifiedAt = metav1.Time{}
+	return reflect.DeepEqual(a, b)
+}
+
+func reportFromMaintenance(m *operations.NodeMaintenance) protocol.OperationReport {
+	return protocol.OperationReport{
+		OperationID: m.Status.OperationID, Sequence: m.Status.Sequence, Phase: m.Status.Phase, Reason: m.Status.Reason,
+		Events: m.Status.Events, UpgradeCheckpoint: m.Status.UpgradeCheckpoint, K3sUpgradeCheckpoint: m.Status.K3sUpgradeCheckpoint,
+		ProviderUpgradeCheckpoint: m.Status.ProviderUpgradeCheckpoint, SafetyEvidence: m.Status.SafetyEvidence,
+		OperatorAttestation: m.Status.OperatorAttestation,
+	}
+}
+
+func (r *Reconciler) terminalSafetyEvidence(ctx context.Context, m *operations.NodeMaintenance, permit protocol.MaintenancePermit, report protocol.OperationReport) (protocol.OperationSafetyEvidence, error) {
+	evidence := protocol.OperationSafetyEvidence{
+		OperationID: permit.OperationID, ClusterID: permit.ClusterID, ClusterUID: permit.ClusterUID,
+		TargetNodeName: permit.NodeName, TargetNodeUID: permit.NodeUID, Action: permit.Action,
+		FencingGeneration: permit.FencingGeneration, Attempt: permit.Attempt, PermitDigest: m.Spec.Command().Digest(),
+		ReportSequence: report.Sequence, VerifiedAt: metav1.NewTime(r.now()),
+	}
+	if evidence.Attempt < 1 {
+		evidence.Attempt = 1
+	}
+	if (permit.Action == protocol.ValidateOnly || report.Phase == "Cancelled" || report.Phase == "Failed") && noMutationObserved(m) {
+		evidence.Kind = protocol.OperationSafetyNoMutation
+		evidence.Conditions = []string{"NoMutationObserved"}
+		return evidence, nil
+	}
+	if permit.Action == protocol.UpgradeNodePool {
+		checkpoint := m.Status.ProviderUpgradeCheckpoint
+		if checkpoint == nil || checkpoint.Validate() != nil || (checkpoint.Phase != "Succeeded" && !(report.Phase == "Cancelled" && checkpoint.Phase == "Cancelled")) || checkpoint.CancelRequested && checkpoint.Phase != "Cancelled" {
+			return evidence, errors.New("provider operation lacks a verified terminal checkpoint; reservation remains held")
+		}
+		evidence.Kind = protocol.OperationSafetyProviderVerified
+		evidence.Conditions = []string{"ProviderOperationTerminal", "ProviderVersionVerified", "WorkloadsRecovered"}
+		return evidence, nil
+	}
+	if err := r.verifyLocalSafetyRestoration(ctx, m); err != nil {
+		return evidence, err
+	}
+	evidence.Kind = protocol.OperationSafetyLocalRestored
+	evidence.Conditions = []string{"CordonRestored", "NodeReady", "WorkloadsRecovered", "StorageHealthy", "QuorumHealthy"}
+	return evidence, nil
+}
+
+func noMutationObserved(m *operations.NodeMaintenance) bool {
+	if m.Status.OriginalUnschedulable != nil || len(m.Status.Evictions) != 0 {
+		return false
+	}
+	for _, event := range m.Status.Events {
+		switch event.Phase {
+		case "Cordoning", "Draining", "Executing", "Rebooting", "VerifyingNode", "VerifyingWorkloads", "Uncordoning", "RecoveryRequired":
+			return false
+		}
+	}
+	return true
+}
+
+func (r *Reconciler) verifyLocalSafetyRestoration(ctx context.Context, m *operations.NodeMaintenance) error {
+	if r.Checker == nil || m.Status.OriginalUnschedulable == nil || *m.Status.OriginalUnschedulable {
+		return errors.New("local restoration checkpoint is incomplete; reservation remains held")
+	}
+	var node corev1.Node
+	if err := r.Reader.Get(ctx, types.NamespacedName{Name: m.Status.TargetNodeName}, &node); err != nil {
+		return errors.New("target node is unavailable for local restoration verification; reservation remains held")
+	}
+	if string(node.UID) != m.Status.TargetNodeUID || node.Spec.Unschedulable || node.Annotations[execution.OwnerAnnotation] != "" {
+		return errors.New("target node cordon or identity is not restored; reservation remains held")
+	}
+	if result, err := r.Checker.NodeReady(ctx, &node); err != nil || !result.Allowed {
+		return errors.New("target node is not demonstrably ready; reservation remains held")
+	}
+	pods, result, err := r.Checker.Cluster(ctx, node.Name, m.Status.Evictions)
+	if err != nil || !result.Allowed {
+		return errors.New("cluster workloads are not demonstrably healthy; reservation remains held")
+	}
+	if r.Checker.Storage == nil || r.Checker.Quorum == nil {
+		return errors.New("storage or quorum recovery evidence is unavailable; reservation remains held")
+	}
+	storagePods, result, err := r.Checker.RecoveryStoragePods(ctx, &node, pods)
+	if err != nil || !result.Allowed {
+		return errors.New("storage workload identity is not demonstrably safe; reservation remains held")
+	}
+	if result, err = r.Checker.Storage.Check(ctx, &node, storagePods); err != nil || !result.Allowed {
+		return errors.New("storage recovery is not demonstrably healthy; reservation remains held")
+	}
+	if result, err = r.Checker.Quorum.Check(ctx, &node); err != nil || !result.Allowed {
+		return errors.New("cluster quorum is not demonstrably healthy; reservation remains held")
+	}
+	var recovered safety.Result
+	if m.Status.Phase == "Cancelled" {
+		recovered, err = r.Checker.AllRecoveredAfterCancellation(ctx, m.Status.Evictions)
+	} else {
+		recovered, err = r.Checker.AllRecovered(ctx, m.Status.Evictions)
+	}
+	if err != nil || !recovered.Allowed {
+		return errors.New("evicted workloads are not demonstrably recovered; reservation remains held")
 	}
 	return nil
 }

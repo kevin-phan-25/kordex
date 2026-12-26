@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"kordex.local/api/protocol"
 )
 
 const (
@@ -268,10 +269,13 @@ func (s *Store) transitionLab(ctx context.Context, org, cluster, actor, requestI
 	return v, tx.Commit(ctx)
 }
 
-// FinalizeTerminalOperationReservation releases capacity only after a validated
-// success/cancel report was committed; failures retain the safety fence.
-func releaseTerminalReservation(ctx context.Context, tx pgx.Tx, id string, phase string) error {
-	if phase != "Succeeded" && phase != "Cancelled" {
+// FinalizeTerminalOperationReservation releases capacity only after a
+// validated success/cancel report or a Failed report with independent safety
+// evidence was committed. A terminal phase by itself does not prove safety.
+func releaseTerminalReservation(ctx context.Context, tx pgx.Tx, id string, report protocol.OperationReport) error {
+	if report.Phase != "Succeeded" && report.Phase != "Cancelled" &&
+		!(report.Phase == "Failed" && report.SafetyEvidence != nil && report.OperatorAttestation != nil &&
+			(report.SafetyEvidence.Kind == protocol.OperationSafetyNoMutation || report.SafetyEvidence.Kind == protocol.OperationSafetyLocalRestored)) {
 		return nil
 	}
 	_, err := tx.Exec(ctx, `UPDATE operation_reservations SET released_at=coalesce(released_at,now()) WHERE operation_id=$1 AND released_at IS NULL`, id)

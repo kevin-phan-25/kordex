@@ -45,6 +45,209 @@ func TestOperationReportAttestationBindsPermitAndReport(t *testing.T) {
 	}
 }
 
+func TestTerminalSafetyReceiptRequiresIndependentOperatorBinding(t *testing.T) {
+	agentPublic, agentPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	operatorPublic, operatorPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	permit := MaintenancePermit{
+		OrganizationID: "11111111-1111-4111-8111-111111111111",
+		ClusterID:      "22222222-2222-4222-8222-222222222222", ClusterUID: "cluster-uid", FencingGeneration: 7,
+		MaintenanceRequest: MaintenanceRequest{OperationID: "33333333-3333-4333-8333-333333333333", NodeName: "worker-1", NodeUID: "node-uid", Action: ValidateOnly, Policy: PolicyReference{Name: "safe", UID: "policy-uid", Generation: 1}},
+		Attempt:            2,
+	}
+	permitDigest := strings.Repeat("a", 64)
+	report := OperationReport{OperationID: permit.OperationID, Sequence: 4, Phase: "Succeeded", Reason: "ValidationPassed", Events: []PhaseEvent{
+		{Sequence: 1, Phase: "Pending", Reason: "Accepted", Time: metav1.Now()},
+		{Sequence: 2, Phase: "Validating", Reason: "AuthorizationValidated", Time: metav1.Now()},
+		{Sequence: 3, Phase: "SafetyChecking", Reason: "Preflight", Time: metav1.Now()},
+		{Sequence: 4, Phase: "Succeeded", Reason: "ValidationPassed", Time: metav1.Now()},
+	}}
+	report.SafetyEvidence = &OperationSafetyEvidence{
+		Kind: OperationSafetyNoMutation, OperationID: permit.OperationID, ClusterID: permit.ClusterID, ClusterUID: permit.ClusterUID,
+		TargetNodeName: permit.NodeName, TargetNodeUID: permit.NodeUID, Action: permit.Action, FencingGeneration: permit.FencingGeneration,
+		Attempt: permit.Attempt, PermitDigest: permitDigest, ReportSequence: report.Sequence, VerifiedAt: metav1.Now(), Conditions: []string{"NoMutationObserved"},
+	}
+	if err := ValidateOperationSafetyEvidence(*report.SafetyEvidence, report, permit, permitDigest); err != nil {
+		t.Fatalf("valid pre-mutation receipt rejected: %v", err)
+	}
+	report, err = SignOperatorOperationReport(report, permitDigest, operatorPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err = SignOperationReport(report, permitDigest, agentPrivate)
+	if err != nil || !VerifyOperatorOperationReportAttestation(report, permitDigest, operatorPublic) || !VerifyOperationReportAttestation(report, permitDigest, agentPublic) {
+		t.Fatalf("dual-signed safety receipt did not verify: %v", err)
+	}
+	otherOperator, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if VerifyOperatorOperationReportAttestation(report, permitDigest, otherOperator) {
+		t.Fatal("terminal receipt verified under an unpinned Operator key")
+	}
+	for name, mutate := range map[string]func(*OperationReport){
+		"target":   func(r *OperationReport) { r.SafetyEvidence.TargetNodeUID = "replacement-node" },
+		"fencing":  func(r *OperationReport) { r.SafetyEvidence.FencingGeneration++ },
+		"attempt":  func(r *OperationReport) { r.SafetyEvidence.Attempt++ },
+		"sequence": func(r *OperationReport) { r.SafetyEvidence.ReportSequence++ },
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := report
+			copyEvidence := *report.SafetyEvidence
+			changed.SafetyEvidence = &copyEvidence
+			mutate(&changed)
+			if VerifyOperatorOperationReportAttestation(changed, permitDigest, operatorPublic) {
+				t.Fatal("modified report binding retained the Operator signature")
+			}
+			if err := ValidateOperationSafetyEvidence(*changed.SafetyEvidence, changed, permit, permitDigest); err == nil {
+				t.Fatal("modified report binding passed evidence validation")
+			}
+		})
+	}
+	mutation := report
+	mutation.Events = append([]PhaseEvent(nil), report.Events...)
+	mutation.Events[2].Phase = "Cordoning"
+	mutation.SafetyEvidence = report.SafetyEvidence.DeepCopy()
+	if err := ValidateOperationSafetyEvidence(*mutation.SafetyEvidence, mutation, permit, permitDigest); err == nil {
+		t.Fatal("no-mutation receipt accepted a report containing a mutation phase")
+	}
+	missingCondition := *report.SafetyEvidence
+	missingCondition.Conditions = nil
+	if err := ValidateOperationSafetyEvidence(missingCondition, report, permit, permitDigest); err == nil {
+		t.Fatal("receipt with missing safety conditions was accepted")
+	}
+}
+
+func TestDrainCancellationRequiresMutationAwareSafetyEvidence(t *testing.T) {
+	permit := MaintenancePermit{
+		OrganizationID: "11111111-1111-4111-8111-111111111111",
+		ClusterID:      "22222222-2222-4222-8222-222222222222", ClusterUID: "cluster-uid", FencingGeneration: 9,
+		MaintenanceRequest: MaintenanceRequest{OperationID: "33333333-3333-4333-8333-333333333333", NodeName: "worker-1", NodeUID: "node-uid", Action: DrainAndVerify},
+	}
+	digest := strings.Repeat("d", 64)
+	newReport := func(mutated bool) OperationReport {
+		events := []PhaseEvent{
+			{Sequence: 1, Phase: "Pending", Reason: "Accepted", Time: metav1.Now()},
+			{Sequence: 2, Phase: "Validating", Reason: "AuthorizationValidated", Time: metav1.Now()},
+			{Sequence: 3, Phase: "Cancelled", Reason: "CancelledByRequester", Time: metav1.Now()},
+		}
+		kind := OperationSafetyNoMutation
+		conditions := []string{"NoMutationObserved"}
+		if mutated {
+			phases := []string{"Pending", "Validating", "SafetyChecking", "Cordoning", "Draining", "RecoveryRequired", "VerifyingNode", "VerifyingWorkloads", "Uncordoning", "Cancelled"}
+			events = events[:0]
+			for i, phase := range phases {
+				events = append(events, PhaseEvent{Sequence: int64(i + 1), Phase: phase, Reason: "Verified", Time: metav1.Now()})
+			}
+			kind = OperationSafetyLocalRestored
+			conditions = []string{"CordonRestored", "NodeReady", "WorkloadsRecovered", "StorageHealthy", "QuorumHealthy"}
+		}
+		sequence := int64(len(events))
+		report := OperationReport{OperationID: permit.OperationID, Sequence: sequence, Phase: "Cancelled", Reason: events[len(events)-1].Reason, Events: events}
+		report.SafetyEvidence = &OperationSafetyEvidence{
+			Kind: kind, OperationID: permit.OperationID, ClusterID: permit.ClusterID, ClusterUID: permit.ClusterUID,
+			TargetNodeName: permit.NodeName, TargetNodeUID: permit.NodeUID, Action: permit.Action,
+			FencingGeneration: permit.FencingGeneration, Attempt: 1, PermitDigest: digest,
+			ReportSequence: sequence, VerifiedAt: metav1.Now(), Conditions: conditions,
+		}
+		return report
+	}
+	preMutation := newReport(false)
+	if !preMutation.ValidateAt(time.Now().UTC().Add(time.Second), time.Second) {
+		t.Fatal("pre-mutation cancellation report is structurally invalid")
+	}
+	if err := ValidateOperationSafetyEvidence(*preMutation.SafetyEvidence, preMutation, permit, digest); err != nil {
+		t.Fatalf("valid cancellation before mutation was rejected: %v", err)
+	}
+	postMutation := newReport(true)
+	if !postMutation.ValidateAt(time.Now().UTC().Add(time.Second), time.Second) {
+		t.Fatal("post-mutation cancellation report is structurally invalid")
+	}
+	if err := ValidateOperationSafetyEvidence(*postMutation.SafetyEvidence, postMutation, permit, digest); err != nil {
+		t.Fatalf("valid cancellation after verified restoration was rejected: %v", err)
+	}
+	unsafe := newReport(false)
+	unsafe.Events = nil
+	for i, phase := range []string{"Pending", "Validating", "SafetyChecking", "Cordoning", "Draining", "RecoveryRequired", "VerifyingNode", "VerifyingWorkloads", "Uncordoning", "Cancelled"} {
+		unsafe.Events = append(unsafe.Events, PhaseEvent{Sequence: int64(i + 1), Phase: phase, Reason: "Observed", Time: metav1.Now()})
+	}
+	unsafe.Sequence = int64(len(unsafe.Events))
+	unsafe.Reason = "Observed"
+	unsafe.SafetyEvidence = unsafe.SafetyEvidence.DeepCopy()
+	unsafe.SafetyEvidence.ReportSequence = unsafe.Sequence
+	unsafe.SafetyEvidence.VerifiedAt = metav1.Now()
+	if !unsafe.ValidateAt(time.Now().UTC().Add(time.Second), time.Second) {
+		t.Fatal("mutated cancellation negative fixture is structurally invalid")
+	}
+	if err := ValidateOperationSafetyEvidence(*unsafe.SafetyEvidence, unsafe, permit, digest); err == nil {
+		t.Fatal("pre-mutation cancellation evidence released a mutated operation")
+	}
+	unsafe = newReport(true)
+	unsafe.SafetyEvidence.Conditions = []string{"CordonRestored", "NodeReady", "WorkloadsRecovered"}
+	if !unsafe.ValidateAt(time.Now().UTC().Add(time.Second), time.Second) {
+		t.Fatal("incomplete restoration negative fixture is structurally invalid")
+	}
+	if err := ValidateOperationSafetyEvidence(*unsafe.SafetyEvidence, unsafe, permit, digest); err == nil {
+		t.Fatal("post-mutation cancellation with incomplete restoration evidence was accepted")
+	}
+}
+
+func TestFailedOperationSafetyEvidenceRequiresNoMutationOrRestoration(t *testing.T) {
+	permit := MaintenancePermit{
+		OrganizationID: "11111111-1111-4111-8111-111111111111",
+		ClusterID:      "22222222-2222-4222-8222-222222222222", ClusterUID: "cluster-uid", FencingGeneration: 3,
+		MaintenanceRequest: MaintenanceRequest{OperationID: "33333333-3333-4333-8333-333333333333", NodeName: "worker-1", NodeUID: "node-uid", Action: DrainAndVerify},
+	}
+	digest := strings.Repeat("c", 64)
+	report := OperationReport{OperationID: permit.OperationID, Sequence: 4, Phase: "Failed", Reason: "PreflightFailed", Events: []PhaseEvent{
+		{Sequence: 1, Phase: "Pending", Reason: "Accepted", Time: metav1.Now()},
+		{Sequence: 2, Phase: "Validating", Reason: "AuthorizationValidated", Time: metav1.Now()},
+		{Sequence: 3, Phase: "SafetyChecking", Reason: "Preflight", Time: metav1.Now()},
+		{Sequence: 4, Phase: "Failed", Reason: "PreflightFailed", Time: metav1.Now()},
+	}}
+	report.SafetyEvidence = &OperationSafetyEvidence{
+		Kind: OperationSafetyNoMutation, OperationID: permit.OperationID, ClusterID: permit.ClusterID, ClusterUID: permit.ClusterUID,
+		TargetNodeName: permit.NodeName, TargetNodeUID: permit.NodeUID, Action: permit.Action, FencingGeneration: permit.FencingGeneration,
+		Attempt: 1, PermitDigest: digest, ReportSequence: report.Sequence, VerifiedAt: metav1.Now(), Conditions: []string{"NoMutationObserved"},
+	}
+	if err := ValidateOperationSafetyEvidence(*report.SafetyEvidence, report, permit, digest); err != nil {
+		t.Fatalf("operator-verified failed operation with no mutation was rejected: %v", err)
+	}
+	mutated := report
+	mutated.Events = append([]PhaseEvent(nil), report.Events...)
+	mutated.Events[2].Phase = "Cordoning"
+	if err := ValidateOperationSafetyEvidence(*mutated.SafetyEvidence, mutated, permit, digest); err == nil {
+		t.Fatal("failed operation with mutation phase passed no-mutation evidence")
+	}
+	restored := report
+	restored.Events = []PhaseEvent{
+		{Sequence: 1, Phase: "Pending", Reason: "Accepted", Time: metav1.Now()},
+		{Sequence: 2, Phase: "Validating", Reason: "AuthorizationValidated", Time: metav1.Now()},
+		{Sequence: 3, Phase: "SafetyChecking", Reason: "Preflight", Time: metav1.Now()},
+		{Sequence: 4, Phase: "Cordoning", Reason: "Cordon", Time: metav1.Now()},
+		{Sequence: 5, Phase: "Draining", Reason: "Drain", Time: metav1.Now()},
+		{Sequence: 6, Phase: "VerifyingNode", Reason: "Verify", Time: metav1.Now()},
+		{Sequence: 7, Phase: "VerifyingWorkloads", Reason: "VerifyWorkloads", Time: metav1.Now()},
+		{Sequence: 8, Phase: "Uncordoning", Reason: "Restore", Time: metav1.Now()},
+		{Sequence: 9, Phase: "Failed", Reason: "PostRestoreFailure", Time: metav1.Now()},
+	}
+	restored.Sequence = 9
+	restored.SafetyEvidence = &OperationSafetyEvidence{
+		Kind: OperationSafetyLocalRestored, OperationID: permit.OperationID, ClusterID: permit.ClusterID, ClusterUID: permit.ClusterUID,
+		TargetNodeName: permit.NodeName, TargetNodeUID: permit.NodeUID, Action: permit.Action, FencingGeneration: permit.FencingGeneration,
+		Attempt: 1, PermitDigest: digest, ReportSequence: restored.Sequence, VerifiedAt: metav1.Now(),
+		Conditions: []string{"CordonRestored", "NodeReady", "WorkloadsRecovered", "StorageHealthy", "QuorumHealthy"},
+	}
+	if err := ValidateOperationSafetyEvidence(*restored.SafetyEvidence, restored, permit, digest); err != nil {
+		t.Fatalf("operator-verified local restoration for failed operation was rejected: %v", err)
+	}
+}
+
 func TestGeneratedOfflineUpgradePolicyContract(t *testing.T) {
 	directory := os.Getenv("KORDEX_GENERATED_OFFLINE_POLICY_DIR")
 	if directory == "" {

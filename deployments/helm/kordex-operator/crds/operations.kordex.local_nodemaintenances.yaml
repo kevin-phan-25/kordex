@@ -269,6 +269,24 @@ spec:
                 type: integer
               operationId:
                 type: string
+              operatorAttestation:
+                description: |-
+                  OperationReportAttestation makes a maintenance report independently
+                  verifiable after the request's transport signature and nonce have expired.
+                  AgentAttestation uses the Agent identity key; OperatorAttestation uses the
+                  separately domain-separated cluster-local Operator key.
+                properties:
+                  keyId:
+                    type: string
+                  permitDigest:
+                    type: string
+                  signature:
+                    type: string
+                required:
+                - keyId
+                - permitDigest
+                - signature
+                type: object
               originalBootId:
                 type: string
               originalUnschedulable:
@@ -333,6 +351,60 @@ spec:
                 type: string
               resumePhase:
                 type: string
+              safetyEvidence:
+                description: |-
+                  OperationSafetyEvidence is signed by the local Operator, whose public key is
+                  pinned to the permanent cluster identity by the Hub. It binds the local
+                  safety decision to the exact signed permit and terminal report sequence.
+                  The evidence is an Operator assertion based on Kubernetes-local checks; it
+                  is not hardware attestation.
+                properties:
+                  action:
+                    type: string
+                  attempt:
+                    type: integer
+                  clusterId:
+                    type: string
+                  clusterUid:
+                    type: string
+                  conditions:
+                    items:
+                      type: string
+                    type: array
+                  fencingGeneration:
+                    format: int64
+                    type: integer
+                  kind:
+                    type: string
+                  operationId:
+                    type: string
+                  permitDigest:
+                    type: string
+                  reportSequence:
+                    format: int64
+                    type: integer
+                  targetNodeName:
+                    type: string
+                  targetNodeUid:
+                    type: string
+                  verifiedAt:
+                    format: date-time
+                    type: string
+                required:
+                - action
+                - attempt
+                - clusterId
+                - clusterUid
+                - conditions
+                - fencingGeneration
+                - kind
+                - operationId
+                - permitDigest
+                - reportSequence
+                - targetNodeName
+                - targetNodeUid
+                - verifiedAt
+                type: object
               sequence:
                 format: int64
                 type: integer

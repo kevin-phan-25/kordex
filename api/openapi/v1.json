@@ -14136,7 +14136,13 @@
           "providerUpgradeCheckpoint": {
             "$ref": "#/components/schemas/ProviderUpgradeCheckpoint"
           },
+          "safetyEvidence": {
+            "$ref": "#/components/schemas/OperationSafetyEvidence"
+          },
           "agentAttestation": {
+            "$ref": "#/components/schemas/OperationReportAttestation"
+          },
+          "operatorAttestation": {
             "$ref": "#/components/schemas/OperationReportAttestation"
           }
         },
@@ -14171,6 +14177,26 @@
           "permitDigest",
           "signature"
         ],
+        "additionalProperties": false
+      },
+      "OperationSafetyEvidence": {
+        "type": "object",
+        "properties": {
+          "kind": {"type": "string", "enum": ["NoMutation", "LocalSafetyRestored", "ProviderStateVerified"]},
+          "operationId": {"type": "string", "format": "uuid"},
+          "clusterId": {"type": "string", "format": "uuid"},
+          "clusterUid": {"type": "string", "minLength": 1, "maxLength": 128},
+          "targetNodeName": {"type": "string", "maxLength": 253},
+          "targetNodeUid": {"type": "string", "minLength": 1, "maxLength": 128},
+          "action": {"type": "string", "enum": ["ValidateOnly", "DrainAndVerify", "UpgradePackages", "UpgradeNodePool", "UpgradeK3s"]},
+          "fencingGeneration": {"type": "integer", "format": "int64", "minimum": 0},
+          "attempt": {"type": "integer", "minimum": 1},
+          "permitDigest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+          "reportSequence": {"type": "integer", "format": "int64", "minimum": 1},
+          "verifiedAt": {"type": "string", "format": "date-time"},
+          "conditions": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "string", "minLength": 1, "maxLength": 64}}
+        },
+        "required": ["kind", "operationId", "clusterId", "clusterUid", "targetNodeName", "targetNodeUid", "action", "fencingGeneration", "attempt", "permitDigest", "reportSequence", "verifiedAt", "conditions"],
         "additionalProperties": false
       },
       "NodeOperation": {
@@ -14270,6 +14296,15 @@
               },
               "providerUpgradeCheckpoint": {
                 "$ref": "#/components/schemas/ProviderUpgradeCheckpoint"
+              },
+              "safetyEvidence": {
+                "$ref": "#/components/schemas/OperationSafetyEvidence"
+              },
+              "agentAttestation": {
+                "$ref": "#/components/schemas/OperationReportAttestation"
+              },
+              "operatorAttestation": {
+                "$ref": "#/components/schemas/OperationReportAttestation"
               }
             },
             "required": [

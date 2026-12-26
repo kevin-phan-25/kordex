@@ -7,10 +7,12 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/getkin/kin-openapi/openapi3"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"kordex.local/api/protocol"
 	"kordex.local/control-plane/internal/store"
 )
@@ -111,6 +113,38 @@ func TestClusterWorkloadInventoryContract(t *testing.T) {
 	inventory := response["inventory"].(map[string]any)
 	if _, exists := inventory["podObservations"]; exists {
 		t.Fatal("summary workload endpoint returned unpaginated pod details")
+	}
+}
+
+func TestOperationSyncSafetyReceiptOpenAPIContract(t *testing.T) {
+	loader := openapi3.NewLoader()
+	doc, err := loader.LoadFromFile("../../../api/openapi/v1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := metav1.Now()
+	attestation := &protocol.OperationReportAttestation{KeyID: strings.Repeat("a", 64), PermitDigest: strings.Repeat("b", 64), Signature: strings.Repeat("A", 86)}
+	syncRequest := protocol.OperationSync{Reports: []protocol.OperationReport{{
+		OperationID: "33333333-3333-4333-8333-333333333333", Sequence: 1, Phase: "Succeeded", Reason: "ValidationPassed",
+		Events: []protocol.PhaseEvent{{Sequence: 1, Phase: "Succeeded", Reason: "ValidationPassed", Time: now}},
+		SafetyEvidence: &protocol.OperationSafetyEvidence{
+			Kind: protocol.OperationSafetyNoMutation, OperationID: "33333333-3333-4333-8333-333333333333",
+			ClusterID: "22222222-2222-4222-8222-222222222222", ClusterUID: "cluster-uid", TargetNodeName: "worker-1", TargetNodeUID: "node-uid",
+			Action: protocol.ValidateOnly, FencingGeneration: 1, Attempt: 1, PermitDigest: strings.Repeat("b", 64), ReportSequence: 1,
+			VerifiedAt: now, Conditions: []string{"NoMutationObserved"},
+		},
+		AgentAttestation: attestation, OperatorAttestation: attestation,
+	}}}
+	encoded, err := json.Marshal(syncRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload any
+	if err = json.Unmarshal(encoded, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if err = doc.Components.Schemas["OperationSync"].Value.VisitJSON(payload); err != nil {
+		t.Fatalf("operation report with dual safety attestation violates OpenAPI contract: %v", err)
 	}
 }
 

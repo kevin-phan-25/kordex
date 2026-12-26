@@ -140,6 +140,35 @@ func operationCheckpointAudit(report protocol.OperationReport, previous *protoco
 	return action, json.RawMessage(encoded), true, nil
 }
 
+// operationPhaseAuditMetadata binds a terminal local safety receipt to the
+// immutable phase event in the organization audit chain. The receipt remains
+// verifiable after node_operations.status advances into later recovery state.
+func operationPhaseAuditMetadata(event protocol.PhaseEvent, report protocol.OperationReport) (json.RawMessage, error) {
+	metadata, err := json.Marshal(event)
+	if err != nil {
+		return nil, err
+	}
+	if event.Sequence != report.Sequence || event.Phase != report.Phase || !protocol.TerminalPhase(report.Phase) || report.SafetyEvidence == nil {
+		return metadata, nil
+	}
+	var fields map[string]json.RawMessage
+	if err = json.Unmarshal(metadata, &fields); err != nil {
+		return nil, err
+	}
+	for key, value := range map[string]any{
+		"agentAttestation":    report.AgentAttestation,
+		"operatorAttestation": report.OperatorAttestation,
+		"safetyEvidence":      report.SafetyEvidence,
+	} {
+		encoded, marshalErr := json.Marshal(value)
+		if marshalErr != nil {
+			return nil, marshalErr
+		}
+		fields[key] = encoded
+	}
+	return json.Marshal(fields)
+}
+
 const operationColumns = "id,organization_id,cluster_id,request,command,phase,sequence,status,expires_at,delivered_at,created_at,campaign_id,cancel_requested_at"
 
 func expireUndelivered(ctx context.Context, tx pgx.Tx, cluster, org, requestID string) error {
@@ -243,6 +272,16 @@ FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&actual, &fleet, &site, &ui
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return empty, err
 	}
+	var operatorKey []byte
+	if err = tx.QueryRow(ctx, `SELECT recovery_operator_public_key FROM clusters WHERE id=$1`, cluster).Scan(&operatorKey); err != nil {
+		return empty, err
+	}
+	if len(operatorKey) != ed25519.PublicKeySize {
+		// Do not create work that cannot later produce an independently
+		// verifiable terminal safety receipt. Existing idempotent operations
+		// above remain readable so they can be completed after key provisioning.
+		return empty, ErrConflict
+	}
 	if uid == nil || !fresh {
 		return empty, ErrStale
 	}
@@ -281,15 +320,17 @@ FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&actual, &fleet, &site, &ui
 	if err = expireUndelivered(ctx, tx, cluster, org, requestID); err != nil {
 		return empty, err
 	}
+	if err = cleanupReservations(ctx, tx, org); err != nil {
+		return empty, err
+	}
 	var busy bool
-	if err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM node_operations WHERE cluster_id=$1 AND phase NOT IN ('Succeeded','Failed','Cancelled'))", cluster).Scan(&busy); err != nil {
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(
+		SELECT 1 FROM node_operations WHERE cluster_id=$1 AND phase NOT IN ('Succeeded','Failed','Cancelled')
+		UNION ALL SELECT 1 FROM operation_reservations WHERE cluster_id=$1 AND released_at IS NULL)`, cluster).Scan(&busy); err != nil {
 		return empty, err
 	}
 	if busy {
 		return empty, ErrCapacity
-	}
-	if err = cleanupReservations(ctx, tx, org); err != nil {
-		return empty, err
 	}
 	if err = checkCapacity(ctx, tx, org, fleet, site, zone, cluster, input.NodeUID, options.OrganizationLimits, nil); err != nil {
 		return empty, err
@@ -407,6 +448,7 @@ func (s *Store) SyncNodeOperations(ctx context.Context, cluster, key, nonce stri
 	}
 	defer tx.Rollback(ctx)
 	var agentPublic ed25519.PublicKey
+	var operatorPublic ed25519.PublicKey
 	if len(input.Reports) > 0 {
 		var encoded []byte
 		if err = tx.QueryRow(ctx, `SELECT public_key FROM agent_identities WHERE cluster_id=$1 AND key_id=$2 AND revoked_at IS NULL AND expires_at>now()`, cluster, key).Scan(&encoded); err != nil {
@@ -416,6 +458,13 @@ func (s *Store) SyncNodeOperations(ctx context.Context, cluster, key, nonce stri
 			return result, ErrUnauthorized
 		}
 		agentPublic = ed25519.PublicKey(encoded)
+		var operatorEncoded []byte
+		if err = tx.QueryRow(ctx, `SELECT recovery_operator_public_key FROM clusters WHERE id=$1`, cluster).Scan(&operatorEncoded); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return result, err
+		}
+		if len(operatorEncoded) == ed25519.PublicKeySize {
+			operatorPublic = ed25519.PublicKey(operatorEncoded)
+		}
 	}
 	var lifecycleState string
 	err = tx.QueryRow(ctx, "SELECT state FROM lab_lifecycle WHERE cluster_id=$1", cluster).Scan(&lifecycleState)
@@ -446,7 +495,7 @@ func (s *Store) SyncNodeOperations(ctx context.Context, cluster, key, nonce stri
 		if err != nil {
 			return result, err
 		}
-		if err = validateOperationReportAttestation(op, report, agentPublic); err != nil {
+		if err = validateOperationReportAttestation(op, report, agentPublic, operatorPublic); err != nil {
 			return result, ErrUnauthorized
 		}
 		if report.Sequence < op.Sequence {
@@ -495,7 +544,7 @@ func (s *Store) SyncNodeOperations(ctx context.Context, cluster, key, nonce stri
 			if event.Sequence <= op.Sequence {
 				continue
 			}
-			metadata, err := json.Marshal(event)
+			metadata, err := operationPhaseAuditMetadata(event, report)
 			if err != nil {
 				return result, err
 			}
@@ -512,6 +561,12 @@ func (s *Store) SyncNodeOperations(ctx context.Context, cluster, key, nonce stri
 					return result, err
 				}
 				checkpoint["agentAttestation"] = report.AgentAttestation
+				if report.OperatorAttestation != nil {
+					checkpoint["operatorAttestation"] = report.OperatorAttestation
+				}
+				if report.SafetyEvidence != nil {
+					checkpoint["safetyEvidence"] = report.SafetyEvidence
+				}
 				metadata, err = json.Marshal(checkpoint)
 				if err != nil {
 					return result, err
@@ -528,7 +583,7 @@ func (s *Store) SyncNodeOperations(ctx context.Context, cluster, key, nonce stri
 		if _, err = tx.Exec(ctx, "UPDATE node_operations SET phase=$2,sequence=$3,status=$4,terminal_at=CASE WHEN $2 IN ('Succeeded','Failed','Cancelled') THEN now() ELSE NULL END WHERE id=$1", op.ID, report.Phase, report.Sequence, string(data)); err != nil {
 			return result, err
 		}
-		if err = releaseTerminalReservation(ctx, tx, op.ID, report.Phase); err != nil {
+		if err = releaseTerminalReservation(ctx, tx, op.ID, report); err != nil {
 			return result, err
 		}
 		result.Acknowledged[op.ID] = report.Sequence
@@ -594,23 +649,59 @@ func (s *Store) SyncNodeOperations(ctx context.Context, cluster, key, nonce stri
 	return result, tx.Commit(ctx)
 }
 
-func operationRequiresExecutionAttestation(action string) bool {
-	switch action {
-	case protocol.UpgradePackages, protocol.UpgradeK3s, protocol.UpgradeNodePool:
-		return true
-	default:
-		return false
-	}
-}
-
-func validateOperationReportAttestation(op NodeOperation, report protocol.OperationReport, public ed25519.PublicKey) error {
-	if !operationRequiresExecutionAttestation(op.Request.Action) && report.AgentAttestation == nil {
-		return nil
-	}
-	if !protocol.VerifyOperationReportAttestation(report, op.Command.Digest(), public) {
+func validateOperationReportAttestation(op NodeOperation, report protocol.OperationReport, agentPublic, operatorPublic ed25519.PublicKey) error {
+	permitDigest := op.Command.Digest()
+	if !protocol.VerifyOperationReportAttestation(report, permitDigest, agentPublic) {
 		return ErrUnauthorized
 	}
+	if !protocol.TerminalPhase(report.Phase) {
+		if report.OperatorAttestation != nil || report.SafetyEvidence != nil {
+			return ErrConflict
+		}
+		return nil
+	}
+	if report.Phase == "Failed" && (report.SafetyEvidence == nil ||
+		(report.SafetyEvidence.Kind != protocol.OperationSafetyNoMutation && report.SafetyEvidence.Kind != protocol.OperationSafetyLocalRestored)) {
+		return ErrUnauthorized
+	}
+	activeOperatorSignature := len(operatorPublic) == ed25519.PublicKeySize && protocol.VerifyOperatorOperationReportAttestation(report, permitDigest, operatorPublic)
+	if !activeOperatorSignature && !matchesPersistedTerminalOperatorReceipt(op, report) {
+		return ErrUnauthorized
+	}
+	if report.SafetyEvidence == nil {
+		return ErrUnauthorized
+	}
+	var permit protocol.MaintenancePermit
+	if json.Unmarshal([]byte(op.Command.Authorization), &permit) != nil || permit.ClusterID != op.ClusterID || permit.OperationID != op.ID || !reflect.DeepEqual(permit.MaintenanceRequest, op.Request) {
+		return ErrConflict
+	}
+	if err := protocol.ValidateOperationSafetyEvidence(*report.SafetyEvidence, report, permit, permitDigest); err != nil {
+		return ErrUnauthorized
+	}
+	if report.Phase == "Succeeded" {
+		want := protocol.OperationSafetyLocalRestored
+		if op.Request.Action == protocol.ValidateOnly {
+			want = protocol.OperationSafetyNoMutation
+		} else if op.Request.Action == protocol.UpgradeNodePool {
+			want = protocol.OperationSafetyProviderVerified
+		}
+		if report.SafetyEvidence.Kind != want {
+			return ErrUnauthorized
+		}
+	}
 	return nil
+}
+
+// A lost acknowledgement may cause an Agent to resend an already committed
+// terminal report after the Operator signing key has been rotated. Accept only
+// the exact Operator receipt previously committed with the identical report;
+// a revoked key cannot attest a new report or advance operation state.
+func matchesPersistedTerminalOperatorReceipt(op NodeOperation, report protocol.OperationReport) bool {
+	if op.Status == nil || op.Status.Sequence != report.Sequence || op.Status.Phase != report.Phase || !protocol.TerminalPhase(op.Status.Phase) ||
+		!sameOperationReportContent(report, op.Status) || report.OperatorAttestation == nil || op.Status.OperatorAttestation == nil {
+		return false
+	}
+	return *report.OperatorAttestation == *op.Status.OperatorAttestation
 }
 
 func sameOperationReportContent(incoming protocol.OperationReport, previous *protocol.OperationReport) bool {
@@ -618,8 +709,10 @@ func sameOperationReportContent(incoming protocol.OperationReport, previous *pro
 		return false
 	}
 	incoming.AgentAttestation = nil
+	incoming.OperatorAttestation = nil
 	prior := *previous
 	prior.AgentAttestation = nil
+	prior.OperatorAttestation = nil
 	incomingJSON, incomingErr := json.Marshal(incoming)
 	previousJSON, previousErr := json.Marshal(prior)
 	return incomingErr == nil && previousErr == nil && string(incomingJSON) == string(previousJSON)
