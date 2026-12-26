@@ -32,6 +32,11 @@ on:
         options:
           - locked
           - db-health
+      management_preflight_only:
+        description: Run the single-Hub Keycloak management diagnostic preflight without the multi-cluster customer journey
+        type: boolean
+        required: true
+        default: false
 permissions:
   contents: read
 jobs:
@@ -1090,6 +1095,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Validate focused management preflight inputs
+        if: github.event_name == 'workflow_dispatch' && inputs.management_preflight_only == true
+        run: test "${{ inputs.keycloak_variant }}" = "db-health"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver-opts: |
@@ -1135,6 +1143,8 @@ jobs:
       - name: Set isolated Kubernetes client config
         run: echo "KUBECONFIG=$RUNNER_TEMP/kordex-quickstart.kubeconfig" >> "$GITHUB_ENV"
       - name: Create an isolated Hub and three managed Kubernetes clusters
+        env:
+          KORDEX_QS_MANAGEMENT_PREFLIGHT_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.management_preflight_only || 'false' }}
         run: |
           set -euo pipefail
           curl -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64 -o "$RUNNER_TEMP/kind"
@@ -1143,19 +1153,18 @@ jobs:
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/kind" create cluster --name kordex-qs-hub --config tests/kind/quickstart-hub.yaml --wait 120s --image mirror.gcr.io/kindest/node@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
           docker run -d --restart=always --name kind-registry --network kind -p 127.0.0.1:5000:5000 mirror.gcr.io/library/registry@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
-          "$RUNNER_TEMP/kind" create cluster --name kordex-qs-spoke-a --config tests/kind/quickstart-spoke.yaml --wait 120s --image mirror.gcr.io/kindest/node@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
-          "$RUNNER_TEMP/kind" create cluster --name kordex-qs-spoke-b --config tests/kind/quickstart-spoke.yaml --wait 120s --image mirror.gcr.io/kindest/node@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
-          private_cidr="$(python3 - <<'PY'
-          from tests.integration.quickstart_network_boundary import choose_unused_private_subnet, docker_network_records
-
-          print(choose_unused_private_subnet(docker_network_records()))
-          PY
-          )"
-          echo "KORDEX_QS_PRIVATE_CIDR=$private_cidr" >> "$GITHUB_ENV"
-          docker network create --driver bridge --subnet "$private_cidr" kordex-qs-spoke-c-net
-          KIND_EXPERIMENTAL_DOCKER_NETWORK=kordex-qs-spoke-c-net \
-            "$RUNNER_TEMP/kind" create cluster --name kordex-qs-spoke-c --config tests/kind/quickstart-spoke.yaml --wait 120s --image mirror.gcr.io/kindest/node@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+          if [[ "$KORDEX_QS_MANAGEMENT_PREFLIGHT_ONLY" != "true" ]]; then
+            "$RUNNER_TEMP/kind" create cluster --name kordex-qs-spoke-a --config tests/kind/quickstart-spoke.yaml --wait 120s --image mirror.gcr.io/kindest/node@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+            "$RUNNER_TEMP/kind" create cluster --name kordex-qs-spoke-b --config tests/kind/quickstart-spoke.yaml --wait 120s --image mirror.gcr.io/kindest/node@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+            private_cidr="$(python3 -c 'from tests.integration.quickstart_network_boundary import choose_unused_private_subnet, docker_network_records; print(choose_unused_private_subnet(docker_network_records()))')"
+            echo "KORDEX_QS_PRIVATE_CIDR=$private_cidr" >> "$GITHUB_ENV"
+            docker network create --driver bridge --subnet "$private_cidr" kordex-qs-spoke-c-net
+            KIND_EXPERIMENTAL_DOCKER_NETWORK=kordex-qs-spoke-c-net \
+              "$RUNNER_TEMP/kind" create cluster --name kordex-qs-spoke-c --config tests/kind/quickstart-spoke.yaml --wait 120s --image mirror.gcr.io/kindest/node@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+          fi
       - name: Build exact-source Hub, Agent, and relay images without publishing
+        env:
+          KORDEX_QS_MANAGEMENT_PREFLIGHT_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.management_preflight_only || 'false' }}
         run: |
           set -euo pipefail
           for component in control-plane dashboard agent agent-relay; do
@@ -1168,7 +1177,9 @@ jobs:
             test "$(docker image inspect "localhost:5000/kordex-$component:ci" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$GITHUB_SHA"
             docker push "localhost:5000/kordex-$component:ci"
           done
-          "$RUNNER_TEMP/kind" load docker-image localhost:5000/kordex-agent:ci --name kordex-qs-spoke-c
+          if [[ "$KORDEX_QS_MANAGEMENT_PREFLIGHT_ONLY" != "true" ]]; then
+            "$RUNNER_TEMP/kind" load docker-image localhost:5000/kordex-agent:ci --name kordex-qs-spoke-c
+          fi
           while IFS=$'\t' read -r image version; do
             tag="${image%@*}:$version"
             docker pull "$image"
@@ -1253,6 +1264,7 @@ jobs:
         env:
           KORDEX_QS_RESTART_SCENARIO: ${{ github.event_name == 'workflow_dispatch' && inputs.restart_scenario || 'combined' }}
           KORDEX_QS_KEYCLOAK_VARIANT: ${{ github.event_name == 'workflow_dispatch' && inputs.keycloak_variant || 'locked' }}
+          KORDEX_QS_MANAGEMENT_PREFLIGHT_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.management_preflight_only || 'false' }}
         run: python3 tests/integration/quickstart_customer_journey.py
       - name: Retain sanitized exact-source customer journey evidence
         if: always()
@@ -1265,6 +1277,7 @@ jobs:
             ${{ runner.temp }}/kordex-quickstart-e2e/cli-oidc-failure.json
             ${{ runner.temp }}/kordex-quickstart-e2e/dashboard-login-failure.json
             ${{ runner.temp }}/kordex-quickstart-e2e/recovery-stepup-diagnostic.json
+            ${{ runner.temp }}/kordex-quickstart-e2e/keycloak-management-preflight.json
             ${{ runner.temp }}/kordex-quickstart-e2e/dashboard-authenticated.png
             ${{ runner.temp }}/kordex-quickstart-e2e/SHA256SUMS
           if-no-files-found: ignore

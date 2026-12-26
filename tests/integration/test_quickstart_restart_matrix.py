@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import socket
+import ssl
 import unittest
+from urllib.error import URLError
 
 from tests.integration.quickstart_restart_matrix import (
     RestartExperimentError,
@@ -10,6 +13,9 @@ from tests.integration.quickstart_restart_matrix import (
     restart_scenario,
     summarize_agroal_metrics,
     summarize_keycloak_health,
+    classify_management_request_failure,
+    classify_management_http_failure,
+    management_preflight_only,
 )
 
 
@@ -39,6 +45,36 @@ class QuickstartRestartMatrixTests(unittest.TestCase):
         self.assertEqual(keycloak_variant({"KORDEX_QS_KEYCLOAK_VARIANT": "db-health"}), "db-health")
         with self.assertRaises(RestartExperimentError):
             keycloak_variant({"KORDEX_QS_KEYCLOAK_VARIANT": "silent-retry"})
+
+    def test_management_preflight_selection_is_explicit_and_fail_closed(self) -> None:
+        self.assertFalse(management_preflight_only({}))
+        self.assertTrue(management_preflight_only({"KORDEX_QS_MANAGEMENT_PREFLIGHT_ONLY": "true"}))
+        with self.assertRaises(RestartExperimentError):
+            management_preflight_only({"KORDEX_QS_MANAGEMENT_PREFLIGHT_ONLY": "yes"})
+
+    def test_management_request_failures_have_bounded_secret_free_categories(self) -> None:
+        cases = (
+            (URLError(socket.gaierror("sensitive hostname")), "dns_resolution_failed"),
+            (URLError(ConnectionRefusedError("sensitive address")), "tcp_connection_refused"),
+            (URLError(TimeoutError("sensitive query")), "management_request_timeout"),
+            (URLError(ssl.SSLCertVerificationError("synthetic certificate details")),
+             "tls_certificate_validation_failed"),
+            (URLError(ssl.SSLError("synthetic TLS handshake details")),
+             "tls_protocol_or_handshake_failed"),
+            (URLError(ConnectionResetError("sensitive peer details")), "tcp_connection_reset"),
+            (URLError("synthetic credential-bearing URL"), "management_request_failed"),
+        )
+        for error, expected in cases:
+            with self.subTest(expected=expected):
+                result = classify_management_request_failure(error)
+                self.assertEqual(result, expected)
+                self.assertNotIn(str(error), result)
+
+    def test_management_http_failures_retain_only_allowlisted_endpoint_and_status_category(self) -> None:
+        self.assertEqual(classify_management_http_failure("health", 404), "health_endpoint_missing")
+        self.assertEqual(classify_management_http_failure("metrics", 503), "metrics_http_status_unexpected")
+        with self.assertRaises(RestartExperimentError):
+            classify_management_http_failure("untrusted/path", 404)
 
     def test_health_summary_retains_only_overall_and_unique_database_check_status(self) -> None:
         body = {
@@ -83,6 +119,14 @@ class QuickstartRestartMatrixTests(unittest.TestCase):
         for code, body in ((400, "{}"), (200, "not-json"), (200, "x" * (64 * 1024 + 1))):
             with self.subTest(code=code, body_size=len(body)), self.assertRaises(RestartExperimentError):
                 summarize_keycloak_health(code, body)
+        for body in (
+            {"status": "UNKNOWN", "checks": []},
+            {"status": "UP"},
+            {"status": "UP", "checks": "not-a-list"},
+            {"status": "UP", "checks": [{"name": "database", "status": "UNKNOWN"}]},
+        ):
+            with self.subTest(body=body), self.assertRaises(RestartExperimentError):
+                summarize_keycloak_health(200, json.dumps(body))
 
     def test_agroal_metrics_are_aggregated_without_retaining_labels_or_unrelated_text(self) -> None:
         body = "\n".join((

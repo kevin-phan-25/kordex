@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import copy
 from datetime import datetime, timezone
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import ipaddress
@@ -26,7 +27,7 @@ import time
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit, urlencode, quote
-from urllib.request import HTTPSHandler, HTTPRedirectHandler, build_opener, urlopen
+from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, build_opener, urlopen
 
 import yaml
 from playwright.sync_api import Browser, Page, sync_playwright
@@ -68,7 +69,10 @@ from tests.integration.quickstart_relay_fixture import (  # noqa: E402
     validate_relay_nodeport_service,
 )
 from tests.integration.quickstart_restart_matrix import (  # noqa: E402
+    classify_management_http_failure,
+    classify_management_request_failure,
     keycloak_variant,
+    management_preflight_only,
     restart_components,
     restart_scenario,
     summarize_agroal_metrics,
@@ -114,6 +118,7 @@ JOURNEY_STAGE = "initializing"
 RESTART_SCENARIO = restart_scenario(os.environ)
 RESTART_COMPONENTS = restart_components(RESTART_SCENARIO)
 KEYCLOAK_VARIANT = keycloak_variant(os.environ)
+MANAGEMENT_PREFLIGHT_ONLY = management_preflight_only(os.environ)
 
 
 def checkpoint_journey(stage: str, event: str, details: dict[str, Any] | None = None) -> None:
@@ -357,7 +362,9 @@ def keycloak_database_health_snapshot(context: str) -> dict[str, Any]:
                                  message: str, headers: Any, new_url: str) -> None:
                 return None
 
-        management_client = build_opener(HTTPSHandler(context=tls), RejectManagementRedirects())
+        # The port-forward endpoint is intentionally local. Do not send this
+        # private diagnostic request through ambient HTTPS_PROXY settings.
+        management_client = build_opener(ProxyHandler({}), HTTPSHandler(context=tls), RejectManagementRedirects())
 
         def read_https(path: str, maximum: int) -> tuple[int, bytes]:
             url = f"https://keycloak.localhost:{port}{path}"
@@ -371,20 +378,25 @@ def keycloak_database_health_snapshot(context: str) -> dict[str, Any]:
         health_code, health_body = read_https("/health/ready", 64 * 1024)
         if health_code not in {200, 503}:
             return {"mode": "db-health", "querySucceeded": False,
-                    "failureClass": "health_http_status_unexpected", "tlsVerified": True,
+                    "failureClass": classify_management_http_failure("health", health_code), "tlsVerified": True,
                     "healthHttpStatus": health_code}
         if len(health_body) > 64 * 1024:
             return {"mode": "db-health", "querySucceeded": False, "failureClass": "health_response_too_large",
                     "tlsVerified": True, "healthHttpStatus": health_code}
         try:
+            json.loads(health_body)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return {"mode": "db-health", "querySucceeded": False, "failureClass": "invalid_health_json",
+                    "tlsVerified": True, "healthHttpStatus": health_code}
+        try:
             health_summary = summarize_keycloak_health(health_code, health_body)
         except ValueError:
-            return {"mode": "db-health", "querySucceeded": False, "failureClass": "invalid_health_json",
+            return {"mode": "db-health", "querySucceeded": False, "failureClass": "invalid_health_response_structure",
                     "tlsVerified": True, "healthHttpStatus": health_code}
         metrics_code, metrics_body = read_https("/metrics", 1024 * 1024)
         if metrics_code != 200:
             return {"mode": "db-health", "querySucceeded": False,
-                    "failureClass": "metrics_http_status_unexpected", "tlsVerified": True,
+                    "failureClass": classify_management_http_failure("metrics", metrics_code), "tlsVerified": True,
                     "healthHttpStatus": health_code,
                     "healthStatus": health_summary["healthStatus"],
                     "databaseCheckPresent": health_summary["databaseCheckPresent"],
@@ -395,32 +407,61 @@ def keycloak_database_health_snapshot(context: str) -> dict[str, Any]:
                     "tlsVerified": True, "healthHttpStatus": health_code,
                     "databaseCheckPresent": health_summary["databaseCheckPresent"],
                     "databaseCheckStatus": health_summary["databaseCheckStatus"]}
-        metric_totals = summarize_agroal_metrics(metrics_body)
+        try:
+            metric_totals = summarize_agroal_metrics(metrics_body)
+        except ValueError:
+            return {"mode": "db-health", "querySucceeded": False,
+                    "failureClass": "invalid_pool_metrics_response", "tlsVerified": True,
+                    "healthHttpStatus": health_code,
+                    "databaseCheckPresent": health_summary["databaseCheckPresent"],
+                    "databaseCheckStatus": health_summary["databaseCheckStatus"],
+                    "metricsHttpStatus": metrics_code}
+        expected_metrics_present = set(metric_totals) == {
+            "availableCount", "activeCount", "awaitingCount",
+        }
+        if not health_summary["databaseCheckPresent"]:
+            return {"mode": "db-health", "querySucceeded": False,
+                    "failureClass": "database_health_check_missing", "tlsVerified": True,
+                    **health_summary, "metricsHttpStatus": metrics_code,
+                    "agroalMetricsPresent": expected_metrics_present,
+                    "agroalPoolMetrics": metric_totals}
+        if not expected_metrics_present:
+            return {"mode": "db-health", "querySucceeded": False,
+                    "failureClass": "database_pool_metrics_missing", "tlsVerified": True,
+                    **health_summary, "metricsHttpStatus": metrics_code,
+                    "agroalMetricsPresent": False, "agroalPoolMetrics": metric_totals}
         return {
             "mode": "db-health",
             "querySucceeded": True,
             "capturedAt": utc_timestamp(),
             "managementBindAddress": "127.0.0.1",
+            "managementPortForwardLocalPort": port,
             "managementPortForwardTarget": 9000,
             "tlsVerified": True,
             **health_summary,
             "metricsHttpStatus": metrics_code,
-            "agroalMetricsPresent": set(metric_totals) == {
-                "availableCount", "activeCount", "awaitingCount",
-            },
+            "agroalMetricsPresent": expected_metrics_present,
             "agroalPoolMetrics": metric_totals,
         }
     except ssl.SSLCertVerificationError:
-        return {"mode": "db-health", "querySucceeded": False, "failureClass": "tls_certificate_rejected",
+        return {"mode": "db-health", "querySucceeded": False,
+                "failureClass": "tls_certificate_validation_failed",
                 "tlsVerified": False}
     except URLError as exc:
-        reason = getattr(exc, "reason", None)
-        if isinstance(reason, ssl.SSLCertVerificationError):
-            return {"mode": "db-health", "querySucceeded": False,
-                    "failureClass": "tls_certificate_rejected", "tlsVerified": False}
-        return {"mode": "db-health", "querySucceeded": False, "failureClass": "management_request_failed"}
-    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
-        return {"mode": "db-health", "querySucceeded": False, "failureClass": type(exc).__name__}
+        failure_class = classify_management_request_failure(exc)
+        snapshot = {"mode": "db-health", "querySucceeded": False, "failureClass": failure_class}
+        if failure_class in {"tls_certificate_validation_failed", "tls_protocol_or_handshake_failed"}:
+            snapshot["tlsVerified"] = False
+        return snapshot
+    except ssl.SSLError:
+        return {"mode": "db-health", "querySucceeded": False,
+                "failureClass": "tls_protocol_or_handshake_failed", "tlsVerified": False}
+    except subprocess.TimeoutExpired:
+        return {"mode": "db-health", "querySucceeded": False,
+                "failureClass": "management_request_timeout"}
+    except (OSError, ValueError) as exc:
+        return {"mode": "db-health", "querySucceeded": False,
+                "failureClass": classify_management_request_failure(exc)}
     finally:
         process = locals().get("forward")
         if isinstance(process, subprocess.Popen):
@@ -431,6 +472,52 @@ def keycloak_database_health_snapshot(context: str) -> dict[str, Any]:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=2)
+
+
+def keycloak_management_negative_controls(port: int) -> dict[str, Any]:
+    """Verify the private probe rejects cleartext and an unavailable loopback endpoint."""
+    class RejectManagementRedirects(HTTPRedirectHandler):
+        def redirect_request(self, request: Any, response: Any, code: int,
+                             message: str, headers: Any, new_url: str) -> None:
+            return None
+
+    direct = build_opener(ProxyHandler({}), RejectManagementRedirects())
+    try:
+        with direct.open(f"http://keycloak.localhost:{port}/health/ready", timeout=3) as response:
+            protocol = {"rejected": False, "failureClass": "cleartext_http_response",
+                        "httpStatus": response.status}
+    except HTTPError as response:
+        protocol = {"rejected": False, "failureClass": "cleartext_http_response",
+                    "httpStatus": response.code}
+    except (URLError, OSError, http.client.HTTPException) as exc:
+        failure_class = classify_management_request_failure(exc)
+        protocol = {
+            "rejected": failure_class in {
+                "http_protocol_mismatch", "http_protocol_error", "tcp_connection_reset",
+                "tls_protocol_or_handshake_failed",
+            },
+            "failureClass": failure_class,
+        }
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        closed_port = listener.getsockname()[1]
+    tls = ssl.create_default_context(cafile=str(STATE / "pki/ca.crt"))
+    unavailable_client = build_opener(ProxyHandler({}), HTTPSHandler(context=tls), RejectManagementRedirects())
+    try:
+        with unavailable_client.open(
+            f"https://keycloak.localhost:{closed_port}/health/ready", timeout=3,
+        ) as response:
+            unavailable = {"rejected": False, "failureClass": "unexpected_http_response",
+                           "httpStatus": response.status}
+    except HTTPError as response:
+        unavailable = {"rejected": False, "failureClass": "unexpected_http_response",
+                       "httpStatus": response.code}
+    except (URLError, OSError) as exc:
+        failure_class = classify_management_request_failure(exc)
+        unavailable = {"rejected": failure_class == "tcp_connection_refused",
+                       "failureClass": failure_class}
+    return {"cleartextProtocol": protocol, "unavailableEndpoint": unavailable}
 
 
 def record_keycloak_database_health(boundary: str) -> dict[str, Any] | None:
@@ -448,6 +535,12 @@ def record_keycloak_database_health(boundary: str) -> dict[str, Any] | None:
         raise RuntimeError(
             "Keycloak database-health diagnostic variant did not provide verified readiness and pool metrics "
             f"(restartBoundary={boundary}, failureClass={snapshot.get('failureClass', 'required_check_missing')})"
+        )
+    if (boundary == "before_selected_restarts"
+            and (snapshot.get("healthStatus") != "UP" or snapshot.get("databaseCheckStatus") != "UP")):
+        raise RuntimeError(
+            "Keycloak and its database pool were not ready before the selected restart experiment "
+            f"(healthStatus={snapshot.get('healthStatus')}, databaseCheckStatus={snapshot.get('databaseCheckStatus')})"
         )
     return snapshot
 
@@ -2335,22 +2428,29 @@ def main() -> int:
     tools = copy_cli_fixture()
     cli_identity = cli_artifact_identity(tools)
     checkpoint_journey("environment_setup", "source_free_cli_identity", cli_identity)
-    contexts = {name: f"kind-{name}" for name in (HUB, *SPOKES)}
+    if MANAGEMENT_PREFLIGHT_ONLY and KEYCLOAK_VARIANT != "db-health":
+        raise RuntimeError("Management preflight requires the explicitly enabled db-health image variant")
+    contexts = {HUB: f"kind-{HUB}"}
+    if not MANAGEMENT_PREFLIGHT_ONLY:
+        contexts.update({name: f"kind-{name}" for name in SPOKES})
     uids = {name: context_uid(contexts[name]) for name in contexts}
     if len(set(uids.values())) != len(contexts):
         raise RuntimeError("Hub and managed Kind clusters do not have distinct Kubernetes identities")
-    network_ranges = {spoke: cluster_network_ranges(contexts[spoke]) for spoke in SPOKES}
-    if (len({tuple(value["podCIDRs"]) for value in network_ranges.values()}) != 1
-            or len({value["serviceCIDR"] for value in network_ranges.values()}) != 1):
-        raise RuntimeError("Independent managed clusters did not exercise overlapping Pod and Service CIDRs")
+    network_ranges: dict[str, Any] = {}
+    if not MANAGEMENT_PREFLIGHT_ONLY:
+        network_ranges = {spoke: cluster_network_ranges(contexts[spoke]) for spoke in SPOKES}
+        if (len({tuple(value["podCIDRs"]) for value in network_ranges.values()}) != 1
+                or len({value["serviceCIDR"] for value in network_ranges.values()}) != 1):
+            raise RuntimeError("Independent managed clusters did not exercise overlapping Pod and Service CIDRs")
 
     # Wrong target must fail before namespace, state, or credentials are written.
-    wrong = run([str(tools), "install", "--context", contexts[HUB], "--expected-kube-system-uid", uids[SPOKES[0]],
-                 "--namespace", "kordex-wrong-target", "--state-dir", str(OUT / "wrong-target-state")], check=False)
-    if wrong.returncode == 0 or "Target cluster UID mismatch" not in (wrong.stderr + wrong.stdout):
-        raise RuntimeError("Wrong-context installation was not rejected with the immutable cluster UID check")
-    if run(["kubectl", "--context", contexts[HUB], "get", "namespace", "kordex-wrong-target"], check=False).returncode == 0:
-        raise RuntimeError("Wrong-context rejection created resources in the target cluster")
+    if not MANAGEMENT_PREFLIGHT_ONLY:
+        wrong = run([str(tools), "install", "--context", contexts[HUB], "--expected-kube-system-uid", uids[SPOKES[0]],
+                     "--namespace", "kordex-wrong-target", "--state-dir", str(OUT / "wrong-target-state")], check=False)
+        if wrong.returncode == 0 or "Target cluster UID mismatch" not in (wrong.stderr + wrong.stdout):
+            raise RuntimeError("Wrong-context installation was not rejected with the immutable cluster UID check")
+        if run(["kubectl", "--context", contexts[HUB], "get", "namespace", "kordex-wrong-target"], check=False).returncode == 0:
+            raise RuntimeError("Wrong-context rejection created resources in the target cluster")
 
     browser = OIDCBrowser(STATE)
     try:
@@ -2393,6 +2493,63 @@ def main() -> int:
         ]).stdout.strip()
         if grants != "t":
             raise RuntimeError("Quickstart did not initialize the restricted runtime database grants automatically")
+        if MANAGEMENT_PREFLIGHT_ONLY:
+            runtime = collect_runtime_images(contexts[HUB], HUB, NAMESPACE)
+            diagnostic_keycloak = [item for item in runtime if item.get("container") == "keycloak"]
+            expected_config = os.environ.get("KORDEX_QS_KEYCLOAK_DIAGNOSTIC_CONFIG", "")
+            if (len(diagnostic_keycloak) != 1 or not expected_config
+                    or diagnostic_keycloak[0].get("imageConfigDigest") != expected_config):
+                raise RuntimeError("Focused preflight did not verify the exact running Keycloak diagnostic image")
+            snapshot = keycloak_database_health_snapshot(contexts[HUB])
+            controls = keycloak_management_negative_controls(
+                int(snapshot.get("managementPortForwardLocalPort", 0))
+                if snapshot.get("managementPortForwardLocalPort") else 0,
+            ) if snapshot.get("querySucceeded") is True else {
+                "cleartextProtocol": {"rejected": False, "failureClass": "not_run_after_endpoint_failure"},
+                "unavailableEndpoint": {"rejected": False, "failureClass": "not_run_after_endpoint_failure"},
+            }
+            preflight_evidence = {
+                "result": "PASS" if (
+                    snapshot.get("querySucceeded") is True
+                    and snapshot.get("tlsVerified") is True
+                    and snapshot.get("healthStatus") == "UP"
+                    and snapshot.get("databaseCheckPresent") is True
+                    and snapshot.get("databaseCheckStatus") == "UP"
+                    and snapshot.get("agroalMetricsPresent") is True
+                    and controls["cleartextProtocol"].get("rejected") is True
+                    and controls["unavailableEndpoint"].get("rejected") is True
+                ) else "FAIL",
+                "sourceCommit": SOURCE_SHA,
+                "installedCli": cli_identity,
+                "runningHubImages": runtime,
+                "managementConfiguration": {
+                    "scheme": "https (inherited from the main Keycloak TLS listener)",
+                    "port": 9000,
+                    "relativePath": "/",
+                    "access": "kubectl port-forward bound to 127.0.0.1",
+                    "tlsVerification": "Quickstart CA and keycloak.localhost SAN",
+                    "ambientProxyBypass": "explicit for the loopback port-forward only",
+                },
+                "healthAndMetrics": snapshot,
+                "negativeControls": controls,
+                "scope": "single-Hub focused management diagnostic preflight; no managed spokes or restart sequence",
+            }
+            checkpoint_journey("keycloak_management_preflight", "management_endpoint_checked", preflight_evidence)
+            preflight_path = OUT / "keycloak-management-preflight.json"
+            preflight_path.write_text(json.dumps(preflight_evidence, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            (OUT / "SHA256SUMS").write_text(
+                f"{hashlib.sha256(preflight_path.read_bytes()).hexdigest()}  {preflight_path.name}\n",
+                encoding="ascii",
+            )
+            print(json.dumps({"result": preflight_evidence["result"],
+                              "sourceCommit": SOURCE_SHA, "evidence": str(preflight_path),
+                              "failureClass": snapshot.get("failureClass", "none")}, sort_keys=True))
+            if preflight_evidence["result"] != "PASS":
+                raise RuntimeError(
+                    "Focused Keycloak management preflight failed "
+                    f"(failureClass={snapshot.get('failureClass', 'preflight_assertion_failed')})"
+                )
+            return 0
         dashboard = browser.dashboard_login(
             install["dashboardUrl"], install["oidcIssuer"], STATE / "pki/ca.crt",
         )

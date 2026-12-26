@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import http.client
 import json
 import math
 import re
+import socket
+import ssl
+from urllib.error import URLError
 
 
 RESTART_SCENARIOS: dict[str, tuple[str, ...]] = {
@@ -20,6 +24,39 @@ KEYCLOAK_VARIANTS = {"locked", "db-health"}
 
 class RestartExperimentError(ValueError):
     """The requested experiment does not map to a reviewed isolated condition."""
+
+
+def classify_management_request_failure(error: BaseException) -> str:
+    """Return a fixed, secret-free category for a private management probe failure."""
+    reason = error.reason if isinstance(error, URLError) else error
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        return "tls_certificate_validation_failed"
+    if isinstance(reason, ssl.SSLError):
+        return "tls_protocol_or_handshake_failed"
+    if isinstance(reason, socket.gaierror):
+        return "dns_resolution_failed"
+    if isinstance(reason, (TimeoutError, socket.timeout)):
+        return "management_request_timeout"
+    if isinstance(reason, (http.client.BadStatusLine, http.client.RemoteDisconnected)):
+        return "http_protocol_mismatch"
+    if isinstance(reason, ConnectionRefusedError):
+        return "tcp_connection_refused"
+    if isinstance(reason, ConnectionResetError):
+        return "tcp_connection_reset"
+    if isinstance(reason, http.client.HTTPException):
+        return "http_protocol_error"
+    if isinstance(reason, OSError):
+        return "management_network_error"
+    return "management_request_failed"
+
+
+def classify_management_http_failure(endpoint: str, status_code: int) -> str:
+    """Classify only the endpoint and status; never retain a response body."""
+    if endpoint not in {"health", "metrics"} or type(status_code) is not int:
+        raise RestartExperimentError("invalid management HTTP failure metadata")
+    if status_code == 404:
+        return f"{endpoint}_endpoint_missing"
+    return f"{endpoint}_http_status_unexpected"
 
 
 def restart_scenario(environment: Mapping[str, str]) -> str:
@@ -43,6 +80,13 @@ def keycloak_variant(environment: Mapping[str, str]) -> str:
     return variant
 
 
+def management_preflight_only(environment: Mapping[str, str]) -> bool:
+    value = environment.get("KORDEX_QS_MANAGEMENT_PREFLIGHT_ONLY", "false").strip().lower()
+    if value not in {"true", "false"}:
+        raise RestartExperimentError("management preflight selector must be true or false")
+    return value == "true"
+
+
 def summarize_keycloak_health(status_code: object, body: object) -> dict[str, object]:
     """Keep only the overall and database-check statuses from Keycloak health JSON."""
     if type(status_code) is not int or status_code not in {200, 503}:
@@ -55,12 +99,21 @@ def summarize_keycloak_health(status_code: object, body: object) -> dict[str, ob
         raise RestartExperimentError("invalid Keycloak health JSON") from error
     if not isinstance(payload, dict):
         raise RestartExperimentError("invalid Keycloak health document")
-    overall = payload.get("status") if payload.get("status") in {"UP", "DOWN"} else "unknown"
-    checks = payload.get("checks", [])
+    overall = payload.get("status")
+    if overall not in {"UP", "DOWN"}:
+        raise RestartExperimentError("invalid Keycloak overall health status")
+    checks = payload.get("checks")
+    if not isinstance(checks, list) or any(
+        not isinstance(item, dict)
+        or not isinstance(item.get("name"), str)
+        or item.get("status") not in {"UP", "DOWN"}
+        for item in checks
+    ):
+        raise RestartExperimentError("invalid Keycloak health check structure")
     database_checks = [
         item for item in checks if isinstance(item, dict)
         and isinstance(item.get("name"), str) and "database" in item["name"].lower()
-    ] if isinstance(checks, list) else []
+    ]
     states = [item.get("status") for item in database_checks]
     database_status = (states[0] if len(states) == 1 and states[0] in {"UP", "DOWN"}
                        else "unknown")
