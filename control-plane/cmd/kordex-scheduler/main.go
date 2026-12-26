@@ -15,6 +15,7 @@ import (
 
 	"go.opentelemetry.io/otel"
 
+	"kordex.local/api/outboundproxy"
 	"kordex.local/control-plane/internal/config"
 	"kordex.local/control-plane/internal/httpapi"
 	"kordex.local/control-plane/internal/schedulerhealth"
@@ -30,6 +31,9 @@ func main() {
 	}
 }
 func run(logger *slog.Logger) error {
+	if _, err := outboundproxy.ConfigureDefaultTransport(); err != nil {
+		return errors.New("required outbound proxy configuration is invalid")
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	key, err := httpapi.LoadMaintenanceKey(os.Getenv("KORDEX_MAINTENANCE_SIGNING_KEY_FILE"))

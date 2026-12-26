@@ -19,6 +19,10 @@ metrics:
 telemetry:
   # Empty disables OTLP/HTTP export. Restricted egress must permit only the reviewed collector.
   otlpEndpoint: ""
+# Optional Secret for outbound HTTP(S) proxy settings. Keys are http-proxy,
+# https-proxy, and no-proxy. The metadata-server token request remains direct.
+proxy:
+  secretName: ""
 # Optional pod egress isolation. Rules must include the Kubernetes API and any
 # configured etcd, Rook metrics, or provider API destinations.
 networkPolicy:

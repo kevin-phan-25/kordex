@@ -24,6 +24,13 @@ try:
     from community_compliance import ComplianceError, validate_distribution_evidence, validate_distribution_source_evidence
 except ImportError:
     from scripts.community_compliance import ComplianceError, validate_distribution_evidence, validate_distribution_source_evidence
+try:
+    from validate_public_product_status import StatusError as ProductStatusError, product_status_blob_at_revision
+except ImportError:
+    from scripts.validate_public_product_status import (
+        StatusError as ProductStatusError,
+        product_status_blob_at_revision,
+    )
 
 RELEASE_SOURCE_CONTRACT = Path(__file__).with_name("community-release-sources.json")
 COMPONENTS = ("control-plane", "dashboard", "agent", "agent-relay", "operator")
@@ -810,7 +817,8 @@ _BUNDLE_DOCUMENTS = {
     "community-release-supply-chain.md", "community-troubleshooting.md",
     "community-uninstall.md", "community-upgrades.md", "installer-preflight.md",
     "kordex-doctor.md", "kustomize-hub.md", "portable-private-relay.md",
-    "remote-multisite-onboarding.md", "secure-diagnostics.md",
+    "remote-multisite-onboarding.md", "secure-diagnostics.md", "product-status.json",
+    "outbound-proxy.md",
 }
 _BUNDLE_TOOLS = {
     "backup-postgres.sh", "community-local-build-tools.json", "kordex", "kordex-doctor",
@@ -901,7 +909,8 @@ def _allowed_bundle_file(parts: tuple[str, ...], release_tag: str, *, candidate:
             return True
         allowed_roots = {
             "base", "base/crds", "bootstrap", "components/agent", "components/agent-maintenance",
-            "components/agent-recovery-ledger", "components/operator",
+            "components/agent-recovery-ledger", "components/agent-outbound-proxy",
+            "components/operator", "components/operator-outbound-proxy",
             "components/private-management-ca", "overlays/observe", "overlays/self-managed",
             "tools", "tools/lib", "tools/host-executor", "tools/host-executor/sudoers",
         }
@@ -937,7 +946,9 @@ def _allowed_bundle_file(parts: tuple[str, ...], release_tag: str, *, candidate:
         if len(parts) == 3 and parts[1:] == ("tools", "postgres-runtime-grants.sql"):
             return True
         if len(parts) >= 3 and parts[1] in {"base", "components", "overlays"}:
-            if parts[1] == "components" and parts[2] != "private-ca":
+            if parts[1] == "components" and parts[2] not in {
+                "private-ca", "outbound-proxy", "dashboard-outbound-proxy",
+            }:
                 return False
             if parts[1] == "overlays" and parts[2] not in _BUNDLE_HUB_OVERLAYS:
                 return False
@@ -960,6 +971,8 @@ def _allowed_bundle_directory(parts: tuple[str, ...], *, candidate: bool) -> boo
     if parts[0] == "hub":
         return (parts in {("hub", "base"), ("hub", "base", "crds"),
                         ("hub", "components"), ("hub", "components", "private-ca"),
+                        ("hub", "components", "outbound-proxy"),
+                        ("hub", "components", "dashboard-outbound-proxy"),
                         ("hub", "overlays"), ("hub", "tools")}
                 or (len(parts) == 3 and parts[1] == "overlays" and parts[2] in _BUNDLE_HUB_OVERLAYS))
     if parts[0] == "tools":
@@ -976,7 +989,9 @@ def _allowed_bundle_directory(parts: tuple[str, ...], *, candidate: bool) -> boo
             ("kustomize", "bootstrap"), ("kustomize", "components"),
             ("kustomize", "components", "agent"), ("kustomize", "components", "agent-maintenance"),
             ("kustomize", "components", "agent-recovery-ledger"),
+            ("kustomize", "components", "agent-outbound-proxy"),
             ("kustomize", "components", "operator"),
+            ("kustomize", "components", "operator-outbound-proxy"),
             ("kustomize", "components", "private-management-ca"),
             ("kustomize", "overlays"), ("kustomize", "overlays", "observe"),
             ("kustomize", "overlays", "self-managed"), ("kustomize", "tools"),
@@ -990,6 +1005,7 @@ def _allowed_bundle_directory(parts: tuple[str, ...], *, candidate: bool) -> boo
 def _validate_installer_archive(path: Path, expected_root: str) -> dict:
     """Inspect Kustomize archives as shipped, including unsafe and private paths."""
     count = 0
+    files: set[str] = set()
     try:
         with tarfile.open(path, "r:gz") as archive:
             for member in archive.getmembers():
@@ -1002,7 +1018,8 @@ def _validate_installer_archive(path: Path, expected_root: str) -> dict:
                 if expected_root == "kustomize":
                     allowed_roots = {
                         "base", "base/crds", "bootstrap", "components/agent", "components/agent-maintenance",
-                        "components/agent-recovery-ledger", "components/operator",
+                        "components/agent-recovery-ledger", "components/agent-outbound-proxy",
+                        "components/operator", "components/operator-outbound-proxy",
                         "components/private-management-ca", "overlays/observe", "overlays/self-managed",
                         "tools", "tools/lib", "tools/host-executor", "tools/host-executor/sudoers",
                     }
@@ -1018,7 +1035,9 @@ def _validate_installer_archive(path: Path, expected_root: str) -> dict:
                 elif expected_root == "hub":
                     allowed = (len(parts) >= 2 and parts[1] in {"base", "components", "overlays", "tools"})
                     if len(parts) >= 3 and parts[1] == "components":
-                        allowed = parts[2] == "private-ca"
+                        allowed = parts[2] in {
+                            "private-ca", "outbound-proxy", "dashboard-outbound-proxy",
+                        }
                     if len(parts) >= 3 and parts[1] == "overlays":
                         allowed = parts[2] in _BUNDLE_HUB_OVERLAYS
                     if not allowed:
@@ -1027,6 +1046,7 @@ def _validate_installer_archive(path: Path, expected_root: str) -> dict:
                     raise ReleaseError("Kustomize installer archive root is not allowlisted")
                 if member.isdir():
                     continue
+                files.add("/".join(parts))
                 extensionless = {"kordex-doctor", "kordex-install-preflight", "kordex-relay-profile",
                                 "kordex-remote-onboard", "kordex-safe-diag", "kordex-host-executor"}
                 if (Path(parts[-1]).suffix.lower() not in {".yaml", ".yml", ".json", ".py", ".sh", ".md", ".sql"}
@@ -1043,6 +1063,8 @@ def _validate_installer_archive(path: Path, expected_root: str) -> dict:
         raise ReleaseError("Kustomize installer archive is unreadable") from exc
     if count == 0:
         raise ReleaseError("Kustomize installer archive has no files")
+    if expected_root == "hub" and "hub/components/dashboard-outbound-proxy/kustomization.yaml" not in files:
+        raise ReleaseError("Hub installer archive is missing the Dashboard outbound proxy component")
     return {"path": path.name, "sha256": _hash(path), "fileCount": count}
 
 
@@ -1469,6 +1491,10 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
                           compliance_root: Path | None = None,
                           distribution_profile: str | None = None,
                           image_lock_path: Path | None = None) -> dict:
+    try:
+        product_status_blob, _ = product_status_blob_at_revision(source_root, source_commit)
+    except ProductStatusError as exc:
+        raise ReleaseError(f"candidate product-status snapshot is not bound to its source: {exc}") from exc
     selected_image_lock = image_lock_path or (source_root / "scripts" / "quickstart-images.lock.json")
     if selected_image_lock.is_symlink() or not selected_image_lock.is_file():
         raise ReleaseError("Quickstart supporting-image lock is missing or unsafe")
@@ -1610,11 +1636,15 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
                  "installer-preflight.md", "remote-multisite-onboarding.md",
                  "portable-private-relay.md", "kordex-doctor.md",
                  "agent-registration-recovery.md", "deployment-profiles.md",
-                 "community-compliance-evidence.md"):
+                 "community-compliance-evidence.md", "outbound-proxy.md"):
         source_doc = docs_root / "docs" / name
         if source_doc.is_symlink() or not source_doc.is_file():
             raise ReleaseError(f"customer-facing Community document is missing: {name}")
         shutil.copyfile(source_doc, docs_dir / name)
+    # Package the status bytes from the exact candidate Git tree. Documentation
+    # may come from the workflow checkout, but its newer snapshot cannot describe
+    # images and source pinned to an older candidate revision.
+    (docs_dir / "product-status.json").write_bytes(product_status_blob)
     profile_doc = docs_dir / "deployment-profiles.md"
     profile_text = profile_doc.read_text(encoding="utf-8")
     profile_doc.write_text(profile_text.replace(
@@ -1654,6 +1684,9 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
         f"# Community Preview capability matrix\n\nCandidate: `{tag}`\n\n"
         f"Source revision: `{source_commit}`\n\n",
         1,
+    )
+    capability_text = capability_text.replace(
+        "(public/product-status.json)", "(product-status.json)", 1
     )
     (docs_dir / "community-capability-matrix.md").write_text(capability_text, encoding="utf-8")
     hub_guide = docs_root / "docs" / "kustomize-hub.md"
@@ -1973,8 +2006,8 @@ def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, di
     destination.mkdir()
     for relative in (
         "base", "bootstrap", "components/agent", "components/agent-maintenance",
-        "components/agent-recovery-ledger",
-        "components/operator", "components/private-management-ca",
+        "components/agent-recovery-ledger", "components/agent-outbound-proxy",
+        "components/operator", "components/operator-outbound-proxy", "components/private-management-ca",
         "overlays/observe", "overlays/self-managed",
     ):
         shutil.copytree(source / relative, destination / relative, symlinks=False)
@@ -2060,6 +2093,10 @@ def _build_kustomize(source_root: Path, output_dir: Path, evidence: dict[str, di
     shutil.copytree(hub_source / "base", hub_destination / "base", symlinks=False)
     shutil.copytree(hub_source / "components" / "private-ca",
                     hub_destination / "components" / "private-ca", symlinks=False)
+    shutil.copytree(hub_source / "components" / "outbound-proxy",
+                    hub_destination / "components" / "outbound-proxy", symlinks=False)
+    shutil.copytree(hub_source / "components" / "dashboard-outbound-proxy",
+                    hub_destination / "components" / "dashboard-outbound-proxy", symlinks=False)
     hub_overlays = hub_destination / "overlays"
     hub_overlays.mkdir()
     customer_hub_overlays = (
