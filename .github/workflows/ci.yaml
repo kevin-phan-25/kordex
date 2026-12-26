@@ -1029,6 +1029,13 @@ jobs:
       - uses: azure/setup-kubectl@776406bce94f63e41d621b960d78ee25c8b76ede # v4
         with:
           version: v1.37.0
+      - name: Verify Dashboard proxy Secret fail-closed Pod startup
+        env:
+          KUBECTL: kubectl
+          HELM: helm
+          DASHBOARD_TEST_IMAGE_REPO: localhost/kordex/operator
+          DASHBOARD_TEST_IMAGE_TAG: ci
+        run: bash scripts/test-dashboard-proxy-secret-startup.sh
       - name: Real PDB-aware maintenance drill with chart RBAC
         env:
           KORDEX_BINARY: ${{ github.workspace }}/bin/kordex
