@@ -5,13 +5,18 @@ import {ClustersTable, type ClusterRow} from '../../components/clusters-table'
 import {PageHeader, SafetyGateNotice} from '../../components/ui'
 import {api} from '../../lib/api'
 import {publicBrand, publicEdition, requireSession} from '../../lib/auth'
-import type {Campaign, Cluster, InventoryNode, Page, PolicyCatalog} from '../../lib/types'
+import {assessPageCompleteness, summarizeClusterNodeReadiness} from '../../lib/inventory-completeness'
+import type {Campaign, Cluster, InventoryNode, Page, PolicyCatalog, Summary} from '../../lib/types'
 import {formatClusterDistribution} from '../../lib/format'
-import {nodeOperationalState} from '../../lib/node-health'
 import {maintenanceCatalogState} from '../../lib/maintenance-readiness'
 
 export const dynamic = 'force-dynamic'
 export const metadata = {title: 'Clusters'}
+
+const CLUSTERS_LIMIT = 500
+const NODES_LIMIT = 500
+const CAMPAIGNS_LIMIT = 100
+const POLICY_CATALOG_INSPECTION_CAP = 40
 
 function clusterMode(cluster: Cluster, catalog: PolicyCatalog | undefined, unavailable: boolean): 'observe' | 'maintenance' | 'unknown' {
   const state = maintenanceCatalogState({
@@ -34,20 +39,33 @@ export default async function ClustersPage({
 }) {
   const [session, query] = await Promise.all([requireSession(), searchParams])
 
-  const [clustersRes, nodesRes, campaignsRes] = await Promise.allSettled([
-    api<Page<Cluster>>(session, '/dashboard/clusters?limit=500'),
-    api<Page<InventoryNode>>(session, '/nodes?limit=500'),
-    api<Page<Campaign>>(session, '/campaigns?limit=100'),
+  const [summaryRes, clustersRes, nodesRes, campaignsRes] = await Promise.allSettled([
+    api<Summary>(session, '/summary'),
+    api<Page<Cluster>>(session, `/dashboard/clusters?limit=${CLUSTERS_LIMIT}`),
+    api<Page<InventoryNode>>(session, `/nodes?limit=${NODES_LIMIT}`),
+    api<Page<Campaign>>(session, `/campaigns?limit=${CAMPAIGNS_LIMIT}`),
   ])
 
+  const summary = summaryRes.status === 'fulfilled' ? summaryRes.value : null
   const clustersUnavailable = clustersRes.status === 'rejected'
   const nodesUnavailable = nodesRes.status === 'rejected'
-  const clusters = clustersRes.status === 'fulfilled' ? clustersRes.value.items : []
-  const nodes = nodesRes.status === 'fulfilled' ? nodesRes.value.items : []
-  const campaigns = campaignsRes.status === 'fulfilled' ? campaignsRes.value.items : []
+  const clustersPage = clustersRes.status === 'fulfilled' ? clustersRes.value : null
+  const nodesPage = nodesRes.status === 'fulfilled' ? nodesRes.value : null
+  const campaignsPage = campaignsRes.status === 'fulfilled' ? campaignsRes.value : null
 
+  const clusters = clustersPage?.items ?? []
+  const nodes = nodesPage?.items ?? []
+  const campaigns = campaignsPage?.items ?? []
+
+  const clustersCompleteness = clustersPage ? assessPageCompleteness(clustersPage, CLUSTERS_LIMIT) : null
+  const nodesCompleteness = nodesPage ? assessPageCompleteness(nodesPage, NODES_LIMIT) : null
+  const campaignsCompleteness = campaignsPage ? assessPageCompleteness(campaignsPage, CAMPAIGNS_LIMIT) : null
+  const nodesFeedComplete = !nodesUnavailable && Boolean(nodesCompleteness?.complete)
+
+  const inspectedClusters = clusters.slice(0, POLICY_CATALOG_INSPECTION_CAP)
+  const policyCatalogsTruncated = clusters.length > POLICY_CATALOG_INSPECTION_CAP
   const catalogResults = await Promise.allSettled(
-    clusters.slice(0, 40).map(async cluster => {
+    inspectedClusters.map(async cluster => {
       const catalog = await api<PolicyCatalog>(session, `/clusters/${encodeURIComponent(cluster.id)}/maintenance-policies`)
       return [cluster.id, catalog] as const
     }),
@@ -55,21 +73,17 @@ export default async function ClustersPage({
   const catalogs = new Map<string, PolicyCatalog>()
   const catalogFailed = new Set<string>()
   catalogResults.forEach((result, idx) => {
-    const cluster = clusters[idx]
+    const cluster = inspectedClusters[idx]
     if (!cluster) return
     if (result.status === 'fulfilled') catalogs.set(result.value[0], result.value[1])
     else catalogFailed.add(cluster.id)
   })
 
-  const nodesByCluster = new Map<string, {present: number; ready: number; issues: number}>()
+  const nodesByCluster = new Map<string, InventoryNode[]>()
   for (const item of nodes) {
-    const entry = nodesByCluster.get(item.clusterId) ?? {present: 0, ready: 0, issues: 0}
-    if (item.present) {
-      entry.present += 1
-      if (nodeOperationalState(item) === 'Ready') entry.ready += 1
-      else entry.issues += 1
-    }
-    nodesByCluster.set(item.clusterId, entry)
+    const list = nodesByCluster.get(item.clusterId)
+    if (list) list.push(item)
+    else nodesByCluster.set(item.clusterId, [item])
   }
 
   const activeOpsByCluster = new Map<string, number>()
@@ -82,8 +96,10 @@ export default async function ClustersPage({
   }
 
   const rows: ClusterRow[] = clusters.map(cluster => {
-    const counts = nodesByCluster.get(cluster.id)
+    const clusterNodes = nodesByCluster.get(cluster.id) ?? []
+    const readiness = summarizeClusterNodeReadiness(cluster, clusterNodes, nodesFeedComplete)
     const catalog = catalogs.get(cluster.id)
+    const catalogInspected = catalogs.has(cluster.id) || catalogFailed.has(cluster.id)
     const caps: string[] = []
     if (cluster.capabilities?.cniHints.state === 'Observed' && cluster.capabilities.cniHints.values.length) {
       caps.push(`CNI:${cluster.capabilities.cniHints.values[0]}`)
@@ -101,14 +117,38 @@ export default async function ClustersPage({
       agentIdentityStatus: cluster.agentIdentityStatus,
       agentRenewalStatus: cluster.agentRenewalStatus,
       observedAt: cluster.observedAt,
-      mode: clusterMode(cluster, catalog, catalogFailed.has(cluster.id)),
-      readyNodes: counts?.ready,
-      totalNodes: counts?.present ?? cluster.compatibility?.nodeCount,
-      issueNodes: counts?.issues,
+      mode: catalogInspected ? clusterMode(cluster, catalog, catalogFailed.has(cluster.id)) : 'unknown',
+      readyNodes: readiness.knownReady,
+      totalNodes: readiness.evidenceComplete ? readiness.knownPresent : readiness.expectedTotal,
+      issueNodes: readiness.knownIssues,
+      nodeReadinessStatus: readiness.status,
+      nodeReadinessLabel: readiness.label,
+      nodeReadinessDetail: readiness.detail,
+      nodeEvidenceComplete: readiness.evidenceComplete,
       activeOperations: activeOpsByCluster.get(cluster.id) ?? 0,
       capabilitiesSummary: caps,
     }
   })
+
+  const partialWarnings: string[] = []
+  if (clustersCompleteness?.potentiallyIncomplete) {
+    partialWarnings.push(
+      `cluster list reached ${CLUSTERS_LIMIT} records without completeness confirmation${summary ? ` (Hub summary reports ${summary.clusters} total clusters)` : ''}`,
+    )
+  }
+  if (nodesCompleteness?.potentiallyIncomplete) {
+    partialWarnings.push(
+      `node inventory reached ${NODES_LIMIT} records without completeness confirmation${summary ? ` (Hub summary reports ${summary.nodes} total nodes)` : ''}; cluster readiness is marked Partial/Unknown rather than Healthy where node coverage may be incomplete`,
+    )
+  }
+  if (policyCatalogsTruncated) {
+    partialWarnings.push(
+      `maintenance policy catalogs were inspected for the first ${POLICY_CATALOG_INSPECTION_CAP} of ${clusters.length} loaded clusters; remaining clusters show Mode unknown`,
+    )
+  }
+  if (campaignsCompleteness?.potentiallyIncomplete) {
+    partialWarnings.push(`active operations count reflects only the newest ${CAMPAIGNS_LIMIT} campaigns`)
+  }
 
   return (
     <Shell
@@ -147,7 +187,21 @@ export default async function ClustersPage({
         </div>
       )}
 
-      <ClustersTable rows={rows} initialSearch={query.search ?? ''} />
+      {partialWarnings.length > 0 && (
+        <div className="banner warning" role="status">
+          <AlertTriangle size={15} aria-hidden="true" />
+          <span>
+            <strong>Partial inventory loaded:</strong> {partialWarnings.join('; ')}. Loaded counts are not presented as authoritative fleet totals.
+          </span>
+        </div>
+      )}
+
+      <ClustersTable
+        rows={rows}
+        initialSearch={query.search ?? ''}
+        partialInventory={Boolean(clustersCompleteness?.potentiallyIncomplete || nodesCompleteness?.potentiallyIncomplete || policyCatalogsTruncated)}
+        authoritativeClusterTotal={summary?.clusters}
+      />
     </Shell>
   )
 }

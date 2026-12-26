@@ -5,14 +5,16 @@ import {ArrowLeft, ArrowRight, LoaderCircle, ShieldCheck, Wrench} from 'lucide-r
 import {HelpTip} from './help-tip'
 import {Status} from './status'
 import {BlockedNotice} from './ui'
-import type {CampaignPreview, Cluster, Fleet, InventoryNode, PolicyCatalog, PolicyCatalogEntry, Site} from '../lib/types'
+import type {CampaignPreview, Cluster, Fleet, InventoryNode, Page, PolicyCatalog, PolicyCatalogEntry, Site} from '../lib/types'
 import {concurrencyLimitFields, draftFromLimits, validateConcurrencyLimitDraft, type ConcurrencyLimitDraft, type ConcurrencyLimits} from '../lib/concurrency-policy'
 import {exactWorkerSelector, isSelectableWorker, previewMatchesSelectedNodes} from '../lib/campaign-target'
+import {assessPageCompleteness, assessPlannerClusterInventory, type PageCompleteness} from '../lib/inventory-completeness'
 import {explainMaintenanceActionAvailability} from '../lib/safety-visibility'
 import {zonedInstant} from '../lib/campaign-window'
 
 type PolicyInput = {name: string; uid: string; generation: string}
 const MAX_CAMPAIGN_CLUSTERS = 500
+const CLUSTER_NODES_LIMIT = 500
 const DEFAULT_CAMPAIGN_LIMITS: ConcurrencyLimits = {organization: 1, fleet: 1, site: 1, zone: 1, cluster: 1, node: 1, maxUnavailablePerSite: 1}
 const newID = () => crypto.randomUUID()
 const localDateTime = (minutesFromNow: number) => {
@@ -306,6 +308,7 @@ export function CampaignForm({
   initialTarget,
   initialClusterId,
   initialAction,
+  directoryIncomplete = false,
 }: {
   clusters: Cluster[]
   sites: Site[]
@@ -314,6 +317,7 @@ export function CampaignForm({
   initialTarget?: {clusterId: string; selector: string; nodeName: string; nodeUid: string}
   initialClusterId?: string
   initialAction?: string
+  directoryIncomplete?: boolean
 }) {
   const router = useRouter()
   const [busy, setBusy] = useState(false)
@@ -332,6 +336,7 @@ export function CampaignForm({
   const [catalogs, setCatalogs] = useState<Record<string, PolicyCatalog>>({})
   const [catalogRefresh, setCatalogRefresh] = useState(0)
   const [inventory, setInventory] = useState<Record<string, InventoryNode[]>>({})
+  const [inventoryCompleteness, setInventoryCompleteness] = useState<Record<string, PageCompleteness>>({})
   const [inventoryErrors, setInventoryErrors] = useState<Record<string, boolean>>({})
   const [inventoryReloading, setInventoryReloading] = useState(false)
   const [inventoryRefresh, setInventoryRefresh] = useState(0)
@@ -380,10 +385,16 @@ export function CampaignForm({
   }
 
   const eligibleWorkers = Object.values(inventory).flat().filter(item => selected.includes(item.clusterId) && isSelectableWorker(item))
+  const plannerCompleteness = assessPlannerClusterInventory(selected, inventoryCompleteness, inventoryErrors)
+  const incompleteClusterNames = plannerCompleteness.incompleteClusterIds
+    .map(id => clusters.find(cluster => cluster.id === id)?.name ?? id)
   const allEligibleSelected = eligibleWorkers.length > 0 && eligibleWorkers.every(item => selectedNodeKeys.includes(`${item.clusterId}/${item.node.uid}`))
-  const toggleAllEligible = () => setSelectedNodeKeys(current => allEligibleSelected
-    ? current.filter(key => !eligibleWorkers.some(item => key === `${item.clusterId}/${item.node.uid}`))
-    : [...new Set([...current, ...eligibleWorkers.map(item => `${item.clusterId}/${item.node.uid}`)])])
+  const toggleAllEligible = () => {
+    if (!allEligibleSelected && !plannerCompleteness.canSelectAllEligible) return
+    setSelectedNodeKeys(current => allEligibleSelected
+      ? current.filter(key => !eligibleWorkers.some(item => key === `${item.clusterId}/${item.node.uid}`))
+      : [...new Set([...current, ...eligibleWorkers.map(item => `${item.clusterId}/${item.node.uid}`)])])
+  }
 
   useEffect(() => {
     let active = true
@@ -406,10 +417,12 @@ export function CampaignForm({
     if (!selected.length) return () => { active = false }
     Promise.all(selected.map(async id => {
       try {
-        const response = await fetch(`/api/kordex/nodes?clusterId=${encodeURIComponent(id)}&limit=500&offset=0`, {cache: 'no-store'})
+        const response = await fetch(`/api/kordex/nodes?clusterId=${encodeURIComponent(id)}&limit=${CLUSTER_NODES_LIMIT}&offset=0`, {cache: 'no-store'})
         if (!response.ok) throw new Error('inventory_unavailable')
-        const result = await response.json() as {items?: InventoryNode[]}
-        return {id, items: Array.isArray(result.items) ? result.items : [], failed: false} as const
+        const result = await response.json() as Partial<Page<InventoryNode>>
+        const items = Array.isArray(result.items) ? result.items : []
+        const completeness = assessPageCompleteness({...result, items}, CLUSTER_NODES_LIMIT)
+        return {id, items, completeness, failed: false} as const
       } catch {
         return {id, failed: true} as const
       }
@@ -420,6 +433,11 @@ export function CampaignForm({
       setInventory(current => {
         const next = {...current, ...Object.fromEntries(successful.map(entry => [entry.id, entry.items]))}
         for (const id of failed) if (next[id]) next[id] = next[id].map(item => ({...item, fresh: false}))
+        return next
+      })
+      setInventoryCompleteness(current => {
+        const next = {...current, ...Object.fromEntries(successful.map(entry => [entry.id, entry.completeness]))}
+        for (const id of failed) delete next[id]
         return next
       })
       setInventoryErrors(Object.fromEntries(failed.map(id => [id, true])))
@@ -718,8 +736,19 @@ export function CampaignForm({
                   </div>
                 )}
 
+                {selected.length > 0 && !inventoryLoading && plannerCompleteness.hasIncompleteInventory && !selected.some(id => inventoryErrors[id]) && (
+                  <div className="banner warning" role="status">
+                    <strong>Incomplete node inventory ({incompleteClusterNames.join(', ')}):</strong>{' '}
+                    {plannerCompleteness.selectAllBlockedReason}
+                  </div>
+                )}
+
                 <div className="form-label">
-                  {action === 'UpgradeK3s' ? 'Cluster nodes (whole-cluster snapshot)' : `Target worker nodes (${selectedInventory.length} selected)`}
+                  {action === 'UpgradeK3s'
+                    ? 'Cluster nodes (whole-cluster snapshot)'
+                    : plannerCompleteness.hasIncompleteInventory
+                      ? `Loaded worker nodes (${selectedInventory.length} selected · partial inventory)`
+                      : `Target worker nodes (${selectedInventory.length} selected)`}
                 </div>
                 {inventoryLoading && <div className="form-note" role="status">Loading stored node inventory…</div>}
                 {selected.length > 0 && !inventoryLoading && (
@@ -728,15 +757,22 @@ export function CampaignForm({
                       <span className="form-note">
                         {action === 'UpgradeK3s'
                           ? 'K3s sequences server nodes before workers.'
-                          : 'Only fresh, Ready, schedulable worker nodes can be selected.'}
+                          : plannerCompleteness.hasIncompleteInventory
+                            ? 'Only loaded fresh, Ready, schedulable workers are shown; bulk select-all is blocked while inventory may be incomplete.'
+                            : 'Only fresh, Ready, schedulable worker nodes can be selected.'}
                       </span>
                       <button
                         className="button small"
                         type="button"
-                        disabled={action === 'UpgradeK3s' || !eligibleWorkers.length}
+                        disabled={action === 'UpgradeK3s' || !eligibleWorkers.length || (!allEligibleSelected && !plannerCompleteness.canSelectAllEligible)}
+                        title={plannerCompleteness.selectAllBlockedReason ?? undefined}
                         onClick={toggleAllEligible}
                       >
-                        {allEligibleSelected ? 'Clear eligible' : 'Select all eligible'}
+                        {allEligibleSelected
+                          ? (plannerCompleteness.hasIncompleteInventory ? 'Clear loaded selection' : 'Clear eligible')
+                          : plannerCompleteness.hasIncompleteInventory
+                            ? 'Select all blocked (partial inventory)'
+                            : 'Select all eligible'}
                       </button>
                     </div>
                     <div className="table-wrap" style={{maxHeight: 280, overflow: 'auto', border: '1px solid var(--border)', borderRadius: 'var(--radius-sm)'}}>
@@ -862,6 +898,11 @@ export function CampaignForm({
 
                   <div>
                     <div className="form-label">Bulk select clusters by site or fleet</div>
+                    {directoryIncomplete && (
+                      <div className="banner warning" role="status" style={{marginBottom: 8}}>
+                        Bulk site and fleet cluster selection is disabled because the loaded cluster list may be incomplete (500-cluster limit reached). Select individual clusters explicitly above.
+                      </div>
+                    )}
                     <div className="grid-equal">
                       <div className="picker-list">
                         {sites.map(site => {
@@ -869,7 +910,7 @@ export function CampaignForm({
                           const count = ids.filter(id => selected.includes(id)).length
                           return (
                             <label key={site.id} className="picker-row">
-                              <input type="checkbox" disabled={!ids.length} checked={ids.length > 0 && count === ids.length} onChange={() => toggleGroup(ids)} />
+                              <input type="checkbox" disabled={!ids.length || directoryIncomplete} checked={ids.length > 0 && count === ids.length} onChange={() => toggleGroup(ids)} />
                               <span>{site.name}<span className="secondary-cell" style={{display: 'block'}}>{site.region || 'Site'}</span></span>
                               <span className="secondary-cell monospace">{count}/{ids.length}</span>
                             </label>
@@ -883,7 +924,7 @@ export function CampaignForm({
                           const count = ids.filter(id => selected.includes(id)).length
                           return (
                             <label key={fleet.id} className="picker-row">
-                              <input type="checkbox" disabled={!ids.length} checked={ids.length > 0 && count === ids.length} onChange={() => toggleGroup(ids)} />
+                              <input type="checkbox" disabled={!ids.length || directoryIncomplete} checked={ids.length > 0 && count === ids.length} onChange={() => toggleGroup(ids)} />
                               <span>{fleet.name}</span>
                               <span className="secondary-cell monospace">{count}/{ids.length}</span>
                             </label>

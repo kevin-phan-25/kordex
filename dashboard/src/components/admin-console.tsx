@@ -61,6 +61,9 @@ export type AdminConsoleProps = {
   initialAudit: Audit[]
   renderedAt: string
   initialTab?: AdminTab
+  partialInventoryNotices?: string[]
+  policyExclusionsIncomplete?: boolean
+  authoritativeTotals?: {clusters: number; nodes: number; sites: number; fleets: number}
 }
 
 const providerOptions = ['self-managed', 'gke', 'eks', 'aks'] as const
@@ -88,6 +91,9 @@ export function AdminConsole({
   initialAudit,
   renderedAt,
   initialTab = 'clusters',
+  partialInventoryNotices = [],
+  policyExclusionsIncomplete = false,
+  authoritativeTotals,
 }: AdminConsoleProps) {
   const router = useRouter()
   const canEdit = role === 'administrator'
@@ -530,14 +536,18 @@ export function AdminConsole({
   const siteNameById = new Map(sites.map(s => [s.id, s.name]))
   const totalPolicies = Object.values(initialCatalogs).reduce((sum, cat) => sum + (cat.items?.length ?? 0), 0)
 
+  const hasPartialInventory = partialInventoryNotices.length > 0
+
   return <>
     {!canEdit && <div className="banner warning" role="status"><ShieldAlert size={14}/>You are signed in as <strong>{role}</strong>. {canOperate ? 'Operators may register sites, fleets, clusters, manage enrollment tokens, and revoke agents; governance, RBAC, and concurrency policy changes require administrator.' : role === 'approver' ? 'Approvers may review and approve/reject pending registration retirements; administrative mutations require administrator.' : 'Administrative mutations require the administrator role; read-only inspection remains available.'}</div>}
 
+    {hasPartialInventory && <div className="banner warning" role="status"><ShieldAlert size={14}/><span><strong>Partial administrative inventory loaded:</strong> {partialInventoryNotices.join('; ')}. Loaded counts below are not authoritative fleet totals.</span></div>}
+
     <div className="metrics-grid">
       <div className="card metric">
-        <div className="metric-top">Clusters<span className="metric-icon teal"><Server size={15}/></span></div>
-        <div className="metric-value">{clusters.length}</div>
-        <div className="metric-foot">{clusters.filter(c => c.connected).length} connected · {sites.length} sites · {fleets.length} fleets</div>
+        <div className="metric-top">{authoritativeTotals && authoritativeTotals.clusters > clusters.length ? 'Loaded clusters' : 'Clusters'}<span className="metric-icon teal"><Server size={15}/></span></div>
+        <div className="metric-value">{clusters.length}{authoritativeTotals && authoritativeTotals.clusters > clusters.length ? ` / ${authoritativeTotals.clusters}` : clusters.length >= 500 ? '+' : ''}</div>
+        <div className="metric-foot">{clusters.filter(c => c.connected).length} connected{clusters.length >= 500 ? ' (loaded)' : ''} · {sites.length} sites · {fleets.length} fleets</div>
       </div>
       <div className="card metric">
         <div className="metric-top">Concurrency caps<span className="metric-icon"><SlidersHorizontal size={15}/></span></div>
@@ -545,9 +555,9 @@ export function AdminConsole({
         <div className="metric-foot">Fleet {initialConcurrency.limits.fleet} · Site {initialConcurrency.limits.site} · Cluster/Node locked to 1</div>
       </div>
       <div className="card metric">
-        <div className="metric-top">Discovered policies<span className="metric-icon orange"><Shield size={15}/></span></div>
+        <div className="metric-top">{policyExclusionsIncomplete ? 'Discovered policies (partial)' : 'Discovered policies'}<span className="metric-icon orange"><Shield size={15}/></span></div>
         <div className="metric-value">{totalPolicies}</div>
-        <div className="metric-foot">{initialExclusions.filter(e => e.status === 'Eligible').length} eligible · {initialExclusions.filter(e => e.status !== 'Eligible').length} excluded/protected nodes</div>
+        <div className="metric-foot">{initialExclusions.filter(e => e.status === 'Eligible').length} eligible · {initialExclusions.filter(e => e.status !== 'Eligible').length} excluded/protected{policyExclusionsIncomplete ? ' (loaded slice only)' : ' nodes'}</div>
       </div>
       <div className="card metric">
         <div className="metric-top">Organization RBAC<span className="metric-icon"><UserCheck size={15}/></span></div>
@@ -845,8 +855,19 @@ export function AdminConsole({
 
       <section className="card">
         <div className="card-head">
-          <div><h2 className="card-title">Node exclusions &amp; policy eligibility</h2><div className="card-description">Live evaluation of every discovered node against MaintenancePolicy selectors, protectedNodeSelector vetoes, control-plane protection, and stateless opt-in labels.</div></div>
+          <div><h2 className="card-title">Node exclusions &amp; policy eligibility</h2><div className="card-description">Evaluation of loaded nodes against MaintenancePolicy selectors, protectedNodeSelector vetoes, control-plane protection, and stateless opt-in labels.</div></div>
+          {policyExclusionsIncomplete && <Status value="Warning" label="Partial inventory"/>}
         </div>
+        {policyExclusionsIncomplete && (
+          <div className="card-body" style={{paddingBottom: 0}}>
+            <div className="banner warning" role="status">
+              <ShieldAlert size={14}/>
+              <span>
+                <strong>Partial policy exclusion review:</strong> Node or cluster policy inventory may be incomplete (response limits reached without completeness confirmation). Additional excluded, protected, or uninspected nodes may exist outside this loaded slice.
+              </span>
+            </div>
+          </div>
+        )}
         <div className="table-wrap">
           <table>
             <thead><tr><th>Node</th><th>Cluster</th><th>Role &amp; Opt-In</th><th>Scheduling</th><th>Eligibility</th><th>Matched Policies</th><th>Exclusion / Protection Reasons</th></tr></thead>

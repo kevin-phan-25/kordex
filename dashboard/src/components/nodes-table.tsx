@@ -42,12 +42,22 @@ export function NodesTable({
   initialClusterId = '',
   initialHealth = '',
   initialSearch = '',
+  partialInventory = false,
+  authoritativeSummary,
+  serverOffset = 0,
+  serverPageSize = 50,
+  serverHasNext = false,
 }: {
   rows: NodeRow[]
   clusters: Array<{id: string; name: string}>
   initialClusterId?: string
   initialHealth?: string
   initialSearch?: string
+  partialInventory?: boolean
+  authoritativeSummary?: {total: number; healthy: number; degraded: number; unhealthy: number; unknown: number}
+  serverOffset?: number
+  serverPageSize?: number
+  serverHasNext?: boolean
 }) {
   const [search, setSearch] = useState(initialSearch)
   const [clusterFilter, setClusterFilter] = useState(initialClusterId)
@@ -128,7 +138,7 @@ export function NodesTable({
       <div className="filter-chips" role="group" aria-label="Node health filters">
         {(
           [
-            ['', 'All nodes', counts.all],
+            ['', partialInventory ? 'Loaded page' : 'All nodes', counts.all],
             ['healthy', 'Ready', counts.healthy],
             ['degraded', 'Under pressure', counts.degraded],
             ['unhealthy', 'Not Ready', counts.unhealthy],
@@ -148,6 +158,11 @@ export function NodesTable({
           </button>
         ))}
       </div>
+      {authoritativeSummary && partialInventory && (
+        <div className="secondary-cell" style={{marginBottom: 10}}>
+          Organization summary totals: {authoritativeSummary.total} total · {authoritativeSummary.healthy} Ready · {authoritativeSummary.degraded} under pressure · {authoritativeSummary.unhealthy} Not Ready · {authoritativeSummary.unknown} unknown/stale.
+        </div>
+      )}
 
       <div className="toolbar">
         <label className="search" htmlFor="nodes-search">
@@ -342,7 +357,14 @@ export function NodesTable({
         </div>
         <div className="table-foot">
           <span>
-            Showing {filtered.length === 0 ? 0 : safePage * pageSize + 1}–{Math.min((safePage + 1) * pageSize, filtered.length)} of {filtered.length} node{filtered.length === 1 ? '' : 's'}
+            Showing {filtered.length === 0 ? 0 : serverOffset + safePage * pageSize + 1}–{serverOffset + Math.min((safePage + 1) * pageSize, filtered.length)} of {filtered.length} loaded node{filtered.length === 1 ? '' : 's'}
+            {partialInventory
+              ? authoritativeSummary
+                ? ` (page size ${serverPageSize}; Hub summary reports ${authoritativeSummary.total} total)`
+                : serverHasNext
+                  ? ' (more nodes exist on subsequent pages)'
+                  : ' (partial view)'
+              : ''}
           </span>
           <div style={{display: 'flex', alignItems: 'center', gap: 8}}>
             {totalPages > 1 && (

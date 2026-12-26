@@ -83,4 +83,4 @@ export type RecoveryOperatorKeyRecord={keyId:string;state:string;createdAt?:stri
 export type RecoveryOperatorKeyRotation={id:string;clusterId:string;newKeyId?:string;state:string;reason?:string;initiatedBy?:string;approvedBy?:string;createdAt?:string;updatedAt?:string}
 export type RegistrationRetirement={id:string;clusterId:string;expectedClusterUid?:string;recoveryOperatorKeyId?:string;state:string;reason?:string;initiatedBy?:string;approvedBy?:string;rejectedBy?:string;rejectionReason?:string;createdAt?:string;updatedAt?:string}
 
-export type Page<T>={items:T[];limit:number;offset:number}
+export type Page<T>={items:T[];limit:number;offset:number;total?:number;hasMore?:boolean}

@@ -21,6 +21,10 @@ export type ClusterRow = {
   readyNodes?: number
   totalNodes?: number
   issueNodes?: number
+  nodeReadinessStatus?: 'Healthy' | 'Degraded' | 'Unknown' | 'Partial'
+  nodeReadinessLabel?: string
+  nodeReadinessDetail?: string
+  nodeEvidenceComplete?: boolean
   activeOperations: number
   capabilitiesSummary: string[]
 }
@@ -35,9 +39,13 @@ function ClusterSortIcon({active, dir}: {active: boolean; dir: 'asc' | 'desc'}) 
 export function ClustersTable({
   rows,
   initialSearch = '',
+  partialInventory = false,
+  authoritativeClusterTotal,
 }: {
   rows: ClusterRow[]
   initialSearch?: string
+  partialInventory?: boolean
+  authoritativeClusterTotal?: number
 }) {
   const [search, setSearch] = useState(initialSearch)
   const [statusFilter, setStatusFilter] = useState<'all' | 'connected' | 'disconnected' | 'attention'>('all')
@@ -57,7 +65,7 @@ export function ClustersTable({
     all: rows.length,
     connected: rows.filter(r => r.connected).length,
     disconnected: rows.filter(r => !r.connected).length,
-    attention: rows.filter(r => !r.connected || (r.agentIdentityStatus && r.agentIdentityStatus !== 'Valid') || (r.issueNodes ?? 0) > 0).length,
+    attention: rows.filter(r => !r.connected || (r.agentIdentityStatus && r.agentIdentityStatus !== 'Valid') || (r.issueNodes ?? 0) > 0 || r.nodeEvidenceComplete === false).length,
   }), [rows])
 
   const filtered = useMemo(() => {
@@ -66,7 +74,7 @@ export function ClustersTable({
       if (statusFilter === 'connected' && !row.connected) return false
       if (statusFilter === 'disconnected' && row.connected) return false
       if (statusFilter === 'attention') {
-        const needsAttention = !row.connected || (row.agentIdentityStatus && row.agentIdentityStatus !== 'Valid') || (row.issueNodes ?? 0) > 0
+        const needsAttention = !row.connected || (row.agentIdentityStatus && row.agentIdentityStatus !== 'Valid') || (row.issueNodes ?? 0) > 0 || row.nodeEvidenceComplete === false
         if (!needsAttention) return false
       }
       if (providerFilter && (row.provider || 'Unknown') !== providerFilter) return false
@@ -112,7 +120,7 @@ export function ClustersTable({
       <div className="filter-chips" role="group" aria-label="Cluster status filters">
         {(
           [
-            ['all', 'All clusters', counts.all],
+            ['all', partialInventory ? 'Loaded clusters' : 'All clusters', counts.all],
             ['connected', 'Connected', counts.connected],
             ['disconnected', 'Disconnected / stale', counts.disconnected],
             ['attention', 'Needs attention', counts.attention],
@@ -272,13 +280,23 @@ export function ClustersTable({
                             {cluster.totalNodes !== undefined ? `${cluster.totalNodes} last reported (stale)` : 'Disconnected'}
                           </div>
                         </>
+                      ) : cluster.nodeEvidenceComplete === false ? (
+                        <>
+                          <div style={{display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap'}}>
+                            <Status value={cluster.nodeReadinessStatus === 'Degraded' ? 'Degraded' : 'Warning'} label={cluster.nodeReadinessStatus === 'Degraded' ? 'Issues (partial)' : 'Partial'} />
+                            <span className="primary-cell monospace">{cluster.nodeReadinessLabel ?? `${cluster.readyNodes ?? 0} known Ready (incomplete)`}</span>
+                          </div>
+                          <div className="secondary-cell" style={{whiteSpace: 'normal', maxWidth: 260}}>
+                            {cluster.nodeReadinessDetail ?? 'Partial node inventory — unobserved nodes may be NotReady or stale'}
+                          </div>
+                        </>
                       ) : cluster.totalNodes !== undefined ? (
                         <>
                           <span className="primary-cell monospace">
                             {cluster.readyNodes !== undefined ? `${cluster.readyNodes} / ${cluster.totalNodes}` : cluster.totalNodes}
                           </span>
                           <div className="secondary-cell">
-                            {(cluster.issueNodes ?? 0) > 0 ? `${cluster.issueNodes} needing attention` : 'Ready'}
+                            {(cluster.issueNodes ?? 0) > 0 ? `${cluster.issueNodes} needing attention` : (cluster.nodeReadinessDetail ?? 'Ready')}
                           </div>
                         </>
                       ) : (
@@ -321,7 +339,8 @@ export function ClustersTable({
         </div>
         <div className="table-foot">
           <span>
-            Showing {filtered.length === 0 ? 0 : safePage * pageSize + 1}–{Math.min((safePage + 1) * pageSize, filtered.length)} of {filtered.length} cluster{filtered.length === 1 ? '' : 's'}
+            Showing {filtered.length === 0 ? 0 : safePage * pageSize + 1}–{Math.min((safePage + 1) * pageSize, filtered.length)} of {filtered.length} {partialInventory ? 'loaded ' : ''}cluster{filtered.length === 1 ? '' : 's'}
+            {partialInventory && authoritativeClusterTotal !== undefined ? ` (Hub summary reports ${authoritativeClusterTotal} total)` : partialInventory ? ' (inventory may be incomplete)' : ''}
           </span>
           <div style={{display: 'flex', alignItems: 'center', gap: 8}}>
             {totalPages > 1 && (

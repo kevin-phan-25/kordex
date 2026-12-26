@@ -6,12 +6,16 @@ import {EmptyState, PageHeader, SafetyGateNotice, StatTile} from '../../componen
 import {api} from '../../lib/api'
 import {publicBrand, publicEdition, requireSession} from '../../lib/auth'
 import type {ConcurrencyLimits} from '../../lib/concurrency-policy'
+import {assessPageCompleteness} from '../../lib/inventory-completeness'
 import {formatLabelSelector} from '../../lib/safety-visibility'
-import type {Cluster, Page, PolicyCatalog} from '../../lib/types'
+import type {Cluster, Page, PolicyCatalog, Summary} from '../../lib/types'
 import {relative} from '../../lib/format'
 
 export const dynamic = 'force-dynamic'
 export const metadata = {title: 'Policies'}
+
+const CLUSTERS_LIMIT = 500
+const POLICY_INSPECTION_CAP = 40
 
 type ConcurrencyPolicy = {limits: ConcurrencyLimits; revision: number}
 type RecoveryPolicy = {mode: string; enterpriseTwoPersonEnforced?: boolean}
@@ -20,19 +24,25 @@ export default async function PoliciesPage() {
   const session = await requireSession()
   const isAdmin = session.role === 'administrator'
 
-  const [clustersRes, concurrencyRes, recoveryRes] = await Promise.allSettled([
-    api<Page<Cluster>>(session, '/dashboard/clusters?limit=500'),
+  const [summaryRes, clustersRes, concurrencyRes, recoveryRes] = await Promise.allSettled([
+    api<Summary>(session, '/summary'),
+    api<Page<Cluster>>(session, `/dashboard/clusters?limit=${CLUSTERS_LIMIT}`),
     api<ConcurrencyPolicy>(session, '/concurrency-policy'),
     api<RecoveryPolicy>(session, '/recovery-policy'),
   ])
 
-  const clusters = clustersRes.status === 'fulfilled' ? clustersRes.value.items : []
+  const summary = summaryRes.status === 'fulfilled' ? summaryRes.value : null
+  const clustersPage = clustersRes.status === 'fulfilled' ? clustersRes.value : null
+  const clusters = clustersPage?.items ?? []
+  const clustersCompleteness = clustersPage ? assessPageCompleteness(clustersPage, CLUSTERS_LIMIT) : null
   const concurrency = concurrencyRes.status === 'fulfilled' ? concurrencyRes.value : null
   const recoveryPolicy = recoveryRes.status === 'fulfilled' ? recoveryRes.value : null
   const partialFailure = clustersRes.status === 'rejected' || concurrencyRes.status === 'rejected'
 
+  const inspectedClusters = clusters.slice(0, POLICY_INSPECTION_CAP)
+  const policyCapReached = clusters.length > POLICY_INSPECTION_CAP
   const catalogResults = await Promise.allSettled(
-    clusters.slice(0, 40).map(async cluster => {
+    inspectedClusters.map(async cluster => {
       const catalog = await api<PolicyCatalog>(session, `/clusters/${encodeURIComponent(cluster.id)}/maintenance-policies`)
       return {cluster, catalog}
     }),
@@ -41,9 +51,11 @@ export default async function PoliciesPage() {
   const clusterPolicies = catalogResults
     .filter((r): r is PromiseFulfilledResult<{cluster: Cluster; catalog: PolicyCatalog}> => r.status === 'fulfilled')
     .map(r => r.value)
+  const failedCatalogCount = catalogResults.length - clusterPolicies.length
 
   const totalPolicies = clusterPolicies.reduce((sum, entry) => sum + (entry.catalog.items?.length ?? 0), 0)
   const maintenanceCapable = clusterPolicies.filter(e => e.catalog.fresh && e.catalog.maintenanceDeliveryEnabled).length
+  const policyInventoryPartial = Boolean(clustersCompleteness?.potentiallyIncomplete || policyCapReached || failedCatalogCount > 0)
 
   return (
     <Shell
@@ -88,6 +100,21 @@ export default async function PoliciesPage() {
         </div>
       )}
 
+      {policyInventoryPartial && (
+        <div className="banner warning" role="status">
+          <AlertTriangle size={15} />
+          <span>
+            <strong>Partial policy inventory:</strong> Inspected {clusterPolicies.length} of {clusters.length} loaded cluster{clusters.length === 1 ? '' : 's'}
+            {clustersCompleteness?.potentiallyIncomplete
+              ? ` (cluster response reached ${CLUSTERS_LIMIT} without completeness confirmation${summary ? `; Hub summary reports ${summary.clusters} total clusters` : ''})`
+              : ''}
+            {policyCapReached ? ` (catalog inspection capped at ${POLICY_INSPECTION_CAP} clusters per load)` : ''}
+            {failedCatalogCount > 0 ? ` (${failedCatalogCount} catalog request${failedCatalogCount === 1 ? '' : 's'} failed)` : ''}.
+            Counts below are not authoritative fleet totals.
+          </span>
+        </div>
+      )}
+
       <div className="metrics-grid">
         <StatTile
           label="Organization ceiling"
@@ -105,10 +132,15 @@ export default async function PoliciesPage() {
           tone="healthy"
         />
         <StatTile
-          label="Discovered policies"
+          label={policyInventoryPartial ? 'Discovered policies (partial)' : 'Discovered policies'}
           value={totalPolicies}
-          detail={`${maintenanceCapable} of ${clusters.length} clusters maintenance-capable`}
+          detail={
+            policyInventoryPartial
+              ? `${maintenanceCapable} of ${clusterPolicies.length} inspected clusters maintenance-capable`
+              : `${maintenanceCapable} of ${clusters.length} clusters maintenance-capable`
+          }
           icon={<Shield size={14} />}
+          tone={policyInventoryPartial ? 'warning' : 'neutral'}
         />
         <StatTile
           label="Recovery governance"
@@ -173,7 +205,9 @@ export default async function PoliciesPage() {
             <h2 className="card-title">Cluster-local MaintenancePolicies</h2>
             <div className="card-description">Discovered CRD policies synchronized from connected cluster agents</div>
           </div>
-          <span className="secondary-cell monospace">{totalPolicies} policies across {clusters.length} clusters</span>
+          <span className="secondary-cell monospace">
+            {totalPolicies} policies across {clusterPolicies.length} {policyInventoryPartial ? 'inspected ' : ''}clusters
+          </span>
         </div>
         <div className="table-wrap">
           {totalPolicies > 0 ? (

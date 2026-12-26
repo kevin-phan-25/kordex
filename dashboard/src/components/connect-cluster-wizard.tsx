@@ -225,7 +225,7 @@ export function ConnectClusterWizard({sites, fleets, organizationID, role}: Prop
           <section aria-labelledby="connect-step-1">
             <h2 id="connect-step-1" className="card-title">1. Identify your cluster</h2>
             <p className="page-subtitle">
-              Works with any Kubernetes distribution — GKE, EKS, AKS, kubeadm, K3s, RKE2, OpenShift, Talos, Kairos, bare metal, or air-gapped clusters. Distribution and OS are discovered automatically by the Agent.
+              Architecturally compatible with standard Kubernetes APIs for read-only Observer registration. Tested connectivity is established on disposable Kind and self-managed lab clusters; qualified lifecycle operations are tracked separately under Compatibility. OpenShift restricted SCC compatibility and production support for GKE, EKS, AKS, Talos, Kairos, or air-gapped deployment profiles remain unqualified.
             </p>
             <div className="form-grid connect-form">
               <div className="form-field">
@@ -288,10 +288,10 @@ export function ConnectClusterWizard({sites, fleets, organizationID, role}: Prop
                   onChange={e => setProvider(e.target.value as 'self-managed' | 'gke' | 'eks' | 'aks')}
                   disabled={!canRegister}
                 >
-                  <option value="self-managed">Self-managed (K3s, kubeadm, RKE2, OpenShift, Talos, bare metal)</option>
-                  <option value="gke">Google Kubernetes Engine (GKE)</option>
-                  <option value="eks">Amazon EKS (observation)</option>
-                  <option value="aks">Azure AKS (observation)</option>
+                  <option value="self-managed">Self-managed Kubernetes (Observer registration; distribution verified only when reported)</option>
+                  <option value="gke">Google Kubernetes Engine (GKE — Observer registration; lifecycle unqualified)</option>
+                  <option value="eks">Amazon EKS (Observer registration; lifecycle unqualified)</option>
+                  <option value="aks">Azure AKS (Observer registration; lifecycle unqualified)</option>
                 </select>
                 <div className="form-note">Select GKE to bind project/location metadata for optional node-pool workflows.</div>
               </div>

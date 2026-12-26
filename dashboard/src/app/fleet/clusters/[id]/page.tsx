@@ -28,6 +28,7 @@ import {api} from '../../../../lib/api'
 import {publicBrand, publicEdition, requireSession} from '../../../../lib/auth'
 import {canPlanCampaign} from '../../../../lib/campaign-target'
 import {date, formatClusterDistribution, relative, shortID} from '../../../../lib/format'
+import {assessPageCompleteness, resolveClusterLookup, summarizeClusterNodeReadiness, type PageCompleteness} from '../../../../lib/inventory-completeness'
 import {formatLabelSelector} from '../../../../lib/safety-visibility'
 import {activeApplicationSignals, topActionableBlockers} from '../../../../lib/maintenance-readiness-view'
 import {maintenanceCatalogMessage, maintenanceCatalogState, maintenanceDeliveryLabel} from '../../../../lib/maintenance-readiness'
@@ -72,18 +73,27 @@ export default async function ClusterDetailPage({
   const [session, {id}, query] = await Promise.all([requireSession(), params, searchParams])
   if (!idPattern.test(id)) notFound()
 
+  const CLUSTERS_LIMIT = 500
+  const NODES_LIMIT = 500
+  const CAMPAIGNS_LIMIT = 50
+  const OPERATIONS_LIMIT = 50
+
   let cluster: Cluster | undefined
   let clusterUnavailable = false
+  let clusterLookupIncomplete = false
   try {
-    const result = await api<Page<Cluster>>(session, '/dashboard/clusters?limit=500')
-    cluster = result.items.find(item => item.id === id)
+    const result = await api<Page<Cluster>>(session, `/dashboard/clusters?limit=${CLUSTERS_LIMIT}`)
+    const lookup = resolveClusterLookup(result, id, CLUSTERS_LIMIT)
+    if (lookup.kind === 'found') cluster = lookup.cluster
+    else if (lookup.kind === 'incomplete_lookup') clusterLookupIncomplete = true
   } catch {
     clusterUnavailable = true
   }
-  if (!cluster && !clusterUnavailable) notFound()
+  if (!cluster && !clusterUnavailable && !clusterLookupIncomplete) notFound()
 
   let nodes: InventoryNode[] = []
   let nodesUnavailable = false
+  let nodesCompleteness: PageCompleteness | null = null
   let policyCatalog: PolicyCatalog | undefined
   let policyCatalogUnavailable = false
   let workloadSnapshot: WorkloadInventorySnapshot | undefined
@@ -93,21 +103,27 @@ export default async function ClusterDetailPage({
   let eventsUnavailable = false
   let readinessReport: MaintenanceReadinessReport | undefined
   let campaigns: Campaign[] = []
+  let campaignsCompleteness: PageCompleteness | null = null
   let clusterOperations: Operation[] = []
+  let operationsCompleteness: PageCompleteness | null = null
 
   if (cluster) {
     const [nodeResult, policyResult, workloadResult, podResult, eventResult, readinessResult, campaignResult, operationResult] = await Promise.allSettled([
-      api<Page<InventoryNode>>(session, `/nodes?clusterId=${encodeURIComponent(id)}&limit=500`),
+      api<Page<InventoryNode>>(session, `/nodes?clusterId=${encodeURIComponent(id)}&limit=${NODES_LIMIT}`),
       api<PolicyCatalog>(session, `/clusters/${encodeURIComponent(id)}/maintenance-policies`),
       api<WorkloadInventorySnapshot>(session, `/clusters/${encodeURIComponent(id)}/workloads`),
       api<FleetWorkloadPage>(session, `/workloads/pods?clusterId=${encodeURIComponent(id)}&limit=1&offset=0&issueState=Active`),
       api<FleetEventPage>(session, `/workloads/events?clusterId=${encodeURIComponent(id)}&limit=25&offset=0`),
       api<MaintenanceReadinessReport>(session, `/clusters/${encodeURIComponent(id)}/maintenance-readiness`),
-      api<Page<Campaign>>(session, '/campaigns?limit=50'),
-      api<Page<Operation>>(session, `/clusters/${encodeURIComponent(id)}/operations?limit=50`),
+      api<Page<Campaign>>(session, `/campaigns?limit=${CAMPAIGNS_LIMIT}`),
+      api<Page<Operation>>(session, `/clusters/${encodeURIComponent(id)}/operations?limit=${OPERATIONS_LIMIT}`),
     ])
-    if (nodeResult.status === 'fulfilled') nodes = nodeResult.value.items
-    else nodesUnavailable = true
+    if (nodeResult.status === 'fulfilled') {
+      nodes = nodeResult.value.items
+      nodesCompleteness = assessPageCompleteness(nodeResult.value, NODES_LIMIT)
+    } else {
+      nodesUnavailable = true
+    }
     if (policyResult.status === 'fulfilled') policyCatalog = policyResult.value
     else policyCatalogUnavailable = true
     if (workloadResult.status === 'fulfilled') workloadSnapshot = workloadResult.value
@@ -117,9 +133,11 @@ export default async function ClusterDetailPage({
     else eventsUnavailable = true
     if (readinessResult.status === 'fulfilled') readinessReport = readinessResult.value
     if (campaignResult.status === 'fulfilled') {
+      campaignsCompleteness = assessPageCompleteness(campaignResult.value, CAMPAIGNS_LIMIT)
       campaigns = campaignResult.value.items.filter(c => c.spec.selection?.clusterIds?.includes(id))
     }
     if (operationResult.status === 'fulfilled') {
+      operationsCompleteness = assessPageCompleteness(operationResult.value, OPERATIONS_LIMIT)
       clusterOperations = operationResult.value.items
     }
   }
@@ -132,6 +150,10 @@ export default async function ClusterDetailPage({
   const notReadyCount = nodes.filter(item => item.present && item.fresh && !item.node.ready).length
   const staleCount = nodes.filter(item => item.present && !item.fresh).length
   const absentCount = nodes.filter(item => !item.present).length
+  const nodesPotentiallyIncomplete = Boolean(nodesCompleteness?.potentiallyIncomplete)
+  const nodeReadiness = cluster
+    ? summarizeClusterNodeReadiness(cluster, nodes, !nodesUnavailable && Boolean(nodesCompleteness?.complete))
+    : null
   const workloadCoverageComplete = Boolean(
     fleetWorkloads && fleetWorkloads.summary.staleClusters === 0 && fleetWorkloads.summary.incompleteClusters === 0,
   )
@@ -182,9 +204,24 @@ export default async function ClusterDetailPage({
           <div className="card-description">Role, OS, Kubernetes version, readiness, scheduling, and preflight safety blockers</div>
         </div>
         <span className="secondary-cell monospace">
-          {nodesUnavailable ? 'Unavailable' : `${nodeCount} current${absentCount ? ` · ${absentCount} absent` : ''}`}
+          {nodesUnavailable
+            ? 'Unavailable'
+            : nodesPotentiallyIncomplete
+              ? `${nodeCount} loaded (partial — may be incomplete)`
+              : `${nodeCount} current${absentCount ? ` · ${absentCount} absent` : ''}`}
         </span>
       </div>
+      {nodesPotentiallyIncomplete && (
+        <div className="card-body" style={{paddingBottom: 0}}>
+          <div className="banner warning" role="status">
+            <AlertTriangle size={15} aria-hidden="true" />
+            <span>
+              <strong>Partial node inventory:</strong> Response reached {NODES_LIMIT} nodes without completeness confirmation. Loaded counts are not authoritative cluster totals, and unobserved nodes may be NotReady or stale.{' '}
+              <Link className="table-link" href={`/nodes?clusterId=${encodeURIComponent(id)}`}>Open paginated Nodes view →</Link>
+            </span>
+          </div>
+        </div>
+      )}
       {nodesUnavailable ? (
         <div className="card-body">
           <div className="banner warning">Node inventory is temporarily unavailable. Check API health and organization membership.</div>
@@ -711,6 +748,39 @@ export default async function ClusterDetailPage({
         </div>
       )}
 
+      {clusterLookupIncomplete && !cluster && (
+        <section className="card">
+          <div className="card-body">
+            <div className="banner warning" role="status" style={{marginBottom: 14}}>
+              <AlertTriangle size={15} />
+              <span>
+                <strong>Cluster lookup incomplete:</strong> Cluster <code className="monospace">{id}</code> was not present in the first {CLUSTERS_LIMIT} loaded cluster records, and the Hub response did not establish list completeness. This does not confirm that the cluster does not exist; direct cluster-ID lookup requires a Hub API endpoint.
+              </span>
+            </div>
+            <EmptyState
+              title="Cluster not in first 500 loaded records"
+              description="Use Global Search or return to Clusters. Direct lookup by cluster ID is tracked as a Core API dependency."
+              icon={<Server size={16} />}
+              action={<Link className="button primary" href="/clusters">Back to clusters</Link>}
+            />
+          </div>
+        </section>
+      )}
+
+      {cluster && (nodesPotentiallyIncomplete || campaignsCompleteness?.potentiallyIncomplete || operationsCompleteness?.potentiallyIncomplete) && (
+        <div className="banner warning" role="status">
+          <AlertTriangle size={15} aria-hidden="true" />
+          <span>
+            <strong>Partial inventory loaded:</strong>{' '}
+            {[
+              nodesPotentiallyIncomplete ? `node list reached ${NODES_LIMIT} records without completeness confirmation (cluster readiness cannot be confirmed as Healthy)` : '',
+              campaignsCompleteness?.potentiallyIncomplete ? `recent campaigns reflect only the newest ${CAMPAIGNS_LIMIT} organization campaigns` : '',
+              operationsCompleteness?.potentiallyIncomplete ? `cluster operations reflect only the newest ${OPERATIONS_LIMIT} records` : '',
+            ].filter(Boolean).join('; ')}.
+          </span>
+        </div>
+      )}
+
       {cluster && (
         <>
           {cluster.agentIdentityStatus === 'Expired' && cluster.agentRenewalStatus === 'RenewalPending' && (
@@ -812,16 +882,32 @@ export default async function ClusterDetailPage({
           <div className="metrics-grid">
             <StatTile
               label="Reporting nodes"
-              value={nodesUnavailable ? '—' : !cluster.connected ? 'Unknown' : `${readyCount} / ${nodeCount}`}
+              value={
+                nodesUnavailable
+                  ? '—'
+                  : !cluster.connected
+                    ? 'Unknown'
+                    : nodeReadiness && !nodeReadiness.evidenceComplete
+                      ? nodeReadiness.label
+                      : `${readyCount} / ${nodeCount}`
+              }
               detail={
                 nodesUnavailable
                   ? 'Node inventory unavailable'
                   : !cluster.connected
                     ? `${nodeCount} last reported (stale)`
-                    : `${notReadyCount} not Ready · ${staleCount} stale · ${absentCount} absent`
+                    : nodeReadiness && !nodeReadiness.evidenceComplete
+                      ? nodeReadiness.detail
+                      : `${notReadyCount} not Ready · ${staleCount} stale · ${absentCount} absent`
               }
               icon={<Server size={14} />}
-              tone={nodesUnavailable || !cluster.connected || notReadyCount > 0 ? 'critical' : staleCount > 0 ? 'warning' : 'healthy'}
+              tone={
+                nodesUnavailable || !cluster.connected || notReadyCount > 0
+                  ? 'critical'
+                  : (nodeReadiness && !nodeReadiness.evidenceComplete) || staleCount > 0
+                    ? 'warning'
+                    : 'healthy'
+              }
             />
             <StatTile
               label="Readiness status"
@@ -903,7 +989,7 @@ export default async function ClusterDetailPage({
               {
                 id: 'nodes',
                 label: 'Nodes',
-                badge: nodeCount,
+                badge: nodesPotentiallyIncomplete ? `${nodeCount}+` : nodeCount,
                 content: nodesSection,
               },
               {
