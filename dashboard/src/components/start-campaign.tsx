@@ -4,7 +4,7 @@ import {useRouter} from 'next/navigation'
 import {LoaderCircle,Play} from 'lucide-react'
 import {campaignStartRejection, type CampaignStartRejection} from '../lib/campaign-rejection'
 
-export function StartCampaign({id,revision}:{id:string;revision:number}) {
+export function StartCampaign({id,revision,organizationID}:{id:string;revision:number;organizationID:string}) {
   const router=useRouter()
   const [busy,setBusy]=useState(false)
   const [rejection,setRejection]=useState<CampaignStartRejection>()
@@ -15,7 +15,7 @@ export function StartCampaign({id,revision}:{id:string;revision:number}) {
     try {
       const response=await fetch(`/api/kordex/campaigns/${id}/start`,{
         method:'POST',
-        headers:{'content-type':'application/json'},
+        headers:{'content-type':'application/json','x-kordex-expected-organization':organizationID},
         body:JSON.stringify({revision}),
       })
       const body=await response.json().catch(()=>({error:'request_failed'}))

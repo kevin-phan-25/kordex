@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import {readFileSync} from 'node:fs'
+import {readdirSync, readFileSync} from 'node:fs'
 import {resolve} from 'node:path'
 import {test} from 'node:test'
 import {proxyManagementRequest, scopedProxyTarget} from '../src/lib/proxy.ts'
@@ -181,4 +181,31 @@ test('source-level capability parity & fail-closed safety invariants hold', () =
   const hubTransferPage = readFileSync(resolve(srcRoot, 'app/hub-transfer/page.tsx'), 'utf8')
   assert.match(hubTransferPage, /\/v1\/hub\/registration-transfer-key/)
   assert.doesNotMatch(hubTransferPage, /\/fleet\?tab=clusters/)
+
+  // 6. Every client component mutating /api/kordex/ binds x-kordex-expected-organization
+  const componentsDir = resolve(srcRoot, 'components')
+  for (const file of readdirSync(componentsDir)) {
+    if (!file.endsWith('.tsx') && !file.endsWith('.ts')) continue
+    const source = readFileSync(resolve(componentsDir, file), 'utf8')
+    const mutatesKordexAPI = source.includes('/api/kordex/') && /method:\s*['"](POST|PUT|PATCH|DELETE)['"]/.test(source)
+    if (mutatesKordexAPI) {
+      assert.match(
+        source,
+        /x-kordex-expected-organization/,
+        `${file} mutates /api/kordex/ without binding x-kordex-expected-organization`,
+      )
+    }
+  }
+
+  // 7. Signed operation evidence, recovery guided link, and compatibility qualification boundary
+  const operationsPage = readFileSync(resolve(srcRoot, 'app/campaigns/[id]/operations/page.tsx'), 'utf8')
+  assert.match(operationsPage, /extractOperationSignedEvidence/)
+  assert.match(operationsPage, /Signed evidence/)
+
+  const recoveryPage = readFileSync(resolve(srcRoot, 'app/recovery/page.tsx'), 'utf8')
+  assert.doesNotMatch(recoveryPage, /This page is read-only\./)
+  assert.match(recoveryPage, /\/recovery\/identity\?clusterId=/)
+
+  const compatibilityPage = readFileSync(resolve(srcRoot, 'app/compatibility/page.tsx'), 'utf8')
+  assert.match(compatibilityPage, /Capability, qualification, and release boundaries are separate/)
 })

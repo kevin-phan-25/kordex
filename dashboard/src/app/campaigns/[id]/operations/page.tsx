@@ -8,6 +8,7 @@ import {api} from '../../../../lib/api'
 import {publicBrand,publicEdition,requireSession} from '../../../../lib/auth'
 import type {Campaign,Operation,Page} from '../../../../lib/types'
 import {date,relative,shortID} from '../../../../lib/format'
+import {extractOperationSignedEvidence} from '../../../../lib/operation-evidence'
 import {explainBlockerCode} from '../../../../lib/safety-visibility'
 
 export const dynamic='force-dynamic'
@@ -53,6 +54,35 @@ function ReceiptDetails({operation}:{operation:Operation}) {
       </div>)}
     </details>}
   </div>
+}
+
+function SignedEvidenceDetails({operation}:{operation:Operation}) {
+  const {permit,attestation}=extractOperationSignedEvidence(operation)
+  if (!permit&&!attestation) return null
+  return <details className="operation-transitions">
+    <summary>
+      Signed evidence · {permit?.hasHubSignature?'Hub permit signed':'Permit recorded'}
+      {attestation?.hasSignature?' · Agent report attested':''}
+    </summary>
+    <div className="secondary-cell" style={{marginTop:6,display:'grid',gap:4}}>
+      {permit&&<div>
+        <strong>Hub permit ({permit.version}):</strong>{' '}
+        key <span className="monospace" title={permit.keyId}>{shortID(permit.keyId)}</span>
+        {permit.fencingGeneration!==null?` · fencing gen ${permit.fencingGeneration}`:''}
+        {permit.policyName?` · policy ${permit.policyName}${permit.policyGeneration!==null?` (gen ${permit.policyGeneration})`:''}`:''}
+        {permit.planDigest?<> · plan <span className="monospace" title={permit.planDigest}>{shortID(permit.planDigest)}</span></>:null}
+        {permit.attempt!==null?` · attempt ${permit.attempt}`:''}
+      </div>}
+      {attestation&&<div>
+        <strong>Agent report attestation:</strong>{' '}
+        key <span className="monospace" title={attestation.keyId}>{shortID(attestation.keyId)}</span>
+        {' · permit '}
+        <span className="monospace" title={attestation.permitDigest}>{shortID(attestation.permitDigest)}</span>
+        {attestation.hasSignature?' · Ed25519 signature recorded':' · unsigned'}
+      </div>}
+      <div>Cryptographic verification is enforced by the Operator and external audit verification tools; Agent attestation authenticates the Agent report rather than hardware attestation.</div>
+    </div>
+  </details>
 }
 
 function RecentTransitions({operation}:{operation:Operation}) {
@@ -114,6 +144,7 @@ export default async function Operations({params,searchParams}:{params:Promise<{
                 <div>Agent last seen {relative(operation.evidence?.agentLastSeenAt)}</div>
               </div>
               <ReceiptDetails operation={operation}/>
+              <SignedEvidenceDetails operation={operation}/>
               <RecentTransitions operation={operation}/>
             </td>
             <td>{date(operation.expiresAt)}</td>

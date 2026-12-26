@@ -12,17 +12,20 @@ import type {Approval,Campaign,CampaignEvent,Page,Target} from '../../../lib/typ
 import {approvalBlockedByParticipation} from '../../../lib/campaign-approval'
 import {campaignWindowStatus} from '../../../lib/campaign-window'
 import {date,dateInTimeZone,shortID} from '../../../lib/format'
+import {explainBlockerCode} from '../../../lib/safety-visibility'
 
 export const dynamic='force-dynamic'
 
 export default async function CampaignDetail({params}:{params:Promise<{id:string}>}) {
   const session=await requireSession()
   const {id}=await params
-  const [campaign,targets,approvals]=await Promise.all([
+  const [campaign,targets,approvals,clusters]=await Promise.all([
     api<Campaign>(session,`/campaigns/${id}`),
     api<Page<Target>>(session,`/campaigns/${id}/targets?limit=200`),
     api<{items:Approval[];limit:number;offset:number}>(session,`/campaigns/${id}/approvals?limit=100`),
+    api<Page<{id:string;name:string}>>(session,'/dashboard/clusters?limit=500').catch(()=>({items:[],limit:500,offset:0})),
   ])
+  const clusterNames=new Map(clusters.items.map(cluster=>[cluster.id,cluster.name]))
   let events: CampaignEvent[] | undefined
   let eventsComplete = false
   try {
@@ -58,9 +61,9 @@ export default async function CampaignDetail({params}:{params:Promise<{id:string
       </div>
       <div style={{display:'grid',gap:9,justifyItems:'end'}}>
         <LiveRefresh enabled={refreshing}/>
-        <CampaignControls campaign={campaign} role={session.role}/>
+        <CampaignControls campaign={campaign} role={session.role} organizationID={session.organizationID}/>
         {campaign.phase==='Draft'&&['operator','administrator'].includes(session.role)&&<Link className="button primary" href={`/campaigns/${id}/start`}>Resolve targets and start</Link>}
-        {campaign.phase==='AwaitingApproval'&&['approver','administrator'].includes(session.role)&&(participated?<div className="banner warning" role="status">Independent approval required. You created, edited, or started this campaign; choose a separate authorized approver.</div>:events&&eventsComplete?<ApprovalActions id={campaign.id} revision={campaign.revision}/>:<div className="banner warning" role="status">Approval controls are withheld because campaign participation could not be fully checked. Refresh the event history; the control plane remains authoritative.</div>)}
+        {campaign.phase==='AwaitingApproval'&&['approver','administrator'].includes(session.role)&&(participated?<div className="banner warning" role="status">Independent approval required. You created, edited, or started this campaign; choose a separate authorized approver.</div>:events&&eventsComplete?<ApprovalActions id={campaign.id} revision={campaign.revision} organizationID={session.organizationID}/>:<div className="banner warning" role="status">Approval controls are withheld because campaign participation could not be fully checked. Refresh the event history; the control plane remains authoritative.</div>)}
       </div>
     </div>
 
@@ -89,9 +92,18 @@ export default async function CampaignDetail({params}:{params:Promise<{id:string
             <table><thead><tr><th>Node</th><th>Cluster</th><th>Executor</th><th>Stage</th><th>Attempts</th><th>State</th></tr></thead><tbody>
               {targets.items.map(target=><tr key={target.id}>
                 <td className="primary-cell">{target.snapshot.node.name}<div className="secondary-cell">{shortID(target.snapshot.node.uid)}</div></td>
-                <td>{shortID(target.snapshot.clusterId)}</td><td>{target.snapshot.action??campaign.spec.action}</td><td>{['Canary','Small batch','Expanded','Remaining'][target.snapshot.stage]}</td>
+                <td>
+                  <Link className="table-link" href={`/fleet/clusters/${encodeURIComponent(target.snapshot.clusterId)}`}>
+                    {clusterNames.get(target.snapshot.clusterId)??shortID(target.snapshot.clusterId)}
+                  </Link>
+                  <div className="secondary-cell monospace">{shortID(target.snapshot.clusterId)}</div>
+                </td><td>{target.snapshot.action??campaign.spec.action}</td><td>{['Canary','Small batch','Expanded','Remaining'][target.snapshot.stage]}</td>
                 <td>{target.attempts} <span className="secondary-cell">({target.failures} failed)</span></td>
-                <td><Status value={target.state}/><div className="secondary-cell">{target.reason}</div></td>
+                <td>
+                  <Status value={target.state}/>
+                  {target.reason&&<div className="secondary-cell">{target.reason}</div>}
+                  {target.reason&&['Blocked','Failed','RecoveryRequired'].includes(target.state)&&<div className="secondary-cell">{explainBlockerCode(target.reason)}</div>}
+                </td>
               </tr>)}
             </tbody></table>
             {targets.items.length===0&&<div className="empty"><strong>Draft has no target snapshot</strong>Start the campaign to resolve and freeze eligible nodes.</div>}
@@ -135,7 +147,7 @@ export default async function CampaignDetail({params}:{params:Promise<{id:string
             <div className="event-title">{approval.decision} · {['Canary','Small batch','Expanded','Remaining'][approval.stage]??'Stage'} <Status value={approval.status}/></div>
             <div className="event-meta">{approval.actor} · approved {date(approval.createdAt)} · expires {date(approval.expiresAt)}{approval.revokedAt?` · revoked ${date(approval.revokedAt)} by ${approval.revokedBy}`:''}</div>
             {approval.revocationReason&&<div className="event-meta">Revocation reason: {approval.revocationReason}</div>}
-            {approval.status==='Active'&&effectiveApproval(approval)&&['approver','administrator'].includes(session.role)&&!['Succeeded','Failed','Cancelled','CompletedWithFailures'].includes(campaign.phase)&&<ApprovalRevocation campaignID={campaign.id} approvalID={approval.id} revision={campaign.revision}/>}
+            {approval.status==='Active'&&effectiveApproval(approval)&&['approver','administrator'].includes(session.role)&&!['Succeeded','Failed','Cancelled','CompletedWithFailures'].includes(campaign.phase)&&<ApprovalRevocation campaignID={campaign.id} approvalID={approval.id} revision={campaign.revision} organizationID={session.organizationID}/>}
           </div></div>)}
           {approvals.items.length===0&&<div className="empty"><strong>No approvals recorded</strong>Awaiting independent review or approval is disabled.</div>}
         </div>

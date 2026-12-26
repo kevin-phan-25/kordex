@@ -94,6 +94,7 @@ export default async function NewCampaign({
           clusters={clusters}
           fleets={fleets}
           sites={sites}
+          organizationID={session.organizationID}
           initialTarget={initialTarget}
           initialClusterId={clusterId}
           initialAction={initialAction}

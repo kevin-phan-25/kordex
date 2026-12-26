@@ -8,6 +8,7 @@ import {publicBrand,publicEdition,requireSession} from '../../lib/auth'
 import type {Cluster,Operation,Page} from '../../lib/types'
 import {date,relative,shortID} from '../../lib/format'
 import {explainBlockerCode} from '../../lib/safety-visibility'
+import {extractOperationSignedEvidence} from '../../lib/operation-evidence'
 import {summarizeFleetRecovery} from '../../lib/agent-recovery'
 
 export const dynamic='force-dynamic'
@@ -41,7 +42,7 @@ export default async function RecoveryPage({searchParams}:{searchParams:Promise<
     <div className="toolbar">
       {phases.map(value=><Link key={value} className={`button small ${phase===value?'primary':''}`} href={`/recovery?phase=${value}`}>{value}</Link>)}
     </div>
-    <div className="banner warning">This page is read-only. Reported inventory and agent connectivity are point-in-time context. They do not authorize retrying host work, uncordoning a node, or releasing a reservation; the cluster-local operator must verify recovery.</div>
+    <div className="banner warning">Point-in-time inventory and agent connectivity context do not authorize retrying host work, uncordoning a node, or releasing a reservation. Authorized operators may request cancellation of in-flight operations below; the cluster-local Operator remains authoritative for recovery verification.</div>
     <section className="card" style={{marginBottom:18}}>
       <div className="card-head">
         <div>
@@ -71,6 +72,13 @@ export default async function RecoveryPage({searchParams}:{searchParams:Promise<
           <td>
             <div>{item.summary}</div>
             {item.prohibitReEnrollment&&<div className="secondary-cell">Preserves cluster UID, fencing, Lease continuity, and audit history.</div>}
+            {(item.identityStatus==='Expired'||item.identityStatus==='Revoked')&&(
+              <div style={{marginTop:6}}>
+                <Link className="table-link" href={`/recovery/identity?clusterId=${encodeURIComponent(item.clusterId)}`}>
+                  Open guided identity recovery <ArrowRight size={12}/>
+                </Link>
+              </div>
+            )}
           </td>
           <td>
             <details>
@@ -93,6 +101,7 @@ export default async function RecoveryPage({searchParams}:{searchParams:Promise<
           const checkpoint=operation.status?.upgradeCheckpoint
           const provider=operation.status?.providerUpgradeCheckpoint
           const k3s=operation.status?.k3sUpgradeCheckpoint
+          const signed=extractOperationSignedEvidence(operation)
           return <tr key={operation.id}>
             <td><div className="primary-cell">{operation.request.nodeName}</div><div className="secondary-cell monospace">{shortID(operation.request.nodeUid)} · {operation.request.action}</div><div className="secondary-cell monospace">Operation {shortID(operation.id)}</div></td>
             <td>{clusterNames.get(operation.clusterId)??shortID(operation.clusterId)}<div className="secondary-cell">{shortID(operation.clusterId)}</div></td>
@@ -104,6 +113,10 @@ export default async function RecoveryPage({searchParams}:{searchParams:Promise<
               {checkpoint&&<details><summary>Host checkpoint · {checkpoint.phase}</summary><div className="secondary-cell">Sequence {checkpoint.sequence} · {checkpoint.reason??'No checkpoint detail'}</div>{checkpoint.receipts?.map(receipt=><div className="secondary-cell" key={receipt.reference}>{receipt.phase} · sha256:{receipt.digest} · machine {receipt.machineId} · boot {receipt.bootIdBefore} → {receipt.bootIdAfter}</div>)}</details>}
               {provider&&<details><summary>Provider checkpoint · {provider.phase}</summary><div className="secondary-cell">{provider.resource} · {provider.initialVersion??'unknown'} → {provider.targetVersion}</div>{provider.reason&&<div className="secondary-cell">{provider.reason}</div>}</details>}
               {k3s&&<details><summary>K3s SUC checkpoint · {k3s.phase}</summary><div className="secondary-cell">Plan {k3s.planName} · {k3s.runningVersion??'unknown'} → {k3s.targetVersion} · seq {k3s.sequence}</div>{k3s.mutationMayHaveStarted&&<div className="secondary-cell">Mutation may have started; automatic retry prohibited.</div>}</details>}
+              {(signed.permit||signed.attestation)&&<details><summary>Signed evidence · {signed.permit?.hasHubSignature?'Hub permit signed':'Permit recorded'}{signed.attestation?.hasSignature?' · Agent attested':''}</summary>
+                {signed.permit&&<div className="secondary-cell">Hub key <span className="monospace" title={signed.permit.keyId}>{shortID(signed.permit.keyId)}</span>{signed.permit.fencingGeneration!==null?` · fencing gen ${signed.permit.fencingGeneration}`:''}{signed.permit.policyName?` · policy ${signed.permit.policyName}`:''}</div>}
+                {signed.attestation&&<div className="secondary-cell">Agent key <span className="monospace" title={signed.attestation.keyId}>{shortID(signed.attestation.keyId)}</span> · permit <span className="monospace" title={signed.attestation.permitDigest}>{shortID(signed.attestation.permitDigest)}</span></div>}
+              </details>}
             </td>
             <td>{operation.campaignId?<Link className="table-link" href={`/campaigns/${operation.campaignId}/operations`}>Campaign operations <ArrowRight size={12}/></Link>:<span className="secondary-cell">Manual operation · inspect cluster-local status</span>}
               <div className="secondary-cell">Authorization expires {date(operation.expiresAt)}</div>

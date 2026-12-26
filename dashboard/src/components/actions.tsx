@@ -7,9 +7,11 @@ import {explainCampaignControlAvailability} from '../lib/safety-visibility'
 export function CampaignControls({
   campaign,
   role,
+  organizationID,
 }: {
   campaign: {id: string; phase: string; revision: number; progress: {failedAttempts: number}}
   role: string
+  organizationID: string
 }) {
   const router = useRouter()
   const [busy, setBusy] = useState(false)
@@ -25,7 +27,10 @@ export function CampaignControls({
     try {
       const response = await fetch(`${base}/${action}`, {
         method: 'POST',
-        headers: {'content-type': 'application/json'},
+        headers: {
+          'content-type': 'application/json',
+          'x-kordex-expected-organization': organizationID,
+        },
         body: JSON.stringify({
           revision: campaign.revision,
           ...(action === 'resume' ? {acknowledgedFailures: campaign.progress.failedAttempts} : {}),

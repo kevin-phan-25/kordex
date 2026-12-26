@@ -302,6 +302,7 @@ export function CampaignForm({
   clusters,
   sites,
   fleets,
+  organizationID,
   initialTarget,
   initialClusterId,
   initialAction,
@@ -309,6 +310,7 @@ export function CampaignForm({
   clusters: Cluster[]
   sites: Site[]
   fleets: Fleet[]
+  organizationID: string
   initialTarget?: {clusterId: string; selector: string; nodeName: string; nodeUid: string}
   initialClusterId?: string
   initialAction?: string
@@ -498,7 +500,7 @@ export function CampaignForm({
       if (new Date(endInstant) <= new Date(startInstant)) throw new Error('The maintenance window end must be after its start.')
       const response = await fetch('/api/kordex/campaigns/preview', {
         method: 'POST',
-        headers: {'content-type': 'application/json'},
+        headers: {'content-type': 'application/json', 'x-kordex-expected-organization': organizationID},
         body: JSON.stringify(buildCampaignSpec(startInstant, endInstant)),
       })
       const data = await response.json()
@@ -553,7 +555,7 @@ export function CampaignForm({
       const spec = buildCampaignSpec(startInstant, endInstant, currentCatalogs)
       const preflightResponse = await fetch('/api/kordex/campaigns/preview', {
         method: 'POST',
-        headers: {'content-type': 'application/json'},
+        headers: {'content-type': 'application/json', 'x-kordex-expected-organization': organizationID},
         body: JSON.stringify(spec),
       })
       const currentPreview = await preflightResponse.json() as CampaignPreview
@@ -565,7 +567,7 @@ export function CampaignForm({
       if (!currentPreview.startAllowed) throw new Error('Current readiness assessment reports blockers. Resolve them before submitting.')
       const response = await fetch('/api/kordex/campaigns', {
         method: 'POST',
-        headers: {'content-type': 'application/json'},
+        headers: {'content-type': 'application/json', 'x-kordex-expected-organization': organizationID},
         body: JSON.stringify({id: newID(), spec}),
       })
       const data = await response.json()
