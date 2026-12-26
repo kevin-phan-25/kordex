@@ -342,7 +342,9 @@ export function assessClusterRecovery(
       severity: 'info',
       requiresIndependentApprover: false,
       prohibitReEnrollment: false,
-      summary: 'Cluster is connected with a valid, active, non-expired Agent identity.',
+      summary: renewalStatus === 'Valid'
+        ? 'Cluster is connected with a valid, active, non-expired Agent identity and active renewal authority.'
+        : 'Cluster is connected with a valid, active, non-expired Agent identity (renewal authority status not confirmed).',
       identityStatus,
       expiresAt,
       hoursUntilExpiry,

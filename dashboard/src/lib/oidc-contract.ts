@@ -79,9 +79,32 @@ export type OidcProviderErrorCategory =
   | 'oidc_provider_rejected'
   | 'oidc_unavailable'
 
+function collectErrorNodes(root: unknown): object[] {
+  const nodes: object[] = []
+  const queue: Array<{value: unknown; depth: number}> = [{value: root, depth: 0}]
+  const seen = new Set<object>()
+  while (queue.length > 0 && nodes.length < 16) {
+    const next = queue.shift()!
+    if (!next.value || typeof next.value !== 'object' || seen.has(next.value)) continue
+    seen.add(next.value)
+    nodes.push(next.value)
+    if (next.depth >= 5) continue
+    const cause = Reflect.get(next.value, 'cause')
+    if (cause && typeof cause === 'object') {
+      queue.push({value: cause, depth: next.depth + 1})
+    }
+    const errors = Reflect.get(next.value, 'errors')
+    if (Array.isArray(errors)) {
+      for (const item of errors.slice(0, 4)) {
+        if (item && typeof item === 'object') queue.push({value: item, depth: next.depth + 1})
+      }
+    }
+  }
+  return nodes
+}
+
 function findOutboundProxyError(error: unknown): {code: string; status: number} | null {
-  let current: unknown = error
-  for (let depth = 0; depth < 5 && current && typeof current === 'object'; depth++) {
+  for (const current of collectErrorNodes(error)) {
     const name = Reflect.get(current, 'name')
     const code = Reflect.get(current, 'code')
     if (name === 'OutboundProxyError' && typeof code === 'string' && proxyErrorCodes.has(code)) {
@@ -89,7 +112,6 @@ function findOutboundProxyError(error: unknown): {code: string; status: number} 
       const status = typeof rawStatus === 'number' && Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599 ? rawStatus : 0
       return {code, status}
     }
-    current = Reflect.get(current, 'cause')
   }
   return null
 }
@@ -100,9 +122,11 @@ export function safeOidcErrorDetails(error: unknown) {
   if (!error || typeof error !== 'object') return { type: 'OtherError', status: 0, oauthCode: 'none' }
   const proxyError = findOutboundProxyError(error)
   if (proxyError) return { type: 'OutboundProxyError', status: proxyError.status, oauthCode: 'none' }
-  const value = error as { name?: unknown; status?: unknown; error?: unknown }
+  const value = error as { name?: unknown; status?: unknown; error?: unknown; cause?: unknown }
   const type = typeof value.name === 'string' && oidcErrorTypes.has(value.name) ? value.name : 'OtherError'
-  const status = typeof value.status === 'number' && Number.isInteger(value.status) && value.status >= 400 && value.status <= 599 ? value.status : 0
+  const causeStatus = value.cause && typeof value.cause === 'object' ? Reflect.get(value.cause, 'status') : undefined
+  const rawStatus = typeof value.status === 'number' ? value.status : causeStatus
+  const status = typeof rawStatus === 'number' && Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599 ? rawStatus : 0
   const oauthCode = typeof value.error === 'string' && oauthErrorCodes.has(value.error) ? value.error : 'none'
   return { type, status, oauthCode }
 }
@@ -119,13 +143,15 @@ export function classifyOidcProviderError(error: unknown): OidcProviderErrorCate
     return 'oidc_proxy_failed'
   }
 
-  let current: unknown = error
-  for (let depth = 0; depth < 5 && current && typeof current === 'object'; depth++) {
+  for (const current of collectErrorNodes(error)) {
     const name = Reflect.get(current, 'name')
     const code = Reflect.get(current, 'code')
     const message = Reflect.get(current, 'message')
     const oauthErr = Reflect.get(current, 'error')
-    const status = Reflect.get(current, 'status')
+    const rawStatus = Reflect.get(current, 'status')
+    const cause = Reflect.get(current, 'cause')
+    const causeStatus = cause && typeof cause === 'object' ? Reflect.get(cause, 'status') : undefined
+    const status = typeof rawStatus === 'number' ? rawStatus : typeof causeStatus === 'number' ? causeStatus : 0
 
     if (typeof code === 'string') {
       if (dnsErrorCodes.has(code)) return 'oidc_dns_failed'
@@ -136,24 +162,36 @@ export function classifyOidcProviderError(error: unknown): OidcProviderErrorCate
 
     if (typeof message === 'string') {
       const lower = message.toLowerCase()
+      const isOidcClientErr =
+        name === 'OperationProcessingError'
+        || name === 'ClientError'
+        || name === 'ResponseBodyError'
+        || code === 'OAUTH_JSON_ATTRIBUTE_COMPARISON_FAILED'
+        || code === 'OAUTH_INVALID_RESPONSE'
       if (
-        (name === 'OperationProcessingError' || name === 'ClientError' || name === 'ResponseBodyError' || code === 'OAUTH_JSON_ATTRIBUTE_COMPARISON_FAILED' || code === 'OAUTH_INVALID_RESPONSE')
-        && (lower.includes('unexpected "issuer"') || lower.includes('issuer mismatch') || lower.includes('unexpected issuer') || lower.includes('"iss" claim'))
+        isOidcClientErr
+        && (
+          (lower.includes('issuer') && (lower.includes('does not match') || lower.includes('mismatch') || lower.includes('unexpected')))
+          || lower.includes('"iss" claim')
+        )
       ) {
         return 'oidc_issuer_mismatch'
       }
+    }
+
+    if (code === 'OAUTH_RESPONSE_IS_NOT_CONFORM' && status >= 500 && status <= 599) {
+      return 'oidc_provider_unavailable'
     }
 
     if (
       (typeof oauthErr === 'string' && oauthErrorCodes.has(oauthErr))
       || name === 'AuthorizationResponseError'
       || name === 'WWWAuthenticateChallengeError'
-      || (name === 'ResponseBodyError' && typeof status === 'number' && status >= 400 && status <= 599)
+      || ((name === 'ResponseBodyError' || code === 'OAUTH_RESPONSE_IS_NOT_CONFORM') && status >= 400 && status <= 499)
+      || (name === 'ResponseBodyError' && status >= 500 && status <= 599)
     ) {
       return 'oidc_provider_rejected'
     }
-
-    current = Reflect.get(current, 'cause')
   }
 
   return 'oidc_unavailable'

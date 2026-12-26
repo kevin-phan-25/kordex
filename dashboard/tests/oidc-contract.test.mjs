@@ -1,6 +1,8 @@
+import http from 'node:http'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { callbackAuthorizationOptions, canonicalCallbackURL, canonicalLoginRedirect, classifyOidcProviderError, isRecoveryStepUpTransaction, pkceAuthorizationParameters, recoveryStepUpAuthorizationParameters, resolveApiTokenContract, safeOidcErrorDetails, safeRecoveryReturnTo, selectApiBearerToken, sessionCookieOptions } from '../src/lib/oidc-contract.ts'
+import { discoverOIDC } from '../src/lib/oidc-provider.ts'
 
 test('authorization requests explicitly require S256 PKCE', () => {
   assert.deepEqual(pkceAuthorizationParameters('challenge'), {
@@ -119,6 +121,61 @@ test('OIDC provider failures are classified into sanitized boundary categories w
     'oidc_unavailable',
   )
   assert.equal(classifyOidcProviderError('non-object'), 'oidc_unavailable')
+
+  // 8. Node 22 AggregateError with code only on child errors
+  const agg = new AggregateError([Object.assign(new Error('dns failed'), {code: 'ENOTFOUND'})], '')
+  assert.equal(classifyOidcProviderError(Object.assign(new TypeError('fetch failed'), {cause: agg})), 'oidc_dns_failed')
+})
+
+test('OIDC classification handles real openid-client and Node.js discovery error shapes', async () => {
+  // Real ECONNREFUSED against a closed loopback port
+  const server = http.createServer()
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const {port} = server.address()
+  await new Promise(resolve => server.close(resolve))
+
+  await assert.rejects(
+    () => discoverOIDC(`https://127.0.0.1:${port}/realms/kordex`, 'kordex-dashboard'),
+    error => {
+      assert.equal(classifyOidcProviderError(error), 'oidc_provider_unavailable')
+      return true
+    },
+  )
+
+  // Real openid-client ClientError on issuer mismatch
+  await assert.rejects(
+    () => discoverOIDC('https://issuer.example/realms/expected', 'kordex-dashboard', async () =>
+      new Response(JSON.stringify({issuer: 'https://issuer.example/realms/wrong'}), {status: 200, headers: {'content-type': 'application/json'}}),
+    ),
+    error => {
+      assert.equal(classifyOidcProviderError(error), 'oidc_issuer_mismatch')
+      return true
+    },
+  )
+
+  // Real openid-client ClientError on HTTP 400 provider rejection
+  await assert.rejects(
+    () => discoverOIDC('https://issuer.example/realms/expected', 'kordex-dashboard', async () =>
+      new Response(JSON.stringify({error: 'invalid_request'}), {status: 400, headers: {'content-type': 'application/json'}}),
+    ),
+    error => {
+      assert.equal(classifyOidcProviderError(error), 'oidc_provider_rejected')
+      assert.equal(safeOidcErrorDetails(error).status, 400)
+      return true
+    },
+  )
+
+  // Real openid-client ClientError on HTTP 503 provider unavailable
+  await assert.rejects(
+    () => discoverOIDC('https://issuer.example/realms/expected', 'kordex-dashboard', async () =>
+      new Response('temporarily down', {status: 503, headers: {'content-type': 'text/plain'}}),
+    ),
+    error => {
+      assert.equal(classifyOidcProviderError(error), 'oidc_provider_unavailable')
+      assert.equal(safeOidcErrorDetails(error).status, 503)
+      return true
+    },
+  )
 })
 
 test('session cookies are encrypted by the caller and HTTP-only with local HTTP policy', () => {

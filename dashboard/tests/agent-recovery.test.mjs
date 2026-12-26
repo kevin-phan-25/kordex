@@ -113,6 +113,32 @@ test('distinguishes routine Agent rotation with valid renewal authority from ren
   )
   assert.equal(unconfiguredRenewal.category, 'ExpiringSoon')
   assert.match(unconfiguredRenewal.summary, /NotConfigured/)
+
+  // Older Hub omitting agentRenewalStatus: within 24h warns (unknown renewal never implies confirmed healthy renewal)
+  const omittedRenewalWithin24h = assessClusterRecovery(
+    makeCluster({
+      connected: true,
+      agentIdentityStatus: 'Valid',
+      agentRenewalStatus: undefined,
+      agentIdentityExpiresAt: '2026-12-19T12:00:00Z',
+    }),
+    NOW,
+  )
+  assert.equal(omittedRenewalWithin24h.category, 'ExpiringSoon')
+  assert.match(omittedRenewalWithin24h.summary, /Unknown/)
+
+  // Older Hub omitting agentRenewalStatus with >24h remaining stays backward-compatible without claiming confirmed renewal
+  const omittedRenewalLongLived = assessClusterRecovery(
+    makeCluster({
+      connected: true,
+      agentIdentityStatus: 'Valid',
+      agentRenewalStatus: undefined,
+      agentIdentityExpiresAt: '2027-01-15T00:00:00Z',
+    }),
+    NOW,
+  )
+  assert.equal(omittedRenewalLongLived.category, 'Healthy')
+  assert.match(omittedRenewalLongLived.summary, /renewal authority status not confirmed/i)
 })
 
 test('disconnected cluster with valid non-expired identity directs connectivity triage without key rotation', () => {

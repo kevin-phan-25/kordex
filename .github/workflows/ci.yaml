@@ -664,6 +664,7 @@ jobs:
           image=kordex:dashboard-${{ matrix.arch }}
           test "$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')" = '${{ matrix.platform }}'
           test "$(docker image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = '${{ github.sha }}'
+          docker image inspect "$image" --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -qx 'KORDEX_BUILD_REVISION=${{ github.sha }}'
           docker save "$image" -o "$RUNNER_TEMP/dashboard-${{ matrix.arch }}.tar"
           python3 dashboard/scripts/verify-runtime-no-sharp.py --docker-archive "$RUNNER_TEMP/dashboard-${{ matrix.arch }}.tar"
           docker run -d --name kordex-dashboard-smoke -p 127.0.0.1:3100:3000 "$image"
