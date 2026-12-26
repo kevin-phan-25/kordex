@@ -77,6 +77,7 @@ from tests.integration.quickstart_restart_matrix import (  # noqa: E402
     management_probe_failure_snapshot,
     keycloak_variant,
     LoopbackHTTPSConnection,
+    management_https_get,
     management_preflight_gate,
     management_preflight_only,
     management_preflight_result_allows_full_journey,
@@ -397,22 +398,14 @@ def keycloak_database_health_snapshot(
         probe_stage = "create_verified_tls_context"
         tls = ssl.create_default_context(cafile=str(STATE / "pki/ca.crt"))
 
-        def read_https(path: str, maximum: int) -> tuple[int, bytes]:
-            # Bypass DNS and ambient proxy resolution for the private forward.
-            # TLS still sends and verifies keycloak.localhost as SNI/hostname.
+        def record_probe_stage(stage: str) -> None:
             nonlocal probe_stage
-            endpoint = "readiness" if path == "/health/ready" else "metrics"
-            probe_stage = f"create_{endpoint}_https_connection"
-            with LoopbackHTTPSConnection("keycloak.localhost", port=port, timeout=5, context=tls) as client:
-                probe_stage = f"send_{endpoint}_https_request"
-                client.request("GET", path, headers={"Connection": "close"})
-                probe_stage = f"receive_{endpoint}_https_response"
-                response = client.getresponse()
-                probe_stage = f"read_{endpoint}_https_body"
-                return response.status, response.read(maximum + 1)
+            probe_stage = stage
 
         probe_stage = "request_readiness"
-        health_code, health_body = read_https("/health/ready", 64 * 1024)
+        health_code, health_body = management_https_get(
+            port, tls, "/health/ready", 64 * 1024, on_stage=record_probe_stage,
+        )
         if health_code not in {200, 503}:
             return {"mode": "db-health", "querySucceeded": False,
                     "failureClass": classify_management_http_failure("health", health_code), "tlsVerified": True,
@@ -433,7 +426,9 @@ def keycloak_database_health_snapshot(
             return {"mode": "db-health", "querySucceeded": False, "failureClass": "invalid_health_response_structure",
                     "tlsVerified": True, "healthHttpStatus": health_code}
         probe_stage = "request_bounded_metrics"
-        metrics_code, metrics_body = read_https("/metrics", 1024 * 1024)
+        metrics_code, metrics_body = management_https_get(
+            port, tls, "/metrics", 1024 * 1024, on_stage=record_probe_stage,
+        )
         if metrics_code != 200:
             return {"mode": "db-health", "querySucceeded": False,
                     "failureClass": classify_management_http_failure("metrics", metrics_code), "tlsVerified": True,

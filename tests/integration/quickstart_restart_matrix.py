@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import http.client
 import json
 import math
@@ -61,6 +61,45 @@ class LoopbackHTTPSConnection(http.client.HTTPSConnection):
         except Exception:
             self.sock.close()
             raise
+
+
+def management_https_get(
+    port: object,
+    context: object,
+    path: object,
+    maximum: object,
+    *,
+    on_stage: Callable[[str], None] | None = None,
+) -> tuple[int, bytes]:
+    """Issue a bounded HTTPS GET to the private forward with fixed Keycloak identity."""
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("management HTTPS port is invalid")
+    if not isinstance(context, ssl.SSLContext):
+        raise TypeError("management HTTPS context must be an SSLContext")
+    if not isinstance(path, str) or path not in {"/health/ready", "/metrics"}:
+        raise ValueError("management HTTPS path is unsupported")
+    if type(maximum) is not int or maximum < 0:
+        raise ValueError("management HTTPS response limit is invalid")
+    if on_stage is not None and not callable(on_stage):
+        raise TypeError("management HTTPS stage observer must be callable")
+
+    def set_stage(stage: str) -> None:
+        if on_stage is not None:
+            on_stage(stage)
+
+    endpoint = "readiness" if path == "/health/ready" else "metrics"
+    set_stage(f"create_{endpoint}_https_connection")
+    client = LoopbackHTTPSConnection("keycloak.localhost", port=port, timeout=5, context=context)
+    try:
+        set_stage(f"send_{endpoint}_https_request")
+        client.request("GET", path, headers={"Connection": "close"})
+        set_stage(f"receive_{endpoint}_https_response")
+        response = client.getresponse()
+        set_stage(f"read_{endpoint}_https_body")
+        body = response.read(maximum + 1)
+        return response.status, body
+    finally:
+        client.close()
 
 
 class RestartExperimentError(ValueError):
