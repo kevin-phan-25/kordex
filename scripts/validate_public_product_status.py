@@ -22,6 +22,8 @@ FEATURE_GATE = {"ENABLED", "CONDITIONAL", "DISABLED", "NOT_APPLICABLE"}
 QUALIFICATION = {"HISTORICAL_SCOPED_EVIDENCE", "NOT_QUALIFIED", "UNSUPPORTED"}
 RELEASE_AUTHORIZATION = {"NOT_AUTHORIZED", "NOT_APPLICABLE"}
 OVERALL_QUALIFICATION = {"NOT_COMPLETE", "COMPLETE"}
+AUTHORITATIVE_M3_MATRIX = "tests/integration/host_upgrade_failure_matrix.json"
+REQUIRED_M3_REAL_HOST_ROWS = 22
 
 
 class StatusError(ValueError):
@@ -111,7 +113,13 @@ def load_status_json(raw: str) -> Any:
         raise StatusError("product status is not valid JSON") from exc
 
 
-def validate_status(data: Any, root: Path = ROOT, *, check_git: bool = True) -> None:
+def validate_status(
+    data: Any,
+    root: Path = ROOT,
+    *,
+    check_git: bool = True,
+    candidate_revision: str | None = None,
+) -> None:
     if not isinstance(data, dict) or data.get("schemaVersion") != 2:
         raise StatusError("product status must use schemaVersion 2")
     updated = _date(data.get("lastUpdated"), "lastUpdated")
@@ -121,18 +129,24 @@ def validate_status(data: Any, root: Path = ROOT, *, check_git: bool = True) -> 
     revision = data.get("evidenceRevision")
     if not isinstance(revision, str) or not REVISION_RE.fullmatch(revision):
         raise StatusError("evidenceRevision must be a full lowercase Git SHA")
-    if check_git and not _revision_exists(root, revision):
-        raise StatusError("evidenceRevision is not an available Git commit")
     if check_git:
-        current_head = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "HEAD"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            check=False,
-            text=True,
-        )
-        if current_head.returncode != 0 or not _is_ancestor(root, revision, current_head.stdout.strip()):
-            raise StatusError("evidenceRevision is not an ancestor of the current source revision")
+        if not _revision_exists(root, revision):
+            raise StatusError("evidenceRevision is not an available Git commit")
+        if candidate_revision is None:
+            current_head = subprocess.run(
+                ["git", "-C", str(root), "rev-parse", "HEAD^{commit}"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                text=True,
+            )
+            if current_head.returncode != 0:
+                raise StatusError("current source revision is unavailable")
+            candidate_revision = current_head.stdout.strip()
+        if not REVISION_RE.fullmatch(candidate_revision) or not _revision_exists(root, candidate_revision):
+            raise StatusError("candidate source revision is unavailable")
+        if not _is_ancestor(root, revision, candidate_revision):
+            raise StatusError("evidenceRevision is not an ancestor of the candidate source revision")
     snapshot_approval = data.get("snapshotApproval")
     # The repository has no cryptographically verifiable owner-decision input.
     # Hand-authored references and digests are not proof of owner authorization.
@@ -161,17 +175,21 @@ def validate_status(data: Any, root: Path = ROOT, *, check_git: bool = True) -> 
     if not isinstance(qualification, dict):
         raise StatusError("qualification record is required")
     matrix_rel = qualification.get("authoritativeMatrix")
-    if not isinstance(matrix_rel, str):
-        raise StatusError("authoritative qualification matrix is required")
-    matrix_path = (root / matrix_rel).resolve()
-    try:
-        matrix_path.relative_to(root.resolve())
-    except ValueError as exc:
-        raise StatusError("qualification matrix path escapes the repository") from exc
-    try:
-        actual_matrix_digest = hashlib.sha256(matrix_path.read_bytes()).hexdigest()
-    except OSError as exc:
-        raise StatusError("authoritative qualification matrix is unavailable") from exc
+    if matrix_rel != AUTHORITATIVE_M3_MATRIX:
+        raise StatusError("authoritative qualification matrix path is not the canonical M3 matrix")
+    if check_git:
+        matrix_blob = _blob_at_revision(root, revision, AUTHORITATIVE_M3_MATRIX)
+        if matrix_blob is None:
+            raise StatusError("authoritative qualification matrix is not a regular file at evidenceRevision")
+        actual_matrix_digest = hashlib.sha256(matrix_blob).hexdigest()
+    else:
+        matrix_path = root / AUTHORITATIVE_M3_MATRIX
+        if matrix_path.is_symlink() or not matrix_path.is_file():
+            raise StatusError("authoritative qualification matrix is unavailable or unsafe")
+        try:
+            actual_matrix_digest = hashlib.sha256(matrix_path.read_bytes()).hexdigest()
+        except OSError as exc:
+            raise StatusError("authoritative qualification matrix is unavailable") from exc
     if qualification.get("canonicalMatrixSha256") != actual_matrix_digest:
         raise StatusError("qualification matrix digest does not match its evidence")
     rows = qualification.get("acceptedRealHostRows")
@@ -181,7 +199,7 @@ def validate_status(data: Any, root: Path = ROOT, *, check_git: bool = True) -> 
         raise StatusError("overall qualification status is unknown")
     if (not isinstance(rows, int) or isinstance(rows, bool) or rows < 0
             or not isinstance(required_rows, int) or isinstance(required_rows, bool)
-            or required_rows <= 0 or rows > required_rows):
+            or required_rows != REQUIRED_M3_REAL_HOST_ROWS or rows > required_rows):
         raise StatusError("real-host qualification row counts are invalid")
     if overall_qualification == "COMPLETE" and rows != required_rows:
         raise StatusError("M3 cannot be complete before all required host rows pass")
@@ -246,7 +264,7 @@ def validate_status(data: Any, root: Path = ROOT, *, check_git: bool = True) -> 
                 evidence_path.relative_to(root.resolve())
             except ValueError as exc:
                 raise StatusError(f"{capability_id} evidence path escapes the repository") from exc
-            if not evidence_path.is_file():
+            if not check_git and (evidence_path.is_symlink() or not evidence_path.is_file()):
                 raise StatusError(f"{capability_id} evidence file is missing")
             entry_date = _date(entry.get("asOf"), f"{capability_id}.evidence.asOf")
             if entry_date > as_of:
@@ -283,10 +301,29 @@ def validate_status(data: Any, root: Path = ROOT, *, check_git: bool = True) -> 
             evidence_path.relative_to(root.resolve())
         except ValueError as exc:
             raise StatusError("public evidence path escapes the repository") from exc
-        if not evidence_path.is_file():
+        if not check_git and (evidence_path.is_symlink() or not evidence_path.is_file()):
             raise StatusError("public evidence reference is missing")
-        if check_git and not _path_exists_at_revision(root, revision, path_value):
-            raise StatusError("public evidence reference is absent from evidenceRevision")
+        if check_git and _blob_at_revision(root, revision, path_value) is None:
+            raise StatusError("public evidence reference is not a regular file in evidenceRevision")
+
+
+def product_status_blob_at_revision(root: Path, revision: str) -> tuple[bytes, Any]:
+    """Read the exact candidate snapshot and validate the current schema when present."""
+    if not REVISION_RE.fullmatch(revision) or not _revision_exists(root, revision):
+        raise StatusError("candidate source revision is unavailable")
+    blob = _blob_at_revision(root, revision, STATUS_PATH.as_posix())
+    if blob is None:
+        raise StatusError("candidate product-status snapshot is missing or not a regular Git file")
+    try:
+        data = load_status_json(blob.decode("utf-8"))
+    except (UnicodeDecodeError, StatusError) as exc:
+        raise StatusError("candidate product-status snapshot is invalid") from exc
+    if (not isinstance(data, dict) or type(data.get("schemaVersion")) is not int
+            or data.get("schemaVersion") not in {1, 2}):
+        raise StatusError("candidate product-status schema is unsupported")
+    if data["schemaVersion"] == 2:
+        validate_status(data, root, candidate_revision=revision)
+    return blob, data
 
 
 def main() -> int:

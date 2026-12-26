@@ -87,6 +87,34 @@ class PublicProductStatusTests(unittest.TestCase):
         with self.assertRaisesRegex(StatusError, "all required host rows"):
             self.validate(value)
 
+    def test_m3_matrix_path_and_required_row_count_are_fixed(self) -> None:
+        wrong_path = copy.deepcopy(self.status)
+        wrong_path["qualification"]["authoritativeMatrix"] = "README.md"
+        with self.assertRaisesRegex(StatusError, "not the canonical M3 matrix"):
+            validate_status(wrong_path, ROOT, check_git=True)
+
+        fabricated_count = copy.deepcopy(self.status)
+        fabricated_count["qualification"]["status"] = "COMPLETE"
+        fabricated_count["qualification"]["acceptedRealHostRows"] = 1
+        fabricated_count["qualification"]["requiredRealHostRows"] = 1
+        with self.assertRaisesRegex(StatusError, "row counts are invalid"):
+            validate_status(fabricated_count, ROOT, check_git=True)
+
+    def test_m3_matrix_digest_comes_from_the_pinned_evidence_revision(self) -> None:
+        value = copy.deepcopy(self.status)
+        value["qualification"]["canonicalMatrixSha256"] = "0" * 64
+        with self.assertRaisesRegex(StatusError, "matrix digest does not match"):
+            validate_status(value, ROOT, check_git=True)
+
+    def test_candidate_cannot_package_status_from_a_newer_revision(self) -> None:
+        with self.assertRaisesRegex(StatusError, "not an ancestor of the candidate source revision"):
+            validate_status(
+                self.status,
+                ROOT,
+                check_git=True,
+                candidate_revision="e608d924f3b1ad26030f41cc65dbb9a33f060f2d",
+            )
+
     def test_rejects_unknown_overall_qualification_status(self) -> None:
         value = copy.deepcopy(self.status)
         value["qualification"]["status"] = "QUALIFIED"

@@ -1412,9 +1412,13 @@ class CommunityReleaseContractTests(unittest.TestCase):
                             {"name": "kordex-outbound-proxy", "key": key},
                         )
             packaged_status = output / "docs/product-status.json"
+            pinned_status = subprocess.check_output(
+                ["git", "-C", str(SOURCE_ROOT), "cat-file", "blob",
+                 f"{release.SOURCE_COMMIT}:docs/public/product-status.json"]
+            )
             self.assertEqual(
                 packaged_status.read_bytes(),
-                (SOURCE_ROOT / "docs/public/product-status.json").read_bytes(),
+                pinned_status,
             )
             for name in ("community-preview-readiness.md", "community-troubleshooting.md",
                          "community-upgrades.md", "community-backup-restore.md",
@@ -1731,7 +1735,14 @@ class SupportingImageEvidenceTests(unittest.TestCase):
             docs_checkout = temp_root / "workflow-source"
             shutil.copytree(ROOT / "docs", docs_checkout / "docs")
             status_source = docs_checkout / "docs/public/product-status.json"
-            status_source.write_bytes(status_source.read_bytes() + b" ")
+            unbound_status = json.loads(status_source.read_text(encoding="utf-8"))
+            unbound_status["qualification"].update({
+                "authoritativeMatrix": "README.md",
+                "acceptedRealHostRows": 1,
+                "requiredRealHostRows": 1,
+                "status": "COMPLETE",
+            })
+            status_source.write_text(json.dumps(unbound_status), encoding="utf-8")
             manifest = release.build_release_package(
                 SOURCE_ROOT, docs_checkout, evidence_fixture(temp_root), output,
                 release.RELEASE_TAG, release.SOURCE_COMMIT,
@@ -1745,11 +1756,12 @@ class SupportingImageEvidenceTests(unittest.TestCase):
             self.assertEqual(manifest["redistributedSupportingImages"], [])
             self.assertEqual(release.validate_community_package(output)["privateEnterprisePathsFound"], 0)
             packaged_status = output / "docs/product-status.json"
-            self.assertEqual(packaged_status.read_bytes(), status_source.read_bytes())
-            self.assertNotEqual(
-                packaged_status.read_bytes(),
-                (SOURCE_ROOT / "docs/public/product-status.json").read_bytes(),
+            pinned_status = subprocess.check_output(
+                ["git", "-C", str(SOURCE_ROOT), "cat-file", "blob",
+                 f"{release.SOURCE_COMMIT}:docs/public/product-status.json"]
             )
+            self.assertEqual(packaged_status.read_bytes(), pinned_status)
+            self.assertNotEqual(packaged_status.read_bytes(), status_source.read_bytes())
             unexpected = output / "compliance/unapproved/vendor"
             unexpected.mkdir(parents=True)
             with self.assertRaisesRegex(release.ReleaseError, "strict allowlist"):

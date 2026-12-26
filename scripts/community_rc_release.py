@@ -24,6 +24,13 @@ try:
     from community_compliance import ComplianceError, validate_distribution_evidence, validate_distribution_source_evidence
 except ImportError:
     from scripts.community_compliance import ComplianceError, validate_distribution_evidence, validate_distribution_source_evidence
+try:
+    from validate_public_product_status import StatusError as ProductStatusError, product_status_blob_at_revision
+except ImportError:
+    from scripts.validate_public_product_status import (
+        StatusError as ProductStatusError,
+        product_status_blob_at_revision,
+    )
 
 RELEASE_SOURCE_CONTRACT = Path(__file__).with_name("community-release-sources.json")
 COMPONENTS = ("control-plane", "dashboard", "agent", "agent-relay", "operator")
@@ -1475,6 +1482,10 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
                           compliance_root: Path | None = None,
                           distribution_profile: str | None = None,
                           image_lock_path: Path | None = None) -> dict:
+    try:
+        product_status_blob, _ = product_status_blob_at_revision(source_root, source_commit)
+    except ProductStatusError as exc:
+        raise ReleaseError(f"candidate product-status snapshot is not bound to its source: {exc}") from exc
     selected_image_lock = image_lock_path or (source_root / "scripts" / "quickstart-images.lock.json")
     if selected_image_lock.is_symlink() or not selected_image_lock.is_file():
         raise ReleaseError("Quickstart supporting-image lock is missing or unsafe")
@@ -1621,10 +1632,10 @@ def build_release_package(source_root: Path, docs_root: Path, evidence_dir: Path
         if source_doc.is_symlink() or not source_doc.is_file():
             raise ReleaseError(f"customer-facing Community document is missing: {name}")
         shutil.copyfile(source_doc, docs_dir / name)
-    status_source = docs_root / "docs" / "public" / "product-status.json"
-    if status_source.is_symlink() or not status_source.is_file():
-        raise ReleaseError("public product-status snapshot is missing or unsafe")
-    shutil.copyfile(status_source, docs_dir / "product-status.json")
+    # Package the status bytes from the exact candidate Git tree. Documentation
+    # may come from the workflow checkout, but its newer snapshot cannot describe
+    # images and source pinned to an older candidate revision.
+    (docs_dir / "product-status.json").write_bytes(product_status_blob)
     profile_doc = docs_dir / "deployment-profiles.md"
     profile_text = profile_doc.read_text(encoding="utf-8")
     profile_doc.write_text(profile_text.replace(
