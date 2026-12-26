@@ -12,7 +12,7 @@ import type {Approval,Campaign,CampaignEvent,Page,Target} from '../../../lib/typ
 import {approvalBlockedByParticipation} from '../../../lib/campaign-approval'
 import {campaignWindowStatus} from '../../../lib/campaign-window'
 import {date,dateInTimeZone,shortID} from '../../../lib/format'
-import {assessPageCompleteness} from '../../../lib/inventory-completeness'
+import {assessPageCompleteness, classifyLoadFailure, describeLoadFailure, summarizeCampaignStageProgress, type CollectionLoadState} from '../../../lib/inventory-completeness'
 import {explainBlockerCode} from '../../../lib/safety-visibility'
 
 export const dynamic='force-dynamic'
@@ -20,15 +20,31 @@ export const dynamic='force-dynamic'
 export default async function CampaignDetail({params}:{params:Promise<{id:string}>}) {
   const session=await requireSession()
   const {id}=await params
-  const [campaign,targets,approvals,clusters]=await Promise.all([
+  const [campaign,targets,approvals,clustersRes]=await Promise.all([
     api<Campaign>(session,`/campaigns/${id}`),
     api<Page<Target>>(session,`/campaigns/${id}/targets?limit=200`),
     api<{items:Approval[];limit:number;offset:number}>(session,`/campaigns/${id}/approvals?limit=100`),
-    api<Page<{id:string;name:string}>>(session,'/dashboard/clusters?limit=500').catch(()=>({items:[],limit:500,offset:0})),
+    api<Page<{id:string;name:string}>>(session,'/dashboard/clusters?limit=500').then(
+      value=>({ok:true as const,value}),
+      error=>({ok:false as const,error}),
+    ),
   ])
-  const clusterNames=new Map(clusters.items.map(cluster=>[cluster.id,cluster.name]))
-  const targetsPartial=assessPageCompleteness(targets,200).potentiallyIncomplete||targets.items.length<campaign.progress.total
-  const approvalsPartial=assessPageCompleteness(approvals,100).potentiallyIncomplete
+  const clustersCompleteness=clustersRes.ok?assessPageCompleteness(clustersRes.value,500):null
+  const clustersLoadState:CollectionLoadState=!clustersRes.ok
+    ? classifyLoadFailure(clustersRes.error)
+    : clustersCompleteness?.malformed||clustersCompleteness?.contradictory
+      ? 'malformed'
+      : 'loaded'
+  const clusterNames=new Map((clustersLoadState==='loaded'&&clustersRes.ok?clustersRes.value.items:[]).map(cluster=>[cluster.id,cluster.name]))
+  const targetsCompleteness=assessPageCompleteness(targets,200)
+  const approvalsCompleteness=assessPageCompleteness(approvals,100)
+  const targetsMalformed=targetsCompleteness.malformed||targetsCompleteness.contradictory
+  const approvalsMalformed=approvalsCompleteness.malformed||approvalsCompleteness.contradictory
+  const loadedTargets=Array.isArray(targets?.items)?targets.items:[]
+  const loadedApprovals=Array.isArray(approvals?.items)?approvals.items:[]
+  const targetsComplete=!targetsMalformed&&targetsCompleteness.complete&&loadedTargets.length===campaign.progress.total
+  const targetsPartial=!targetsComplete
+  const approvalsPartial=approvalsMalformed||approvalsCompleteness.potentiallyIncomplete
   let events: CampaignEvent[] | undefined
   let eventsComplete = false
   try {
@@ -83,9 +99,9 @@ export default async function CampaignDetail({params}:{params:Promise<{id:string
 
     <div className="grid-two">
       <section className="card">
-        <div className="card-head"><div><h2 className="card-title">Target snapshot</h2><div className="card-description">Immutable nodes selected when the campaign started</div></div><span className="status blue">{targets.items.length}{targetsPartial?` of ${campaign.progress.total} shown (partial)`:' shown'}</span></div>
+        <div className="card-head"><div><h2 className="card-title">Target snapshot</h2><div className="card-description">Immutable nodes selected when the campaign started</div></div><span className="status blue">{loadedTargets.length}{targetsMalformed?' (malformed metadata)':targetsPartial?` of ${campaign.progress.total} shown (partial)`:' shown'}</span></div>
         <div className="card-body">
-          {(targetsPartial||approvalsPartial)&&<div className="banner warning" role="status" style={{marginBottom:14}}><strong>Partial campaign view:</strong> {[targetsPartial?`showing ${targets.items.length} of ${campaign.progress.total} target nodes (limit 200)`:'',approvalsPartial?'approval list reached 100 records without completeness confirmation':''].filter(Boolean).join('; ')}. Stage cards below summarize only loaded targets; top-level KPI tiles use Hub campaign progress totals.</div>}
+          {(targetsPartial||approvalsPartial||clustersLoadState!=='loaded'||clustersCompleteness?.potentiallyIncomplete)&&<div className="banner warning" role="status" style={{marginBottom:14}}><strong>Partial or degraded campaign view:</strong> {[targetsMalformed?'target pagination metadata was malformed or contradictory':targetsPartial?`showing ${loadedTargets.length} of ${campaign.progress.total} target nodes (limit 200)`:'',approvalsMalformed?'approval pagination metadata was malformed or contradictory':approvalsPartial?'approval list reached 100 records without completeness confirmation':'',clustersLoadState!=='loaded'?describeLoadFailure(clustersLoadState,'cluster names'):clustersCompleteness?.potentiallyIncomplete?'cluster directory reached 500 records; some cluster names may fall back to IDs':''].filter(Boolean).join('; ')}. Stage cards below summarize only loaded targets and never mark a stage complete from a partial slice; top-level KPI tiles use authoritative Hub campaign progress totals.</div>}
           <div className="detail-stats">
             <div><div className="detail-stat-label">Selector</div><div className="detail-stat-value monospace">{campaign.spec.selection.nodeSelector||(campaign.spec.action==='UpgradeK3s'?'Whole-cluster K3s snapshot':'Hub-resolved policy selector')}</div></div>
             <div><div className="detail-stat-label">Approval</div><div className="detail-stat-value">{campaign.spec.approvalMode}</div></div>
@@ -94,7 +110,7 @@ export default async function CampaignDetail({params}:{params:Promise<{id:string
           <CampaignConcurrencyLimits limits={campaign.spec.limits}/>
           <div className="table-wrap" style={{marginTop:18}}>
             <table><thead><tr><th>Node</th><th>Cluster</th><th>Executor</th><th>Stage</th><th>Attempts</th><th>State</th></tr></thead><tbody>
-              {targets.items.map(target=><tr key={target.id}>
+              {loadedTargets.map(target=><tr key={target.id}>
                 <td className="primary-cell">{target.snapshot.node.name}<div className="secondary-cell">{shortID(target.snapshot.node.uid)}</div></td>
                 <td>
                   <Link className="table-link" href={`/fleet/clusters/${encodeURIComponent(target.snapshot.clusterId)}`}>
@@ -110,7 +126,7 @@ export default async function CampaignDetail({params}:{params:Promise<{id:string
                 </td>
               </tr>)}
             </tbody></table>
-            {targets.items.length===0&&<div className="empty"><strong>Draft has no target snapshot</strong>Start the campaign to resolve and freeze eligible nodes.</div>}
+            {loadedTargets.length===0&&<div className="empty"><strong>{targetsMalformed?'Target snapshot metadata malformed':'Draft has no target snapshot'}</strong>{targetsMalformed?'The Hub returned invalid target pagination metadata; refresh or verify API health.':'Start the campaign to resolve and freeze eligible nodes.'}</div>}
           </div>
         </div>
       </section>
@@ -130,15 +146,14 @@ export default async function CampaignDetail({params}:{params:Promise<{id:string
 
     <div className="grid-two">
       <section className="card">
-        <div className="card-head"><div><h2 className="card-title">Target progress by stage</h2><div className="card-description">Stages advance only after prior targets reach terminal state and safety thresholds pass</div></div><Layers size={15} color="#718198"/></div>
+        <div className="card-head"><div><h2 className="card-title">Target progress by stage</h2><div className="card-description">{targetsComplete?'Stages advance only after prior targets reach terminal state and safety thresholds pass':'Partial target slice loaded — stage completion cannot be established from loaded rows alone'}</div></div><Layers size={15} color="#718198"/></div>
         <div className="card-body">
           {['Canary','Small batch','Expanded','Remaining'].map((name,index)=>{
-            const group=targets.items.filter(target=>target.snapshot.stage===index)
-            const done=group.filter(target=>['Succeeded','Failed','Cancelled'].includes(target.state)).length
-            const active=group.filter(target=>target.state==='Active').length
+            const group=loadedTargets.filter(target=>target.snapshot.stage===index)
+            const summary=summarizeCampaignStageProgress(loadedTargets,index,targetsComplete)
             return <div className="rollout-item" key={name}>
-              <span className={`rollout-step ${group.length&&done===group.length?'done':''}`}>{index+1}</span>
-              <span><span className="rollout-name" style={{display:'block'}}>{name}</span><span className="rollout-meta">{done}/{group.length} terminal · {active} active</span></span>
+              <span className={`rollout-step ${summary.stageComplete?'done':''}`}>{index+1}</span>
+              <span><span className="rollout-name" style={{display:'block'}}>{name}</span><span className="rollout-meta">{summary.metaLabel}</span></span>
               <div className="phase-track">{group.slice(0,14).map(target=><i key={target.id} className={`phase-segment ${target.state==='Succeeded'?'complete':target.state==='Active'?'current':''}`}/>)}</div>
             </div>
           })}
@@ -147,13 +162,13 @@ export default async function CampaignDetail({params}:{params:Promise<{id:string
       <section className="card">
         <div className="card-head"><div><h2 className="card-title">Approvals</h2><div className="card-description">Decisions bound to this plan revision and snapshot digest</div></div><FileCheck2 size={15} color="#718198"/></div>
         <div className="card-body">
-          {approvals.items.map(approval=><div className="event" key={approval.id}><span className="event-marker"/><div>
+          {loadedApprovals.map(approval=><div className="event" key={approval.id}><span className="event-marker"/><div>
             <div className="event-title">{approval.decision} · {['Canary','Small batch','Expanded','Remaining'][approval.stage]??'Stage'} <Status value={approval.status}/></div>
             <div className="event-meta">{approval.actor} · approved {date(approval.createdAt)} · expires {date(approval.expiresAt)}{approval.revokedAt?` · revoked ${date(approval.revokedAt)} by ${approval.revokedBy}`:''}</div>
             {approval.revocationReason&&<div className="event-meta">Revocation reason: {approval.revocationReason}</div>}
             {approval.status==='Active'&&effectiveApproval(approval)&&['approver','administrator'].includes(session.role)&&!['Succeeded','Failed','Cancelled','CompletedWithFailures'].includes(campaign.phase)&&<ApprovalRevocation campaignID={campaign.id} approvalID={approval.id} revision={campaign.revision} organizationID={session.organizationID}/>}
           </div></div>)}
-          {approvals.items.length===0&&<div className="empty"><strong>No approvals recorded</strong>Awaiting independent review or approval is disabled.</div>}
+          {loadedApprovals.length===0&&<div className="empty"><strong>{approvalsMalformed?'Approval metadata malformed':'No approvals recorded'}</strong>{approvalsMalformed?'Approval pagination metadata could not be verified.':'Awaiting independent review or approval is disabled.'}</div>}
         </div>
       </section>
     </div>

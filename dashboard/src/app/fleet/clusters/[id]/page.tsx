@@ -28,7 +28,7 @@ import {api} from '../../../../lib/api'
 import {publicBrand, publicEdition, requireSession} from '../../../../lib/auth'
 import {canPlanCampaign} from '../../../../lib/campaign-target'
 import {date, formatClusterDistribution, relative, shortID} from '../../../../lib/format'
-import {assessPageCompleteness, resolveClusterLookup, summarizeClusterNodeReadiness, type PageCompleteness} from '../../../../lib/inventory-completeness'
+import {assessPageCompleteness, classifyLoadFailure, describeLoadFailure, resolveClusterLookup, summarizeClusterNodeReadiness, type CollectionLoadState, type PageCompleteness} from '../../../../lib/inventory-completeness'
 import {formatLabelSelector} from '../../../../lib/safety-visibility'
 import {activeApplicationSignals, topActionableBlockers} from '../../../../lib/maintenance-readiness-view'
 import {maintenanceCatalogMessage, maintenanceCatalogState, maintenanceDeliveryLabel} from '../../../../lib/maintenance-readiness'
@@ -79,20 +79,21 @@ export default async function ClusterDetailPage({
   const OPERATIONS_LIMIT = 50
 
   let cluster: Cluster | undefined
-  let clusterUnavailable = false
+  let clusterLookupError: Exclude<CollectionLoadState, 'loaded'> | null = null
   let clusterLookupIncomplete = false
   try {
     const result = await api<Page<Cluster>>(session, `/dashboard/clusters?limit=${CLUSTERS_LIMIT}`)
     const lookup = resolveClusterLookup(result, id, CLUSTERS_LIMIT)
     if (lookup.kind === 'found') cluster = lookup.cluster
     else if (lookup.kind === 'incomplete_lookup') clusterLookupIncomplete = true
-  } catch {
-    clusterUnavailable = true
+    else if (lookup.kind === 'malformed_response') clusterLookupError = 'malformed'
+  } catch (error) {
+    clusterLookupError = classifyLoadFailure(error)
   }
-  if (!cluster && !clusterUnavailable && !clusterLookupIncomplete) notFound()
+  if (!cluster && !clusterLookupError && !clusterLookupIncomplete) notFound()
 
   let nodes: InventoryNode[] = []
-  let nodesUnavailable = false
+  let nodesLoadState: CollectionLoadState = 'loaded'
   let nodesCompleteness: PageCompleteness | null = null
   let policyCatalog: PolicyCatalog | undefined
   let policyCatalogUnavailable = false
@@ -103,8 +104,10 @@ export default async function ClusterDetailPage({
   let eventsUnavailable = false
   let readinessReport: MaintenanceReadinessReport | undefined
   let campaigns: Campaign[] = []
+  let campaignsLoadState: CollectionLoadState = 'loaded'
   let campaignsCompleteness: PageCompleteness | null = null
   let clusterOperations: Operation[] = []
+  let operationsLoadState: CollectionLoadState = 'loaded'
   let operationsCompleteness: PageCompleteness | null = null
 
   if (cluster) {
@@ -119,10 +122,14 @@ export default async function ClusterDetailPage({
       api<Page<Operation>>(session, `/clusters/${encodeURIComponent(id)}/operations?limit=${OPERATIONS_LIMIT}`),
     ])
     if (nodeResult.status === 'fulfilled') {
-      nodes = nodeResult.value.items
       nodesCompleteness = assessPageCompleteness(nodeResult.value, NODES_LIMIT)
+      if (nodesCompleteness.malformed || nodesCompleteness.contradictory) {
+        nodesLoadState = 'malformed'
+      } else {
+        nodes = nodeResult.value.items
+      }
     } else {
-      nodesUnavailable = true
+      nodesLoadState = classifyLoadFailure(nodeResult.reason)
     }
     if (policyResult.status === 'fulfilled') policyCatalog = policyResult.value
     else policyCatalogUnavailable = true
@@ -134,13 +141,26 @@ export default async function ClusterDetailPage({
     if (readinessResult.status === 'fulfilled') readinessReport = readinessResult.value
     if (campaignResult.status === 'fulfilled') {
       campaignsCompleteness = assessPageCompleteness(campaignResult.value, CAMPAIGNS_LIMIT)
-      campaigns = campaignResult.value.items.filter(c => c.spec.selection?.clusterIds?.includes(id))
+      if (campaignsCompleteness.malformed || campaignsCompleteness.contradictory) {
+        campaignsLoadState = 'malformed'
+      } else {
+        campaigns = campaignResult.value.items.filter(c => c.spec.selection?.clusterIds?.includes(id))
+      }
+    } else {
+      campaignsLoadState = classifyLoadFailure(campaignResult.reason)
     }
     if (operationResult.status === 'fulfilled') {
       operationsCompleteness = assessPageCompleteness(operationResult.value, OPERATIONS_LIMIT)
-      clusterOperations = operationResult.value.items
+      if (operationsCompleteness.malformed || operationsCompleteness.contradictory) {
+        operationsLoadState = 'malformed'
+      } else {
+        clusterOperations = operationResult.value.items
+      }
+    } else {
+      operationsLoadState = classifyLoadFailure(operationResult.reason)
     }
   }
+  const nodesUnavailable = nodesLoadState !== 'loaded'
   const canPlan = canPlanCampaign(session.role)
   const canAdmin = session.role === 'administrator'
 
@@ -222,9 +242,9 @@ export default async function ClusterDetailPage({
           </div>
         </div>
       )}
-      {nodesUnavailable ? (
+      {nodesLoadState !== 'loaded' ? (
         <div className="card-body">
-          <div className="banner warning">Node inventory is temporarily unavailable. Check API health and organization membership.</div>
+          <div className="banner warning">{describeLoadFailure(nodesLoadState, 'node inventory')}</div>
         </div>
       ) : nodes.length === 0 ? (
         <EmptyState
@@ -429,7 +449,11 @@ export default async function ClusterDetailPage({
             </Link>
           )}
         </div>
-        {campaigns.length > 0 ? (
+        {campaignsLoadState !== 'loaded' ? (
+          <div className="card-body">
+            <div className="banner warning" role="status">{describeLoadFailure(campaignsLoadState, 'recent campaigns')}</div>
+          </div>
+        ) : campaigns.length > 0 ? (
           <div className="table-wrap">
             <table>
               <thead>
@@ -463,9 +487,13 @@ export default async function ClusterDetailPage({
             <h2 className="card-title">Cluster node operations</h2>
             <div className="card-description">Direct and campaign-dispatched operations reported for {cluster?.name}</div>
           </div>
-          <span className="secondary-cell monospace">{clusterOperations.length} shown</span>
+          <span className="secondary-cell monospace">{operationsLoadState !== 'loaded' ? 'Unavailable' : `${clusterOperations.length} shown`}</span>
         </div>
-        {clusterOperations.length > 0 ? (
+        {operationsLoadState !== 'loaded' ? (
+          <div className="card-body">
+            <div className="banner warning" role="status">{describeLoadFailure(operationsLoadState, 'cluster operations')}</div>
+          </div>
+        ) : clusterOperations.length > 0 ? (
           <div className="table-wrap">
             <table>
               <thead>
@@ -741,10 +769,10 @@ export default async function ClusterDetailPage({
         }
       />
 
-      {clusterUnavailable && (
+      {clusterLookupError && (
         <div className="banner warning" role="alert">
           <AlertTriangle size={15} />
-          <span>Cluster inventory is temporarily unavailable. Check organization access and API health.</span>
+          <span>{describeLoadFailure(clusterLookupError, 'cluster inventory')}</span>
         </div>
       )}
 

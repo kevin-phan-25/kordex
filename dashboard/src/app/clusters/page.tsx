@@ -2,10 +2,10 @@ import Link from 'next/link'
 import {AlertTriangle, Plus} from 'lucide-react'
 import {Shell} from '../../components/shell'
 import {ClustersTable, type ClusterRow} from '../../components/clusters-table'
-import {PageHeader, SafetyGateNotice} from '../../components/ui'
+import {EmptyState, PageHeader, SafetyGateNotice} from '../../components/ui'
 import {api} from '../../lib/api'
 import {publicBrand, publicEdition, requireSession} from '../../lib/auth'
-import {assessPageCompleteness, summarizeClusterNodeReadiness} from '../../lib/inventory-completeness'
+import {assessPageCompleteness, classifyLoadFailure, describeLoadFailure, summarizeClusterNodeReadiness, type CollectionLoadState} from '../../lib/inventory-completeness'
 import type {Campaign, Cluster, InventoryNode, Page, PolicyCatalog, Summary} from '../../lib/types'
 import {formatClusterDistribution} from '../../lib/format'
 import {maintenanceCatalogState} from '../../lib/maintenance-readiness'
@@ -47,20 +47,31 @@ export default async function ClustersPage({
   ])
 
   const summary = summaryRes.status === 'fulfilled' ? summaryRes.value : null
-  const clustersUnavailable = clustersRes.status === 'rejected'
-  const nodesUnavailable = nodesRes.status === 'rejected'
-  const clustersPage = clustersRes.status === 'fulfilled' ? clustersRes.value : null
-  const nodesPage = nodesRes.status === 'fulfilled' ? nodesRes.value : null
-  const campaignsPage = campaignsRes.status === 'fulfilled' ? campaignsRes.value : null
+  const clustersCompleteness = clustersRes.status === 'fulfilled' ? assessPageCompleteness(clustersRes.value, CLUSTERS_LIMIT) : null
+  const nodesCompleteness = nodesRes.status === 'fulfilled' ? assessPageCompleteness(nodesRes.value, NODES_LIMIT) : null
+  const campaignsCompleteness = campaignsRes.status === 'fulfilled' ? assessPageCompleteness(campaignsRes.value, CAMPAIGNS_LIMIT) : null
 
-  const clusters = clustersPage?.items ?? []
-  const nodes = nodesPage?.items ?? []
-  const campaigns = campaignsPage?.items ?? []
+  const clustersLoadState: CollectionLoadState = clustersRes.status === 'rejected'
+    ? classifyLoadFailure(clustersRes.reason)
+    : clustersCompleteness?.malformed || clustersCompleteness?.contradictory
+      ? 'malformed'
+      : 'loaded'
+  const nodesLoadState: CollectionLoadState = nodesRes.status === 'rejected'
+    ? classifyLoadFailure(nodesRes.reason)
+    : nodesCompleteness?.malformed || nodesCompleteness?.contradictory
+      ? 'malformed'
+      : 'loaded'
+  const campaignsLoadState: CollectionLoadState = campaignsRes.status === 'rejected'
+    ? classifyLoadFailure(campaignsRes.reason)
+    : campaignsCompleteness?.malformed || campaignsCompleteness?.contradictory
+      ? 'malformed'
+      : 'loaded'
 
-  const clustersCompleteness = clustersPage ? assessPageCompleteness(clustersPage, CLUSTERS_LIMIT) : null
-  const nodesCompleteness = nodesPage ? assessPageCompleteness(nodesPage, NODES_LIMIT) : null
-  const campaignsCompleteness = campaignsPage ? assessPageCompleteness(campaignsPage, CAMPAIGNS_LIMIT) : null
-  const nodesFeedComplete = !nodesUnavailable && Boolean(nodesCompleteness?.complete)
+  const clusters = clustersLoadState === 'loaded' && clustersRes.status === 'fulfilled' ? clustersRes.value.items : []
+  const nodes = nodesLoadState === 'loaded' && nodesRes.status === 'fulfilled' ? nodesRes.value.items : []
+  const campaigns = campaignsLoadState === 'loaded' && campaignsRes.status === 'fulfilled' ? campaignsRes.value.items : []
+
+  const nodesFeedComplete = nodesLoadState === 'loaded' && Boolean(nodesCompleteness?.complete)
 
   const inspectedClusters = clusters.slice(0, POLICY_CATALOG_INSPECTION_CAP)
   const policyCatalogsTruncated = clusters.length > POLICY_CATALOG_INSPECTION_CAP
@@ -131,12 +142,12 @@ export default async function ClustersPage({
   })
 
   const partialWarnings: string[] = []
-  if (clustersCompleteness?.potentiallyIncomplete) {
+  if (clustersLoadState === 'loaded' && clustersCompleteness?.potentiallyIncomplete) {
     partialWarnings.push(
       `cluster list reached ${CLUSTERS_LIMIT} records without completeness confirmation${summary ? ` (Hub summary reports ${summary.clusters} total clusters)` : ''}`,
     )
   }
-  if (nodesCompleteness?.potentiallyIncomplete) {
+  if (nodesLoadState === 'loaded' && nodesCompleteness?.potentiallyIncomplete) {
     partialWarnings.push(
       `node inventory reached ${NODES_LIMIT} records without completeness confirmation${summary ? ` (Hub summary reports ${summary.nodes} total nodes)` : ''}; cluster readiness is marked Partial/Unknown rather than Healthy where node coverage may be incomplete`,
     )
@@ -146,9 +157,14 @@ export default async function ClustersPage({
       `maintenance policy catalogs were inspected for the first ${POLICY_CATALOG_INSPECTION_CAP} of ${clusters.length} loaded clusters; remaining clusters show Mode unknown`,
     )
   }
-  if (campaignsCompleteness?.potentiallyIncomplete) {
+  if (campaignsLoadState === 'loaded' && campaignsCompleteness?.potentiallyIncomplete) {
     partialWarnings.push(`active operations count reflects only the newest ${CAMPAIGNS_LIMIT} campaigns`)
   }
+  const loadFailureMessages = [
+    clustersLoadState !== 'loaded' ? describeLoadFailure(clustersLoadState, 'cluster directory') : '',
+    nodesLoadState !== 'loaded' ? describeLoadFailure(nodesLoadState, 'node inventory') : '',
+    campaignsLoadState !== 'loaded' ? describeLoadFailure(campaignsLoadState, 'active operations') : '',
+  ].filter(Boolean)
 
   return (
     <Shell
@@ -180,10 +196,10 @@ export default async function ClustersPage({
         Clusters default to <strong>Observe-only</strong> until maintenance delivery is explicitly enabled and a cluster-local policy authorizes changes.
       </SafetyGateNotice>
 
-      {(clustersUnavailable || nodesUnavailable) && (
+      {loadFailureMessages.length > 0 && (
         <div className="banner warning" role="status">
           <AlertTriangle size={15} aria-hidden="true" />
-          <span>Some cluster or node telemetry is temporarily unavailable. Unavailable records are never assumed healthy.</span>
+          <span>{loadFailureMessages.join(' ')}</span>
         </div>
       )}
 
@@ -196,12 +212,22 @@ export default async function ClustersPage({
         </div>
       )}
 
-      <ClustersTable
-        rows={rows}
-        initialSearch={query.search ?? ''}
-        partialInventory={Boolean(clustersCompleteness?.potentiallyIncomplete || nodesCompleteness?.potentiallyIncomplete || policyCatalogsTruncated)}
-        authoritativeClusterTotal={summary?.clusters}
-      />
+      {clustersLoadState !== 'loaded' ? (
+        <section className="card">
+          <EmptyState
+            title={clustersLoadState === 'unauthorized' ? 'Cluster inventory unauthorized' : clustersLoadState === 'malformed' ? 'Cluster inventory malformed' : 'Cluster inventory unavailable'}
+            description={describeLoadFailure(clustersLoadState, 'cluster directory')}
+            icon={<AlertTriangle size={16} />}
+          />
+        </section>
+      ) : (
+        <ClustersTable
+          rows={rows}
+          initialSearch={query.search ?? ''}
+          partialInventory={Boolean(clustersCompleteness?.potentiallyIncomplete || nodesCompleteness?.potentiallyIncomplete || policyCatalogsTruncated)}
+          authoritativeClusterTotal={summary?.clusters}
+        />
+      )}
     </Shell>
   )
 }

@@ -4,10 +4,16 @@ import {resolve} from 'node:path'
 import {test} from 'node:test'
 import {
   assessPageCompleteness,
+  assessPageNavigation,
   assessPlannerClusterInventory,
+  buildNodesFilterHref,
+  classifyLoadFailure,
+  describeLoadFailure,
   resolveClusterLookup,
+  summarizeCampaignStageProgress,
   summarizeClusterNodeReadiness,
 } from '../src/lib/inventory-completeness.ts'
+import {pollClusterRegistrationStatus} from '../src/lib/connect-cluster.ts'
 import {exactWorkerSelector, previewMatchesSelectedNodes} from '../src/lib/campaign-target.ts'
 
 function makeNode(index, overrides = {}) {
@@ -329,7 +335,9 @@ test('all affected Dashboard inventory surfaces wire completeness checks and fai
   const newCampaign = readFileSync(resolve(srcRoot, 'app/campaigns/new/page.tsx'), 'utf8')
   const campaignsPage = readFileSync(resolve(srcRoot, 'app/campaigns/page.tsx'), 'utf8')
   const campaignDetail = readFileSync(resolve(srcRoot, 'app/campaigns/[id]/page.tsx'), 'utf8')
+  const campaignOperations = readFileSync(resolve(srcRoot, 'app/campaigns/[id]/operations/page.tsx'), 'utf8')
   const connectPage = readFileSync(resolve(srcRoot, 'app/connect-cluster/page.tsx'), 'utf8')
+  const connectWizard = readFileSync(resolve(srcRoot, 'components/connect-cluster-wizard.tsx'), 'utf8')
   const hubTransfer = readFileSync(resolve(srcRoot, 'app/hub-transfer/page.tsx'), 'utf8')
   const policiesPage = readFileSync(resolve(srcRoot, 'app/policies/page.tsx'), 'utf8')
   const adminPage = readFileSync(resolve(srcRoot, 'app/settings/admin/page.tsx'), 'utf8')
@@ -350,12 +358,280 @@ test('all affected Dashboard inventory surfaces wire completeness checks and fai
   assert.match(newCampaign, /assessPageCompleteness/)
   assert.doesNotMatch(newCampaign, /offset <= 100000/)
   assert.match(campaignsPage, /Partial operations inventory loaded/)
-  assert.match(campaignDetail, /Partial campaign view/)
+  assert.match(campaignDetail, /Partial or degraded campaign view/)
+  assert.match(campaignDetail, /summarizeCampaignStageProgress/)
   assert.doesNotMatch(campaignDetail, /\|\|'All eligible workers'/)
+  assert.match(campaignOperations, /assessPageNavigation/)
   assert.match(connectPage, /Partial directory loaded/)
+  assert.match(connectWizard, /pollClusterRegistrationStatus/)
   assert.match(hubTransfer, /Partial directory loaded/)
   assert.match(policiesPage, /Partial policy inventory/)
   assert.match(adminPage, /policyExclusionsIncomplete/)
   assert.match(settingsPage, /Partial inventory loaded/)
+  assert.match(settingsPage, /clustersLoadState !== 'loaded'/)
   assert.match(recoveryPage, /Partial cluster directory/)
+  assert.match(recoveryPage, /assessPageNavigation/)
+})
+
+test('all eight reproduced malformed metadata cases and additional contradictory boundary cases fail closed', () => {
+  const tenItems = Array.from({length: 10}, (_, idx) => makeNode(idx + 1))
+
+  const malformedCases = [
+    {label: 'negative offset', input: {items: tenItems, limit: 500, offset: -1}},
+    {label: 'string offset', input: {items: tenItems, limit: 500, offset: '50'}},
+    {label: 'float offset', input: {items: tenItems, limit: 500, offset: 1.5}},
+    {label: 'negative total', input: {items: tenItems, limit: 500, offset: 0, total: -5}},
+    {label: 'string total', input: {items: tenItems, limit: 500, offset: 0, total: '500'}},
+    {label: 'NaN total', input: {items: tenItems, limit: 500, offset: 0, total: Number.NaN}},
+    {label: 'string hasMore', input: {items: tenItems, limit: 500, offset: 0, hasMore: 'true'}},
+    {label: 'numeric hasMore', input: {items: tenItems, limit: 500, offset: 0, hasMore: 1}},
+    {label: 'negative limit', input: {items: tenItems, limit: -10, offset: 0}},
+    {label: 'zero limit', input: {items: tenItems, limit: 0, offset: 0}},
+    {label: 'non-array items null', input: {items: null, limit: 500, offset: 0}},
+    {label: 'non-array items object', input: {items: {}, limit: 500, offset: 0}},
+    {label: 'null envelope', input: null},
+    {label: 'unsafe integer total', input: {items: tenItems, limit: 500, offset: 0, total: Number.MAX_SAFE_INTEGER + 1}},
+  ]
+
+  for (const tc of malformedCases) {
+    const result = assessPageCompleteness(tc.input, 500)
+    assert.equal(result.complete, false, `malformed case "${tc.label}" must not be complete`)
+    assert.equal(result.collectionComplete, false, `malformed case "${tc.label}" must not be collectionComplete`)
+    assert.equal(result.pageComplete, false, `malformed case "${tc.label}" must not be pageComplete`)
+    assert.equal(result.potentiallyIncomplete, true, `malformed case "${tc.label}" must fail closed`)
+    assert.equal(result.malformed, true, `malformed case "${tc.label}" must flag malformed=true`)
+    assert.equal(result.reason, 'malformed_metadata', `malformed case "${tc.label}" reason`)
+  }
+
+  const contradictoryCases = [
+    {label: 'total < loaded', input: {items: tenItems, limit: 500, offset: 0, total: 5}},
+    {label: 'loaded > limit', input: {items: tenItems, limit: 5, offset: 0}},
+    {label: 'offset + loaded > total', input: {items: tenItems, limit: 50, offset: 45, total: 50}},
+    {label: 'hasMore=false with total > offset+loaded', input: {items: tenItems, limit: 50, offset: 0, total: 20, hasMore: false}},
+    {label: 'hasMore=true with total == offset+loaded', input: {items: tenItems, limit: 50, offset: 0, total: 10, hasMore: true}},
+  ]
+
+  for (const tc of contradictoryCases) {
+    const result = assessPageCompleteness(tc.input, 500)
+    assert.equal(result.complete, false, `contradictory case "${tc.label}" must not be complete`)
+    assert.equal(result.collectionComplete, false)
+    assert.equal(result.pageComplete, false)
+    assert.equal(result.potentiallyIncomplete, true)
+    assert.equal(result.contradictory, true)
+    assert.equal(result.reason, 'contradictory_metadata')
+  }
+
+  // Malformed cluster lookup never produces definitive not_found
+  const malformedLookup = resolveClusterLookup({items: null, limit: 500, offset: 0}, makeCluster(1).id, 500)
+  assert.equal(malformedLookup.kind, 'malformed_response')
+})
+
+test('valid empty responses, final pages, and filtered completeness distinguish page, collection, and filtered scope', () => {
+  // Valid empty unfiltered response (older Hub and newer Hub)
+  const emptyOlder = assessPageCompleteness({items: [], limit: 500, offset: 0}, 500)
+  assert.equal(emptyOlder.complete, true)
+  assert.equal(emptyOlder.collectionComplete, true)
+  assert.equal(emptyOlder.pageComplete, true)
+  assert.equal(emptyOlder.potentiallyIncomplete, false)
+
+  const emptyNewer = assessPageCompleteness({items: [], limit: 500, offset: 0, total: 0, hasMore: false}, 500)
+  assert.equal(emptyNewer.complete, true)
+  assert.equal(emptyNewer.collectionComplete, true)
+  assert.equal(emptyNewer.pageComplete, true)
+
+  // Final page with offset > 0 establishes pageComplete but NEVER whole-collection completeness
+  const finalOffsetPage = assessPageCompleteness(
+    {items: Array.from({length: 10}, (_, i) => makeNode(i + 501)), limit: 50, offset: 500, total: 510, hasMore: false},
+    50,
+  )
+  assert.equal(finalOffsetPage.pageComplete, true)
+  assert.equal(finalOffsetPage.collectionComplete, false)
+  assert.equal(finalOffsetPage.complete, false)
+  assert.equal(finalOffsetPage.potentiallyIncomplete, true)
+  assert.equal(finalOffsetPage.reason, 'partial_offset_slice')
+
+  // Filtered response at offset 0 can establish filteredComplete without claiming whole-collection completeness
+  const filteredComplete = assessPageCompleteness(
+    {items: Array.from({length: 5}, (_, i) => makeNode(i + 1)), limit: 50, offset: 0},
+    50,
+    {filtered: true},
+  )
+  assert.equal(filteredComplete.scope, 'filtered')
+  assert.equal(filteredComplete.filteredComplete, true)
+  assert.equal(filteredComplete.collectionComplete, false)
+  assert.equal(filteredComplete.pageComplete, true)
+})
+
+test('failed upstream requests classify unauthorized vs unavailable vs malformed distinctly', () => {
+  assert.equal(classifyLoadFailure({status: 401}), 'unauthorized')
+  assert.equal(classifyLoadFailure({status: 403}), 'unauthorized')
+  assert.equal(classifyLoadFailure({status: 503}), 'unavailable')
+  assert.equal(classifyLoadFailure(new Error('network_reset')), 'unavailable')
+
+  assert.match(describeLoadFailure('unauthorized', 'cluster directory'), /not authorized/i)
+  assert.match(describeLoadFailure('malformed', 'cluster directory'), /malformed/i)
+  assert.match(describeLoadFailure('unavailable', 'cluster directory'), /never treated as healthy or empty/i)
+})
+
+test('campaign stage progress never marks a stage complete from a truncated target slice with hidden incomplete/failed targets', () => {
+  const loaded200Succeeded = Array.from({length: 200}, () => ({
+    state: 'Succeeded',
+    snapshot: {stage: 0},
+  }))
+
+  // 200 loaded Succeeded targets out of 250 total (50 hidden Pending/Failed/RecoveryRequired targets beyond page)
+  const partialStage0 = summarizeCampaignStageProgress(loaded200Succeeded, 0, false)
+  assert.equal(partialStage0.stageComplete, false)
+  assert.equal(partialStage0.completenessUnknown, true)
+  assert.equal(partialStage0.loadedCount, 200)
+  assert.equal(partialStage0.terminalCount, 200)
+  assert.match(partialStage0.metaLabel, /200\/200 loaded terminal.*remainder unknown \(partial\)/i)
+
+  // Stage 1 has 0 targets in the first 200 loaded slice when hidden targets belong to Stage 1
+  const partialStage1 = summarizeCampaignStageProgress(loaded200Succeeded, 1, false)
+  assert.equal(partialStage1.stageComplete, false)
+  assert.equal(partialStage1.completenessUnknown, true)
+  assert.match(partialStage1.metaLabel, /0 in loaded slice.*remainder unknown \(partial\)/i)
+
+  // When target collection IS verified complete and all targets are terminal without blockers, stageComplete is true
+  const completeStage0 = summarizeCampaignStageProgress(loaded200Succeeded, 0, true)
+  assert.equal(completeStage0.stageComplete, true)
+  assert.equal(completeStage0.completenessUnknown, false)
+
+  // Complete target collection containing a Blocked or RecoveryRequired target is NOT complete
+  const blockedTargets = [
+    {state: 'Succeeded', snapshot: {stage: 0}},
+    {state: 'RecoveryRequired', snapshot: {stage: 0}},
+  ]
+  const blockedStage0 = summarizeCampaignStageProgress(blockedTargets, 0, true)
+  assert.equal(blockedStage0.stageComplete, false)
+  assert.equal(blockedStage0.blockedOrRecoveryCount, 1)
+})
+
+test('multiple selected clusters preserve mixed request failure, malformed, and incomplete-inventory warnings independently', () => {
+  const clusterFailed = '11111111-1111-4111-8111-111111111111'
+  const clusterPartial = '22222222-2222-4222-8222-222222222222'
+  const clusterComplete = '33333333-3333-4333-8333-333333333333'
+  const clusterMalformed = '44444444-4444-4444-8444-444444444444'
+
+  const completenessByCluster = {
+    [clusterPartial]: assessPageCompleteness({items: Array.from({length: 500}, (_, i) => makeNode(i + 1)), limit: 500, offset: 0}, 500),
+    [clusterComplete]: assessPageCompleteness({items: Array.from({length: 10}, (_, i) => makeNode(i + 1)), limit: 500, offset: 0}, 500),
+    [clusterMalformed]: assessPageCompleteness({items: null, limit: 500, offset: 0}, 500),
+  }
+
+  const state = assessPlannerClusterInventory(
+    [clusterFailed, clusterPartial, clusterComplete, clusterMalformed],
+    completenessByCluster,
+    {[clusterFailed]: true, [clusterMalformed]: true},
+  )
+
+  assert.equal(state.canSelectAllEligible, false)
+  assert.equal(state.hasInventoryErrors, true)
+  assert.equal(state.hasIncompleteOnlyInventory, true)
+  assert.deepEqual(state.erroredClusterIds, [clusterFailed, clusterMalformed])
+  assert.deepEqual(state.incompleteOnlyClusterIds, [clusterPartial])
+  assert.deepEqual(state.malformedClusterIds, [clusterMalformed])
+})
+
+test('node server-side filter href preserves cluster, health, search, and offset across pagination and rejects unsupported health values', () => {
+  const clusterId = '11111111-1111-4111-8111-111111111111'
+  assert.equal(
+    buildNodesFilterHref({clusterId, health: 'unhealthy', search: 'worker-0450', offset: 50}),
+    `/nodes?clusterId=${clusterId}&health=unhealthy&search=worker-0450&offset=50`,
+  )
+  // Unsupported Hub filter value ('cordoned') is never forwarded as a backend health query parameter
+  assert.equal(
+    buildNodesFilterHref({clusterId, health: 'cordoned', search: 'worker', offset: 0}),
+    `/nodes?clusterId=${clusterId}&search=worker`,
+  )
+  // Resetting filters returns clean /nodes path
+  assert.equal(buildNodesFilterHref({clusterId: '', health: '', search: '', offset: 0}), '/nodes')
+})
+
+test('connect-cluster bounded polling finds newly registered cluster beyond first 500 records and reports incomplete verification beyond cap', async () => {
+  const cluster501Id = makeCluster(501).id
+  const cluster2501Id = makeCluster(2501).id
+
+  // Scenario 1: Cluster 501 resides on page 2 (offset=500) and is connected with heartbeat
+  const requestedOffsets = []
+  const foundBeyond500 = await pollClusterRegistrationStatus(cluster501Id, async (limit, offset) => {
+    requestedOffsets.push(offset)
+    if (offset === 0) {
+      return {ok: true, status: 200, payload: {items: Array.from({length: 500}, (_, i) => makeCluster(i + 1)), limit, offset}}
+    }
+    if (offset === 500) {
+      return {
+        ok: true,
+        status: 200,
+        payload: {
+          items: [{...makeCluster(501, {connected: true}), lastHeartbeatAt: '2026-12-26T14:00:00Z'}],
+          limit,
+          offset,
+        },
+      }
+    }
+    return {ok: true, status: 200, payload: {items: [], limit, offset}}
+  })
+  assert.equal(foundBeyond500.kind, 'connected')
+  assert.equal(foundBeyond500.cluster.id, cluster501Id)
+  assert.equal(foundBeyond500.pagesChecked, 2)
+  assert.deepEqual(requestedOffsets, [0, 500])
+
+  // Scenario 2: Cluster >2000 exceeds bounded 4-page scan -> verification_incomplete (never claims registration failed!)
+  let callCount = 0
+  const truncatedBeyondCap = await pollClusterRegistrationStatus(cluster2501Id, async (limit, offset) => {
+    callCount += 1
+    return {
+      ok: true,
+      status: 200,
+      payload: {items: Array.from({length: 500}, (_, i) => makeCluster(offset + i + 1)), limit, offset},
+    }
+  })
+  assert.equal(truncatedBeyondCap.kind, 'verification_incomplete')
+  assert.equal(truncatedBeyondCap.reason, 'directory_truncated')
+  assert.equal(truncatedBeyondCap.pagesChecked, 4)
+  assert.equal(truncatedBeyondCap.loadedCount, 2000)
+  assert.equal(callCount, 4)
+
+  // Scenario 3: Malformed response fails closed as verification_incomplete
+  const malformedPoll = await pollClusterRegistrationStatus(cluster501Id, async () => ({
+    ok: true,
+    status: 200,
+    payload: {items: null, limit: 500, offset: 0},
+  }))
+  assert.equal(malformedPoll.kind, 'verification_incomplete')
+  assert.equal(malformedPoll.reason, 'malformed_response')
+})
+
+test('pagination navigation honors explicit hasMore=false on exact-size page, rejects malformed metadata, and supports older Hub', () => {
+  const items100 = Array.from({length: 100}, (_, idx) => ({id: `op-${idx}`}))
+
+  // Exact-size page with explicit hasMore=false MUST NOT expose Next
+  const exactFinal = assessPageNavigation({items: items100, limit: 100, offset: 0, hasMore: false}, 100, 0)
+  assert.equal(exactFinal.hasNext, false)
+  assert.equal(exactFinal.finalPageVerified, true)
+  assert.equal(exactFinal.malformedOrContradictory, false)
+
+  // Exact-size page with explicit total === offset + loaded MUST NOT expose Next
+  const exactTotalFinal = assessPageNavigation({items: items100, limit: 100, offset: 100, total: 200}, 100, 100)
+  assert.equal(exactTotalFinal.hasPrevious, true)
+  assert.equal(exactTotalFinal.hasNext, false)
+  assert.equal(exactTotalFinal.finalPageVerified, true)
+
+  // Older Hub exact-size page without total/hasMore exposes Next with uncertainty
+  const olderFull = assessPageNavigation({items: items100, limit: 100, offset: 0}, 100, 0)
+  assert.equal(olderFull.hasNext, true)
+  assert.equal(olderFull.nextUncertain, true)
+  assert.equal(olderFull.finalPageVerified, false)
+
+  // Malformed metadata or offset mismatch MUST NOT establish a trustworthy final page
+  const malformedNav = assessPageNavigation({items: items100, limit: 100, offset: 0, hasMore: 'false'}, 100, 0)
+  assert.equal(malformedNav.malformedOrContradictory, true)
+  assert.equal(malformedNav.finalPageVerified, false)
+  assert.equal(malformedNav.hasNext, false)
+
+  const mismatchedOffset = assessPageNavigation({items: items100.slice(0, 10), limit: 100, offset: 0}, 100, 100)
+  assert.equal(mismatchedOffset.malformedOrContradictory, true)
+  assert.equal(mismatchedOffset.finalPageVerified, false)
 })

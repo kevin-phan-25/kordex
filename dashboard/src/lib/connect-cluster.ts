@@ -1,6 +1,87 @@
+import {assessPageCompleteness} from './inventory-completeness.ts'
+import type {Cluster} from './types.ts'
+
 export type ConnectMethod='helm'|'kustomize'
 export type ConnectTarget={id:string}
 export type InstallCommandInput={target:ConnectTarget;method:ConnectMethod;hubURL:string;repository:string;digest:string;caSecretName?:string;imagePullSecretName?:string;logsEnabled?:boolean}
+
+export type ClusterRegistrationPollResult =
+  | {kind: 'connected'; cluster: Cluster; pagesChecked: number}
+  | {kind: 'pending_heartbeat'; cluster: Cluster; pagesChecked: number}
+  | {kind: 'verification_incomplete'; pagesChecked: number; loadedCount: number; reason: 'directory_truncated' | 'malformed_response'}
+  | {kind: 'not_found_complete'; pagesChecked: number; loadedCount: number}
+  | {kind: 'unavailable'; pagesChecked: number; status?: number}
+
+export const CLUSTER_POLL_PAGE_SIZE = 500
+export const CLUSTER_POLL_MAX_PAGES = 4
+
+export async function pollClusterRegistrationStatus(
+  clusterId: string,
+  fetchPage: (limit: number, offset: number) => Promise<{ok: boolean; status: number; payload?: unknown}>,
+  options?: {pageSize?: number; maxPages?: number},
+): Promise<ClusterRegistrationPollResult> {
+  const pageSize = options?.pageSize ?? CLUSTER_POLL_PAGE_SIZE
+  const maxPages = options?.maxPages ?? CLUSTER_POLL_MAX_PAGES
+  let loadedCount = 0
+
+  for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
+    const offset = pageIndex * pageSize
+    let response: {ok: boolean; status: number; payload?: unknown}
+    try {
+      response = await fetchPage(pageSize, offset)
+    } catch {
+      return {kind: 'unavailable', pagesChecked: pageIndex + 1}
+    }
+    if (!response.ok) {
+      return {kind: 'unavailable', pagesChecked: pageIndex + 1, status: response.status}
+    }
+
+    const completeness = assessPageCompleteness<Cluster>(response.payload, pageSize)
+    if (completeness.malformed || completeness.contradictory) {
+      return {
+        kind: 'verification_incomplete',
+        pagesChecked: pageIndex + 1,
+        loadedCount,
+        reason: 'malformed_response',
+      }
+    }
+    if (
+      response.payload &&
+      typeof response.payload === 'object' &&
+      'offset' in response.payload &&
+      (response.payload as Record<string, unknown>).offset !== undefined &&
+      completeness.offset !== offset
+    ) {
+      return {
+        kind: 'verification_incomplete',
+        pagesChecked: pageIndex + 1,
+        loadedCount,
+        reason: 'malformed_response',
+      }
+    }
+
+    const items = (response.payload as {items: Cluster[]}).items
+    loadedCount += items.length
+    const match = items.find(item => item.id === clusterId)
+    if (match) {
+      if (match.connected && match.lastHeartbeatAt) {
+        return {kind: 'connected', cluster: match, pagesChecked: pageIndex + 1}
+      }
+      return {kind: 'pending_heartbeat', cluster: match, pagesChecked: pageIndex + 1}
+    }
+
+    if (completeness.pageComplete) {
+      return {kind: 'not_found_complete', pagesChecked: pageIndex + 1, loadedCount}
+    }
+  }
+
+  return {
+    kind: 'verification_incomplete',
+    pagesChecked: maxPages,
+    loadedCount,
+    reason: 'directory_truncated',
+  }
+}
 
 export function validHTTPSOrigin(value:string):boolean {
   try {

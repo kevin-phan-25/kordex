@@ -386,7 +386,9 @@ export function CampaignForm({
 
   const eligibleWorkers = Object.values(inventory).flat().filter(item => selected.includes(item.clusterId) && isSelectableWorker(item))
   const plannerCompleteness = assessPlannerClusterInventory(selected, inventoryCompleteness, inventoryErrors)
-  const incompleteClusterNames = plannerCompleteness.incompleteClusterIds
+  const erroredClusterNames = plannerCompleteness.erroredClusterIds
+    .map(id => clusters.find(cluster => cluster.id === id)?.name ?? id)
+  const incompleteOnlyClusterNames = plannerCompleteness.incompleteOnlyClusterIds
     .map(id => clusters.find(cluster => cluster.id === id)?.name ?? id)
   const allEligibleSelected = eligibleWorkers.length > 0 && eligibleWorkers.every(item => selectedNodeKeys.includes(`${item.clusterId}/${item.node.uid}`))
   const toggleAllEligible = () => {
@@ -419,28 +421,34 @@ export function CampaignForm({
       try {
         const response = await fetch(`/api/kordex/nodes?clusterId=${encodeURIComponent(id)}&limit=${CLUSTER_NODES_LIMIT}&offset=0`, {cache: 'no-store'})
         if (!response.ok) throw new Error('inventory_unavailable')
-        const result = await response.json() as Partial<Page<InventoryNode>>
-        const items = Array.isArray(result.items) ? result.items : []
-        const completeness = assessPageCompleteness({...result, items}, CLUSTER_NODES_LIMIT)
+        const raw = await response.json() as unknown
+        const completeness = assessPageCompleteness<InventoryNode>(raw, CLUSTER_NODES_LIMIT)
+        if (completeness.malformed || completeness.contradictory) {
+          return {id, completeness, failed: true} as const
+        }
+        const items = (raw as Page<InventoryNode>).items
         return {id, items, completeness, failed: false} as const
       } catch {
-        return {id, failed: true} as const
+        return {id, completeness: undefined, failed: true} as const
       }
     })).then(entries => {
       if (!active) return
       const successful = entries.filter((entry): entry is Extract<typeof entry, {failed: false}> => !entry.failed)
-      const failed = entries.filter(entry => entry.failed).map(entry => entry.id)
+      const failed = entries.filter((entry): entry is Extract<typeof entry, {failed: true}> => entry.failed)
       setInventory(current => {
         const next = {...current, ...Object.fromEntries(successful.map(entry => [entry.id, entry.items]))}
-        for (const id of failed) if (next[id]) next[id] = next[id].map(item => ({...item, fresh: false}))
+        for (const entry of failed) if (next[entry.id]) next[entry.id] = next[entry.id].map(item => ({...item, fresh: false}))
         return next
       })
       setInventoryCompleteness(current => {
         const next = {...current, ...Object.fromEntries(successful.map(entry => [entry.id, entry.completeness]))}
-        for (const id of failed) delete next[id]
+        for (const entry of failed) {
+          if (entry.completeness) next[entry.id] = entry.completeness
+          else delete next[entry.id]
+        }
         return next
       })
-      setInventoryErrors(Object.fromEntries(failed.map(id => [id, true])))
+      setInventoryErrors(Object.fromEntries(failed.map(entry => [entry.id, true])))
       setInventoryReloading(false)
     })
     return () => { active = false }
@@ -730,15 +738,16 @@ export function CampaignForm({
                   ))}
                 </div>
 
-                {selected.some(id => inventoryErrors[id]) && (
+                {plannerCompleteness.hasInventoryErrors && (
                   <div className="banner warning" role="status">
-                    Stored node inventory could not be reloaded for one or more clusters. Stale rows cannot be selected.
+                    <strong>Inventory load failed or malformed ({erroredClusterNames.join(', ')}):</strong>{' '}
+                    Stored node inventory could not be verified for these cluster{erroredClusterNames.length === 1 ? '' : 's'}. Stale or unverified rows cannot be selected and bulk selection is blocked.
                   </div>
                 )}
 
-                {selected.length > 0 && !inventoryLoading && plannerCompleteness.hasIncompleteInventory && !selected.some(id => inventoryErrors[id]) && (
+                {selected.length > 0 && !inventoryLoading && plannerCompleteness.hasIncompleteOnlyInventory && (
                   <div className="banner warning" role="status">
-                    <strong>Incomplete node inventory ({incompleteClusterNames.join(', ')}):</strong>{' '}
+                    <strong>Incomplete node inventory ({incompleteOnlyClusterNames.join(', ')}):</strong>{' '}
                     {plannerCompleteness.selectAllBlockedReason}
                   </div>
                 )}

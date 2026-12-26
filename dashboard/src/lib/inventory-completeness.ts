@@ -1,5 +1,5 @@
 import {nodeOperationalState} from './node-health.ts'
-import type {Cluster, InventoryNode, Page} from './types.ts'
+import type {Cluster, InventoryNode, Page, Target} from './types.ts'
 
 export type PageCompletenessReason =
   | 'complete'
@@ -8,6 +8,8 @@ export type PageCompletenessReason =
   | 'reached_limit_without_total'
   | 'partial_offset_slice'
   | 'invalid_limit'
+  | 'malformed_metadata'
+  | 'contradictory_metadata'
 
 export type PageCompleteness = {
   loaded: number
@@ -15,78 +17,179 @@ export type PageCompleteness = {
   offset: number
   total?: number
   hasMore?: boolean
+  scope: 'collection' | 'filtered'
+  malformed: boolean
+  contradictory: boolean
+  /** Whether no additional pages follow this response page within the queried scope. */
+  pageComplete: boolean
+  /** Whether this response establishes completeness of the entire unfiltered collection. */
+  collectionComplete: boolean
+  /** Whether this response establishes completeness of the queried filtered result set. */
+  filteredComplete?: boolean
+  /** Backward-compatible scope completeness (collectionComplete when unfiltered; filteredComplete when filtered). */
   complete: boolean
   potentiallyIncomplete: boolean
   reason: PageCompletenessReason
 }
 
-export function assessPageCompleteness<T>(
-  page: Pick<Page<T>, 'items'> & Partial<Pick<Page<T>, 'limit' | 'offset' | 'total' | 'hasMore'>>,
+export type CollectionLoadState = 'loaded' | 'unavailable' | 'unauthorized' | 'malformed'
+
+export function classifyLoadFailure(error: unknown): 'unauthorized' | 'unavailable' {
+  if (
+    error &&
+    typeof error === 'object' &&
+    'status' in error &&
+    ((error as {status?: unknown}).status === 401 || (error as {status?: unknown}).status === 403)
+  ) {
+    return 'unauthorized'
+  }
+  return 'unavailable'
+}
+
+export function describeLoadFailure(state: Exclude<CollectionLoadState, 'loaded'>, subject: string): string {
+  if (state === 'unauthorized') {
+    return `You are not authorized to inspect ${subject} in this organization.`
+  }
+  if (state === 'malformed') {
+    return `The Hub returned malformed ${subject} pagination data. Completeness and health remain unknown.`
+  }
+  return `${subject[0].toUpperCase()}${subject.slice(1)} could not be loaded from the Hub. Unavailable records are never treated as healthy or empty.`
+}
+
+function isNonNegativeSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+function isPositiveSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+}
+
+export function assessPageCompleteness<T = unknown>(
+  page: (Pick<Page<T>, 'items'> & Partial<Pick<Page<T>, 'limit' | 'offset' | 'total' | 'hasMore'>>) | unknown,
   requestedLimit: number,
+  options?: {filtered?: boolean},
 ): PageCompleteness {
-  const loaded = Array.isArray(page.items) ? page.items.length : 0
-  const offset = typeof page.offset === 'number' && Number.isInteger(page.offset) && page.offset >= 0 ? page.offset : 0
-  const effectiveLimit =
-    typeof page.limit === 'number' && Number.isInteger(page.limit) && page.limit > 0
-      ? page.limit
-      : Number.isInteger(requestedLimit) && requestedLimit > 0
-        ? requestedLimit
-        : 0
-  const total =
-    typeof page.total === 'number' && Number.isInteger(page.total) && page.total >= 0 ? page.total : undefined
-  const hasMore = typeof page.hasMore === 'boolean' ? page.hasMore : undefined
+  const filtered = Boolean(options?.filtered)
+  const scope: PageCompleteness['scope'] = filtered ? 'filtered' : 'collection'
+  const safeRequestedLimit = isPositiveSafeInt(requestedLimit) ? requestedLimit : 0
+
+  const failClosed = (
+    reason: Exclude<PageCompletenessReason, 'complete'>,
+    fields: {
+      loaded: number
+      limit: number
+      offset: number
+      total?: number
+      hasMore?: boolean
+      pageComplete?: boolean
+    },
+  ): PageCompleteness => ({
+    loaded: fields.loaded,
+    limit: fields.limit,
+    offset: fields.offset,
+    total: fields.total,
+    hasMore: fields.hasMore,
+    scope,
+    malformed: reason === 'malformed_metadata',
+    contradictory: reason === 'contradictory_metadata',
+    pageComplete: fields.pageComplete ?? false,
+    collectionComplete: false,
+    ...(filtered ? {filteredComplete: false} : {}),
+    complete: false,
+    potentiallyIncomplete: true,
+    reason,
+  })
+
+  if (!page || typeof page !== 'object' || Array.isArray(page)) {
+    return failClosed('malformed_metadata', {loaded: 0, limit: safeRequestedLimit, offset: 0})
+  }
+
+  const record = page as Record<string, unknown>
+  if (!Array.isArray(record.items)) {
+    return failClosed('malformed_metadata', {loaded: 0, limit: safeRequestedLimit, offset: 0})
+  }
+
+  const loaded = record.items.length
+
+  // Validate optional pagination fields strictly when present; distinguish absent from malformed.
+  const hasExplicitOffset = record.offset !== undefined
+  if (hasExplicitOffset && !isNonNegativeSafeInt(record.offset)) {
+    return failClosed('malformed_metadata', {loaded, limit: safeRequestedLimit, offset: 0})
+  }
+  const offset = hasExplicitOffset ? (record.offset as number) : 0
+
+  const hasExplicitLimit = record.limit !== undefined
+  if (hasExplicitLimit && !isPositiveSafeInt(record.limit)) {
+    return failClosed('malformed_metadata', {loaded, limit: 0, offset})
+  }
+  const effectiveLimit = hasExplicitLimit ? (record.limit as number) : safeRequestedLimit
+
+  const hasExplicitTotal = record.total !== undefined
+  if (hasExplicitTotal && !isNonNegativeSafeInt(record.total)) {
+    return failClosed('malformed_metadata', {loaded, limit: effectiveLimit, offset})
+  }
+  const total = hasExplicitTotal ? (record.total as number) : undefined
+
+  const hasExplicitHasMore = record.hasMore !== undefined
+  if (hasExplicitHasMore && typeof record.hasMore !== 'boolean') {
+    return failClosed('malformed_metadata', {loaded, limit: effectiveLimit, offset, total})
+  }
+  const hasMore = hasExplicitHasMore ? (record.hasMore as boolean) : undefined
 
   if (effectiveLimit <= 0) {
-    return {
-      loaded,
-      limit: effectiveLimit,
-      offset,
-      total,
-      hasMore,
-      complete: false,
-      potentiallyIncomplete: true,
-      reason: 'invalid_limit',
+    return failClosed('invalid_limit', {loaded, limit: effectiveLimit, offset, total, hasMore})
+  }
+
+  // Contradictory metadata checks: returned counts and pagination fields must be internally consistent.
+  if (loaded > effectiveLimit) {
+    return failClosed('contradictory_metadata', {loaded, limit: effectiveLimit, offset, total, hasMore})
+  }
+  if (total !== undefined) {
+    if (offset + loaded > total) {
+      return failClosed('contradictory_metadata', {loaded, limit: effectiveLimit, offset, total, hasMore})
+    }
+    if (hasMore === false && offset + loaded < total) {
+      return failClosed('contradictory_metadata', {loaded, limit: effectiveLimit, offset, total, hasMore})
+    }
+    if (hasMore === true && offset + loaded >= total) {
+      return failClosed('contradictory_metadata', {loaded, limit: effectiveLimit, offset, total, hasMore})
     }
   }
 
   if (hasMore === true) {
-    return {
-      loaded,
-      limit: effectiveLimit,
-      offset,
-      total,
-      hasMore,
-      complete: false,
-      potentiallyIncomplete: true,
-      reason: 'has_more',
-    }
+    return failClosed('has_more', {loaded, limit: effectiveLimit, offset, total, hasMore, pageComplete: false})
   }
 
   if (total !== undefined) {
-    const complete = offset === 0 && loaded >= total
+    const pageComplete = offset + loaded === total
+    if (!pageComplete) {
+      return failClosed('total_exceeds_loaded', {loaded, limit: effectiveLimit, offset, total, hasMore, pageComplete: false})
+    }
+    if (offset > 0) {
+      // A final page with offset > 0 never establishes completeness of the entire collection.
+      return failClosed('partial_offset_slice', {loaded, limit: effectiveLimit, offset, total, hasMore, pageComplete: true})
+    }
     return {
       loaded,
       limit: effectiveLimit,
       offset,
       total,
       hasMore,
-      complete,
-      potentiallyIncomplete: !complete,
-      reason: complete ? 'complete' : offset > 0 ? 'partial_offset_slice' : 'total_exceeds_loaded',
+      scope,
+      malformed: false,
+      contradictory: false,
+      pageComplete: true,
+      collectionComplete: !filtered,
+      ...(filtered ? {filteredComplete: true} : {}),
+      complete: true,
+      potentiallyIncomplete: false,
+      reason: 'complete',
     }
   }
 
   if (offset > 0) {
-    return {
-      loaded,
-      limit: effectiveLimit,
-      offset,
-      total,
-      hasMore,
-      complete: false,
-      potentiallyIncomplete: true,
-      reason: 'partial_offset_slice',
-    }
+    const pageComplete = hasMore === false || loaded < effectiveLimit
+    return failClosed('partial_offset_slice', {loaded, limit: effectiveLimit, offset, total, hasMore, pageComplete})
   }
 
   if (hasMore === false) {
@@ -96,6 +199,12 @@ export function assessPageCompleteness<T>(
       offset,
       total,
       hasMore,
+      scope,
+      malformed: false,
+      contradictory: false,
+      pageComplete: true,
+      collectionComplete: !filtered,
+      ...(filtered ? {filteredComplete: true} : {}),
       complete: true,
       potentiallyIncomplete: false,
       reason: 'complete',
@@ -105,16 +214,7 @@ export function assessPageCompleteness<T>(
   // Older Hub responses omit total and hasMore: reaching the requested limit
   // cannot establish whether record N+1 exists, so fail closed as potentially incomplete.
   if (loaded >= effectiveLimit) {
-    return {
-      loaded,
-      limit: effectiveLimit,
-      offset,
-      total,
-      hasMore,
-      complete: false,
-      potentiallyIncomplete: true,
-      reason: 'reached_limit_without_total',
-    }
+    return failClosed('reached_limit_without_total', {loaded, limit: effectiveLimit, offset, total, hasMore, pageComplete: false})
   }
 
   return {
@@ -123,9 +223,113 @@ export function assessPageCompleteness<T>(
     offset,
     total,
     hasMore,
+    scope,
+    malformed: false,
+    contradictory: false,
+    pageComplete: true,
+    collectionComplete: !filtered,
+    ...(filtered ? {filteredComplete: true} : {}),
     complete: true,
     potentiallyIncomplete: false,
     reason: 'complete',
+  }
+}
+
+export type PageNavigationAssessment = {
+  completeness: PageCompleteness
+  hasPrevious: boolean
+  hasNext: boolean
+  nextUncertain: boolean
+  finalPageVerified: boolean
+  malformedOrContradictory: boolean
+}
+
+export function assessPageNavigation<T = unknown>(
+  page: (Pick<Page<T>, 'items'> & Partial<Pick<Page<T>, 'limit' | 'offset' | 'total' | 'hasMore'>>) | unknown,
+  requestedLimit: number,
+  requestedOffset: number,
+  options?: {filtered?: boolean},
+): PageNavigationAssessment {
+  const safeOffset = isNonNegativeSafeInt(requestedOffset) ? requestedOffset : 0
+  let completeness = assessPageCompleteness(page, requestedLimit, options)
+
+  // If the Hub explicitly returned an offset that contradicts the requested offset, fail closed.
+  if (
+    !completeness.malformed &&
+    !completeness.contradictory &&
+    page &&
+    typeof page === 'object' &&
+    'offset' in page &&
+    (page as Record<string, unknown>).offset !== undefined &&
+    completeness.offset !== safeOffset
+  ) {
+    completeness = {
+      ...completeness,
+      contradictory: true,
+      pageComplete: false,
+      collectionComplete: false,
+      ...(completeness.scope === 'filtered' ? {filteredComplete: false} : {}),
+      complete: false,
+      potentiallyIncomplete: true,
+      reason: 'contradictory_metadata',
+    }
+  }
+
+  const malformedOrContradictory = completeness.malformed || completeness.contradictory || completeness.reason === 'invalid_limit'
+  if (malformedOrContradictory) {
+    return {
+      completeness,
+      hasPrevious: safeOffset > 0,
+      hasNext: false,
+      nextUncertain: true,
+      finalPageVerified: false,
+      malformedOrContradictory: true,
+    }
+  }
+
+  if (completeness.hasMore === false) {
+    return {
+      completeness,
+      hasPrevious: safeOffset > 0,
+      hasNext: false,
+      nextUncertain: false,
+      finalPageVerified: true,
+      malformedOrContradictory: false,
+    }
+  }
+
+  if (completeness.hasMore === true) {
+    return {
+      completeness,
+      hasPrevious: safeOffset > 0,
+      hasNext: true,
+      nextUncertain: false,
+      finalPageVerified: false,
+      malformedOrContradictory: false,
+    }
+  }
+
+  if (completeness.total !== undefined) {
+    const hasNext = completeness.offset + completeness.loaded < completeness.total
+    return {
+      completeness,
+      hasPrevious: safeOffset > 0,
+      hasNext,
+      nextUncertain: false,
+      finalPageVerified: !hasNext,
+      malformedOrContradictory: false,
+    }
+  }
+
+  // Older Hub without total/hasMore: exact pageSize exposes Next with uncertainty; < pageSize is verified final page.
+  const reachedPageSize = completeness.loaded >= completeness.limit
+  return {
+    completeness,
+    hasPrevious: safeOffset > 0,
+    hasNext: reachedPageSize,
+    nextUncertain: reachedPageSize,
+    finalPageVerified: !reachedPageSize,
+    malformedOrContradictory: false,
   }
 }
 
@@ -176,10 +380,9 @@ export function summarizeClusterNodeReadiness(
     }
   }
 
-  const reportedNodeCount =
-    typeof cluster.compatibility?.nodeCount === 'number' && cluster.compatibility.nodeCount >= 0
-      ? cluster.compatibility.nodeCount
-      : undefined
+  const reportedNodeCount = isNonNegativeSafeInt(cluster.compatibility?.nodeCount)
+    ? cluster.compatibility.nodeCount
+    : undefined
   const unobservedCount =
     reportedNodeCount !== undefined && reportedNodeCount > knownPresent
       ? reportedNodeCount - knownPresent
@@ -312,14 +515,29 @@ export type ClusterLookupResult<T extends {id: string}> =
   | {kind: 'found'; cluster: T; completeness: PageCompleteness}
   | {kind: 'not_found'; completeness: PageCompleteness}
   | {kind: 'incomplete_lookup'; completeness: PageCompleteness}
+  | {kind: 'malformed_response'; completeness: PageCompleteness}
 
 export function resolveClusterLookup<T extends {id: string}>(
   clustersPage: Pick<Page<T>, 'items'> & Partial<Pick<Page<T>, 'limit' | 'offset' | 'total' | 'hasMore'>>,
   requestedId: string,
   requestedLimit: number,
+): ClusterLookupResult<T>
+export function resolveClusterLookup<T extends {id: string}>(
+  clustersPage: unknown,
+  requestedId: string,
+  requestedLimit: number,
+): ClusterLookupResult<T>
+export function resolveClusterLookup<T extends {id: string}>(
+  clustersPage: unknown,
+  requestedId: string,
+  requestedLimit: number,
 ): ClusterLookupResult<T> {
-  const completeness = assessPageCompleteness(clustersPage, requestedLimit)
-  const cluster = clustersPage.items.find(item => item.id === requestedId)
+  const completeness = assessPageCompleteness<T>(clustersPage, requestedLimit)
+  if (completeness.malformed || completeness.contradictory) {
+    return {kind: 'malformed_response', completeness}
+  }
+  const items = (clustersPage as Pick<Page<T>, 'items'>).items
+  const cluster = items.find(item => item.id === requestedId)
   if (cluster) return {kind: 'found', cluster, completeness}
   if (completeness.potentiallyIncomplete) {
     return {kind: 'incomplete_lookup', completeness}
@@ -329,7 +547,13 @@ export function resolveClusterLookup<T extends {id: string}>(
 
 export type PlannerCompletenessState = {
   incompleteClusterIds: string[]
+  erroredClusterIds: string[]
+  incompleteOnlyClusterIds: string[]
+  malformedClusterIds: string[]
+  loadingClusterIds: string[]
   hasIncompleteInventory: boolean
+  hasInventoryErrors: boolean
+  hasIncompleteOnlyInventory: boolean
   canSelectAllEligible: boolean
   selectAllBlockedReason: string | null
 }
@@ -339,17 +563,50 @@ export function assessPlannerClusterInventory(
   completenessByCluster: Record<string, PageCompleteness | undefined>,
   inventoryErrors: Record<string, boolean | undefined>,
 ): PlannerCompletenessState {
-  const incompleteClusterIds = selectedClusterIds.filter(id => {
-    if (inventoryErrors[id]) return true
+  const erroredClusterIds: string[] = []
+  const incompleteOnlyClusterIds: string[] = []
+  const malformedClusterIds: string[] = []
+  const loadingClusterIds: string[] = []
+  const incompleteClusterIds: string[] = []
+
+  for (const id of selectedClusterIds) {
     const completeness = completenessByCluster[id]
-    if (!completeness) return true
-    return completeness.potentiallyIncomplete
-  })
+    const errored = Boolean(inventoryErrors[id])
+    if (errored) {
+      erroredClusterIds.push(id)
+      incompleteClusterIds.push(id)
+      if (completeness?.malformed || completeness?.contradictory) {
+        malformedClusterIds.push(id)
+      }
+      continue
+    }
+    if (!completeness) {
+      loadingClusterIds.push(id)
+      incompleteClusterIds.push(id)
+      continue
+    }
+    if (completeness.malformed || completeness.contradictory) {
+      malformedClusterIds.push(id)
+      incompleteOnlyClusterIds.push(id)
+      incompleteClusterIds.push(id)
+      continue
+    }
+    if (completeness.potentiallyIncomplete) {
+      incompleteOnlyClusterIds.push(id)
+      incompleteClusterIds.push(id)
+    }
+  }
 
   if (incompleteClusterIds.length === 0) {
     return {
       incompleteClusterIds: [],
+      erroredClusterIds: [],
+      incompleteOnlyClusterIds: [],
+      malformedClusterIds: [],
+      loadingClusterIds: [],
       hasIncompleteInventory: false,
+      hasInventoryErrors: false,
+      hasIncompleteOnlyInventory: false,
       canSelectAllEligible: true,
       selectAllBlockedReason: null,
     }
@@ -357,9 +614,100 @@ export function assessPlannerClusterInventory(
 
   return {
     incompleteClusterIds,
+    erroredClusterIds,
+    incompleteOnlyClusterIds,
+    malformedClusterIds,
+    loadingClusterIds,
     hasIncompleteInventory: true,
+    hasInventoryErrors: erroredClusterIds.length > 0,
+    hasIncompleteOnlyInventory: incompleteOnlyClusterIds.length > 0,
     canSelectAllEligible: false,
     selectAllBlockedReason:
-      'Stored node inventory for one or more selected clusters may be incomplete (response limit reached without completeness confirmation). Bulk "Select all eligible" is blocked so partial inventory is not treated as the full worker set. Select specific loaded worker nodes individually or use an advanced label selector; Hub preview and local Operator preflight remain authoritative.',
+      'Stored node inventory for one or more selected clusters is incomplete, malformed, or unavailable. Bulk "Select all eligible" is blocked so partial inventory is not treated as the full worker set. Select specific loaded worker nodes individually or use an advanced label selector; Hub preview and local Operator preflight remain authoritative.',
   }
+}
+
+export type CampaignStageProgressSummary = {
+  loadedCount: number
+  terminalCount: number
+  succeededCount: number
+  failedCount: number
+  cancelledCount: number
+  activeCount: number
+  blockedOrRecoveryCount: number
+  pendingCount: number
+  stageComplete: boolean
+  completenessUnknown: boolean
+  metaLabel: string
+}
+
+export function summarizeCampaignStageProgress(
+  loadedTargets: ReadonlyArray<Pick<Target, 'state' | 'snapshot'>>,
+  stageIndex: number,
+  targetsComplete: boolean,
+): CampaignStageProgressSummary {
+  const group = loadedTargets.filter(target => target.snapshot.stage === stageIndex)
+  const loadedCount = group.length
+  const succeededCount = group.filter(target => target.state === 'Succeeded').length
+  const failedCount = group.filter(target => target.state === 'Failed').length
+  const cancelledCount = group.filter(target => target.state === 'Cancelled').length
+  const terminalCount = succeededCount + failedCount + cancelledCount
+  const activeCount = group.filter(target => target.state === 'Active').length
+  const blockedOrRecoveryCount = group.filter(target => target.state === 'Blocked' || target.state === 'RecoveryRequired').length
+  const pendingCount = loadedCount - terminalCount - activeCount - blockedOrRecoveryCount
+
+  if (!targetsComplete) {
+    const metaLabel =
+      loadedCount > 0
+        ? `${terminalCount}/${loadedCount} loaded terminal · ${activeCount} active · remainder unknown (partial)`
+        : '0 in loaded slice · remainder unknown (partial)'
+    return {
+      loadedCount,
+      terminalCount,
+      succeededCount,
+      failedCount,
+      cancelledCount,
+      activeCount,
+      blockedOrRecoveryCount,
+      pendingCount,
+      stageComplete: false,
+      completenessUnknown: true,
+      metaLabel,
+    }
+  }
+
+  const stageComplete = loadedCount > 0 && terminalCount === loadedCount && activeCount === 0 && blockedOrRecoveryCount === 0
+  return {
+    loadedCount,
+    terminalCount,
+    succeededCount,
+    failedCount,
+    cancelledCount,
+    activeCount,
+    blockedOrRecoveryCount,
+    pendingCount,
+    stageComplete,
+    completenessUnknown: false,
+    metaLabel: `${terminalCount}/${loadedCount} terminal · ${activeCount} active${blockedOrRecoveryCount > 0 ? ` · ${blockedOrRecoveryCount} blocked/recovery` : ''}`,
+  }
+}
+
+const VALID_NODE_SERVER_HEALTH = new Set(['healthy', 'degraded', 'unhealthy', 'unknown'])
+
+export function buildNodesFilterHref(params: {
+  clusterId?: string
+  health?: string
+  search?: string
+  offset?: number
+}): string {
+  const query = new URLSearchParams()
+  if (params.clusterId) query.set('clusterId', params.clusterId)
+  if (params.health && VALID_NODE_SERVER_HEALTH.has(params.health)) query.set('health', params.health)
+  const trimmedSearch = (params.search ?? '').trim().slice(0, 128)
+  if (trimmedSearch) query.set('search', trimmedSearch)
+  if (typeof params.offset === 'number' && Number.isSafeInteger(params.offset) && params.offset > 0) {
+    query.set('offset', String(params.offset))
+  }
+  const qs = query.toString()
+  return qs ? `/nodes?${qs}` : '/nodes'
 }

@@ -9,7 +9,7 @@ import type {Cluster,Operation,Page} from '../../lib/types'
 import {date,relative,shortID} from '../../lib/format'
 import {explainBlockerCode} from '../../lib/safety-visibility'
 import {extractOperationSignedEvidence} from '../../lib/operation-evidence'
-import {assessPageCompleteness} from '../../lib/inventory-completeness'
+import {assessPageCompleteness, assessPageNavigation, classifyLoadFailure, describeLoadFailure, type CollectionLoadState} from '../../lib/inventory-completeness'
 import {summarizeFleetRecovery} from '../../lib/agent-recovery'
 
 export const dynamic='force-dynamic'
@@ -24,22 +24,36 @@ export default async function RecoveryPage({searchParams}:{searchParams:Promise<
   const phase=(phases as readonly string[]).includes(query.phase??'')?query.phase as AttentionPhase:'RecoveryRequired'
   const parsedOffset=Number.parseInt(query.offset??'0',10)
   const offset=Number.isInteger(parsedOffset)&&parsedOffset>=0&&parsedOffset<=100000?parsedOffset:0
-  const[operations,clusters]=await Promise.all([
+  const[operationsRes,clustersRes]=await Promise.allSettled([
     api<Page<Operation>>(session,`/operations?phase=${phase}&limit=${pageSize}&offset=${offset}`),
     api<Page<Cluster>>(session,'/dashboard/clusters?limit=500'),
   ])
+  const operationsNav=operationsRes.status==='fulfilled'?assessPageNavigation(operationsRes.value,pageSize,offset,{filtered:true}):null
+  const clustersCompleteness=clustersRes.status==='fulfilled'?assessPageCompleteness(clustersRes.value,500):null
+  const operationsState:CollectionLoadState=operationsRes.status==='rejected'
+    ? classifyLoadFailure(operationsRes.reason)
+    : operationsNav?.malformedOrContradictory
+      ? 'malformed'
+      : 'loaded'
+  const clustersState:CollectionLoadState=clustersRes.status==='rejected'
+    ? classifyLoadFailure(clustersRes.reason)
+    : clustersCompleteness?.malformed||clustersCompleteness?.contradictory
+      ? 'malformed'
+      : 'loaded'
+  const operations=operationsState==='loaded'&&operationsRes.status==='fulfilled'?operationsRes.value:{items:[] as Operation[],limit:pageSize,offset}
+  const clusters=clustersState==='loaded'&&clustersRes.status==='fulfilled'?clustersRes.value:{items:[] as Cluster[],limit:500,offset:0}
   const clusterNames=new Map(clusters.items.map(cluster=>[cluster.id,cluster.name]))
-  const clustersPartial=assessPageCompleteness(clusters,500).potentiallyIncomplete
+  const clustersPartial=clustersState==='loaded'&&Boolean(clustersCompleteness?.potentiallyIncomplete)
   const fleetRecovery=summarizeFleetRecovery(clusters.items)
-  const hasPrevious=offset>0
-  const hasNext=operations.items.length===pageSize || operations.hasMore===true
+  const hasPrevious=operationsNav?operationsNav.hasPrevious:offset>0
+  const hasNext=operationsState==='loaded'&&Boolean(operationsNav?.hasNext)
   const previousOffset=Math.max(0,offset-pageSize)
   const nextOffset=offset+pageSize
   return <Shell brand={publicBrand()} edition={publicEdition()} identity={{name:session.name,email:session.email,role:session.role,subject:session.sub}} organization={session.organizationID} organizationName={session.organizationName}>
     <div className="eyebrow">OPERATIONS / RECOVERY REVIEW</div>
     <div className="page-title-row">
       <div><h1 className="page-title">Recovery and failures</h1><p className="page-subtitle">Review blocked, failed, and recovery-required operations across this organization.</p></div>
-      <span className="status red"><ShieldAlert size={13}/>{operations.items.length} shown</span>
+      <span className="status red"><ShieldAlert size={13}/>{operationsState!=='loaded'?'Unavailable':`${operations.items.length} shown`}</span>
     </div>
     <div className="toolbar">
       {phases.map(value=><Link key={value} className={`button small ${phase===value?'primary':''}`} href={`/recovery?phase=${value}`}>{value}</Link>)}
@@ -52,16 +66,21 @@ export default async function RecoveryPage({searchParams}:{searchParams:Promise<
           <div className="card-description">Expired, revoked, expiring, or disconnected clusters require guided recovery or connectivity triage. Never delete and re-enroll an existing cluster to bypass identity recovery.</div>
         </div>
         <div style={{display:'flex',gap:8,flexWrap:'wrap'}}>
-          {fleetRecovery.expiredCount>0&&<span className="status red">{fleetRecovery.expiredCount} expired</span>}
-          {fleetRecovery.revokedCount>0&&<span className="status red">{fleetRecovery.revokedCount} revoked</span>}
-          {fleetRecovery.expiringSoonCount>0&&<span className="status amber">{fleetRecovery.expiringSoonCount} expiring soon</span>}
-          {fleetRecovery.unknownIdentityCount>0&&<span className="status amber">{fleetRecovery.unknownIdentityCount} unknown identity</span>}
-          {fleetRecovery.disconnectedCount>0&&<span className="status amber">{fleetRecovery.disconnectedCount} disconnected</span>}
-          {clustersPartial
-            ? <span className="status amber">{fleetRecovery.healthyCount} / {fleetRecovery.totalClusters} loaded healthy (partial)</span>
-            : <span className="status green">{fleetRecovery.healthyCount} / {fleetRecovery.totalClusters} healthy</span>}
+          {clustersState!=='loaded'
+            ? <span className="status amber">Cluster directory {clustersState}</span>
+            : <>
+                {fleetRecovery.expiredCount>0&&<span className="status red">{fleetRecovery.expiredCount} expired</span>}
+                {fleetRecovery.revokedCount>0&&<span className="status red">{fleetRecovery.revokedCount} revoked</span>}
+                {fleetRecovery.expiringSoonCount>0&&<span className="status amber">{fleetRecovery.expiringSoonCount} expiring soon</span>}
+                {fleetRecovery.unknownIdentityCount>0&&<span className="status amber">{fleetRecovery.unknownIdentityCount} unknown identity</span>}
+                {fleetRecovery.disconnectedCount>0&&<span className="status amber">{fleetRecovery.disconnectedCount} disconnected</span>}
+                {clustersPartial
+                  ? <span className="status amber">{fleetRecovery.healthyCount} / {fleetRecovery.totalClusters} loaded healthy (partial)</span>
+                  : <span className="status green">{fleetRecovery.healthyCount} / {fleetRecovery.totalClusters} healthy</span>}
+              </>}
         </div>
       </div>
+      {clustersState!=='loaded'&&<div className="card-body" style={{paddingBottom:0}}><div className="banner warning" role="status">{describeLoadFailure(clustersState,'cluster identity directory')}</div></div>}
       {clustersPartial&&<div className="card-body" style={{paddingBottom:0}}><div className="banner warning" role="status"><strong>Partial cluster directory:</strong> Loaded 500 clusters without completeness confirmation. Additional clusters with expired, revoked, or disconnected identities may exist beyond this slice.</div></div>}
       <div className="table-wrap"><table><thead><tr><th>Cluster</th><th>Identity and expiry</th><th>Recovery guidance</th><th>Guided runbook</th></tr></thead><tbody>
         {fleetRecovery.attentionClusters.map(item=><tr key={item.clusterId}>
@@ -97,9 +116,10 @@ export default async function RecoveryPage({searchParams}:{searchParams:Promise<
             </details>
           </td>
         </tr>)}
-      </tbody></table>{!fleetRecovery.attentionClusters.length&&<div className="empty"><strong>{clustersPartial?'No identity issues in first 500 loaded clusters (inventory may be incomplete)':'All enrolled clusters have healthy Agent identities'}</strong>Expired, revoked, expiring-soon, or disconnected clusters will appear here with guided recovery steps.</div>}</div>
+      </tbody></table>{clustersState==='loaded'&&!fleetRecovery.attentionClusters.length&&<div className="empty"><strong>{clustersPartial?'No identity issues in first 500 loaded clusters (inventory may be incomplete)':'All enrolled clusters have healthy Agent identities'}</strong>Expired, revoked, expiring-soon, or disconnected clusters will appear here with guided recovery steps.</div>}</div>
     </section>
     <section className="card">
+      {operationsState!=='loaded'&&<div className="card-body"><div className="banner warning" role="alert">{describeLoadFailure(operationsState,`${phase} operations`)}</div></div>}
       <div className="table-wrap"><table><thead><tr><th>Operation and node</th><th>Cluster</th><th>Phase and reason</th><th>Last evidence</th><th>Review</th></tr></thead><tbody>
         {operations.items.map(operation=>{
           const event=operation.status?.events.at(-1)
@@ -138,8 +158,8 @@ export default async function RecoveryPage({searchParams}:{searchParams:Promise<
             </td>
           </tr>
         })}
-      </tbody></table>{!operations.items.length&&<div className="empty"><strong>No {phase} operations</strong>Operations appear here when the control plane has a matching durable report.</div>}</div>
-      <div className="card-body" style={{display:'flex',justifyContent:'space-between',alignItems:'center'}}><span className="secondary-cell">Newest first · page size {pageSize}</span><div style={{display:'flex',gap:8}}>{hasPrevious&&<Link className="button" href={`/recovery?phase=${phase}&offset=${previousOffset}`}><ArrowLeft size={13}/>Previous</Link>}{hasNext&&<Link className="button" href={`/recovery?phase=${phase}&offset=${nextOffset}`}>Next<ArrowRight size={13}/></Link>}</div></div>
+      </tbody></table>{operationsState==='loaded'&&!operations.items.length&&<div className="empty"><strong>No {phase} operations</strong>Operations appear here when the control plane has a matching durable report.</div>}</div>
+      <div className="card-body" style={{display:'flex',justifyContent:'space-between',alignItems:'center'}}><span className="secondary-cell">Newest first · page size {pageSize}{operationsNav?.finalPageVerified&&!hasNext?' · end of list':operationsNav?.malformedOrContradictory?' · pagination metadata invalid':''}</span><div style={{display:'flex',gap:8}}>{hasPrevious&&<Link className="button" href={`/recovery?phase=${phase}&offset=${previousOffset}`}><ArrowLeft size={13}/>Previous</Link>}{hasNext&&<Link className="button" href={`/recovery?phase=${phase}&offset=${nextOffset}`}>Next<ArrowRight size={13}/></Link>}</div></div>
     </section>
   </Shell>
 }

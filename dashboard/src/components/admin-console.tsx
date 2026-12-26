@@ -62,6 +62,11 @@ export type AdminConsoleProps = {
   renderedAt: string
   initialTab?: AdminTab
   partialInventoryNotices?: string[]
+  unavailableNotices?: string[]
+  failedCatalogClusterIds?: string[]
+  clustersUnavailable?: boolean
+  membershipsUnavailable?: boolean
+  concurrencyUnavailable?: boolean
   policyExclusionsIncomplete?: boolean
   authoritativeTotals?: {clusters: number; nodes: number; sites: number; fleets: number}
 }
@@ -92,6 +97,11 @@ export function AdminConsole({
   renderedAt,
   initialTab = 'clusters',
   partialInventoryNotices = [],
+  unavailableNotices = [],
+  failedCatalogClusterIds = [],
+  clustersUnavailable = false,
+  membershipsUnavailable = false,
+  concurrencyUnavailable = false,
   policyExclusionsIncomplete = false,
   authoritativeTotals,
 }: AdminConsoleProps) {
@@ -537,32 +547,35 @@ export function AdminConsole({
   const totalPolicies = Object.values(initialCatalogs).reduce((sum, cat) => sum + (cat.items?.length ?? 0), 0)
 
   const hasPartialInventory = partialInventoryNotices.length > 0
+  const failedCatalogSet = new Set(failedCatalogClusterIds)
 
   return <>
     {!canEdit && <div className="banner warning" role="status"><ShieldAlert size={14}/>You are signed in as <strong>{role}</strong>. {canOperate ? 'Operators may register sites, fleets, clusters, manage enrollment tokens, and revoke agents; governance, RBAC, and concurrency policy changes require administrator.' : role === 'approver' ? 'Approvers may review and approve/reject pending registration retirements; administrative mutations require administrator.' : 'Administrative mutations require the administrator role; read-only inspection remains available.'}</div>}
+
+    {unavailableNotices.length > 0 && <div className="banner warning" role="status"><ShieldAlert size={14}/><span><strong>Some administrative data could not be loaded:</strong> {unavailableNotices.join(' ')}</span></div>}
 
     {hasPartialInventory && <div className="banner warning" role="status"><ShieldAlert size={14}/><span><strong>Partial administrative inventory loaded:</strong> {partialInventoryNotices.join('; ')}. Loaded counts below are not authoritative fleet totals.</span></div>}
 
     <div className="metrics-grid">
       <div className="card metric">
         <div className="metric-top">{authoritativeTotals && authoritativeTotals.clusters > clusters.length ? 'Loaded clusters' : 'Clusters'}<span className="metric-icon teal"><Server size={15}/></span></div>
-        <div className="metric-value">{clusters.length}{authoritativeTotals && authoritativeTotals.clusters > clusters.length ? ` / ${authoritativeTotals.clusters}` : clusters.length >= 500 ? '+' : ''}</div>
-        <div className="metric-foot">{clusters.filter(c => c.connected).length} connected{clusters.length >= 500 ? ' (loaded)' : ''} · {sites.length} sites · {fleets.length} fleets</div>
+        <div className="metric-value">{clustersUnavailable ? 'Unknown' : `${clusters.length}${authoritativeTotals && authoritativeTotals.clusters > clusters.length ? ` / ${authoritativeTotals.clusters}` : clusters.length >= 500 ? '+' : ''}`}</div>
+        <div className="metric-foot">{clustersUnavailable ? 'Cluster directory unavailable' : `${clusters.filter(c => c.connected).length} connected${clusters.length >= 500 ? ' (loaded)' : ''} · ${sites.length} sites · ${fleets.length} fleets`}</div>
       </div>
       <div className="card metric">
         <div className="metric-top">Concurrency caps<span className="metric-icon"><SlidersHorizontal size={15}/></span></div>
-        <div className="metric-value">Org {initialConcurrency.limits.organization} · Zone {initialConcurrency.limits.zone}</div>
-        <div className="metric-foot">Fleet {initialConcurrency.limits.fleet} · Site {initialConcurrency.limits.site} · Cluster/Node locked to 1</div>
+        <div className="metric-value">{concurrencyUnavailable ? 'Unknown' : `Org ${initialConcurrency.limits.organization} · Zone ${initialConcurrency.limits.zone}`}</div>
+        <div className="metric-foot">{concurrencyUnavailable ? 'Concurrency policy unavailable' : `Fleet ${initialConcurrency.limits.fleet} · Site ${initialConcurrency.limits.site} · Cluster/Node locked to 1`}</div>
       </div>
       <div className="card metric">
         <div className="metric-top">{policyExclusionsIncomplete ? 'Discovered policies (partial)' : 'Discovered policies'}<span className="metric-icon orange"><Shield size={15}/></span></div>
-        <div className="metric-value">{totalPolicies}</div>
-        <div className="metric-foot">{initialExclusions.filter(e => e.status === 'Eligible').length} eligible · {initialExclusions.filter(e => e.status !== 'Eligible').length} excluded/protected{policyExclusionsIncomplete ? ' (loaded slice only)' : ' nodes'}</div>
+        <div className="metric-value">{clustersUnavailable ? 'Unknown' : totalPolicies}</div>
+        <div className="metric-foot">{clustersUnavailable ? 'Policy catalogs unavailable' : `${initialExclusions.filter(e => e.status === 'Eligible').length} eligible · ${initialExclusions.filter(e => e.status !== 'Eligible').length} excluded/protected${policyExclusionsIncomplete ? ' (loaded slice only)' : ' nodes'}`}</div>
       </div>
       <div className="card metric">
         <div className="metric-top">Organization RBAC<span className="metric-icon"><UserCheck size={15}/></span></div>
-        <div className="metric-value">{memberships.length || '—'}</div>
-        <div className="metric-foot">Active role: {role} · {organizationName}</div>
+        <div className="metric-value">{membershipsUnavailable ? 'Unknown' : memberships.length || '—'}</div>
+        <div className="metric-foot">{membershipsUnavailable ? 'Memberships request failed' : `Active role: ${role} · ${organizationName}`}</div>
       </div>
     </div>
 
@@ -819,7 +832,16 @@ export function AdminConsole({
             <tbody>
               {clusters.flatMap(cluster => {
                 const catalog = initialCatalogs[cluster.id]
+                const catalogFailed = failedCatalogSet.has(cluster.id)
+                const catalogUninspected = catalog === undefined && !catalogFailed
                 const items = catalog?.items ?? []
+                if (catalogFailed || catalogUninspected) {
+                  return [<tr key={`unavailable-${cluster.id}`}>
+                    <td className="primary-cell"><Link className="table-link" href={`/fleet/clusters/${encodeURIComponent(cluster.id)}`}>{cluster.name}</Link></td>
+                    <td colSpan={6} className="secondary-cell">{catalogFailed ? 'Policy catalog could not be loaded from the Hub.' : 'Policy catalog was not inspected due to the per-page inspection cap.'}</td>
+                    <td><Status value="Unknown"/></td>
+                  </tr>]
+                }
                 if (!items.length) {
                   return [<tr key={`empty-${cluster.id}`}>
                     <td className="primary-cell"><Link className="table-link" href={`/fleet/clusters/${encodeURIComponent(cluster.id)}`}>{cluster.name}</Link></td>
@@ -914,19 +936,25 @@ export function AdminConsole({
           <section className="card">
             <div className="card-head">
               <div><h2 className="card-title">Organization memberships</h2><div className="card-description">Active RBAC role bindings from GET /v1/organizations/{shortID(organizationID)}/memberships</div></div>
-              <span className="status gray">{memberships.length} principals</span>
+              <span className="status gray">{membershipsUnavailable ? 'Unavailable' : `${memberships.length} principals`}</span>
             </div>
             <div className="table-wrap">
-              <table>
-                <thead><tr><th>OIDC Subject</th><th>Role</th></tr></thead>
-                <tbody>
-                  {memberships.map(m => <tr key={m.subject}>
-                    <td className="monospace">{m.subject}{m.subject === subject && <span className="status teal" style={{marginLeft: 8}}>You</span>}</td>
-                    <td><Status value={m.role === 'administrator' ? 'Blue' : m.role === 'approver' ? 'Healthy' : 'Gray'}/> <span className="primary-cell">{m.role}</span></td>
-                  </tr>)}
-                </tbody>
-              </table>
-              {memberships.length === 0 && <div className="empty"><strong>No memberships visible</strong>Only administrators can list organization role bindings.</div>}
+              {membershipsUnavailable ? (
+                <div className="card-body"><div className="banner warning" role="status">Organization memberships could not be loaded. Refresh or verify API connectivity before changing RBAC bindings.</div></div>
+              ) : (
+                <>
+                  <table>
+                    <thead><tr><th>OIDC Subject</th><th>Role</th></tr></thead>
+                    <tbody>
+                      {memberships.map(m => <tr key={m.subject}>
+                        <td className="monospace">{m.subject}{m.subject === subject && <span className="status teal" style={{marginLeft: 8}}>You</span>}</td>
+                        <td><Status value={m.role === 'administrator' ? 'Blue' : m.role === 'approver' ? 'Healthy' : 'Gray'}/> <span className="primary-cell">{m.role}</span></td>
+                      </tr>)}
+                    </tbody>
+                  </table>
+                  {memberships.length === 0 && <div className="empty"><strong>No memberships visible</strong>Only administrators can list organization role bindings.</div>}
+                </>
+              )}
             </div>
           </section>
 

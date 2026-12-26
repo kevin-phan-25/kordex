@@ -6,7 +6,7 @@ import {PageHeader} from '../../components/ui'
 import {api} from '../../lib/api'
 import {publicBrand, publicEdition, requireSession} from '../../lib/auth'
 import type {ConcurrencyLimits} from '../../lib/concurrency-policy'
-import {assessPageCompleteness} from '../../lib/inventory-completeness'
+import {assessPageCompleteness, classifyLoadFailure, describeLoadFailure, type CollectionLoadState} from '../../lib/inventory-completeness'
 import type {Cluster, Fleet, Page, PolicyCatalog, Site, Summary} from '../../lib/types'
 import {date, shortID} from '../../lib/format'
 
@@ -31,22 +31,39 @@ export default async function SettingsPage() {
   ])
 
   const summary = summaryRes.status === 'fulfilled' ? summaryRes.value : null
-  const sitesPage = sitesRes.status === 'fulfilled' ? sitesRes.value : null
-  const fleetsPage = fleetsRes.status === 'fulfilled' ? fleetsRes.value : null
-  const clustersPage = clustersRes.status === 'fulfilled' ? clustersRes.value : null
-  const sites = sitesPage?.items ?? []
-  const fleets = fleetsPage?.items ?? []
-  const clusters = clustersPage?.items ?? []
-  const concurrency = concurrencyRes.status === 'fulfilled' ? concurrencyRes.value : null
-  const partialFailure =
-    sitesRes.status === 'rejected'
-    || fleetsRes.status === 'rejected'
-    || clustersRes.status === 'rejected'
-    || concurrencyRes.status === 'rejected'
+  const sitesCompleteness = sitesRes.status === 'fulfilled' ? assessPageCompleteness(sitesRes.value, DIRECTORY_LIMIT) : null
+  const fleetsCompleteness = fleetsRes.status === 'fulfilled' ? assessPageCompleteness(fleetsRes.value, DIRECTORY_LIMIT) : null
+  const clustersCompleteness = clustersRes.status === 'fulfilled' ? assessPageCompleteness(clustersRes.value, DIRECTORY_LIMIT) : null
 
-  const sitesCompleteness = sitesPage ? assessPageCompleteness(sitesPage, DIRECTORY_LIMIT) : null
-  const fleetsCompleteness = fleetsPage ? assessPageCompleteness(fleetsPage, DIRECTORY_LIMIT) : null
-  const clustersCompleteness = clustersPage ? assessPageCompleteness(clustersPage, DIRECTORY_LIMIT) : null
+  const sitesLoadState: CollectionLoadState = sitesRes.status === 'rejected'
+    ? classifyLoadFailure(sitesRes.reason)
+    : sitesCompleteness?.malformed || sitesCompleteness?.contradictory
+      ? 'malformed'
+      : 'loaded'
+  const fleetsLoadState: CollectionLoadState = fleetsRes.status === 'rejected'
+    ? classifyLoadFailure(fleetsRes.reason)
+    : fleetsCompleteness?.malformed || fleetsCompleteness?.contradictory
+      ? 'malformed'
+      : 'loaded'
+  const clustersLoadState: CollectionLoadState = clustersRes.status === 'rejected'
+    ? classifyLoadFailure(clustersRes.reason)
+    : clustersCompleteness?.malformed || clustersCompleteness?.contradictory
+      ? 'malformed'
+      : 'loaded'
+  const concurrencyLoadState: CollectionLoadState = concurrencyRes.status === 'rejected'
+    ? classifyLoadFailure(concurrencyRes.reason)
+    : 'loaded'
+
+  const sites = sitesLoadState === 'loaded' && sitesRes.status === 'fulfilled' ? sitesRes.value.items : []
+  const fleets = fleetsLoadState === 'loaded' && fleetsRes.status === 'fulfilled' ? fleetsRes.value.items : []
+  const clusters = clustersLoadState === 'loaded' && clustersRes.status === 'fulfilled' ? clustersRes.value.items : []
+  const concurrency = concurrencyLoadState === 'loaded' && concurrencyRes.status === 'fulfilled' ? concurrencyRes.value : null
+  const loadFailureMessages = [
+    clustersLoadState !== 'loaded' ? describeLoadFailure(clustersLoadState, 'cluster directory') : '',
+    sitesLoadState !== 'loaded' ? describeLoadFailure(sitesLoadState, 'sites directory') : '',
+    fleetsLoadState !== 'loaded' ? describeLoadFailure(fleetsLoadState, 'fleets directory') : '',
+    concurrencyLoadState !== 'loaded' ? describeLoadFailure(concurrencyLoadState, 'concurrency policy') : '',
+  ].filter(Boolean)
 
   const sampledClusters = clusters.slice(0, CATALOG_SAMPLE_CAP)
   const catalogsSampled = clusters.length > CATALOG_SAMPLE_CAP
@@ -57,8 +74,10 @@ export default async function SettingsPage() {
     }),
   )
   const catalogs = new Map<string, PolicyCatalog>()
+  let failedCatalogCount = 0
   for (const result of catalogResults) {
     if (result.status === 'fulfilled') catalogs.set(result.value[0], result.value[1])
+    else failedCatalogCount += 1
   }
 
   const validIdentities = clusters.filter(c => c.agentIdentityStatus === 'Valid').length
@@ -78,20 +97,32 @@ export default async function SettingsPage() {
   const k3sCapableCount = [...catalogs.values()].filter(c => c.fresh && c.operatorCapabilities?.k3sUpgrade).length
 
   const partialReasons: string[] = []
-  if (clustersCompleteness?.potentiallyIncomplete) {
+  if (clustersLoadState === 'loaded' && clustersCompleteness?.potentiallyIncomplete) {
     partialReasons.push(`clusters reached ${DIRECTORY_LIMIT} without completeness confirmation${summary ? ` (Hub summary reports ${summary.clusters} total)` : ''}`)
   }
-  if (sitesCompleteness?.potentiallyIncomplete) {
+  if (sitesLoadState === 'loaded' && sitesCompleteness?.potentiallyIncomplete) {
     partialReasons.push(`sites reached ${DIRECTORY_LIMIT} without completeness confirmation${summary ? ` (Hub summary reports ${summary.sites} total)` : ''}`)
   }
-  if (fleetsCompleteness?.potentiallyIncomplete) {
+  if (fleetsLoadState === 'loaded' && fleetsCompleteness?.potentiallyIncomplete) {
     partialReasons.push(`fleets reached ${DIRECTORY_LIMIT} without completeness confirmation${summary ? ` (Hub summary reports ${summary.fleets} total)` : ''}`)
   }
   if (catalogsSampled) {
     partialReasons.push(`advertised capabilities were inspected for ${sampledClusters.length} of ${clusters.length} loaded clusters`)
   }
-  const hasPartialDirectory = Boolean(clustersCompleteness?.potentiallyIncomplete || sitesCompleteness?.potentiallyIncomplete || fleetsCompleteness?.potentiallyIncomplete)
-  const hasPartialCapabilities = Boolean(clustersCompleteness?.potentiallyIncomplete || catalogsSampled)
+  if (failedCatalogCount > 0) {
+    partialReasons.push(`${failedCatalogCount} cluster capability report${failedCatalogCount === 1 ? '' : 's'} could not be loaded`)
+  }
+  const hasPartialDirectory = Boolean(
+    (clustersLoadState === 'loaded' && clustersCompleteness?.potentiallyIncomplete)
+    || (sitesLoadState === 'loaded' && sitesCompleteness?.potentiallyIncomplete)
+    || (fleetsLoadState === 'loaded' && fleetsCompleteness?.potentiallyIncomplete),
+  )
+  const hasPartialCapabilities = Boolean(
+    clustersLoadState !== 'loaded'
+    || clustersCompleteness?.potentiallyIncomplete
+    || catalogsSampled
+    || failedCatalogCount > 0,
+  )
 
   return (
     <Shell
@@ -119,10 +150,10 @@ export default async function SettingsPage() {
         }
       />
 
-      {partialFailure && (
+      {loadFailureMessages.length > 0 && (
         <div className="banner warning" role="status">
           <AlertTriangle size={15} />
-          <span>Some organization settings could not be loaded. Unavailable fields are shown as unknown.</span>
+          <span>{loadFailureMessages.join(' ')}</span>
         </div>
       )}
 
@@ -168,30 +199,48 @@ export default async function SettingsPage() {
             <dl className="kv-list">
               <div className="kv-row">
                 <dt>Valid Ed25519 agent identities</dt>
-                <dd className="monospace">{validIdentities} / {clusters.length}{clustersCompleteness?.potentiallyIncomplete ? ' loaded (partial)' : ''}</dd>
+                <dd className="monospace">
+                  {clustersLoadState !== 'loaded'
+                    ? <Status value="Unknown" label={clustersLoadState === 'unauthorized' ? 'Unauthorized' : clustersLoadState === 'malformed' ? 'Malformed response' : 'Unavailable'} />
+                    : `${validIdentities} / ${clusters.length}${clustersCompleteness?.potentiallyIncomplete ? ' loaded (partial)' : ''}`}
+                </dd>
               </div>
               <div className="kv-row">
                 <dt>Expired identities</dt>
                 <dd>
-                  {expiredIdentities > 0
-                    ? <Status value="Expired" label={`${expiredIdentities} expired${clustersCompleteness?.potentiallyIncomplete ? ' (loaded)' : ''}`} />
-                    : clustersCompleteness?.potentiallyIncomplete
-                      ? <Status value="Warning" label="0 in loaded slice (partial)" />
-                      : <Status value="Healthy" label="0 expired" />}
+                  {clustersLoadState !== 'loaded'
+                    ? <Status value="Unknown" label={`Unknown (${clustersLoadState})`} />
+                    : expiredIdentities > 0
+                      ? <Status value="Expired" label={`${expiredIdentities} expired${clustersCompleteness?.potentiallyIncomplete ? ' (loaded)' : ''}`} />
+                      : clustersCompleteness?.potentiallyIncomplete
+                        ? <Status value="Warning" label="0 in loaded slice (partial)" />
+                        : <Status value="Healthy" label="0 expired" />}
                 </dd>
               </div>
-              <div className="kv-row"><dt>Revoked identities</dt><dd className="monospace">{revokedIdentities}{clustersCompleteness?.potentiallyIncomplete ? ' (loaded)' : ''}</dd></div>
+              <div className="kv-row">
+                <dt>Revoked identities</dt>
+                <dd className="monospace">
+                  {clustersLoadState !== 'loaded' ? 'Unknown' : `${revokedIdentities}${clustersCompleteness?.potentiallyIncomplete ? ' (loaded)' : ''}`}
+                </dd>
+              </div>
               <div className="kv-row">
                 <dt>Automatic renewals pending</dt>
                 <dd>
-                  {renewalPending > 0
-                    ? <Status value="RenewalPending" label={`${renewalPending} pending`} />
-                    : clustersCompleteness?.potentiallyIncomplete
-                      ? <Status value="Warning" label="0 in loaded slice (partial)" />
-                      : <Status value="Healthy" label="0 pending" />}
+                  {clustersLoadState !== 'loaded'
+                    ? <Status value="Unknown" label={`Unknown (${clustersLoadState})`} />
+                    : renewalPending > 0
+                      ? <Status value="RenewalPending" label={`${renewalPending} pending`} />
+                      : clustersCompleteness?.potentiallyIncomplete
+                        ? <Status value="Warning" label="0 in loaded slice (partial)" />
+                        : <Status value="Healthy" label="0 pending" />}
                 </dd>
               </div>
-              <div className="kv-row"><dt>Registration recovery required</dt><dd className="monospace">{recoveryRequired}{clustersCompleteness?.potentiallyIncomplete ? ' (loaded)' : ''}</dd></div>
+              <div className="kv-row">
+                <dt>Registration recovery required</dt>
+                <dd className="monospace">
+                  {clustersLoadState !== 'loaded' ? 'Unknown' : `${recoveryRequired}${clustersCompleteness?.potentiallyIncomplete ? ' (loaded)' : ''}`}
+                </dd>
+              </div>
               <div className="kv-row"><dt>Audit snapshot signing</dt><dd>Signed high-water chain (Ed25519)</dd></div>
             </dl>
           </div>
@@ -235,11 +284,15 @@ export default async function SettingsPage() {
               <div className="kv-row"><dt>Console edition</dt><dd className="monospace">{publicEdition()}</dd></div>
               <div className="kv-row">
                 <dt>Maintenance-capable clusters</dt>
-                <dd className="monospace">{maintenanceCapableCount} / {catalogs.size}{hasPartialCapabilities ? ' inspected (partial)' : ''}</dd>
+                <dd className="monospace">
+                  {clustersLoadState !== 'loaded'
+                    ? `Unknown (${clustersLoadState})`
+                    : `${maintenanceCapableCount} / ${catalogs.size}${hasPartialCapabilities ? ' inspected (partial)' : ''}`}
+                </dd>
               </div>
-              <div className="kv-row"><dt>Host OS package upgrades</dt><dd className="monospace">{hostUpgradeCapableCount} {hasPartialCapabilities ? 'inspected ' : ''}clusters</dd></div>
-              <div className="kv-row"><dt>GKE node-pool upgrades</dt><dd className="monospace">{gkeCapableCount} {hasPartialCapabilities ? 'inspected ' : ''}clusters</dd></div>
-              <div className="kv-row"><dt>Native K3s upgrades</dt><dd className="monospace">{k3sCapableCount} {hasPartialCapabilities ? 'inspected ' : ''}clusters</dd></div>
+              <div className="kv-row"><dt>Host OS package upgrades</dt><dd className="monospace">{clustersLoadState !== 'loaded' ? 'Unknown' : `${hostUpgradeCapableCount} ${hasPartialCapabilities ? 'inspected ' : ''}clusters`}</dd></div>
+              <div className="kv-row"><dt>GKE node-pool upgrades</dt><dd className="monospace">{clustersLoadState !== 'loaded' ? 'Unknown' : `${gkeCapableCount} ${hasPartialCapabilities ? 'inspected ' : ''}clusters`}</dd></div>
+              <div className="kv-row"><dt>Native K3s upgrades</dt><dd className="monospace">{clustersLoadState !== 'loaded' ? 'Unknown' : `${k3sCapableCount} ${hasPartialCapabilities ? 'inspected ' : ''}clusters`}</dd></div>
               <div className="kv-row"><dt>Compatibility registry</dt><dd><Link className="table-link" href="/compatibility">Inspect matrix →</Link></dd></div>
             </dl>
           </div>
@@ -250,7 +303,7 @@ export default async function SettingsPage() {
         <summary>
           <span style={{display: 'inline-flex', alignItems: 'center', gap: 8}}>
             <Layers size={14} aria-hidden="true" />
-            Topology · Sites ({sites.length}{sitesCompleteness?.potentiallyIncomplete ? '+' : ''}) &amp; Fleets ({fleets.length}{fleetsCompleteness?.potentiallyIncomplete ? '+' : ''})
+            Topology · Sites ({sitesLoadState !== 'loaded' ? 'Unknown' : `${sites.length}${sitesCompleteness?.potentiallyIncomplete ? '+' : ''}`}) &amp; Fleets ({fleetsLoadState !== 'loaded' ? 'Unknown' : `${fleets.length}${fleetsCompleteness?.potentiallyIncomplete ? '+' : ''}`})
           </span>
           {isAdmin && <span className="secondary-cell">Manage in Administration</span>}
         </summary>
@@ -263,7 +316,9 @@ export default async function SettingsPage() {
           <div className="grid-equal" style={{marginBottom: 0}}>
             <div>
               <h3 className="card-title" style={{marginBottom: 8}}>Sites</h3>
-              {sites.length > 0 ? (
+              {sitesLoadState !== 'loaded' ? (
+                <div className="banner warning" role="status">{describeLoadFailure(sitesLoadState, 'sites directory')}</div>
+              ) : sites.length > 0 ? (
                 <div className="table-wrap">
                   <table>
                     <thead><tr><th>Site</th><th>Region</th><th>Clusters{clustersCompleteness?.potentiallyIncomplete ? ' (loaded)' : ''}</th><th>Connected</th></tr></thead>
@@ -274,8 +329,8 @@ export default async function SettingsPage() {
                           <tr key={site.id}>
                             <td className="primary-cell">{site.name}</td>
                             <td className="secondary-cell">{site.region || '—'}</td>
-                            <td className="monospace">{cs.length}</td>
-                            <td className="monospace">{cs.filter(c => c.connected).length} / {cs.length}</td>
+                            <td className="monospace">{clustersLoadState !== 'loaded' ? 'Unknown' : cs.length}</td>
+                            <td className="monospace">{clustersLoadState !== 'loaded' ? 'Unknown' : `${cs.filter(c => c.connected).length} / ${cs.length}`}</td>
                           </tr>
                         )
                       })}
@@ -289,7 +344,9 @@ export default async function SettingsPage() {
 
             <div>
               <h3 className="card-title" style={{marginBottom: 8}}>Fleets</h3>
-              {fleets.length > 0 ? (
+              {fleetsLoadState !== 'loaded' ? (
+                <div className="banner warning" role="status">{describeLoadFailure(fleetsLoadState, 'fleets directory')}</div>
+              ) : fleets.length > 0 ? (
                 <div className="table-wrap">
                   <table>
                     <thead><tr><th>Fleet</th><th>Clusters{clustersCompleteness?.potentiallyIncomplete ? ' (loaded)' : ''}</th><th>Created</th></tr></thead>
@@ -299,7 +356,7 @@ export default async function SettingsPage() {
                         return (
                           <tr key={fleet.id}>
                             <td className="primary-cell">{fleet.name}</td>
-                            <td className="monospace">{cs.length}</td>
+                            <td className="monospace">{clustersLoadState !== 'loaded' ? 'Unknown' : cs.length}</td>
                             <td className="secondary-cell">{date(fleet.createdAt)}</td>
                           </tr>
                         )

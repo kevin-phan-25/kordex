@@ -29,21 +29,26 @@ export default async function NewCampaign({
     api<Page<Cluster>>(session, `/clusters?limit=${DIRECTORY_LIMIT}`),
   ])
 
-  const fleets = fleetsPage.items
-  const sites = sitesPage.items
-  const clusters = clustersPage.items
-
   const fleetsCompleteness = assessPageCompleteness(fleetsPage, DIRECTORY_LIMIT)
   const sitesCompleteness = assessPageCompleteness(sitesPage, DIRECTORY_LIMIT)
   const clustersCompleteness = assessPageCompleteness(clustersPage, DIRECTORY_LIMIT)
+  const fleets = !fleetsCompleteness.malformed && !fleetsCompleteness.contradictory ? fleetsPage.items : []
+  const sites = !sitesCompleteness.malformed && !sitesCompleteness.contradictory ? sitesPage.items : []
+  const clusters = !clustersCompleteness.malformed && !clustersCompleteness.contradictory ? clustersPage.items : []
   const directoryPartialReasons: string[] = []
-  if (clustersCompleteness.potentiallyIncomplete) {
+  if (clustersCompleteness.malformed || clustersCompleteness.contradictory) {
+    directoryPartialReasons.push('clusters returned malformed pagination metadata')
+  } else if (clustersCompleteness.potentiallyIncomplete) {
     directoryPartialReasons.push(`clusters (${clusters.length} loaded, limit ${DIRECTORY_LIMIT} reached without completeness confirmation)`)
   }
-  if (fleetsCompleteness.potentiallyIncomplete) {
+  if (fleetsCompleteness.malformed || fleetsCompleteness.contradictory) {
+    directoryPartialReasons.push('fleets returned malformed pagination metadata')
+  } else if (fleetsCompleteness.potentiallyIncomplete) {
     directoryPartialReasons.push(`fleets (${fleets.length} loaded, limit ${DIRECTORY_LIMIT} reached)`)
   }
-  if (sitesCompleteness.potentiallyIncomplete) {
+  if (sitesCompleteness.malformed || sitesCompleteness.contradictory) {
+    directoryPartialReasons.push('sites returned malformed pagination metadata')
+  } else if (sitesCompleteness.potentiallyIncomplete) {
     directoryPartialReasons.push(`sites (${sites.length} loaded, limit ${DIRECTORY_LIMIT} reached)`)
   }
 

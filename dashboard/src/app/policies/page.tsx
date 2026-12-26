@@ -6,7 +6,7 @@ import {EmptyState, PageHeader, SafetyGateNotice, StatTile} from '../../componen
 import {api} from '../../lib/api'
 import {publicBrand, publicEdition, requireSession} from '../../lib/auth'
 import type {ConcurrencyLimits} from '../../lib/concurrency-policy'
-import {assessPageCompleteness} from '../../lib/inventory-completeness'
+import {assessPageCompleteness, classifyLoadFailure, describeLoadFailure, type CollectionLoadState} from '../../lib/inventory-completeness'
 import {formatLabelSelector} from '../../lib/safety-visibility'
 import type {Cluster, Page, PolicyCatalog, Summary} from '../../lib/types'
 import {relative} from '../../lib/format'
@@ -32,12 +32,27 @@ export default async function PoliciesPage() {
   ])
 
   const summary = summaryRes.status === 'fulfilled' ? summaryRes.value : null
-  const clustersPage = clustersRes.status === 'fulfilled' ? clustersRes.value : null
-  const clusters = clustersPage?.items ?? []
-  const clustersCompleteness = clustersPage ? assessPageCompleteness(clustersPage, CLUSTERS_LIMIT) : null
-  const concurrency = concurrencyRes.status === 'fulfilled' ? concurrencyRes.value : null
-  const recoveryPolicy = recoveryRes.status === 'fulfilled' ? recoveryRes.value : null
-  const partialFailure = clustersRes.status === 'rejected' || concurrencyRes.status === 'rejected'
+  const clustersCompleteness = clustersRes.status === 'fulfilled' ? assessPageCompleteness(clustersRes.value, CLUSTERS_LIMIT) : null
+  const clustersLoadState: CollectionLoadState = clustersRes.status === 'rejected'
+    ? classifyLoadFailure(clustersRes.reason)
+    : clustersCompleteness?.malformed || clustersCompleteness?.contradictory
+      ? 'malformed'
+      : 'loaded'
+  const concurrencyLoadState: CollectionLoadState = concurrencyRes.status === 'rejected'
+    ? classifyLoadFailure(concurrencyRes.reason)
+    : 'loaded'
+  const recoveryLoadState: CollectionLoadState = recoveryRes.status === 'rejected'
+    ? classifyLoadFailure(recoveryRes.reason)
+    : 'loaded'
+
+  const clusters = clustersLoadState === 'loaded' && clustersRes.status === 'fulfilled' ? clustersRes.value.items : []
+  const concurrency = concurrencyLoadState === 'loaded' && concurrencyRes.status === 'fulfilled' ? concurrencyRes.value : null
+  const recoveryPolicy = recoveryLoadState === 'loaded' && recoveryRes.status === 'fulfilled' ? recoveryRes.value : null
+  const loadFailureMessages = [
+    clustersLoadState !== 'loaded' ? describeLoadFailure(clustersLoadState, 'cluster directory') : '',
+    concurrencyLoadState !== 'loaded' ? describeLoadFailure(concurrencyLoadState, 'concurrency policy') : '',
+    recoveryLoadState !== 'loaded' ? describeLoadFailure(recoveryLoadState, 'recovery governance policy') : '',
+  ].filter(Boolean)
 
   const inspectedClusters = clusters.slice(0, POLICY_INSPECTION_CAP)
   const policyCapReached = clusters.length > POLICY_INSPECTION_CAP
@@ -55,7 +70,9 @@ export default async function PoliciesPage() {
 
   const totalPolicies = clusterPolicies.reduce((sum, entry) => sum + (entry.catalog.items?.length ?? 0), 0)
   const maintenanceCapable = clusterPolicies.filter(e => e.catalog.fresh && e.catalog.maintenanceDeliveryEnabled).length
-  const policyInventoryPartial = Boolean(clustersCompleteness?.potentiallyIncomplete || policyCapReached || failedCatalogCount > 0)
+  const policyInventoryPartial = Boolean(
+    clustersLoadState === 'loaded' && (clustersCompleteness?.potentiallyIncomplete || policyCapReached || failedCatalogCount > 0),
+  )
 
   return (
     <Shell
@@ -93,10 +110,10 @@ export default async function PoliciesPage() {
         Hub policies define upper bounds only. Every cluster-local Operator enforces its own <strong>MaintenancePolicy</strong>, PDBs, storage checks, and local veto independently.
       </SafetyGateNotice>
 
-      {partialFailure && (
+      {loadFailureMessages.length > 0 && (
         <div className="banner warning" role="status">
           <AlertTriangle size={15} />
-          <span>Some policy records could not be loaded. Unavailable ceilings or catalogs are shown as unknown.</span>
+          <span>{loadFailureMessages.join(' ')}</span>
         </div>
       )}
 
@@ -132,15 +149,17 @@ export default async function PoliciesPage() {
           tone="healthy"
         />
         <StatTile
-          label={policyInventoryPartial ? 'Discovered policies (partial)' : 'Discovered policies'}
-          value={totalPolicies}
+          label={clustersLoadState !== 'loaded' ? 'Discovered policies' : policyInventoryPartial ? 'Discovered policies (partial)' : 'Discovered policies'}
+          value={clustersLoadState !== 'loaded' ? 'Unknown' : totalPolicies}
           detail={
-            policyInventoryPartial
-              ? `${maintenanceCapable} of ${clusterPolicies.length} inspected clusters maintenance-capable`
-              : `${maintenanceCapable} of ${clusters.length} clusters maintenance-capable`
+            clustersLoadState !== 'loaded'
+              ? `Cluster directory ${clustersLoadState} — policy counts unknown`
+              : policyInventoryPartial
+                ? `${maintenanceCapable} of ${clusterPolicies.length} inspected clusters maintenance-capable`
+                : `${maintenanceCapable} of ${clusters.length} clusters maintenance-capable`
           }
           icon={<Shield size={14} />}
-          tone={policyInventoryPartial ? 'warning' : 'neutral'}
+          tone={clustersLoadState !== 'loaded' || policyInventoryPartial ? 'warning' : 'neutral'}
         />
         <StatTile
           label="Recovery governance"
@@ -206,11 +225,19 @@ export default async function PoliciesPage() {
             <div className="card-description">Discovered CRD policies synchronized from connected cluster agents</div>
           </div>
           <span className="secondary-cell monospace">
-            {totalPolicies} policies across {clusterPolicies.length} {policyInventoryPartial ? 'inspected ' : ''}clusters
+            {clustersLoadState !== 'loaded'
+              ? `Unavailable (${clustersLoadState})`
+              : `${totalPolicies} policies across ${clusterPolicies.length} ${policyInventoryPartial ? 'inspected ' : ''}clusters`}
           </span>
         </div>
         <div className="table-wrap">
-          {totalPolicies > 0 ? (
+          {clustersLoadState !== 'loaded' ? (
+            <EmptyState
+              title={clustersLoadState === 'unauthorized' ? 'Cluster policies unauthorized' : clustersLoadState === 'malformed' ? 'Cluster directory malformed' : 'Cluster policies unavailable'}
+              description={describeLoadFailure(clustersLoadState, 'cluster policy catalogs')}
+              icon={<AlertTriangle size={16} />}
+            />
+          ) : totalPolicies > 0 ? (
             <table>
               <thead>
                 <tr>

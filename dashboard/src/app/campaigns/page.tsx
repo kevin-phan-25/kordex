@@ -7,7 +7,7 @@ import {api} from '../../lib/api'
 import {publicBrand, publicEdition, requireSession} from '../../lib/auth'
 import type {Campaign, Cluster, Page} from '../../lib/types'
 import {date, relative, shortID} from '../../lib/format'
-import {assessPageCompleteness} from '../../lib/inventory-completeness'
+import {assessPageCompleteness, classifyLoadFailure, describeLoadFailure, type CollectionLoadState} from '../../lib/inventory-completeness'
 import {buildMaintenanceTaskBoard} from '../../lib/maintenance-tasks'
 
 export const dynamic = 'force-dynamic'
@@ -30,13 +30,18 @@ export default async function CampaignList({
   const [session, query] = await Promise.all([requireSession(), searchParams])
   let runs: Campaign[] = []
   let runsPartial = false
-  let unavailable = false
+  let runsLoadState: CollectionLoadState = 'loaded'
   try {
     const page = await api<Page<Campaign>>(session, '/campaigns?limit=100')
-    runs = page.items
-    runsPartial = assessPageCompleteness(page, 100).potentiallyIncomplete
-  } catch {
-    unavailable = true
+    const completeness = assessPageCompleteness(page, 100)
+    if (completeness.malformed || completeness.contradictory) {
+      runsLoadState = 'malformed'
+    } else {
+      runs = page.items
+      runsPartial = completeness.potentiallyIncomplete
+    }
+  } catch (error) {
+    runsLoadState = classifyLoadFailure(error)
   }
 
   const awaitingApprovalCount = runs.filter(item => item.phase === 'AwaitingApproval').length
@@ -46,14 +51,21 @@ export default async function CampaignList({
   const canPlan = ['administrator', 'operator'].includes(session.role)
   let clusters: Cluster[] = []
   let clustersPartial = false
-  let clusterInventoryUnavailable = false
+  let clustersLoadState: CollectionLoadState = 'loaded'
   try {
     const clusterPage = await api<Page<Cluster>>(session, '/dashboard/clusters?limit=500')
-    clusters = clusterPage.items
-    clustersPartial = assessPageCompleteness(clusterPage, 500).potentiallyIncomplete
-  } catch {
-    clusterInventoryUnavailable = true
+    const completeness = assessPageCompleteness(clusterPage, 500)
+    if (completeness.malformed || completeness.contradictory) {
+      clustersLoadState = 'malformed'
+    } else {
+      clusters = clusterPage.items
+      clustersPartial = completeness.potentiallyIncomplete
+    }
+  } catch (error) {
+    clustersLoadState = classifyLoadFailure(error)
   }
+  const runsUnavailable = runsLoadState !== 'loaded'
+  const clusterInventoryUnavailable = clustersLoadState !== 'loaded'
   const board = buildMaintenanceTaskBoard({role: session.role, campaigns: runs, clusters})
 
   return (
@@ -139,34 +151,34 @@ export default async function CampaignList({
       <div className="metrics-grid" aria-label="Operations summary">
         <StatTile
           label="Awaiting approval"
-          value={board.awaitingApproval}
-          detail="Independent authorization required before execution."
+          value={runsUnavailable ? 'Unknown' : board.awaitingApproval}
+          detail={runsUnavailable ? 'Operations history unavailable.' : 'Independent authorization required before execution.'}
           icon={<CheckCheck size={14} />}
-          tone={board.awaitingApproval > 0 ? 'warning' : 'neutral'}
+          tone={runsUnavailable || board.awaitingApproval > 0 ? 'warning' : 'neutral'}
           href="/campaigns?filter=approval"
         />
         <StatTile
           label="Active runs"
-          value={board.activeCount}
-          detail="Operations executing or verifying outcomes."
+          value={runsUnavailable ? 'Unknown' : board.activeCount}
+          detail={runsUnavailable ? 'Operations history unavailable.' : 'Operations executing or verifying outcomes.'}
           icon={<Activity size={14} />}
-          tone={board.activeCount > 0 ? 'accent' : 'neutral'}
+          tone={runsUnavailable ? 'warning' : board.activeCount > 0 ? 'accent' : 'neutral'}
           href="/campaigns"
         />
         <StatTile
           label="Blocked or recovery"
-          value={board.blockedOrRecovery}
-          detail="Safety blocks and unresolved operation checkpoints."
+          value={runsUnavailable ? 'Unknown' : board.blockedOrRecovery}
+          detail={runsUnavailable ? 'Operations history unavailable.' : 'Safety blocks and unresolved operation checkpoints.'}
           icon={<ShieldAlert size={14} />}
-          tone={board.blockedOrRecovery > 0 ? 'critical' : 'neutral'}
+          tone={runsUnavailable ? 'warning' : board.blockedOrRecovery > 0 ? 'critical' : 'neutral'}
           href="/recovery"
         />
         <StatTile
           label="Connected clusters"
-          value={`${board.connectedClusters} / ${board.totalClusters}`}
-          detail="Only connected clusters with fresh reports are eligible."
+          value={clusterInventoryUnavailable ? 'Unknown' : `${board.connectedClusters} / ${board.totalClusters}${clustersPartial ? ' (loaded)' : ''}`}
+          detail={clusterInventoryUnavailable ? 'Cluster directory unavailable.' : 'Only connected clusters with fresh reports are eligible.'}
           icon={<Server size={14} />}
-          tone={board.connectedClusters === 0 && board.totalClusters > 0 ? 'critical' : 'neutral'}
+          tone={clusterInventoryUnavailable ? 'warning' : board.connectedClusters === 0 && board.totalClusters > 0 ? 'critical' : 'neutral'}
           href="/clusters"
         />
       </div>
@@ -181,20 +193,20 @@ export default async function CampaignList({
         </div>
       )}
 
-      {unavailable && (
+      {runsLoadState !== 'loaded' && (
         <div className="banner warning" role="alert">
           <AlertTriangle size={15} />
-          <span>Operations history is temporarily unavailable. Refresh or check API connectivity.</span>
+          <span>{describeLoadFailure(runsLoadState, 'operations history')}</span>
         </div>
       )}
 
       <div className="toolbar">
         <Link className={`button small ${query.filter !== 'approval' ? 'primary' : ''}`} href="/campaigns">
-          All operations ({runs.length})
+          All operations{runsUnavailable ? '' : ` (${runs.length})`}
         </Link>
         <Link className={`button small ${query.filter === 'approval' ? 'primary' : ''}`} href="/campaigns?filter=approval">
           <CheckCheck size={13} />
-          Awaiting approval ({awaitingApprovalCount})
+          Awaiting approval{runsUnavailable ? '' : ` (${awaitingApprovalCount})`}
         </Link>
         <span className="spacer" />
         <Link className="table-link" href="/readiness">
@@ -204,7 +216,13 @@ export default async function CampaignList({
 
       <section className="card" style={{marginBottom: 16}}>
         <div className="table-wrap">
-          {items.length > 0 ? (
+          {runsLoadState !== 'loaded' ? (
+            <EmptyState
+              title={runsLoadState === 'unauthorized' ? 'Operations history unauthorized' : runsLoadState === 'malformed' ? 'Operations response malformed' : 'Operations history unavailable'}
+              description={describeLoadFailure(runsLoadState, 'operations history')}
+              icon={<AlertTriangle size={16} />}
+            />
+          ) : items.length > 0 ? (
             <table>
               <thead>
                 <tr>
@@ -274,7 +292,7 @@ export default async function CampaignList({
           )}
         </div>
         <div className="table-foot">
-          <span>Showing {items.length} operation{items.length === 1 ? '' : 's'}</span>
+          <span>{runsUnavailable ? 'Operations count unavailable' : `Showing ${items.length} operation${items.length === 1 ? '' : 's'}${runsPartial ? ' (partial)' : ''}`}</span>
           <span>Status reflects durable signed reports from cluster-local Operators</span>
         </div>
       </section>

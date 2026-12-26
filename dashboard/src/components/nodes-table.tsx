@@ -1,11 +1,13 @@
 'use client'
 
 import Link from 'next/link'
-import {useMemo, useState} from 'react'
+import {useRouter} from 'next/navigation'
+import {useMemo, useState, type FormEvent} from 'react'
 import {ArrowDown, ArrowRight, ArrowUp, ArrowUpDown, Columns3, Cpu, Search} from 'lucide-react'
 import {Status} from './status'
 import {EmptyState} from './ui'
 import {date, relative, shortID} from '../lib/format'
+import {buildNodesFilterHref} from '../lib/inventory-completeness'
 
 export type NodeRow = {
   uid: string
@@ -43,6 +45,7 @@ export function NodesTable({
   initialHealth = '',
   initialSearch = '',
   partialInventory = false,
+  hasActiveServerFilter = false,
   authoritativeSummary,
   serverOffset = 0,
   serverPageSize = 50,
@@ -54,14 +57,17 @@ export function NodesTable({
   initialHealth?: string
   initialSearch?: string
   partialInventory?: boolean
+  hasActiveServerFilter?: boolean
   authoritativeSummary?: {total: number; healthy: number; degraded: number; unhealthy: number; unknown: number}
   serverOffset?: number
   serverPageSize?: number
   serverHasNext?: boolean
 }) {
-  const [search, setSearch] = useState(initialSearch)
+  const router = useRouter()
+  const [searchInput, setSearchInput] = useState(initialSearch)
   const [clusterFilter, setClusterFilter] = useState(initialClusterId)
   const [healthFilter, setHealthFilter] = useState(initialHealth)
+  const [cordonedOnly, setCordonedOnly] = useState(false)
   const [roleFilter, setRoleFilter] = useState('')
   const [archFilter, setArchFilter] = useState('')
   const [distroFilter, setDistroFilter] = useState('')
@@ -71,6 +77,23 @@ export function NodesTable({
   const [showCols, setShowCols] = useState({kernel: false, runtime: false, ip: true, arch: true})
   const [colMenuOpen, setColMenuOpen] = useState(false)
   const pageSize = 25
+
+  function applyServerFilters(next: {clusterId?: string; health?: string; search?: string}) {
+    const nextCluster = next.clusterId ?? clusterFilter
+    const nextHealth = next.health ?? healthFilter
+    const nextSearch = next.search ?? searchInput
+    setClusterFilter(nextCluster)
+    setHealthFilter(nextHealth)
+    setSearchInput(nextSearch)
+    setCordonedOnly(false)
+    setPage(0)
+    router.push(buildNodesFilterHref({clusterId: nextCluster, health: nextHealth, search: nextSearch, offset: 0}))
+  }
+
+  function submitSearch(event: FormEvent) {
+    event.preventDefault()
+    applyServerFilters({search: searchInput})
+  }
 
   const archOptions = useMemo(() => Array.from(new Set(rows.map(r => r.architecture).filter(Boolean))).sort(), [rows])
   const distroOptions = useMemo(() => Array.from(new Set(rows.map(r => r.distribution).filter(Boolean))).sort(), [rows])
@@ -85,22 +108,12 @@ export function NodesTable({
   }), [rows])
 
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase()
     const list = rows.filter(row => {
-      if (clusterFilter && row.clusterId !== clusterFilter) return false
-      if (healthFilter === 'healthy' && !(row.present && row.readiness === 'Ready')) return false
-      if (healthFilter === 'degraded' && !(row.present && row.readiness === 'Degraded')) return false
-      if (healthFilter === 'unhealthy' && !(row.present && row.readiness === 'Unhealthy')) return false
-      if (healthFilter === 'unknown' && !(!row.present || row.readiness === 'Unknown' || !row.fresh)) return false
-      if (healthFilter === 'cordoned' && !row.unschedulable) return false
+      if (cordonedOnly && !row.unschedulable) return false
       if (roleFilter === 'control-plane' && !row.controlPlane) return false
       if (roleFilter === 'worker' && row.controlPlane) return false
       if (archFilter && row.architecture !== archFilter) return false
       if (distroFilter && row.distribution !== distroFilter) return false
-      if (q) {
-        const hay = `${row.name} ${row.clusterName} ${row.osImage} ${row.kernelVersion} ${row.kubernetesVersion} ${row.architecture} ${row.internalIp} ${row.distribution}`.toLowerCase()
-        if (!hay.includes(q)) return false
-      }
       return true
     })
 
@@ -116,7 +129,7 @@ export function NodesTable({
       }
       return sortDir === 'asc' ? cmp : -cmp
     })
-  }, [rows, search, clusterFilter, healthFilter, roleFilter, archFilter, distroFilter, sortKey, sortDir])
+  }, [rows, cordonedOnly, roleFilter, archFilter, distroFilter, sortKey, sortDir])
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize))
   const safePage = Math.min(page, totalPages - 1)
@@ -131,32 +144,44 @@ export function NodesTable({
     setPage(0)
   }
 
-  const hasFilters = Boolean(search || clusterFilter || healthFilter || roleFilter || archFilter || distroFilter)
+  const hasLocalFilters = Boolean(cordonedOnly || roleFilter || archFilter || distroFilter)
+  const hasFilters = Boolean(hasActiveServerFilter || searchInput || clusterFilter || healthFilter || hasLocalFilters)
 
   return (
     <>
       <div className="filter-chips" role="group" aria-label="Node health filters">
         {(
           [
-            ['', partialInventory ? 'Loaded page' : 'All nodes', counts.all],
-            ['healthy', 'Ready', counts.healthy],
-            ['degraded', 'Under pressure', counts.degraded],
-            ['unhealthy', 'Not Ready', counts.unhealthy],
-            ['unknown', 'Unknown / stale', counts.unknown],
-            ['cordoned', 'Cordoned', counts.cordoned],
+            ['', partialInventory ? 'All (server)' : 'All nodes', authoritativeSummary?.total ?? counts.all],
+            ['healthy', 'Ready', authoritativeSummary?.healthy ?? counts.healthy],
+            ['degraded', 'Under pressure', authoritativeSummary?.degraded ?? counts.degraded],
+            ['unhealthy', 'Not Ready', authoritativeSummary?.unhealthy ?? counts.unhealthy],
+            ['unknown', 'Unknown / stale', authoritativeSummary?.unknown ?? counts.unknown],
           ] as const
         ).map(([key, label, count]) => (
           <button
             key={label}
             type="button"
-            className={`filter-chip ${healthFilter === key ? 'active' : ''}`}
-            aria-pressed={healthFilter === key}
-            onClick={() => { setHealthFilter(key); setPage(0) }}
+            className={`filter-chip ${!cordonedOnly && healthFilter === key ? 'active' : ''}`}
+            aria-pressed={!cordonedOnly && healthFilter === key}
+            onClick={() => applyServerFilters({health: key})}
           >
             <span>{label}</span>
-            <span className="filter-chip-count">{count}</span>
+            {(!partialInventory || Boolean(authoritativeSummary)) && (
+              <span className="filter-chip-count">{count}</span>
+            )}
           </button>
         ))}
+        <button
+          type="button"
+          className={`filter-chip ${cordonedOnly ? 'active' : ''}`}
+          aria-pressed={cordonedOnly}
+          title={partialInventory ? 'Applies to currently loaded page only (Hub API does not expose a cordoned server filter).' : undefined}
+          onClick={() => { setCordonedOnly(v => !v); setPage(0) }}
+        >
+          <span>{partialInventory ? 'Cordoned (page)' : 'Cordoned'}</span>
+          <span className="filter-chip-count">{counts.cordoned}</span>
+        </button>
       </div>
       {authoritativeSummary && partialInventory && (
         <div className="secondary-cell" style={{marginBottom: 10}}>
@@ -164,41 +189,44 @@ export function NodesTable({
         </div>
       )}
 
-      <div className="toolbar">
+      <form className="toolbar" onSubmit={submitSearch}>
         <label className="search" htmlFor="nodes-search">
           <Search size={14} aria-hidden="true" />
           <input
             id="nodes-search"
-            value={search}
-            onChange={e => { setSearch(e.target.value); setPage(0) }}
-            placeholder="Search node name, OS, kernel, IP, or version…"
+            value={searchInput}
+            onChange={e => setSearchInput(e.target.value)}
+            placeholder="Server search by node name, OS, kernel, IP, or version…"
           />
         </label>
+        <button type="submit" className="button small">
+          Search
+        </button>
         <label className="sr-only" htmlFor="nodes-cluster">Cluster</label>
-        <select id="nodes-cluster" className="select" value={clusterFilter} onChange={e => { setClusterFilter(e.target.value); setPage(0) }}>
+        <select id="nodes-cluster" className="select" value={clusterFilter} onChange={e => applyServerFilters({clusterId: e.target.value})}>
           <option value="">All clusters</option>
           {clusters.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
         </select>
-        <label className="sr-only" htmlFor="nodes-role">Role</label>
+        <label className="sr-only" htmlFor="nodes-role">Role (loaded page)</label>
         <select id="nodes-role" className="select" value={roleFilter} onChange={e => { setRoleFilter(e.target.value); setPage(0) }}>
-          <option value="">All roles</option>
+          <option value="">{partialInventory ? 'All roles (page)' : 'All roles'}</option>
           <option value="control-plane">Control plane</option>
           <option value="worker">Worker</option>
         </select>
         {archOptions.length > 0 && (
           <>
-            <label className="sr-only" htmlFor="nodes-arch">Architecture</label>
+            <label className="sr-only" htmlFor="nodes-arch">Architecture (loaded page)</label>
             <select id="nodes-arch" className="select" value={archFilter} onChange={e => { setArchFilter(e.target.value); setPage(0) }}>
-              <option value="">All architectures</option>
+              <option value="">{partialInventory ? 'All architectures (page)' : 'All architectures'}</option>
               {archOptions.map(a => <option key={a} value={a}>{a}</option>)}
             </select>
           </>
         )}
         {distroOptions.length > 1 && (
           <>
-            <label className="sr-only" htmlFor="nodes-distro">Distribution</label>
+            <label className="sr-only" htmlFor="nodes-distro">Distribution (loaded page)</label>
             <select id="nodes-distro" className="select" value={distroFilter} onChange={e => { setDistroFilter(e.target.value); setPage(0) }}>
-              <option value="">All distributions</option>
+              <option value="">{partialInventory ? 'All distributions (page)' : 'All distributions'}</option>
               {distroOptions.map(d => <option key={d} value={d}>{d}</option>)}
             </select>
           </>
@@ -240,19 +268,22 @@ export function NodesTable({
             type="button"
             className="button small ghost"
             onClick={() => {
-              setSearch('')
-              setClusterFilter('')
-              setHealthFilter('')
               setRoleFilter('')
               setArchFilter('')
               setDistroFilter('')
-              setPage(0)
+              setCordonedOnly(false)
+              applyServerFilters({clusterId: '', health: '', search: ''})
             }}
           >
             Reset
           </button>
         )}
-      </div>
+      </form>
+      {partialInventory && hasLocalFilters && (
+        <div className="secondary-cell" style={{marginBottom: 10}}>
+          Local page refinements (Cordoned, Role, Architecture, Distribution) filter only the {rows.length} nodes loaded on this page, not the full fleet.
+        </div>
+      )}
 
       <section className="card">
         <div className="table-wrap">

@@ -6,7 +6,7 @@ import {EmptyState} from '../../../components/ui'
 import {IdentityRecoveryWorkflow,type IdentityRecoveryReview} from '../../../components/identity-recovery-workflow'
 import {api,APIError} from '../../../lib/api'
 import {publicBrand,publicEdition,requireSession} from '../../../lib/auth'
-import {resolveClusterLookup} from '../../../lib/inventory-completeness'
+import {classifyLoadFailure, describeLoadFailure, resolveClusterLookup, type CollectionLoadState} from '../../../lib/inventory-completeness'
 import type {Cluster,Page,Role} from '../../../lib/types'
 
 export const dynamic='force-dynamic'
@@ -20,14 +20,15 @@ export default async function IdentityRecoveryPage({searchParams}:{searchParams:
   if(query.recoveryId&&!uuid.test(query.recoveryId))notFound()
   let cluster:Cluster|undefined
   let lookupIncomplete=false
-  let lookupUnavailable=false
+  let lookupError:Exclude<CollectionLoadState,'loaded'>|null=null
   try{
     const clusters=await api<Page<Cluster>>(session,`/dashboard/clusters?limit=${CLUSTERS_LIMIT}`)
     const lookup=resolveClusterLookup(clusters,query.clusterId,CLUSTERS_LIMIT)
     if(lookup.kind==='found')cluster=lookup.cluster
     else if(lookup.kind==='incomplete_lookup')lookupIncomplete=true
-  }catch{lookupUnavailable=true}
-  if(!cluster&&!lookupIncomplete&&!lookupUnavailable)notFound()
+    else if(lookup.kind==='malformed_response')lookupError='malformed'
+  }catch(error){lookupError=classifyLoadFailure(error)}
+  if(!cluster&&!lookupIncomplete&&!lookupError)notFound()
   if(!cluster){
     return <Shell brand={publicBrand()} edition={publicEdition()} identity={{name:session.name,email:session.email,role:session.role,subject:session.sub}} organization={session.organizationID} organizationName={session.organizationName}>
       <div className="eyebrow">INFRASTRUCTURE / IDENTITY RECOVERY</div>
@@ -39,10 +40,10 @@ export default async function IdentityRecoveryPage({searchParams}:{searchParams:
             <span>
               {lookupIncomplete
                 ? <><strong>Cluster lookup incomplete:</strong> Cluster <code className="monospace">{query.clusterId}</code> was not present in the first {CLUSTERS_LIMIT} loaded records, and completeness could not be established. This does not confirm that the cluster does not exist; direct cluster-ID lookup requires a Core API endpoint.</>
-                : 'Cluster inventory is temporarily unavailable. Check API health and retry before starting recovery.'}
+                : describeLoadFailure(lookupError??'unavailable','cluster directory')}
             </span>
           </div>
-          <EmptyState title={lookupIncomplete?'Cluster not in first 500 loaded records':'Cluster inventory unavailable'} description="Return to Clusters or retry once direct cluster lookup or connectivity is available." icon={<Server size={16}/>} action={<Link className="button primary" href="/clusters">Back to clusters</Link>}/>
+          <EmptyState title={lookupIncomplete?'Cluster not in first 500 loaded records':lookupError==='malformed'?'Cluster directory response malformed':lookupError==='unauthorized'?'Cluster directory unauthorized':'Cluster inventory unavailable'} description="Return to Clusters or retry once direct cluster lookup or connectivity is available." icon={<Server size={16}/>} action={<Link className="button primary" href="/clusters">Back to clusters</Link>}/>
         </div>
       </section>
     </Shell>

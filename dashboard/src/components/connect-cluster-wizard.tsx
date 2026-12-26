@@ -6,12 +6,13 @@ import {Check, ChevronLeft, ChevronRight, Clipboard, LoaderCircle, LockKeyhole, 
 import {date} from '../lib/format'
 import {
   buildInstallCommand,
+  pollClusterRegistrationStatus,
   validAgentImageDigest,
   validAgentImageRepository,
   validHTTPSOrigin,
   validKubernetesSecretName,
 } from '../lib/connect-cluster'
-import type {Cluster, Fleet, Page, Role, Site} from '../lib/types'
+import type {Cluster, Fleet, Role, Site} from '../lib/types'
 
 type Method = 'helm' | 'kustomize'
 type Enrollment = {token: string; expiresAt: string; clusterId: string}
@@ -49,6 +50,7 @@ export function ConnectClusterWizard({sites, fleets, organizationID, role}: Prop
   const [busy, setBusy] = useState(false)
   const [scopeBusy, setScopeBusy] = useState(false)
   const [connected, setConnected] = useState(false)
+  const [pollNotice, setPollNotice] = useState('')
   const [lastChecked, setLastChecked] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
 
@@ -73,21 +75,30 @@ export function ConnectClusterWizard({sites, fleets, organizationID, role}: Prop
     if (!cluster || connected) return
     let stopped = false
     const poll = async () => {
-      try {
-        const response = await fetch('/api/kordex/dashboard/clusters?limit=500', {cache: 'no-store'})
-        if (!response.ok) return
-        const page = (await response.json()) as Page<Cluster>
-        const current = page.items.find(item => item.id === cluster.id)
-        if (stopped) return
-        setLastChecked(new Date().toISOString())
-        if (current?.connected && current.lastHeartbeatAt) {
-          setCluster(current)
-          setConnected(true)
-          setEnrollment(null)
-          setStep(5)
-        }
-      } catch {
-        /* Polling stays active; timeouts are never treated as connected. */
+      const result = await pollClusterRegistrationStatus(cluster.id, async (limit, offset) => {
+        const response = await fetch(`/api/kordex/dashboard/clusters?limit=${limit}&offset=${offset}`, {cache: 'no-store'})
+        if (!response.ok) return {ok: false, status: response.status}
+        const payload = await response.json() as unknown
+        return {ok: true, status: response.status, payload}
+      })
+      if (stopped) return
+      setLastChecked(new Date().toISOString())
+      if (result.kind === 'connected') {
+        setCluster(result.cluster)
+        setConnected(true)
+        setPollNotice('')
+        setEnrollment(null)
+        setStep(5)
+      } else if (result.kind === 'pending_heartbeat') {
+        setPollNotice('')
+      } else if (result.kind === 'verification_incomplete') {
+        setPollNotice(
+          result.reason === 'malformed_response'
+            ? `Cluster registration ${cluster.id} is preserved, but verification polling received malformed directory pagination metadata. Confirm connectivity in Clusters or via the Hub API once the directory response recovers.`
+            : `Cluster registration ${cluster.id} succeeded, but it was not found within the first ${result.loadedCount} loaded clusters (${result.pagesChecked} bounded pages checked). This does not mean registration failed; direct cluster-ID lookup requires a Hub API endpoint. Verify heartbeat status from Clusters or the CLI.`,
+        )
+      } else if (result.kind === 'unavailable') {
+        setPollNotice('Cluster status check could not reach the Hub API. Registration is preserved; polling will continue automatically.')
       }
     }
     void poll()
@@ -543,6 +554,11 @@ export function ConnectClusterWizard({sites, fleets, organizationID, role}: Prop
               <LoaderCircle size={15} className="search-spinner" />
               <span>Listening for the first authenticated Agent heartbeat (auto-checks every 5s). Last check: {lastChecked ? date(lastChecked) : 'starting…'}</span>
             </div>
+            {pollNotice && (
+              <div className="banner warning" role="status">
+                <span><strong>Verification incomplete:</strong> {pollNotice}</span>
+              </div>
+            )}
             <div className="wizard-actions">
               <button className="button" type="button" onClick={() => setStep(3)}>
                 <ChevronLeft size={14} />
@@ -578,6 +594,11 @@ export function ConnectClusterWizard({sites, fleets, organizationID, role}: Prop
                 </>
               )}
             </div>
+            {!connected && pollNotice && (
+              <div className="banner warning" role="status">
+                <span><strong>Verification incomplete:</strong> {pollNotice}</span>
+              </div>
+            )}
             <div className="form-note">
               Last checked: {lastChecked ? date(lastChecked) : 'Waiting…'} · Registration ID: <span className="monospace">{cluster?.id ?? 'not issued'}</span>
             </div>

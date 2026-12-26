@@ -8,6 +8,7 @@ import {api} from '../../../../lib/api'
 import {publicBrand,publicEdition,requireSession} from '../../../../lib/auth'
 import type {Campaign,Operation,Page} from '../../../../lib/types'
 import {date,relative,shortID} from '../../../../lib/format'
+import {assessPageCompleteness, assessPageNavigation, classifyLoadFailure, describeLoadFailure, type CollectionLoadState} from '../../../../lib/inventory-completeness'
 import {extractOperationSignedEvidence} from '../../../../lib/operation-evidence'
 import {explainBlockerCode} from '../../../../lib/safety-visibility'
 
@@ -104,14 +105,34 @@ export default async function Operations({params,searchParams}:{params:Promise<{
   const [{id},{offset:offsetValue}]=await Promise.all([params,searchParams])
   const parsedOffset=Number.parseInt(offsetValue??'0',10)
   const offset=Number.isInteger(parsedOffset)&&parsedOffset>=0&&parsedOffset<=100000?parsedOffset:0
-  const [campaign,result]=await Promise.all([
+  const [campaign,resultRes,clustersRes]=await Promise.all([
     api<Campaign>(session,`/campaigns/${id}`),
-    api<Page<Operation>>(session,`/campaigns/${id}/operations?limit=${pageSize}&offset=${offset}`),
+    api<Page<Operation>>(session,`/campaigns/${id}/operations?limit=${pageSize}&offset=${offset}`).then(
+      value=>({ok:true as const,value}),
+      error=>({ok:false as const,error}),
+    ),
+    api<Page<{id:string;name:string}>>(session,'/dashboard/clusters?limit=500').then(
+      value=>({ok:true as const,value}),
+      error=>({ok:false as const,error}),
+    ),
   ])
-  const clusters=await api<Page<{id:string;name:string}>>(session,'/dashboard/clusters?limit=500')
-  const clusterNames=new Map(clusters.items.map(cluster=>[cluster.id,cluster.name]))
-  const hasPrevious=offset>0
-  const hasNext=result.items.length===pageSize
+  const operationsNav=resultRes.ok?assessPageNavigation(resultRes.value,pageSize,offset):null
+  const operationsState:CollectionLoadState=!resultRes.ok
+    ? classifyLoadFailure(resultRes.error)
+    : operationsNav?.malformedOrContradictory
+      ? 'malformed'
+      : 'loaded'
+  const result=operationsState==='loaded'&&resultRes.ok?resultRes.value:{items:[] as Operation[],limit:pageSize,offset}
+  const clustersCompleteness=clustersRes.ok?assessPageCompleteness(clustersRes.value,500):null
+  const clustersState:CollectionLoadState=!clustersRes.ok
+    ? classifyLoadFailure(clustersRes.error)
+    : clustersCompleteness?.malformed||clustersCompleteness?.contradictory
+      ? 'malformed'
+      : 'loaded'
+  const clusterNames=new Map((clustersState==='loaded'&&clustersRes.ok?clustersRes.value.items:[]).map(cluster=>[cluster.id,cluster.name]))
+  const clustersPartial=clustersState==='loaded'&&Boolean(clustersCompleteness?.potentiallyIncomplete)
+  const hasPrevious=operationsNav?operationsNav.hasPrevious:offset>0
+  const hasNext=operationsState==='loaded'&&Boolean(operationsNav?.hasNext)
   const previousOffset=Math.max(0,offset-pageSize)
   const nextOffset=offset+pageSize
 
@@ -125,9 +146,15 @@ export default async function Operations({params,searchParams}:{params:Promise<{
       </div>
         <div style={{display:'flex',gap:8,alignItems:'center'}}>
           <LiveRefresh enabled={campaign.progress.active>0||campaign.progress.pending>0||campaign.progress.retryWaiting>0||['Scheduled','Running','Cancelling'].includes(campaign.phase)}/>
-          <span className="status blue">{result.items.length?`${offset+1}–${offset+result.items.length}`:'0'} shown</span>
+          <span className="status blue">{operationsState!=='loaded'?'Unavailable':result.items.length?`${offset+1}–${offset+result.items.length}`:'0'} shown</span>
         </div>
     </div>
+    {(operationsState!=='loaded'||clustersState!=='loaded'||clustersPartial)&&<div className="banner warning" role="status" style={{marginBottom:14}}>
+      {[
+        operationsState!=='loaded'?describeLoadFailure(operationsState,'campaign operations'):'',
+        clustersState!=='loaded'?describeLoadFailure(clustersState,'cluster names'):clustersPartial?'Cluster directory reached 500 records without completeness confirmation; some cluster names may fall back to cluster IDs.':'',
+      ].filter(Boolean).join(' ')}
+    </div>}
     <section className="card">
       <div className="table-wrap">
         <table><thead><tr><th>Operation</th><th>Node</th><th>Cluster</th><th>Phase</th><th>Detail</th><th>Authorized until</th><th>Control</th></tr></thead>
@@ -160,10 +187,10 @@ export default async function Operations({params,searchParams}:{params:Promise<{
             </td>
           </tr>)}</tbody>
         </table>
-        {!result.items.length&&<div className="empty"><strong>No operation records found</strong>Operations appear here when the campaign scheduler issues work.</div>}
+        {operationsState==='loaded'&&!result.items.length&&<div className="empty"><strong>No operation records found</strong>Operations appear here when the campaign scheduler issues work.</div>}
       </div>
       <div className="card-body" style={{display:'flex',justifyContent:'space-between',alignItems:'center'}}>
-        <span className="secondary-cell">Newest operations appear first · page size {pageSize}</span>
+        <span className="secondary-cell">Newest operations appear first · page size {pageSize}{operationsNav?.finalPageVerified&&!hasNext?' · end of list':operationsNav?.malformedOrContradictory?' · pagination metadata invalid':''}</span>
         <div style={{display:'flex',gap:8}}>
           {hasPrevious&&<Link className="button" href={`/campaigns/${id}/operations?offset=${previousOffset}`}><ArrowLeft size={13}/>Previous</Link>}
           {hasNext&&<Link className="button" href={`/campaigns/${id}/operations?offset=${nextOffset}`}>Next<ArrowRight size={13}/></Link>}

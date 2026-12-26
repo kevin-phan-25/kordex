@@ -2,10 +2,10 @@ import Link from 'next/link'
 import {AlertTriangle, ArrowLeft, ArrowRight, Wrench} from 'lucide-react'
 import {Shell} from '../../components/shell'
 import {NodesTable, type NodeRow} from '../../components/nodes-table'
-import {PageHeader} from '../../components/ui'
+import {EmptyState, PageHeader} from '../../components/ui'
 import {api} from '../../lib/api'
 import {publicBrand, publicEdition, requireSession} from '../../lib/auth'
-import {assessPageCompleteness} from '../../lib/inventory-completeness'
+import {assessPageCompleteness, buildNodesFilterHref, classifyLoadFailure, describeLoadFailure, type CollectionLoadState} from '../../lib/inventory-completeness'
 import type {Cluster, InventoryNode, Page, Summary} from '../../lib/types'
 import {formatClusterDistribution} from '../../lib/format'
 import {nodeOperationalState} from '../../lib/node-health'
@@ -17,16 +17,6 @@ const CLUSTER_DIRECTORY_LIMIT = 500
 const NODES_PAGE_SIZE = 50
 const VALID_SERVER_HEALTH = new Set(['healthy', 'degraded', 'unhealthy', 'unknown'])
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
-
-function nodesPageHref(params: {clusterId?: string; health?: string; search?: string; offset?: number}): string {
-  const query = new URLSearchParams()
-  if (params.clusterId) query.set('clusterId', params.clusterId)
-  if (params.health) query.set('health', params.health)
-  if (params.search) query.set('search', params.search)
-  if (params.offset && params.offset > 0) query.set('offset', String(params.offset))
-  const qs = query.toString()
-  return qs ? `/nodes?${qs}` : '/nodes'
-}
 
 export default async function NodesPage({
   searchParams,
@@ -54,18 +44,45 @@ export default async function NodesPage({
     api<Page<InventoryNode>>(session, `/nodes?${nodeQuery.toString()}`),
   ])
 
-  const unavailable = clustersRes.status === 'rejected' || nodesRes.status === 'rejected'
+  const hasActiveServerFilter = Boolean(serverClusterId || serverHealth || serverSearch)
   const summary = summaryRes.status === 'fulfilled' ? summaryRes.value : null
-  const clustersPage = clustersRes.status === 'fulfilled' ? clustersRes.value : null
-  const nodesPage = nodesRes.status === 'fulfilled' ? nodesRes.value : null
+  const clustersCompleteness = clustersRes.status === 'fulfilled' ? assessPageCompleteness(clustersRes.value, CLUSTER_DIRECTORY_LIMIT) : null
+  const rawNodesCompleteness = nodesRes.status === 'fulfilled'
+    ? assessPageCompleteness(nodesRes.value, NODES_PAGE_SIZE + 1, {filtered: hasActiveServerFilter})
+    : null
+  const rawOffsetMismatch = Boolean(
+    nodesRes.status === 'fulfilled'
+    && rawNodesCompleteness
+    && !rawNodesCompleteness.malformed
+    && !rawNodesCompleteness.contradictory
+    && nodesRes.value.offset !== undefined
+    && rawNodesCompleteness.offset !== offset,
+  )
 
-  const clusters = clustersPage?.items ?? []
+  const clustersLoadState: CollectionLoadState = clustersRes.status === 'rejected'
+    ? classifyLoadFailure(clustersRes.reason)
+    : clustersCompleteness?.malformed || clustersCompleteness?.contradictory
+      ? 'malformed'
+      : 'loaded'
+  const nodesLoadState: CollectionLoadState = nodesRes.status === 'rejected'
+    ? classifyLoadFailure(nodesRes.reason)
+    : rawNodesCompleteness?.malformed || rawNodesCompleteness?.contradictory || rawOffsetMismatch
+      ? 'malformed'
+      : 'loaded'
+
+  const clusters = clustersLoadState === 'loaded' && clustersRes.status === 'fulfilled' ? clustersRes.value.items : []
+  const nodesPage = nodesLoadState === 'loaded' && nodesRes.status === 'fulfilled' ? nodesRes.value : null
   const rawNodes = nodesPage?.items ?? []
-  const hasNext = rawNodes.length > NODES_PAGE_SIZE || nodesPage?.hasMore === true
+  const hasNext = nodesLoadState === 'loaded' && (
+    nodesPage?.hasMore === false
+      ? false
+      : rawNodes.length > NODES_PAGE_SIZE
+        || nodesPage?.hasMore === true
+        || (nodesPage?.total !== undefined && offset + Math.min(rawNodes.length, NODES_PAGE_SIZE) < nodesPage.total)
+  )
   const hasPrevious = offset > 0
   const nodes = rawNodes.slice(0, NODES_PAGE_SIZE)
 
-  const clustersCompleteness = clustersPage ? assessPageCompleteness(clustersPage, CLUSTER_DIRECTORY_LIMIT) : null
   const nodesCompleteness = nodesPage
     ? assessPageCompleteness(
         {
@@ -76,6 +93,7 @@ export default async function NodesPage({
           hasMore: hasNext,
         },
         NODES_PAGE_SIZE,
+        {filtered: hasActiveServerFilter},
       )
     : null
 
@@ -106,9 +124,12 @@ export default async function NodesPage({
     }
   })
 
-  const hasActiveServerFilter = Boolean(serverClusterId || serverHealth || serverSearch)
-  const isPartialNodeView = Boolean(nodesCompleteness?.potentiallyIncomplete || hasPrevious || hasNext)
+  const isPartialNodeView = Boolean(nodesLoadState === 'loaded' && (nodesCompleteness?.potentiallyIncomplete || hasPrevious || hasNext))
   const authoritativeFleetNodes = !hasActiveServerFilter && summary ? summary.nodes : nodesPage?.total
+  const loadFailureMessages = [
+    nodesLoadState !== 'loaded' ? describeLoadFailure(nodesLoadState, 'node inventory') : '',
+    clustersLoadState !== 'loaded' ? describeLoadFailure(clustersLoadState, 'cluster directory') : '',
+  ].filter(Boolean)
 
   return (
     <Shell
@@ -135,14 +156,14 @@ export default async function NodesPage({
         }
       />
 
-      {unavailable && (
+      {loadFailureMessages.length > 0 && (
         <div className="banner warning" role="status">
           <AlertTriangle size={15} aria-hidden="true" />
-          <span>Some node inventory could not be loaded. Unavailable entries are never treated as Ready.</span>
+          <span>{loadFailureMessages.join(' ')}</span>
         </div>
       )}
 
-      {(isPartialNodeView || clustersCompleteness?.potentiallyIncomplete) && (
+      {(isPartialNodeView || (clustersLoadState === 'loaded' && clustersCompleteness?.potentiallyIncomplete)) && (
         <div className="banner warning" role="status">
           <AlertTriangle size={15} aria-hidden="true" />
           <span>
@@ -150,13 +171,15 @@ export default async function NodesPage({
             {isPartialNodeView && (
               <>
                 Showing {rows.length} node{rows.length === 1 ? '' : 's'} starting at offset {offset}
-                {authoritativeFleetNodes !== undefined
-                  ? ` (organization summary reports ${authoritativeFleetNodes} total nodes)`
-                  : ' (more nodes exist beyond this page)'}
-                . Filter counts below reflect only the loaded page, not the full fleet.{' '}
+                {hasActiveServerFilter
+                  ? ' for the active server filter'
+                  : authoritativeFleetNodes !== undefined
+                    ? ` (organization summary reports ${authoritativeFleetNodes} total nodes)`
+                    : ' (more nodes exist beyond this page)'}
+                . Search, Cluster, and Health filters query the Hub server-side; Cordoned, Role, Architecture, Distribution, and sort apply only to the currently loaded page.{' '}
               </>
             )}
-            {clustersCompleteness?.potentiallyIncomplete && (
+            {clustersLoadState === 'loaded' && clustersCompleteness?.potentiallyIncomplete && (
               <>
                 Cluster filter dropdown loaded {clusters.length} clusters (response limit {CLUSTER_DIRECTORY_LIMIT} reached without completeness confirmation); additional clusters may exist.
               </>
@@ -165,26 +188,38 @@ export default async function NodesPage({
         </div>
       )}
 
-      <NodesTable
-        rows={rows}
-        clusters={clusters.map(c => ({id: c.id, name: c.name}))}
-        initialClusterId={query.clusterId ?? ''}
-        initialHealth={query.health ?? ''}
-        initialSearch={query.search ?? ''}
-        partialInventory={isPartialNodeView}
-        authoritativeSummary={!hasActiveServerFilter && summary ? {
-          total: summary.nodes,
-          healthy: summary.healthyNodes,
-          degraded: summary.degradedNodes,
-          unhealthy: summary.unhealthyNodes,
-          unknown: summary.unknownNodes,
-        } : undefined}
-        serverOffset={offset}
-        serverPageSize={NODES_PAGE_SIZE}
-        serverHasNext={hasNext}
-      />
+      {nodesLoadState !== 'loaded' ? (
+        <section className="card">
+          <EmptyState
+            title={nodesLoadState === 'unauthorized' ? 'Node inventory unauthorized' : nodesLoadState === 'malformed' ? 'Node inventory malformed' : 'Node inventory unavailable'}
+            description={describeLoadFailure(nodesLoadState, 'node inventory')}
+            icon={<AlertTriangle size={16} />}
+          />
+        </section>
+      ) : (
+        <NodesTable
+          key={`${serverClusterId}|${serverHealth}|${serverSearch}|${offset}`}
+          rows={rows}
+          clusters={clusters.map(c => ({id: c.id, name: c.name}))}
+          initialClusterId={serverClusterId}
+          initialHealth={serverHealth}
+          initialSearch={serverSearch}
+          partialInventory={isPartialNodeView}
+          hasActiveServerFilter={hasActiveServerFilter}
+          authoritativeSummary={!hasActiveServerFilter && summary ? {
+            total: summary.nodes,
+            healthy: summary.healthyNodes,
+            degraded: summary.degradedNodes,
+            unhealthy: summary.unhealthyNodes,
+            unknown: summary.unknownNodes,
+          } : undefined}
+          serverOffset={offset}
+          serverPageSize={NODES_PAGE_SIZE}
+          serverHasNext={hasNext}
+        />
+      )}
 
-      {(hasPrevious || hasNext) && (
+      {nodesLoadState === 'loaded' && (hasPrevious || hasNext) && (
         <div className="card" style={{marginTop: 12}}>
           <div className="card-body" style={{display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap'}}>
             <span className="secondary-cell">
@@ -195,7 +230,7 @@ export default async function NodesPage({
               {hasPrevious && (
                 <Link
                   className="button small"
-                  href={nodesPageHref({clusterId: serverClusterId, health: serverHealth, search: serverSearch, offset: Math.max(0, offset - NODES_PAGE_SIZE)})}
+                  href={buildNodesFilterHref({clusterId: serverClusterId, health: serverHealth, search: serverSearch, offset: Math.max(0, offset - NODES_PAGE_SIZE)})}
                 >
                   <ArrowLeft size={13} />
                   Previous {NODES_PAGE_SIZE}
@@ -204,7 +239,7 @@ export default async function NodesPage({
               {hasNext && (
                 <Link
                   className="button small"
-                  href={nodesPageHref({clusterId: serverClusterId, health: serverHealth, search: serverSearch, offset: offset + NODES_PAGE_SIZE})}
+                  href={buildNodesFilterHref({clusterId: serverClusterId, health: serverHealth, search: serverSearch, offset: offset + NODES_PAGE_SIZE})}
                 >
                   Next {NODES_PAGE_SIZE}
                   <ArrowRight size={13} />
