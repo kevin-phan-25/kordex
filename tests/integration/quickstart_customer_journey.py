@@ -1314,10 +1314,14 @@ class OIDCBrowser:
 
             def record_request_failure(request: Any) -> None:
                 if len(network_failures) < 20:
-                    network_failures.append({
+                    observation = {
                         "route": safe_browser_route(request.url),
                         "chromiumErrorCode": chromium_network_error_code(request.failure),
-                    })
+                    }
+                    network_failures.append(observation)
+                    checkpoint_journey(
+                        "keycloak_auth_timeline", "cli_oidc_authorization_request_failed", observation,
+                    )
 
             def record_response(response: Any) -> None:
                 if len(authorization_responses) >= 20:
@@ -1341,6 +1345,12 @@ class OIDCBrowser:
                         except Exception as exc:
                             observation["errorCategory"] = f"body_unavailable_{type(exc).__name__}"
                     authorization_responses.append(observation)
+                    # Persist the bounded observation as it happens. If the
+                    # callback never arrives, this retains the HTTP category
+                    # and validated correlation identifiers in journey.json.
+                    checkpoint_journey(
+                        "keycloak_auth_timeline", "cli_oidc_authorization_response", observation,
+                    )
 
             for event, handler in (
                 ("framenavigated", record_navigation),

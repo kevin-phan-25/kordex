@@ -104,6 +104,22 @@ class QuickstartPreflightWorkflowTests(unittest.TestCase):
         self.assertIs(connection.sock, wrapped_socket)
         connection.close()
 
+    def test_auth_responses_and_network_failures_are_checkpointed_as_they_happen(self) -> None:
+        response_start = self.journey_text.index("def record_response(response: Any)")
+        response_end = self.journey_text.index("def current_page()", response_start)
+        response_handler = self.journey_text[response_start:response_end]
+        failure_start = self.journey_text.index("def record_request_failure(request: Any)")
+        failure_end = self.journey_text.index("def record_response(response: Any)", failure_start)
+        failure_handler = self.journey_text[failure_start:failure_end]
+
+        self.assertIn('"cli_oidc_authorization_response"', response_handler)
+        self.assertIn('"cli_oidc_authorization_request_failed"', failure_handler)
+        self.assertIn("oidc_http_error_category(", response_handler)
+        checkpoint_call = response_handler.split('"cli_oidc_authorization_response"', 1)[1]
+        self.assertIn("observation,", checkpoint_call)
+        self.assertNotIn("response_body", checkpoint_call)
+        self.assertNotIn("request.failure", failure_handler.split("checkpoint_journey(", 1)[1])
+
 
 if __name__ == "__main__":
     unittest.main()
