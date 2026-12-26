@@ -17,6 +17,7 @@ from tests.integration.quickstart_restart_matrix import (
     classify_management_http_failure,
     classify_cleartext_management_response,
     classify_management_preflight_failure,
+    classify_management_probe_exception,
     classify_port_forward_error,
     management_preflight_only,
     management_preflight_gate,
@@ -167,6 +168,20 @@ class QuickstartRestartMatrixTests(unittest.TestCase):
                 result = classify_management_request_failure(error)
                 self.assertEqual(result, expected)
                 self.assertNotIn(str(error), result)
+
+    def test_unexpected_probe_exceptions_keep_only_bounded_categories(self) -> None:
+        cases = (
+            (AttributeError("synthetic secret"), "management_probe_attribute_error"),
+            (TypeError("synthetic token"), "management_probe_type_error"),
+            (RuntimeError("credential-bearing detail"), "management_probe_runtime_error"),
+            (Exception("raw private message"), "management_probe_internal_error"),
+        )
+        for error, expected in cases:
+            with self.subTest(expected=expected):
+                category = classify_management_probe_exception(error)
+                self.assertEqual(category, expected)
+                for sensitive in ("secret", "token", "credential-bearing", "raw private"):
+                    self.assertNotIn(sensitive, category)
 
     def test_management_http_failures_retain_only_allowlisted_endpoint_and_status_category(self) -> None:
         self.assertEqual(classify_management_http_failure("health", 404), "health_endpoint_missing")

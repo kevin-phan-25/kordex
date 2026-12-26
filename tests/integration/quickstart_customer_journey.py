@@ -73,6 +73,7 @@ from tests.integration.quickstart_restart_matrix import (  # noqa: E402
     classify_management_preflight_failure,
     classify_port_forward_error,
     classify_management_request_failure,
+    classify_management_probe_exception,
     keycloak_variant,
     LoopbackHTTPSConnection,
     management_preflight_gate,
@@ -2566,10 +2567,10 @@ def main() -> int:
                 snapshot = keycloak_database_health_snapshot(
                     contexts[HUB], include_negative_controls=True,
                 )
-            except Exception:
+            except Exception as exc:
                 snapshot = {
                     "mode": "db-health", "querySucceeded": False,
-                    "failureClass": "management_preflight_probe_error",
+                    "failureClass": classify_management_probe_exception(exc),
                 }
             controls = snapshot.pop("negativeControls", None) if snapshot.get("querySucceeded") is True else None
             if not isinstance(controls, dict):

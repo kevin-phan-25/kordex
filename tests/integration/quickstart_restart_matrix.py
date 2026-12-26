@@ -70,6 +70,25 @@ def classify_management_request_failure(error: BaseException) -> str:
     return "management_request_failed"
 
 
+def classify_management_probe_exception(error: BaseException) -> str:
+    """Classify unexpected probe implementation failures without retaining messages."""
+    categories = (
+        (AttributeError, "management_probe_attribute_error"),
+        (TypeError, "management_probe_type_error"),
+        (KeyError, "management_probe_key_error"),
+        (IndexError, "management_probe_index_error"),
+        (AssertionError, "management_probe_assertion_error"),
+        (RuntimeError, "management_probe_runtime_error"),
+    )
+    for error_type, category in categories:
+        if isinstance(error, error_type):
+            return category
+    request_category = classify_management_request_failure(error)
+    if request_category != "management_request_failed":
+        return request_category
+    return "management_probe_internal_error"
+
+
 def classify_management_http_failure(endpoint: str, status_code: int) -> str:
     """Classify only the endpoint and status; never retain a response body."""
     if endpoint not in {"health", "metrics"} or type(status_code) is not int:
