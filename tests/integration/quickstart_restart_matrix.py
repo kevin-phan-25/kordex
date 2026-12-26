@@ -15,6 +15,7 @@ from urllib.error import URLError
 RESTART_SCENARIOS: dict[str, tuple[str, ...]] = {
     "baseline": (),
     "postgres-only": ("postgres",),
+    "postgres-readiness-comparison": ("postgres",),
     "api-only": ("api",),
     "agent-only": ("agent",),
     "combined": ("postgres", "api", "agent"),
@@ -190,6 +191,77 @@ def restart_components(scenario: str) -> tuple[str, ...]:
         return RESTART_SCENARIOS[scenario]
     except KeyError as error:
         raise RestartExperimentError("unsupported Quickstart restart scenario") from error
+
+
+def keycloak_database_readiness_is_up(snapshot: Mapping[str, object]) -> bool:
+    """Accept only verified HTTPS readiness with the database check and bounded pool metrics."""
+    pool = snapshot.get("agroalPoolMetrics")
+    return (
+        snapshot.get("querySucceeded") is True
+        and snapshot.get("tlsVerified") is True
+        and snapshot.get("healthHttpStatus") == 200
+        and snapshot.get("metricsHttpStatus") == 200
+        and snapshot.get("healthStatus") == "UP"
+        and snapshot.get("databaseCheckPresent") is True
+        and snapshot.get("databaseCheckStatus") == "UP"
+        and snapshot.get("agroalMetricsPresent") is True
+        and isinstance(pool, Mapping)
+        and all(type(pool.get(key)) is int and pool[key] >= 0
+                for key in ("activeCount", "availableCount", "awaitingCount"))
+    )
+
+
+def is_verified_diagnostic_keycloak_runtime(
+    record: Mapping[str, object], *, expected_image: str, expected_config_digest: str,
+) -> bool:
+    """Match only the explicitly built local diagnostic image by its verified config digest."""
+    return (
+        isinstance(expected_image, str)
+        and re.fullmatch(r"localhost:5000/kordex-keycloak-diagnostic:[A-Za-z0-9_.-]+", expected_image) is not None
+        and isinstance(expected_config_digest, str)
+        and re.fullmatch(r"sha256:[0-9a-f]{64}", expected_config_digest) is not None
+        and record.get("container") == "keycloak"
+        and record.get("declaredImage") == expected_image
+        and record.get("imageConfigDigest") == expected_config_digest
+    )
+
+
+def runtime_image_bundle_signature(runtime: Mapping[str, object]) -> tuple[tuple[str, ...], ...]:
+    """Identify one immutable runtime bundle while ignoring replaceable Pod/process identities."""
+    rows: set[tuple[str, ...]] = set()
+    for context, records in runtime.items():
+        if not isinstance(context, str) or not isinstance(records, list):
+            raise RestartExperimentError("runtime image inventory is incomplete")
+        for record in records:
+            if not isinstance(record, Mapping):
+                raise RestartExperimentError("runtime image record is invalid")
+            required = (
+                "clusterUid", "container", "declaredImage", "imageRef", "kubernetesImageID",
+                "imageConfigDigest", "imageOS", "nodeArchitecture",
+            )
+            if any(not isinstance(record.get(field), str) or not record[field] for field in required):
+                raise RestartExperimentError("runtime image provenance is incomplete")
+            if not isinstance(record.get("sourceRevision"), str):
+                raise RestartExperimentError("runtime source revision evidence is invalid")
+            repo_digests = record.get("repoDigests", [])
+            if not isinstance(repo_digests, list) or any(not isinstance(item, str) for item in repo_digests):
+                raise RestartExperimentError("runtime repository digest evidence is invalid")
+            rows.add((
+                context,
+                *(str(record[field]) for field in required),
+                str(record["sourceRevision"]),
+                ",".join(sorted(repo_digests)),
+            ))
+    return tuple(sorted(rows))
+
+
+def runtime_image_bundle_matches(
+    expected: tuple[tuple[str, ...], ...], actual: Mapping[str, object],
+) -> bool:
+    try:
+        return runtime_image_bundle_signature(actual) == expected
+    except RestartExperimentError:
+        return False
 
 
 def keycloak_variant(environment: Mapping[str, str]) -> str:

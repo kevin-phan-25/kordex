@@ -21,6 +21,7 @@ on:
         options:
           - baseline
           - postgres-only
+          - postgres-readiness-comparison
           - api-only
           - agent-only
           - combined
@@ -1275,7 +1276,7 @@ jobs:
           } >> "$GITHUB_ENV"
       - name: "Run management preflight gate, then exact-source journey: browser login, three clusters, private route, mTLS relay, reconnect, uninstall"
         env:
-          KORDEX_QS_RESTART_SCENARIO: ${{ github.event_name == 'workflow_dispatch' && inputs.restart_scenario || 'combined' }}
+          KORDEX_QS_RESTART_SCENARIO: ${{ github.event_name == 'workflow_dispatch' && inputs.restart_scenario || (env.KORDEX_QS_DIAGNOSTIC_BRANCH_RUN == 'true' && 'postgres-readiness-comparison') || 'combined' }}
           KORDEX_QS_KEYCLOAK_VARIANT: ${{ github.event_name == 'workflow_dispatch' && inputs.keycloak_variant || (env.KORDEX_QS_DIAGNOSTIC_BRANCH_RUN == 'true' && 'db-health') || 'locked' }}
           KORDEX_QS_MANAGEMENT_PREFLIGHT_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.management_preflight_only || 'false' }}
           KORDEX_QS_MANAGEMENT_PREFLIGHT_GATE: ${{ (env.KORDEX_QS_DIAGNOSTIC_BRANCH_RUN == 'true' || (github.event_name == 'workflow_dispatch' && inputs.keycloak_variant == 'db-health' && inputs.management_preflight_only == false)) && 'true' || 'false' }}

@@ -442,6 +442,12 @@ def sanitize_status_evidence(result: object, *, expected_cluster_ids: set[str],
                                 if lifecycle.get("runnerFailureClass") in
                                 {"TimeoutError", "RuntimeError", "BrowserAutomationError", "Other"}
                                 else None),
+        "statusOutputClass": (lifecycle.get("statusOutputClass")
+                              if lifecycle.get("statusOutputClass") in {
+                                  "empty_output", "invalid_json", "non_object_json",
+                                  "clusters_field_missing", "clusters_field_not_array",
+                                  "empty_cluster_list", "cluster_list_present",
+                              } else None),
     }
     if safe_lifecycle["spawnFailureClass"]:
         failed_boundary = "status_process_spawn"
@@ -568,8 +574,18 @@ def run_browser_aware_status_command(
         start = output.rfind("\n{")
         payload = json.loads(output[start + 1:] if start >= 0 else output)
         if not isinstance(payload, dict):
+            lifecycle["statusOutputClass"] = "non_object_json"
             payload = {}
+        elif "clusters" not in payload:
+            lifecycle["statusOutputClass"] = "clusters_field_missing"
+        elif not isinstance(payload.get("clusters"), list):
+            lifecycle["statusOutputClass"] = "clusters_field_not_array"
+        elif not payload["clusters"]:
+            lifecycle["statusOutputClass"] = "empty_cluster_list"
+        else:
+            lifecycle["statusOutputClass"] = "cluster_list_present"
     except json.JSONDecodeError:
+        lifecycle["statusOutputClass"] = "empty_output" if not output.strip() else "invalid_json"
         payload = {}
     return payload, round(time.monotonic() - started, 2), exit_code, timed_out, lifecycle
 
@@ -659,6 +675,48 @@ def summarize_dashboard_inventory_observation(
         "connected": row.get("connected") is True,
         "observedAt": observed_at,
         "observationAdvancedAfterBaseline": _timestamp_is_after(observed_at, baseline),
+        "failedBoundary": None,
+    }
+
+
+def summarize_dashboard_cluster_freshness(
+    http_status: object, payload: object, *, cluster_id: str, baseline: datetime,
+    observed_at: datetime, maximum_age_seconds: float = 90.0,
+) -> dict[str, Any]:
+    """Allowlist one cluster's committed inventory/heartbeat freshness without retaining its payload."""
+    if type(http_status) is not int:
+        return {"apiStatus": None, "failedBoundary": "dashboard_inventory_transport"}
+    if http_status != 200:
+        boundary = "dashboard_session_expired" if http_status == 401 else (
+            "dashboard_authorization" if http_status == 403 else "dashboard_inventory_api"
+        )
+        return {"apiStatus": http_status, "failedBoundary": boundary}
+    if not isinstance(payload, Mapping) or not isinstance(payload.get("items"), list):
+        return {"apiStatus": http_status, "failedBoundary": "dashboard_inventory_payload_invalid"}
+    matches = [row for row in payload["items"] if isinstance(row, Mapping) and row.get("id") == cluster_id]
+    if len(matches) != 1:
+        return {"apiStatus": http_status, "matchedClusterCount": len(matches),
+                "failedBoundary": "dashboard_inventory_identity"}
+    row = matches[0]
+    inventory_at = _safe_timestamp(row.get("observedAt"))
+    heartbeat_at = _safe_timestamp(row.get("lastHeartbeatAt"))
+    if inventory_at is None:
+        return {"apiStatus": http_status, "matchedClusterCount": 1,
+                "failedBoundary": "inventory_timestamp_invalid"}
+    if heartbeat_at is None:
+        return {"apiStatus": http_status, "matchedClusterCount": 1,
+                "failedBoundary": "heartbeat_timestamp_invalid"}
+    return {
+        "apiStatus": http_status,
+        "matchedClusterCount": 1,
+        "clusterIdMatchesExpected": True,
+        "connected": row.get("connected") is True,
+        "inventoryObservedAt": inventory_at,
+        "heartbeatObservedAt": heartbeat_at,
+        "inventoryAdvancedAfterBaseline": _timestamp_is_after(inventory_at, baseline),
+        "heartbeatAdvancedAfterBaseline": _timestamp_is_after(heartbeat_at, baseline),
+        "inventoryCurrent": _timestamp_is_current(inventory_at, observed_at, maximum_age_seconds),
+        "heartbeatCurrent": _timestamp_is_current(heartbeat_at, observed_at, maximum_age_seconds),
         "failedBoundary": None,
     }
 

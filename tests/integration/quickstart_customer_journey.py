@@ -87,6 +87,10 @@ from tests.integration.quickstart_restart_matrix import (  # noqa: E402
     restart_scenario,
     summarize_agroal_metrics,
     summarize_keycloak_health,
+    keycloak_database_readiness_is_up,
+    is_verified_diagnostic_keycloak_runtime,
+    runtime_image_bundle_signature,
+    runtime_image_bundle_matches,
 )
 from tests.integration.quickstart_journey_evidence import (  # noqa: E402
     classify_keycloak_auth_log,
@@ -98,6 +102,7 @@ from tests.integration.quickstart_journey_evidence import (  # noqa: E402
     sanitize_status_evidence,
     summarize_agent_deployment_readiness,
     summarize_dashboard_inventory_observation,
+    summarize_dashboard_cluster_freshness,
     summarize_bounded_log_capture,
     summarize_oidc_browser_cookie_state,
     write_partial_journey_evidence,
@@ -614,6 +619,78 @@ def record_keycloak_database_health(boundary: str) -> dict[str, Any] | None:
             f"(healthStatus={snapshot.get('healthStatus')}, databaseCheckStatus={snapshot.get('databaseCheckStatus')})"
         )
     return snapshot
+
+
+def wait_for_keycloak_database_readiness(
+    *, boundary: str, timeout_seconds: float = 180.0, poll_interval_seconds: float = 2.0,
+) -> dict[str, Any]:
+    """Wait on verified Keycloak DB readiness; never retries an authorization request."""
+    started = time.monotonic()
+    deadline = started + timeout_seconds
+    attempts = 0
+    last_snapshot: dict[str, Any] = {}
+    previous_state: tuple[object, ...] | None = None
+    transitions: list[dict[str, Any]] = []
+    while True:
+        attempts += 1
+        last_snapshot = keycloak_database_health_snapshot(f"kind-{HUB}")
+        state = (
+            last_snapshot.get("querySucceeded"), last_snapshot.get("failureClass"),
+            last_snapshot.get("healthHttpStatus"), last_snapshot.get("healthStatus"),
+            last_snapshot.get("databaseCheckPresent"), last_snapshot.get("databaseCheckStatus"),
+            last_snapshot.get("metricsHttpStatus"), last_snapshot.get("agroalMetricsPresent"),
+            last_snapshot.get("tlsVerified"),
+        )
+        if state != previous_state:
+            transition = {
+                **last_snapshot,
+                "restartBoundary": boundary,
+                "attempt": attempts,
+                "elapsedSeconds": round(time.monotonic() - started, 3),
+            }
+            transitions.append(transition)
+            checkpoint_journey("keycloak_database_health", "database_readiness_transition", transition)
+            previous_state = state
+        if keycloak_database_readiness_is_up(last_snapshot):
+            return {
+                "result": "ready",
+                "attempts": attempts,
+                "elapsedSeconds": round(time.monotonic() - started, 3),
+                "timeoutSeconds": timeout_seconds,
+                "pollIntervalSeconds": poll_interval_seconds,
+                "transitions": transitions,
+                "finalSnapshot": last_snapshot,
+            }
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(poll_interval_seconds, remaining))
+
+    if (last_snapshot.get("querySucceeded") is True
+            and (last_snapshot.get("healthStatus") == "DOWN"
+                 or last_snapshot.get("databaseCheckStatus") == "DOWN")):
+        failure_class = "keycloak_database_readiness_timeout"
+    elif (last_snapshot.get("querySucceeded") is True
+          and last_snapshot.get("healthStatus") == "UP"
+          and last_snapshot.get("databaseCheckStatus") == "UP"):
+        failure_class = "keycloak_required_readiness_evidence_missing"
+    else:
+        failure_class = "keycloak_management_probe_unavailable"
+    failure = {
+        "result": "timeout",
+        "failureClass": failure_class,
+        "attempts": attempts,
+        "elapsedSeconds": round(time.monotonic() - started, 3),
+        "timeoutSeconds": timeout_seconds,
+        "pollIntervalSeconds": poll_interval_seconds,
+        "transitions": transitions,
+        "finalSnapshot": last_snapshot,
+    }
+    checkpoint_journey("keycloak_database_health", "database_readiness_timeout", failure)
+    raise RuntimeError(
+        "Keycloak database readiness did not satisfy the verified HTTPS health and pool contract "
+        f"(failureClass={failure_class}, attempts={attempts})"
+    )
 
 
 def discover_relay_deployment(context: str) -> dict[str, Any]:
@@ -2979,6 +3056,9 @@ def main() -> int:
         def verify_auth_boundary(
             boundary: str, *, freshness_baseline: datetime | None = None,
             freshness_cluster_ids: set[str] | None = None,
+            enforce: bool = True,
+            require_connected: bool = True,
+            require_current: bool = True,
         ) -> tuple[dict[str, Any], float]:
             """Run one installed-state CLI PKCE check; preserve the first outcome without retry."""
             result, elapsed, exit_code, timed_out, lifecycle = browser.run_status_snapshot(
@@ -2994,13 +3074,25 @@ def main() -> int:
             evidence["restartScenario"] = RESTART_SCENARIO
             evidence["restartBoundary"] = boundary
             evidence["restartsApplied"] = bool(RESTART_COMPONENTS)
+            evidence["authenticationCommandSucceeded"] = (
+                exit_code == 0 and not timed_out and evidence["statusPayloadValid"]
+                and evidence.get("commandLifecycle", {}).get("browserAuthFailureClass") is None
+                and evidence.get("commandLifecycle", {}).get("unexpectedCredentialPrompt") is not True
+            )
             checkpoint_journey("hub_agent_restart", "authentication_recheck_boundary", evidence)
-            if (exit_code != 0 or timed_out or evidence["clusterCount"] != len(SPOKES)
-                    or not evidence["clusterIdsMatchExpected"] or not evidence["allConnected"]
-                    or not evidence["allIdentityValid"] or not evidence["allInventoryCurrent"]
-                    or not evidence["allHeartbeatsCurrent"]
+            boundary_passed = not (exit_code != 0 or timed_out or evidence["clusterCount"] != len(SPOKES)
+                    or not evidence["clusterIdsMatchExpected"] or not evidence["allIdentityValid"]
+                    or (require_connected and not evidence["allConnected"])
+                    or (require_current and not evidence["allInventoryCurrent"])
+                    or (require_current and not evidence["allHeartbeatsCurrent"])
                     or (freshness_baseline is not None and not evidence["inventoryAdvancedAfterBaseline"])
-                    or (freshness_baseline is not None and not evidence["heartbeatAdvancedAfterBaseline"])):
+                    or (freshness_baseline is not None and not evidence["heartbeatAdvancedAfterBaseline"]))
+            evidence["boundaryPassed"] = boundary_passed
+            checkpoint_journey("hub_agent_restart", "authentication_recheck_boundary_result", {
+                "restartBoundary": boundary, "boundaryPassed": boundary_passed,
+                "failedBoundary": evidence.get("failedBoundary"),
+            })
+            if not boundary_passed and enforce:
                 failed_boundary = evidence.get("failedBoundary") or "post_restart_authentication"
                 raise RuntimeError(
                     "Installed-state CLI authentication boundary failed "
@@ -3012,6 +3104,59 @@ def main() -> int:
             "kubectl", "--context", contexts[HUB], "-n", NAMESPACE,
             "get", "pvc", "kordex-postgres-data", "-o", "json",
         ]).stdout)["metadata"]["uid"]
+
+        def postgres_pod_readiness() -> dict[str, Any]:
+            deployment = json.loads(run([
+                "kubectl", "--context", contexts[HUB], "-n", NAMESPACE,
+                "get", "deployment", "kordex-postgres", "-o", "json",
+            ]).stdout)
+            match_labels = deployment.get("spec", {}).get("selector", {}).get("matchLabels", {})
+            if not isinstance(match_labels, dict) or not match_labels:
+                raise RuntimeError("PostgreSQL Deployment has no verifiable Pod selector")
+            selector = ",".join(f"{key}={value}" for key, value in sorted(match_labels.items()))
+            pods = json.loads(run([
+                "kubectl", "--context", contexts[HUB], "-n", NAMESPACE,
+                "get", "pods", "-l", selector, "-o", "json",
+            ]).stdout).get("items", [])
+            pod_rows = []
+            for pod in pods:
+                metadata = pod.get("metadata", {})
+                status = pod.get("status", {})
+                container_statuses = status.get("containerStatuses", [])
+                pod_rows.append({
+                    "podUid": metadata.get("uid") if isinstance(metadata.get("uid"), str) else None,
+                    "terminating": isinstance(metadata.get("deletionTimestamp"), str),
+                    "podPhase": status.get("phase") if status.get("phase") in {"Pending", "Running", "Succeeded", "Failed", "Unknown"} else "Unknown",
+                    "containersReady": (bool(container_statuses)
+                                         and all(item.get("ready") is True for item in container_statuses)),
+                    "restartCount": sum(item.get("restartCount", 0) for item in container_statuses
+                                         if type(item.get("restartCount")) is int and item.get("restartCount", 0) >= 0),
+                })
+            active_pods = [row for row in pod_rows if row["terminating"] is False]
+            desired = deployment.get("spec", {}).get("replicas", 1)
+            status = deployment.get("status", {})
+            generation = deployment.get("metadata", {}).get("generation")
+            observed_generation = status.get("observedGeneration")
+            ready_replicas = status.get("readyReplicas")
+            ready = (type(desired) is int and desired > 0
+                     and type(generation) is int and type(observed_generation) is int
+                     and observed_generation >= generation
+                     and type(ready_replicas) is int and ready_replicas == desired
+                     and len(active_pods) == desired
+                     and all(row["podPhase"] == "Running" and row["containersReady"] and row["podUid"]
+                             for row in active_pods))
+            return {
+                "deploymentReady": ready,
+                "desiredReplicas": desired if type(desired) is int and desired >= 0 else None,
+                "observedGeneration": observed_generation if type(observed_generation) is int else None,
+                "generation": generation if type(generation) is int else None,
+                "readyPodUIDs": sorted(row["podUid"] for row in active_pods if row["podUid"]),
+                "pods": sorted(pod_rows, key=lambda row: row.get("podUid") or ""),
+            }
+
+        postgres_pods_before = postgres_pod_readiness()
+        if postgres_pods_before.get("deploymentReady") is not True:
+            raise RuntimeError("PostgreSQL was not Ready before the restart experiment")
         hub_agent_restart_started = datetime.now(timezone.utc)
         if RESTART_COMPONENTS:
             browser.set_keycloak_diagnostic_context(hub_agent_restart_started)
@@ -3024,6 +3169,7 @@ def main() -> int:
         runtime_before_restarts = collect_journey_runtime_images(contexts)
         checkpoint_journey("hub_agent_restart", "runtime_identities_before_selected_restarts",
                            runtime_before_restarts)
+        runtime_bundle = runtime_image_bundle_signature(runtime_before_restarts)
         if KEYCLOAK_VARIANT == "db-health":
             expected_config = os.environ["KORDEX_QS_KEYCLOAK_DIAGNOSTIC_CONFIG"]
             diagnostic_keycloak = [
@@ -3034,12 +3180,24 @@ def main() -> int:
                     or diagnostic_keycloak[0].get("imageConfigDigest") != expected_config):
                 raise RuntimeError("The running Keycloak Pod did not use the exact diagnostic image build")
         record_keycloak_database_health("before_selected_restarts")
+        control_auth: dict[str, Any] | None = None
+        if RESTART_SCENARIO == "postgres-readiness-comparison":
+            control_auth, control_elapsed = verify_auth_boundary("control_no_restart")
+            checkpoint_journey("keycloak_auth_timeline", "no_restart_control_authentication", {
+                "result": "PASS", "elapsedSeconds": control_elapsed,
+                "boundaryPassed": control_auth.get("boundaryPassed") is True,
+            })
         selected = set(RESTART_COMPONENTS)
         if "postgres" in selected:
+            postgres_restart_requested_at = datetime.now(timezone.utc)
+            checkpoint_journey("hub_agent_restart", "postgres_restart_requested", {
+                "restartRequestedAt": postgres_restart_requested_at.isoformat(),
+            })
             run(["kubectl", "--context", contexts[HUB], "-n", NAMESPACE,
                  "rollout", "restart", "deployment/kordex-postgres"])
             run(["kubectl", "--context", contexts[HUB], "-n", NAMESPACE, "rollout", "status",
                  "deployment/kordex-postgres", "--timeout=180s"], timeout=240)
+            postgres_rollout_ready_at = datetime.now(timezone.utc)
         else:
             checkpoint_journey("hub_agent_restart", "restart_component_not_selected", {"component": "postgres"})
         postgres_pvc_after = json.loads(run([
@@ -3048,17 +3206,106 @@ def main() -> int:
         ]).stdout)["metadata"]["uid"]
         if postgres_pvc_after != postgres_pvc_before:
             raise RuntimeError("Hub database restart did not preserve the PostgreSQL persistent volume")
+        if "postgres" in selected:
+            postgres_pods_after = postgres_pod_readiness()
+            old_postgres_pod_uids = set(postgres_pods_before["readyPodUIDs"])
+            new_postgres_pod_uids = set(postgres_pods_after["readyPodUIDs"])
+            if (postgres_pods_after.get("deploymentReady") is not True
+                    or not old_postgres_pod_uids
+                    or old_postgres_pod_uids.intersection(new_postgres_pod_uids)):
+                raise RuntimeError("PostgreSQL restart did not produce a distinct Ready Pod identity")
+        else:
+            postgres_pods_after = postgres_pods_before
         checkpoint_journey("hub_agent_restart", "database_restart_ready", {
             "restartRequested": "postgres" in selected,
             "persistentVolumePreserved": postgres_pvc_after == postgres_pvc_before,
+            "restartRequestedAt": postgres_restart_requested_at.isoformat() if "postgres" in selected else None,
+            "rolloutReadyAt": postgres_rollout_ready_at.isoformat() if "postgres" in selected else None,
+            "podsBefore": postgres_pods_before,
+            "podsAfter": postgres_pods_after,
         })
         checkpoint_journey("keycloak_auth_timeline", "runtime_state_after_postgres_stage",
                            auth_dependency_runtime_snapshot(contexts[HUB]))
         if "postgres" in selected:
-            record_keycloak_database_health("postgres_ready")
+            if RESTART_SCENARIO == "postgres-readiness-comparison":
+                first_postgres_health = keycloak_database_health_snapshot(f"kind-{HUB}")
+                first_postgres_health["restartBoundary"] = "postgres_ready_before_immediate_auth"
+                checkpoint_journey("keycloak_database_health", "immediate_postgres_readiness_observed",
+                                   first_postgres_health)
+            else:
+                record_keycloak_database_health("postgres_ready")
+            runtime_after_postgres = collect_journey_runtime_images(contexts)
             checkpoint_journey("hub_agent_restart", "runtime_identities_after_postgres_restart",
-                               collect_journey_runtime_images(contexts))
-        if "postgres" in selected:
+                               runtime_after_postgres)
+            if not runtime_image_bundle_matches(runtime_bundle, runtime_after_postgres):
+                raise RuntimeError("Runtime image bundle changed during the PostgreSQL restart experiment")
+        if "postgres" in selected and RESTART_SCENARIO == "postgres-readiness-comparison":
+            postgres_auth, postgres_auth_elapsed = verify_auth_boundary("postgres_restart_immediate", enforce=False)
+            first_failure = None if postgres_auth.get("boundaryPassed") is True else {
+                "boundary": "postgres_restart_immediate",
+                "failedBoundary": postgres_auth.get("failedBoundary") or "post_restart_authentication",
+                "processExitCode": postgres_auth.get("processExitCode"),
+                "elapsedSeconds": postgres_auth_elapsed,
+            }
+            checkpoint_journey("keycloak_auth_timeline", "postgres_restart_immediate_authentication", {
+                "result": "PASS" if first_failure is None else "FAIL",
+                "elapsedSeconds": postgres_auth_elapsed,
+                "failedBoundary": first_failure.get("failedBoundary") if first_failure else None,
+                "browserAuthFlowCompleted": postgres_auth.get("commandLifecycle", {}).get("browserAuthFlowCompleted"),
+            })
+            second_restart_started_at = datetime.now(timezone.utc)
+            second_postgres_pods_before = postgres_pod_readiness()
+            if second_postgres_pods_before.get("deploymentReady") is not True:
+                raise RuntimeError("PostgreSQL was not Ready before the readiness-control restart")
+            run(["kubectl", "--context", contexts[HUB], "-n", NAMESPACE,
+                 "rollout", "restart", "deployment/kordex-postgres"])
+            run(["kubectl", "--context", contexts[HUB], "-n", NAMESPACE, "rollout", "status",
+                 "deployment/kordex-postgres", "--timeout=180s"], timeout=240)
+            second_postgres_rollout_ready_at = datetime.now(timezone.utc)
+            second_pvc_uid = json.loads(run([
+                "kubectl", "--context", contexts[HUB], "-n", NAMESPACE,
+                "get", "pvc", "kordex-postgres-data", "-o", "json",
+            ]).stdout)["metadata"]["uid"]
+            if second_pvc_uid != postgres_pvc_before:
+                raise RuntimeError("Second PostgreSQL readiness-control restart changed its persistent volume")
+            second_postgres_pods_after = postgres_pod_readiness()
+            second_old_uids = set(second_postgres_pods_before["readyPodUIDs"])
+            second_new_uids = set(second_postgres_pods_after["readyPodUIDs"])
+            if (second_postgres_pods_after.get("deploymentReady") is not True
+                    or not second_old_uids
+                    or second_old_uids.intersection(second_new_uids)):
+                raise RuntimeError("PostgreSQL readiness-control restart did not produce a distinct Ready Pod identity")
+            checkpoint_journey("hub_agent_restart", "postgres_readiness_control_replacement_ready", {
+                "restartRequestedAt": second_restart_started_at.isoformat(),
+                "rolloutReadyAt": second_postgres_rollout_ready_at.isoformat(),
+                "persistentVolumePreserved": True,
+                "podsBefore": second_postgres_pods_before,
+                "podsAfter": second_postgres_pods_after,
+            })
+            database_readiness = wait_for_keycloak_database_readiness(
+                boundary="postgres_restart_database_ready",
+            )
+            checkpoint_journey("keycloak_auth_timeline", "postgres_database_readiness_satisfied", {
+                "restartRequestedAt": second_restart_started_at.isoformat(),
+                **database_readiness,
+            })
+            runtime_after_readiness = collect_journey_runtime_images(contexts)
+            checkpoint_journey("hub_agent_restart", "runtime_identities_after_database_readiness",
+                               runtime_after_readiness)
+            if not runtime_image_bundle_matches(runtime_bundle, runtime_after_readiness):
+                raise RuntimeError("Runtime image bundle changed during the database-readiness control")
+            postgres_auth, postgres_auth_elapsed = verify_auth_boundary("postgres_database_ready")
+            checkpoint_journey("keycloak_auth_timeline", "postgres_database_ready_authentication", {
+                "result": "PASS", "elapsedSeconds": postgres_auth_elapsed,
+                "browserAuthFlowCompleted": postgres_auth.get("commandLifecycle", {}).get("browserAuthFlowCompleted"),
+            })
+            if first_failure is not None:
+                checkpoint_journey("keycloak_auth_timeline", "first_authorization_failure_preserved", first_failure)
+                raise RuntimeError(
+                    "Immediate post-PostgreSQL authorization failed before the separate database-readiness control "
+                    f"(failedBoundary={first_failure['failedBoundary']}); readiness-control result was preserved"
+                )
+        elif "postgres" in selected:
             postgres_auth, postgres_auth_elapsed = verify_auth_boundary("postgres_ready")
             checkpoint_journey("keycloak_auth_timeline", "postgres_restart_authentication", {
                 "result": "PASS", "elapsedSeconds": postgres_auth_elapsed,
@@ -3080,23 +3327,89 @@ def main() -> int:
         else:
             checkpoint_journey("hub_agent_restart", "restart_component_not_selected", {"component": "api"})
         if "agent" in selected:
+            agent_restart_baseline_at = datetime.now(timezone.utc)
+            checkpoint_journey("hub_agent_restart", "agent_restart_requested", {
+                "clusterId": spokes[0]["clusterId"],
+                "baselineAt": agent_restart_baseline_at.isoformat(),
+            })
             run(["kubectl", "--context", contexts[SPOKES[0]], "-n", "kordex-system", "rollout", "restart", f"deployment/{first_agent_name}"])
             run(["kubectl", "--context", contexts[SPOKES[0]], "-n", "kordex-system", "rollout", "status", f"deployment/{first_agent_name}", "--timeout=180s"], timeout=240)
             checkpoint_journey("hub_agent_restart", "agent_restart_ready", {"rolloutReady": True})
             record_keycloak_database_health("agent_ready")
             checkpoint_journey("hub_agent_restart", "runtime_identities_after_agent_restart",
                                collect_journey_runtime_images(contexts))
-            agent_auth_baseline_at = datetime.now(timezone.utc)
             agent_auth, agent_auth_elapsed = verify_auth_boundary(
-                "agent_ready", freshness_baseline=agent_auth_baseline_at,
-                freshness_cluster_ids={spokes[0]["clusterId"]},
+                "agent_ready", enforce=False, require_connected=False, require_current=False,
             )
+            if (agent_auth.get("authenticationCommandSucceeded") is not True
+                    or agent_auth.get("clusterIdsMatchExpected") is not True
+                    or agent_auth.get("allIdentityValid") is not True):
+                raise RuntimeError(
+                    "Installed-state CLI authorization after Agent restart did not return the expected authenticated identity view "
+                    f"(failedBoundary={agent_auth.get('failedBoundary') or 'authentication_status_invalid'})"
+                )
             checkpoint_journey("keycloak_auth_timeline", "agent_restart_authentication", {
-                "result": "PASS", "elapsedSeconds": agent_auth_elapsed,
+                "result": "PASS" if agent_auth.get("authenticationCommandSucceeded") is True else "FAIL",
+                "statusSnapshotBoundaryPassed": agent_auth.get("boundaryPassed") is True,
+                "elapsedSeconds": agent_auth_elapsed,
                 "browserAuthFlowCompleted": agent_auth.get("commandLifecycle", {}).get("browserAuthFlowCompleted"),
-                "restartedAgentInventoryAdvanced": agent_auth.get("inventoryAdvancedAfterBaseline"),
-                "restartedAgentHeartbeatAdvanced": agent_auth.get("heartbeatAdvancedAfterBaseline"),
+                "cliStatusFresh": agent_auth.get("allInventoryCurrent") is True
+                    and agent_auth.get("allHeartbeatsCurrent") is True,
             })
+            inventory_page = browser._page(new=True)
+            inventory_page.goto(install["dashboardUrl"] + "/overview",
+                                wait_until="domcontentloaded", timeout=30000)
+            inventory_deadline = time.monotonic() + 120
+            inventory_started = time.monotonic()
+            inventory_attempts = 0
+            first_inventory_summary: dict[str, Any] | None = None
+            final_inventory_summary: dict[str, Any] = {}
+            while True:
+                inventory_attempts += 1
+                response = browser._dashboard_api(
+                    inventory_page, "/api/kordex/dashboard/clusters?limit=500",
+                    organization_id=install["orgId"],
+                )
+                observed_at = datetime.now(timezone.utc)
+                final_inventory_summary = summarize_dashboard_cluster_freshness(
+                    response.get("status"), response.get("payload"),
+                    cluster_id=spokes[0]["clusterId"], baseline=agent_restart_baseline_at,
+                    observed_at=observed_at, maximum_age_seconds=90,
+                )
+                if first_inventory_summary is None:
+                    first_inventory_summary = final_inventory_summary
+                if final_inventory_summary.get("failedBoundary") is not None:
+                    break
+                if (final_inventory_summary.get("connected") is True
+                        and final_inventory_summary.get("inventoryAdvancedAfterBaseline") is True
+                        and final_inventory_summary.get("heartbeatAdvancedAfterBaseline") is True
+                        and final_inventory_summary.get("inventoryCurrent") is True
+                        and final_inventory_summary.get("heartbeatCurrent") is True):
+                    break
+                remaining = inventory_deadline - time.monotonic()
+                if remaining <= 0:
+                    final_inventory_summary["failedBoundary"] = "inventory_convergence_timeout"
+                    break
+                time.sleep(min(2.0, remaining))
+            inventory_convergence = {
+                "clusterRestartBaselineAt": agent_restart_baseline_at.isoformat(),
+                "attempts": inventory_attempts,
+                "timeoutSeconds": 120,
+                "elapsedSeconds": round(time.monotonic() - inventory_started, 3),
+                "firstObservation": first_inventory_summary,
+                "finalObservation": final_inventory_summary,
+            }
+            checkpoint_journey("hub_agent_restart", "restarted_agent_inventory_converged", inventory_convergence)
+            if (final_inventory_summary.get("failedBoundary") is not None
+                    or final_inventory_summary.get("connected") is not True
+                    or final_inventory_summary.get("inventoryAdvancedAfterBaseline") is not True
+                    or final_inventory_summary.get("heartbeatAdvancedAfterBaseline") is not True
+                    or final_inventory_summary.get("inventoryCurrent") is not True
+                    or final_inventory_summary.get("heartbeatCurrent") is not True):
+                raise RuntimeError(
+                    "Authenticated Hub inventory did not converge for the restarted Agent "
+                    f"(failedBoundary={final_inventory_summary.get('failedBoundary') or 'inventory_not_fresh'})"
+                )
         else:
             checkpoint_journey("hub_agent_restart", "restart_component_not_selected", {"component": "agent"})
         checkpoint_journey("keycloak_auth_timeline", "runtime_state_before_post_restart_cli_auth",
@@ -3162,6 +3475,7 @@ def main() -> int:
         all_runtime = [record for cluster_records in runtime.values() for record in cluster_records]
         supporting_locks = {row["reference"]: row for row in QUICKSTART_LOCK["images"].values()}
         source_image_configs: dict[str, str] = {}
+        diagnostic_keycloak_records: list[dict[str, Any]] = []
 
         def source_component(declared_image: str) -> str:
             for component, tagged_reference in IMAGE_REPOSITORIES.items():
@@ -3175,6 +3489,15 @@ def main() -> int:
 
         for record in all_runtime:
             declared = record["declaredImage"]
+            if declared == os.environ.get("KORDEX_QS_KEYCLOAK_DIAGNOSTIC_IMAGE"):
+                if not is_verified_diagnostic_keycloak_runtime(
+                    record,
+                    expected_image=os.environ["KORDEX_QS_KEYCLOAK_DIAGNOSTIC_IMAGE"],
+                    expected_config_digest=os.environ["KORDEX_QS_KEYCLOAK_DIAGNOSTIC_CONFIG"],
+                ):
+                    raise RuntimeError("Running Keycloak diagnostic image does not match its exact verified build")
+                diagnostic_keycloak_records.append(record)
+                continue
             component = source_component(declared)
             if component:
                 if record["sourceRevision"] != SOURCE_SHA:
@@ -3195,8 +3518,14 @@ def main() -> int:
                 raise RuntimeError(f"Unexpected image in the Quickstart workload: {declared}")
         if set(source_image_configs) != set(IMAGE_REPOSITORIES):
             raise RuntimeError("Runtime evidence does not cover exact-source control-plane, Dashboard, Agent, and relay images")
+        if KEYCLOAK_VARIANT == "db-health":
+            if len(diagnostic_keycloak_records) != 1:
+                raise RuntimeError("Runtime evidence does not cover exactly one verified diagnostic Keycloak image")
+        elif diagnostic_keycloak_records:
+            raise RuntimeError("The locked Quickstart unexpectedly contains a diagnostic Keycloak image")
         supporting_in_runtime = {record["declaredImage"] for record in all_runtime
-                                 if not source_component(record["declaredImage"])}
+                                 if not source_component(record["declaredImage"])
+                                 and record["declaredImage"] != os.environ.get("KORDEX_QS_KEYCLOAK_DIAGNOSTIC_IMAGE")}
         locked_supporting = {row["reference"] for row in QUICKSTART_LOCK["images"].values()}
         if supporting_in_runtime != locked_supporting:
             raise RuntimeError("Runtime image verification did not cover exactly the three digest-pinned Quickstart dependencies")

@@ -67,6 +67,30 @@ class QuickstartPreflightWorkflowTests(unittest.TestCase):
         self.assertIn('"keycloak-management-preflight.json"', self.journey_text)
         self.assertIn('"gate_passed_before_full_customer_journey"', self.journey_text)
 
+    def test_diagnostic_branch_runs_same_bundle_control_and_database_readiness_comparison(self) -> None:
+        event_config = self.workflow.get("on", self.workflow.get(True))
+        dispatch = event_config["workflow_dispatch"]["inputs"]["restart_scenario"]
+        self.assertIn("postgres-readiness-comparison", dispatch["options"])
+        journey = next(
+            step for step in self.job["steps"]
+            if step.get("run") == "python3 tests/integration/quickstart_customer_journey.py"
+        )
+        scenario_expression = journey["env"]["KORDEX_QS_RESTART_SCENARIO"]
+        self.assertIn("integration/quickstart-restart-matrix", self.job["env"]["KORDEX_QS_DIAGNOSTIC_BRANCH_RUN"])
+        self.assertIn("postgres-readiness-comparison", scenario_expression)
+        self.assertIn("control_no_restart", self.journey_text)
+        self.assertIn("postgres_restart_immediate", self.journey_text)
+        self.assertIn("postgres_database_ready", self.journey_text)
+        self.assertIn("wait_for_keycloak_database_readiness", self.journey_text)
+        self.assertIn("Runtime image bundle changed", self.journey_text)
+        self.assertIn("first_authorization_failure_preserved", self.journey_text)
+
+    def test_agent_restart_uses_one_cli_auth_check_then_authenticated_inventory_convergence(self) -> None:
+        self.assertIn('verify_auth_boundary(\n                "agent_ready", enforce=False', self.journey_text)
+        self.assertIn("restarted_agent_inventory_converged", self.journey_text)
+        self.assertIn('"/api/kordex/dashboard/clusters?limit=500"', self.journey_text)
+        self.assertIn('"inventory_convergence_timeout"', self.journey_text)
+
     def test_management_probe_uses_private_ipv4_and_keeps_hostname_verification(self) -> None:
         self.assertIn('LoopbackHTTPSConnection', self.journey_text)
         self.assertIn('socket.create_connection(("127.0.0.1", self.port)', self.restart_matrix_text)

@@ -1,6 +1,10 @@
 import unittest
 
-from registration_smoke_diagnostics import summarize_agent_readiness, summarize_cluster_registration
+from registration_smoke_diagnostics import (
+    summarize_agent_readiness,
+    summarize_child_process,
+    summarize_cluster_registration,
+)
 
 
 class RegistrationSmokeDiagnosticsTests(unittest.TestCase):
@@ -90,6 +94,30 @@ class RegistrationSmokeDiagnosticsTests(unittest.TestCase):
         })
         self.assertEqual(summarized, {"available": True, "connected": True, "snapshotVersion": 7})
         self.assertNotIn("synthetic-token-value", repr(summarized))
+
+    def test_child_startup_diagnostics_classify_bounded_failure_without_logs(self):
+        cases = (
+            ("database connection refused synthetic-secret", "database_dependency"),
+            ("listen tcp: address already in use", "bind_conflict"),
+            ("invalid configuration at synthetic-private-path", "configuration_error"),
+            ("out of memory", "resource_error_reported"),
+            ("unclassified synthetic-token-value", "unclassified"),
+        )
+        for message, expected in cases:
+            with self.subTest(expected=expected):
+                result = summarize_child_process("control-plane", 1, 2.5, message)
+                self.assertEqual(result["failureCategory"], expected)
+                self.assertEqual(result["exitStatus"], 1)
+                self.assertNotIn("synthetic-secret", repr(result))
+                self.assertNotIn("synthetic-private-path", repr(result))
+                self.assertNotIn("synthetic-token-value", repr(result))
+
+    def test_child_signal_and_unknown_role_are_bounded(self):
+        result = summarize_child_process("unexpected-role", -9, 1.2, b"")
+        self.assertEqual(result["role"], "unknown")
+        self.assertIsNone(result["exitStatus"])
+        self.assertEqual(result["signal"], 9)
+        self.assertEqual(result["failureCategory"], "process_signal")
 
 
 if __name__ == "__main__":

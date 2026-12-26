@@ -17,6 +17,7 @@ from tests.integration.quickstart_journey_evidence import (
     sanitize_auth_dependency_runtime,
     sanitize_status_evidence,
     summarize_dashboard_inventory_observation,
+    summarize_dashboard_cluster_freshness,
     summarize_oidc_browser_cookie_state,
     status_retryable_freshness,
     summarize_bounded_log_capture,
@@ -25,6 +26,42 @@ from scripts.quickstart_browser_launcher import oidc_response_observation
 
 
 class QuickstartStatusEvidenceTests(unittest.TestCase):
+    def test_dashboard_cluster_freshness_requires_target_inventory_and_heartbeat_after_baseline(self) -> None:
+        baseline = datetime(2026, 12, 26, 18, 0, tzinfo=timezone.utc)
+        now = datetime(2026, 12, 26, 18, 1, tzinfo=timezone.utc)
+        fresh = {"items": [{
+            "id": "target", "connected": True,
+            "observedAt": "2026-12-26T18:00:30Z",
+            "lastHeartbeatAt": "2026-12-26T18:00:25Z",
+        }]}
+        result = summarize_dashboard_cluster_freshness(
+            200, fresh, cluster_id="target", baseline=baseline, observed_at=now,
+        )
+        self.assertTrue(result["inventoryAdvancedAfterBaseline"])
+        self.assertTrue(result["heartbeatAdvancedAfterBaseline"])
+        self.assertTrue(result["inventoryCurrent"])
+        self.assertTrue(result["heartbeatCurrent"])
+        self.assertTrue(result["connected"])
+        self.assertNotIn("target", repr({k: v for k, v in result.items() if k != "clusterIdMatchesExpected"}))
+
+        stale = summarize_dashboard_cluster_freshness(
+            200, {"items": [{**fresh["items"][0], "observedAt": "2026-12-26T17:59:59Z"}]},
+            cluster_id="target", baseline=baseline, observed_at=now,
+        )
+        self.assertFalse(stale["inventoryAdvancedAfterBaseline"])
+        self.assertTrue(stale["heartbeatAdvancedAfterBaseline"])
+
+    def test_dashboard_cluster_freshness_fails_closed_on_missing_or_malformed_timestamps(self) -> None:
+        baseline = datetime(2026, 12, 26, 18, 0, tzinfo=timezone.utc)
+        now = datetime(2026, 12, 26, 18, 1, tzinfo=timezone.utc)
+        self.assertEqual(summarize_dashboard_cluster_freshness(
+            200, {"items": []}, cluster_id="target", baseline=baseline, observed_at=now,
+        )["failedBoundary"], "dashboard_inventory_identity")
+        self.assertEqual(summarize_dashboard_cluster_freshness(
+            200, {"items": [{"id": "target", "observedAt": "bad", "lastHeartbeatAt": "bad"}]},
+            cluster_id="target", baseline=baseline, observed_at=now,
+        )["failedBoundary"], "inventory_timestamp_invalid")
+
     def test_agent_deployment_readiness_snapshot_is_useful_and_sanitized(self) -> None:
         deployment = {
             "metadata": {"name": "private-agent-deployment", "generation": 7},
@@ -584,6 +621,36 @@ class BrowserAwareStatusCommandTests(unittest.TestCase):
         )
         self.assertTrue(sanitized["commandLifecycle"]["browserSignInRequested"])
         self.assertTrue(sanitized["commandLifecycle"]["browserAuthFlowCompleted"])
+
+    def test_status_output_classification_is_exact_and_never_persists_raw_output(self) -> None:
+        cases = (
+            ("", "empty_output"),
+            ("not-json synthetic-secret-DO-NOT-LEAK", "invalid_json"),
+            ("[]", "non_object_json"),
+            ('{"organization":"org"}', "clusters_field_missing"),
+            ('{"clusters":null}', "clusters_field_not_array"),
+            ('{"clusters":[]}', "empty_cluster_list"),
+            ('{"clusters":[{"id":"x"}]}', "cluster_list_present"),
+        )
+        for output, expected in cases:
+            with self.subTest(expected=expected):
+                script = "import sys; sys.stdout.write(sys.argv[1])"
+                # Pass each fixture through a child argument without retaining it in diagnostics.
+                payload, _, exit_code, timed_out, lifecycle = run_browser_aware_status_command(
+                    [sys.executable, "-c", script, output], cwd=Path.cwd(), env=os.environ.copy(),
+                    on_browser_signin=lambda _timeout: None, timeout=3.0,
+                )
+                self.assertEqual(lifecycle.get("statusOutputClass"), expected)
+                self.assertNotIn("synthetic-secret-DO-NOT-LEAK", repr(lifecycle))
+                self.assertNotIn("synthetic-secret-DO-NOT-LEAK", repr(payload))
+                self.assertEqual(exit_code, 0)
+                self.assertFalse(timed_out)
+                sanitized = sanitize_status_evidence(
+                    payload, expected_cluster_ids={"x"}, elapsed_seconds=0,
+                    process_exit_code=exit_code, timed_out=timed_out, command_lifecycle=lifecycle,
+                )
+                self.assertEqual(sanitized["commandLifecycle"]["statusOutputClass"], expected)
+                self.assertNotIn("synthetic-secret-DO-NOT-LEAK", repr(sanitized))
 
     def test_command_timeout_has_no_synthetic_status_or_exit_code(self) -> None:
         result, elapsed, exit_code, timed_out, lifecycle = self._run(

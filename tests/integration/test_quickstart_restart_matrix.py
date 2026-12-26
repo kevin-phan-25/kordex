@@ -13,6 +13,10 @@ from tests.integration.quickstart_restart_matrix import (
     restart_scenario,
     summarize_agroal_metrics,
     summarize_keycloak_health,
+    keycloak_database_readiness_is_up,
+    is_verified_diagnostic_keycloak_runtime,
+    runtime_image_bundle_signature,
+    runtime_image_bundle_matches,
     classify_management_request_failure,
     classify_management_http_failure,
     classify_cleartext_management_response,
@@ -33,6 +37,9 @@ class QuickstartRestartMatrixTests(unittest.TestCase):
         self.assertEqual(restart_components(restart_scenario({"KORDEX_QS_RESTART_SCENARIO": "baseline"})), ())
         self.assertEqual(restart_components(restart_scenario({"KORDEX_QS_RESTART_SCENARIO": "postgres-only"})),
                          ("postgres",))
+        self.assertEqual(restart_components(restart_scenario({
+            "KORDEX_QS_RESTART_SCENARIO": "postgres-readiness-comparison",
+        })), ("postgres",))
         self.assertEqual(restart_components(restart_scenario({"KORDEX_QS_RESTART_SCENARIO": "api-only"})),
                          ("api",))
         self.assertEqual(restart_components(restart_scenario({"KORDEX_QS_RESTART_SCENARIO": "agent-only"})),
@@ -56,6 +63,59 @@ class QuickstartRestartMatrixTests(unittest.TestCase):
             restart_scenario({"KORDEX_QS_RESTART_SCENARIO": "postgres-then-maybe-api"})
         with self.assertRaises(RestartExperimentError):
             restart_components("postgres-and-agent")
+
+    def test_database_readiness_requires_verified_health_and_pool_metrics(self) -> None:
+        ready = {
+            "querySucceeded": True, "tlsVerified": True,
+            "healthHttpStatus": 200, "metricsHttpStatus": 200,
+            "healthStatus": "UP", "databaseCheckPresent": True,
+            "databaseCheckStatus": "UP", "agroalMetricsPresent": True,
+            "agroalPoolMetrics": {"activeCount": 0, "availableCount": 4, "awaitingCount": 0},
+        }
+        self.assertTrue(keycloak_database_readiness_is_up(ready))
+        self.assertFalse(keycloak_database_readiness_is_up({**ready, "databaseCheckStatus": "DOWN"}))
+        self.assertFalse(keycloak_database_readiness_is_up({**ready, "tlsVerified": False}))
+        self.assertFalse(keycloak_database_readiness_is_up({**ready, "agroalMetricsPresent": False}))
+        self.assertFalse(keycloak_database_readiness_is_up({**ready, "agroalPoolMetrics": {}}))
+        self.assertFalse(keycloak_database_readiness_is_up({
+            **ready, "agroalPoolMetrics": {**ready["agroalPoolMetrics"], "activeCount": True},
+        }))
+
+    def test_diagnostic_keycloak_runtime_requires_exact_reference_and_config(self) -> None:
+        image = "localhost:5000/kordex-keycloak-diagnostic:ci"
+        config = "sha256:" + "a" * 64
+        record = {"container": "keycloak", "declaredImage": image, "imageConfigDigest": config}
+        self.assertTrue(is_verified_diagnostic_keycloak_runtime(
+            record, expected_image=image, expected_config_digest=config,
+        ))
+        self.assertFalse(is_verified_diagnostic_keycloak_runtime(
+            record, expected_image="localhost:5000/other:ci", expected_config_digest=config,
+        ))
+        self.assertFalse(is_verified_diagnostic_keycloak_runtime(
+            {**record, "imageConfigDigest": "sha256:" + "b" * 64},
+            expected_image=image, expected_config_digest=config,
+        ))
+        self.assertFalse(is_verified_diagnostic_keycloak_runtime(
+            {**record, "container": "api"}, expected_image=image, expected_config_digest=config,
+        ))
+
+    def test_runtime_bundle_comparison_binds_immutable_image_provenance(self) -> None:
+        record = {
+            "clusterUid": "cluster-uid", "container": "api", "declaredImage": "registry/api:ci",
+            "imageRef": "registry/api@sha256:" + "a" * 64,
+            "kubernetesImageID": "containerd://sha256:" + "b" * 64,
+            "imageConfigDigest": "sha256:" + "b" * 64,
+            "sourceRevision": "c" * 40, "imageOS": "linux", "nodeArchitecture": "amd64",
+            "repoDigests": ["registry/api@sha256:" + "a" * 64],
+            "podUID": "replaceable-pod-uid", "containerID": "replaceable-container-id",
+        }
+        before = {"kind-hub": [record]}
+        expected = runtime_image_bundle_signature(before)
+        replacement = {"kind-hub": [{**record, "podUID": "new-pod", "containerID": "new-container"}]}
+        self.assertTrue(runtime_image_bundle_matches(expected, replacement))
+        changed = {"kind-hub": [{**record, "imageConfigDigest": "sha256:" + "d" * 64}]}
+        self.assertFalse(runtime_image_bundle_matches(expected, changed))
+        self.assertFalse(runtime_image_bundle_matches(expected, {"kind-hub": [{"container": "api"}]}))
 
     def test_keycloak_variant_is_explicit_and_fail_closed(self) -> None:
         self.assertEqual(keycloak_variant({}), "locked")
