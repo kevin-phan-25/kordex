@@ -51,6 +51,24 @@ spec:
             {{- if .Values.caSecretName }}
             - {name: NODE_EXTRA_CA_CERTS, value: /var/run/kordex-ca/ca.crt}
             {{- end }}
+            {{- if .Values.proxy.secretName }}
+            - name: HTTP_PROXY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.proxy.secretName | quote }}
+                  key: http-proxy
+            - name: HTTPS_PROXY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.proxy.secretName | quote }}
+                  key: https-proxy
+            - name: NO_PROXY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.proxy.secretName | quote }}
+                  key: no-proxy
+            - {name: KORDEX_PROXY_REQUIRED, value: "true"}
+            {{- end }}
             - {name: KORDEX_OIDC_API_TOKEN_MODE, value: {{ $apiTokenMode | quote }}}
             - {name: KORDEX_OIDC_API_SCOPES, value: {{ .Values.oidc.apiScopes | quote }}}
             - {name: KORDEX_RECOVERY_REQUIRED_ACR, value: {{ .Values.oidc.recoveryRequiredACR | quote }}}

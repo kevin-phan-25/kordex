@@ -1,0 +1,38 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: kordex-agent
+      namespace: kordex-system
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: kordex-agent
+        namespace: kordex-system
+      spec:
+        template:
+          spec:
+            containers:
+              - name: agent
+                env:
+                  - name: HTTP_PROXY
+                    valueFrom:
+                      secretKeyRef:
+                        name: kordex-outbound-proxy
+                        key: http-proxy
+                  - name: HTTPS_PROXY
+                    valueFrom:
+                      secretKeyRef:
+                        name: kordex-outbound-proxy
+                        key: https-proxy
+                  - name: NO_PROXY
+                    valueFrom:
+                      secretKeyRef:
+                        name: kordex-outbound-proxy
+                        key: no-proxy
+                  - name: KORDEX_PROXY_REQUIRED
+                    value: "true"

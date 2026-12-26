@@ -24,6 +24,10 @@ oidc:
   secretName: kordex-dashboard-identity
 # Optional Secret containing the customer trust bundle at key ca.crt.
 caSecretName: ""
+# Optional Secret for outbound HTTP(S) proxy settings. Keys are http-proxy,
+# https-proxy, and no-proxy. Empty keeps ordinary deployments direct.
+proxy:
+  secretName: ""
 ingress:
   enabled: false
   className: ""

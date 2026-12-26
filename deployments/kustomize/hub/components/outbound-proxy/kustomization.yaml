@@ -1,0 +1,73 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: kordex-api
+      namespace: kordex-management
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: kordex-api
+        namespace: kordex-management
+      spec:
+        template:
+          spec:
+            containers:
+              - name: api
+                env:
+                  - name: HTTP_PROXY
+                    valueFrom:
+                      secretKeyRef:
+                        name: kordex-outbound-proxy
+                        key: http-proxy
+                  - name: HTTPS_PROXY
+                    valueFrom:
+                      secretKeyRef:
+                        name: kordex-outbound-proxy
+                        key: https-proxy
+                  - name: NO_PROXY
+                    valueFrom:
+                      secretKeyRef:
+                        name: kordex-outbound-proxy
+                        key: no-proxy
+                  - name: KORDEX_PROXY_REQUIRED
+                    value: "true"
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: kordex-scheduler
+      namespace: kordex-management
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: kordex-scheduler
+        namespace: kordex-management
+      spec:
+        template:
+          spec:
+            containers:
+              - name: scheduler
+                env:
+                  - name: HTTP_PROXY
+                    valueFrom:
+                      secretKeyRef:
+                        name: kordex-outbound-proxy
+                        key: http-proxy
+                  - name: HTTPS_PROXY
+                    valueFrom:
+                      secretKeyRef:
+                        name: kordex-outbound-proxy
+                        key: https-proxy
+                  - name: NO_PROXY
+                    valueFrom:
+                      secretKeyRef:
+                        name: kordex-outbound-proxy
+                        key: no-proxy
+                  - name: KORDEX_PROXY_REQUIRED
+                    value: "true"
