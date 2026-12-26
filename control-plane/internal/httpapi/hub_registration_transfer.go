@@ -144,7 +144,7 @@ func (s *Server) hubRegistrationTransferAgent(w http.ResponseWriter, r *http.Req
 			problem(w, http.StatusBadRequest, "unexpected_body")
 			return true
 		}
-		result, err := repo.PendingSourceHubRegistrationTransfer(r.Context(), registrationID, keyID)
+		result, err := repo.PendingSourceHubRegistrationTransfer(r.Context(), registrationID, keyID, r.Header.Get("X-Kordex-Nonce"))
 		if err != nil {
 			s.failure(w, r, err)
 			return true
@@ -163,7 +163,7 @@ func (s *Server) hubRegistrationTransferAgent(w http.ResponseWriter, r *http.Req
 			problem(w, http.StatusBadRequest, "invalid_transfer_id")
 			return true
 		}
-		if err := repo.RecordHubRegistrationTransferConsent(r.Context(), input.TransferID, keyID, input.Consent); err != nil {
+		if err := repo.RecordHubRegistrationTransferConsent(r.Context(), input.TransferID, registrationID, keyID, input.Consent, r.Header.Get("X-Kordex-Nonce")); err != nil {
 			s.failure(w, r, err)
 			return true
 		}
@@ -173,7 +173,7 @@ func (s *Server) hubRegistrationTransferAgent(w http.ResponseWriter, r *http.Req
 			problem(w, http.StatusBadRequest, "unexpected_body")
 			return true
 		}
-		result, err := repo.PendingDestinationHubRegistrationTransfer(r.Context(), registrationID, keyID, s.maintenanceKey)
+		result, err := repo.PendingDestinationHubRegistrationTransfer(r.Context(), registrationID, keyID, s.maintenanceKey, r.Header.Get("X-Kordex-Nonce"))
 		if err != nil {
 			s.failure(w, r, err)
 			return true
@@ -189,7 +189,7 @@ func (s *Server) hubRegistrationTransferAgent(w http.ResponseWriter, r *http.Req
 			problem(w, http.StatusBadRequest, "invalid_request")
 			return true
 		}
-		if err := repo.CompleteHubRegistrationTransfer(r.Context(), receipt, keyID, s.maintenanceKey.Public().(ed25519.PublicKey)); err != nil {
+		if err := repo.CompleteHubRegistrationTransfer(r.Context(), receipt, registrationID, keyID, s.maintenanceKey.Public().(ed25519.PublicKey), r.Header.Get("X-Kordex-Nonce")); err != nil {
 			s.failure(w, r, err)
 			return true
 		}

@@ -40,7 +40,7 @@ type RegistrationRecoveryReview struct {
 // pending candidate, anchored to the permanent cluster through its prior
 // registration. Candidates can only use the recovery endpoints until the
 // signed local transfer is completed.
-func (s *Store) RecordRegistrationRecoveryEvidence(ctx context.Context, evidence protocol.RegistrationRecoveryEvidence) error {
+func (s *Store) RecordRegistrationRecoveryEvidence(ctx context.Context, evidence protocol.RegistrationRecoveryEvidence, nonce string) error {
 	now := s.now()
 	if evidence.ValidateAt(now) != nil || !protocol.VerifyRegistrationRecoveryNewIdentity(evidence) {
 		return ErrUnauthorized
@@ -49,19 +49,6 @@ func (s *Store) RecordRegistrationRecoveryEvidence(ctx context.Context, evidence
 	if err != nil {
 		return ErrUnauthorized
 	}
-	// Expire a stale, unapproved decision before checking whether this candidate
-	// has already been consumed. This commits the expiry independently so the
-	// Agent can observe the consumed-candidate response and rotate its identity.
-	var cluster, org string
-	if err = s.Pool.QueryRow(ctx, `SELECT a.cluster_id,c.organization_id FROM agent_identities a JOIN clusters c ON c.id=a.cluster_id
-WHERE a.registration_id=$1 AND c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL`, evidence.OldClusterID).Scan(&cluster, &org); errors.Is(err, pgx.ErrNoRows) {
-		return ErrUnauthorized
-	} else if err != nil {
-		return err
-	}
-	if err = s.expireStalePendingRegistrationRecoveries(ctx, org, cluster, now); err != nil {
-		return err
-	}
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -69,8 +56,9 @@ WHERE a.registration_id=$1 AND c.registration_retired_at IS NULL AND c.registrat
 	defer tx.Rollback(ctx)
 	// Resolve the permanent cluster, then acquire locks in the shared order:
 	// cluster -> registration -> evidence -> recovery.
-	if err = tx.QueryRow(ctx, `SELECT a.cluster_id FROM agent_identities a JOIN clusters c ON c.id=a.cluster_id
-WHERE a.registration_id=$1 AND c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL`, evidence.OldClusterID).Scan(&cluster); errors.Is(err, pgx.ErrNoRows) {
+	var cluster, org string
+	if err = tx.QueryRow(ctx, `SELECT a.cluster_id,c.organization_id FROM agent_identities a JOIN clusters c ON c.id=a.cluster_id
+WHERE a.registration_id=$1 AND c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL`, evidence.OldClusterID).Scan(&cluster, &org); errors.Is(err, pgx.ErrNoRows) {
 		return ErrUnauthorized
 	} else if err != nil {
 		return err
@@ -87,6 +75,14 @@ WHERE a.registration_id=$1 AND c.registration_retired_at IS NULL AND c.registrat
 	}
 	if retiredAt != nil || abandonedAt != nil {
 		return ErrUnauthorized
+	}
+	if err = reserveAgentNonceTx(ctx, tx, cluster, nonce); err != nil {
+		return err
+	}
+	// Expire a stale unapproved decision only within the same transaction that
+	// consumes this request nonce and records its new evidence.
+	if err = expireStalePendingRegistrationRecoveriesTx(ctx, tx, org, cluster, now); err != nil {
+		return err
 	}
 	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('agent-registration:'||$1,0))`, evidence.NewClusterID); err != nil {
 		return err
@@ -493,6 +489,17 @@ func (s *Store) expireStalePendingRegistrationRecoveries(ctx context.Context, or
 	if err != nil {
 		return err
 	}
+	if err = expireStalePendingRegistrationRecoveriesTx(ctx, tx, org, cluster, now); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// expireStalePendingRegistrationRecoveriesTx requires the permanent cluster
+// row to be locked by the caller. Keeping the work in the caller's transaction
+// lets an Agent request consume its nonce atomically with expiry and evidence
+// state changes.
+func expireStalePendingRegistrationRecoveriesTx(ctx context.Context, tx pgx.Tx, org, cluster string, now time.Time) error {
 	rows, err := tx.Query(ctx, `SELECT r.id::text,e.id::text,e.observed_at FROM registration_recoveries r
 JOIN registration_recovery_evidence e ON e.id=r.evidence_id
 WHERE r.organization_id=$1 AND r.cluster_id=$2 AND r.state='PendingApproval'
@@ -533,7 +540,7 @@ FOR UPDATE OF r,e`, org, cluster)
 			return err
 		}
 	}
-	return tx.Commit(ctx)
+	return nil
 }
 
 func (s *Store) GetRegistrationRecovery(ctx context.Context, org, cluster, recoveryID string) (RegistrationRecoveryReview, error) {
@@ -736,13 +743,37 @@ func recoveryMetadata(recoveryID, evidenceID, mode string) json.RawMessage {
 	return data
 }
 
-func (s *Store) RegistrationRecoveryAuthorization(ctx context.Context, registrationID, keyID string) (RegistrationRecoveryBundle, error) {
+func (s *Store) RegistrationRecoveryAuthorization(ctx context.Context, registrationID, keyID, nonce string) (RegistrationRecoveryBundle, error) {
 	var result RegistrationRecoveryBundle
 	var authorizationJSON, evidenceJSON []byte
-	err := s.Pool.QueryRow(ctx, `SELECT r.authorization_json,e.evidence FROM registration_recoveries r
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return result, err
+	}
+	defer tx.Rollback(ctx)
+	var cluster string
+	err = tx.QueryRow(ctx, `SELECT e.cluster_id::text FROM registration_recovery_evidence e
+JOIN registration_recoveries r ON r.evidence_id=e.id
+JOIN clusters c ON c.id=e.cluster_id
+WHERE c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL AND e.new_registration_id=$1 AND e.new_identity_key_id=$2 AND r.state='Authorized' ORDER BY r.approved_at DESC LIMIT 1`, registrationID, keyID).Scan(&cluster)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return result, ErrNotFound
+	}
+	if err != nil {
+		return result, err
+	}
+	var lockedCluster string
+	if err = tx.QueryRow(ctx, `SELECT id::text FROM clusters WHERE id=$1 AND registration_retired_at IS NULL AND registration_abandoned_at IS NULL FOR UPDATE`, cluster).Scan(&lockedCluster); errors.Is(err, pgx.ErrNoRows) {
+		return result, ErrUnauthorized
+	} else if err != nil {
+		return result, err
+	}
+	if err = reserveAgentNonceTx(ctx, tx, cluster, nonce); err != nil {
+		return result, err
+	}
+	err = tx.QueryRow(ctx, `SELECT r.authorization_json,e.evidence FROM registration_recoveries r
 JOIN registration_recovery_evidence e ON e.id=r.evidence_id
-JOIN clusters c ON c.id=r.cluster_id
-WHERE c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL AND e.new_registration_id=$1 AND e.new_identity_key_id=$2 AND r.state='Authorized' ORDER BY r.approved_at DESC LIMIT 1`, registrationID, keyID).Scan(&authorizationJSON, &evidenceJSON)
+WHERE e.cluster_id=$1 AND e.new_registration_id=$2 AND e.new_identity_key_id=$3 AND r.state='Authorized' ORDER BY r.approved_at DESC LIMIT 1`, cluster, registrationID, keyID).Scan(&authorizationJSON, &evidenceJSON)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return result, ErrNotFound
 	}
@@ -755,10 +786,13 @@ WHERE c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL 
 	if err = json.Unmarshal(evidenceJSON, &result.Evidence); err != nil {
 		return result, err
 	}
+	if err = tx.Commit(ctx); err != nil {
+		return RegistrationRecoveryBundle{}, err
+	}
 	return result, nil
 }
 
-func (s *Store) CompleteRegistrationRecovery(ctx context.Context, completion protocol.RegistrationRecoveryCompletion, authenticatedKeyID string) error {
+func (s *Store) CompleteRegistrationRecovery(ctx context.Context, completion protocol.RegistrationRecoveryCompletion, authenticatedKeyID, nonce string) error {
 	if !completion.Validate() {
 		return ErrUnauthorized
 	}
@@ -791,6 +825,9 @@ FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&org, &clusterUID, &generat
 	}
 	if retiredAt != nil || abandonedAt != nil {
 		return ErrUnauthorized
+	}
+	if err = reserveAgentNonceTx(ctx, tx, cluster, nonce); err != nil {
+		return err
 	}
 	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('agent-registration:'||$1,0))`, completion.NewClusterID); err != nil {
 		return err

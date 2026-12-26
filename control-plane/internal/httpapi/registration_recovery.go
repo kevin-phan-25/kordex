@@ -184,7 +184,7 @@ func (s *Server) registrationRecoveryAgent(w http.ResponseWriter, r *http.Reques
 			problem(w, http.StatusBadRequest, "unexpected_body")
 			return true
 		}
-		result, err := recoveryRepo.RegistrationRecoveryAuthorization(r.Context(), registrationID, keyID)
+		result, err := recoveryRepo.RegistrationRecoveryAuthorization(r.Context(), registrationID, keyID, r.Header.Get("X-Kordex-Nonce"))
 		if err != nil {
 			s.failure(w, r, err)
 			return true
@@ -203,7 +203,7 @@ func (s *Server) registrationRecoveryAgent(w http.ResponseWriter, r *http.Reques
 			problem(w, http.StatusUnauthorized, "invalid_replacement_registration_proof")
 			return true
 		}
-		if err := recoveryRepo.RecordRegistrationRecoveryEvidence(r.Context(), evidence); err != nil {
+		if err := recoveryRepo.RecordRegistrationRecoveryEvidence(r.Context(), evidence, r.Header.Get("X-Kordex-Nonce")); err != nil {
 			s.failure(w, r, err)
 			return true
 		}
@@ -224,7 +224,7 @@ func (s *Server) registrationRecoveryAgent(w http.ResponseWriter, r *http.Reques
 		// The request signature proves possession of keyID. The repository
 		// binds that key to the active identity for already-applied retries;
 		// first completion still requires the recovery-authorized candidate key.
-		if err := recoveryRepo.CompleteRegistrationRecovery(r.Context(), completion, keyID); err != nil {
+		if err := recoveryRepo.CompleteRegistrationRecovery(r.Context(), completion, keyID, r.Header.Get("X-Kordex-Nonce")); err != nil {
 			s.failure(w, r, err)
 			return true
 		}

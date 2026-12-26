@@ -91,7 +91,7 @@ func TestSingleOwnerCompromisedKeyRotationAndRegistrationRecovery(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = db.RecordRegistrationRecoveryEvidence(ctx, evidence); err != nil {
+	if err = db.RecordRegistrationRecoveryEvidence(ctx, evidence, store.NewID()); err != nil {
 		t.Fatalf("record independent replacement evidence: %v", err)
 	}
 
@@ -207,11 +207,11 @@ func TestSingleOwnerCompromisedKeyRotationAndRegistrationRecovery(t *testing.T) 
 		t.Fatal(err)
 	}
 	db.RequireTwoPersonRecovery = true
-	if err = db.CompleteRegistrationRecovery(ctx, completion, evidence.NewIdentityKeyID); !errors.Is(err, store.ErrUnauthorized) {
+	if err = db.CompleteRegistrationRecovery(ctx, completion, evidence.NewIdentityKeyID, store.NewID()); !errors.Is(err, store.ErrUnauthorized) {
 		t.Fatalf("single-owner completion bypassed the deployment two-person lock: %v", err)
 	}
 	db.RequireTwoPersonRecovery = false
-	if err = db.CompleteRegistrationRecovery(ctx, completion, evidence.NewIdentityKeyID); err != nil {
+	if err = db.CompleteRegistrationRecovery(ctx, completion, evidence.NewIdentityKeyID, store.NewID()); err != nil {
 		t.Fatalf("policy-authorized single-owner completion failed: %v", err)
 	}
 	staleAgentPublic, staleAgentPrivate, err := ed25519.GenerateKey(rand.Reader)
