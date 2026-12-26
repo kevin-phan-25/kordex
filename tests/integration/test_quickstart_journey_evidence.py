@@ -13,6 +13,7 @@ from tests.integration.quickstart_journey_evidence import (
     keycloak_diagnostic_window_end,
     keycloak_diagnostic_window_start,
     run_browser_aware_status_command,
+    dashboard_cluster_snapshot_baseline,
     summarize_agent_deployment_readiness,
     sanitize_auth_dependency_runtime,
     sanitize_status_evidence,
@@ -59,12 +60,19 @@ class QuickstartStatusEvidenceTests(unittest.TestCase):
         now = datetime(2026, 12, 26, 18, 1, tzinfo=timezone.utc)
         fresh = {"items": [{
             "id": "target", "connected": True,
+            "clusterUid": "private-kubernetes-uid",
+            "snapshotVersion": 18,
             "observedAt": "2026-12-26T18:00:30Z",
             "lastHeartbeatAt": "2026-12-26T18:00:25Z",
         }]}
         result = summarize_dashboard_cluster_freshness(
             200, fresh, cluster_id="target", baseline=baseline, observed_at=now,
+            baseline_snapshot_version=17, expected_cluster_uid="private-kubernetes-uid",
         )
+        self.assertTrue(result["snapshotVersionAdvancedAfterBaseline"])
+        self.assertEqual(result["snapshotVersion"], 18)
+        self.assertTrue(result["clusterUidMatchesBaseline"])
+        self.assertNotIn("private-kubernetes-uid", repr(result))
         self.assertTrue(result["inventoryAdvancedAfterBaseline"])
         self.assertTrue(result["heartbeatAdvancedAfterBaseline"])
         self.assertTrue(result["inventoryCurrent"])
@@ -73,22 +81,81 @@ class QuickstartStatusEvidenceTests(unittest.TestCase):
         self.assertNotIn("target", repr({k: v for k, v in result.items() if k != "clusterIdMatchesExpected"}))
 
         stale = summarize_dashboard_cluster_freshness(
-            200, {"items": [{**fresh["items"][0], "observedAt": "2026-12-26T17:59:59Z"}]},
+            200, {"items": [{**fresh["items"][0], "snapshotVersion": 17,
+                             "observedAt": "2026-12-26T17:59:59Z"}]},
             cluster_id="target", baseline=baseline, observed_at=now,
+            baseline_snapshot_version=17, expected_cluster_uid="private-kubernetes-uid",
         )
+        self.assertFalse(stale["snapshotVersionAdvancedAfterBaseline"])
         self.assertFalse(stale["inventoryAdvancedAfterBaseline"])
         self.assertTrue(stale["heartbeatAdvancedAfterBaseline"])
+
+    def test_snapshot_version_baseline_is_current_and_uid_is_not_retained(self) -> None:
+        now = datetime(2026, 12, 26, 18, 1, tzinfo=timezone.utc)
+        summary, uid = dashboard_cluster_snapshot_baseline(
+            200, {"items": [{
+                "id": "target", "connected": True, "clusterUid": "private-kubernetes-uid",
+                "snapshotVersion": 17, "observedAt": "2026-12-26T18:00:30Z",
+                "lastHeartbeatAt": "2026-12-26T18:00:25Z",
+            }]}, cluster_id="target", observed_at=now,
+        )
+        self.assertEqual(summary["snapshotVersion"], 17)
+        self.assertTrue(summary["clusterUidPresent"])
+        self.assertNotIn(uid, repr(summary))
+        self.assertEqual(uid, "private-kubernetes-uid")
+
+        invalid, invalid_uid = dashboard_cluster_snapshot_baseline(
+            200, {"items": [{"id": "target", "connected": True,
+                             "clusterUid": "private-kubernetes-uid", "snapshotVersion": True,
+                             "observedAt": "2026-12-26T18:00:30Z",
+                             "lastHeartbeatAt": "2026-12-26T18:00:25Z"}]},
+            cluster_id="target", observed_at=now,
+        )
+        self.assertEqual(invalid["failedBoundary"], "inventory_snapshot_version_invalid")
+        self.assertIsNone(invalid_uid)
 
     def test_dashboard_cluster_freshness_fails_closed_on_missing_or_malformed_timestamps(self) -> None:
         baseline = datetime(2026, 12, 26, 18, 0, tzinfo=timezone.utc)
         now = datetime(2026, 12, 26, 18, 1, tzinfo=timezone.utc)
         self.assertEqual(summarize_dashboard_cluster_freshness(
             200, {"items": []}, cluster_id="target", baseline=baseline, observed_at=now,
+            baseline_snapshot_version=1, expected_cluster_uid="uid",
         )["failedBoundary"], "dashboard_inventory_identity")
         self.assertEqual(summarize_dashboard_cluster_freshness(
-            200, {"items": [{"id": "target", "observedAt": "bad", "lastHeartbeatAt": "bad"}]},
+            200, {"items": [{"id": "target", "clusterUid": "uid", "snapshotVersion": 2,
+                             "observedAt": "bad", "lastHeartbeatAt": "bad"}]},
             cluster_id="target", baseline=baseline, observed_at=now,
+            baseline_snapshot_version=1, expected_cluster_uid="uid",
         )["failedBoundary"], "inventory_timestamp_invalid")
+        for malformed in (None, True, -1, 1.0, "2"):
+            with self.subTest(snapshotVersion=malformed):
+                result = summarize_dashboard_cluster_freshness(
+                    200, {"items": [{"id": "target", "clusterUid": "uid",
+                                     "snapshotVersion": malformed,
+                                     "observedAt": "2026-12-26T18:00:30Z",
+                                     "lastHeartbeatAt": "2026-12-26T18:00:25Z"}]},
+                    cluster_id="target", baseline=baseline, observed_at=now,
+                    baseline_snapshot_version=1, expected_cluster_uid="uid",
+                )
+                self.assertEqual(result["failedBoundary"], "inventory_snapshot_version_invalid")
+
+    def test_snapshot_version_is_not_compared_across_uid_generation_change(self) -> None:
+        baseline = datetime(2026, 12, 26, 18, 0, tzinfo=timezone.utc)
+        observed_at = datetime(2026, 12, 26, 18, 1, tzinfo=timezone.utc)
+        for cluster_uid, version in (("new-generation", 1), ("old-generation", 1)):
+            with self.subTest(clusterUid=cluster_uid, version=version):
+                result = summarize_dashboard_cluster_freshness(
+                    200, {"items": [{"id": "target", "connected": True,
+                                     "clusterUid": cluster_uid, "snapshotVersion": version,
+                                     "observedAt": "2026-12-26T18:00:30Z",
+                                     "lastHeartbeatAt": "2026-12-26T18:00:25Z"}]},
+                    cluster_id="target", baseline=baseline, observed_at=observed_at,
+                    baseline_snapshot_version=900, expected_cluster_uid="old-generation",
+                )
+                self.assertEqual(result["failedBoundary"], "inventory_registration_generation_changed")
+                self.assertNotIn("snapshotVersionAdvancedAfterBaseline", result)
+                self.assertNotIn("old-generation", repr(result))
+                self.assertNotIn("new-generation", repr(result))
 
     def test_agent_deployment_readiness_snapshot_is_useful_and_sanitized(self) -> None:
         deployment = {

@@ -97,6 +97,7 @@ from tests.integration.quickstart_journey_evidence import (  # noqa: E402
     keycloak_diagnostic_window_end,
     keycloak_diagnostic_window_start,
     run_browser_aware_status_command,
+    dashboard_cluster_snapshot_baseline,
     write_cli_oidc_failure_fallback,
     sanitize_auth_dependency_runtime,
     sanitize_connectivity_evidence,
@@ -3338,10 +3339,31 @@ def main() -> int:
         else:
             checkpoint_journey("hub_agent_restart", "restart_component_not_selected", {"component": "api"})
         if "agent" in selected:
+            inventory_baseline_page = browser._page(new=True)
+            inventory_baseline_page.goto(install["dashboardUrl"] + "/overview",
+                                         wait_until="domcontentloaded", timeout=30000)
+            inventory_baseline_response = browser._dashboard_api(
+                inventory_baseline_page, "/api/kordex/dashboard/clusters?limit=500",
+                organization_id=install["orgId"],
+            )
             agent_restart_baseline_at = datetime.now(timezone.utc)
+            inventory_baseline, agent_restart_cluster_uid = dashboard_cluster_snapshot_baseline(
+                inventory_baseline_response.get("status"), inventory_baseline_response.get("payload"),
+                cluster_id=spokes[0]["clusterId"], observed_at=agent_restart_baseline_at,
+                maximum_age_seconds=90,
+            )
+            checkpoint_journey("hub_agent_restart", "agent_inventory_snapshot_baseline", inventory_baseline)
+            if inventory_baseline.get("failedBoundary") is not None or agent_restart_cluster_uid is None:
+                raise RuntimeError(
+                    "Could not establish a fresh committed inventory snapshot before Agent restart "
+                    f"(failedBoundary={inventory_baseline.get('failedBoundary') or 'inventory_baseline_invalid'})"
+                )
+            agent_restart_snapshot_version = inventory_baseline["snapshotVersion"]
             checkpoint_journey("hub_agent_restart", "agent_restart_requested", {
                 "clusterId": spokes[0]["clusterId"],
                 "baselineAt": agent_restart_baseline_at.isoformat(),
+                "snapshotVersion": agent_restart_snapshot_version,
+                "clusterUidPresent": True,
             })
             run(["kubectl", "--context", contexts[SPOKES[0]], "-n", "kordex-system", "rollout", "restart", f"deployment/{first_agent_name}"])
             run(["kubectl", "--context", contexts[SPOKES[0]], "-n", "kordex-system", "rollout", "status", f"deployment/{first_agent_name}", "--timeout=180s"], timeout=240)
@@ -3385,13 +3407,15 @@ def main() -> int:
                 final_inventory_summary = summarize_dashboard_cluster_freshness(
                     response.get("status"), response.get("payload"),
                     cluster_id=spokes[0]["clusterId"], baseline=agent_restart_baseline_at,
-                    observed_at=observed_at, maximum_age_seconds=90,
+                    observed_at=observed_at, baseline_snapshot_version=agent_restart_snapshot_version,
+                    expected_cluster_uid=agent_restart_cluster_uid, maximum_age_seconds=90,
                 )
                 if first_inventory_summary is None:
                     first_inventory_summary = final_inventory_summary
                 if final_inventory_summary.get("failedBoundary") is not None:
                     break
                 if (final_inventory_summary.get("connected") is True
+                        and final_inventory_summary.get("snapshotVersionAdvancedAfterBaseline") is True
                         and final_inventory_summary.get("inventoryAdvancedAfterBaseline") is True
                         and final_inventory_summary.get("heartbeatAdvancedAfterBaseline") is True
                         and final_inventory_summary.get("inventoryCurrent") is True
@@ -3404,6 +3428,7 @@ def main() -> int:
                 time.sleep(min(2.0, remaining))
             inventory_convergence = {
                 "clusterRestartBaselineAt": agent_restart_baseline_at.isoformat(),
+                "snapshotVersionBaseline": agent_restart_snapshot_version,
                 "attempts": inventory_attempts,
                 "timeoutSeconds": 120,
                 "elapsedSeconds": round(time.monotonic() - inventory_started, 3),
@@ -3413,6 +3438,7 @@ def main() -> int:
             checkpoint_journey("hub_agent_restart", "restarted_agent_inventory_converged", inventory_convergence)
             if (final_inventory_summary.get("failedBoundary") is not None
                     or final_inventory_summary.get("connected") is not True
+                    or final_inventory_summary.get("snapshotVersionAdvancedAfterBaseline") is not True
                     or final_inventory_summary.get("inventoryAdvancedAfterBaseline") is not True
                     or final_inventory_summary.get("heartbeatAdvancedAfterBaseline") is not True
                     or final_inventory_summary.get("inventoryCurrent") is not True

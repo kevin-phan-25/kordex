@@ -718,11 +718,70 @@ def summarize_dashboard_inventory_observation(
     }
 
 
+def dashboard_cluster_snapshot_baseline(
+    http_status: object, payload: object, *, cluster_id: str, observed_at: datetime,
+    maximum_age_seconds: float = 90.0,
+) -> tuple[dict[str, Any], str | None]:
+    """Capture a current committed snapshot high-water and keep the UID out of evidence."""
+    if type(http_status) is not int:
+        return {"apiStatus": None, "failedBoundary": "dashboard_inventory_transport"}, None
+    if http_status != 200:
+        boundary = "dashboard_session_expired" if http_status == 401 else (
+            "dashboard_authorization" if http_status == 403 else "dashboard_inventory_api"
+        )
+        return {"apiStatus": http_status, "failedBoundary": boundary}, None
+    if not isinstance(payload, Mapping) or not isinstance(payload.get("items"), list):
+        return {"apiStatus": http_status, "failedBoundary": "dashboard_inventory_payload_invalid"}, None
+    matches = [row for row in payload["items"] if isinstance(row, Mapping) and row.get("id") == cluster_id]
+    if len(matches) != 1:
+        return {"apiStatus": http_status, "matchedClusterCount": len(matches),
+                "failedBoundary": "dashboard_inventory_identity"}, None
+    row = matches[0]
+    version = row.get("snapshotVersion")
+    if type(version) is not int or version < 0:
+        return {"apiStatus": http_status, "matchedClusterCount": 1,
+                "failedBoundary": "inventory_snapshot_version_invalid"}, None
+    uid = row.get("clusterUid")
+    if not isinstance(uid, str) or not uid:
+        return {"apiStatus": http_status, "matchedClusterCount": 1,
+                "failedBoundary": "inventory_cluster_uid_invalid"}, None
+    inventory_at = _safe_timestamp(row.get("observedAt"))
+    heartbeat_at = _safe_timestamp(row.get("lastHeartbeatAt"))
+    if inventory_at is None:
+        return {"apiStatus": http_status, "matchedClusterCount": 1,
+                "failedBoundary": "inventory_timestamp_invalid"}, None
+    if heartbeat_at is None:
+        return {"apiStatus": http_status, "matchedClusterCount": 1,
+                "failedBoundary": "heartbeat_timestamp_invalid"}, None
+    summary = {
+        "apiStatus": http_status,
+        "matchedClusterCount": 1,
+        "connected": row.get("connected") is True,
+        "snapshotVersion": version,
+        "clusterUidPresent": True,
+        "inventoryCurrent": _timestamp_is_current(inventory_at, observed_at, maximum_age_seconds),
+        "heartbeatCurrent": _timestamp_is_current(heartbeat_at, observed_at, maximum_age_seconds),
+        "failedBoundary": None,
+    }
+    if (summary["connected"] is not True or summary["inventoryCurrent"] is not True
+            or summary["heartbeatCurrent"] is not True):
+        summary["failedBoundary"] = "inventory_snapshot_baseline_not_current"
+        return summary, None
+    return summary, uid
+
+
 def summarize_dashboard_cluster_freshness(
     http_status: object, payload: object, *, cluster_id: str, baseline: datetime,
-    observed_at: datetime, maximum_age_seconds: float = 90.0,
+    observed_at: datetime, baseline_snapshot_version: int,
+    expected_cluster_uid: str, maximum_age_seconds: float = 90.0,
 ) -> dict[str, Any]:
-    """Allowlist one cluster's committed inventory/heartbeat freshness without retaining its payload."""
+    """Allowlist one committed snapshot generation and its inventory freshness."""
+    if type(baseline_snapshot_version) is not int or baseline_snapshot_version < 0:
+        return {"apiStatus": http_status if type(http_status) is int else None,
+                "failedBoundary": "inventory_snapshot_baseline_invalid"}
+    if not isinstance(expected_cluster_uid, str) or not expected_cluster_uid:
+        return {"apiStatus": http_status if type(http_status) is int else None,
+                "failedBoundary": "inventory_cluster_uid_baseline_invalid"}
     if type(http_status) is not int:
         return {"apiStatus": None, "failedBoundary": "dashboard_inventory_transport"}
     if http_status != 200:
@@ -737,6 +796,25 @@ def summarize_dashboard_cluster_freshness(
         return {"apiStatus": http_status, "matchedClusterCount": len(matches),
                 "failedBoundary": "dashboard_inventory_identity"}
     row = matches[0]
+    snapshot_version = row.get("snapshotVersion")
+    if type(snapshot_version) is not int or snapshot_version < 0:
+        return {"apiStatus": http_status, "matchedClusterCount": 1,
+                "failedBoundary": "inventory_snapshot_version_invalid"}
+    cluster_uid = row.get("clusterUid")
+    if not isinstance(cluster_uid, str) or not cluster_uid:
+        return {"apiStatus": http_status, "matchedClusterCount": 1,
+                "failedBoundary": "inventory_cluster_uid_invalid"}
+    if cluster_uid != expected_cluster_uid:
+        return {"apiStatus": http_status, "matchedClusterCount": 1,
+                "clusterUidMatchesBaseline": False,
+                "failedBoundary": "inventory_registration_generation_changed"}
+    if snapshot_version < baseline_snapshot_version:
+        # Enrollment/recovery resets this high-water mark. Do not compare the
+        # new epoch with the old one or treat a lower value as a fresh restart
+        # report; this journey expects the existing Agent registration.
+        return {"apiStatus": http_status, "matchedClusterCount": 1,
+                "clusterUidMatchesBaseline": True, "snapshotVersion": snapshot_version,
+                "failedBoundary": "inventory_registration_generation_changed"}
     inventory_at = _safe_timestamp(row.get("observedAt"))
     heartbeat_at = _safe_timestamp(row.get("lastHeartbeatAt"))
     if inventory_at is None:
@@ -749,7 +827,10 @@ def summarize_dashboard_cluster_freshness(
         "apiStatus": http_status,
         "matchedClusterCount": 1,
         "clusterIdMatchesExpected": True,
+        "clusterUidMatchesBaseline": True,
         "connected": row.get("connected") is True,
+        "snapshotVersion": snapshot_version,
+        "snapshotVersionAdvancedAfterBaseline": snapshot_version > baseline_snapshot_version,
         "inventoryObservedAt": inventory_at,
         "heartbeatObservedAt": heartbeat_at,
         "inventoryAdvancedAfterBaseline": _timestamp_is_after(inventory_at, baseline),
