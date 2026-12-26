@@ -1,10 +1,11 @@
 import Link from 'next/link'
-import {ArrowLeft} from 'lucide-react'
+import {AlertTriangle, ArrowLeft} from 'lucide-react'
 import {Shell} from '../../components/shell'
 import {PageHeader} from '../../components/ui'
 import {HubTransferWorkflow} from '../../components/hub-transfer-workflow'
 import {api} from '../../lib/api'
 import {apiURL, publicBrand, publicEdition, requireSession} from '../../lib/auth'
+import {assessPageCompleteness} from '../../lib/inventory-completeness'
 import {fetchManagementNoRedirect} from '../../lib/proxy'
 import type {Cluster, Fleet, Page, Site} from '../../lib/types'
 
@@ -34,6 +35,10 @@ export default async function HubTransferPage({searchParams}: {searchParams: Pro
     loadLocalHubTransferKey(),
   ])
   const canTransfer = session.role === 'administrator'
+  const partialItems: string[] = []
+  if (clusters.status === 'fulfilled' && assessPageCompleteness(clusters.value, 500).potentiallyIncomplete) partialItems.push('clusters (500 limit reached)')
+  if (fleets.status === 'fulfilled' && assessPageCompleteness(fleets.value, 500).potentiallyIncomplete) partialItems.push('fleets (500 limit reached)')
+  if (sites.status === 'fulfilled' && assessPageCompleteness(sites.value, 500).potentiallyIncomplete) partialItems.push('sites (500 limit reached)')
   return <Shell
     brand={publicBrand()}
     edition={publicEdition()}
@@ -48,6 +53,12 @@ export default async function HubTransferPage({searchParams}: {searchParams: Pro
       actions={<Link className="button" href={query.clusterId ? `/fleet/clusters/${encodeURIComponent(query.clusterId)}` : '/clusters'}><ArrowLeft size={14}/>Clusters</Link>}
     />
     <div className="banner warning" role="status">This is a two-Hub administrative workflow. Source relinquishment and destination activation require distinct authorized approvers, fresh step-up authentication, a live quiescent cluster, and destination transport credentials. The Agent remains observe-only unless separately authorized.</div>
+    {partialItems.length > 0 && (
+      <div className="banner warning" role="status">
+        <AlertTriangle size={15} aria-hidden="true" />
+        <span><strong>Partial directory loaded:</strong> {partialItems.join(', ')}. Additional registrations may exist beyond the first 500 records.</span>
+      </div>
+    )}
     {clusters.status === 'fulfilled' && fleets.status === 'fulfilled' && sites.status === 'fulfilled'
       ? <HubTransferWorkflow
           organizationId={session.organizationID}

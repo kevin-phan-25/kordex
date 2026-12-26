@@ -261,13 +261,15 @@ test('older Hub responses without total/hasMore and newer Hub responses with tot
   assert.equal(offsetSlice.reason, 'partial_offset_slice')
 })
 
-test('connect-cluster wizard removes unsupported universal distribution and OpenShift claims', () => {
+test('connect-cluster wizard and onboarding page remove unsupported universal distribution and OpenShift claims', () => {
   const srcRoot = resolve(import.meta.dirname, '..', 'src')
   const wizard = readFileSync(resolve(srcRoot, 'components/connect-cluster-wizard.tsx'), 'utf8')
+  const connectPage = readFileSync(resolve(srcRoot, 'app/connect-cluster/page.tsx'), 'utf8')
 
   assert.doesNotMatch(wizard, /Works with any Kubernetes distribution/i)
   assert.doesNotMatch(wizard, /Distribution and OS are discovered automatically/i)
   assert.doesNotMatch(wizard, /Self-managed \(K3s, kubeadm, RKE2, OpenShift/i)
+  assert.doesNotMatch(connectPage, /register any Kubernetes cluster/i)
 
   assert.match(wizard, /Architecturally compatible with standard Kubernetes APIs/i)
   assert.match(wizard, /Observer registration/i)
@@ -276,16 +278,63 @@ test('connect-cluster wizard removes unsupported universal distribution and Open
   assert.match(wizard, /OpenShift restricted SCC compatibility.*remain unqualified/i)
 })
 
+test('larger synthetic inventory fixtures (1,000 / 5,000 / 10,000 nodes and 250 / 500 clusters) preserve fail-closed partial semantics', () => {
+  for (const totalNodes of [1000, 5000, 10000]) {
+    // Only the first 500 nodes are loaded; the final node in the fleet is NotReady.
+    const page1 = Array.from({length: 500}, (_, idx) => makeNode(idx + 1, {ready: true}))
+    const legacy = assessPageCompleteness({items: page1, limit: 500, offset: 0}, 500)
+    assert.equal(legacy.potentiallyIncomplete, true)
+
+    const withTotal = assessPageCompleteness({items: page1, limit: 500, offset: 0, total: totalNodes}, 500)
+    assert.equal(withTotal.potentiallyIncomplete, true)
+    assert.equal(withTotal.reason, 'total_exceeds_loaded')
+
+    const readiness = summarizeClusterNodeReadiness(
+      makeCluster(1, {
+        connected: true,
+        compatibility: {status: 'Unknown', distributionHints: [], nodeCount: totalNodes, distinctOSImages: 1, distinctArchitectures: 1, reasonCodes: []},
+      }),
+      page1,
+      false,
+    )
+    assert.equal(readiness.status, 'Partial')
+    assert.equal(readiness.canClaimAllReady, false)
+    assert.equal(readiness.knownReady, 500)
+    assert.equal(readiness.unobservedCount, totalNodes - 500)
+
+    // Final server-paginated slice (offset = totalNodes - 50, limit = 50) never claims whole-fleet completeness
+    const tailSlice = Array.from({length: 50}, (_, idx) => makeNode(totalNodes - 49 + idx, {ready: idx !== 49}))
+    const tailCompleteness = assessPageCompleteness({items: tailSlice, limit: 50, offset: totalNodes - 50}, 50)
+    assert.equal(tailCompleteness.complete, false)
+    assert.equal(tailCompleteness.potentiallyIncomplete, true)
+    assert.equal(tailCompleteness.reason, 'partial_offset_slice')
+  }
+
+  // 250 clusters with limit 500 is provably complete; 500 clusters without total fails closed as potentially incomplete
+  const clusters250 = Array.from({length: 250}, (_, idx) => makeCluster(idx + 1))
+  assert.equal(assessPageCompleteness({items: clusters250, limit: 500, offset: 0}, 500).complete, true)
+
+  const clusters500 = Array.from({length: 500}, (_, idx) => makeCluster(idx + 1))
+  const lookup501 = resolveClusterLookup({items: clusters500, limit: 500, offset: 0}, makeCluster(501).id, 500)
+  assert.equal(lookup501.kind, 'incomplete_lookup')
+})
+
 test('all affected Dashboard inventory surfaces wire completeness checks and fail-closed warnings', () => {
   const srcRoot = resolve(import.meta.dirname, '..', 'src')
   const nodesPage = readFileSync(resolve(srcRoot, 'app/nodes/page.tsx'), 'utf8')
   const clustersPage = readFileSync(resolve(srcRoot, 'app/clusters/page.tsx'), 'utf8')
   const clusterDetail = readFileSync(resolve(srcRoot, 'app/fleet/clusters/[id]/page.tsx'), 'utf8')
+  const identityRecovery = readFileSync(resolve(srcRoot, 'app/recovery/identity/page.tsx'), 'utf8')
   const campaignForm = readFileSync(resolve(srcRoot, 'components/campaign-form.tsx'), 'utf8')
   const newCampaign = readFileSync(resolve(srcRoot, 'app/campaigns/new/page.tsx'), 'utf8')
+  const campaignsPage = readFileSync(resolve(srcRoot, 'app/campaigns/page.tsx'), 'utf8')
+  const campaignDetail = readFileSync(resolve(srcRoot, 'app/campaigns/[id]/page.tsx'), 'utf8')
+  const connectPage = readFileSync(resolve(srcRoot, 'app/connect-cluster/page.tsx'), 'utf8')
+  const hubTransfer = readFileSync(resolve(srcRoot, 'app/hub-transfer/page.tsx'), 'utf8')
   const policiesPage = readFileSync(resolve(srcRoot, 'app/policies/page.tsx'), 'utf8')
   const adminPage = readFileSync(resolve(srcRoot, 'app/settings/admin/page.tsx'), 'utf8')
   const settingsPage = readFileSync(resolve(srcRoot, 'app/settings/page.tsx'), 'utf8')
+  const recoveryPage = readFileSync(resolve(srcRoot, 'app/recovery/page.tsx'), 'utf8')
 
   assert.match(nodesPage, /assessPageCompleteness/)
   assert.match(nodesPage, /Partial inventory page loaded/)
@@ -293,12 +342,20 @@ test('all affected Dashboard inventory surfaces wire completeness checks and fai
   assert.match(clustersPage, /Partial inventory loaded/)
   assert.match(clusterDetail, /resolveClusterLookup/)
   assert.match(clusterDetail, /Cluster lookup incomplete/)
+  assert.match(identityRecovery, /resolveClusterLookup/)
+  assert.match(identityRecovery, /Cluster lookup incomplete/)
   assert.match(campaignForm, /assessPlannerClusterInventory/)
   assert.match(campaignForm, /Select all blocked \(partial inventory\)/)
   assert.match(campaignForm, /previewMatchesSelectedNodes/)
   assert.match(newCampaign, /assessPageCompleteness/)
   assert.doesNotMatch(newCampaign, /offset <= 100000/)
+  assert.match(campaignsPage, /Partial operations inventory loaded/)
+  assert.match(campaignDetail, /Partial campaign view/)
+  assert.doesNotMatch(campaignDetail, /\|\|'All eligible workers'/)
+  assert.match(connectPage, /Partial directory loaded/)
+  assert.match(hubTransfer, /Partial directory loaded/)
   assert.match(policiesPage, /Partial policy inventory/)
   assert.match(adminPage, /policyExclusionsIncomplete/)
   assert.match(settingsPage, /Partial inventory loaded/)
+  assert.match(recoveryPage, /Partial cluster directory/)
 })

@@ -9,6 +9,7 @@ import type {Cluster,Operation,Page} from '../../lib/types'
 import {date,relative,shortID} from '../../lib/format'
 import {explainBlockerCode} from '../../lib/safety-visibility'
 import {extractOperationSignedEvidence} from '../../lib/operation-evidence'
+import {assessPageCompleteness} from '../../lib/inventory-completeness'
 import {summarizeFleetRecovery} from '../../lib/agent-recovery'
 
 export const dynamic='force-dynamic'
@@ -28,9 +29,10 @@ export default async function RecoveryPage({searchParams}:{searchParams:Promise<
     api<Page<Cluster>>(session,'/dashboard/clusters?limit=500'),
   ])
   const clusterNames=new Map(clusters.items.map(cluster=>[cluster.id,cluster.name]))
+  const clustersPartial=assessPageCompleteness(clusters,500).potentiallyIncomplete
   const fleetRecovery=summarizeFleetRecovery(clusters.items)
   const hasPrevious=offset>0
-  const hasNext=operations.items.length===pageSize
+  const hasNext=operations.items.length===pageSize || operations.hasMore===true
   const previousOffset=Math.max(0,offset-pageSize)
   const nextOffset=offset+pageSize
   return <Shell brand={publicBrand()} edition={publicEdition()} identity={{name:session.name,email:session.email,role:session.role,subject:session.sub}} organization={session.organizationID} organizationName={session.organizationName}>
@@ -55,9 +57,12 @@ export default async function RecoveryPage({searchParams}:{searchParams:Promise<
           {fleetRecovery.expiringSoonCount>0&&<span className="status amber">{fleetRecovery.expiringSoonCount} expiring soon</span>}
           {fleetRecovery.unknownIdentityCount>0&&<span className="status amber">{fleetRecovery.unknownIdentityCount} unknown identity</span>}
           {fleetRecovery.disconnectedCount>0&&<span className="status amber">{fleetRecovery.disconnectedCount} disconnected</span>}
-          <span className="status green">{fleetRecovery.healthyCount} / {fleetRecovery.totalClusters} healthy</span>
+          {clustersPartial
+            ? <span className="status amber">{fleetRecovery.healthyCount} / {fleetRecovery.totalClusters} loaded healthy (partial)</span>
+            : <span className="status green">{fleetRecovery.healthyCount} / {fleetRecovery.totalClusters} healthy</span>}
         </div>
       </div>
+      {clustersPartial&&<div className="card-body" style={{paddingBottom:0}}><div className="banner warning" role="status"><strong>Partial cluster directory:</strong> Loaded 500 clusters without completeness confirmation. Additional clusters with expired, revoked, or disconnected identities may exist beyond this slice.</div></div>}
       <div className="table-wrap"><table><thead><tr><th>Cluster</th><th>Identity and expiry</th><th>Recovery guidance</th><th>Guided runbook</th></tr></thead><tbody>
         {fleetRecovery.attentionClusters.map(item=><tr key={item.clusterId}>
           <td>
@@ -92,7 +97,7 @@ export default async function RecoveryPage({searchParams}:{searchParams:Promise<
             </details>
           </td>
         </tr>)}
-      </tbody></table>{!fleetRecovery.attentionClusters.length&&<div className="empty"><strong>All enrolled clusters have healthy Agent identities</strong>Expired, revoked, expiring-soon, or disconnected clusters will appear here with guided recovery steps.</div>}</div>
+      </tbody></table>{!fleetRecovery.attentionClusters.length&&<div className="empty"><strong>{clustersPartial?'No identity issues in first 500 loaded clusters (inventory may be incomplete)':'All enrolled clusters have healthy Agent identities'}</strong>Expired, revoked, expiring-soon, or disconnected clusters will appear here with guided recovery steps.</div>}</div>
     </section>
     <section className="card">
       <div className="table-wrap"><table><thead><tr><th>Operation and node</th><th>Cluster</th><th>Phase and reason</th><th>Last evidence</th><th>Review</th></tr></thead><tbody>

@@ -1,26 +1,52 @@
 import Link from 'next/link'
 import {notFound,redirect} from 'next/navigation'
-import {ArrowLeft} from 'lucide-react'
+import {AlertTriangle,ArrowLeft,Server} from 'lucide-react'
 import {Shell} from '../../../components/shell'
+import {EmptyState} from '../../../components/ui'
 import {IdentityRecoveryWorkflow,type IdentityRecoveryReview} from '../../../components/identity-recovery-workflow'
 import {api,APIError} from '../../../lib/api'
 import {publicBrand,publicEdition,requireSession} from '../../../lib/auth'
+import {resolveClusterLookup} from '../../../lib/inventory-completeness'
 import type {Cluster,Page,Role} from '../../../lib/types'
 
 export const dynamic='force-dynamic'
 export const metadata={title:'Agent identity recovery'}
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+const CLUSTERS_LIMIT=500
 
 export default async function IdentityRecoveryPage({searchParams}:{searchParams:Promise<{clusterId?:string;recoveryId?:string}>}){
   const[session,query]=await Promise.all([requireSession(),searchParams])
-  if(!query.clusterId||!uuid.test(query.clusterId))redirect('/fleet?tab=clusters')
+  if(!query.clusterId||!uuid.test(query.clusterId))redirect('/clusters')
   if(query.recoveryId&&!uuid.test(query.recoveryId))notFound()
   let cluster:Cluster|undefined
+  let lookupIncomplete=false
+  let lookupUnavailable=false
   try{
-    const clusters=await api<Page<Cluster>>(session,'/dashboard/clusters?limit=500')
-    cluster=clusters.items.find(item=>item.id===query.clusterId)
-  }catch{cluster=undefined}
-  if(!cluster)notFound()
+    const clusters=await api<Page<Cluster>>(session,`/dashboard/clusters?limit=${CLUSTERS_LIMIT}`)
+    const lookup=resolveClusterLookup(clusters,query.clusterId,CLUSTERS_LIMIT)
+    if(lookup.kind==='found')cluster=lookup.cluster
+    else if(lookup.kind==='incomplete_lookup')lookupIncomplete=true
+  }catch{lookupUnavailable=true}
+  if(!cluster&&!lookupIncomplete&&!lookupUnavailable)notFound()
+  if(!cluster){
+    return <Shell brand={publicBrand()} edition={publicEdition()} identity={{name:session.name,email:session.email,role:session.role,subject:session.sub}} organization={session.organizationID} organizationName={session.organizationName}>
+      <div className="eyebrow">INFRASTRUCTURE / IDENTITY RECOVERY</div>
+      <div className="page-title-row"><div><h1 className="page-title">Agent identity recovery</h1><p className="page-subtitle">Cluster lookup could not confirm registration state.</p></div><Link className="button" href="/clusters"><ArrowLeft size={14}/>Clusters</Link></div>
+      <section className="card">
+        <div className="card-body">
+          <div className="banner warning" role="status" style={{marginBottom:14}}>
+            <AlertTriangle size={15}/>
+            <span>
+              {lookupIncomplete
+                ? <><strong>Cluster lookup incomplete:</strong> Cluster <code className="monospace">{query.clusterId}</code> was not present in the first {CLUSTERS_LIMIT} loaded records, and completeness could not be established. This does not confirm that the cluster does not exist; direct cluster-ID lookup requires a Core API endpoint.</>
+                : 'Cluster inventory is temporarily unavailable. Check API health and retry before starting recovery.'}
+            </span>
+          </div>
+          <EmptyState title={lookupIncomplete?'Cluster not in first 500 loaded records':'Cluster inventory unavailable'} description="Return to Clusters or retry once direct cluster lookup or connectivity is available." icon={<Server size={16}/>} action={<Link className="button primary" href="/clusters">Back to clusters</Link>}/>
+        </div>
+      </section>
+    </Shell>
+  }
   let review:IdentityRecoveryReview|undefined
   let error=''
   if(query.recoveryId){

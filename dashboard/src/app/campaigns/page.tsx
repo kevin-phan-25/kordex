@@ -7,6 +7,7 @@ import {api} from '../../lib/api'
 import {publicBrand, publicEdition, requireSession} from '../../lib/auth'
 import type {Campaign, Cluster, Page} from '../../lib/types'
 import {date, relative, shortID} from '../../lib/format'
+import {assessPageCompleteness} from '../../lib/inventory-completeness'
 import {buildMaintenanceTaskBoard} from '../../lib/maintenance-tasks'
 
 export const dynamic = 'force-dynamic'
@@ -28,10 +29,12 @@ export default async function CampaignList({
 }) {
   const [session, query] = await Promise.all([requireSession(), searchParams])
   let runs: Campaign[] = []
+  let runsPartial = false
   let unavailable = false
   try {
     const page = await api<Page<Campaign>>(session, '/campaigns?limit=100')
     runs = page.items
+    runsPartial = assessPageCompleteness(page, 100).potentiallyIncomplete
   } catch {
     unavailable = true
   }
@@ -42,9 +45,12 @@ export default async function CampaignList({
     : runs
   const canPlan = ['administrator', 'operator'].includes(session.role)
   let clusters: Cluster[] = []
+  let clustersPartial = false
   let clusterInventoryUnavailable = false
   try {
-    clusters = (await api<Page<Cluster>>(session, '/dashboard/clusters?limit=500')).items
+    const clusterPage = await api<Page<Cluster>>(session, '/dashboard/clusters?limit=500')
+    clusters = clusterPage.items
+    clustersPartial = assessPageCompleteness(clusterPage, 500).potentiallyIncomplete
   } catch {
     clusterInventoryUnavailable = true
   }
@@ -116,6 +122,19 @@ export default async function CampaignList({
       <SafetyGateNotice>
         Blocked operations stop automatically at cluster-local safety gates. Uncertain executions retain concurrency reservations until terminal recovery is verified.
       </SafetyGateNotice>
+
+      {(runsPartial || clustersPartial) && (
+        <div className="banner warning" role="status">
+          <AlertTriangle size={15} aria-hidden="true" />
+          <span>
+            <strong>Partial operations inventory loaded:</strong>{' '}
+            {[
+              runsPartial ? 'operations list reached 100 records without completeness confirmation' : '',
+              clustersPartial ? 'cluster directory reached 500 records without completeness confirmation' : '',
+            ].filter(Boolean).join('; ')}. Counts below reflect only loaded records, not authoritative fleet totals.
+          </span>
+        </div>
+      )}
 
       <div className="metrics-grid" aria-label="Operations summary">
         <StatTile

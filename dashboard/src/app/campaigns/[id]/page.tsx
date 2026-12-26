@@ -12,6 +12,7 @@ import type {Approval,Campaign,CampaignEvent,Page,Target} from '../../../lib/typ
 import {approvalBlockedByParticipation} from '../../../lib/campaign-approval'
 import {campaignWindowStatus} from '../../../lib/campaign-window'
 import {date,dateInTimeZone,shortID} from '../../../lib/format'
+import {assessPageCompleteness} from '../../../lib/inventory-completeness'
 import {explainBlockerCode} from '../../../lib/safety-visibility'
 
 export const dynamic='force-dynamic'
@@ -26,6 +27,8 @@ export default async function CampaignDetail({params}:{params:Promise<{id:string
     api<Page<{id:string;name:string}>>(session,'/dashboard/clusters?limit=500').catch(()=>({items:[],limit:500,offset:0})),
   ])
   const clusterNames=new Map(clusters.items.map(cluster=>[cluster.id,cluster.name]))
+  const targetsPartial=assessPageCompleteness(targets,200).potentiallyIncomplete||targets.items.length<campaign.progress.total
+  const approvalsPartial=assessPageCompleteness(approvals,100).potentiallyIncomplete
   let events: CampaignEvent[] | undefined
   let eventsComplete = false
   try {
@@ -80,10 +83,11 @@ export default async function CampaignDetail({params}:{params:Promise<{id:string
 
     <div className="grid-two">
       <section className="card">
-        <div className="card-head"><div><h2 className="card-title">Target snapshot</h2><div className="card-description">Immutable nodes selected when the campaign started</div></div><span className="status blue">{targets.items.length} shown</span></div>
+        <div className="card-head"><div><h2 className="card-title">Target snapshot</h2><div className="card-description">Immutable nodes selected when the campaign started</div></div><span className="status blue">{targets.items.length}{targetsPartial?` of ${campaign.progress.total} shown (partial)`:' shown'}</span></div>
         <div className="card-body">
+          {(targetsPartial||approvalsPartial)&&<div className="banner warning" role="status" style={{marginBottom:14}}><strong>Partial campaign view:</strong> {[targetsPartial?`showing ${targets.items.length} of ${campaign.progress.total} target nodes (limit 200)`:'',approvalsPartial?'approval list reached 100 records without completeness confirmation':''].filter(Boolean).join('; ')}. Stage cards below summarize only loaded targets; top-level KPI tiles use Hub campaign progress totals.</div>}
           <div className="detail-stats">
-            <div><div className="detail-stat-label">Selector</div><div className="detail-stat-value monospace">{campaign.spec.selection.nodeSelector||'All eligible workers'}</div></div>
+            <div><div className="detail-stat-label">Selector</div><div className="detail-stat-value monospace">{campaign.spec.selection.nodeSelector||(campaign.spec.action==='UpgradeK3s'?'Whole-cluster K3s snapshot':'Hub-resolved policy selector')}</div></div>
             <div><div className="detail-stat-label">Approval</div><div className="detail-stat-value">{campaign.spec.approvalMode}</div></div>
             <div><div className="detail-stat-label">Action</div><div className="detail-stat-value">{campaign.spec.action}</div></div>
           </div>
