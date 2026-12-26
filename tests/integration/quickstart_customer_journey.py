@@ -74,6 +74,7 @@ from tests.integration.quickstart_restart_matrix import (  # noqa: E402
     classify_port_forward_error,
     classify_management_request_failure,
     classify_management_probe_exception,
+    management_probe_failure_snapshot,
     keycloak_variant,
     LoopbackHTTPSConnection,
     management_preflight_gate,
@@ -347,6 +348,7 @@ def keycloak_database_health_snapshot(
     forward_stderr = bytearray()
     forward_stderr_thread: threading.Thread | None = None
     failure_snapshot: dict[str, Any] | None = None
+    probe_stage = "allocate_loopback_port"
 
     def drain_forward_stderr(stream: Any) -> None:
         while True:
@@ -361,6 +363,7 @@ def keycloak_database_health_snapshot(
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             port = listener.getsockname()[1]
+        probe_stage = "launch_port_forward"
         forward = subprocess.Popen(
             ["kubectl", "--context", context, "-n", NAMESPACE, "port-forward",
              "--address=127.0.0.1", "deployment/kordex-keycloak", f"{port}:9000"],
@@ -370,6 +373,7 @@ def keycloak_database_health_snapshot(
             target=drain_forward_stderr, args=(forward.stderr,), daemon=True,
         )
         forward_stderr_thread.start()
+        probe_stage = "await_port_forward_listener"
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             if forward.poll() is not None:
@@ -390,6 +394,7 @@ def keycloak_database_health_snapshot(
             }
             return failure_snapshot
 
+        probe_stage = "create_verified_tls_context"
         tls = ssl.create_default_context(cafile=str(STATE / "pki/ca.crt"))
 
         def read_https(path: str, maximum: int) -> tuple[int, bytes]:
@@ -400,6 +405,7 @@ def keycloak_database_health_snapshot(
                 response = client.getresponse()
                 return response.status, response.read(maximum + 1)
 
+        probe_stage = "request_readiness"
         health_code, health_body = read_https("/health/ready", 64 * 1024)
         if health_code not in {200, 503}:
             return {"mode": "db-health", "querySucceeded": False,
@@ -408,16 +414,19 @@ def keycloak_database_health_snapshot(
         if len(health_body) > 64 * 1024:
             return {"mode": "db-health", "querySucceeded": False, "failureClass": "health_response_too_large",
                     "tlsVerified": True, "healthHttpStatus": health_code}
+        probe_stage = "parse_readiness"
         try:
             json.loads(health_body)
         except (UnicodeDecodeError, json.JSONDecodeError):
             return {"mode": "db-health", "querySucceeded": False, "failureClass": "invalid_health_json",
                     "tlsVerified": True, "healthHttpStatus": health_code}
+        probe_stage = "summarize_readiness"
         try:
             health_summary = summarize_keycloak_health(health_code, health_body)
         except ValueError:
             return {"mode": "db-health", "querySucceeded": False, "failureClass": "invalid_health_response_structure",
                     "tlsVerified": True, "healthHttpStatus": health_code}
+        probe_stage = "request_bounded_metrics"
         metrics_code, metrics_body = read_https("/metrics", 1024 * 1024)
         if metrics_code != 200:
             return {"mode": "db-health", "querySucceeded": False,
@@ -432,6 +441,7 @@ def keycloak_database_health_snapshot(
                     "tlsVerified": True, "healthHttpStatus": health_code,
                     "databaseCheckPresent": health_summary["databaseCheckPresent"],
                     "databaseCheckStatus": health_summary["databaseCheckStatus"]}
+        probe_stage = "summarize_pool_metrics"
         try:
             metric_totals = summarize_agroal_metrics(metrics_body)
         except ValueError:
@@ -474,6 +484,7 @@ def keycloak_database_health_snapshot(
             # Keep the same private port-forward alive while checking that the
             # HTTPS listener rejects cleartext; otherwise a closed local port
             # would produce a false negative-control result.
+            probe_stage = "run_negative_controls"
             snapshot["negativeControls"] = keycloak_management_negative_controls(port)
         failure_snapshot = snapshot
         return snapshot
@@ -505,7 +516,15 @@ def keycloak_database_health_snapshot(
                             "failureClass": classify_management_request_failure(exc),
                             "managementConnectAddress": "127.0.0.1", "tlsServerName": "keycloak.localhost"}
         return failure_snapshot
+    except Exception as exc:
+        # Keep the exception payload private while making the failing probe
+        # boundary actionable in the retained sanitized artifact.
+        failure_snapshot = management_probe_failure_snapshot(exc, probe_stage)
+        return failure_snapshot
     finally:
+        if failure_snapshot is not None:
+            failure_snapshot.setdefault("probeStage", probe_stage)
+        probe_stage = "cleanup_port_forward"
         process = forward
         if process is not None:
             process_state = "alive" if process.poll() is None else "exited"

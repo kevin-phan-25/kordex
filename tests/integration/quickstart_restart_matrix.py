@@ -28,6 +28,19 @@ PORT_FORWARD_ERROR_CATEGORIES = {
     "port_forward_remote_target_refused",
     "port_forward_remote_stream_failed",
 }
+MANAGEMENT_PROBE_STAGES = {
+    "allocate_loopback_port",
+    "launch_port_forward",
+    "await_port_forward_listener",
+    "create_verified_tls_context",
+    "request_readiness",
+    "parse_readiness",
+    "summarize_readiness",
+    "request_bounded_metrics",
+    "summarize_pool_metrics",
+    "run_negative_controls",
+    "cleanup_port_forward",
+}
 
 
 class LoopbackHTTPSConnection(http.client.HTTPSConnection):
@@ -87,6 +100,17 @@ def classify_management_probe_exception(error: BaseException) -> str:
     if request_category != "management_request_failed":
         return request_category
     return "management_probe_internal_error"
+
+
+def management_probe_failure_snapshot(error: BaseException, stage: object) -> dict[str, object]:
+    """Retain only a fixed exception class and an allowlisted probe boundary."""
+    safe_stage = stage if isinstance(stage, str) and stage in MANAGEMENT_PROBE_STAGES else "unknown_probe_stage"
+    return {
+        "mode": "db-health",
+        "querySucceeded": False,
+        "failureClass": classify_management_probe_exception(error),
+        "probeStage": safe_stage,
+    }
 
 
 def classify_management_http_failure(endpoint: str, status_code: int) -> str:

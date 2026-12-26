@@ -22,6 +22,7 @@ from tests.integration.quickstart_restart_matrix import (
     management_preflight_only,
     management_preflight_gate,
     management_preflight_result_allows_full_journey,
+    management_probe_failure_snapshot,
 )
 
 
@@ -182,6 +183,22 @@ class QuickstartRestartMatrixTests(unittest.TestCase):
                 self.assertEqual(category, expected)
                 for sensitive in ("secret", "token", "credential-bearing", "raw private"):
                     self.assertNotIn(sensitive, category)
+
+    def test_unexpected_probe_evidence_contains_only_fixed_category_and_allowlisted_stage(self) -> None:
+        failure = management_probe_failure_snapshot(
+            TypeError("synthetic credential-bearing detail"), "request_readiness",
+        )
+        self.assertEqual(failure, {
+            "mode": "db-health", "querySucceeded": False,
+            "failureClass": "management_probe_type_error", "probeStage": "request_readiness",
+        })
+        self.assertEqual(
+            management_probe_failure_snapshot(TypeError("private detail"), "private-value")["probeStage"],
+            "unknown_probe_stage",
+        )
+        serialized = json.dumps(failure)
+        for sensitive in ("credential-bearing", "private detail", "secret", "token"):
+            self.assertNotIn(sensitive, serialized)
 
     def test_management_http_failures_retain_only_allowlisted_endpoint_and_status_category(self) -> None:
         self.assertEqual(classify_management_http_failure("health", 404), "health_endpoint_missing")
