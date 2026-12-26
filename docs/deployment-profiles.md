@@ -17,6 +17,9 @@ platform, or upgrade path. Check the exact release manifest, capability matrix,
 known limitations, signatures, SBOMs, and checksums for the candidate being
 considered.
 
+For optional enterprise egress proxy and private-CA configuration across
+profiles, see [Outbound proxy and Enterprise CA configuration](outbound-proxy.md).
+
 ## A — Connected Quickstart
 
 The packaged `kordex install --profile quickstart` path provisions its
