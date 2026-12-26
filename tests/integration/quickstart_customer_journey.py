@@ -25,9 +25,8 @@ import tempfile
 import threading
 import time
 from typing import Any
-from urllib.error import HTTPError, URLError
+from urllib.error import URLError
 from urllib.parse import parse_qs, urlsplit, urlencode, quote
-from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, build_opener, urlopen
 
 import yaml
 from playwright.sync_api import Browser, Page, sync_playwright
@@ -72,8 +71,10 @@ from tests.integration.quickstart_restart_matrix import (  # noqa: E402
     classify_cleartext_management_response,
     classify_management_http_failure,
     classify_management_preflight_failure,
+    classify_port_forward_error,
     classify_management_request_failure,
     keycloak_variant,
+    LoopbackHTTPSConnection,
     management_preflight_gate,
     management_preflight_only,
     management_preflight_result_allows_full_journey,
@@ -341,6 +342,20 @@ def keycloak_database_health_snapshot(
     if KEYCLOAK_VARIANT != "db-health":
         return {"mode": "not_enabled", "querySucceeded": False}
     port = 0
+    forward: subprocess.Popen[bytes] | None = None
+    forward_stderr = bytearray()
+    forward_stderr_thread: threading.Thread | None = None
+    failure_snapshot: dict[str, Any] | None = None
+
+    def drain_forward_stderr(stream: Any) -> None:
+        while True:
+            chunk = stream.read(1024)
+            if not chunk:
+                return
+            remaining = 8192 - len(forward_stderr)
+            if remaining > 0:
+                forward_stderr.extend(chunk[:remaining])
+
     try:
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
@@ -348,39 +363,41 @@ def keycloak_database_health_snapshot(
         forward = subprocess.Popen(
             ["kubectl", "--context", context, "-n", NAMESPACE, "port-forward",
              "--address=127.0.0.1", "deployment/kordex-keycloak", f"{port}:9000"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         )
+        forward_stderr_thread = threading.Thread(
+            target=drain_forward_stderr, args=(forward.stderr,), daemon=True,
+        )
+        forward_stderr_thread.start()
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             if forward.poll() is not None:
-                return {"mode": "db-health", "querySucceeded": False, "failureClass": "port_forward_exited"}
+                failure_snapshot = {
+                    "mode": "db-health", "querySucceeded": False,
+                    "failureClass": "port_forward_exited",
+                }
+                return failure_snapshot
             try:
                 with socket.create_connection(("127.0.0.1", port), timeout=0.2):
                     break
             except OSError:
                 time.sleep(0.1)
         else:
-            return {"mode": "db-health", "querySucceeded": False, "failureClass": "port_forward_timeout"}
+            failure_snapshot = {
+                "mode": "db-health", "querySucceeded": False,
+                "failureClass": "port_forward_timeout",
+            }
+            return failure_snapshot
 
         tls = ssl.create_default_context(cafile=str(STATE / "pki/ca.crt"))
 
-        class RejectManagementRedirects(HTTPRedirectHandler):
-            def redirect_request(self, request: Any, response: Any, code: int,
-                                 message: str, headers: Any, new_url: str) -> None:
-                return None
-
-        # The port-forward endpoint is intentionally local. Do not send this
-        # private diagnostic request through ambient HTTPS_PROXY settings.
-        management_client = build_opener(ProxyHandler({}), HTTPSHandler(context=tls), RejectManagementRedirects())
-
         def read_https(path: str, maximum: int) -> tuple[int, bytes]:
-            url = f"https://keycloak.localhost:{port}{path}"
-            try:
-                with management_client.open(url, timeout=5) as response:
-                    body = response.read(maximum + 1)
-                    return response.status, body
-            except HTTPError as response:
-                return response.code, response.read(maximum + 1)
+            # Bypass DNS and ambient proxy resolution for the private forward.
+            # TLS still sends and verifies keycloak.localhost as SNI/hostname.
+            with LoopbackHTTPSConnection("keycloak.localhost", port=port, timeout=5, context=tls) as client:
+                client.request("GET", path, headers={"Connection": "close"})
+                response = client.getresponse()
+                return response.status, response.read(maximum + 1)
 
         health_code, health_body = read_https("/health/ready", 64 * 1024)
         if health_code not in {200, 503}:
@@ -442,6 +459,8 @@ def keycloak_database_health_snapshot(
             "querySucceeded": True,
             "capturedAt": utc_timestamp(),
             "managementBindAddress": "127.0.0.1",
+            "managementConnectAddress": "127.0.0.1",
+            "managementTlsServerName": "keycloak.localhost",
             "managementPortForwardLocalPort": port,
             "managementPortForwardTarget": 9000,
             "tlsVerified": True,
@@ -455,55 +474,70 @@ def keycloak_database_health_snapshot(
             # HTTPS listener rejects cleartext; otherwise a closed local port
             # would produce a false negative-control result.
             snapshot["negativeControls"] = keycloak_management_negative_controls(port)
+        failure_snapshot = snapshot
         return snapshot
     except ssl.SSLCertVerificationError:
-        return {"mode": "db-health", "querySucceeded": False,
-                "failureClass": "tls_certificate_validation_failed",
-                "tlsVerified": False}
+        failure_snapshot = {"mode": "db-health", "querySucceeded": False,
+                            "failureClass": "tls_certificate_validation_failed",
+                            "tlsVerified": False}
+        return failure_snapshot
     except URLError as exc:
         failure_class = classify_management_request_failure(exc)
-        snapshot = {"mode": "db-health", "querySucceeded": False, "failureClass": failure_class}
+        failure_snapshot = {
+            "mode": "db-health", "querySucceeded": False, "failureClass": failure_class,
+            "managementConnectAddress": "127.0.0.1", "tlsServerName": "keycloak.localhost",
+        }
         if failure_class in {"tls_certificate_validation_failed", "tls_protocol_or_handshake_failed"}:
-            snapshot["tlsVerified"] = False
-        return snapshot
+            failure_snapshot["tlsVerified"] = False
+        return failure_snapshot
     except ssl.SSLError:
-        return {"mode": "db-health", "querySucceeded": False,
-                "failureClass": "tls_protocol_or_handshake_failed", "tlsVerified": False}
+        failure_snapshot = {"mode": "db-health", "querySucceeded": False,
+                            "failureClass": "tls_protocol_or_handshake_failed", "tlsVerified": False,
+                            "managementConnectAddress": "127.0.0.1", "tlsServerName": "keycloak.localhost"}
+        return failure_snapshot
     except subprocess.TimeoutExpired:
-        return {"mode": "db-health", "querySucceeded": False,
-                "failureClass": "management_request_timeout"}
-    except (OSError, ValueError) as exc:
-        return {"mode": "db-health", "querySucceeded": False,
-                "failureClass": classify_management_request_failure(exc)}
+        failure_snapshot = {"mode": "db-health", "querySucceeded": False,
+                            "failureClass": "management_request_timeout"}
+        return failure_snapshot
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        failure_snapshot = {"mode": "db-health", "querySucceeded": False,
+                            "failureClass": classify_management_request_failure(exc),
+                            "managementConnectAddress": "127.0.0.1", "tlsServerName": "keycloak.localhost"}
+        return failure_snapshot
     finally:
-        process = locals().get("forward")
-        if isinstance(process, subprocess.Popen):
-            if process.poll() is None:
+        process = forward
+        if process is not None:
+            process_state = "alive" if process.poll() is None else "exited"
+            if process_state == "alive":
                 process.terminate()
             try:
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=2)
+            if forward_stderr_thread is not None:
+                forward_stderr_thread.join(timeout=2)
+                if not forward_stderr_thread.is_alive() and process.stderr is not None:
+                    process.stderr.close()
+            if failure_snapshot is not None:
+                failure_snapshot.setdefault("managementConnectAddress", "127.0.0.1")
+                failure_snapshot.setdefault("managementTlsServerName", "keycloak.localhost")
+                failure_snapshot["portForwardProcessState"] = process_state
+                failure_snapshot["portForwardErrorClass"] = classify_port_forward_error(
+                    forward_stderr.decode("utf-8", errors="replace"),
+                )
 
 
 def keycloak_management_negative_controls(port: int) -> dict[str, Any]:
     """Verify the private probe rejects cleartext and an unavailable loopback endpoint."""
-    class RejectManagementRedirects(HTTPRedirectHandler):
-        def redirect_request(self, request: Any, response: Any, code: int,
-                             message: str, headers: Any, new_url: str) -> None:
-            return None
-
-    direct = build_opener(ProxyHandler({}), RejectManagementRedirects())
+    direct = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
     try:
-        with direct.open(f"http://keycloak.localhost:{port}/health/ready", timeout=3) as response:
-            protocol = {"rejected": False, "failureClass": "cleartext_http_response",
-                        "httpStatus": response.status}
-    except HTTPError as response:
-        category = classify_cleartext_management_response(response.code)
+        direct.request("GET", "/health/ready", headers={"Host": f"keycloak.localhost:{port}"})
+        response = direct.getresponse()
+        category = classify_cleartext_management_response(response.status)
         protocol = {"rejected": category == "cleartext_http_rejected",
-                    "failureClass": category, "httpStatus": response.code}
-    except (URLError, OSError, http.client.HTTPException) as exc:
+                    "failureClass": category, "httpStatus": response.status}
+    except (OSError, http.client.HTTPException) as exc:
         failure_class = classify_management_request_failure(exc)
         protocol = {
             "rejected": failure_class in {
@@ -512,25 +546,25 @@ def keycloak_management_negative_controls(port: int) -> dict[str, Any]:
             },
             "failureClass": failure_class,
         }
+    finally:
+        direct.close()
 
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         closed_port = listener.getsockname()[1]
     tls = ssl.create_default_context(cafile=str(STATE / "pki/ca.crt"))
-    unavailable_client = build_opener(ProxyHandler({}), HTTPSHandler(context=tls), RejectManagementRedirects())
+    unavailable_client = LoopbackHTTPSConnection("keycloak.localhost", port=closed_port, timeout=3, context=tls)
     try:
-        with unavailable_client.open(
-            f"https://keycloak.localhost:{closed_port}/health/ready", timeout=3,
-        ) as response:
-            unavailable = {"rejected": False, "failureClass": "unexpected_http_response",
-                           "httpStatus": response.status}
-    except HTTPError as response:
+        unavailable_client.request("GET", "/health/ready")
+        response = unavailable_client.getresponse()
         unavailable = {"rejected": False, "failureClass": "unexpected_http_response",
-                       "httpStatus": response.code}
-    except (URLError, OSError) as exc:
+                       "httpStatus": response.status}
+    except (OSError, http.client.HTTPException) as exc:
         failure_class = classify_management_request_failure(exc)
         unavailable = {"rejected": failure_class == "tcp_connection_refused",
                        "failureClass": failure_class}
+    finally:
+        unavailable_client.close()
     return {"cleartextProtocol": protocol, "unavailableEndpoint": unavailable}
 
 
@@ -2562,7 +2596,8 @@ def main() -> int:
                     "scheme": "https (inherited from the main Keycloak TLS listener)",
                     "port": 9000,
                     "relativePath": "/",
-                    "access": "kubectl port-forward bound to 127.0.0.1",
+                    "access": "direct IPv4 loopback to the private kubectl port-forward",
+                    "tlsServerName": "keycloak.localhost",
                     "tlsVerification": "Quickstart CA and keycloak.localhost SAN",
                     "ambientProxyBypass": "explicit for the loopback port-forward only",
                 },

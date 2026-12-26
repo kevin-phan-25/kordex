@@ -17,6 +17,7 @@ from tests.integration.quickstart_restart_matrix import (
     classify_management_http_failure,
     classify_cleartext_management_response,
     classify_management_preflight_failure,
+    classify_port_forward_error,
     management_preflight_only,
     management_preflight_gate,
     management_preflight_result_allows_full_journey,
@@ -101,6 +102,18 @@ class QuickstartRestartMatrixTests(unittest.TestCase):
             runtime_image_verified=True, snapshot={"querySucceeded": False, "failureClass": "tcp_connection_refused"},
             controls={},
         ), "tcp_connection_refused")
+        self.assertEqual(classify_management_preflight_failure(
+            runtime_image_verified=True,
+            snapshot={"querySucceeded": False, "failureClass": "tcp_connection_refused",
+                     "portForwardErrorClass": "port_forward_remote_target_refused"},
+            controls={},
+        ), "port_forward_remote_target_refused")
+        self.assertEqual(classify_management_preflight_failure(
+            runtime_image_verified=True,
+            snapshot={"querySucceeded": False, "failureClass": "port_forward_exited",
+                     "portForwardErrorClass": "port_forward_local_bind_failed"},
+            controls={},
+        ), "port_forward_local_bind_failed")
         for field, value, expected in (
             ("tlsVerified", False, "management_tls_not_verified"),
             ("healthStatus", "DOWN", "keycloak_readiness_not_up"),
@@ -120,6 +133,22 @@ class QuickstartRestartMatrixTests(unittest.TestCase):
             runtime_image_verified=True, snapshot=ready,
             controls={**controls, "unavailableEndpoint": {"rejected": False}},
         ), "unavailable_endpoint_not_rejected")
+
+    def test_port_forward_errors_are_reduced_to_allowlisted_categories(self) -> None:
+        cases = (
+            ("error forwarding port 9000: failed to connect to localhost:9000: connect: connection refused",
+             "port_forward_remote_target_refused"),
+            ("unable to listen on port 1234: address already in use", "port_forward_local_bind_failed"),
+            ("lost connection to pod synthetic-private-pod-id", "port_forward_remote_stream_failed"),
+            ("", "none"),
+            ("synthetic secret and unknown detail", "port_forward_error_unclassified"),
+        )
+        for output, expected in cases:
+            with self.subTest(expected=expected):
+                category = classify_port_forward_error(output)
+                self.assertEqual(category, expected)
+                self.assertNotIn("synthetic-private-pod-id", category)
+                self.assertNotIn("secret", category)
 
     def test_management_request_failures_have_bounded_secret_free_categories(self) -> None:
         cases = (

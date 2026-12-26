@@ -20,6 +20,26 @@ RESTART_SCENARIOS: dict[str, tuple[str, ...]] = {
     "combined": ("postgres", "api", "agent"),
 }
 KEYCLOAK_VARIANTS = {"locked", "db-health"}
+PORT_FORWARD_ERROR_CATEGORIES = {
+    "none",
+    "port_forward_error_unavailable",
+    "port_forward_error_unclassified",
+    "port_forward_local_bind_failed",
+    "port_forward_remote_target_refused",
+    "port_forward_remote_stream_failed",
+}
+
+
+class LoopbackHTTPSConnection(http.client.HTTPSConnection):
+    """Connect to the private IPv4 forward while verifying the Keycloak DNS identity."""
+
+    def connect(self) -> None:
+        self.sock = socket.create_connection(("127.0.0.1", self.port), self.timeout, self.source_address)
+        try:
+            self.sock = self._context.wrap_socket(self.sock, server_hostname=self.host)
+        except Exception:
+            self.sock.close()
+            raise
 
 
 class RestartExperimentError(ValueError):
@@ -125,6 +145,11 @@ def classify_management_preflight_failure(
         return "runtime_image_identity_unavailable_or_mismatched"
     if snapshot.get("querySucceeded") is not True:
         category = snapshot.get("failureClass")
+        port_forward_category = snapshot.get("portForwardErrorClass")
+        if (category in {"tcp_connection_refused", "port_forward_timeout", "port_forward_exited"}
+                and port_forward_category in PORT_FORWARD_ERROR_CATEGORIES
+                and port_forward_category not in {"none", "port_forward_error_unavailable"}):
+            return port_forward_category
         if isinstance(category, str) and re.fullmatch(r"[a-z0-9_]{1,80}", category):
             return category
         return "management_response_incomplete"
@@ -145,6 +170,22 @@ def classify_management_preflight_failure(
     if not isinstance(unavailable, Mapping) or unavailable.get("rejected") is not True:
         return "unavailable_endpoint_not_rejected"
     return None
+
+
+def classify_port_forward_error(output: object) -> str:
+    """Reduce kubectl port-forward diagnostics to bounded, secret-free categories."""
+    if not isinstance(output, str):
+        return "port_forward_error_unavailable"
+    text = output.lower()
+    if not text.strip():
+        return "none"
+    if "address already in use" in text or "unable to listen on port" in text:
+        return "port_forward_local_bind_failed"
+    if "connect: connection refused" in text or "failed to connect to localhost:9000" in text:
+        return "port_forward_remote_target_refused"
+    if "lost connection to pod" in text or "error forwarding port" in text:
+        return "port_forward_remote_stream_failed"
+    return "port_forward_error_unclassified"
 
 
 def summarize_keycloak_health(status_code: object, body: object) -> dict[str, object]:

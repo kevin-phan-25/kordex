@@ -2,13 +2,18 @@ from __future__ import annotations
 
 import unittest
 from pathlib import Path
+import ssl
+from unittest.mock import Mock, patch
 
 import yaml
+
+from tests.integration.quickstart_restart_matrix import LoopbackHTTPSConnection
 
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW_PATH = ROOT / ".github/workflows/ci.yaml"
 JOURNEY_PATH = ROOT / "tests/integration/quickstart_customer_journey.py"
+RESTART_MATRIX_PATH = ROOT / "tests/integration/quickstart_restart_matrix.py"
 
 
 class QuickstartPreflightWorkflowTests(unittest.TestCase):
@@ -18,6 +23,7 @@ class QuickstartPreflightWorkflowTests(unittest.TestCase):
         cls.workflow = yaml.safe_load(cls.workflow_text)
         cls.job = cls.workflow["jobs"]["quickstart-customer-journey"]
         cls.journey_text = JOURNEY_PATH.read_text(encoding="utf-8")
+        cls.restart_matrix_text = RESTART_MATRIX_PATH.read_text(encoding="utf-8")
 
     def test_diagnostic_branch_builds_and_runs_db_health_preflight(self) -> None:
         diagnostic_branch_selector = self.job["env"]["KORDEX_QS_DIAGNOSTIC_BRANCH_RUN"]
@@ -60,6 +66,43 @@ class QuickstartPreflightWorkflowTests(unittest.TestCase):
         self.assertIn("failure_class = runtime_identity_failure or classify_management_preflight_failure(", self.journey_text)
         self.assertIn('"keycloak-management-preflight.json"', self.journey_text)
         self.assertIn('"gate_passed_before_full_customer_journey"', self.journey_text)
+
+    def test_management_probe_uses_private_ipv4_and_keeps_hostname_verification(self) -> None:
+        self.assertIn('LoopbackHTTPSConnection', self.journey_text)
+        self.assertIn('socket.create_connection(("127.0.0.1", self.port)', self.restart_matrix_text)
+        self.assertIn('self._context.wrap_socket(self.sock, server_hostname=self.host)', self.restart_matrix_text)
+        self.assertIn('create_default_context(cafile=str(STATE / "pki/ca.crt"))', self.journey_text)
+        self.assertIn('classify_port_forward_error(', self.journey_text)
+        self.assertIn('"portForwardProcessState"', self.journey_text)
+        self.assertIn('http.client.HTTPConnection("127.0.0.1", port', self.journey_text)
+        self.assertNotIn('ignoreHTTPSErrors', self.journey_text)
+
+    def test_management_tls_uses_loopback_transport_and_keycloak_hostname_sni(self) -> None:
+        raw_socket = Mock()
+        wrapped_socket = Mock()
+
+        class VerifiedContext:
+            check_hostname = True
+            verify_mode = ssl.CERT_REQUIRED
+
+            def wrap_socket(self, sock, *, server_hostname):
+                self.requested_server_hostname = server_hostname
+                self.wrapped_socket = sock
+                return wrapped_socket
+
+        context = VerifiedContext()
+        connection = LoopbackHTTPSConnection("keycloak.localhost", port=45678, timeout=5, context=context)
+        with patch(
+            "tests.integration.quickstart_restart_matrix.socket.create_connection",
+            return_value=raw_socket,
+        ) as create_connection:
+            connection.connect()
+
+        create_connection.assert_called_once_with(("127.0.0.1", 45678), 5, None)
+        self.assertIs(context.wrapped_socket, raw_socket)
+        self.assertEqual(context.requested_server_hostname, "keycloak.localhost")
+        self.assertIs(connection.sock, wrapped_socket)
+        connection.close()
 
 
 if __name__ == "__main__":
