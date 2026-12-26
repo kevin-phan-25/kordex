@@ -211,9 +211,10 @@ function isProxyRequired(env: ProxyEnv): boolean {
   )
 }
 
-// Precedence matches Go's net/http.ProxyFromEnvironment (used by Hub/Agent/Operator):
-// uppercase variables take precedence over lowercase equivalents when non-empty.
-// Unlike Go's httpproxy, loopback hosts are bypassed only when listed in NO_PROXY.
+// Uppercase proxy variables take precedence over lowercase equivalents when non-empty.
+// Unlike Go's httpproxy (which prioritizes lowercase and auto-bypasses loopback),
+// loopback hosts are bypassed only when listed in NO_PROXY; Helm/Kustomize inject
+// uppercase variables only to avoid case conflicts across components.
 export function resolveProxyForURL(target: string | URL, env: ProxyEnv = process.env): URL | null {
   const url = target instanceof URL ? target : new URL(target)
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
