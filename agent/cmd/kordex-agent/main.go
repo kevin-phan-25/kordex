@@ -24,7 +24,6 @@ import (
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 
-	"kordex.local/api/outboundproxy"
 	"kordex.local/agent/internal/client"
 	"kordex.local/agent/internal/health"
 	"kordex.local/agent/internal/inventory"
@@ -32,6 +31,7 @@ import (
 	"kordex.local/agent/internal/operations"
 	"kordex.local/agent/internal/runner"
 	"kordex.local/agent/internal/state"
+	"kordex.local/api/outboundproxy"
 )
 
 func envOrDefault(name, fallback string) string {
