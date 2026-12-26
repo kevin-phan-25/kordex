@@ -1092,11 +1092,16 @@ jobs:
         run: /tmp/kordex-kind delete cluster --name kordex-registration
 
   quickstart-customer-journey:
-    name: Exact-source Quickstart customer journey
+    name: ${{ github.event_name == 'workflow_dispatch' && inputs.management_preflight_only == true && 'Keycloak management DB-health preflight (diagnostic only)' || 'Exact-source Quickstart customer journey' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
       contents: read
+    env:
+      # This branch adds a required diagnostic gate; it does not skip or
+      # weaken the normal customer journey. Unrelated branches retain the
+      # locked-image workflow path.
+      KORDEX_QS_DIAGNOSTIC_BRANCH_RUN: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/integration/quickstart-restart-matrix') || (github.event_name == 'pull_request' && github.head_ref == 'integration/quickstart-restart-matrix') }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -1144,6 +1149,8 @@ jobs:
         run: python3 -m unittest tests.integration.test_quickstart_recovery_auth -v
       - name: Verify sanitized Quickstart status and restart diagnostics
         run: python3 -m unittest tests.integration.test_quickstart_journey_evidence -v
+      - name: Verify Quickstart management preflight gating and required journey outcome
+        run: python3 -m unittest tests.integration.test_quickstart_preflight_workflow -v
       - name: Verify isolated network CIDR discovery handles optional Docker IPAM metadata
         run: python3 -m unittest tests.integration.test_quickstart_network_boundary tests.integration.test_quickstart_relay_fixture -v
       - name: Set isolated Kubernetes client config
@@ -1239,7 +1246,7 @@ jobs:
           )
           PY
       - name: Build isolated Keycloak database-health diagnostic derivative
-        if: github.event_name == 'workflow_dispatch' && inputs.keycloak_variant == 'db-health'
+        if: (github.event_name == 'workflow_dispatch' && inputs.keycloak_variant == 'db-health') || env.KORDEX_QS_DIAGNOSTIC_BRANCH_RUN == 'true'
         run: |
           set -euo pipefail
           locked_image="$(python3 - <<'PY'
@@ -1266,11 +1273,12 @@ jobs:
             echo "KORDEX_QS_KEYCLOAK_DIAGNOSTIC_IMAGE=localhost:5000/kordex-keycloak-diagnostic:ci"
             echo "KORDEX_QS_KEYCLOAK_DIAGNOSTIC_CONFIG=$diagnostic_config"
           } >> "$GITHUB_ENV"
-      - name: "Exercise exact-source journey: browser login, three clusters, private route, mTLS relay, reconnect, uninstall"
+      - name: "Run management preflight gate, then exact-source journey: browser login, three clusters, private route, mTLS relay, reconnect, uninstall"
         env:
           KORDEX_QS_RESTART_SCENARIO: ${{ github.event_name == 'workflow_dispatch' && inputs.restart_scenario || 'combined' }}
-          KORDEX_QS_KEYCLOAK_VARIANT: ${{ github.event_name == 'workflow_dispatch' && inputs.keycloak_variant || 'locked' }}
+          KORDEX_QS_KEYCLOAK_VARIANT: ${{ github.event_name == 'workflow_dispatch' && inputs.keycloak_variant || (env.KORDEX_QS_DIAGNOSTIC_BRANCH_RUN == 'true' && 'db-health') || 'locked' }}
           KORDEX_QS_MANAGEMENT_PREFLIGHT_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.management_preflight_only || 'false' }}
+          KORDEX_QS_MANAGEMENT_PREFLIGHT_GATE: ${{ (env.KORDEX_QS_DIAGNOSTIC_BRANCH_RUN == 'true' || (github.event_name == 'workflow_dispatch' && inputs.keycloak_variant == 'db-health' && inputs.management_preflight_only == false)) && 'true' || 'false' }}
         run: python3 tests/integration/quickstart_customer_journey.py
       - name: Retain sanitized exact-source customer journey evidence
         if: always()

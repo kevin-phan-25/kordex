@@ -16,7 +16,10 @@ from tests.integration.quickstart_restart_matrix import (
     classify_management_request_failure,
     classify_management_http_failure,
     classify_cleartext_management_response,
+    classify_management_preflight_failure,
     management_preflight_only,
+    management_preflight_gate,
+    management_preflight_result_allows_full_journey,
 )
 
 
@@ -52,6 +55,71 @@ class QuickstartRestartMatrixTests(unittest.TestCase):
         self.assertTrue(management_preflight_only({"KORDEX_QS_MANAGEMENT_PREFLIGHT_ONLY": "true"}))
         with self.assertRaises(RestartExperimentError):
             management_preflight_only({"KORDEX_QS_MANAGEMENT_PREFLIGHT_ONLY": "yes"})
+
+    def test_full_diagnostic_journey_requires_explicit_preflight_gate(self) -> None:
+        self.assertFalse(management_preflight_gate({}))
+        self.assertTrue(management_preflight_gate({"KORDEX_QS_MANAGEMENT_PREFLIGHT_GATE": "true"}))
+        with self.assertRaises(RestartExperimentError):
+            management_preflight_gate({"KORDEX_QS_MANAGEMENT_PREFLIGHT_GATE": "yes"})
+        diagnostic_push = {
+            "GITHUB_EVENT_NAME": "push",
+            "GITHUB_REF": "refs/heads/integration/quickstart-restart-matrix",
+            "KORDEX_QS_MANAGEMENT_PREFLIGHT_GATE": "true",
+        }
+        self.assertTrue(management_preflight_gate(diagnostic_push))
+        self.assertTrue(management_preflight_gate({**diagnostic_push, "KORDEX_QS_MANAGEMENT_PREFLIGHT_GATE": "false"}))
+        diagnostic_pr = {
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_HEAD_REF": "integration/quickstart-restart-matrix",
+            "KORDEX_QS_MANAGEMENT_PREFLIGHT_GATE": "true",
+        }
+        self.assertTrue(management_preflight_gate(diagnostic_pr))
+        self.assertFalse(management_preflight_gate({
+            "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/another-branch",
+        }))
+        for outcome in ("FAIL", "FAILED", "CANCELLED", "SKIPPED", "UNKNOWN", None):
+            with self.subTest(outcome=outcome):
+                self.assertFalse(management_preflight_result_allows_full_journey(outcome))
+        self.assertTrue(management_preflight_result_allows_full_journey("PASS"))
+
+    def test_management_preflight_failure_categories_are_specific_and_bounded(self) -> None:
+        ready = {
+            "querySucceeded": True, "tlsVerified": True, "healthStatus": "UP",
+            "databaseCheckPresent": True, "databaseCheckStatus": "UP", "agroalMetricsPresent": True,
+        }
+        controls = {
+            "cleartextProtocol": {"rejected": True},
+            "unavailableEndpoint": {"rejected": True},
+        }
+        self.assertIsNone(classify_management_preflight_failure(
+            runtime_image_verified=True, snapshot=ready, controls=controls,
+        ))
+        self.assertEqual(classify_management_preflight_failure(
+            runtime_image_verified=False, snapshot=ready, controls=controls,
+        ), "runtime_image_identity_unavailable_or_mismatched")
+        self.assertEqual(classify_management_preflight_failure(
+            runtime_image_verified=True, snapshot={"querySucceeded": False, "failureClass": "tcp_connection_refused"},
+            controls={},
+        ), "tcp_connection_refused")
+        for field, value, expected in (
+            ("tlsVerified", False, "management_tls_not_verified"),
+            ("healthStatus", "DOWN", "keycloak_readiness_not_up"),
+            ("databaseCheckPresent", False, "database_health_check_missing"),
+            ("databaseCheckStatus", "DOWN", "database_health_check_not_up"),
+            ("agroalMetricsPresent", False, "database_pool_metrics_missing"),
+        ):
+            with self.subTest(field=field):
+                self.assertEqual(classify_management_preflight_failure(
+                    runtime_image_verified=True, snapshot={**ready, field: value}, controls=controls,
+                ), expected)
+        self.assertEqual(classify_management_preflight_failure(
+            runtime_image_verified=True, snapshot=ready,
+            controls={**controls, "cleartextProtocol": {"rejected": False}},
+        ), "cleartext_protocol_not_rejected")
+        self.assertEqual(classify_management_preflight_failure(
+            runtime_image_verified=True, snapshot=ready,
+            controls={**controls, "unavailableEndpoint": {"rejected": False}},
+        ), "unavailable_endpoint_not_rejected")
 
     def test_management_request_failures_have_bounded_secret_free_categories(self) -> None:
         cases = (

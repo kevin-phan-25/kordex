@@ -96,6 +96,57 @@ def management_preflight_only(environment: Mapping[str, str]) -> bool:
     return value == "true"
 
 
+def management_preflight_gate(environment: Mapping[str, str]) -> bool:
+    value = environment.get("KORDEX_QS_MANAGEMENT_PREFLIGHT_GATE", "false").strip().lower()
+    if value not in {"true", "false"}:
+        raise RestartExperimentError("management preflight gate must be true or false")
+    configured = value == "true"
+    diagnostic_push = (
+        environment.get("GITHUB_EVENT_NAME") == "push"
+        and environment.get("GITHUB_REF") == "refs/heads/integration/quickstart-restart-matrix"
+    )
+    diagnostic_pull_request = (
+        environment.get("GITHUB_EVENT_NAME") == "pull_request"
+        and environment.get("GITHUB_HEAD_REF") == "integration/quickstart-restart-matrix"
+    )
+    return configured or diagnostic_push or diagnostic_pull_request
+
+
+def management_preflight_result_allows_full_journey(result: object) -> bool:
+    """Only an explicit preflight PASS may unlock the rest of a diagnostic journey."""
+    return result == "PASS"
+
+
+def classify_management_preflight_failure(
+    *, runtime_image_verified: bool, snapshot: Mapping[str, object], controls: Mapping[str, object],
+) -> str | None:
+    """Return a bounded failure category for the management gate, never response data."""
+    if not runtime_image_verified:
+        return "runtime_image_identity_unavailable_or_mismatched"
+    if snapshot.get("querySucceeded") is not True:
+        category = snapshot.get("failureClass")
+        if isinstance(category, str) and re.fullmatch(r"[a-z0-9_]{1,80}", category):
+            return category
+        return "management_response_incomplete"
+    if snapshot.get("tlsVerified") is not True:
+        return "management_tls_not_verified"
+    if snapshot.get("healthStatus") != "UP":
+        return "keycloak_readiness_not_up"
+    if snapshot.get("databaseCheckPresent") is not True:
+        return "database_health_check_missing"
+    if snapshot.get("databaseCheckStatus") != "UP":
+        return "database_health_check_not_up"
+    if snapshot.get("agroalMetricsPresent") is not True:
+        return "database_pool_metrics_missing"
+    cleartext = controls.get("cleartextProtocol")
+    if not isinstance(cleartext, Mapping) or cleartext.get("rejected") is not True:
+        return "cleartext_protocol_not_rejected"
+    unavailable = controls.get("unavailableEndpoint")
+    if not isinstance(unavailable, Mapping) or unavailable.get("rejected") is not True:
+        return "unavailable_endpoint_not_rejected"
+    return None
+
+
 def summarize_keycloak_health(status_code: object, body: object) -> dict[str, object]:
     """Keep only the overall and database-check statuses from Keycloak health JSON."""
     if type(status_code) is not int or status_code not in {200, 503}:

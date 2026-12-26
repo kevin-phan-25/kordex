@@ -71,9 +71,12 @@ from tests.integration.quickstart_relay_fixture import (  # noqa: E402
 from tests.integration.quickstart_restart_matrix import (  # noqa: E402
     classify_cleartext_management_response,
     classify_management_http_failure,
+    classify_management_preflight_failure,
     classify_management_request_failure,
     keycloak_variant,
+    management_preflight_gate,
     management_preflight_only,
+    management_preflight_result_allows_full_journey,
     restart_components,
     restart_scenario,
     summarize_agroal_metrics,
@@ -120,6 +123,7 @@ RESTART_SCENARIO = restart_scenario(os.environ)
 RESTART_COMPONENTS = restart_components(RESTART_SCENARIO)
 KEYCLOAK_VARIANT = keycloak_variant(os.environ)
 MANAGEMENT_PREFLIGHT_ONLY = management_preflight_only(os.environ)
+MANAGEMENT_PREFLIGHT_GATE = management_preflight_gate(os.environ)
 
 
 def checkpoint_journey(stage: str, event: str, details: dict[str, Any] | None = None) -> None:
@@ -2433,12 +2437,14 @@ def main() -> int:
     checkpoint_journey("environment_setup", "journey_started", {
         "sourceCommit": SOURCE_SHA, "restartScenario": RESTART_SCENARIO,
         "selectedRestartComponents": list(RESTART_COMPONENTS),
+        "keycloakVariant": KEYCLOAK_VARIANT,
+        "managementPreflightGateRequired": MANAGEMENT_PREFLIGHT_GATE,
     })
     STATE.mkdir(mode=0o700, parents=True)
     tools = copy_cli_fixture()
     cli_identity = cli_artifact_identity(tools)
     checkpoint_journey("environment_setup", "source_free_cli_identity", cli_identity)
-    if MANAGEMENT_PREFLIGHT_ONLY and KEYCLOAK_VARIANT != "db-health":
+    if (MANAGEMENT_PREFLIGHT_ONLY or MANAGEMENT_PREFLIGHT_GATE) and KEYCLOAK_VARIANT != "db-health":
         raise RuntimeError("Management preflight requires the explicitly enabled db-health image variant")
     contexts = {HUB: f"kind-{HUB}"}
     if not MANAGEMENT_PREFLIGHT_ONLY:
@@ -2503,18 +2509,36 @@ def main() -> int:
         ]).stdout.strip()
         if grants != "t":
             raise RuntimeError("Quickstart did not initialize the restricted runtime database grants automatically")
-        if MANAGEMENT_PREFLIGHT_ONLY:
-            runtime = collect_runtime_images(contexts[HUB], HUB, NAMESPACE)
+        if MANAGEMENT_PREFLIGHT_ONLY or MANAGEMENT_PREFLIGHT_GATE:
+            runtime: list[dict[str, Any]] = []
+            runtime_identity_failure: str | None = None
+            try:
+                runtime = collect_runtime_images(contexts[HUB], HUB, NAMESPACE)
+            except Exception:
+                # Persist a bounded category rather than a command error that
+                # could contain private runtime details.
+                runtime_identity_failure = "runtime_image_identity_unavailable"
             diagnostic_keycloak = [item for item in runtime if item.get("container") == "keycloak"]
             expected_config = os.environ.get("KORDEX_QS_KEYCLOAK_DIAGNOSTIC_CONFIG", "")
-            if (len(diagnostic_keycloak) != 1 or not expected_config
-                    or diagnostic_keycloak[0].get("imageConfigDigest") != expected_config):
-                raise RuntimeError("Focused preflight did not verify the exact running Keycloak diagnostic image")
-            snapshot = keycloak_database_health_snapshot(
-                contexts[HUB], include_negative_controls=True,
+            runtime_image_verified = (
+                runtime_identity_failure is None
+                and len(diagnostic_keycloak) == 1
+                and bool(expected_config)
+                and diagnostic_keycloak[0].get("imageConfigDigest") == expected_config
             )
+            if runtime_identity_failure is None and not runtime_image_verified:
+                runtime_identity_failure = "runtime_image_identity_mismatch"
+            try:
+                snapshot = keycloak_database_health_snapshot(
+                    contexts[HUB], include_negative_controls=True,
+                )
+            except Exception:
+                snapshot = {
+                    "mode": "db-health", "querySucceeded": False,
+                    "failureClass": "management_preflight_probe_error",
+                }
             controls = snapshot.pop("negativeControls", None) if snapshot.get("querySucceeded") is True else None
-            if controls is None:
+            if not isinstance(controls, dict):
                 controls = {
                     "cleartextProtocol": {
                         "rejected": False, "failureClass": "not_run_after_endpoint_failure",
@@ -2523,20 +2547,17 @@ def main() -> int:
                         "rejected": False, "failureClass": "not_run_after_endpoint_failure",
                     },
                 }
+            failure_class = runtime_identity_failure or classify_management_preflight_failure(
+                runtime_image_verified=runtime_image_verified, snapshot=snapshot, controls=controls,
+            )
             preflight_evidence = {
-                "result": "PASS" if (
-                    snapshot.get("querySucceeded") is True
-                    and snapshot.get("tlsVerified") is True
-                    and snapshot.get("healthStatus") == "UP"
-                    and snapshot.get("databaseCheckPresent") is True
-                    and snapshot.get("databaseCheckStatus") == "UP"
-                    and snapshot.get("agroalMetricsPresent") is True
-                    and controls["cleartextProtocol"].get("rejected") is True
-                    and controls["unavailableEndpoint"].get("rejected") is True
-                ) else "FAIL",
+                "result": "PASS" if failure_class is None else "FAIL",
+                "failureClass": failure_class or "none",
                 "sourceCommit": SOURCE_SHA,
                 "installedCli": cli_identity,
                 "runningHubImages": runtime,
+                "expectedDiagnosticImageConfigDigest": expected_config or None,
+                "runningDiagnosticImageVerified": runtime_image_verified,
                 "managementConfiguration": {
                     "scheme": "https (inherited from the main Keycloak TLS listener)",
                     "port": 9000,
@@ -2547,7 +2568,12 @@ def main() -> int:
                 },
                 "healthAndMetrics": snapshot,
                 "negativeControls": controls,
-                "scope": "single-Hub focused management diagnostic preflight; no managed spokes or restart sequence",
+                "scope": (
+                    "management-only preflight; no managed spokes or restart sequence"
+                    if MANAGEMENT_PREFLIGHT_ONLY else
+                    "required management preflight before continuing the full diagnostic customer journey"
+                ),
+                "fullJourneyContinuesAfterPass": MANAGEMENT_PREFLIGHT_GATE,
             }
             checkpoint_journey("keycloak_management_preflight", "management_endpoint_checked", preflight_evidence)
             preflight_path = OUT / "keycloak-management-preflight.json"
@@ -2558,13 +2584,19 @@ def main() -> int:
             )
             print(json.dumps({"result": preflight_evidence["result"],
                               "sourceCommit": SOURCE_SHA, "evidence": str(preflight_path),
-                              "failureClass": snapshot.get("failureClass", "none")}, sort_keys=True))
-            if preflight_evidence["result"] != "PASS":
+                              "failureClass": preflight_evidence["failureClass"]}, sort_keys=True))
+            if not management_preflight_result_allows_full_journey(preflight_evidence.get("result")):
                 raise RuntimeError(
                     "Focused Keycloak management preflight failed "
-                    f"(failureClass={snapshot.get('failureClass', 'preflight_assertion_failed')})"
+                    f"(failureClass={preflight_evidence['failureClass']})"
                 )
-            return 0
+            if MANAGEMENT_PREFLIGHT_ONLY:
+                return 0
+            checkpoint_journey("keycloak_management_preflight", "gate_passed_before_full_customer_journey", {
+                "sourceCommit": SOURCE_SHA,
+                "keycloakVariant": KEYCLOAK_VARIANT,
+                "preflightResult": "PASS",
+            })
         dashboard = browser.dashboard_login(
             install["dashboardUrl"], install["oidcIssuer"], STATE / "pki/ca.crt",
         )
@@ -3151,6 +3183,10 @@ def main() -> int:
                 "anyRestartApplied": bool(RESTART_COMPONENTS),
                 "keycloakVariant": KEYCLOAK_VARIANT,
             },
+            "managementPreflight": {
+                "required": MANAGEMENT_PREFLIGHT_GATE,
+                "result": "PASS" if MANAGEMENT_PREFLIGHT_GATE else "NOT_REQUIRED",
+            },
             "authenticationTimeline": [
                 event for event in JOURNEY_EVENTS
                 if event.get("stage") in {"keycloak_auth_timeline", "hub_agent_restart"}
@@ -3204,6 +3240,9 @@ def main() -> int:
         report_path = OUT / "customer-journey.json"
         report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         evidence_files = [report_path, OUT / "dashboard-authenticated.png"]
+        preflight_path = OUT / "keycloak-management-preflight.json"
+        if preflight_path.is_file():
+            evidence_files.append(preflight_path)
         checksum_rows = "".join(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
                                  for path in evidence_files)
         (OUT / "SHA256SUMS").write_text(checksum_rows, encoding="ascii")
