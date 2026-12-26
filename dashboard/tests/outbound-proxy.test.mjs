@@ -12,7 +12,7 @@ import * as oidc from 'openid-client'
 import {exportJWK, generateKeyPair, SignJWT} from 'jose'
 import {callbackAuthorizationOptions, canonicalCallbackURL, safeOidcErrorDetails, safeProxyErrorCode} from '../src/lib/oidc-contract.ts'
 import {discoverEndSessionEndpoint, discoverOIDC} from '../src/lib/oidc-provider.ts'
-import {createOutboundFetch, OutboundProxyError, resolveProxyForURL, shouldBypassProxy} from '../src/lib/outbound-http.ts'
+import {createOutboundFetch, MAX_CACHED_PROXY_AGENTS, OutboundProxyError, resolveProxyForURL, shouldBypassProxy} from '../src/lib/outbound-http.ts'
 import {fetchManagementNoRedirect, proxyManagementRequest} from '../src/lib/proxy.ts'
 
 const execFileAsync = promisify(execFile)
@@ -749,5 +749,200 @@ test('internal credentials are refused over plaintext HTTP proxies and proxy con
     for (const forbidden of ['HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'https_proxy', 'http_proxy', 'no_proxy', 'KORDEX_PROXY_REQUIRED', 'NODE_EXTRA_CA_CERTS', 'outbound-http', 'undici']) {
       assert.equal(content.includes(forbidden), false, `${file} must not reference ${forbidden}`)
     }
+  }
+})
+
+test('invalid KORDEX_PROXY_REQUIRED values fail closed with zero direct target connections', async () => {
+  const pki = await createEnterprisePKI()
+  const idp = await createOIDCServer(pki.trustedLeaf)
+  try {
+    for (const badValue of ['yes', '1', '0', 'on', 'off', 'enabled', 'typo']) {
+      assert.throws(
+        () => resolveProxyForURL(idp.issuer, {KORDEX_PROXY_REQUIRED: badValue, NO_PROXY: '*'}),
+        (error) => error instanceof OutboundProxyError && error.code === 'invalid_proxy_configuration',
+      )
+      const fetcher = createOutboundFetch({env: {KORDEX_PROXY_REQUIRED: badValue, NO_PROXY: '*'}, ca: pki.caPem})
+      try {
+        await assert.rejects(
+          discoverOIDC(idp.issuer, idp.clientId, fetcher),
+          (error) => safeProxyErrorCode(error) === 'invalid_proxy_configuration',
+        )
+      } finally {
+        await fetcher.close()
+      }
+    }
+    assert.equal(idp.connectionCount, 0, 'invalid KORDEX_PROXY_REQUIRED must never connect directly')
+
+    for (const allowedOff of [undefined, '', '   ', 'false', 'FALSE']) {
+      assert.equal(resolveProxyForURL(idp.issuer, {KORDEX_PROXY_REQUIRED: allowedOff}), null)
+    }
+  } finally {
+    await idp.close()
+    await pki.cleanup()
+  }
+})
+
+test('abort during CONNECT and request timeouts cancel cleanly without leaking sockets or falling back direct', async () => {
+  const pki = await createEnterprisePKI()
+  const idp = await createOIDCServer(pki.trustedLeaf)
+  const stalledSockets = new Set()
+  const stalledProxy = http.createServer()
+  stalledProxy.on('connect', (_req, socket) => {
+    stalledSockets.add(socket)
+    socket.on('close', () => stalledSockets.delete(socket))
+    // Intentionally stall before replying 200 Connection Established.
+  })
+  await new Promise((resolve) => stalledProxy.listen(0, '127.0.0.1', resolve))
+  const stalledPort = stalledProxy.address().port
+
+  const fetcher = createOutboundFetch({env: {HTTPS_PROXY: `http://127.0.0.1:${stalledPort}`}, ca: pki.caPem})
+  try {
+    // 1. Explicit AbortController during CONNECT
+    const controller = new AbortController()
+    setTimeout(() => controller.abort(), 60)
+    await assert.rejects(
+      fetcher(`${idp.issuer}/.well-known/openid-configuration`, {signal: controller.signal, redirect: 'error'}),
+      (error) => error instanceof Error && (error.name === 'AbortError' || Reflect.get(error, 'cause')?.name === 'AbortError'),
+    )
+    assert.equal(idp.connectionCount, 0)
+
+    // 2. AbortSignal.timeout during CONNECT
+    await assert.rejects(
+      fetcher(`${idp.issuer}/.well-known/openid-configuration`, {signal: AbortSignal.timeout(80), redirect: 'error'}),
+      (error) => error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError' || Reflect.get(error, 'cause')?.name === 'TimeoutError'),
+    )
+    assert.equal(idp.connectionCount, 0)
+  } finally {
+    await fetcher.close()
+    for (const s of stalledSockets) s.destroy()
+    stalledProxy.closeAllConnections?.()
+    await new Promise((resolve) => stalledProxy.close(resolve))
+    await idp.close()
+    await pki.cleanup()
+  }
+})
+
+test('streaming proxied responses consume incrementally and abort cleanly mid-stream', async () => {
+  const pki = await createEnterprisePKI()
+  const proxy = await createForwardProxy()
+  const timers = new Set()
+  const streamServer = https.createServer({key: pki.trustedLeaf.key, cert: pki.trustedLeaf.cert}, (req, res) => {
+    res.writeHead(200, {'content-type': 'text/plain'})
+    if (req.url === '/stream-complete') {
+      const chunks = ['chunk-1\n', 'chunk-2\n', 'chunk-3\n', 'chunk-4\n']
+      chunks.forEach((chunk, index) => {
+        const t = setTimeout(() => {
+          timers.delete(t)
+          if (!res.destroyed) {
+            res.write(chunk)
+            if (index === chunks.length - 1) res.end()
+          }
+        }, index * 20)
+        timers.add(t)
+      })
+      return
+    }
+    if (req.url === '/stream-stall') {
+      res.write('first-chunk\n')
+      // Hold stream open until client aborts.
+      req.on('close', () => { if (!res.destroyed) res.end() })
+      return
+    }
+    res.end('ok')
+  })
+  await new Promise((resolve) => streamServer.listen(0, '127.0.0.1', resolve))
+  const port = streamServer.address().port
+  const fetcher = createOutboundFetch({env: {HTTPS_PROXY: proxy.url}, ca: pki.caPem})
+
+  try {
+    // 1. Full incremental streaming consumption through proxy
+    const res = await fetcher(`https://127.0.0.1:${port}/stream-complete`, {redirect: 'manual'})
+    assert.equal(res.status, 200)
+    assert.ok(res.body)
+    const reader = res.body.getReader()
+    const decoder = new TextDecoder()
+    let collected = ''
+    let readCount = 0
+    for (;;) {
+      const {done, value} = await reader.read()
+      if (done) break
+      readCount += 1
+      collected += decoder.decode(value, {stream: true})
+    }
+    collected += decoder.decode()
+    assert.equal(collected, 'chunk-1\nchunk-2\nchunk-3\nchunk-4\n')
+    assert.ok(readCount >= 2, `expected incremental chunk reads, got ${readCount}`)
+
+    // 2. Abort during response body consumption
+    const controller = new AbortController()
+    const stalledRes = await fetcher(`https://127.0.0.1:${port}/stream-stall`, {
+      signal: controller.signal,
+      redirect: 'manual',
+    })
+    assert.equal(stalledRes.status, 200)
+    const stalledReader = stalledRes.body.getReader()
+    const first = await stalledReader.read()
+    assert.equal(first.done, false)
+    assert.equal(new TextDecoder().decode(first.value), 'first-chunk\n')
+    setTimeout(() => controller.abort(), 40)
+    await assert.rejects(stalledReader.read(), (error) => error instanceof Error)
+  } finally {
+    for (const t of timers) clearTimeout(t)
+    await fetcher.close()
+    assert.equal(fetcher.activeDispatcherCount(), 0)
+    streamServer.closeAllConnections?.()
+    await new Promise((resolve) => streamServer.close(resolve))
+    await proxy.close()
+    await pki.cleanup()
+  }
+})
+
+test('concurrent requests survive bounded dispatcher cache eviction and cleanup releases all dispatchers', async () => {
+  const pki = await createEnterprisePKI()
+  // Open forward proxy that accepts any Basic proxy-authorization credential so
+  // each distinct credential produces a distinct cached ProxyAgent entry.
+  const proxy = await createForwardProxy()
+  let completed = 0
+  const target = https.createServer({key: pki.trustedLeaf.key, cert: pki.trustedLeaf.cert}, (req, res) => {
+    setTimeout(() => {
+      completed += 1
+      res.writeHead(200, {'content-type': 'application/json'})
+      res.end(JSON.stringify({path: req.url}))
+    }, 40)
+  })
+  await new Promise((resolve) => target.listen(0, '127.0.0.1', resolve))
+  const targetPort = target.address().port
+
+  const dynamicEnv = {HTTPS_PROXY: ''}
+  const fetcher = createOutboundFetch({env: dynamicEnv, ca: pki.caPem})
+  const totalRequests = MAX_CACHED_PROXY_AGENTS + 8
+
+  try {
+    const inFlight = []
+    let maxObservedDispatchers = 0
+    for (let i = 0; i < totalRequests; i += 1) {
+      dynamicEnv.HTTPS_PROXY = `http://user-${i}:pass-${i}@127.0.0.1:${proxy.port}`
+      inFlight.push(fetcher(`https://127.0.0.1:${targetPort}/req/${i}`, {redirect: 'manual'}))
+      maxObservedDispatchers = Math.max(maxObservedDispatchers, fetcher.activeDispatcherCount())
+    }
+    const responses = await Promise.all(inFlight)
+    assert.equal(responses.length, totalRequests)
+    for (let i = 0; i < totalRequests; i += 1) {
+      assert.equal(responses[i].status, 200)
+      assert.deepEqual(await responses[i].json(), {path: `/req/${i}`})
+    }
+    assert.equal(completed, totalRequests)
+    assert.ok(
+      maxObservedDispatchers <= MAX_CACHED_PROXY_AGENTS,
+      `dispatcher cache must stay bounded at ${MAX_CACHED_PROXY_AGENTS}, saw ${maxObservedDispatchers}`,
+    )
+    assert.equal(fetcher.activeDispatcherCount(), MAX_CACHED_PROXY_AGENTS)
+  } finally {
+    await fetcher.close()
+    assert.equal(fetcher.activeDispatcherCount(), 0, 'close() must release all cached dispatchers')
+    target.closeAllConnections?.()
+    await new Promise((resolve) => target.close(resolve))
+    await proxy.close()
+    await pki.cleanup()
   }
 })
