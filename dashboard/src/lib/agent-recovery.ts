@@ -46,7 +46,10 @@ export interface FleetRecoverySummary {
 }
 
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
-const EXPIRING_SOON_MS = 7 * 24 * 60 * 60 * 1000
+export const EXPIRING_SOON_HOURS = 6
+// Agent communication identities use a 24h lifetime and rotate automatically at 12h.
+// Warn only once remaining lifetime drops below 6h (past the normal automatic rotation window).
+const EXPIRING_SOON_MS = EXPIRING_SOON_HOURS * 60 * 60 * 1000
 
 export function isSafeIdentifier(value: string): boolean {
   return SAFE_ID_RE.test(value)
@@ -266,7 +269,7 @@ export function assessClusterRecovery(
         severity: 'warning',
         requiresIndependentApprover: false,
         prohibitReEnrollment: true,
-        summary: `Agent identity expires within 7 days (${Math.max(1, hoursUntilExpiry ?? 1)}h remaining). Verify proactive renewal completes before expiry.`,
+        summary: `Agent identity expires within ${EXPIRING_SOON_HOURS} hours (${Math.max(1, hoursUntilExpiry ?? 1)}h remaining), past the normal automatic renewal window. Verify Agent renewal health and Hub reachability.`,
         identityStatus,
         expiresAt,
         hoursUntilExpiry,

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {aggregateWorkloadIssues,correlateMemoryPressureEvents} from '../src/lib/workload-aggregation.ts'
+import {aggregateWorkloadIssues,correlateMemoryPressureEvents,describeWorkloadImpact} from '../src/lib/workload-aggregation.ts'
 
 function pod(overrides={}){
   return {uid:'pod-1',clusterId:'cluster-a',clusterName:'mylab',namespace:'system',name:'nfd-abc',ownerKind:'Deployment',ownerName:'nfd',ownerUid:'deployment-uid',ownerChain:[],phase:'Failed',reason:'Evicted',nodeName:'main-cp1',ready:false,issues:[{code:'Failed',severity:'Critical',state:'Active'}],connected:true,fresh:true,complete:true,state:'Observed',observedAt:'2026-12-14T01:00:00Z',workloadController:{kind:'Deployment',namespace:'system',name:'nfd',uid:'deployment-uid',replicas:1,readyReplicas:1,availableReplicas:1,healthy:true},...overrides}
@@ -62,4 +62,30 @@ test('correlates only fresh exact-cluster node events without treating repeat co
   assert.equal(correlated.length,1)
   assert.equal(correlated[0].count,647)
   assert.equal(correlated[0].reason,'EvictionThresholdMet')
+})
+
+test('KubeVirt VirtualMachineInstance without built-in controller separates pod issues from unknown controller impact conservatively',()=>{
+  const vmiPod=pod({
+    uid:'vmi-pod-1',
+    namespace:'vms',
+    name:'virt-launcher-alma10-vm-k26fx',
+    ownerKind:'VirtualMachineInstance',
+    ownerName:'alma10-vm',
+    ownerUid:'vmi-uid-1',
+    phase:'Running',
+    ready:false,
+    workloadController:undefined,
+    issues:[
+      {code:'StuckTerminating',severity:'Critical',state:'Active'},
+      {code:'ContainerError',severity:'Critical',state:'Active'},
+    ],
+  })
+  const [group]=aggregateWorkloadIssues([vmiPod])
+  assert.equal(group.impact,'NoControllerEvidence')
+  assert.equal(group.severity,'Critical')
+  assert.deepEqual(group.issueCodes,['ContainerError','StuckTerminating'])
+  const desc=describeWorkloadImpact(group.impact,group.kind)
+  assert.match(desc.label,/Controller impact unknown/i)
+  assert.match(desc.customControllerNote ?? '',/KubeVirt VirtualMachineInstance/i)
+  assert.match(desc.customControllerNote ?? '',/eviction or live migration safety is not assumed/i)
 })

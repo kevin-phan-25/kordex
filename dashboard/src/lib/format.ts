@@ -55,4 +55,9 @@ export function resourceQuantityValue(resource:string,value?:string|null):number
 }
 export const shortID=(value:string)=>`${value.slice(0,8)}…${value.slice(-4)}`
 export const human=(value:string)=>value.replaceAll('_',' ').replace(/([a-z])([A-Z])/g,'$1 $2').replace(/^./,x=>x.toUpperCase())
+export function formatDistributionHint(hint?:string|null):string{
+  const trimmed=hint?.trim()
+  if(!trimmed||trimmed.toLowerCase()==='unknown')return 'Distribution unverified'
+  return trimmed
+}
 export function queryString(values:Record<string,string|number|undefined>){const q=new URLSearchParams();for(const [k,v] of Object.entries(values))if(v!==undefined&&v!=='')q.set(k,String(v));return q.toString()}

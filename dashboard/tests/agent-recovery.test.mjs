@@ -52,19 +52,30 @@ test('expired Agent identity requires two-person guided recovery and prohibits r
   assert.ok(guidance.steps.some(step => /replacement.*fingerprint/i.test(step.detail) && /old exposed identity is rejected/i.test(step.detail)))
 })
 
-test('valid identity expiring within 7 days triggers proactive renewal guidance', () => {
-  const guidance = assessClusterRecovery(
+test('freshly rotated 24-hour Agent identity is healthy while expiry past normal 12h renewal window triggers warning', () => {
+  const fresh24h = assessClusterRecovery(
     makeCluster({
       connected: true,
       agentIdentityStatus: 'Valid',
-      agentIdentityExpiresAt: '2026-12-21T18:00:00Z',
+      agentIdentityExpiresAt: '2026-12-19T17:30:00Z',
     }),
     NOW,
   )
-  assert.equal(guidance.category, 'ExpiringSoon')
-  assert.equal(guidance.severity, 'warning')
-  assert.equal(guidance.requiresIndependentApprover, false)
-  assert.equal(guidance.hoursUntilExpiry, 72)
+  assert.equal(fresh24h.category, 'Healthy')
+  assert.equal(fresh24h.severity, 'info')
+
+  const pastRenewalWindow = assessClusterRecovery(
+    makeCluster({
+      connected: true,
+      agentIdentityStatus: 'Valid',
+      agentIdentityExpiresAt: '2026-12-18T22:00:00Z',
+    }),
+    NOW,
+  )
+  assert.equal(pastRenewalWindow.category, 'ExpiringSoon')
+  assert.equal(pastRenewalWindow.severity, 'warning')
+  assert.equal(pastRenewalWindow.requiresIndependentApprover, false)
+  assert.equal(pastRenewalWindow.hoursUntilExpiry, 4)
 })
 
 test('disconnected cluster with valid non-expired identity directs connectivity triage without key rotation', () => {
@@ -109,7 +120,7 @@ test('fleet summary counts and orders attention clusters by severity while exclu
     makeCluster({ id: 'c-healthy', name: 'healthy-prod', connected: true, agentIdentityStatus: 'Valid' }),
     makeCluster({ id: 'c-disc', name: 'branch-edge', connected: false, agentIdentityStatus: 'Valid' }),
     makeCluster({ id: 'c-exp', name: 'alma-lab', connected: false, agentIdentityStatus: 'Expired', agentIdentityExpiresAt: '2026-12-15T00:00:00Z' }),
-    makeCluster({ id: 'c-soon', name: 'staging-k3s', connected: true, agentIdentityStatus: 'Valid', agentIdentityExpiresAt: '2026-12-20T00:00:00Z' }),
+    makeCluster({ id: 'c-soon', name: 'staging-k3s', connected: true, agentIdentityStatus: 'Valid', agentIdentityExpiresAt: '2026-12-18T21:00:00Z' }),
   ], NOW)
   assert.equal(summary.totalClusters, 4)
   assert.equal(summary.healthyCount, 1)

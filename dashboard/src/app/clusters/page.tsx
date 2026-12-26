@@ -6,6 +6,7 @@ import {PageHeader, SafetyGateNotice} from '../../components/ui'
 import {api} from '../../lib/api'
 import {publicBrand, publicEdition, requireSession} from '../../lib/auth'
 import type {Campaign, Cluster, InventoryNode, Page, PolicyCatalog} from '../../lib/types'
+import {formatDistributionHint} from '../../lib/format'
 import {nodeOperationalState} from '../../lib/node-health'
 import {maintenanceCatalogState} from '../../lib/maintenance-readiness'
 
@@ -94,7 +95,7 @@ export default async function ClustersPage({
       id: cluster.id,
       name: cluster.name,
       provider: cluster.provider || 'Unknown',
-      distribution: cluster.compatibility?.distributionHints?.[0] || 'Unknown',
+      distribution: formatDistributionHint(cluster.compatibility?.distributionHints?.[0]),
       kubernetesVersion: cluster.kubernetesVersion || 'Unknown',
       connected: cluster.connected,
       agentIdentityStatus: cluster.agentIdentityStatus,

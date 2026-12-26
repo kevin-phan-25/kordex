@@ -15,10 +15,11 @@ import {EmptyState, PageHeader, StatTile} from '../../components/ui'
 import {api} from '../../lib/api'
 import {publicBrand, publicEdition, requireSession} from '../../lib/auth'
 import type {Audit, Campaign, Cluster, FleetPodObservation, FleetWorkloadPage, Page, Summary} from '../../lib/types'
-import {relative, shortID} from '../../lib/format'
+import {formatDistributionHint, relative, shortID} from '../../lib/format'
+import {assessClusterRecovery, EXPIRING_SOON_HOURS} from '../../lib/agent-recovery'
 import {fleetConnectivity} from '../../lib/fleet-connectivity'
 import {hasCompleteCurrentWorkloadCoverage, isFreshActivePodObservation} from '../../lib/workload-scope'
-import {aggregateWorkloadIssues} from '../../lib/workload-aggregation'
+import {aggregateWorkloadIssues, describeWorkloadImpact} from '../../lib/workload-aggregation'
 
 export const dynamic = 'force-dynamic'
 export const metadata = {title: 'Overview'}
@@ -93,6 +94,11 @@ export default async function Overview() {
   )
   const workloadIssueGroups = aggregateWorkloadIssues(currentIssuePods)
   const nodeIssues = summary ? summary.degradedNodes + summary.unhealthyNodes + summary.unknownNodes : 0
+  const allClustersLoaded = !clusterLoad.failed && summary !== null && clusters.length >= summary.clusters
+  const atRiskExpiringClusters = allClustersLoaded
+    ? clusters.filter(cluster => assessClusterRecovery(cluster).category === 'ExpiringSoon')
+    : []
+  const showFallbackExpiringBanner = !allClustersLoaded && Boolean(summary && (summary.expiringIdentities ?? 0) > 0)
 
   const attentionQueue: AttentionItem[] = []
   if (summary && (summary.expiredIdentities ?? 0) > 0) {
@@ -292,11 +298,23 @@ export default async function Overview() {
         </div>
       )}
 
-      {summary && (summary.expiringIdentities ?? 0) > 0 && (
+      {atRiskExpiringClusters.length > 0 && (
         <div className="banner warning" role="status">
           <AlertTriangle size={15} aria-hidden="true" />
           <span>
-            <strong>{summary.expiringIdentities} Agent {summary.expiringIdentities === 1 ? 'identity expires' : 'identities expire'} within 24 hours.</strong> Verify automatic renewal health and Hub reachability.
+            <strong>
+              {atRiskExpiringClusters.length} Agent {atRiskExpiringClusters.length === 1 ? 'identity expires' : 'identities expire'} within {EXPIRING_SOON_HOURS} hours
+            </strong>{' '}
+            (past the normal automatic renewal window). Verify automatic renewal health and Hub reachability.
+          </span>
+        </div>
+      )}
+
+      {showFallbackExpiringBanner && summary && (
+        <div className="banner warning" role="status">
+          <AlertTriangle size={15} aria-hidden="true" />
+          <span>
+            <strong>{summary.expiringIdentities} Agent {summary.expiringIdentities === 1 ? 'identity expires' : 'identities expire'} within 24 hours.</strong> Inspect cluster identity expiry to confirm automatic renewal is progressing.
           </span>
         </div>
       )}
@@ -397,7 +415,7 @@ export default async function Overview() {
                           {cluster.name}
                         </Link>
                         <div className="secondary-cell monospace">
-                          {cluster.compatibility?.distributionHints?.[0] || cluster.provider} · {shortID(cluster.id)}
+                          {formatDistributionHint(cluster.compatibility?.distributionHints?.[0])} · {cluster.provider || 'Unknown'} · {shortID(cluster.id)}
                         </div>
                       </td>
                       <td>
@@ -566,7 +584,9 @@ export default async function Overview() {
                   </span>
                 </div>
               )}
-              {workloadIssueGroups.slice(0, 6).map(group => (
+              {workloadIssueGroups.slice(0, 6).map(group => {
+                const impactInfo = describeWorkloadImpact(group.impact, group.kind)
+                return (
                 <details className="event" key={group.id} style={{display: 'block', padding: '10px 0', borderBottom: '1px solid var(--border)'}}>
                   <summary style={{cursor: 'pointer', listStyle: 'none'}}>
                     <span className="event-title">
@@ -574,7 +594,10 @@ export default async function Overview() {
                       {group.kind}/{group.name} · {group.podCount} affected pod{group.podCount === 1 ? '' : 's'}
                     </span>
                     <span className="event-meta" style={{display: 'block', marginTop: 3}}>
-                      {group.clusterName} / {group.namespace} · {group.impact === 'Unknown' ? 'Current impact unknown' : group.impact} · {group.severity}
+                      {group.clusterName} / {group.namespace} · Pod issues ({group.severity}): {group.issueCodes.join(', ')}
+                    </span>
+                    <span className="event-meta" style={{display: 'block', marginTop: 2}}>
+                      {impactInfo.label}
                       {!group.identityComplete ? ' · owner UID unavailable' : ''}
                     </span>
                   </summary>
@@ -583,6 +606,11 @@ export default async function Overview() {
                       Issues: {group.issueCodes.join(', ')}
                       {group.nodes.length ? ` · Nodes: ${group.nodes.join(', ')}` : ''}
                     </div>
+                    {impactInfo.customControllerNote && (
+                      <div className="event-meta" style={{marginTop: 4}}>
+                        {impactInfo.customControllerNote}
+                      </div>
+                    )}
                     <ul style={{margin: '6px 0 0', paddingLeft: 18}}>
                       {group.pods.map((pod: FleetPodObservation) => (
                         <li key={`${pod.clusterId}/${pod.uid}`}>
@@ -598,7 +626,8 @@ export default async function Overview() {
                     </ul>
                   </div>
                 </details>
-              ))}
+                )
+              })}
               {(workloadLoad.value?.total ?? 0) > observedIssuePods.length && (
                 <div className="form-note">
                   Showing {observedIssuePods.length} of {workloadLoad.value?.total} issue-bearing pod records; fleet summary counts remain server-side.
