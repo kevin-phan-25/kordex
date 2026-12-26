@@ -30,6 +30,51 @@ from scripts.quickstart_browser_launcher import (
 )
 
 
+def process_group_has_live_members(process_group_id: int) -> bool:
+    for process in Path("/proc").iterdir():
+        if not process.name.isdigit():
+            continue
+        try:
+            fields = (process / "stat").read_text(encoding="ascii").rsplit(")", 1)[1].split()
+            state, group_id = fields[0], int(fields[2])
+        except (OSError, IndexError, ValueError):
+            continue
+        if group_id == process_group_id and state not in {"Z", "X"}:
+            return True
+    return False
+
+
+def terminate_browser_group(process_group_id: int, launcher: subprocess.Popen[str], timeout: float = 5.0) -> None:
+    if process_group_id <= 1 or process_group_id == os.getpgrp():
+        raise RuntimeError("refusing to signal an unsafe browser process group")
+    try:
+        os.killpg(process_group_id, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        launcher.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        pass
+
+    deadline = time.monotonic() + timeout
+    while process_group_has_live_members(process_group_id) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if process_group_has_live_members(process_group_id):
+        try:
+            os.killpg(process_group_id, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            launcher.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            pass
+        deadline = time.monotonic() + timeout
+        while process_group_has_live_members(process_group_id) and time.monotonic() < deadline:
+            time.sleep(0.05)
+    if process_group_has_live_members(process_group_id):
+        raise RuntimeError("Chromium process group remained active during profile cleanup")
+
+
 class BrowserDiagnosticTests(unittest.TestCase):
     def test_browser_home_and_profile_are_unique_for_each_journey(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kordex-browser-paths-") as temp:
@@ -225,6 +270,25 @@ class BrowserDiagnosticTests(unittest.TestCase):
         self.assertNotIn("pageText", state)
         self.assertNotIn("token", state)
 
+    @unittest.skipUnless(os.name == "posix" and Path("/proc").is_dir(), "requires Linux process groups")
+    def test_browser_cleanup_waits_for_all_process_group_members(self) -> None:
+        launcher = subprocess.Popen(
+            ["/bin/bash", "-c", "sleep 30 & wait"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            text=True,
+        )
+        try:
+            group_id = os.getpgid(launcher.pid)
+            self.assertTrue(process_group_has_live_members(group_id))
+            terminate_browser_group(group_id, launcher)
+            self.assertFalse(process_group_has_live_members(group_id))
+            self.assertIsNotNone(launcher.poll())
+        finally:
+            if launcher.poll() is None:
+                terminate_browser_group(os.getpgid(launcher.pid), launcher)
+
 
 @unittest.skipUnless(
     os.name == "posix" and shutil.which("setsid") and Path("/proc").is_dir(),
@@ -385,20 +449,21 @@ class QuickstartBrowserLauncherTests(unittest.TestCase):
             finally:
                 if browser_pid is not None:
                     try:
-                        os.kill(browser_pid, signal.SIGTERM)
+                        browser_group_id = os.getpgid(browser_pid)
                     except ProcessLookupError:
-                        pass
-                try:
-                    browser_launch.wait(timeout=5)
-                except subprocess.TimeoutExpired:
+                        browser_group_id = None
+                    if browser_group_id is not None:
+                        terminate_browser_group(browser_group_id, browser_launch)
+                else:
                     try:
-                        if browser_pid is not None:
-                            os.killpg(browser_pid, signal.SIGKILL)
-                        else:
-                            browser_launch.kill()
+                        browser_launch.terminate()
                     except ProcessLookupError:
                         pass
-                    browser_launch.wait(timeout=5)
+                    try:
+                        browser_launch.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        browser_launch.kill()
+                        browser_launch.wait(timeout=5)
                 if browser_launch.stderr:
                     browser_launch.stderr.close()
 
