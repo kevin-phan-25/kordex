@@ -17,6 +17,7 @@ from tests.integration.quickstart_restart_matrix import (
     classify_management_http_failure,
     classify_cleartext_management_response,
     classify_management_preflight_failure,
+    diagnostic_keycloak_cli_source,
     classify_management_probe_exception,
     classify_port_forward_error,
     management_preflight_only,
@@ -107,15 +108,24 @@ class QuickstartRestartMatrixTests(unittest.TestCase):
         self.assertEqual(classify_management_preflight_failure(
             runtime_image_verified=True,
             snapshot={"querySucceeded": False, "failureClass": "tcp_connection_refused",
+                     "portForwardProcessState": "exited",
                      "portForwardErrorClass": "port_forward_remote_target_refused"},
             controls={},
         ), "port_forward_remote_target_refused")
         self.assertEqual(classify_management_preflight_failure(
             runtime_image_verified=True,
             snapshot={"querySucceeded": False, "failureClass": "port_forward_exited",
+                     "portForwardProcessState": "exited",
                      "portForwardErrorClass": "port_forward_local_bind_failed"},
             controls={},
         ), "port_forward_local_bind_failed")
+        self.assertEqual(classify_management_preflight_failure(
+            runtime_image_verified=True,
+            snapshot={"querySucceeded": False, "failureClass": "tls_protocol_or_handshake_failed",
+                     "portForwardProcessState": "exited",
+                     "portForwardErrorClass": "port_forward_remote_target_refused"},
+            controls={},
+        ), "port_forward_remote_target_refused")
         for field, value, expected in (
             ("tlsVerified", False, "management_tls_not_verified"),
             ("healthStatus", "DOWN", "keycloak_readiness_not_up"),
@@ -151,6 +161,17 @@ class QuickstartRestartMatrixTests(unittest.TestCase):
                 self.assertEqual(category, expected)
                 self.assertNotIn("synthetic-private-pod-id", category)
                 self.assertNotIn("secret", category)
+
+    def test_diagnostic_keycloak_source_uses_optimized_build_and_rejects_ambiguous_input(self) -> None:
+        source = '''{"image": QUICKSTART_IMAGES["keycloak"], "args": ["start-dev", "--db=postgres"]}'''
+        configured = diagnostic_keycloak_cli_source(source, "localhost:5000/kordex-keycloak-diagnostic:ci")
+        self.assertIn("\"image\": 'localhost:5000/kordex-keycloak-diagnostic:ci'", configured)
+        self.assertIn("\"args\": [\"start\", \"--optimized\",", configured)
+        self.assertNotIn("start-dev", configured)
+        with self.assertRaises(RestartExperimentError):
+            diagnostic_keycloak_cli_source(source, "localhost:5000/kordex-keycloak-diagnostic:ci\"; injected")
+        with self.assertRaises(RestartExperimentError):
+            diagnostic_keycloak_cli_source(source + source, "localhost:5000/kordex-keycloak-diagnostic:ci")
 
     def test_management_request_failures_have_bounded_secret_free_categories(self) -> None:
         cases = (

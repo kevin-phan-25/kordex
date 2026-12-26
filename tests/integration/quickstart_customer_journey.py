@@ -75,6 +75,7 @@ from tests.integration.quickstart_restart_matrix import (  # noqa: E402
     classify_management_request_failure,
     classify_management_probe_exception,
     management_probe_failure_snapshot,
+    diagnostic_keycloak_cli_source,
     keycloak_variant,
     LoopbackHTTPSConnection,
     management_https_get,
@@ -742,13 +743,11 @@ def copy_cli_fixture() -> Path:
             raise RuntimeError("The Keycloak diagnostic image has no verified OCI config digest")
         cli_source = PACKAGE / "tools/kordex_quickstart.py"
         source = cli_source.read_text(encoding="utf-8")
-        image_expression = '"image": QUICKSTART_IMAGES["keycloak"]'
-        if source.count(image_expression) != 1:
-            raise RuntimeError("The installed Quickstart fixture no longer has one verified Keycloak image site")
-        cli_source.write_text(source.replace(
-            image_expression,
-            '"image": os.environ["KORDEX_QS_KEYCLOAK_DIAGNOSTIC_IMAGE"]',
-        ), encoding="utf-8")
+        try:
+            diagnostic_source = diagnostic_keycloak_cli_source(source, diagnostic_image)
+        except ValueError as exc:
+            raise RuntimeError("The installed Quickstart diagnostic Keycloak configuration is invalid") from exc
+        cli_source.write_text(diagnostic_source, encoding="utf-8")
     from scripts.community_rc_release import _copy_customer_diagnostic_tools
     _copy_customer_diagnostic_tools(ROOT, PACKAGE / "tools")
     return PACKAGE / "tools/kordex"

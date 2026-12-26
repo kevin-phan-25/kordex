@@ -227,6 +227,19 @@ def management_preflight_result_allows_full_journey(result: object) -> bool:
     return result == "PASS"
 
 
+def diagnostic_keycloak_cli_source(source: object, image: object) -> str:
+    """Use the optimized diagnostic image and its persisted health/metrics build options."""
+    if (not isinstance(source, str) or not isinstance(image, str)
+            or not re.fullmatch(r"localhost:5000/kordex-keycloak-diagnostic:[A-Za-z0-9_.-]+", image)):
+        raise RestartExperimentError("invalid diagnostic Keycloak source or image")
+    image_expression = '"image": QUICKSTART_IMAGES["keycloak"]'
+    args_expression = '"args": ["start-dev",'
+    if source.count(image_expression) != 1 or source.count(args_expression) != 1:
+        raise RestartExperimentError("installed Quickstart Keycloak configuration is ambiguous")
+    source = source.replace(image_expression, f'"image": {image!r}')
+    return source.replace(args_expression, '"args": ["start", "--optimized",', 1)
+
+
 def classify_management_preflight_failure(
     *, runtime_image_verified: bool, snapshot: Mapping[str, object], controls: Mapping[str, object],
 ) -> str | None:
@@ -236,9 +249,10 @@ def classify_management_preflight_failure(
     if snapshot.get("querySucceeded") is not True:
         category = snapshot.get("failureClass")
         port_forward_category = snapshot.get("portForwardErrorClass")
-        if (category in {"tcp_connection_refused", "port_forward_timeout", "port_forward_exited"}
+        if (snapshot.get("portForwardProcessState") == "exited"
                 and port_forward_category in PORT_FORWARD_ERROR_CATEGORIES
-                and port_forward_category not in {"none", "port_forward_error_unavailable"}):
+                and port_forward_category not in {"none", "port_forward_error_unavailable",
+                                                  "port_forward_error_unclassified"}):
             return port_forward_category
         if isinstance(category, str) and re.fullmatch(r"[a-z0-9_]{1,80}", category):
             return category
