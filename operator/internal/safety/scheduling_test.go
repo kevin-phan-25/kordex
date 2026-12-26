@@ -339,6 +339,138 @@ func TestReplacementCapacityUsesPerNodeAllocatableAndEffectiveRequests(t *testin
 		candidate := makePod("replacement", "target", "100m", "128Mi")
 		check(t, []*corev1.Node{target, reserved}, []corev1.Pod{candidate}, &candidate, "NoEligibleDestinationNode")
 	})
+
+	t.Run("all displaced Pods share one destination resource budget", func(t *testing.T) {
+		target := readyWorker("target", now)
+		peer := readyWorker("peer", now)
+		peer.Status.Allocatable[corev1.ResourceCPU] = resource.MustParse("1")
+		first := makePod("first", "target", "600m", "512Mi")
+		second := makePod("second", "target", "600m", "512Mi")
+		reader := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(
+			target, peer, readyLease(target.Name, now), readyLease(peer.Name, now),
+		).Build()
+		checker := Checker{Reader: reader, API: readyAPIServer{}, Now: func() time.Time { return now }}
+		result, err := checker.CheckReplacementCapacityForWorkloads(
+			context.Background(), target, []corev1.Pod{first, second}, []corev1.Pod{first, second},
+		)
+		if err != nil || result.Allowed || result.Reason != "InsufficientReplacementCapacity" {
+			t.Fatalf("shared capacity result=(%+v,%v), want insufficient capacity for 1200m on 1000m", result, err)
+		}
+	})
+
+	t.Run("deterministic placement uses a second peer instead of double spending the first", func(t *testing.T) {
+		target := readyWorker("target", now)
+		firstPeer := readyWorker("peer-a", now)
+		secondPeer := readyWorker("peer-b", now)
+		firstPeer.Status.Allocatable[corev1.ResourceCPU] = resource.MustParse("1")
+		secondPeer.Status.Allocatable[corev1.ResourceCPU] = resource.MustParse("1")
+		first := makePod("first", "target", "600m", "512Mi")
+		second := makePod("second", "target", "600m", "512Mi")
+		reader := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(
+			target, firstPeer, secondPeer, readyLease(target.Name, now),
+			readyLease(firstPeer.Name, now), readyLease(secondPeer.Name, now),
+		).Build()
+		checker := Checker{Reader: reader, API: readyAPIServer{}, Now: func() time.Time { return now }}
+		result, err := checker.CheckReplacementCapacityForWorkloads(
+			context.Background(), target, []corev1.Pod{first, second}, []corev1.Pod{first, second},
+		)
+		if err != nil || !result.Allowed {
+			t.Fatalf("distributed replacement placement result=(%+v,%v), want safe conservative pass", result, err)
+		}
+	})
+
+	t.Run("aggregate free resources split across peers do not prove a placement", func(t *testing.T) {
+		target := readyWorker("target", now)
+		cpuPeer := readyWorker("cpu-peer", now)
+		memoryPeer := readyWorker("memory-peer", now)
+		for _, peer := range []*corev1.Node{cpuPeer, memoryPeer} {
+			peer.Status.Allocatable[corev1.ResourceCPU] = resource.MustParse("1")
+			peer.Status.Allocatable[corev1.ResourceMemory] = resource.MustParse("1Gi")
+		}
+		cpuUsed := makePod("cpu-used", "cpu-peer", "700m", "128Mi")
+		memoryUsed := makePod("memory-used", "memory-peer", "100m", "800Mi")
+		candidate := makePod("replacement", "target", "500m", "512Mi")
+		reader := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(
+			target, cpuPeer, memoryPeer,
+			readyLease(target.Name, now), readyLease(cpuPeer.Name, now), readyLease(memoryPeer.Name, now),
+		).Build()
+		checker := Checker{Reader: reader, API: readyAPIServer{}, Now: func() time.Time { return now }}
+		result, err := checker.CheckReplacementCapacityForWorkloads(
+			context.Background(), target, []corev1.Pod{candidate}, []corev1.Pod{cpuUsed, memoryUsed, candidate},
+		)
+		if err != nil || result.Allowed || result.Reason != "InsufficientReplacementCapacity" {
+			t.Fatalf("fragmented capacity result=(%+v,%v), want no single-node placement", result, err)
+		}
+	})
+
+	t.Run("hard topology spread remains manual review", func(t *testing.T) {
+		target := readyWorker("target", now)
+		peer := readyWorker("peer", now)
+		candidate := makePod("replacement", "target", "100m", "128Mi")
+		candidate.Spec.TopologySpreadConstraints = []corev1.TopologySpreadConstraint{{
+			MaxSkew: 1, TopologyKey: corev1.LabelHostname,
+			WhenUnsatisfiable: corev1.DoNotSchedule,
+			LabelSelector:     &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+		}}
+		reader := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(
+			target, peer, readyLease(target.Name, now), readyLease(peer.Name, now),
+		).Build()
+		checker := Checker{Reader: reader, API: readyAPIServer{}, Now: func() time.Time { return now }}
+		result, err := checker.CheckReplacementCapacityForWorkloads(
+			context.Background(), target, []corev1.Pod{candidate}, []corev1.Pod{candidate},
+		)
+		if err != nil || result.Allowed || result.Reason != "TopologySpreadConstraintRequiresManualReview" {
+			t.Fatalf("hard topology result=(%+v,%v), want manual review", result, err)
+		}
+	})
+
+	t.Run("capacity is rechecked after observed node changes", func(t *testing.T) {
+		target := readyWorker("target", now)
+		peer := readyWorker("peer", now)
+		candidate := makePod("replacement", "target", "500m", "512Mi")
+		reader := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(
+			target, peer, readyLease(target.Name, now), readyLease(peer.Name, now),
+		).Build()
+		checker := Checker{Reader: reader, API: readyAPIServer{}, Now: func() time.Time { return now }}
+		if result, err := checker.CheckReplacementCapacityForWorkloads(
+			context.Background(), target, []corev1.Pod{candidate}, []corev1.Pod{candidate},
+		); err != nil || !result.Allowed {
+			t.Fatalf("initial capacity result=(%+v,%v), want pass", result, err)
+		}
+		peer.Status.Allocatable[corev1.ResourceCPU] = resource.MustParse("250m")
+		if err := reader.Status().Update(context.Background(), peer); err != nil {
+			t.Fatal(err)
+		}
+		result, err := checker.CheckReplacementCapacityForWorkloads(
+			context.Background(), target, []corev1.Pod{candidate}, []corev1.Pod{candidate},
+		)
+		if err != nil || result.Allowed || result.Reason != "InsufficientReplacementCapacity" {
+			t.Fatalf("changed live capacity result=(%+v,%v), want fail-closed recheck", result, err)
+		}
+	})
+
+	t.Run("same ReplicaSet owner does not prove a pending Pod replaces a live source", func(t *testing.T) {
+		target := readyWorker("target", now)
+		peer := readyWorker("peer", now)
+		peer.Status.Allocatable[corev1.ResourceCPU] = resource.MustParse("1")
+		controller := true
+		owner := metav1.OwnerReference{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "web", UID: "rs-web", Controller: &controller}
+		source := makePod("source", "target", "600m", "512Mi")
+		source.OwnerReferences = []metav1.OwnerReference{owner}
+		pending := makePod("replacement", "", "600m", "512Mi")
+		pending.OwnerReferences = []metav1.OwnerReference{owner}
+		pending.Status.Phase = corev1.PodPending
+		reader := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(
+			target, peer, readyLease(target.Name, now), readyLease(peer.Name, now),
+		).Build()
+		checker := Checker{Reader: reader, API: readyAPIServer{}, Now: func() time.Time { return now }}
+		result, err := checker.CheckReplacementCapacityForWorkloads(
+			context.Background(), target, []corev1.Pod{source}, []corev1.Pod{source, pending},
+		)
+		if err != nil || result.Allowed || result.Reason != "InsufficientReplacementCapacity" {
+			t.Fatalf("unbound pending demand was not accounted alongside the live source: result=(%+v,%v)", result, err)
+		}
+	})
 }
 
 func TestEffectivePodRequestsIncludesInitSidecarsOverheadAndPodLevel(t *testing.T) {

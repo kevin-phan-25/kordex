@@ -2,6 +2,7 @@ package safety
 
 import (
 	"context"
+	"sort"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -14,25 +15,24 @@ import (
 // onto at least one healthy, schedulable non-control-plane peer worker before
 // the target node is cordoned or drained.
 func (c *Checker) CheckDestinationEligibility(ctx context.Context, target *corev1.Node, pod *corev1.Pod, allPods []corev1.Pod) (Result, error) {
-	if pod.Spec.HostNetwork {
-		return Block("HostNetworkWorkloadOnTarget"), nil
+	if pod == nil {
+		return Block("ReplacementCapacityUnknown"), nil
 	}
-	// The destination check is intentionally conservative: Kordex does not yet
-	// reproduce Kubernetes' topology-spread scheduler plugin. A hard
-	// DoNotSchedule constraint can make a replacement infeasible even when
-	// node selectors, affinity, taints, and anti-affinity all match. Block
-	// before cordon/eviction rather than infer schedulability or rewrite policy.
-	for _, constraint := range pod.Spec.TopologySpreadConstraints {
-		if constraint.WhenUnsatisfiable != corev1.ScheduleAnyway {
-			return Block("TopologySpreadConstraintRequiresManualReview"), nil
-		}
+	return c.CheckReplacementCapacityForWorkloads(ctx, target, []corev1.Pod{*pod}, allPods)
+}
+
+// CheckReplacementCapacityForWorkloads screens all displaced Pods together so
+// separate per-Pod checks cannot each spend the same unallocated resources.
+// Placements are deterministic and conservative; a pass is not a scheduler
+// guarantee and actual scheduling remains authoritative.
+func (c *Checker) CheckReplacementCapacityForWorkloads(
+	ctx context.Context, target *corev1.Node, candidates, allPods []corev1.Pod,
+) (Result, error) {
+	if len(candidates) == 0 {
+		return Pass(), nil
 	}
-	if pod.Spec.Affinity != nil && pod.Spec.Affinity.PodAffinity != nil &&
-		len(pod.Spec.Affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution) != 0 {
-		// Required pod affinity depends on namespace selectors and topology
-		// domains. Until this checker models those scheduler semantics, do not
-		// treat a resource-fit result as proof that a replacement can schedule.
-		return Block("RequiredPodAffinityRequiresManualReview"), nil
+	if target == nil || len(candidates) > 128 {
+		return Block("ReplacementCapacityUnknown"), nil
 	}
 	var nodeList corev1.NodeList
 	if err := c.Reader.List(ctx, &nodeList); err != nil {
@@ -41,85 +41,242 @@ func (c *Checker) CheckDestinationEligibility(ctx context.Context, target *corev
 	peers := make([]corev1.Node, 0, len(nodeList.Items))
 	for i := range nodeList.Items {
 		peer := &nodeList.Items[i]
-		if peer.Name == target.Name || ControlPlane(peer) || peer.Spec.Unschedulable {
+		if peer.Name == target.Name || ControlPlane(peer) || peer.Spec.Unschedulable ||
+			peer.Labels[lifecycle.K3sUpgradeOperationLabel] != "" {
 			continue
 		}
-		readyRes, err := c.NodeReady(ctx, peer)
+		ready, err := c.NodeReady(ctx, peer)
 		if err != nil {
 			return Result{}, err
 		}
-		if readyRes.Allowed {
+		if ready.Allowed {
 			peers = append(peers, *peer)
 		}
 	}
 	if len(peers) == 0 {
 		return Block("NoEligibleDestinationNode"), nil
 	}
-
-	hasRequiredNodeAffinity := pod.Spec.Affinity != nil &&
-		pod.Spec.Affinity.NodeAffinity != nil &&
-		pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution != nil &&
-		len(pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms) > 0
-
-	affinityMatchedPeers := make([]corev1.Node, 0, len(peers))
-	for i := range peers {
-		matched, known := podMatchesRequiredNodeConstraints(pod, &peers[i])
-		if !known {
-			if hasRequiredNodeAffinity {
+	sort.Slice(peers, func(i, j int) bool { return peers[i].Name < peers[j].Name })
+	workloads := append([]corev1.Pod(nil), candidates...)
+	workloadKeys := make(map[string]struct{}, len(workloads))
+	for i := range workloads {
+		workloadKeys[replacementPodKey(&workloads[i])] = struct{}{}
+	}
+	// Unbound Pending Pods already consume scheduler capacity even though they
+	// have no NodeName yet. Count them as separate demand; owner references do
+	// not prove that a pending Pod replaces a particular still-running source.
+	for i := range allPods {
+		pod := &allPods[i]
+		if pod.Spec.NodeName != "" || pod.Status.Phase != corev1.PodPending || pod.DeletionTimestamp != nil {
+			continue
+		}
+		key := replacementPodKey(pod)
+		if _, exists := workloadKeys[key]; exists {
+			continue
+		}
+		workloadKeys[key] = struct{}{}
+		workloads = append(workloads, *pod.DeepCopy())
+		if len(workloads) > 128 {
+			return Block("ReplacementCapacityUnknown"), nil
+		}
+	}
+	sort.Slice(workloads, func(i, j int) bool {
+		left := workloads[i].Namespace + "/" + workloads[i].Name + "/" + string(workloads[i].UID)
+		right := workloads[j].Namespace + "/" + workloads[j].Name + "/" + string(workloads[j].UID)
+		return left < right
+	})
+	type placement struct {
+		pod   corev1.Pod
+		peers []corev1.Node
+	}
+	placements := make([]placement, 0, len(workloads))
+	for i := range workloads {
+		pod := workloads[i]
+		if pod.Spec.HostNetwork {
+			return Block("HostNetworkWorkloadOnTarget"), nil
+		}
+		for _, constraint := range pod.Spec.TopologySpreadConstraints {
+			if constraint.WhenUnsatisfiable != corev1.ScheduleAnyway {
+				return Block("TopologySpreadConstraintRequiresManualReview"), nil
+			}
+		}
+		if pod.Spec.Affinity != nil && pod.Spec.Affinity.PodAffinity != nil &&
+			len(pod.Spec.Affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution) != 0 {
+			return Block("RequiredPodAffinityRequiresManualReview"), nil
+		}
+		requiredNodeAffinity := pod.Spec.Affinity != nil && pod.Spec.Affinity.NodeAffinity != nil &&
+			pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution != nil &&
+			len(pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms) > 0
+		eligible := make([]corev1.Node, 0, len(peers))
+		for j := range peers {
+			peer := &peers[j]
+			matched, known := podMatchesRequiredNodeConstraints(&pod, peer)
+			if !known {
+				if requiredNodeAffinity {
+					return Block("RequiredNodeAffinityBlocksDrain"), nil
+				}
+				return Block("NoEligibleDestinationNode"), nil
+			}
+			if matched && podToleratesNodeTaints(&pod, peer) {
+				eligible = append(eligible, *peer)
+			}
+		}
+		if len(eligible) == 0 {
+			if requiredNodeAffinity {
 				return Block("RequiredNodeAffinityBlocksDrain"), nil
 			}
 			return Block("NoEligibleDestinationNode"), nil
 		}
-		if matched {
-			affinityMatchedPeers = append(affinityMatchedPeers, peers[i])
-		}
+		placements = append(placements, placement{pod: pod, peers: eligible})
 	}
-	if len(affinityMatchedPeers) == 0 {
-		if hasRequiredNodeAffinity {
-			return Block("RequiredNodeAffinityBlocksDrain"), nil
+	sort.Slice(placements, func(i, j int) bool {
+		if len(placements[i].peers) != len(placements[j].peers) {
+			return len(placements[i].peers) < len(placements[j].peers)
 		}
-		return Block("NoEligibleDestinationNode"), nil
-	}
-
-	// Filter affinity-matched peers by taints/tolerations, required pod
-	// anti-affinity, durable K3s reservations, and per-node scheduler requests.
-	unknownCapacity := false
-	knownInsufficientCapacity := false
-	for i := range affinityMatchedPeers {
-		peer := &affinityMatchedPeers[i]
-		if peer.Labels[lifecycle.K3sUpgradeOperationLabel] != "" {
+		left := placements[i].pod.Namespace + "/" + placements[i].pod.Name + "/" + string(placements[i].pod.UID)
+		right := placements[j].pod.Namespace + "/" + placements[j].pod.Name + "/" + string(placements[j].pod.UID)
+		return left < right
+	})
+	simulatedPods := make([]corev1.Pod, 0, len(allPods)+len(workloads))
+	for i := range allPods {
+		pod := &allPods[i]
+		if _, isDisplaced := workloadKeys[replacementPodKey(pod)]; isDisplaced && pod.Spec.NodeName == target.Name {
 			continue
 		}
-		if !podToleratesNodeTaints(pod, peer) {
-			continue
-		}
-		antiAffinityOK, known := podSatisfiesRequiredAntiAffinity(pod, peer, allPods, nodeList.Items)
-		if !known {
-			return Block("NoEligibleDestinationNode"), nil
-		}
-		if antiAffinityOK {
-			if hostPortConflict(pod, peer, allPods) {
+		simulatedPods = append(simulatedPods, *pod.DeepCopy())
+	}
+	unknownCapacity, knownInsufficientCapacity, knownPlacementConflict := false, false, false
+	for i := range placements {
+		placed := false
+		for j := range placements[i].peers {
+			peer := &placements[i].peers[j]
+			antiAffinityOK, known := podSatisfiesRequiredAntiAffinity(&placements[i].pod, peer, simulatedPods, nodeList.Items)
+			if !known {
+				return Block("NoEligibleDestinationNode"), nil
+			}
+			reverseAntiAffinityOK, known := podSatisfiesExistingRequiredAntiAffinity(
+				&placements[i].pod, peer, simulatedPods, nodeList.Items,
+			)
+			if !known {
+				return Block("NoEligibleDestinationNode"), nil
+			}
+			if !antiAffinityOK || !reverseAntiAffinityOK {
+				knownPlacementConflict = true
+				continue
+			}
+			if hostPortConflict(&placements[i].pod, peer, simulatedPods) {
 				knownInsufficientCapacity = true
 				continue
 			}
-			fits, known := replacementRequestFitsNode(pod, peer, allPods)
-			if fits {
-				return Pass(), nil
+			fits, known := replacementRequestFitsNode(&placements[i].pod, peer, simulatedPods)
+			if !fits {
+				if known {
+					knownInsufficientCapacity = true
+				} else {
+					unknownCapacity = true
+				}
+				continue
 			}
-			if !known {
-				unknownCapacity = true
-			} else {
-				knownInsufficientCapacity = true
+			assigned := placements[i].pod.DeepCopy()
+			assigned.Spec.NodeName = peer.Name
+			assigned.Status.Phase = corev1.PodPending
+			simulatedPods = append(simulatedPods, *assigned)
+			placed = true
+			break
+		}
+		if !placed {
+			if unknownCapacity {
+				return Block("ReplacementCapacityUnknown"), nil
+			}
+			if knownInsufficientCapacity {
+				return Block("InsufficientReplacementCapacity"), nil
+			}
+			if knownPlacementConflict {
+				return Block("NoEligibleDestinationNode"), nil
+			}
+			return Block("NoEligibleDestinationNode"), nil
+		}
+	}
+	return Pass(), nil
+}
+
+// Kubernetes' required pod anti-affinity is symmetric at scheduling time. Check
+// existing and provisionally placed Pods too, and fail closed when a namespace
+// selector would require namespace-label evidence this screen does not collect.
+func podSatisfiesExistingRequiredAntiAffinity(
+	candidate *corev1.Pod, peer *corev1.Node, allPods []corev1.Pod, allNodes []corev1.Node,
+) (ok, known bool) {
+	if candidate == nil || peer == nil {
+		return false, false
+	}
+	nodeByName := make(map[string]*corev1.Node, len(allNodes))
+	for i := range allNodes {
+		nodeByName[allNodes[i].Name] = &allNodes[i]
+	}
+	for i := range allPods {
+		other := &allPods[i]
+		if other.UID == candidate.UID || Complete(other) || other.DeletionTimestamp != nil || other.Spec.NodeName == "" {
+			continue
+		}
+		terms := []corev1.PodAffinityTerm(nil)
+		if other.Spec.Affinity != nil && other.Spec.Affinity.PodAntiAffinity != nil {
+			terms = other.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution
+		}
+		if len(terms) == 0 {
+			continue
+		}
+		otherNode := nodeByName[other.Spec.NodeName]
+		if otherNode == nil {
+			return false, false
+		}
+		for _, term := range terms {
+			if term.TopologyKey == "" {
+				return false, false
+			}
+			selector, err := metav1.LabelSelectorAsSelector(term.LabelSelector)
+			if err != nil {
+				return false, false
+			}
+			if !selector.Matches(labels.Set(candidate.Labels)) {
+				continue
+			}
+			if term.NamespaceSelector != nil {
+				return false, false
+			}
+			namespaceMatches := len(term.Namespaces) == 0 && candidate.Namespace == other.Namespace
+			for _, namespace := range term.Namespaces {
+				namespaceMatches = namespaceMatches || namespace == candidate.Namespace
+			}
+			if !namespaceMatches {
+				continue
+			}
+			peerValue, peerHasKey := peer.Labels[term.TopologyKey]
+			if !peerHasKey && term.TopologyKey == corev1.LabelHostname {
+				peerValue, peerHasKey = peer.Name, peer.Name != ""
+			}
+			otherValue, otherHasKey := otherNode.Labels[term.TopologyKey]
+			if !otherHasKey && term.TopologyKey == corev1.LabelHostname {
+				otherValue, otherHasKey = otherNode.Name, otherNode.Name != ""
+			}
+			if !peerHasKey || !otherHasKey {
+				return false, false
+			}
+			if peerValue == otherValue {
+				return false, true
 			}
 		}
 	}
-	if unknownCapacity {
-		return Block("ReplacementCapacityUnknown"), nil
+	return true, true
+}
+
+func replacementPodKey(pod *corev1.Pod) string {
+	if pod == nil {
+		return ""
 	}
-	if knownInsufficientCapacity {
-		return Block("InsufficientReplacementCapacity"), nil
+	if pod.UID != "" {
+		return string(pod.UID)
 	}
-	return Block("NoEligibleDestinationNode"), nil
+	return pod.Namespace + "/" + pod.Name
 }
 
 // hostPortConflict mirrors the scheduler's fixed host-port exclusion for app
