@@ -32,7 +32,17 @@ export type OutboundFetchOptions = {
   ca?: string | Buffer | Array<string | Buffer>
 }
 
-const MAX_CACHED_PROXY_AGENTS = 16
+export type OutboundFetch = typeof fetch & {
+  close: () => Promise<void>
+  activeDispatcherCount: () => number
+}
+
+export const MAX_CACHED_PROXY_AGENTS = 16
+const PROXY_CONNECT_TIMEOUT_MS = 10_000
+const PROXY_HEADERS_TIMEOUT_MS = 15_000
+const PROXY_BODY_TIMEOUT_MS = 30_000
+const MAX_CONNECTIONS_PER_PROXY = 16
+const DISPATCHER_CLOSE_GRACE_MS = 500
 const TLS_ERROR_CODES = new Set([
   'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
   'SELF_SIGNED_CERT_IN_CHAIN',
@@ -189,12 +199,27 @@ export function shouldBypassProxy(target: URL, noProxyRaw: string): boolean {
   return false
 }
 
-// Precedence matches Go's net/http.ProxyFromEnvironment (used by Hub/Agent/Operator):
-// uppercase variables take precedence over lowercase equivalents when non-empty.
-// Unlike Go's httpproxy, loopback hosts are bypassed only when listed in NO_PROXY.
+function isProxyRequired(env: ProxyEnv): boolean {
+  if (env.KORDEX_PROXY_REQUIRED === undefined) return false
+  const normalized = env.KORDEX_PROXY_REQUIRED.trim().toLowerCase()
+  if (normalized === '' || normalized === 'false') return false
+  if (normalized === 'true') return true
+  throw new OutboundProxyError(
+    'invalid_proxy_configuration',
+    0,
+    'KORDEX_PROXY_REQUIRED must be true or false when set',
+  )
+}
+
+// Uppercase proxy variables take precedence over lowercase equivalents when non-empty.
+// Unlike Go's httpproxy (which prioritizes lowercase and auto-bypasses loopback),
+// loopback hosts are bypassed only when listed in NO_PROXY; Helm/Kustomize inject
+// uppercase variables only to avoid case conflicts across components.
 export function resolveProxyForURL(target: string | URL, env: ProxyEnv = process.env): URL | null {
   const url = target instanceof URL ? target : new URL(target)
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
+
+  const proxyRequired = isProxyRequired(env)
 
   const noProxy = firstNonEmpty(env.NO_PROXY, env.no_proxy)
   if (noProxy && shouldBypassProxy(url, noProxy)) return null
@@ -203,7 +228,7 @@ export function resolveProxyForURL(target: string | URL, env: ProxyEnv = process
     ? firstNonEmpty(env.HTTPS_PROXY, env.https_proxy)
     : firstNonEmpty(env.HTTP_PROXY, env.http_proxy)
   if (!rawProxy) {
-    if (env.KORDEX_PROXY_REQUIRED?.trim().toLowerCase() === 'true') {
+    if (proxyRequired) {
       throw new OutboundProxyError(
         'invalid_proxy_configuration',
         0,
@@ -281,10 +306,17 @@ function buildProxyAgent(proxyURL: URL, ca?: string | Buffer | Array<string | Bu
   const agent = new ProxyAgent({
     uri: sanitizedOrigin,
     ...(token ? {token} : {}),
+    connectTimeout: PROXY_CONNECT_TIMEOUT_MS,
+    connections: MAX_CONNECTIONS_PER_PROXY,
     proxyTls: tlsOpts,
     requestTls: tlsOpts,
     clientFactory: (origin, opts) => {
-      const client = new Client(origin, opts)
+      const client = new Client(origin, {
+        ...opts,
+        connectTimeout: PROXY_CONNECT_TIMEOUT_MS,
+        headersTimeout: PROXY_HEADERS_TIMEOUT_MS,
+        bodyTimeout: PROXY_BODY_TIMEOUT_MS,
+      })
       const originalConnect = client.connect.bind(client) as (connectOpts: Dispatcher.ConnectOptions) => Promise<Dispatcher.ConnectData>
       client.connect = (async (connectOpts: Dispatcher.ConnectOptions): Promise<Dispatcher.ConnectData> => {
         let result: Dispatcher.ConnectData
@@ -313,7 +345,7 @@ function buildProxyAgent(proxyURL: URL, ca?: string | Buffer | Array<string | Bu
   return {agent, cacheKey: `${sanitizedOrigin}|${authDigest}`}
 }
 
-export function createOutboundFetch(options?: OutboundFetchOptions): typeof fetch {
+export function createOutboundFetch(options?: OutboundFetchOptions): OutboundFetch {
   const directFetch = options?.directFetch
   const ca = options?.ca
   const proxyAgents = new Map<string, ProxyAgent>()
@@ -330,7 +362,12 @@ export function createOutboundFetch(options?: OutboundFetchOptions): typeof fetc
     const authDigest = token ? crypto.createHash('sha256').update(token).digest('hex') : 'none'
     const cacheKey = `${sanitizedOrigin}|${authDigest}`
     const existing = proxyAgents.get(cacheKey)
-    if (existing) return existing
+    if (existing) {
+      // Refresh LRU order so active dispatchers stay hot.
+      proxyAgents.delete(cacheKey)
+      proxyAgents.set(cacheKey, existing)
+      return existing
+    }
 
     if (proxyAgents.size >= MAX_CACHED_PROXY_AGENTS) {
       const oldestKey = proxyAgents.keys().next().value
@@ -345,7 +382,7 @@ export function createOutboundFetch(options?: OutboundFetchOptions): typeof fetc
     return agent
   }
 
-  return async function outboundFetchImpl(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const outboundFetchImpl = async function outboundFetchImpl(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
     const env = options?.env ?? process.env
     const targetURL = input instanceof Request
       ? new URL(input.url)
@@ -392,7 +429,43 @@ export function createOutboundFetch(options?: OutboundFetchOptions): typeof fetc
     } catch (error) {
       throw sanitizeProxyError(error)
     }
+  } as OutboundFetch
+
+  async function closeDispatcherBounded(dispatcher: Dispatcher): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        dispatcher.close(),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            dispatcher.destroy().catch(() => {})
+            resolve()
+          }, DISPATCHER_CLOSE_GRACE_MS)
+          timer.unref?.()
+        }),
+      ])
+    } catch {
+      await dispatcher.destroy().catch(() => {})
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
   }
+
+  outboundFetchImpl.close = async () => {
+    const closers: Array<Promise<void>> = []
+    for (const agent of proxyAgents.values()) closers.push(closeDispatcherBounded(agent))
+    proxyAgents.clear()
+    if (directAgent) {
+      const agent = directAgent
+      directAgent = undefined
+      closers.push(closeDispatcherBounded(agent))
+    }
+    await Promise.all(closers)
+  }
+
+  outboundFetchImpl.activeDispatcherCount = () => proxyAgents.size + (directAgent ? 1 : 0)
+
+  return outboundFetchImpl
 }
 
-export const outboundFetch: typeof fetch = createOutboundFetch()
+export const outboundFetch: OutboundFetch = createOutboundFetch()
