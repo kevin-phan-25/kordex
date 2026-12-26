@@ -598,6 +598,10 @@ func (s *Server) failure(w http.ResponseWriter, r *http.Request, err error) {
 		problem(w, 409, "approval_expired")
 		return
 	}
+	if errors.Is(err, store.ErrIndependentApprovalRequired) {
+		problem(w, http.StatusConflict, "independent_approval_required")
+		return
+	}
 	if errors.Is(err, store.ErrRateLimited) {
 		w.Header().Set("Retry-After", "60")
 		problem(w, http.StatusTooManyRequests, "pod_log_rate_limited")

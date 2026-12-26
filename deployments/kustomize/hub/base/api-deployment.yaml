@@ -70,6 +70,11 @@ spec:
                 configMapKeyRef:
                   name: kordex-hub-settings
                   key: requireTwoPersonRecovery
+            - name: KORDEX_REQUIRE_INDEPENDENT_MANUAL_MAINTENANCE_APPROVAL
+              valueFrom:
+                configMapKeyRef:
+                  name: kordex-hub-settings
+                  key: requireIndependentManualMaintenanceApproval
             - name: KORDEX_RECOVERY_REQUIRED_ACR
               valueFrom:
                 configMapKeyRef:

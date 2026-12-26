@@ -122,6 +122,8 @@ spec:
               value: {{ $.Values.oidc.accessRequiredScopes | quote }}
             - name: KORDEX_REQUIRE_TWO_PERSON_RECOVERY
               value: {{ $requireTwoPersonRecovery | quote }}
+            - name: KORDEX_REQUIRE_INDEPENDENT_MANUAL_MAINTENANCE_APPROVAL
+              value: {{ $.Values.maintenance.requireIndependentManualApproval | quote }}
             - name: KORDEX_RECOVERY_REQUIRED_ACR
               value: {{ $.Values.recovery.requiredACR | quote }}
             - name: KORDEX_AGENT_RENEWAL_TRUST_LIFETIME

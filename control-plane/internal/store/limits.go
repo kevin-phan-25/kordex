@@ -147,13 +147,14 @@ func reserve(ctx context.Context, tx pgx.Tx, operation, org, fleet, site, zone, 
 }
 
 type admission struct {
-	OrganizationLimits campaign.Limits
-	CampaignLimits     *campaign.Limits
-	CampaignID         *string
-	Snapshot           *campaign.Target
-	SnapshotDigest     string
-	PlanGeneration     int64
-	Attempt            int
-	WindowEnd          *time.Time
-	Selector           string
+	OrganizationLimits               campaign.Limits
+	CampaignLimits                   *campaign.Limits
+	RequireIndependentManualApproval bool
+	CampaignID                       *string
+	Snapshot                         *campaign.Target
+	SnapshotDigest                   string
+	PlanGeneration                   int64
+	Attempt                          int
+	WindowEnd                        *time.Time
+	Selector                         string
 }

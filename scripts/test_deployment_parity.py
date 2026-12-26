@@ -866,6 +866,75 @@ class DeploymentParityTests(unittest.TestCase):
             values = resolved_env(objects, "agent")
             self.assertEqual(values.get("KORDEX_ENABLE_MAINTENANCE", "false"), "false")
 
+    def test_manual_independent_approval_policy_has_helm_kustomize_parity(self) -> None:
+        variable = "KORDEX_REQUIRE_INDEPENDENT_MANUAL_MAINTENANCE_APPROVAL"
+
+        def resolved_policy(objects: list[dict[str, Any]]) -> str:
+            config_maps = {item["metadata"]["name"]: item.get("data", {})
+                           for item in objects if item.get("kind") == "ConfigMap"}
+            candidates = [env for deployment in objects if deployment.get("kind") == "Deployment"
+                          for container in deployment.get("spec", {}).get("template", {}).get("spec", {}).get("containers", [])
+                          for env in container.get("env", []) if env.get("name") == variable]
+            if len(candidates) != 1:
+                raise AssertionError(f"expected one API setting for {variable}, found {len(candidates)}")
+            env = candidates[0]
+            if "value" in env:
+                return env["value"]
+            reference = env["valueFrom"]["configMapKeyRef"]
+            return config_maps[reference["name"]][reference["key"]]
+
+        self.assertEqual(resolved_policy(self.helm_objects["control-plane"]), "false")
+        self.assertEqual(resolved_policy(self.kustom_hub), "false")
+        production_helm = documents(run([
+            self.helm, "template", "kordex-prod", "deployments/helm/kordex-control-plane",
+            "--values", "deployments/helm/kordex-control-plane/values-production.yaml",
+            "--namespace", "kordex-management",
+            "--set", "credentialsSecretName=kordex-hub-credentials",
+            "--set", "oidc.issuer=https://identity.example",
+            "--set", "oidc.audience=kordex",
+            "--set", "image.digest=sha256:" + "0" * 64,
+        ]))
+        self.assertEqual(resolved_policy(production_helm), "true")
+        production_kustomize = documents(run([
+            self.kubectl, "kustomize", "deployments/kustomize/hub/overlays/self-hosted-production",
+        ]))
+        self.assertEqual(resolved_policy(production_kustomize), "true")
+        kustom_gke_lab = documents(run([
+            self.kubectl, "kustomize", "deployments/kustomize/hub/overlays/gke-private-lab",
+        ]))
+        self.assertEqual(resolved_policy(kustom_gke_lab), "false")
+
+        def render_kustomize_with_policy_enabled(overlay: str) -> list[dict[str, Any]]:
+            with tempfile.TemporaryDirectory() as temp:
+                target = Path(temp) / "hub"
+                shutil.copytree(ROOT / "deployments/kustomize/hub", target)
+                settings = (target / "base/settings.yaml" if overlay == "self-hosted"
+                            else target / f"overlays/{overlay}/settings.yaml")
+                before = settings.read_text(encoding="utf-8")
+                after = before.replace(
+                    'requireIndependentManualMaintenanceApproval: "false"',
+                    'requireIndependentManualMaintenanceApproval: "true"',
+                )
+                if before == after:
+                    raise AssertionError(f"{overlay} has no explicit manual approval setting")
+                settings.write_text(after, encoding="utf-8")
+                return documents(run([
+                    self.kubectl, "kustomize", str(target / f"overlays/{overlay}"),
+                ]))
+
+        self.assertEqual(resolved_policy(render_kustomize_with_policy_enabled("self-hosted")), "true")
+        self.assertEqual(resolved_policy(render_kustomize_with_policy_enabled("gke-private-lab")), "true")
+
+        enabled_helm = documents(run([
+            self.helm, "template", "kordex-prod", "deployments/helm/kordex-control-plane",
+            "--namespace", "kordex-management",
+            "--set", "credentialsSecretName=kordex-hub-credentials",
+            "--set", "oidc.issuer=https://identity.example",
+            "--set", "oidc.audience=kordex",
+            "--set", "maintenance.requireIndependentManualApproval=true",
+        ]))
+        self.assertEqual(resolved_policy(enabled_helm), "true")
+
     def test_registration_replacement_keeps_permanent_cluster_identity(self) -> None:
         def selected_env(objects: list[dict[str, Any]], component: str, names: set[str]) -> dict[str, str]:
             deployment = deployment_components(objects).get(component)
