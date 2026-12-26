@@ -147,6 +147,57 @@ func TestGKEUnsafePoolSettingsBlockBeforeProviderMutation(t *testing.T) {
 	}
 }
 
+func TestGKEUpdateFailsClosedWhenLeaseProtectionUnavailable(t *testing.T) {
+	f := newFixture(t, protocol.UpgradeNodePool)
+	configureGKENode(t, f, "worker1", "worker1-new", "new-1")
+	configureGKENode(t, f, "worker2", "worker2-new", "new-2")
+	plan, digest := gkePlanForFixture()
+	var policy operations.MaintenancePolicy
+	if err := f.client.Get(f.ctx, types.NamespacedName{Namespace: testNamespace, Name: "safe-workers"}, &policy); err != nil {
+		t.Fatal(err)
+	}
+	policy.Spec.ProviderUpgrade = plan
+	if err := f.client.Update(f.ctx, &policy); err != nil {
+		t.Fatal(err)
+	}
+	current := f.get()
+	permit := protocol.MaintenancePermit{
+		OrganizationID: testOrg, ClusterID: testCluster, ClusterUID: "cluster-uid",
+		MaintenanceRequest: protocol.MaintenanceRequest{
+			OperationID: testOperation, NodeName: "worker1", NodeUID: "worker1-new",
+			Action: protocol.UpgradeNodePool, Policy: protocol.PolicyReference{Name: "safe-workers", UID: "policy-uid", Generation: 1},
+			PlanDigest: digest,
+		},
+		IssuedAt: f.now, NotBefore: f.now, ExpiresAt: f.now.Add(15 * time.Minute),
+	}
+	command, err := protocol.SignMaintenance(permit, f.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current.Spec.Authorization, current.Spec.Signature = command.Authorization, command.Signature
+	if err = f.client.Update(f.ctx, &current); err != nil {
+		t.Fatal(err)
+	}
+	updates := 0
+	pool := gke.NodePool{Version: "1.36.4-gke.100", Status: "RUNNING", Etag: "etag-1"}
+	pool.Config.ImageType = "COS_CONTAINERD"
+	pool.UpgradeSettings.MaxSurge = 1
+	pool.UpgradeSettings.MaxUnavailable = 0
+	f.r.GKE = testGKEProvider{pool: pool, updateCount: &updates}
+	f.r.LeaseProtection = testLeaseProtection{err: errors.New("registration Lease webhook unavailable")}
+
+	operation := f.until("RecoveryRequired")
+	if updates != 0 {
+		t.Fatalf("GKE provider update was submitted %d times without Lease protection", updates)
+	}
+	if operation.Status.ProviderUpgradeCheckpoint == nil || operation.Status.Outcome == "Succeeded" {
+		t.Fatalf("unprotected GKE mutation did not retain an observable fenced checkpoint: %+v", operation.Status)
+	}
+	if f.node().Spec.Unschedulable {
+		t.Fatal("GKE provider update path unexpectedly cordoned a node")
+	}
+}
+
 func configureGKENode(t *testing.T, f *fixture, name, uid, suffix string) {
 	t.Helper()
 	var node corev1.Node
