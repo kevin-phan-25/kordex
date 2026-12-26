@@ -23,6 +23,7 @@ class QuickstartPreflightWorkflowTests(unittest.TestCase):
         cls.workflow = yaml.safe_load(cls.workflow_text)
         cls.job = cls.workflow["jobs"]["quickstart-customer-journey"]
         cls.journey_text = JOURNEY_PATH.read_text(encoding="utf-8")
+        cls.evidence_text = (ROOT / "tests/integration/quickstart_journey_evidence.py").read_text(encoding="utf-8")
         cls.restart_matrix_text = RESTART_MATRIX_PATH.read_text(encoding="utf-8")
 
     def test_diagnostic_branch_builds_and_runs_db_health_preflight(self) -> None:
@@ -87,6 +88,10 @@ class QuickstartPreflightWorkflowTests(unittest.TestCase):
 
     def test_agent_restart_uses_one_cli_auth_check_then_authenticated_inventory_convergence(self) -> None:
         self.assertIn('verify_auth_boundary(\n                "agent_ready", enforce=False', self.journey_text)
+        self.assertIn("dashboard_cluster_snapshot_baseline(", self.journey_text)
+        self.assertIn('"agent_inventory_snapshot_baseline"', self.journey_text)
+        self.assertIn('"snapshotVersionAdvancedAfterBaseline"', self.journey_text)
+        self.assertIn('"inventory_registration_generation_changed"', self.evidence_text)
         self.assertIn("restarted_agent_inventory_converged", self.journey_text)
         self.assertIn('"/api/kordex/dashboard/clusters?limit=500"', self.journey_text)
         self.assertIn('"inventory_convergence_timeout"', self.journey_text)
