@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping
 import http.client
 import json
 import math
+import math
 import re
 import socket
 import ssl
@@ -206,7 +207,7 @@ def keycloak_database_readiness_is_up(snapshot: Mapping[str, object]) -> bool:
         and snapshot.get("databaseCheckStatus") == "UP"
         and snapshot.get("agroalMetricsPresent") is True
         and isinstance(pool, Mapping)
-        and all(type(pool.get(key)) is int and pool[key] >= 0
+        and all(type(pool.get(key)) in {int, float} and math.isfinite(pool[key]) and pool[key] >= 0
                 for key in ("activeCount", "availableCount", "awaitingCount"))
     )
 

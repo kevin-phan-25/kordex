@@ -80,6 +80,14 @@ class QuickstartRestartMatrixTests(unittest.TestCase):
         self.assertFalse(keycloak_database_readiness_is_up({
             **ready, "agroalPoolMetrics": {**ready["agroalPoolMetrics"], "activeCount": True},
         }))
+        decimal_metrics = {**ready, "agroalPoolMetrics": {
+            "activeCount": 0.0, "availableCount": 2.0, "awaitingCount": 0.0,
+        }}
+        self.assertTrue(keycloak_database_readiness_is_up(decimal_metrics))
+        self.assertFalse(keycloak_database_readiness_is_up({
+            **decimal_metrics, "agroalPoolMetrics": {**decimal_metrics["agroalPoolMetrics"],
+                                                      "activeCount": float("nan")},
+        }))
 
     def test_diagnostic_keycloak_runtime_requires_exact_reference_and_config(self) -> None:
         image = "localhost:5000/kordex-keycloak-diagnostic:ci"
