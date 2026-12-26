@@ -371,13 +371,44 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 	// Hub rejects the Agent-only claim, retains the reservation, then accepts
 	// the same terminal history only after the pinned Operator attests that no
 	// mutation occurred.
+	failedCluster, err := db.CreateCluster(ctx, store.Cluster{OrganizationID: org.ID, FleetID: fleet.ID, SiteID: site.ID, Name: "failed-terminal-cluster", Provider: "self-managed"}, "test", store.NewID())
+	if err != nil {
+		t.Fatalf("create isolated cluster for failed-terminal reservation test: %v", err)
+	}
+	failedEnrollment, err := db.IssueEnrollment(ctx, org.ID, failedCluster.ID, "test", store.NewID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	failedAgentPublic, failedAgentPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failedClusterUID := "failed-terminal-kube-" + store.NewID()
+	failedAgent := protocol.Enrollment{ClusterID: failedCluster.ID, ClusterUID: failedClusterUID, Token: failedEnrollment.Token, PublicKey: protocol.EncodeKey(failedAgentPublic)}
+	failedAgent.Proof = protocol.Proof(failedAgentPrivate, protocol.EnrollmentMessage(failedAgent))
+	if _, err = db.EnrollAgent(ctx, failedAgent, store.NewID()); err != nil {
+		t.Fatal(err)
+	}
+	_, failedOperatorPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.RegisterRegistrationRecoveryOperatorKey(ctx, org.ID, failedCluster.ID, "test", "test", store.NewID(), failedOperatorPrivate.Public().(ed25519.PublicKey)); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.AcceptReport(ctx, failedCluster.ID, protocol.KeyID(failedAgentPublic), store.NewID(), protocol.Report{
+		ClusterUID: failedClusterUID, Version: 1, ObservedAt: time.Now().UTC(), KubernetesVersion: "v1.37.0",
+		Nodes: []protocol.Node{{UID: "worker-uid", Name: "worker1", Ready: true}}, PolicyCatalog: &protocol.MaintenancePolicyCatalog{ObservedAt: time.Now().UTC(), Items: []protocol.MaintenancePolicyCatalogEntry{{Policy: policy, AllowedActions: []string{protocol.ValidateOnly}}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	failedInput := input
 	failedInput.OperationID = store.NewID()
-	failedOp, err := db.CreateNodeOperation(ctx, org.ID, cluster.ID, failedInput, hubPrivate, "test", requestID)
+	failedOp, err := db.CreateNodeOperation(ctx, org.ID, failedCluster.ID, failedInput, hubPrivate, "test", requestID)
 	if err != nil {
 		t.Fatalf("create operation for failed-terminal reservation test: %v", err)
 	}
-	if _, err = db.SyncNodeOperations(ctx, cluster.ID, protocol.KeyID(agentPublic), "failed-operation-delivery", protocol.OperationSync{}, requestID); err != nil {
+	if _, err = db.SyncNodeOperations(ctx, failedCluster.ID, protocol.KeyID(failedAgentPublic), "failed-operation-delivery", protocol.OperationSync{}, requestID); err != nil {
 		t.Fatalf("deliver operation for failed-terminal reservation test: %v", err)
 	}
 	failedReport := protocol.OperationReport{OperationID: failedOp.ID, Sequence: 4, Phase: "Failed", Reason: "PreflightFailed", Events: []protocol.PhaseEvent{
@@ -391,31 +422,31 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 	failedReport.SafetyEvidence = &protocol.OperationSafetyEvidence{
-		Kind: protocol.OperationSafetyNoMutation, OperationID: failedOp.ID, ClusterID: cluster.ID, ClusterUID: e.ClusterUID,
+		Kind: protocol.OperationSafetyNoMutation, OperationID: failedOp.ID, ClusterID: failedCluster.ID, ClusterUID: failedClusterUID,
 		TargetNodeName: failedPermit.NodeName, TargetNodeUID: failedPermit.NodeUID, Action: failedPermit.Action,
 		FencingGeneration: failedPermit.FencingGeneration, Attempt: 1, PermitDigest: failedOp.Command.Digest(),
 		ReportSequence: failedReport.Sequence, VerifiedAt: metav1.Now(), Conditions: []string{"NoMutationObserved"},
 	}
-	agentOnlyFailure, err := protocol.SignOperationReport(failedReport, failedOp.Command.Digest(), agentPrivate)
+	agentOnlyFailure, err := protocol.SignOperationReport(failedReport, failedOp.Command.Digest(), failedAgentPrivate)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = db.SyncNodeOperations(ctx, cluster.ID, protocol.KeyID(agentPublic), "failed-without-operator-receipt", protocol.OperationSync{Reports: []protocol.OperationReport{agentOnlyFailure}}, requestID); !errors.Is(err, store.ErrUnauthorized) {
+	if _, err = db.SyncNodeOperations(ctx, failedCluster.ID, protocol.KeyID(failedAgentPublic), "failed-without-operator-receipt", protocol.OperationSync{Reports: []protocol.OperationReport{agentOnlyFailure}}, requestID); !errors.Is(err, store.ErrUnauthorized) {
 		t.Fatalf("Agent-only failed terminal report was accepted: %v", err)
 	}
 	var retained bool
 	if err = db.Pool.QueryRow(ctx, `SELECT released_at IS NULL FROM operation_reservations WHERE operation_id=$1`, failedOp.ID).Scan(&retained); err != nil || !retained {
 		t.Fatalf("unattested failed report did not retain capacity: retained=%t err=%v", retained, err)
 	}
-	failedReport, err = protocol.SignOperatorOperationReport(failedReport, failedOp.Command.Digest(), operatorPrivate)
+	failedReport, err = protocol.SignOperatorOperationReport(failedReport, failedOp.Command.Digest(), failedOperatorPrivate)
 	if err != nil {
 		t.Fatal(err)
 	}
-	failedReport, err = protocol.SignOperationReport(failedReport, failedOp.Command.Digest(), agentPrivate)
+	failedReport, err = protocol.SignOperationReport(failedReport, failedOp.Command.Digest(), failedAgentPrivate)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = db.SyncNodeOperations(ctx, cluster.ID, protocol.KeyID(agentPublic), "failed-with-operator-receipt", protocol.OperationSync{Reports: []protocol.OperationReport{failedReport}}, requestID); err != nil {
+	if _, err = db.SyncNodeOperations(ctx, failedCluster.ID, protocol.KeyID(failedAgentPublic), "failed-with-operator-receipt", protocol.OperationSync{Reports: []protocol.OperationReport{failedReport}}, requestID); err != nil {
 		t.Fatalf("Operator-attested no-mutation failure was rejected: %v", err)
 	}
 	if err = db.Pool.QueryRow(ctx, `SELECT released_at IS NOT NULL FROM operation_reservations WHERE operation_id=$1`, failedOp.ID).Scan(&retained); err != nil || !retained {

@@ -324,10 +324,10 @@ func (l *campaignLab) finish(id, phase, reason string) {
 	}
 	phases := []string{"Pending", "Validating"}
 	switch {
+	case phase == "RecoveryRequired":
+		phases = []string{"Pending", "Validating", "SafetyChecking", "Preflighting", "Cordoning", "Draining", "Executing", "RecoveryRequired"}
 	case phase == "Cancelled":
 		phases = []string{"Pending", "Cancelled"}
-	case phase == "Failed" && reason == "WorkloadRecoveryPending":
-		phases = []string{"Pending", "Validating", "SafetyChecking", "Preflighting", "Cordoning", "Draining", "Executing", "RecoveryRequired", "VerifyingNode", "VerifyingWorkloads", "Uncordoning", "Failed"}
 	case phase == "Failed":
 		phases = []string{"Pending", "Validating", "SafetyChecking", "Failed"}
 	case request.Action == protocol.ValidateOnly:
@@ -379,6 +379,8 @@ func (l *campaignLab) finish(id, phase, reason string) {
 				checkpointPhase = protocol.UpgradeSucceeded
 			case "Cancelled":
 				checkpointPhase = protocol.UpgradeCancelled
+			case "RecoveryRequired":
+				checkpointPhase = protocol.UpgradeRecoveryRequired
 			}
 			checkpoint := &protocol.UpgradeCheckpoint{
 				PlanDigest: request.PlanDigest, NodeUID: request.NodeUID, Phase: checkpointPhase,
@@ -433,7 +435,7 @@ func (l *campaignLab) finish(id, phase, reason string) {
 			report.K3sUpgradeCheckpoint = checkpoint
 		}
 	}
-	if phase == "Succeeded" || phase == "Cancelled" {
+	if phase == "Succeeded" || phase == "Cancelled" || phase == "Failed" {
 		permit, decodeErr := protocol.DecodeMaintenance(command, map[string]ed25519.PublicKey{protocol.KeyID(l.hub.Public().(ed25519.PublicKey)): l.hub.Public().(ed25519.PublicKey)})
 		if decodeErr != nil {
 			l.t.Fatal(decodeErr)
@@ -448,6 +450,15 @@ func (l *campaignLab) finish(id, phase, reason string) {
 			evidence.Attempt = 1
 		}
 		switch {
+		case phase == "Failed":
+			for _, event := range events {
+				switch event.Phase {
+				case "Cordoning", "Draining", "Executing", "Rebooting", "VerifyingNode", "VerifyingWorkloads", "Uncordoning", "RecoveryRequired":
+					l.t.Fatalf("test helper cannot attest failed operation %q as no-mutation after phase %s", id, event.Phase)
+				}
+			}
+			evidence.Kind = protocol.OperationSafetyNoMutation
+			evidence.Conditions = []string{"NoMutationObserved"}
 		case phase == "Cancelled" && (len(phases) == 2 || !hasPhase("Cordoning")):
 			evidence.Kind = protocol.OperationSafetyNoMutation
 			evidence.Conditions = []string{"NoMutationObserved"}
@@ -1567,7 +1578,7 @@ func TestUpgradeCampaignSafetyFailurePausesDespiteFailureTolerance(t *testing.T)
 	if len(issued.Operations) != 1 {
 		t.Fatalf("upgrade was not admitted after approval: %+v", issued)
 	}
-	l.finish(issued.Operations[0], "Failed", "WorkloadRecoveryPending")
+	l.finish(issued.Operations[0], "RecoveryRequired", "WorkloadRecoveryPending")
 	var storedStatus, storedCommand []byte
 	if err = l.db.Pool.QueryRow(l.ctx, "SELECT status,command FROM node_operations WHERE id=$1", issued.Operations[0]).Scan(&storedStatus, &storedCommand); err != nil {
 		t.Fatal(err)
@@ -1582,6 +1593,14 @@ func TestUpgradeCampaignSafetyFailurePausesDespiteFailureTolerance(t *testing.T)
 	}
 	if attested.AgentAttestation == nil || !protocol.VerifyOperationReportAttestation(attested, maintenanceCommand.Digest(), l.agentPrivateKeys[0].Public().(ed25519.PublicKey)) {
 		t.Fatal("durable campaign operation report has no valid Agent attestation")
+	}
+	if attested.OperatorAttestation != nil || attested.SafetyEvidence != nil {
+		t.Fatal("unrestored RecoveryRequired operation acquired terminal safety evidence")
+	}
+	var phase string
+	var reservationHeld bool
+	if err = l.db.Pool.QueryRow(l.ctx, `SELECT o.phase,r.released_at IS NULL FROM node_operations o JOIN operation_reservations r ON r.operation_id=o.id WHERE o.id=$1`, issued.Operations[0]).Scan(&phase, &reservationHeld); err != nil || phase != "RecoveryRequired" || !reservationHeld {
+		t.Fatalf("recovery-required operation lost its fence: phase=%s reservationHeld=%t err=%v", phase, reservationHeld, err)
 	}
 	// A duplicate report is idempotent when delivered with a fresh transport
 	// nonce. Reusing the transport nonce itself remains rejected by beginAgent.
@@ -1730,7 +1749,7 @@ func TestUpgradeCampaignSafetyFailurePausesDespiteFailureTolerance(t *testing.T)
 	}
 	l.tick()
 	updated := l.get(c.ID)
-	if updated.Phase != "Paused" || updated.Reason != "SafetyViolation" {
+	if updated.Phase != "Paused" || updated.Reason != "SafetyBlocked" {
 		t.Fatalf("ambiguous upgrade failure did not force safety pause despite tolerance: phase=%s reason=%s", updated.Phase, updated.Reason)
 	}
 }

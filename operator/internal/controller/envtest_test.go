@@ -269,7 +269,7 @@ func TestEnvtestRestartPreservesCancelAndRecoveryFence(t *testing.T) {
 		OrganizationID: testOrg, ClusterID: testCluster, ClusterUID: string(clusterNamespace.UID),
 		MaintenanceRequest: protocol.MaintenanceRequest{OperationID: testOperation, NodeName: target.Name, NodeUID: string(target.UID), Action: protocol.DrainAndVerify,
 			Policy: protocol.PolicyReference{Name: policy.Name, UID: string(policy.UID), Generation: policy.Generation}},
-		IssuedAt: issued, NotBefore: issued, ExpiresAt: issued.Add(time.Hour),
+		IssuedAt: issued, NotBefore: issued, ExpiresAt: issued.Add(10 * time.Minute),
 	}, privateKey)
 	if err != nil {
 		t.Fatal(err)
