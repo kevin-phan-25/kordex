@@ -15,6 +15,7 @@ from tests.integration.quickstart_restart_matrix import (
     summarize_keycloak_health,
     classify_management_request_failure,
     classify_management_http_failure,
+    classify_cleartext_management_response,
     management_preflight_only,
 )
 
@@ -75,6 +76,12 @@ class QuickstartRestartMatrixTests(unittest.TestCase):
         self.assertEqual(classify_management_http_failure("metrics", 503), "metrics_http_status_unexpected")
         with self.assertRaises(RestartExperimentError):
             classify_management_http_failure("untrusted/path", 404)
+
+    def test_cleartext_negative_control_accepts_only_explicit_tls_listener_rejection(self) -> None:
+        self.assertEqual(classify_cleartext_management_response(400), "cleartext_http_rejected")
+        self.assertEqual(classify_cleartext_management_response(426), "cleartext_http_rejected")
+        self.assertEqual(classify_cleartext_management_response(200), "unexpected_cleartext_http_response")
+        self.assertEqual(classify_cleartext_management_response(404), "unexpected_cleartext_http_response")
 
     def test_health_summary_retains_only_overall_and_unique_database_check_status(self) -> None:
         body = {

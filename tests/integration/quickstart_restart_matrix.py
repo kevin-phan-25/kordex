@@ -59,6 +59,15 @@ def classify_management_http_failure(endpoint: str, status_code: int) -> str:
     return f"{endpoint}_http_status_unexpected"
 
 
+def classify_cleartext_management_response(status_code: int) -> str:
+    """Accept only the management listener's explicit rejection of cleartext."""
+    if type(status_code) is not int:
+        raise RestartExperimentError("invalid cleartext management response status")
+    if status_code in {400, 426}:
+        return "cleartext_http_rejected"
+    return "unexpected_cleartext_http_response"
+
+
 def restart_scenario(environment: Mapping[str, str]) -> str:
     scenario = environment.get("KORDEX_QS_RESTART_SCENARIO", "combined").strip().lower()
     if scenario not in RESTART_SCENARIOS:

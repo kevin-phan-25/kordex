@@ -69,6 +69,7 @@ from tests.integration.quickstart_relay_fixture import (  # noqa: E402
     validate_relay_nodeport_service,
 )
 from tests.integration.quickstart_restart_matrix import (  # noqa: E402
+    classify_cleartext_management_response,
     classify_management_http_failure,
     classify_management_request_failure,
     keycloak_variant,
@@ -329,7 +330,9 @@ def auth_dependency_runtime_snapshot(context: str) -> dict[str, Any]:
     }
 
 
-def keycloak_database_health_snapshot(context: str) -> dict[str, Any]:
+def keycloak_database_health_snapshot(
+    context: str, *, include_negative_controls: bool = False,
+) -> dict[str, Any]:
     """Probe the diagnostic-only Keycloak DB readiness and pool metrics over verified private HTTPS."""
     if KEYCLOAK_VARIANT != "db-health":
         return {"mode": "not_enabled", "querySucceeded": False}
@@ -430,7 +433,7 @@ def keycloak_database_health_snapshot(context: str) -> dict[str, Any]:
                     "failureClass": "database_pool_metrics_missing", "tlsVerified": True,
                     **health_summary, "metricsHttpStatus": metrics_code,
                     "agroalMetricsPresent": False, "agroalPoolMetrics": metric_totals}
-        return {
+        snapshot = {
             "mode": "db-health",
             "querySucceeded": True,
             "capturedAt": utc_timestamp(),
@@ -443,6 +446,12 @@ def keycloak_database_health_snapshot(context: str) -> dict[str, Any]:
             "agroalMetricsPresent": expected_metrics_present,
             "agroalPoolMetrics": metric_totals,
         }
+        if include_negative_controls:
+            # Keep the same private port-forward alive while checking that the
+            # HTTPS listener rejects cleartext; otherwise a closed local port
+            # would produce a false negative-control result.
+            snapshot["negativeControls"] = keycloak_management_negative_controls(port)
+        return snapshot
     except ssl.SSLCertVerificationError:
         return {"mode": "db-health", "querySucceeded": False,
                 "failureClass": "tls_certificate_validation_failed",
@@ -487,8 +496,9 @@ def keycloak_management_negative_controls(port: int) -> dict[str, Any]:
             protocol = {"rejected": False, "failureClass": "cleartext_http_response",
                         "httpStatus": response.status}
     except HTTPError as response:
-        protocol = {"rejected": False, "failureClass": "cleartext_http_response",
-                    "httpStatus": response.code}
+        category = classify_cleartext_management_response(response.code)
+        protocol = {"rejected": category == "cleartext_http_rejected",
+                    "failureClass": category, "httpStatus": response.code}
     except (URLError, OSError, http.client.HTTPException) as exc:
         failure_class = classify_management_request_failure(exc)
         protocol = {
@@ -2500,14 +2510,19 @@ def main() -> int:
             if (len(diagnostic_keycloak) != 1 or not expected_config
                     or diagnostic_keycloak[0].get("imageConfigDigest") != expected_config):
                 raise RuntimeError("Focused preflight did not verify the exact running Keycloak diagnostic image")
-            snapshot = keycloak_database_health_snapshot(contexts[HUB])
-            controls = keycloak_management_negative_controls(
-                int(snapshot.get("managementPortForwardLocalPort", 0))
-                if snapshot.get("managementPortForwardLocalPort") else 0,
-            ) if snapshot.get("querySucceeded") is True else {
-                "cleartextProtocol": {"rejected": False, "failureClass": "not_run_after_endpoint_failure"},
-                "unavailableEndpoint": {"rejected": False, "failureClass": "not_run_after_endpoint_failure"},
-            }
+            snapshot = keycloak_database_health_snapshot(
+                contexts[HUB], include_negative_controls=True,
+            )
+            controls = snapshot.pop("negativeControls", None) if snapshot.get("querySucceeded") is True else None
+            if controls is None:
+                controls = {
+                    "cleartextProtocol": {
+                        "rejected": False, "failureClass": "not_run_after_endpoint_failure",
+                    },
+                    "unavailableEndpoint": {
+                        "rejected": False, "failureClass": "not_run_after_endpoint_failure",
+                    },
+                }
             preflight_evidence = {
                 "result": "PASS" if (
                     snapshot.get("querySucceeded") is True
