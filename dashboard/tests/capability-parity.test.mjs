@@ -210,9 +210,9 @@ test('source-level capability parity & fail-closed safety invariants hold', () =
   const compatibilityPage = readFileSync(resolve(srcRoot, 'app/compatibility/page.tsx'), 'utf8')
   assert.match(compatibilityPage, /Capability, qualification, and release boundaries are separate/)
 
-  // 8. Distribution formatting presents self-managed Kubernetes only when supported by provider evidence
-  assert.equal(formatClusterDistribution('unknown', 'self-managed'), 'Self-managed Kubernetes (distribution unverified)')
-  assert.equal(formatClusterDistribution(undefined, 'self-managed'), 'Self-managed Kubernetes (distribution unverified)')
+  // 8. Observed distribution hints win; a self-managed provider fallback is labeled as registration metadata.
+  assert.equal(formatClusterDistribution('unknown', 'self-managed'), 'Registered as self-managed; distribution unverified')
+  assert.equal(formatClusterDistribution(undefined, 'self-managed'), 'Registered as self-managed; distribution unverified')
   assert.equal(formatClusterDistribution('unknown', 'gke'), 'Distribution unverified')
   assert.equal(formatClusterDistribution('unknown', undefined), 'Distribution unverified')
   assert.equal(formatClusterDistribution('k3s', 'self-managed'), 'k3s')

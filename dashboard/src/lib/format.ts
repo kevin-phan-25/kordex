@@ -58,7 +58,7 @@ export const human=(value:string)=>value.replaceAll('_',' ').replace(/([a-z])([A
 export function formatClusterDistribution(hint?:string|null,provider?:string|null):string{
   const trimmed=hint?.trim()
   if(trimmed&&trimmed.toLowerCase()!=='unknown')return trimmed
-  if(provider?.trim().toLowerCase()==='self-managed')return 'Self-managed Kubernetes (distribution unverified)'
+  if(provider?.trim().toLowerCase()==='self-managed')return 'Registered as self-managed; distribution unverified'
   return 'Distribution unverified'
 }
 export function queryString(values:Record<string,string|number|undefined>){const q=new URLSearchParams();for(const [k,v] of Object.entries(values))if(v!==undefined&&v!=='')q.set(k,String(v));return q.toString()}
