@@ -28,12 +28,18 @@ overlay:
 - Hub: `hub/components/outbound-proxy` for API and scheduler.
 - Managed cluster: `components/agent-outbound-proxy` and
   `components/operator-outbound-proxy` for the Agent and Operator.
+- Dashboard: `hub/components/dashboard-outbound-proxy`.
 
 Create the Secret in the corresponding namespace before applying an overlay
-that includes those components. The Dashboard has its own optional proxy
-settings; use the same Secret keys and namespace-local Secret copy. Do not
-change the Dashboard implementation in this repository; its owner-maintained
-chart and Kustomize contract is tracked separately.
+that includes those components. For Helm, set `proxy.secretName` in each
+workload chart. The Dashboard Helm chart and Kustomize component use this same
+namespace-local Secret contract and require the `http-proxy`, `https-proxy`,
+and `no-proxy` keys when enabled. Missing Secrets or keys block Pod startup;
+an existing but empty scheme value fails closed for a request that is not
+matched by `NO_PROXY`. Leave the proxy setting unset for ordinary direct
+deployments. The Dashboard uses Node/Undici and checks uppercase variables
+first; list loopback destinations in `NO_PROXY` explicitly. When Dashboard
+NetworkPolicy egress is enabled, allow the configured proxy peer and port.
 
 Set `NO_PROXY` for destinations that must remain direct in the customer's
 network, including the actual Kubernetes API, KORDEX Hub and private relay
