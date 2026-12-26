@@ -1922,6 +1922,16 @@ class CommunityReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("referencing==0.35.1", command)
         self.assertIn("packaging==24.2", command)
 
+    def test_helm_ci_has_history_for_candidate_bound_status_validation(self) -> None:
+        ci_workflow = yaml.load(
+            (ROOT / ".github/workflows/ci.yaml").read_text(), Loader=yaml.BaseLoader
+        )
+        checkout = next(
+            step for step in ci_workflow["jobs"]["helm"]["steps"]
+            if step.get("uses", "").startswith("actions/checkout@")
+        )
+        self.assertEqual(checkout.get("with", {}).get("fetch-depth"), "0")
+
     def test_public_package_command_requires_support_image_evidence_input(self) -> None:
         import contextlib
         import io

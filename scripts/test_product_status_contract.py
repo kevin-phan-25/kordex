@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,9 @@ from scripts.validate_public_product_status import (
     ROOT,
     _is_ancestor,
     _path_exists_at_revision,
+    _validate_m3_matrix_blob,
     load_status_json,
+    product_status_blob_at_revision,
     validate_status,
 )
 
@@ -106,6 +109,12 @@ class PublicProductStatusTests(unittest.TestCase):
         with self.assertRaisesRegex(StatusError, "matrix digest does not match"):
             validate_status(value, ROOT, check_git=True)
 
+    def test_updated_snapshot_cannot_redefine_m3_matrix_content(self) -> None:
+        alternate_matrix = b'{"schemaVersion":1,"cases":[]}'
+        matching_alternate_digest = hashlib.sha256(alternate_matrix).hexdigest()
+        with self.assertRaisesRegex(StatusError, "differs from the qualification controller"):
+            _validate_m3_matrix_blob(alternate_matrix, matching_alternate_digest)
+
     def test_candidate_cannot_package_status_from_a_newer_revision(self) -> None:
         with self.assertRaisesRegex(StatusError, "not an ancestor of the candidate source revision"):
             validate_status(
@@ -114,6 +123,18 @@ class PublicProductStatusTests(unittest.TestCase):
                 check_git=True,
                 candidate_revision="e608d924f3b1ad26030f41cc65dbb9a33f060f2d",
             )
+
+    def test_legacy_status_is_limited_to_exact_rc16_source(self) -> None:
+        _, legacy = product_status_blob_at_revision(
+            ROOT, "e608d924f3b1ad26030f41cc65dbb9a33f060f2d",
+        )
+        self.assertEqual(legacy["schemaVersion"], 1)
+        earlier = subprocess.check_output(
+            ["git", "-C", str(ROOT), "rev-parse", "e608d924f3b1ad26030f41cc65dbb9a33f060f2d^"],
+            text=True,
+        ).strip()
+        with self.assertRaisesRegex(StatusError, "only for the immutable RC16 source"):
+            product_status_blob_at_revision(ROOT, earlier)
 
     def test_rejects_unknown_overall_qualification_status(self) -> None:
         value = copy.deepcopy(self.status)

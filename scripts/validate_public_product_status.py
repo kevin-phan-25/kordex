@@ -12,6 +12,11 @@ import subprocess
 import sys
 from typing import Any
 
+try:
+    from m3_qualification import MATRIX_SHA256 as PINNED_M3_MATRIX_SHA256
+except ImportError:
+    from scripts.m3_qualification import MATRIX_SHA256 as PINNED_M3_MATRIX_SHA256
+
 
 ROOT = Path(__file__).resolve().parent.parent
 STATUS_PATH = Path("docs/public/product-status.json")
@@ -24,6 +29,7 @@ RELEASE_AUTHORIZATION = {"NOT_AUTHORIZED", "NOT_APPLICABLE"}
 OVERALL_QUALIFICATION = {"NOT_COMPLETE", "COMPLETE"}
 AUTHORITATIVE_M3_MATRIX = "tests/integration/host_upgrade_failure_matrix.json"
 REQUIRED_M3_REAL_HOST_ROWS = 22
+LEGACY_RC16_SOURCE_REVISION = "e608d924f3b1ad26030f41cc65dbb9a33f060f2d"
 
 
 class StatusError(ValueError):
@@ -105,6 +111,14 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def _validate_m3_matrix_blob(blob: bytes, claimed_digest: Any) -> None:
+    actual_digest = hashlib.sha256(blob).hexdigest()
+    if actual_digest != PINNED_M3_MATRIX_SHA256:
+        raise StatusError("M3 matrix content differs from the qualification controller's pinned digest")
+    if claimed_digest != actual_digest:
+        raise StatusError("qualification matrix digest does not match its evidence")
+
+
 def load_status_json(raw: str) -> Any:
     """Parse the public snapshot without accepting parser-ambiguous duplicate keys."""
     try:
@@ -181,17 +195,16 @@ def validate_status(
         matrix_blob = _blob_at_revision(root, revision, AUTHORITATIVE_M3_MATRIX)
         if matrix_blob is None:
             raise StatusError("authoritative qualification matrix is not a regular file at evidenceRevision")
-        actual_matrix_digest = hashlib.sha256(matrix_blob).hexdigest()
+        _validate_m3_matrix_blob(matrix_blob, qualification.get("canonicalMatrixSha256"))
     else:
         matrix_path = root / AUTHORITATIVE_M3_MATRIX
         if matrix_path.is_symlink() or not matrix_path.is_file():
             raise StatusError("authoritative qualification matrix is unavailable or unsafe")
         try:
-            actual_matrix_digest = hashlib.sha256(matrix_path.read_bytes()).hexdigest()
+            matrix_blob = matrix_path.read_bytes()
         except OSError as exc:
             raise StatusError("authoritative qualification matrix is unavailable") from exc
-    if qualification.get("canonicalMatrixSha256") != actual_matrix_digest:
-        raise StatusError("qualification matrix digest does not match its evidence")
+        _validate_m3_matrix_blob(matrix_blob, qualification.get("canonicalMatrixSha256"))
     rows = qualification.get("acceptedRealHostRows")
     required_rows = qualification.get("requiredRealHostRows")
     overall_qualification = qualification.get("status")
@@ -323,6 +336,8 @@ def product_status_blob_at_revision(root: Path, revision: str) -> tuple[bytes, A
         raise StatusError("candidate product-status schema is unsupported")
     if data["schemaVersion"] == 2:
         validate_status(data, root, candidate_revision=revision)
+    elif revision != LEGACY_RC16_SOURCE_REVISION:
+        raise StatusError("legacy product-status schema is allowed only for the immutable RC16 source")
     return blob, data
 
 
