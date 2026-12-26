@@ -198,10 +198,11 @@ test('source-level capability parity & fail-closed safety invariants hold', () =
     }
   }
 
-  // 7. Signed operation evidence, recovery guided link, and compatibility qualification boundary
+  // 7. Signature metadata disclosure (unverified in browser), recovery guided link, and compatibility qualification boundary
   const operationsPage = readFileSync(resolve(srcRoot, 'app/campaigns/[id]/operations/page.tsx'), 'utf8')
   assert.match(operationsPage, /extractOperationSignedEvidence/)
-  assert.match(operationsPage, /Signed evidence/)
+  assert.match(operationsPage, /Signature metadata \(unverified in browser\)/)
+  assert.doesNotMatch(operationsPage, /Hub permit signed|Agent report attested/)
 
   const recoveryPage = readFileSync(resolve(srcRoot, 'app/recovery/page.tsx'), 'utf8')
   assert.doesNotMatch(recoveryPage, /This page is read-only\./)

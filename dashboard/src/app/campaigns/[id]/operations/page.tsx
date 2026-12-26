@@ -61,8 +61,8 @@ function SignedEvidenceDetails({operation}:{operation:Operation}) {
   if (!permit&&!attestation) return null
   return <details className="operation-transitions">
     <summary>
-      Signed evidence · {permit?.hasHubSignature?'Hub permit signed':'Permit recorded'}
-      {attestation?.hasSignature?' · Agent report attested':''}
+      Signature metadata (unverified in browser) · {permit?.hasHubSignature?'Permit signature present':'Permit metadata recorded'}
+      {attestation?.hasSignature?' · Agent signature present':''}
     </summary>
     <div className="secondary-cell" style={{marginTop:6,display:'grid',gap:4}}>
       {permit&&<div>
@@ -74,13 +74,13 @@ function SignedEvidenceDetails({operation}:{operation:Operation}) {
         {permit.attempt!==null?` · attempt ${permit.attempt}`:''}
       </div>}
       {attestation&&<div>
-        <strong>Agent report attestation:</strong>{' '}
+        <strong>Agent report signature metadata:</strong>{' '}
         key <span className="monospace" title={attestation.keyId}>{shortID(attestation.keyId)}</span>
         {' · permit '}
         <span className="monospace" title={attestation.permitDigest}>{shortID(attestation.permitDigest)}</span>
-        {attestation.hasSignature?' · Ed25519 signature recorded':' · unsigned'}
+        {attestation.hasSignature?' · signature field present (unverified in browser)':' · signature field absent'}
       </div>}
-      <div>Cryptographic verification is enforced by the Operator and external audit verification tools; Agent attestation authenticates the Agent report rather than hardware attestation.</div>
+      <div>The dashboard displays stored signature metadata only and does not verify signatures; cryptographic verification is enforced by the local Operator and external audit verification tools. Agent report signatures authenticate the Agent report rather than hardware attestation.</div>
     </div>
   </details>
 }
