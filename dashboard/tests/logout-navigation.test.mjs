@@ -41,6 +41,12 @@ test('provider failure returns the user to the local failure page after clearing
   assert.equal(calls.some(call=>call[0]==='assign'),false)
 })
 
+test('proxy authentication failure during logout routes to the sanitized proxy_auth_failed login message',async()=>{
+  const calls=await runWithBrowser({ok:false,status:503,json:async()=>({error:'proxy_auth_failed'})})
+  assert.deepEqual(calls.find(call=>call[0]==='replace'),['replace','/login?error=proxy_auth_failed'])
+  assert.equal(calls.some(call=>call[0]==='assign'),false)
+})
+
 test('untrusted or insecure response destinations are never navigated to',async()=>{
   const calls=await runWithBrowser({ok:true,json:async()=>({logoutUrl:'javascript:alert(1)'})})
   assert.deepEqual(calls.find(call=>call[0]==='replace'),['replace','/login?error=provider_logout_unavailable'])

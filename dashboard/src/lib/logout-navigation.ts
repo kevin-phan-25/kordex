@@ -30,7 +30,15 @@ export async function submitLogoutAsDocumentNavigation() {
       referrerPolicy: 'no-referrer',
       headers: {accept: 'application/json'},
     })
-    if (!response.ok) throw new Error('Logout provider is unavailable')
+    if (!response.ok) {
+      let failurePath = unavailablePath
+      try {
+        const body = await response.json() as {error?: unknown}
+        if (body.error === 'proxy_auth_failed') failurePath = '/login?error=proxy_auth_failed'
+      } catch {}
+      if (!pageHidden && window.location.pathname !== '/login') window.location.replace(failurePath)
+      return
+    }
     const result = await response.json() as {logoutUrl?: unknown}
     window.location.assign(validatedLogoutURL(result.logoutUrl))
   } catch {

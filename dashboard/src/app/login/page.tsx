@@ -21,6 +21,7 @@ export default async function Login({searchParams}: {searchParams: Promise<{erro
     session_expired: 'Your dashboard session is missing or expired. Sign in again.',
     configuration: 'Sign in is not configured. Check the dashboard OIDC environment values.',
     oidc_unavailable: 'The dashboard could not contact or validate the OIDC provider. Check local CA trust and the configured issuer, then try again.',
+    proxy_auth_failed: 'The dashboard could not authenticate to the configured outbound proxy (HTTP 407). Ask an administrator to verify proxy credentials and NO_PROXY settings.',
     session_revocation_failed: 'This dashboard session ended, but the management API could not confirm token revocation. Contact your administrator if the credential may be exposed.',
     provider_logout_unavailable: 'Your Kordex session was cleared, but identity provider logout could not be started. Sign in again only if you intended to continue.',
   }

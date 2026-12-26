@@ -16,7 +16,7 @@ const sharpRuntimePackages = [
 const config:NextConfig={
   poweredByHeader:false,
   output:'standalone',
-  serverExternalPackages:['openid-client'],
+  serverExternalPackages:['openid-client','undici'],
   // Dashboard source does not use next/image; avoid shipping its optional
   // image-optimization runtime and the corresponding Sharp/libvips packages.
   images:{unoptimized:true},
