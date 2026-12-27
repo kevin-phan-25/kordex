@@ -62,10 +62,23 @@ assert any(mount["mountPath"] == "/opt/keycloak/data" and mount["name"] == "keyc
 assert any(container["image"] == kc_container["image"] for container in keycloak_pod["initContainers"])
 kc_env = {item["name"]: item.get("value") for item in kc_container["env"]}
 assert kc_env["KC_DB"] == "postgres"
+assert kc_env["KC_HEALTH_ENABLED"] == "true"
+assert kc_env["KC_METRICS_ENABLED"] == "true"
 assert "keycloak" in kc_env["KC_DB_URL"]
 assert "KC_DB_PASSWORD" in kc_env and "valueFrom" in next(item for item in kc_container["env"] if item["name"] == "KC_DB_PASSWORD")
 assert kc_env["KC_DB_TLS_MODE"] == "verify-server"
 assert kc_env["KC_DB_TLS_TRUST_STORE_FILE"] == "/run/postgres-ca/ca.pem"
+assert {port["containerPort"] for port in kc_container["ports"]} == {8443, 9000}
+assert [port["port"] for port in keycloak_service["spec"]["ports"]] == [8443]
+assert kc_container["startupProbe"]["httpGet"] == {
+    "path": "/health/started", "port": "health", "scheme": "HTTPS",
+}
+assert kc_container["readinessProbe"]["httpGet"] == {
+    "path": "/health/ready", "port": "health", "scheme": "HTTPS",
+}
+assert kc_container["livenessProbe"]["httpGet"] == {
+    "path": "/health/live", "port": "health", "scheme": "HTTPS",
+}
 assert "kordex-postgres.kordex-management.svc.cluster.local" in kc_env["KC_DB_URL"]
 assert any(mount["name"] == "postgres-ca" and mount["mountPath"] == "/run/postgres-ca" for mount in kc_container["volumeMounts"])
 ca_volume = next(volume for volume in keycloak["spec"]["template"]["spec"]["volumes"] if volume["name"] == "postgres-ca")
@@ -102,7 +115,7 @@ with tempfile.TemporaryDirectory(prefix="kordex-keycloak-import-") as temp_dir:
 
 keycloak_image = (root / "integrations/keycloak/Containerfile").read_text()
 assert "quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3" in keycloak_image
-assert "kc.sh build --db=postgres --health-enabled=true" in keycloak_image
+assert "kc.sh build --db=postgres --health-enabled=true --metrics-enabled=true" in keycloak_image
 
 policies = {doc["metadata"]["name"]: doc for doc in docs if doc["kind"] == "NetworkPolicy"}
 assert "kordex-management-default-deny" in policies

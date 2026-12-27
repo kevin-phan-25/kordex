@@ -1,6 +1,6 @@
 # Kordex
 
-**Upgrade infrastructure. Not your risk.**
+**Infrastructure maintenance. Orchestrated safely.**
 
 **KORDEX** means **Kubernetes Orchestrated Reliable Delegation with Enforced eXecution**.
 Kordex is a vendor-neutral infrastructure lifecycle and fleet orchestration
@@ -45,8 +45,11 @@ organizes the next product increments. See its [architecture](docs/KORDEX-ENTERP
 
 Kordex implements inventory, signed approval-driven campaigns, and constrained
 stateless-worker drain/recovery. Host package/reboot execution (Debian/Ubuntu and
-RPM-family Ansible EE) and GKE node-pool upgrades are opt-in, disabled by default,
-and **not production-qualified**.
+RPM-family Ansible EE) and GKE node-pool upgrades are present in parts of the
+implementation, but remain disabled by default and **not production-qualified**.
+Implementation, API presence, runtime qualification, and release authorization
+are separate states; only the exact capability and qualification records
+describe what is available for a given release.
 
 One real-host package-and-reboot demonstration on a disposable Debian 13 worker
 completed successfully. It is a single lab demonstration, not production
@@ -62,6 +65,11 @@ the frozen M3 self-managed qualification: all 11 scenarios on Debian 13 at the
 approved point release and genuine RHEL 9.8 or later, with real-host recovery
 and independently accepted evidence. Ubuntu is supplemental only. Provider
 upgrade qualification follows M3 and does not replace either required OS.
+
+For the Website's machine-readable capability summary, see the
+[public product-status snapshot](docs/public/product-status.json) and its
+[contract](docs/public/product-status-contract.md). The snapshot does not grant
+authorization or convert implementation evidence into qualification.
 
 See the current [production-readiness report](docs/PRODUCTION-READINESS-REPORT.md)
 for implementation, automated test, infrastructure qualification, and remaining
