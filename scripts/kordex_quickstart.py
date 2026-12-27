@@ -2365,9 +2365,15 @@ def execute_up(args: argparse.Namespace) -> Dict[str, Any]:
                         "name": "keycloak", "image": QUICKSTART_IMAGES["keycloak"], "imagePullPolicy": "IfNotPresent",
                         "args": ["start-dev", "--db=postgres", "--import-realm", "--https-certificate-file=/tls/tls.crt", "--https-certificate-key-file=/tls/tls.key", "--https-port=8443", "--http-enabled=false", f"--hostname=https://keycloak.localhost:{KEYCLOAK_NODE_PORT}"],
                         "envFrom": [{"secretRef": {"name": "kordex-keycloak-admin"}}, {"secretRef": {"name": "kordex-keycloak-db"}}],
-                        "env": [{"name": "KC_DB_URL", "value": f"jdbc:postgresql://kordex-postgres.{ns}.svc.cluster.local:5432/keycloak?sslmode=verify-full&sslrootcert=/var/run/kordex-ca/ca.crt"}],
-                        "ports": [{"containerPort": 8443}],
-                        "readinessProbe": {"tcpSocket": {"port": 8443}, "initialDelaySeconds": 10, "periodSeconds": 5, "failureThreshold": 36},
+                        "env": [
+                            {"name": "KC_DB_URL", "value": f"jdbc:postgresql://kordex-postgres.{ns}.svc.cluster.local:5432/keycloak?sslmode=verify-full&sslrootcert=/var/run/kordex-ca/ca.crt"},
+                            {"name": "KC_HEALTH_ENABLED", "value": "true"},
+                            {"name": "KC_METRICS_ENABLED", "value": "true"},
+                        ],
+                        "ports": [{"name": "https", "containerPort": 8443}, {"name": "management", "containerPort": 9000}],
+                        "startupProbe": {"httpGet": {"path": "/health/started", "port": "management", "scheme": "HTTPS"}, "periodSeconds": 5, "failureThreshold": 60},
+                        "readinessProbe": {"httpGet": {"path": "/health/ready", "port": "management", "scheme": "HTTPS"}, "periodSeconds": 5, "failureThreshold": 3},
+                        "livenessProbe": {"httpGet": {"path": "/health/live", "port": "management", "scheme": "HTTPS"}, "periodSeconds": 10, "failureThreshold": 3},
                         "volumeMounts": [
                             {"name": "tls", "mountPath": "/tls", "readOnly": True},
                             {"name": "management-ca", "mountPath": "/var/run/kordex-ca", "readOnly": True},
