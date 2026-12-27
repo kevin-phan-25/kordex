@@ -792,10 +792,14 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 	if _, err = db.Pool.Exec(ctx, `UPDATE node_operations SET phase='Failed',terminal_at=now(),sequence=0,status='{}'::jsonb WHERE id=$1`, held.ID); err != nil {
 		t.Fatal(err)
 	}
+	failedStop, err := db2.RequestLabStop(ctx, org.ID, cluster.ID, "test", requestID)
+	if err != nil || failedStop.State != store.LabDraining || failedStop.CanStop || failedStop.UnreleasedReservations == 0 || !contains(failedStop.Blockers, "unreleased_operation_reservation") {
+		t.Fatalf("unattested failed terminal phase did not retain the lifecycle reservation fence: %+v %v", failedStop, err)
+	}
 	blockedByFailed := input
 	blockedByFailed.OperationID = store.NewID()
-	if _, err = db2.CreateNodeOperation(ctx, org.ID, cluster.ID, blockedByFailed, hubPrivate, "test", requestID); !errors.Is(err, store.ErrConflict) {
-		t.Fatalf("unattested failed terminal phase did not retain cluster capacity: %v", err)
+	if _, err = db2.CreateNodeOperation(ctx, org.ID, cluster.ID, blockedByFailed, hubPrivate, "test", requestID); !errors.Is(err, store.ErrLabBarrier) {
+		t.Fatalf("lab lifecycle barrier did not reject admission while failed-operation reservation remained held: %v", err)
 	}
 	var failedReservationRetained bool
 	if err = db.Pool.QueryRow(ctx, `SELECT released_at IS NULL FROM operation_reservations WHERE operation_id=$1`, held.ID).Scan(&failedReservationRetained); err != nil || !failedReservationRetained {
