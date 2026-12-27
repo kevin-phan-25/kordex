@@ -27,6 +27,7 @@ import time
 from typing import Any
 from urllib.error import URLError
 from urllib.parse import parse_qs, urlsplit, urlencode, quote
+from urllib.request import urlopen
 
 import yaml
 from playwright.sync_api import Browser, Page, sync_playwright

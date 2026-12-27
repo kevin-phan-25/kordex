@@ -297,13 +297,13 @@ func (c *Checker) Preflight(ctx context.Context, n *corev1.Node, p *operations.M
 		if _, result, err = c.Workload(ctx, pod); err != nil || !result.Allowed {
 			return nil, result, err
 		}
-		if result, err = c.CheckDestinationEligibility(ctx, n, pod, pods); err != nil || !result.Allowed {
-			return nil, result, err
-		}
 		candidates = append(candidates, *pod)
 	}
 	if len(candidates)+len(evictions) > 128 {
 		return nil, Block("TooManyEvictions"), nil
+	}
+	if result, err = c.CheckReplacementCapacityForWorkloads(ctx, n, candidates, pods); err != nil || !result.Allowed {
+		return nil, result, err
 	}
 	return candidates, Pass(), nil
 }
