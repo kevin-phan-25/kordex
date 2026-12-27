@@ -1,6 +1,6 @@
 import {NextRequest,NextResponse} from 'next/server'
 import {appURL,loginURL} from '../../../../lib/auth'
-import {canonicalLoginRedirect,safeOidcErrorDetails,safeProxyErrorCode,safeRecoveryReturnTo} from '../../../../lib/oidc-contract'
+import {canonicalLoginRedirect,classifyOidcProviderError,safeOidcErrorDetails,safeProxyErrorCode,safeRecoveryReturnTo} from '../../../../lib/oidc-contract'
 export async function GET(request:NextRequest){
   try {
     const canonical=canonicalLoginRedirect(request.url,appURL(),request.headers.get('host'))
@@ -14,8 +14,8 @@ export async function GET(request:NextRequest){
   } catch(error) {
     const details=safeOidcErrorDetails(error)
     const proxyCode=safeProxyErrorCode(error)
-    console.error(`[auth] oidc_login_start_failed type=${details.type} status=${details.status} oauth_code=${details.oauthCode} proxy_code=${proxyCode}`)
-    const errorCode=proxyCode==='proxy_authentication_failed'?'proxy_auth_failed':'oidc_unavailable'
+    const errorCode=classifyOidcProviderError(error)
+    console.error(`[auth] oidc_login_start_failed category=${errorCode} type=${details.type} status=${details.status} oauth_code=${details.oauthCode} proxy_code=${proxyCode}`)
     return NextResponse.redirect(new URL(`/login?error=${errorCode}`,appURL()))
   }
 }

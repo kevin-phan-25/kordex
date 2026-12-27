@@ -979,6 +979,12 @@ $role$`); err != nil {
 }
 
 func TestStalePendingRegistrationRecoveryExpiresWithoutRewritingEvidence(t *testing.T) {
+	t.Run("review", func(t *testing.T) { testPendingRecoveryExpiry(t, false) })
+	t.Run("agent", func(t *testing.T) { testPendingRecoveryExpiry(t, true) })
+}
+
+func testPendingRecoveryExpiry(t *testing.T, agentFirst bool) {
+	t.Helper()
 	dsn := os.Getenv("KORDEX_TEST_DATABASE_URL")
 	if dsn == "" {
 		if os.Getenv("CI") == "true" {
@@ -1093,6 +1099,25 @@ func TestStalePendingRegistrationRecoveryExpiresWithoutRewritingEvidence(t *test
 		t.Fatal(err)
 	}
 	now = now.Add(6 * time.Minute)
+	if agentFirst {
+		refreshed := stale
+		refreshed.ObservedAt = now
+		refreshed, err = protocol.SignRegistrationRecoveryNewIdentity(refreshed, stalePrivate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nonce := store.NewID()
+		if err = db.RecordRegistrationRecoveryEvidence(ctx, refreshed, nonce); !errors.Is(err, store.ErrRecoveryCandidateConsumed) {
+			t.Fatalf("expected consumed candidate on expiry: %v", err)
+		}
+		if err = db.RecordRegistrationRecoveryEvidence(ctx, refreshed, nonce); !errors.Is(err, store.ErrUnauthorized) {
+			t.Fatalf("expiry nonce replay was not rejected: %v", err)
+		}
+		var state string
+		if err = db.Pool.QueryRow(ctx, "SELECT state FROM registration_recoveries WHERE id=$1", first.ID).Scan(&state); err != nil || state != "Expired" {
+			t.Fatalf("agent expiry did not persist before review: state=%s err=%v", state, err)
+		}
+	}
 	staleReview, err := db.GetRegistrationRecovery(ctx, org.ID, cluster.ID, first.ID)
 	if err != nil || staleReview.Recovery.State != "Expired" {
 		t.Fatalf("direct recovery review did not expire stale pending request: review=%+v err=%v", staleReview, err)

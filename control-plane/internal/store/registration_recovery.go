@@ -80,7 +80,7 @@ WHERE a.registration_id=$1 AND c.registration_retired_at IS NULL AND c.registrat
 		return err
 	}
 	// Expire a stale unapproved decision only within the same transaction that
-	// consumes this request nonce and records its new evidence.
+	// consumes this request nonce.
 	if err = expireStalePendingRegistrationRecoveriesTx(ctx, tx, org, cluster, now); err != nil {
 		return err
 	}
@@ -138,6 +138,11 @@ WHERE a.registration_id=$1 AND c.registration_retired_at IS NULL AND c.registrat
 		return err
 	}
 	if reused {
+		// Expiry above can consume this very candidate. Persist the expiry,
+		// audit and nonce before telling the Agent to rotate its identity.
+		if err = tx.Commit(ctx); err != nil {
+			return err
+		}
 		return fmt.Errorf("%w: %w: replacement registration has prior recovery history", ErrConflict, ErrRecoveryCandidateConsumed)
 	}
 	// A recovery proof is immutable, including its observation time. A newer

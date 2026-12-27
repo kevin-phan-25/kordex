@@ -18,6 +18,7 @@ import {
 } from 'lucide-react'
 import {AuditExport} from './audit-export'
 import {ConcurrencyPolicyForm} from './concurrency-policy-form'
+import {GovernanceApprovalsPanel} from './governance-approvals-panel'
 import {Status} from './status'
 import type {ConcurrencyLimits} from '../lib/concurrency-policy'
 import {date,shortID} from '../lib/format'
@@ -60,6 +61,14 @@ export type AdminConsoleProps = {
   initialAudit: Audit[]
   renderedAt: string
   initialTab?: AdminTab
+  partialInventoryNotices?: string[]
+  unavailableNotices?: string[]
+  failedCatalogClusterIds?: string[]
+  clustersUnavailable?: boolean
+  membershipsUnavailable?: boolean
+  concurrencyUnavailable?: boolean
+  policyExclusionsIncomplete?: boolean
+  authoritativeTotals?: {clusters: number; nodes: number; sites: number; fleets: number}
 }
 
 const providerOptions = ['self-managed', 'gke', 'eks', 'aks'] as const
@@ -87,10 +96,21 @@ export function AdminConsole({
   initialAudit,
   renderedAt,
   initialTab = 'clusters',
+  partialInventoryNotices = [],
+  unavailableNotices = [],
+  failedCatalogClusterIds = [],
+  clustersUnavailable = false,
+  membershipsUnavailable = false,
+  concurrencyUnavailable = false,
+  policyExclusionsIncomplete = false,
+  authoritativeTotals,
 }: AdminConsoleProps) {
   const router = useRouter()
   const canEdit = role === 'administrator'
+  const canOperate = role === 'administrator' || role === 'operator'
   const [tab, setTab] = useState<AdminTab>(initialTab)
+  const [lastRetirementId, setLastRetirementId] = useState('')
+  const [lastRotationId, setLastRotationId] = useState('')
 
   const [sites, setSites] = useState<Site[]>(initialSites)
   const [fleets, setFleets] = useState<Fleet[]>(initialFleets)
@@ -151,7 +171,7 @@ export function AdminConsole({
 
   async function createSite(event: FormEvent) {
     event.preventDefault()
-    if (!canEdit) return
+    if (!canOperate) return
     setSiteBusy(true)
     setSiteStatus(null)
     try {
@@ -181,7 +201,7 @@ export function AdminConsole({
 
   async function createFleet(event: FormEvent) {
     event.preventDefault()
-    if (!canEdit) return
+    if (!canOperate) return
     setFleetBusy(true)
     setFleetStatus(null)
     try {
@@ -210,7 +230,7 @@ export function AdminConsole({
 
   async function registerCluster(event: FormEvent) {
     event.preventDefault()
-    if (!canEdit) return
+    if (!canOperate) return
     setClusterBusy(true)
     setClusterStatus(null)
     try {
@@ -251,7 +271,7 @@ export function AdminConsole({
   }
 
   async function issueEnrollmentToken(cluster: Cluster) {
-    if (!canEdit) return
+    if (!canOperate) return
     setAgentBusyId(cluster.id)
     setAgentMessage(null)
     setIssuedToken(null)
@@ -286,7 +306,7 @@ export function AdminConsole({
 
   async function confirmRevokeAgent(event: FormEvent) {
     event.preventDefault()
-    if (!canEdit || !revokeTarget || revokeConfirmName.trim() !== revokeTarget.name) return
+    if (!canOperate || !revokeTarget || revokeConfirmName.trim() !== revokeTarget.name) return
     setAgentBusyId(revokeTarget.id)
     setAgentMessage(null)
     try {
@@ -395,10 +415,11 @@ export function AdminConsole({
       }
       const created = await response.json() as {id?: string}
       const targetName = retireTarget.name
+      if (created.id) setLastRetirementId(created.id)
       setRetireTarget(null)
       setRetireRecoveryKeyId('')
       setRetireReason('')
-      setAgentMessage({kind: 'success', text: `Initiated two-person retirement ${created.id ? shortID(created.id) : ''} for ${targetName}. An independent approver must approve it before the cluster UID guard is released.`})
+      setAgentMessage({kind: 'success', text: `Initiated two-person retirement ${created.id ?? ''} for ${targetName}. An independent approver must approve it in the governance review panel below before the cluster UID guard is released.`})
       router.refresh()
     } catch {
       setAgentMessage({kind: 'error', text: `Failed to initiate retirement for ${retireTarget.name}.`})
@@ -430,12 +451,13 @@ export function AdminConsole({
       }
       const created = await response.json() as {id?: string}
       const targetName = rotateTarget.name
+      if (created.id) setLastRotationId(created.id)
       setRotateTarget(null)
       setRotateRequestId('')
       setRotatePublicKey('')
       setRotatePopSignature('')
       setRotateReason('')
-      setAgentMessage({kind: 'success', text: `Initiated recovery receipt key rotation ${created.id ? shortID(created.id) : ''} for ${targetName}. Independent approver sign-off is required to activate the replacement public key.`})
+      setAgentMessage({kind: 'success', text: `Initiated recovery receipt key rotation ${created.id ?? ''} for ${targetName}. Independent administrator approval is required in the governance review panel below to activate the replacement public key.`})
       router.refresh()
     } catch {
       setAgentMessage({kind: 'error', text: `Failed to initiate recovery key rotation for ${rotateTarget.name}.`})
@@ -524,29 +546,36 @@ export function AdminConsole({
   const siteNameById = new Map(sites.map(s => [s.id, s.name]))
   const totalPolicies = Object.values(initialCatalogs).reduce((sum, cat) => sum + (cat.items?.length ?? 0), 0)
 
+  const hasPartialInventory = partialInventoryNotices.length > 0
+  const failedCatalogSet = new Set(failedCatalogClusterIds)
+
   return <>
-    {!canEdit && <div className="banner warning" role="status"><ShieldAlert size={14}/>You are signed in as <strong>{role}</strong>. Administrative mutations require the <strong>administrator</strong> role; read-only inspection remains available.</div>}
+    {!canEdit && <div className="banner warning" role="status"><ShieldAlert size={14}/>You are signed in as <strong>{role}</strong>. {canOperate ? 'Operators may register sites, fleets, clusters, manage enrollment tokens, and revoke agents; governance, RBAC, and concurrency policy changes require administrator.' : role === 'approver' ? 'Approvers may review and approve/reject pending registration retirements; administrative mutations require administrator.' : 'Administrative mutations require the administrator role; read-only inspection remains available.'}</div>}
+
+    {unavailableNotices.length > 0 && <div className="banner warning" role="status"><ShieldAlert size={14}/><span><strong>Some administrative data could not be loaded:</strong> {unavailableNotices.join(' ')}</span></div>}
+
+    {hasPartialInventory && <div className="banner warning" role="status"><ShieldAlert size={14}/><span><strong>Partial administrative inventory loaded:</strong> {partialInventoryNotices.join('; ')}. Loaded counts below are not authoritative fleet totals.</span></div>}
 
     <div className="metrics-grid">
       <div className="card metric">
-        <div className="metric-top">Clusters<span className="metric-icon teal"><Server size={15}/></span></div>
-        <div className="metric-value">{clusters.length}</div>
-        <div className="metric-foot">{clusters.filter(c => c.connected).length} connected · {sites.length} sites · {fleets.length} fleets</div>
+        <div className="metric-top">{authoritativeTotals && authoritativeTotals.clusters > clusters.length ? 'Loaded clusters' : 'Clusters'}<span className="metric-icon teal"><Server size={15}/></span></div>
+        <div className="metric-value">{clustersUnavailable ? 'Unknown' : `${clusters.length}${authoritativeTotals && authoritativeTotals.clusters > clusters.length ? ` / ${authoritativeTotals.clusters}` : clusters.length >= 500 ? '+' : ''}`}</div>
+        <div className="metric-foot">{clustersUnavailable ? 'Cluster directory unavailable' : `${clusters.filter(c => c.connected).length} connected${clusters.length >= 500 ? ' (loaded)' : ''} · ${sites.length} sites · ${fleets.length} fleets`}</div>
       </div>
       <div className="card metric">
         <div className="metric-top">Concurrency caps<span className="metric-icon"><SlidersHorizontal size={15}/></span></div>
-        <div className="metric-value">Org {initialConcurrency.limits.organization} · Zone {initialConcurrency.limits.zone}</div>
-        <div className="metric-foot">Fleet {initialConcurrency.limits.fleet} · Site {initialConcurrency.limits.site} · Cluster/Node locked to 1</div>
+        <div className="metric-value">{concurrencyUnavailable ? 'Unknown' : `Org ${initialConcurrency.limits.organization} · Zone ${initialConcurrency.limits.zone}`}</div>
+        <div className="metric-foot">{concurrencyUnavailable ? 'Concurrency policy unavailable' : `Fleet ${initialConcurrency.limits.fleet} · Site ${initialConcurrency.limits.site} · Cluster/Node locked to 1`}</div>
       </div>
       <div className="card metric">
-        <div className="metric-top">Discovered policies<span className="metric-icon orange"><Shield size={15}/></span></div>
-        <div className="metric-value">{totalPolicies}</div>
-        <div className="metric-foot">{initialExclusions.filter(e => e.status === 'Eligible').length} eligible · {initialExclusions.filter(e => e.status !== 'Eligible').length} excluded/protected nodes</div>
+        <div className="metric-top">{policyExclusionsIncomplete ? 'Discovered policies (partial)' : 'Discovered policies'}<span className="metric-icon orange"><Shield size={15}/></span></div>
+        <div className="metric-value">{clustersUnavailable ? 'Unknown' : totalPolicies}</div>
+        <div className="metric-foot">{clustersUnavailable ? 'Policy catalogs unavailable' : `${initialExclusions.filter(e => e.status === 'Eligible').length} eligible · ${initialExclusions.filter(e => e.status !== 'Eligible').length} excluded/protected${policyExclusionsIncomplete ? ' (loaded slice only)' : ' nodes'}`}</div>
       </div>
       <div className="card metric">
         <div className="metric-top">Organization RBAC<span className="metric-icon"><UserCheck size={15}/></span></div>
-        <div className="metric-value">{memberships.length || '—'}</div>
-        <div className="metric-foot">Active role: {role} · {organizationName}</div>
+        <div className="metric-value">{membershipsUnavailable ? 'Unknown' : memberships.length || '—'}</div>
+        <div className="metric-foot">{membershipsUnavailable ? 'Memberships request failed' : `Active role: ${role} · ${organizationName}`}</div>
       </div>
     </div>
 
@@ -669,6 +698,14 @@ export function AdminConsole({
         </div>
       </section>
 
+      <GovernanceApprovalsPanel
+        organizationID={organizationID}
+        role={role}
+        clusters={clusters}
+        initialRetirementId={lastRetirementId}
+        initialRotationId={lastRotationId}
+      />
+
       <div className="grid-two">
         <form className="card" onSubmit={registerCluster}>
           <div className="card-head"><div><h2 className="card-title">Register cluster</h2><div className="card-description">POST /v1/organizations/{shortID(organizationID)}/clusters</div></div></div>
@@ -676,24 +713,24 @@ export function AdminConsole({
             <div className="form-grid">
               <div className="form-field">
                 <label className="form-label" htmlFor="admin-cluster-name">Cluster name</label>
-                <input id="admin-cluster-name" className="text-input" required maxLength={128} value={clusterName} onChange={e => setClusterName(e.target.value)} placeholder="prod-eu-k3s-01" disabled={!canEdit || clusterBusy}/>
+                <input id="admin-cluster-name" className="text-input" required maxLength={128} value={clusterName} onChange={e => setClusterName(e.target.value)} placeholder="prod-eu-k3s-01" disabled={!canOperate || clusterBusy}/>
               </div>
               <div className="form-field">
                 <label className="form-label" htmlFor="admin-cluster-provider">Provider</label>
-                <select id="admin-cluster-provider" className="form-select" value={clusterProvider} onChange={e => setClusterProvider(e.target.value as (typeof providerOptions)[number])} disabled={!canEdit || clusterBusy}>
+                <select id="admin-cluster-provider" className="form-select" value={clusterProvider} onChange={e => setClusterProvider(e.target.value as (typeof providerOptions)[number])} disabled={!canOperate || clusterBusy}>
                   {providerOptions.map(p => <option key={p} value={p}>{p}</option>)}
                 </select>
               </div>
               <div className="form-field">
                 <label className="form-label" htmlFor="admin-cluster-fleet">Fleet</label>
-                <select id="admin-cluster-fleet" className="form-select" required value={clusterFleetId} onChange={e => setClusterFleetId(e.target.value)} disabled={!canEdit || clusterBusy}>
+                <select id="admin-cluster-fleet" className="form-select" required value={clusterFleetId} onChange={e => setClusterFleetId(e.target.value)} disabled={!canOperate || clusterBusy}>
                   <option value="">Select fleet…</option>
                   {fleets.map(f => <option key={f.id} value={f.id}>{f.name}</option>)}
                 </select>
               </div>
               <div className="form-field">
                 <label className="form-label" htmlFor="admin-cluster-site">Site</label>
-                <select id="admin-cluster-site" className="form-select" required value={clusterSiteId} onChange={e => setClusterSiteId(e.target.value)} disabled={!canEdit || clusterBusy}>
+                <select id="admin-cluster-site" className="form-select" required value={clusterSiteId} onChange={e => setClusterSiteId(e.target.value)} disabled={!canOperate || clusterBusy}>
                   <option value="">Select site…</option>
                   {sites.map(s => <option key={s.id} value={s.id}>{s.name} ({s.region})</option>)}
                 </select>
@@ -702,15 +739,15 @@ export function AdminConsole({
             {clusterProvider === 'gke' && <div className="form-grid">
               <div className="form-field">
                 <label className="form-label" htmlFor="admin-gcp-project">GCP project ID</label>
-                <input id="admin-gcp-project" className="text-input" required value={gcpProjectId} onChange={e => setGcpProjectId(e.target.value)} placeholder="my-gcp-project-123" disabled={!canEdit || clusterBusy}/>
+                <input id="admin-gcp-project" className="text-input" required value={gcpProjectId} onChange={e => setGcpProjectId(e.target.value)} placeholder="my-gcp-project-123" disabled={!canOperate || clusterBusy}/>
               </div>
               <div className="form-field">
                 <label className="form-label" htmlFor="admin-gcp-location">GKE location (region or zone)</label>
-                <input id="admin-gcp-location" className="text-input" required value={gcpLocation} onChange={e => setGcpLocation(e.target.value)} placeholder="us-east1-b" disabled={!canEdit || clusterBusy}/>
+                <input id="admin-gcp-location" className="text-input" required value={gcpLocation} onChange={e => setGcpLocation(e.target.value)} placeholder="us-east1-b" disabled={!canOperate || clusterBusy}/>
               </div>
             </div>}
             {clusterStatus && <div className={`banner ${clusterStatus.kind}`} role="status">{clusterStatus.text}</div>}
-            <button type="submit" className="button primary" disabled={!canEdit || clusterBusy || !clusterName.trim() || !clusterFleetId || !clusterSiteId}><Plus size={13}/>Register cluster</button>
+            <button type="submit" className="button primary" disabled={!canOperate || clusterBusy || !clusterName.trim() || !clusterFleetId || !clusterSiteId}><Plus size={13}/>Register cluster</button>
           </div>
         </form>
 
@@ -721,15 +758,15 @@ export function AdminConsole({
               <div className="form-grid">
                 <div className="form-field">
                   <label className="form-label" htmlFor="admin-site-name">Site name</label>
-                  <input id="admin-site-name" className="text-input" required maxLength={128} value={siteName} onChange={e => setSiteName(e.target.value)} placeholder="dc-ashburn-01" disabled={!canEdit || siteBusy}/>
+                  <input id="admin-site-name" className="text-input" required maxLength={128} value={siteName} onChange={e => setSiteName(e.target.value)} placeholder="dc-ashburn-01" disabled={!canOperate || siteBusy}/>
                 </div>
                 <div className="form-field">
                   <label className="form-label" htmlFor="admin-site-region">Region</label>
-                  <input id="admin-site-region" className="text-input" required maxLength={128} value={siteRegion} onChange={e => setSiteRegion(e.target.value)} placeholder="us-east1" disabled={!canEdit || siteBusy}/>
+                  <input id="admin-site-region" className="text-input" required maxLength={128} value={siteRegion} onChange={e => setSiteRegion(e.target.value)} placeholder="us-east1" disabled={!canOperate || siteBusy}/>
                 </div>
               </div>
               {siteStatus && <div className={`banner ${siteStatus.kind}`} role="status">{siteStatus.text}</div>}
-              <button type="submit" className="button primary" disabled={!canEdit || siteBusy || !siteName.trim() || !siteRegion.trim()}><Plus size={13}/>Create site</button>
+              <button type="submit" className="button primary" disabled={!canOperate || siteBusy || !siteName.trim() || !siteRegion.trim()}><Plus size={13}/>Create site</button>
             </div>
           </form>
 
@@ -738,10 +775,10 @@ export function AdminConsole({
             <div className="card-body">
               <div className="form-field">
                 <label className="form-label" htmlFor="admin-fleet-name">Fleet name</label>
-                <input id="admin-fleet-name" className="text-input" required maxLength={128} value={fleetName} onChange={e => setFleetName(e.target.value)} placeholder="edge-k3s-prod" disabled={!canEdit || fleetBusy}/>
+                <input id="admin-fleet-name" className="text-input" required maxLength={128} value={fleetName} onChange={e => setFleetName(e.target.value)} placeholder="edge-k3s-prod" disabled={!canOperate || fleetBusy}/>
               </div>
               {fleetStatus && <div className={`banner ${fleetStatus.kind}`} role="status">{fleetStatus.text}</div>}
-              <button type="submit" className="button primary" disabled={!canEdit || fleetBusy || !fleetName.trim()}><Plus size={13}/>Create fleet</button>
+              <button type="submit" className="button primary" disabled={!canOperate || fleetBusy || !fleetName.trim()}><Plus size={13}/>Create fleet</button>
             </div>
           </form>
         </div>
@@ -795,7 +832,16 @@ export function AdminConsole({
             <tbody>
               {clusters.flatMap(cluster => {
                 const catalog = initialCatalogs[cluster.id]
+                const catalogFailed = failedCatalogSet.has(cluster.id)
+                const catalogUninspected = catalog === undefined && !catalogFailed
                 const items = catalog?.items ?? []
+                if (catalogFailed || catalogUninspected) {
+                  return [<tr key={`unavailable-${cluster.id}`}>
+                    <td className="primary-cell"><Link className="table-link" href={`/fleet/clusters/${encodeURIComponent(cluster.id)}`}>{cluster.name}</Link></td>
+                    <td colSpan={6} className="secondary-cell">{catalogFailed ? 'Policy catalog could not be loaded from the Hub.' : 'Policy catalog was not inspected due to the per-page inspection cap.'}</td>
+                    <td><Status value="Unknown"/></td>
+                  </tr>]
+                }
                 if (!items.length) {
                   return [<tr key={`empty-${cluster.id}`}>
                     <td className="primary-cell"><Link className="table-link" href={`/fleet/clusters/${encodeURIComponent(cluster.id)}`}>{cluster.name}</Link></td>
@@ -831,8 +877,19 @@ export function AdminConsole({
 
       <section className="card">
         <div className="card-head">
-          <div><h2 className="card-title">Node exclusions &amp; policy eligibility</h2><div className="card-description">Live evaluation of every discovered node against MaintenancePolicy selectors, protectedNodeSelector vetoes, control-plane protection, and stateless opt-in labels.</div></div>
+          <div><h2 className="card-title">Node exclusions &amp; policy eligibility</h2><div className="card-description">Evaluation of loaded nodes against MaintenancePolicy selectors, protectedNodeSelector vetoes, control-plane protection, and stateless opt-in labels.</div></div>
+          {policyExclusionsIncomplete && <Status value="Warning" label="Partial inventory"/>}
         </div>
+        {policyExclusionsIncomplete && (
+          <div className="card-body" style={{paddingBottom: 0}}>
+            <div className="banner warning" role="status">
+              <ShieldAlert size={14}/>
+              <span>
+                <strong>Partial policy exclusion review:</strong> Node or cluster policy inventory may be incomplete (response limits reached without completeness confirmation). Additional excluded, protected, or uninspected nodes may exist outside this loaded slice.
+              </span>
+            </div>
+          </div>
+        )}
         <div className="table-wrap">
           <table>
             <thead><tr><th>Node</th><th>Cluster</th><th>Role &amp; Opt-In</th><th>Scheduling</th><th>Eligibility</th><th>Matched Policies</th><th>Exclusion / Protection Reasons</th></tr></thead>
@@ -879,19 +936,25 @@ export function AdminConsole({
           <section className="card">
             <div className="card-head">
               <div><h2 className="card-title">Organization memberships</h2><div className="card-description">Active RBAC role bindings from GET /v1/organizations/{shortID(organizationID)}/memberships</div></div>
-              <span className="status gray">{memberships.length} principals</span>
+              <span className="status gray">{membershipsUnavailable ? 'Unavailable' : `${memberships.length} principals`}</span>
             </div>
             <div className="table-wrap">
-              <table>
-                <thead><tr><th>OIDC Subject</th><th>Role</th></tr></thead>
-                <tbody>
-                  {memberships.map(m => <tr key={m.subject}>
-                    <td className="monospace">{m.subject}{m.subject === subject && <span className="status teal" style={{marginLeft: 8}}>You</span>}</td>
-                    <td><Status value={m.role === 'administrator' ? 'Blue' : m.role === 'approver' ? 'Healthy' : 'Gray'}/> <span className="primary-cell">{m.role}</span></td>
-                  </tr>)}
-                </tbody>
-              </table>
-              {memberships.length === 0 && <div className="empty"><strong>No memberships visible</strong>Only administrators can list organization role bindings.</div>}
+              {membershipsUnavailable ? (
+                <div className="card-body"><div className="banner warning" role="status">Organization memberships could not be loaded. Refresh or verify API connectivity before changing RBAC bindings.</div></div>
+              ) : (
+                <>
+                  <table>
+                    <thead><tr><th>OIDC Subject</th><th>Role</th></tr></thead>
+                    <tbody>
+                      {memberships.map(m => <tr key={m.subject}>
+                        <td className="monospace">{m.subject}{m.subject === subject && <span className="status teal" style={{marginLeft: 8}}>You</span>}</td>
+                        <td><Status value={m.role === 'administrator' ? 'Blue' : m.role === 'approver' ? 'Healthy' : 'Gray'}/> <span className="primary-cell">{m.role}</span></td>
+                      </tr>)}
+                    </tbody>
+                  </table>
+                  {memberships.length === 0 && <div className="empty"><strong>No memberships visible</strong>Only administrators can list organization role bindings.</div>}
+                </>
+              )}
             </div>
           </section>
 

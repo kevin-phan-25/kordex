@@ -2,7 +2,7 @@ import 'server-only'
 import { cookies } from 'next/headers'
 import { redirect } from 'next/navigation'
 import { randomNonce, randomPKCECodeVerifier, randomState, buildAuthorizationUrl, authorizationCodeGrant, type Configuration } from 'openid-client'
-import { callbackAuthorizationOptions, canonicalCallbackURL, expireAuthCookies, isRecoveryStepUpTransaction, pkceAuthorizationParameters, recoveryStepUpAuthorizationParameters, resolveApiTokenContract, safeOidcErrorDetails, safeProxyErrorCode, safeRecoveryReturnTo, selectApiBearerToken, sessionCookieOptions } from './oidc-contract'
+import { callbackAuthorizationOptions, canonicalCallbackURL, classifyOidcProviderError, expireAuthCookies, isRecoveryStepUpTransaction, pkceAuthorizationParameters, recoveryStepUpAuthorizationParameters, resolveApiTokenContract, safeOidcErrorDetails, safeProxyErrorCode, safeRecoveryReturnTo, selectApiBearerToken, sessionCookieOptions, type OidcProviderErrorCategory } from './oidc-contract'
 import { discoverEndSessionEndpoint, discoverOIDC } from './oidc-provider'
 import { decryptSession, encryptSession, type EncryptedSession } from './session-contract'
 import { fetchManagementNoRedirect } from './proxy'
@@ -49,7 +49,7 @@ export async function loginURL(recoveryStepUp=false,returnTo?:string|null) {
   return buildAuthorizationUrl(await oidc(),parameters)
 }
 export type Session=EncryptedSession
-export type OidcFailureCategory='provider_returned_error'|'transaction_cookie_missing'|'oidc_response_rejected'|'token_response_invalid'|'recovery_step_up_invalid'|'api_auth_rejected'|'organization_access_denied'|'api_unavailable'|'identity_mismatch'|'session_creation_failed'|'proxy_auth_failed'
+export type OidcFailureCategory='provider_returned_error'|'transaction_cookie_missing'|'oidc_response_rejected'|'token_response_invalid'|'recovery_step_up_invalid'|'api_auth_rejected'|'organization_access_denied'|'api_unavailable'|'identity_mismatch'|'session_creation_failed'|OidcProviderErrorCategory
 export class OidcFlowFailure extends Error {
   constructor(readonly category:OidcFailureCategory){super(category);this.name='OidcFlowFailure'}
 }
@@ -116,7 +116,7 @@ export async function callbackURL(url:URL) {
   const {mode}=apiTokenContract()
   let tokens
   const grantURL=canonicalCallbackURL(url,appURL())
-  try{tokens=await authorizationCodeGrant(await oidc(),grantURL,callbackAuthorizationOptions(state,nonce,verifier))}catch(error){const details=safeOidcErrorDetails(error);const proxyCode=safeProxyErrorCode(error);console.error(`[auth] oidc_grant_rejected type=${details.type} status=${details.status} oauth_code=${details.oauthCode} proxy_code=${proxyCode}`);if(proxyCode==='proxy_authentication_failed')throw new OidcFlowFailure('proxy_auth_failed');throw new OidcFlowFailure('oidc_response_rejected')}
+  try{tokens=await authorizationCodeGrant(await oidc(),grantURL,callbackAuthorizationOptions(state,nonce,verifier))}catch(error){const details=safeOidcErrorDetails(error);const proxyCode=safeProxyErrorCode(error);const classified=classifyOidcProviderError(error);console.error(`[auth] oidc_grant_rejected category=${classified} type=${details.type} status=${details.status} oauth_code=${details.oauthCode} proxy_code=${proxyCode}`);throw new OidcFlowFailure(classified==='oidc_unavailable'?'oidc_response_rejected':classified)}
   let selected
   try{selected=selectApiBearerToken(mode,tokens)}catch{throw new OidcFlowFailure('token_response_invalid')}
   const requiredAcr=process.env.KORDEX_RECOVERY_REQUIRED_ACR??''

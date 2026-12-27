@@ -50,3 +50,41 @@ def summarize_cluster_registration(value):
         "connected": value.get("connected") is True,
         "snapshotVersion": version if type(version) is int and version >= 0 else None,
     }
+
+
+def summarize_child_process(role, return_code, elapsed_seconds, log_tail):
+    """Expose startup stage and bounded failure category without retaining child logs."""
+    if role not in {"control-plane", "agent"}:
+        role = "unknown"
+    status = return_code if type(return_code) is int else None
+    signal_number = -status if status is not None and status < 0 else None
+    if isinstance(log_tail, bytes):
+        text = log_tail.decode("utf-8", errors="replace").lower()
+    elif isinstance(log_tail, str):
+        text = log_tail.lower()
+    else:
+        text = ""
+    if ("connection refused" in text or "could not connect" in text) and any(
+        marker in text for marker in ("database", "postgres", "postgresql", "5432")
+    ):
+        category = "database_dependency"
+    elif "address already in use" in text or "bind: address already in use" in text:
+        category = "bind_conflict"
+    elif any(marker in text for marker in ("permission denied", "no such file", "cannot open config")):
+        category = "configuration_or_permissions"
+    elif any(marker in text for marker in ("invalid configuration", "failed to parse config", "yaml:")):
+        category = "configuration_error"
+    elif any(marker in text for marker in ("out of memory", "cannot allocate memory")):
+        category = "resource_error_reported"
+    elif signal_number is not None:
+        category = "process_signal"
+    else:
+        category = "unclassified"
+    return {
+        "role": role,
+        "exitStatus": status if status is None or 0 <= status <= 255 else None,
+        "signal": signal_number if signal_number is None or 1 <= signal_number <= 64 else None,
+        "elapsedSeconds": round(max(0.0, elapsed_seconds), 3)
+        if type(elapsed_seconds) in {int, float} else None,
+        "failureCategory": category,
+    }
