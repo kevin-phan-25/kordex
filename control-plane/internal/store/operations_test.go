@@ -149,7 +149,7 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = db.RecordRegistrationRecoveryEvidence(ctx, recoveryEvidence); err != nil {
+	if err = db.RecordRegistrationRecoveryEvidence(ctx, recoveryEvidence, store.NewID()); err != nil {
 		t.Fatalf("record recovery snapshot before maintenance race: %v", err)
 	}
 	initiator := "oidc:maintenance-recovery-race"
@@ -180,7 +180,7 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = db.RecordRegistrationRecoveryEvidence(ctx, competingEvidence); err != nil {
+	if err = db.RecordRegistrationRecoveryEvidence(ctx, competingEvidence, store.NewID()); err != nil {
 		t.Fatalf("record independent snapshot for concurrent admission test: %v", err)
 	}
 	beforeSnapshot, err := db.SchedulerSnapshot(ctx)

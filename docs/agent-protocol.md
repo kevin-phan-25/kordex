@@ -49,7 +49,7 @@ NONCE
 HEX_SHA256_EXACT_BODY
 ```
 
-Query strings are rejected. Allowed clock skew is two minutes in either direction. Each accepted authenticated request reserves its nonce transactionally; nonce retention is five minutes, exceeding the complete signature-validity window. The cluster row lock serializes inventory, identity rotation and revocation. Every write rechecks active key and expiry inside its transaction; earlier signature verification alone never authorizes a later write. Consumers must synchronize clocks. Redirects are never followed by the agent.
+Query strings are rejected. Allowed clock skew is two minutes in either direction. Each accepted authenticated request reserves its nonce transactionally; nonce retention is five minutes, exceeding the complete signature-validity window. The cluster row lock serializes inventory, identity rotation and revocation. Recovery-candidate and Hub-transfer Agent requests use the permanent cluster ID for the same nonce scope even while the candidate identity is not active at that Hub. Their nonce reservation shares the transaction with any recovery or transfer state change. A request retried after an ambiguous response must be signed with a fresh nonce; the persisted recovery/transfer operation then handles that retry idempotently. Reusing the same signed nonce is rejected. Ordinary Agent writes recheck active key and expiry inside their transaction. Recovery-candidate writes instead validate the candidate proof against the permanent cluster's locked recovery or transfer state; earlier signature verification alone never authorizes a later write. Consumers must synchronize clocks. Redirects are never followed by the agent.
 
 ## Rotation and recovery
 

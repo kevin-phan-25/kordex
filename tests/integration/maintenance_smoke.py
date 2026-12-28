@@ -379,9 +379,17 @@ def admission_service_ready():
             return True
     return False
 
+def operator_pods_absent():
+    pods = json.loads(k('-n', namespace, 'get', 'pods',
+        '-l', 'app.kubernetes.io/name=kordex-operator,app.kubernetes.io/instance=smoke', '-o', 'json'))
+    return not (pods.get('items') or [])
+
 def stop_operator():
     k('-n', namespace, 'scale', 'deployment/smoke-operator', '--replicas=0')
-    wait_for(lambda: not admission_service_ready())
+    # Endpoint readiness can drop while the terminating webhook process or a
+    # pooled API-server connection can still answer admission requests. Verify
+    # the serving Pod is gone before asserting fail-closed behavior.
+    wait_for(lambda: not admission_service_ready() and operator_pods_absent())
     # The API-server webhook is fail-closed even when the serving Pod is down.
     # Refresh the Lease object each attempt so a concurrent legitimate agent
     # renewal is reported as a conflict and does not mask the outage result.
