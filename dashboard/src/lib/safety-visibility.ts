@@ -255,23 +255,43 @@ export function explainClusterActionAvailability(
     }
   }
 
-  if (action === 'cancel_tokens') {
+  if (action === 'cancel_tokens' || action === 'issue_token' || action === 'revoke_agent') {
     if (!isOperator) {
       return {
         allowed: false,
         classification: 'authorization_required',
-        why: `Signed-in role "${role}" cannot cancel enrollment tokens.`,
+        why: `Signed-in role "${role}" cannot perform "${action}".`,
         missingPrerequisite: 'Operator or administrator organization membership',
-        nextStep: 'Ask an organization operator or administrator to cancel unused enrollment tokens.',
+        nextStep: 'Ask an organization operator or administrator to manage enrollment tokens or agent credentials.',
+        adminApprovalRequired: false,
+      }
+    }
+    if (action === 'cancel_tokens') {
+      return {
+        allowed: true,
+        classification: 'fully_functional',
+        why: 'Unused enrollment tokens can be cancelled without affecting active agent identity.',
+        missingPrerequisite: 'None',
+        nextStep: 'Cancel unused tokens if an issued bootstrap token is no longer needed.',
+        adminApprovalRequired: false,
+      }
+    }
+    if (action === 'issue_token') {
+      return {
+        allowed: true,
+        classification: 'fully_functional',
+        why: 'Operators and administrators can issue a bounded single-use enrollment token when no active identity is present.',
+        missingPrerequisite: 'None',
+        nextStep: 'Issue a single-use token and bootstrap the outbound Agent.',
         adminApprovalRequired: false,
       }
     }
     return {
       allowed: true,
       classification: 'fully_functional',
-      why: 'Unused enrollment tokens can be cancelled without affecting active agent identity.',
+      why: 'Operators and administrators can revoke an enrolled agent identity and invalidate pending tokens.',
       missingPrerequisite: 'None',
-      nextStep: 'Cancel unused tokens if an issued bootstrap token is no longer needed.',
+      nextStep: 'Confirm the cluster name to revoke its Agent identity.',
       adminApprovalRequired: false,
     }
   }
@@ -453,6 +473,7 @@ export function explainCampaignControlAvailability(
   role: Role | string,
 ): ActionAvailability {
   const isOperator = role === 'operator' || role === 'administrator'
+  const isApprover = role === 'approver'
   if (['Draft', 'Cancelled', 'Failed', 'Succeeded', 'CompletedWithFailures', 'Cancelling'].includes(campaign.phase)) {
     return {
       allowed: false,
@@ -460,6 +481,16 @@ export function explainCampaignControlAvailability(
       why: `Campaign is in "${campaign.phase}" phase; pause, resume, and cancel controls do not apply.`,
       missingPrerequisite: 'Active (Scheduled, Running, or Paused) campaign phase',
       nextStep: campaign.phase === 'Draft' ? 'Start the campaign after preflight and required approvals are complete.' : 'Review execution receipts and audit history, or create a new campaign.',
+      adminApprovalRequired: false,
+    }
+  }
+  if (campaign.phase === 'Paused' && isApprover) {
+    return {
+      allowed: true,
+      classification: 'fully_functional',
+      why: 'Approvers may resume a paused campaign after reviewing safety conditions.',
+      missingPrerequisite: 'None',
+      nextStep: 'Use Resume to continue the paused campaign.',
       adminApprovalRequired: false,
     }
   }
@@ -495,17 +526,17 @@ export function effectivePermissionsForRole(role: Role): PermissionCapability[] 
   const isOperator = role === 'operator' || isAdmin
   const isApprover = role === 'approver' || isAdmin
   return [
-    {area: 'Read fleet inventory, workloads, policies & audit', allowed: true, scope: 'Organization GET routes', notes: 'All authenticated organization members can inspect inventory and audit history.'},
-    {area: 'Create & edit Sites, Fleets, Clusters', allowed: isAdmin, scope: 'POST /sites, /fleets, /clusters', notes: 'Restricted to organization administrators.'},
-    {area: 'Issue enrollment tokens & revoke agents', allowed: isAdmin, scope: 'POST /clusters/{id}/enrollment-tokens, /revoke', notes: 'Restricted to administrators; tokens expire in 10 minutes and are single-use.'},
+    {area: 'Read fleet inventory, readiness, dry-run plans, workloads, policies & audit', allowed: true, scope: 'Organization GET routes & POST /maintenance-plans/dry-run', notes: 'All authenticated organization members can inspect inventory, advisory readiness, dry-run wave plans, and audit history.'},
+    {area: 'Create Sites, Fleets, Clusters', allowed: isOperator, scope: 'POST /sites, /fleets, /clusters', notes: 'Operators and administrators can register sites, fleets, and clusters.'},
+    {area: 'Issue enrollment tokens & revoke agents', allowed: isOperator, scope: 'POST /clusters/{id}/enrollment-tokens, /revoke', notes: 'Operators and administrators can issue bounded single-use tokens and revoke agent identities.'},
     {area: 'Cancel unused enrollment tokens', allowed: isOperator, scope: 'POST /clusters/{id}/enrollment-tokens/cancel', notes: 'Operators and administrators can invalidate unused enrollment tokens without affecting active agents.'},
     {area: 'Abandon never-enrolled cluster registrations', allowed: isAdmin, scope: 'POST /clusters/{id}/abandon', notes: 'Permanently closes never-enrolled registrations and cancels unused tokens.'},
     {area: 'Retire a compromised cluster registration', allowed: isAdmin || isApprover, scope: 'POST /clusters/{id}/registration-retirements and independent approval', notes: 'Two distinct organization identities; preserves the historical registration and disables its agent and recovery authority.'},
-    {area: 'Rotate recovery receipt operator public keys', allowed: isAdmin || isApprover, scope: 'GET /clusters/{id}/registration-recovery-operator-keys, POST /registration-recovery-operator-key-rotations and independent approval', notes: 'Requires replacement-key Proof of Possession and independent approval; private keys never enter the dashboard.'},
+    {area: 'Rotate recovery receipt operator public keys', allowed: isAdmin, scope: 'GET /clusters/{id}/registration-recovery-operator-keys, POST /registration-recovery-operator-key-rotations and independent approval', notes: 'Requires administrator role, replacement-key Proof of Possession, and independent approval; private keys never enter the dashboard.'},
     {area: 'Manage Organization / Fleet / Site / Zone concurrency', allowed: isAdmin, scope: 'PUT /concurrency-policy', notes: 'Optimistic revision check; cluster=1 and node=1 invariants cannot be relaxed.'},
     {area: 'Manage Organization RBAC memberships', allowed: isAdmin, scope: 'GET/PUT /memberships', notes: 'Last administrator protection prevents self-lockout.'},
-    {area: 'Plan, create, start, pause & cancel campaigns', allowed: isOperator, scope: 'POST/PUT /campaigns, /start, /pause, /cancel', notes: 'Operators and administrators can plan and start campaigns.'},
-    {area: 'Approve, reject & revoke campaign stages', allowed: isApprover, scope: 'POST /campaigns/{id}/approve, /reject, /revoke', notes: 'Independent approver role enforced; campaign creators cannot self-approve disruptive stages.'},
+    {area: 'Plan, create, start, pause & cancel campaigns and operations', allowed: isOperator, scope: 'POST/PUT /campaigns, /start, /pause, /cancel, /clusters/{id}/operations/{opId}/cancel', notes: 'Operators and administrators can plan, start, pause, and cancel campaigns or individual operations.'},
+    {area: 'Approve, reject, revoke stages & resume paused campaigns', allowed: isApprover, scope: 'POST /campaigns/{id}/approve, /reject, /revoke, /resume', notes: 'Independent approver role enforced; campaign creators cannot self-approve disruptive stages.'},
     {area: 'Modify cluster MaintenancePolicy CRDs', allowed: false, scope: 'Cluster-local authority only', notes: 'Hub holds zero Kubernetes cluster-admin credentials; policies are read-only from the dashboard.'},
   ]
 }

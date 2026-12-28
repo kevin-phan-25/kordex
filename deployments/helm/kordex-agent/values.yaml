@@ -30,6 +30,10 @@ connectionLeaseBootstrap:
   enabled: true
 # Optional existing Secret containing key ca.crt for a private management CA.
 caSecretName: ""
+# Optional Secret for outbound HTTP(S) proxy settings. Keys are http-proxy,
+# https-proxy, and no-proxy. Include internal Hub/relay addresses in no-proxy.
+proxy:
+  secretName: ""
 # Customer PKI transport authentication. Disabled for existing installations.
 # When enabled, the referenced Secrets must contain tls.crt/tls.key and ca.crt.
 mtls:

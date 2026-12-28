@@ -39,6 +39,15 @@ only after Kyverno is independently deployed and ready; the self-managed and
 provider-specific Kustomize overlays do not install the admission controller
 or its policy by default.
 
+## Optional outbound HTTP proxy
+
+See [Outbound proxy and Enterprise CA configuration](../../docs/outbound-proxy.md).
+Create the namespace-local `kordex-outbound-proxy` Secret first, then opt into
+`hub/components/outbound-proxy` for Hub API/scheduler and
+`components/agent-outbound-proxy` plus `components/operator-outbound-proxy` for
+managed-cluster workloads. These components require the proxy Secret and do not
+silently fall back to direct egress when it is missing.
+
 Kustomize is the maintained raw-manifest deployment path for the Kordex agent
 and operator. The Helm charts remain supported as an alternative packaging
 path, so workload settings must be kept aligned in both paths. Generated
@@ -571,3 +580,12 @@ organization explicitly allows operator-initiated log retrieval. Kordex checks
 the exact pod UID at the spoke, limits output, and clears the transient response
 after retrieval or expiry. It adds no shell or exec permission and does not
 collect logs into inventory.
+
+## Optional outbound HTTP proxy
+
+See [Outbound proxy and Enterprise CA configuration](../../docs/outbound-proxy.md).
+Create the namespace-local `kordex-outbound-proxy` Secret first, then opt into
+`hub/components/outbound-proxy` for Hub API/scheduler and
+`components/agent-outbound-proxy` plus `components/operator-outbound-proxy` for
+managed-cluster workloads. These components require the proxy Secret and do not
+silently fall back to direct egress when it is missing.

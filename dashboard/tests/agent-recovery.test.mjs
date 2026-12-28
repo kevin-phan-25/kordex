@@ -24,6 +24,7 @@ function makeCluster(overrides = {}) {
     lastHeartbeatAt: '2026-12-14T14:05:00Z',
     registrationLifecycleState: 'Active',
     agentIdentityStatus: 'Valid',
+    agentRenewalStatus: 'Valid',
     agentIdentityExpiresAt: '2027-01-15T00:00:00Z',
     createdAt: '2026-12-01T00:00:00Z',
     connected: true,
@@ -52,19 +53,92 @@ test('expired Agent identity requires two-person guided recovery and prohibits r
   assert.ok(guidance.steps.some(step => /replacement.*fingerprint/i.test(step.detail) && /old exposed identity is rejected/i.test(step.detail)))
 })
 
-test('valid identity expiring within 7 days triggers proactive renewal guidance', () => {
-  const guidance = assessClusterRecovery(
+test('distinguishes routine Agent rotation with valid renewal authority from renewal failures and imminent expiry', () => {
+  const routineShortLived = assessClusterRecovery(
     makeCluster({
       connected: true,
       agentIdentityStatus: 'Valid',
-      agentIdentityExpiresAt: '2026-12-21T18:00:00Z',
+      agentRenewalStatus: 'Valid',
+      agentIdentityExpiresAt: '2026-12-19T17:30:00Z',
     }),
     NOW,
   )
-  assert.equal(guidance.category, 'ExpiringSoon')
-  assert.equal(guidance.severity, 'warning')
-  assert.equal(guidance.requiresIndependentApprover, false)
-  assert.equal(guidance.hoursUntilExpiry, 72)
+  assert.equal(routineShortLived.category, 'Healthy')
+  assert.equal(routineShortLived.severity, 'info')
+
+  const routineWithoutInferredSchedule = assessClusterRecovery(
+    makeCluster({
+      connected: true,
+      agentIdentityStatus: 'Valid',
+      agentRenewalStatus: 'Valid',
+      agentIdentityExpiresAt: '2026-12-18T22:00:00Z',
+    }),
+    NOW,
+  )
+  assert.equal(routineWithoutInferredSchedule.category, 'Healthy')
+
+  const renewalRejected = assessClusterRecovery(
+    makeCluster({
+      connected: true,
+      agentIdentityStatus: 'Valid',
+      agentRenewalStatus: 'RenewalRejected',
+      agentIdentityExpiresAt: '2026-12-19T17:00:00Z',
+    }),
+    NOW,
+  )
+  assert.equal(renewalRejected.category, 'ExpiringSoon')
+  assert.equal(renewalRejected.severity, 'warning')
+  assert.match(renewalRejected.summary, /RenewalRejected/)
+
+  const imminentExpiry = assessClusterRecovery(
+    makeCluster({
+      connected: true,
+      agentIdentityStatus: 'Valid',
+      agentRenewalStatus: 'Valid',
+      agentIdentityExpiresAt: '2026-12-18T18:45:00Z',
+    }),
+    NOW,
+  )
+  assert.equal(imminentExpiry.category, 'ExpiringSoon')
+  assert.equal(imminentExpiry.severity, 'warning')
+
+  const unconfiguredRenewal = assessClusterRecovery(
+    makeCluster({
+      connected: true,
+      agentIdentityStatus: 'Valid',
+      agentRenewalStatus: 'NotConfigured',
+      agentIdentityExpiresAt: '2026-12-19T12:00:00Z',
+    }),
+    NOW,
+  )
+  assert.equal(unconfiguredRenewal.category, 'ExpiringSoon')
+  assert.match(unconfiguredRenewal.summary, /NotConfigured/)
+
+  // Older Hub omitting agentRenewalStatus: within 24h warns (unknown renewal never implies confirmed healthy renewal)
+  const omittedRenewalWithin24h = assessClusterRecovery(
+    makeCluster({
+      connected: true,
+      agentIdentityStatus: 'Valid',
+      agentRenewalStatus: undefined,
+      agentIdentityExpiresAt: '2026-12-19T12:00:00Z',
+    }),
+    NOW,
+  )
+  assert.equal(omittedRenewalWithin24h.category, 'ExpiringSoon')
+  assert.match(omittedRenewalWithin24h.summary, /Unknown/)
+
+  // Older Hub omitting agentRenewalStatus with >24h remaining stays backward-compatible without claiming confirmed renewal
+  const omittedRenewalLongLived = assessClusterRecovery(
+    makeCluster({
+      connected: true,
+      agentIdentityStatus: 'Valid',
+      agentRenewalStatus: undefined,
+      agentIdentityExpiresAt: '2027-01-15T00:00:00Z',
+    }),
+    NOW,
+  )
+  assert.equal(omittedRenewalLongLived.category, 'Healthy')
+  assert.match(omittedRenewalLongLived.summary, /renewal authority status not confirmed/i)
 })
 
 test('disconnected cluster with valid non-expired identity directs connectivity triage without key rotation', () => {
@@ -109,7 +183,7 @@ test('fleet summary counts and orders attention clusters by severity while exclu
     makeCluster({ id: 'c-healthy', name: 'healthy-prod', connected: true, agentIdentityStatus: 'Valid' }),
     makeCluster({ id: 'c-disc', name: 'branch-edge', connected: false, agentIdentityStatus: 'Valid' }),
     makeCluster({ id: 'c-exp', name: 'alma-lab', connected: false, agentIdentityStatus: 'Expired', agentIdentityExpiresAt: '2026-12-15T00:00:00Z' }),
-    makeCluster({ id: 'c-soon', name: 'staging-k3s', connected: true, agentIdentityStatus: 'Valid', agentIdentityExpiresAt: '2026-12-20T00:00:00Z' }),
+    makeCluster({ id: 'c-soon', name: 'staging-k3s', connected: true, agentIdentityStatus: 'Valid', agentRenewalStatus: 'RenewalRejected', agentIdentityExpiresAt: '2026-12-19T12:00:00Z' }),
   ], NOW)
   assert.equal(summary.totalClusters, 4)
   assert.equal(summary.healthyCount, 1)

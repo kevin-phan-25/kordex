@@ -82,7 +82,9 @@ enable GKE lifecycle operations, which remain separately gated and unqualified.
 Use `./tools/kordex status` to confirm each cluster reports `connected` with a
 fresh observation time. If a cluster remains disconnected or stale, status
 includes its registration lifecycle and Agent identity state; the dashboard
-does not treat old inventory as current. Once fresh inventory arrives, open
+does not treat old inventory as current. For multi-cluster networking, recovery,
+Hub transfer, and step-by-step boundary troubleshooting in source checkouts, see
+`docs/multi-cluster-connectivity-and-troubleshooting.md`. Once fresh inventory arrives, open
 **Fleet** in the dashboard to see:
 - Live node health and Kubernetes version
 - Workload observations and PDB / storage blockers

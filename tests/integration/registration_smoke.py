@@ -11,11 +11,16 @@ import secrets
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
 
-from registration_smoke_diagnostics import summarize_agent_readiness, summarize_cluster_registration
+from registration_smoke_diagnostics import (
+    summarize_agent_readiness,
+    summarize_child_process,
+    summarize_cluster_registration,
+)
 
 base = 'http://127.0.0.1:58082'
 admin = secrets.token_hex(32)
@@ -59,13 +64,64 @@ def stop(process):
         if process.wait(timeout=80) != 0:
             raise RuntimeError('test process failed graceful shutdown')
 
+class BoundedChildLog:
+    """Drain a child pipe while retaining only a small in-memory diagnostic tail."""
+    def __init__(self, stream, maximum=16384):
+        self.stream = stream
+        self.maximum = maximum
+        self.tail = bytearray()
+        self.lock = threading.Lock()
+        self.thread = threading.Thread(target=self._drain, daemon=True)
+        self.thread.start()
+
+    def _drain(self):
+        while True:
+            chunk = self.stream.read(4096)
+            if not chunk:
+                return
+            with self.lock:
+                self.tail.extend(chunk)
+                if len(self.tail) > self.maximum:
+                    del self.tail[:-self.maximum]
+
+    def snapshot(self):
+        with self.lock:
+            return bytes(self.tail)
+
+    def close(self):
+        self.thread.join(timeout=2)
+        try:
+            self.stream.close()
+        except OSError:
+            pass
+
 subprocess.run([os.environ['KORDEX_BINARY'], '-migrate'], env=control_env,
                check=True, stdout=subprocess.DEVNULL)
+control_started = time.monotonic()
 control = subprocess.Popen([os.environ['KORDEX_BINARY']], env=control_env,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+control_log = BoundedChildLog(control.stdout)
 agent = None
+agent_state = {}
+
+def child_log_tail(stream):
+    return stream.snapshot() if stream is not None else b''
+
+def safe_process_diagnostics():
+    now = time.monotonic()
+    result = {'controlPlane': summarize_child_process(
+        'control-plane', control.poll(), now-control_started, child_log_tail(control_log),
+    )}
+    current = agent_state.get('process')
+    if current is not None:
+        result['agent'] = summarize_child_process(
+            'agent', current.poll(), now-agent_state.get('started', now),
+            child_log_tail(agent_state['log']),
+        )
+    return result
+
 try:
-    wait_for(lambda: call('GET', '/readyz'), [control])
+    wait_for(lambda: call('GET', '/readyz'), [control], diagnostics=safe_process_diagnostics)
     org = call('POST', '/v1/organizations', {'name': 'kind-'+secrets.token_hex(8)})
     root = '/v1/organizations/'+org['id']
     site = call('POST', root+'/sites', {'name': 'local', 'region': 'lab'})
@@ -84,8 +140,14 @@ try:
                         KORDEX_ENROLLMENT_TOKEN_FILE=str(token_file),
                         KORDEX_STATE_FILE=str(Path(directory)/'identity.json'))
         def start_agent():
-            return subprocess.Popen([os.environ['KORDEX_AGENT_BINARY']], env=agent_env,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            previous_log = agent_state.get('log')
+            if previous_log is not None:
+                previous_log.close()
+            process = subprocess.Popen([os.environ['KORDEX_AGENT_BINARY']], env=agent_env,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            log = BoundedChildLog(process.stdout)
+            agent_state.update({'process': process, 'log': log, 'started': time.monotonic()})
+            return process
         def inventory_after(version):
             current = next(c for c in call('GET', root+'/clusters')['items'] if c['id']==cluster['id'])
             return current if current['snapshotVersion'] > version else None
@@ -107,7 +169,7 @@ try:
                     result['agent'] = {'available': False}
             except Exception:
                 result['agent'] = {'available': False}
-            result['processExitCodes'] = [process.poll() for process in (control, agent)]
+            result['processes'] = safe_process_diagnostics()
             return result
         agent = start_agent()
         first = wait_for(lambda: inventory_after(0), [control, agent], diagnostics=safe_diagnostics)
@@ -125,3 +187,6 @@ try:
 finally:
     stop(agent)
     stop(control)
+    if agent_state.get('log') is not None:
+        agent_state['log'].close()
+    control_log.close()

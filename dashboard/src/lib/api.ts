@@ -9,4 +9,4 @@ export async function api<T>(session:Session,path:string,init:RequestInit={}):Pr
   return response.json() as Promise<T>
 }
 export async function currentAPI<T>(path:string,init?:RequestInit){return api<T>(await requireSession(),path,init)}
-export type Page<T>={items:T[];limit:number;offset:number}
+export type Page<T>={items:T[];limit:number;offset:number;total?:number;hasMore?:boolean}

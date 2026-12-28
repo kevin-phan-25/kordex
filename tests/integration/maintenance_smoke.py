@@ -412,6 +412,8 @@ def admission_service_unavailable():
 def stop_operator():
     k('-n', namespace, 'scale', 'deployment/smoke-operator', '--replicas=0')
     try:
+        # A terminating Pod can still serve pooled webhook connections after
+        # readiness drops. Wait for both Pod absence and endpoint withdrawal.
         wait_for(admission_service_unavailable)
     except RuntimeError as error:
         raise RuntimeError(

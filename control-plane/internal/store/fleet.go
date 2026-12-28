@@ -524,14 +524,7 @@ func (s *Store) beginAgent(ctx context.Context, cluster, key, nonce string) (pgx
 	if !valid {
 		return fail(ErrUnauthorized)
 	}
-	if _, err = tx.Exec(ctx, "DELETE FROM agent_nonces WHERE cluster_id=$1 AND expires_at<now()", cluster); err != nil {
-		return fail(err)
-	}
-	_, err = tx.Exec(ctx, "INSERT INTO agent_nonces(cluster_id,nonce,expires_at) VALUES ($1,$2,now()+interval '5 minutes')", cluster, nonce)
-	if err != nil {
-		if errors.Is(classify(err), ErrConflict) {
-			return fail(ErrUnauthorized)
-		}
+	if err = reserveAgentNonceTx(ctx, tx, cluster, nonce); err != nil {
 		return fail(err)
 	}
 	return tx, org, nil
