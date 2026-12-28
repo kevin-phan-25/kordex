@@ -377,6 +377,16 @@ func (s *Store) GetHubRegistrationTransfer(ctx context.Context, org, cluster, id
 	return scanHubRegistrationTransfer(ctx, s.Pool, id, org, cluster)
 }
 
+// Lock the transfer before its cluster, as approval and authorization do.
+func lockAgentTransferCluster(ctx context.Context, tx pgx.Tx, cluster string) error {
+	var id string
+	err := tx.QueryRow(ctx, `SELECT id::text FROM clusters WHERE id=$1 AND registration_retired_at IS NULL AND registration_abandoned_at IS NULL FOR UPDATE`, cluster).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrUnauthorized
+	}
+	return err
+}
+
 // PendingSourceHubRegistrationTransfer exposes a relinquished source release
 // only to the exact replacement Agent identity bound to that release.
 func (s *Store) PendingSourceHubRegistrationTransfer(ctx context.Context, registrationID, keyID, nonce string) (HubRegistrationTransfer, error) {
@@ -387,15 +397,14 @@ func (s *Store) PendingSourceHubRegistrationTransfer(ctx context.Context, regist
 	}
 	defer tx.Rollback(ctx)
 	err = tx.QueryRow(ctx, `SELECT transfer_id::text,organization_id::text,cluster_id::text FROM hub_registration_transfers
-WHERE direction='Source' AND state='Relinquished' AND new_registration_id=$1 AND new_identity_key_id=$2`, registrationID, keyID).Scan(&id, &org, &cluster)
+WHERE direction='Source' AND state='Relinquished' AND new_registration_id=$1 AND new_identity_key_id=$2 FOR UPDATE`, registrationID, keyID).Scan(&id, &org, &cluster)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return HubRegistrationTransfer{}, ErrNotFound
 	}
 	if err != nil {
 		return HubRegistrationTransfer{}, err
 	}
-	var lockedCluster string
-	if err = tx.QueryRow(ctx, `SELECT id::text FROM clusters WHERE id=$1 AND registration_retired_at IS NULL AND registration_abandoned_at IS NULL FOR UPDATE`, cluster).Scan(&lockedCluster); err != nil {
+	if err = lockAgentTransferCluster(ctx, tx, cluster); err != nil {
 		return HubRegistrationTransfer{}, err
 	}
 	if err = reserveAgentNonceTx(ctx, tx, cluster, nonce); err != nil {
@@ -420,19 +429,6 @@ func (s *Store) RecordHubRegistrationTransferConsent(ctx context.Context, transf
 	}
 	defer tx.Rollback(ctx)
 	var org, cluster string
-	if err = tx.QueryRow(ctx, `SELECT organization_id::text,cluster_id::text FROM hub_registration_transfers WHERE transfer_id=$1 AND direction='Source'`, transferID).Scan(&org, &cluster); errors.Is(err, pgx.ErrNoRows) {
-		return ErrNotFound
-	}
-	if err != nil {
-		return err
-	}
-	var lockedCluster string
-	if err = tx.QueryRow(ctx, `SELECT id::text FROM clusters WHERE id=$1 AND registration_retired_at IS NULL AND registration_abandoned_at IS NULL FOR UPDATE`, cluster).Scan(&lockedCluster); err != nil {
-		return err
-	}
-	if err = reserveAgentNonceTx(ctx, tx, cluster, nonce); err != nil {
-		return err
-	}
 	var state, destinationKeyID, candidateID, candidateKeyID string
 	var sourcePublic, releaseJSON, currentConsent []byte
 	err = tx.QueryRow(ctx, `SELECT state,organization_id::text,cluster_id::text,destination_hub_key_id,new_registration_id::text,new_identity_key_id,
@@ -446,6 +442,12 @@ WHERE transfer_id=$1 AND direction='Source' FOR UPDATE`, transferID).Scan(&state
 	}
 	if state != "Relinquished" || registrationID != candidateID || authenticatedKeyID != candidateKeyID {
 		return ErrUnauthorized
+	}
+	if err = lockAgentTransferCluster(ctx, tx, cluster); err != nil {
+		return err
+	}
+	if err = reserveAgentNonceTx(ctx, tx, cluster, nonce); err != nil {
+		return err
 	}
 	var release protocol.SignedRegistrationTransferRelease
 	if json.Unmarshal(releaseJSON, &release) != nil {
@@ -497,13 +499,6 @@ WHERE direction='Destination' AND state='Imported' AND destination_authorization
 		return HubRegistrationTransfer{}, err
 	}
 	defer tx.Rollback(ctx)
-	var lockedCluster string
-	if err = tx.QueryRow(ctx, `SELECT id::text FROM clusters WHERE id=$1 AND registration_retired_at IS NULL AND registration_abandoned_at IS NULL FOR UPDATE`, cluster).Scan(&lockedCluster); err != nil {
-		return HubRegistrationTransfer{}, err
-	}
-	if err = reserveAgentNonceTx(ctx, tx, cluster, nonce); err != nil {
-		return HubRegistrationTransfer{}, err
-	}
 	var state, destinationKeyID string
 	var transferPolicy RecoveryApprovalMode
 	var sourcePublic, releaseJSON, consentJSON, authorizationJSON []byte
@@ -515,6 +510,12 @@ FROM hub_registration_transfers WHERE transfer_id=$1 AND organization_id=$2 AND 
 	}
 	if state != "Imported" || destinationKeyID != protocol.KeyID(destinationSigningKey.Public().(ed25519.PublicKey)) {
 		return HubRegistrationTransfer{}, ErrNotFound
+	}
+	if err = lockAgentTransferCluster(ctx, tx, cluster); err != nil {
+		return HubRegistrationTransfer{}, err
+	}
+	if err = reserveAgentNonceTx(ctx, tx, cluster, nonce); err != nil {
+		return HubRegistrationTransfer{}, err
 	}
 	var currentPolicy RecoveryApprovalMode
 	if err = tx.QueryRow(ctx, `SELECT recovery_approval_mode FROM organizations WHERE id=$1`, org).Scan(&currentPolicy); err != nil {
@@ -820,7 +821,7 @@ func (s *Store) CompleteHubRegistrationTransfer(ctx context.Context, receipt pro
 	}
 	defer tx.Rollback(ctx)
 	var org, cluster string
-	if err = tx.QueryRow(ctx, `SELECT organization_id::text,cluster_id::text FROM hub_registration_transfers WHERE transfer_id=$1 AND direction='Destination'`, r.TransferID).Scan(&org, &cluster); errors.Is(err, pgx.ErrNoRows) {
+	if err = tx.QueryRow(ctx, `SELECT organization_id::text,cluster_id::text FROM hub_registration_transfers WHERE transfer_id=$1 AND direction='Destination' FOR UPDATE`, r.TransferID).Scan(&org, &cluster); errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	} else if err != nil {
 		return err
@@ -829,7 +830,9 @@ func (s *Store) CompleteHubRegistrationTransfer(ctx context.Context, receipt pro
 		return ErrUnauthorized
 	}
 	var lockedOrg, clusterUID string
-	if err = tx.QueryRow(ctx, `SELECT organization_id::text,cluster_uid FROM clusters WHERE id=$1 AND registration_retired_at IS NULL AND registration_abandoned_at IS NULL FOR UPDATE`, cluster).Scan(&lockedOrg, &clusterUID); err != nil {
+	if err = tx.QueryRow(ctx, `SELECT organization_id::text,cluster_uid FROM clusters WHERE id=$1 AND registration_retired_at IS NULL AND registration_abandoned_at IS NULL FOR UPDATE`, cluster).Scan(&lockedOrg, &clusterUID); errors.Is(err, pgx.ErrNoRows) {
+		return ErrUnauthorized
+	} else if err != nil {
 		return err
 	}
 	if lockedOrg != org || clusterUID == "" {
@@ -851,6 +854,15 @@ WHERE t.transfer_id=$1 AND t.organization_id=$2 AND t.direction='Destination' FO
 		return err
 	}
 	if state == "Applied" {
+		var active bool
+		if err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM agent_identities
+WHERE cluster_id=$1 AND registration_id=$2 AND key_id=$3 AND revoked_at IS NULL AND expires_at>now())`,
+			cluster, r.NewRegistrationID, authenticatedKeyID).Scan(&active); err != nil {
+			return err
+		}
+		if !active {
+			return ErrUnauthorized
+		}
 		var prior protocol.SignedRegistrationTransferOperatorReceipt
 		if json.Unmarshal(existingReceipt, &prior) == nil && prior.Signature == receipt.Signature {
 			return tx.Commit(ctx)

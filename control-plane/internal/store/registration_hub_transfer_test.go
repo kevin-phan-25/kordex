@@ -262,7 +262,11 @@ func TestHubRegistrationTransferRelinquishesThenImportsIdempotently(t *testing.T
 	if err = destination.CompleteHubRegistrationTransfer(ctx, receipt, pending.NewRegistrationID, pending.NewIdentityKeyID, destinationHubPublic, transferCompletionNonce); !errors.Is(err, store.ErrUnauthorized) {
 		t.Fatalf("identical transfer-completion request replay was not rejected: %v", err)
 	}
-	if err = destination.CompleteHubRegistrationTransfer(ctx, receipt, pending.NewRegistrationID, pending.NewIdentityKeyID, destinationHubPublic, store.NewID()); err != nil {
+	retryNonce := store.NewID()
+	if err = destination.CompleteHubRegistrationTransfer(ctx, receipt, pending.NewRegistrationID, protocol.KeyID(sourceHubPublic), destinationHubPublic, retryNonce); !errors.Is(err, store.ErrUnauthorized) {
+		t.Fatalf("applied transfer accepted unrelated signing key: %v", err)
+	}
+	if err = destination.CompleteHubRegistrationTransfer(ctx, receipt, pending.NewRegistrationID, pending.NewIdentityKeyID, destinationHubPublic, retryNonce); err != nil {
 		t.Fatalf("fresh-nonce transfer-completion retry was not idempotent: %v", err)
 	}
 	if _, err = destination.AgentIdentity(ctx, evidence.NewClusterID); err != nil {
