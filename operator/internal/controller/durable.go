@@ -368,8 +368,7 @@ func (r *Reconciler) terminalSafetyEvidence(ctx context.Context, m *operations.N
 		return evidence, nil
 	}
 	if permit.Action == protocol.UpgradeNodePool {
-		checkpoint := m.Status.ProviderUpgradeCheckpoint
-		if checkpoint == nil || checkpoint.Validate() != nil || (checkpoint.Phase != "Succeeded" && !(report.Phase == "Cancelled" && checkpoint.Phase == "Cancelled")) || checkpoint.CancelRequested && checkpoint.Phase != "Cancelled" {
+		if !report.ProviderSafetyVerified() {
 			return evidence, errors.New("provider operation lacks a verified terminal checkpoint; reservation remains held")
 		}
 		evidence.Kind = protocol.OperationSafetyProviderVerified

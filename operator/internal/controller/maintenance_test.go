@@ -314,6 +314,9 @@ func newFixture(t *testing.T, action string) *fixture {
 		t.Fatal(err)
 	}
 	request := protocol.MaintenanceRequest{OperationID: testOperation, NodeName: "worker1", NodeUID: "worker1-uid", Action: action, Policy: protocol.PolicyReference{Name: "safe-workers", UID: "policy-uid", Generation: 1}}
+	if action == protocol.UpgradeNodePool {
+		_, request.PlanDigest = gkePlanForFixture()
+	}
 	if action == protocol.UpgradeK3s {
 		request.K3sTransition = &protocol.K3sUpgradeTransition{NodeRole: "agent", CurrentNodeVersion: "v1.36.6+k3s1", TargetVersion: "v1.36.7+k3s1", ControlPlaneVersions: []string{"v1.36.7+k3s1"}}
 		request.NodeUID = string(workerOne.UID)

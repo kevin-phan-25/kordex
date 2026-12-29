@@ -665,7 +665,13 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 	// Delivery and cancellation serialize on the cluster row. Whichever wins,
 	// no terminal reservation is released until a never-delivered command is
 	// cleaned up or a delivered command reports verified local safety.
-	deliveryCancelInput := neverDeliveredCancel
+	if err = db.AcceptReport(ctx, failedCluster.ID, protocol.KeyID(failedAgentPublic), store.NewID(), protocol.Report{
+		ClusterUID: failedClusterUID, Version: 2, ObservedAt: time.Now().UTC(), KubernetesVersion: "v1.37.0",
+		Nodes: []protocol.Node{{UID: "worker-uid", Name: "worker1", Ready: true}}, PolicyCatalog: drainCatalog,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	deliveryCancelInput := drainInput
 	deliveryCancelInput.OperationID = store.NewID()
 	deliveryCancelOp, err := db.CreateNodeOperation(ctx, org.ID, failedCluster.ID, deliveryCancelInput, hubPrivate, "test", requestID)
 	if err != nil {
@@ -712,6 +718,39 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 	if len(deliveryRace.result.Commands) == 1 {
 		if racedDeliveredAt == nil || racedPhase != "Pending" || racedSequence != 0 {
 			t.Fatalf("delivered command has inconsistent durable state: phase=%s sequence=%d delivered=%v", racedPhase, racedSequence, racedDeliveredAt)
+		}
+		probe := drainInput
+		probe.OperationID = store.NewID()
+		if _, err = db.CreateNodeOperation(ctx, org.ID, cluster.ID, probe, hubPrivate, "test", requestID); !errors.Is(err, store.ErrCapacity) {
+			t.Fatalf("delivered drain must hold capacity across clusters until attested cancellation: %v", err)
+		}
+		command := deliveryRace.result.Commands[0]
+		p, err := protocol.DecodeMaintenance(command, map[string]ed25519.PublicKey{protocol.KeyID(hubPublic): hubPublic})
+		if err != nil || p.OperationID != deliveryCancelOp.ID {
+			t.Fatalf("unexpected delivered command: id=%s err=%v", p.OperationID, err)
+		}
+		report := protocol.OperationReport{OperationID: p.OperationID, Sequence: 2, Phase: "Cancelled", Reason: "CancelledByHub", Events: []protocol.PhaseEvent{
+			{Sequence: 1, Phase: "Pending", Reason: "Accepted", Time: metav1.Now()},
+			{Sequence: 2, Phase: "Cancelled", Reason: "CancelledByHub", Time: metav1.Now()},
+		}}
+		report.SafetyEvidence = &protocol.OperationSafetyEvidence{
+			Kind: protocol.OperationSafetyNoMutation, OperationID: p.OperationID, ClusterID: p.ClusterID, ClusterUID: p.ClusterUID,
+			TargetNodeName: p.NodeName, TargetNodeUID: p.NodeUID, Action: p.Action, FencingGeneration: p.FencingGeneration,
+			Attempt: 1, PermitDigest: command.Digest(), ReportSequence: report.Sequence, VerifiedAt: metav1.Now(), Conditions: []string{"NoMutationObserved"},
+		}
+		report, err = protocol.SignOperatorOperationReport(report, command.Digest(), failedOperatorPrivate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		report, err = protocol.SignOperationReport(report, command.Digest(), failedAgentPrivate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = db.SyncNodeOperations(ctx, failedCluster.ID, protocol.KeyID(failedAgentPublic), "delivery-cancel-receipt", protocol.OperationSync{Reports: []protocol.OperationReport{report}}, requestID); err != nil {
+			t.Fatalf("submit verified cancellation: %v", err)
+		}
+		if err = db.Pool.QueryRow(ctx, `SELECT released_at IS NOT NULL FROM operation_reservations WHERE operation_id=$1`, deliveryCancelOp.ID).Scan(&racedReservationReleased); err != nil || !racedReservationReleased {
+			t.Fatalf("attested cancellation did not release capacity: released=%t err=%v", racedReservationReleased, err)
 		}
 	} else if len(deliveryRace.result.Commands) == 0 {
 		if racedDeliveredAt != nil || racedPhase != "Cancelled" || racedSequence != 0 {

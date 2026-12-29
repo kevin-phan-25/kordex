@@ -291,18 +291,34 @@ func ValidateOperationSafetyEvidence(e OperationSafetyEvidence, report Operation
 		if !exactSafetyConditions(e.Conditions, "ProviderOperationTerminal", "ProviderVersionVerified", "WorkloadsRecovered") {
 			return fmt.Errorf("provider evidence is incomplete")
 		}
-		if !reportContainsPhase(report, "Executing") || !reportContainsPhase(report, "VerifyingWorkloads") {
-			return fmt.Errorf("provider evidence lacks operation verification phases")
-		}
-		if report.ProviderUpgradeCheckpoint == nil || report.ProviderUpgradeCheckpoint.Validate() != nil ||
-			(report.Phase == "Succeeded" && report.ProviderUpgradeCheckpoint.Phase != "Succeeded") ||
-			(report.Phase == "Cancelled" && report.ProviderUpgradeCheckpoint.Phase != "Cancelled") {
-			return fmt.Errorf("provider evidence lacks a matching terminal provider checkpoint")
+		if !report.ProviderSafetyVerified() {
+			return fmt.Errorf("provider evidence lacks matching terminal checkpoint or verification phases")
 		}
 	default:
 		return fmt.Errorf("unknown operation safety evidence kind")
 	}
 	return nil
+}
+
+// ProviderSafetyVerified checks the provider path shared by the Operator and Hub.
+// A submitted upgrade can finish successfully after cancellation was requested.
+func (report OperationReport) ProviderSafetyVerified() bool {
+	cp := report.ProviderUpgradeCheckpoint
+	if cp == nil || cp.Validate() != nil || !reportContainsPhase(report, "VerifyingWorkloads") {
+		return false
+	}
+	alreadyAtTarget := cp.InitialVersion == cp.TargetVersion && cp.OperationName == "" && reportContainsPhase(report, "VerifyingNode")
+	if !reportContainsPhase(report, "Executing") && !alreadyAtTarget {
+		return false
+	}
+	switch report.Phase {
+	case "Succeeded":
+		return cp.Phase == "Succeeded" && !cp.CancelRequested
+	case "Cancelled":
+		return cp.Phase == "Cancelled" || (cp.Phase == "Succeeded" && cp.CancelRequested)
+	default:
+		return false
+	}
 }
 
 func reportContainsPhase(report OperationReport, phase string) bool {

@@ -137,6 +137,11 @@ func (b *Bridge) Sync(ctx context.Context, key ed25519.PrivateKey) error {
 			if sequence < 1 || sequence <= acked {
 				continue
 			}
+			// The Operator persists the terminal phase before signing it on a
+			// later reconcile. Leave this sequence unacknowledged until then.
+			if protocol.TerminalPhase(m.Status.Phase) && (m.Status.SafetyEvidence == nil || m.Status.OperatorAttestation == nil) {
+				continue
+			}
 			report := protocol.OperationReport{OperationID: permit.OperationID, Sequence: sequence, Phase: m.Status.Phase, Reason: m.Status.Reason, Events: m.Status.Events, UpgradeCheckpoint: m.Status.UpgradeCheckpoint, K3sUpgradeCheckpoint: m.Status.K3sUpgradeCheckpoint, ProviderUpgradeCheckpoint: m.Status.ProviderUpgradeCheckpoint, SafetyEvidence: m.Status.SafetyEvidence, OperatorAttestation: m.Status.OperatorAttestation}
 			permitCommand := protocol.MaintenanceCommand{Authorization: m.Spec.Authorization, Signature: m.Spec.Signature}
 			report, err = protocol.SignOperationReport(report, permitCommand.Digest(), key)
