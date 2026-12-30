@@ -585,16 +585,23 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 	if err = db.Pool.QueryRow(ctx, `SELECT o.phase,r.released_at IS NULL FROM node_operations o JOIN operation_reservations r ON r.operation_id=o.id WHERE o.id=$1`, drainOp.ID).Scan(&phase, &reservationActive); err != nil || phase != "Succeeded" || reservationActive {
 		t.Fatalf("completed recovery did not release its reservation: phase=%s reservationActive=%t err=%v", phase, reservationActive, err)
 	}
+	if err = db.AcceptReport(ctx, failedCluster.ID, protocol.KeyID(failedAgentPublic), store.NewID(), protocol.Report{
+		ClusterUID: failedClusterUID, Version: 2, ObservedAt: time.Now().UTC(), KubernetesVersion: "v1.37.0",
+		Nodes: []protocol.Node{{UID: "worker-uid", Name: "worker1", Ready: true}}, PolicyCatalog: drainCatalog,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	// A Failed terminal phase can release a delivered operation's reservation
 	// only when the independently signed receipt proves local safety was
-	// restored after mutation.
+	// restored after mutation. Keep these deliberately Failed operations on the
+	// isolated cluster: capacity release does not clear lifecycle failure blockers.
 	failedRestoredInput := drainInput
 	failedRestoredInput.OperationID = store.NewID()
-	failedRestoredOp, err := db.CreateNodeOperation(ctx, org.ID, cluster.ID, failedRestoredInput, hubPrivate, "test", requestID)
+	failedRestoredOp, err := db.CreateNodeOperation(ctx, org.ID, failedCluster.ID, failedRestoredInput, hubPrivate, "test", requestID)
 	if err != nil {
 		t.Fatalf("create failed-but-restored drain operation: %v", err)
 	}
-	if _, err = db.SyncNodeOperations(ctx, cluster.ID, protocol.KeyID(agentPublic), "failed-restored-delivery", protocol.OperationSync{}, requestID); err != nil {
+	if _, err = db.SyncNodeOperations(ctx, failedCluster.ID, protocol.KeyID(failedAgentPublic), "failed-restored-delivery", protocol.OperationSync{}, requestID); err != nil {
 		t.Fatalf("deliver failed-but-restored drain operation: %v", err)
 	}
 	failedRestoredReport := protocol.OperationReport{OperationID: failedRestoredOp.ID, Phase: "Failed", Reason: "ExecutionFailedAfterRestoration"}
@@ -620,11 +627,11 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 		Attempt: 1, PermitDigest: failedRestoredOp.Command.Digest(), ReportSequence: failedRestoredReport.Sequence,
 		VerifiedAt: metav1.NewTime(time.Now().UTC()), Conditions: []string{"CordonRestored", "NodeReady", "WorkloadsRecovered", "StorageHealthy", "QuorumHealthy"},
 	}
-	failedRestoredReport, err = protocol.SignOperatorOperationReport(failedRestoredReport, failedRestoredOp.Command.Digest(), operatorPrivate)
+	failedRestoredReport, err = protocol.SignOperatorOperationReport(failedRestoredReport, failedRestoredOp.Command.Digest(), failedOperatorPrivate)
 	if err != nil {
 		t.Fatalf("sign failed-but-restored Operator receipt: %v", err)
 	}
-	failedRestoredReport, err = protocol.SignOperationReport(failedRestoredReport, failedRestoredOp.Command.Digest(), agentPrivate)
+	failedRestoredReport, err = protocol.SignOperationReport(failedRestoredReport, failedRestoredOp.Command.Digest(), failedAgentPrivate)
 	if err != nil {
 		t.Fatalf("sign failed-but-restored Agent report: %v", err)
 	}
@@ -634,43 +641,52 @@ func TestDurableNodeOperationDelivery(t *testing.T) {
 	staleEvidence := *failedRestoredReport.SafetyEvidence
 	staleEvidence.FencingGeneration++
 	staleRestoration.SafetyEvidence = &staleEvidence
-	staleRestoration, err = protocol.SignOperatorOperationReport(staleRestoration, failedRestoredOp.Command.Digest(), operatorPrivate)
+	staleRestoration, err = protocol.SignOperatorOperationReport(staleRestoration, failedRestoredOp.Command.Digest(), failedOperatorPrivate)
 	if err != nil {
 		t.Fatalf("sign stale-fence Operator receipt: %v", err)
 	}
-	staleRestoration, err = protocol.SignOperationReport(staleRestoration, failedRestoredOp.Command.Digest(), agentPrivate)
+	staleRestoration, err = protocol.SignOperationReport(staleRestoration, failedRestoredOp.Command.Digest(), failedAgentPrivate)
 	if err != nil {
 		t.Fatalf("sign stale-fence Agent report: %v", err)
 	}
-	if _, err = db.SyncNodeOperations(ctx, cluster.ID, protocol.KeyID(agentPublic), "failed-restored-stale-fence", protocol.OperationSync{Reports: []protocol.OperationReport{staleRestoration}}, requestID); !errors.Is(err, store.ErrUnauthorized) {
+	if _, err = db.SyncNodeOperations(ctx, failedCluster.ID, protocol.KeyID(failedAgentPublic), "failed-restored-stale-fence", protocol.OperationSync{Reports: []protocol.OperationReport{staleRestoration}}, requestID); !errors.Is(err, store.ErrUnauthorized) {
 		t.Fatalf("validly signed restoration evidence with a stale fencing generation was accepted: %v", err)
 	}
 	if err = db.Pool.QueryRow(ctx, `SELECT released_at IS NULL FROM operation_reservations WHERE operation_id=$1`, failedRestoredOp.ID).Scan(&reservationActive); err != nil || !reservationActive {
 		t.Fatalf("stale restoration evidence released the reservation: active=%t err=%v", reservationActive, err)
 	}
-	if _, err = db.SyncNodeOperations(ctx, cluster.ID, protocol.KeyID(agentPublic), "failed-restored-terminal", protocol.OperationSync{Reports: []protocol.OperationReport{failedRestoredReport}}, requestID); err != nil {
+	if _, err = db.SyncNodeOperations(ctx, failedCluster.ID, protocol.KeyID(failedAgentPublic), "failed-restored-terminal", protocol.OperationSync{Reports: []protocol.OperationReport{failedRestoredReport}}, requestID); err != nil {
 		t.Fatalf("accept failed operation with verified local restoration: %v", err)
 	}
 	var failedRestoredAt time.Time
 	if err = db.Pool.QueryRow(ctx, `SELECT released_at FROM operation_reservations WHERE operation_id=$1`, failedRestoredOp.ID).Scan(&failedRestoredAt); err != nil {
 		t.Fatalf("verified restoration did not release the failed operation reservation: %v", err)
 	}
-	if _, err = db.SyncNodeOperations(ctx, cluster.ID, protocol.KeyID(agentPublic), "failed-restored-duplicate", protocol.OperationSync{Reports: []protocol.OperationReport{failedRestoredReport}}, requestID); err != nil {
+	if _, err = db.SyncNodeOperations(ctx, failedCluster.ID, protocol.KeyID(failedAgentPublic), "failed-restored-duplicate", protocol.OperationSync{Reports: []protocol.OperationReport{failedRestoredReport}}, requestID); err != nil {
 		t.Fatalf("duplicate failed terminal report was not idempotent: %v", err)
 	}
 	var duplicateReleaseAt time.Time
 	if err = db.Pool.QueryRow(ctx, `SELECT released_at FROM operation_reservations WHERE operation_id=$1`, failedRestoredOp.ID).Scan(&duplicateReleaseAt); err != nil || !duplicateReleaseAt.Equal(failedRestoredAt) {
 		t.Fatalf("duplicate terminal report changed reservation release time: first=%s duplicate=%s err=%v", failedRestoredAt, duplicateReleaseAt, err)
 	}
+	// Verified local safety frees capacity, but must not authorize lab shutdown
+	// while Failed operations remain. The later stop race uses the clean cluster.
+	failedLifecycle, err := db.LabLifecycleStatus(ctx, org.ID, failedCluster.ID)
+	if err != nil || failedLifecycle.UnsafeOperations != 2 || failedLifecycle.UnreleasedReservations != 0 || failedLifecycle.CanStop {
+		t.Fatalf("verified Failed receipt changed lifecycle safety policy: %+v err=%v", failedLifecycle, err)
+	}
+	failureBlocker := false
+	for _, blocker := range failedLifecycle.Blockers {
+		if blocker == "failed_or_recovery_required_operation" {
+			failureBlocker = true
+		}
+	}
+	if !failureBlocker {
+		t.Fatalf("verified Failed receipt cleared the lifecycle failure blocker: %+v", failedLifecycle)
+	}
 	// Delivery and cancellation serialize on the cluster row. Whichever wins,
 	// no terminal reservation is released until a never-delivered command is
 	// cleaned up or a delivered command reports verified local safety.
-	if err = db.AcceptReport(ctx, failedCluster.ID, protocol.KeyID(failedAgentPublic), store.NewID(), protocol.Report{
-		ClusterUID: failedClusterUID, Version: 2, ObservedAt: time.Now().UTC(), KubernetesVersion: "v1.37.0",
-		Nodes: []protocol.Node{{UID: "worker-uid", Name: "worker1", Ready: true}}, PolicyCatalog: drainCatalog,
-	}); err != nil {
-		t.Fatal(err)
-	}
 	deliveryCancelInput := drainInput
 	deliveryCancelInput.OperationID = store.NewID()
 	deliveryCancelOp, err := db.CreateNodeOperation(ctx, org.ID, failedCluster.ID, deliveryCancelInput, hubPrivate, "test", requestID)
