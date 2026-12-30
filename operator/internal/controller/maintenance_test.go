@@ -12,6 +12,7 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
@@ -1350,7 +1351,8 @@ func TestCancelledDrainRejectsExecutionEvidence(t *testing.T) {
 	}
 }
 
-func testHostUpgradeDrainingCancellation(t *testing.T, available, interlock bool) {
+func hostUpgradeFixture(t *testing.T, interlock bool) (*fixture, *inspectionUpgradeExecutor) {
+	t.Helper()
 	f := newFixture(t, protocol.UpgradePackages)
 	if interlock {
 		attachKured(f)
@@ -1402,13 +1404,11 @@ func testHostUpgradeDrainingCancellation(t *testing.T, available, interlock bool
 			BootIDAfter: node.Status.NodeInfo.BootID, KernelVersion: "6.8.0", CompletedAt: f.now},
 	}}
 	f.r.Upgrader = executor
-	m = f.until("Draining")
-	if !available {
-		f.r.Upgrader = nil // Model a restart with host execution disabled.
-		if f.r.Kured != nil {
-			f.r.Kured.Enabled = false
-		}
-	}
+	return f, executor
+}
+
+func cancelHostUpgrade(t *testing.T, f *fixture, m operations.NodeMaintenance) {
+	t.Helper()
 	control, err := protocol.SignCancellation(testOperation, testCluster, m.Spec.Command().Digest(), f.now, f.key)
 	if err != nil {
 		t.Fatal(err)
@@ -1424,6 +1424,18 @@ func testHostUpgradeDrainingCancellation(t *testing.T, available, interlock bool
 	if err := f.client.Update(f.ctx, &m); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func testHostUpgradeDrainingCancellation(t *testing.T, available, interlock bool) {
+	f, executor := hostUpgradeFixture(t, interlock)
+	m := f.until("Draining")
+	if !available {
+		f.r.Upgrader = nil // Model a restart with host execution disabled.
+		if f.r.Kured != nil {
+			f.r.Kured.Enabled = false
+		}
+	}
+	cancelHostUpgrade(t, f, m)
 	// Live safety still fences recovery; no additional eviction or host Job.
 	f.health.err = fmt.Errorf("injected API health failure")
 	for i := 0; i < 3; i++ {
@@ -1666,5 +1678,313 @@ func TestExpiredPermitOnlyContinuesVerifiedUpgradeReboot(t *testing.T) {
 	m.Status.UpgradeCheckpoint.NodeUID = "different-node"
 	if permitFreshForBoundary(m, permit, "Rebooting", now) {
 		t.Fatal("checkpoint for a different node authorized reboot continuation")
+	}
+}
+
+func TestHostPreflightRestoration(t *testing.T) {
+	for _, outcome := range []string{"Failed", "Cancelled"} {
+		t.Run(outcome, func(t *testing.T) {
+			f, executor := hostUpgradeFixture(t, false)
+			m := f.until("Preflighting")
+			if outcome == "Cancelled" {
+				cancelHostUpgrade(t, f, m)
+			} else {
+				executor.observation.Phase = "Failed"
+			}
+			f.until(outcome)
+			checkPreflightReceipt(t, f)
+		})
+	}
+	k3sFixture := func(t *testing.T) *fixture {
+		t.Helper()
+		f := newFixture(t, protocol.UpgradeK3s)
+		f.r.K3sExecutorEnabled = true
+		f.r.K3sAdmissionEnabled = true
+		f.r.K3sDynamic = dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{k3sSUCPlans: "PlanList"})
+		return f
+	}
+	for _, scenario := range []string{"restart", "owned", "early", "nodeUID", "foreignCordon", "foreignLabel", "plan", "job", "intent", "workload", "target", "storage", "quorum", "latePlan"} {
+		t.Run("K3sSignedCancellation/"+scenario, func(t *testing.T) {
+			f := k3sFixture(t)
+			phase := "Preflighting"
+			switch scenario {
+			case "owned":
+				phase = "Draining"
+			case "early":
+				phase = "Validating"
+			}
+			before := f.until(phase)
+			cancelHostUpgrade(t, f, before)
+			dynamic := f.r.K3sDynamic.(*dynamicfake.FakeDynamicClient)
+			dynamic.ClearActions()
+			req := ctrl.Request{NamespacedName: f.name}
+			check := func(held bool) operations.NodeMaintenance {
+				t.Helper()
+				m := f.get()
+				got, err := f.r.slot(f.ctx, m.UID, false)
+				if err != nil || got != held || f.evictions != 0 || m.Annotations[protocol.CancellationAnnotation] == "" ||
+					held && (m.Status.SafetyEvidence != nil || m.Status.OperatorAttestation != nil) {
+					t.Fatalf("unexpected reservation or receipt in %s: held=%t err=%v", m.Status.Phase, got, err)
+				}
+				for _, action := range dynamic.Actions() {
+					if action.GetVerb() != "get" && action.GetVerb() != "list" {
+						t.Fatalf("native mutation: %v", action)
+					}
+				}
+				return m
+			}
+			if scenario == "early" {
+				f.until("Cancelled")
+				f.step()
+				if m := check(false); m.Status.SafetyEvidence == nil || m.Status.SafetyEvidence.Kind != protocol.OperationSafetyNoMutation {
+					t.Fatal("missing no-mutation receipt")
+				}
+				return
+			}
+			if m := f.step(); m.Status.Phase != "RecoveryRequired" {
+				t.Fatalf("cancel entered %s", m.Status.Phase)
+			}
+			check(true)
+			m := f.step()
+			if m.Status.Phase != "Uncordoning" {
+				t.Fatal(m.Status.Phase)
+			}
+			check(true)
+			node := f.node()
+			cp := m.Status.K3sUpgradeCheckpoint
+			var err error
+			switch scenario {
+			case "nodeUID", "foreignCordon", "foreignLabel":
+				switch scenario {
+				case "nodeUID":
+					node.UID = "replacement"
+				case "foreignCordon":
+					node.Spec.Unschedulable = true
+					node.Annotations = map[string]string{execution.OwnerAnnotation: "foreign"}
+				case "foreignLabel":
+					node.Labels[lifecycle.K3sUpgradeOperationLabel] = "foreign"
+				}
+				err = f.client.Update(f.ctx, node)
+			case "plan", "latePlan":
+				if scenario == "latePlan" {
+					f.until("Failed")
+				}
+				plan := &unstructured.Unstructured{}
+				plan.SetAPIVersion(k3sSUCPlans.GroupVersion().String())
+				plan.SetKind("Plan")
+				plan.SetNamespace("system-upgrade")
+				plan.SetName(cp.PlanName)
+				err = dynamic.Tracker().Create(k3sSUCPlans, plan, plan.GetNamespace())
+			case "job":
+				err = f.client.Create(f.ctx, &batchv1.Job{ObjectMeta: metav1.ObjectMeta{
+					Namespace: "system-upgrade", Name: "unexpected", Labels: map[string]string{lifecycle.SUCJobPlanLabel: cp.PlanName},
+				}})
+			case "intent":
+				cp.PlanUID = "unexpected"
+				err = f.client.Status().Update(f.ctx, &m)
+			case "target":
+				node.Status.Conditions = nil
+				err = f.client.Status().Update(f.ctx, node)
+			case "workload":
+				var pod corev1.Pod
+				if err := f.client.Get(f.ctx, types.NamespacedName{Namespace: "apps", Name: "web-0"}, &pod); err != nil {
+					t.Fatal(err)
+				}
+				pod.Status.Conditions = nil
+				err = f.client.Status().Update(f.ctx, &pod)
+			case "storage":
+				f.r.Checker.Storage = nil
+			case "quorum":
+				f.r.Checker.Quorum = nil
+			case "restart", "owned":
+				m = f.step()
+				if m.Status.Phase != "Uncordoning" || m.Status.K3sUpgradeCheckpoint.Phase != protocol.K3sCheckpointFailed {
+					t.Fatal("missing durable recovery checkpoint")
+				}
+				check(true)
+				restarted := *f.r
+				f.r = &restarted
+				m = f.step()
+				if m.Status.Phase != "Failed" || m.Status.Outcome != "Failed" || m.Status.OriginalUnschedulable == nil {
+					t.Fatal("missing failed outcome")
+				}
+				key := f.r.OperatorSigner
+				f.r.OperatorSigner = nil
+				if _, err := f.r.Reconcile(f.ctx, req); err == nil {
+					t.Fatal("missing signer accepted")
+				}
+				check(true)
+				f.r.OperatorSigner = key
+				if _, err := f.r.Reconcile(f.ctx, req); err != nil {
+					t.Fatal(err)
+				}
+				m = check(false)
+				verifyPreflightReceipt(t, f, m)
+				if err := protocol.ValidateOperationCheckpointAdvance(reportFromMaintenance(&before), reportFromMaintenance(&m)); err != nil {
+					t.Fatal(err)
+				}
+				if scenario == "restart" {
+					for _, e := range m.Status.Events {
+						if e.Phase == "Cordoning" {
+							t.Fatal("fabricated cordon")
+						}
+					}
+				}
+				if n := f.node(); n.Spec.Unschedulable || n.Annotations[execution.OwnerAnnotation] != "" || n.Labels[lifecycle.K3sUpgradeOperationLabel] != "" {
+					t.Fatal("target not restored")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 3; i++ {
+				_, _ = f.r.Reconcile(f.ctx, req)
+				m = check(true)
+				if scenario != "latePlan" && protocol.TerminalPhase(m.Status.Phase) {
+					t.Fatal("unverified recovery terminated")
+				}
+				n := f.node()
+				if n.Spec.Unschedulable != node.Spec.Unschedulable || n.Annotations[execution.OwnerAnnotation] != node.Annotations[execution.OwnerAnnotation] || n.Labels[lifecycle.K3sUpgradeOperationLabel] != node.Labels[lifecycle.K3sUpgradeOperationLabel] {
+					t.Fatal("changed target while fenced")
+				}
+			}
+		})
+	}
+	t.Run("K3sWithoutRecovery", func(t *testing.T) {
+		f := k3sFixture(t)
+		cancelHostUpgrade(t, f, f.until("Preflighting"))
+		m := f.until("Failed")
+		// Model the old direct failure without changing the persisted journal.
+		for i, event := range m.Status.Events {
+			if event.Phase == "RecoveryRequired" {
+				last := m.Status.Events[len(m.Status.Events)-1]
+				last.Sequence = int64(i + 1)
+				m.Status.Sequence = last.Sequence
+				m.Status.Events = append(m.Status.Events[:i], last)
+				break
+			}
+		}
+		if err := f.r.attestTerminalSafety(f.ctx, &m); err == nil || m.Status.SafetyEvidence != nil {
+			t.Fatal("direct K3s failure without recovery received a receipt")
+		}
+	})
+	t.Run("K3sBeforeNativeMutation", func(t *testing.T) {
+		f := k3sFixture(t)
+		f.until("Preflighting")
+		f.r.K3sExecutorEnabled = false
+		f.until("RecoveryRequired")
+		f.r.K3sExecutorEnabled = true
+		m := f.until("Failed")
+		m.Status.K3sUpgradeCheckpoint.MutationMayHaveStarted = true
+		if err := f.r.attestTerminalSafety(f.ctx, &m); err == nil {
+			t.Fatal("accepted ambiguous K3s mutation")
+		}
+		checkPreflightReceipt(t, f)
+	})
+}
+
+func checkPreflightReceipt(t *testing.T, f *fixture) {
+	t.Helper()
+	m := f.get()
+	for _, event := range m.Status.Events {
+		if event.Phase == "Cordoning" {
+			t.Fatal("unexpected cordon")
+		}
+	}
+	storage := f.r.Checker.Storage
+	f.r.Checker.Storage = nil
+	if err := f.r.finish(f.ctx, &m); err == nil || m.Status.SafetyEvidence != nil {
+		t.Fatal("attested without verified storage")
+	}
+	f.r.Checker.Storage = storage
+	if err := f.r.finish(f.ctx, &m); err != nil {
+		t.Fatal(err)
+	}
+	verifyPreflightReceipt(t, f, f.get())
+}
+
+func verifyPreflightReceipt(t *testing.T, f *fixture, m operations.NodeMaintenance) {
+	t.Helper()
+	r := reportFromMaintenance(&m)
+	cmd := m.Spec.Command()
+	p, err := protocol.DecodeMaintenance(cmd, f.r.Keys)
+	if err != nil || r.SafetyEvidence == nil || r.SafetyEvidence.Kind != protocol.OperationSafetyLocalRestored ||
+		!r.ValidateAt(f.now, time.Minute) || !r.ValidateForAction(p.Action) ||
+		protocol.ValidateOperationSafetyEvidence(*r.SafetyEvidence, r, p, cmd.Digest()) != nil ||
+		!protocol.VerifyOperatorOperationReportAttestation(r, cmd.Digest(), f.r.OperatorSigner.Public().(ed25519.PublicKey)) {
+		t.Fatal("missing or invalid signed restoration receipt", err)
+	}
+}
+
+func TestTerminalReceiptClockRollback(t *testing.T) {
+	f := newFixture(t, protocol.ValidateOnly)
+	m := f.until("Succeeded")
+	last := m.Status.Events[len(m.Status.Events)-1].Time
+	f.now = last.Add(-time.Minute)
+	if err := f.r.attestTerminalSafety(f.ctx, &m); err != nil {
+		t.Fatal(err)
+	}
+	r := reportFromMaintenance(&m)
+	if !r.ValidateAt(last.Time, 0) || r.ValidateAt(f.now, 0) || !r.SafetyEvidence.VerifiedAt.Equal(&last) {
+		t.Fatal("terminal receipt violated chronology or receiver skew")
+	}
+}
+
+func TestTerminalReceiptReuseAndRepair(t *testing.T) {
+	for _, rotate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rotate=%t", rotate), func(t *testing.T) {
+			f := newFixture(t, protocol.DrainAndVerify)
+			m := f.until("Succeeded")
+			last := m.Status.Events[len(m.Status.Events)-1].Time
+			digest := m.Spec.Command().Digest()
+			if err := f.r.attestTerminalSafety(f.ctx, &m); err != nil {
+				t.Fatal(err)
+			}
+			valid := reportFromMaintenance(&m)
+			before, _ := json.Marshal(valid.SafetyEvidence)
+			if !valid.ValidateAt(f.now, 0) {
+				t.Fatal("invalid original receipt")
+			}
+			f.refresh()
+			oldKey := f.r.OperatorSigner
+			if rotate {
+				_, key, err := ed25519.GenerateKey(rand.Reader)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.r.OperatorSigner = key
+			}
+			if err := f.r.attestTerminalSafety(f.ctx, &m); err != nil {
+				t.Fatal(err)
+			}
+			after, _ := json.Marshal(m.Status.SafetyEvidence)
+			if string(before) != string(after) || !protocol.VerifyOperatorOperationReportAttestation(reportFromMaintenance(&m), digest, f.r.OperatorSigner.Public().(ed25519.PublicKey)) {
+				t.Fatal("valid receipt changed or signature invalid")
+			}
+			m.Status.SafetyEvidence.VerifiedAt = metav1.NewTime(last.Add(-time.Second))
+			bad, err := protocol.SignOperatorOperationReport(reportFromMaintenance(&m), digest, oldKey)
+			if err != nil || bad.ValidateAt(f.now, 0) {
+				t.Fatal("invalid test setup", err)
+			}
+			m.Status.OperatorAttestation = bad.OperatorAttestation
+			if err := f.client.Status().Update(f.ctx, &m); err != nil {
+				t.Fatal(err)
+			}
+			m = f.get()
+			storage := f.r.Checker.Storage
+			f.r.Checker.Storage = nil
+			if err := f.r.attestTerminalSafety(f.ctx, &m); err == nil {
+				t.Fatal("repaired without fresh restoration checks")
+			}
+			f.r.Checker.Storage = storage
+			if err := f.r.attestTerminalSafety(f.ctx, &m); err != nil {
+				t.Fatal(err)
+			}
+			repaired := reportFromMaintenance(&m)
+			if !repaired.ValidateAt(f.now, 0) || !protocol.VerifyOperatorOperationReportAttestation(repaired, digest, f.r.OperatorSigner.Public().(ed25519.PublicKey)) {
+				t.Fatal("invalid repaired receipt")
+			}
+		})
 	}
 }

@@ -307,7 +307,13 @@ func (r *Reconciler) attestTerminalSafety(ctx context.Context, m *operations.Nod
 		m.Status.TargetNodeUID = permit.NodeUID
 	}
 	report := reportFromMaintenance(m)
-	if m.Status.SafetyEvidence != nil && m.Status.OperatorAttestation != nil {
+	// A receipt older than the journal could never pass Hub ValidateAt.
+	// Reverify it even with a valid signature, including during key rotation.
+	previous := m.Status.SafetyEvidence
+	if previous != nil && (len(report.Events) == 0 || previous.VerifiedAt.Before(&report.Events[len(report.Events)-1].Time)) {
+		previous = nil
+	}
+	if previous != nil && m.Status.OperatorAttestation != nil {
 		if protocol.VerifyOperatorOperationReportAttestation(report, command.Digest(), r.OperatorSigner.Public().(ed25519.PublicKey)) &&
 			protocol.ValidateOperationSafetyEvidence(*m.Status.SafetyEvidence, report, permit, command.Digest()) == nil {
 			return nil
@@ -317,7 +323,7 @@ func (r *Reconciler) attestTerminalSafety(ctx context.Context, m *operations.Nod
 	if err != nil {
 		return err
 	}
-	if previous := m.Status.SafetyEvidence; previous != nil && sameSafetyEvidenceClaim(*previous, evidence) {
+	if previous != nil && sameSafetyEvidenceClaim(*previous, evidence) {
 		// Re-sign the identical durable report after approved Operator-key
 		// rotation. Keep the original verification time so the report content
 		// remains byte-for-byte idempotent at its existing sequence.
@@ -359,6 +365,9 @@ func (r *Reconciler) terminalSafetyEvidence(ctx context.Context, m *operations.N
 		FencingGeneration: permit.FencingGeneration, Attempt: permit.Attempt, PermitDigest: m.Spec.Command().Digest(),
 		ReportSequence: report.Sequence, VerifiedAt: metav1.NewTime(r.now()),
 	}
+	if n := len(report.Events); n > 0 && evidence.VerifiedAt.Before(&report.Events[n-1].Time) {
+		evidence.VerifiedAt = report.Events[n-1].Time
+	}
 	if evidence.Attempt < 1 {
 		evidence.Attempt = 1
 	}
@@ -374,6 +383,15 @@ func (r *Reconciler) terminalSafetyEvidence(ctx context.Context, m *operations.N
 		evidence.Kind = protocol.OperationSafetyProviderVerified
 		evidence.Conditions = []string{"ProviderOperationTerminal", "ProviderVersionVerified", "WorkloadsRecovered"}
 		return evidence, nil
+	}
+	if cp := m.Status.K3sUpgradeCheckpoint; permit.Action == protocol.UpgradeK3s && cp != nil && !cp.MutationMayHaveStarted {
+		var node corev1.Node
+		if err := r.Reader.Get(ctx, types.NamespacedName{Name: permit.NodeName}, &node); err != nil {
+			return evidence, err
+		}
+		if err := r.verifyK3sPreNative(ctx, m, permit, &node); err != nil {
+			return evidence, err
+		}
 	}
 	if err := r.verifyLocalSafetyRestoration(ctx, m); err != nil {
 		return evidence, err

@@ -280,7 +280,7 @@ func ValidateOperationSafetyEvidence(e OperationSafetyEvidence, report Operation
 		if !exactSafetyConditions(e.Conditions, "CordonRestored", "NodeReady", "WorkloadsRecovered", "StorageHealthy", "QuorumHealthy") {
 			return fmt.Errorf("local restoration evidence is incomplete")
 		}
-		if !reportContainsPhase(report, "Cordoning") || !reportContainsPhase(report, "Uncordoning") ||
+		if (!reportContainsPhase(report, "Cordoning") && !report.preflightRecovery(permit)) || !reportContainsPhase(report, "Uncordoning") ||
 			(!reportContainsPhase(report, "VerifyingWorkloads") && !reportContainsPhase(report, "RecoveryRequired")) {
 			return fmt.Errorf("local restoration evidence lacks a mutation and recovery path")
 		}
@@ -298,6 +298,56 @@ func ValidateOperationSafetyEvidence(e OperationSafetyEvidence, report Operation
 		return fmt.Errorf("unknown operation safety evidence kind")
 	}
 	return nil
+}
+
+// Host preflight persists the original scheduling state before cordon intent.
+// Only the pre-mutation recovery path can substitute for that intent.
+func (r OperationReport) preflightRecovery(p MaintenancePermit) bool {
+	if (r.Phase != "Failed" && r.Phase != "Cancelled") || !r.ValidateForAction(p.Action) {
+		return false
+	}
+	preflight, recovery := false, false
+	for i, event := range r.Events {
+		switch event.Phase {
+		case "Pending", "Validating", "SafetyChecking", "Blocked":
+		case "Preflighting":
+			preflight = true
+		case "RecoveryRequired":
+			if !preflight {
+				return false
+			}
+			recovery = true
+		case "Uncordoning":
+			if !recovery {
+				return false
+			}
+		case "Failed", "Cancelled":
+			if i != len(r.Events)-1 {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	if !recovery {
+		return false
+	}
+	switch p.Action {
+	case UpgradePackages:
+		cp := r.UpgradeCheckpoint
+		return cp != nil && cp.NodeUID == p.NodeUID && cp.PlanDigest == p.PlanDigest &&
+			(cp.Phase == UpgradePreflighting && cp.Outcome == "" || cp.Phase == UpgradeFailed && cp.Outcome == "Failed") &&
+			!cp.RebootRequested && cp.InterruptedPhase == "" && cp.RecoveryReference == "" &&
+			cp.RecoveryRetryToken == "" && len(cp.Receipts) == 0 && cp.MachineID == "" &&
+			cp.ExecutionReference == "kordex-ee-"+strings.ReplaceAll(p.OperationID, "-", "")+"-preflight"
+	case UpgradeK3s:
+		cp := r.K3sUpgradeCheckpoint
+		return r.Phase == "Failed" && cp != nil && cp.NodeUID == p.NodeUID && cp.PlanDigest == p.PlanDigest &&
+			cp.Phase == K3sCheckpointFailed && !cp.MutationMayHaveStarted &&
+			cp.PlanUID == "" && cp.JobUID == "" && cp.JobName == ""
+	default:
+		return false
+	}
 }
 
 // ProviderSafetyVerified checks the provider path shared by the Operator and Hub.

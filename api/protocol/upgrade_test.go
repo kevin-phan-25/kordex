@@ -950,3 +950,62 @@ func TestProviderCheckpointAdvanceFencesIdentityAndEvidence(t *testing.T) {
 		t.Fatal("provider checkpoint phase regression accepted")
 	}
 }
+
+func TestPreflightRestorationEvidence(t *testing.T) {
+	now := metav1.Now()
+	digest := strings.Repeat("a", 64)
+	permit := MaintenancePermit{ClusterID: "22222222-2222-4222-8222-222222222222", ClusterUID: "cluster", MaintenanceRequest: MaintenanceRequest{
+		OperationID: "33333333-3333-4333-8333-333333333333", NodeName: "worker", NodeUID: "node", Action: UpgradePackages, PlanDigest: strings.Repeat("b", 64)}}
+	check := func(want bool, action, outcome string, middle []string, alter func(*OperationReport)) {
+		t.Helper()
+		p := permit
+		p.Action = action
+		r := OperationReport{OperationID: p.OperationID, Phase: outcome, UpgradeCheckpoint: &UpgradeCheckpoint{
+			PlanDigest: p.PlanDigest, NodeUID: p.NodeUID, Sequence: 3, Phase: UpgradeFailed, Outcome: "Failed", UpdatedAt: now,
+			ExecutionReference: "kordex-ee-33333333333343338333333333333333-preflight",
+		}}
+		phases := append([]string{"Pending", "Validating", "SafetyChecking", "Preflighting"}, middle...)
+		for _, phase := range append(phases, outcome) {
+			r.Sequence++
+			r.Events = append(r.Events, PhaseEvent{Phase: phase, Sequence: r.Sequence, Time: now})
+		}
+		r.SafetyEvidence = &OperationSafetyEvidence{
+			Kind: OperationSafetyLocalRestored, OperationID: p.OperationID, ClusterID: p.ClusterID, ClusterUID: p.ClusterUID,
+			TargetNodeName: p.NodeName, TargetNodeUID: p.NodeUID, Action: action, Attempt: 1, PermitDigest: digest,
+			ReportSequence: r.Sequence, VerifiedAt: now,
+			Conditions: []string{"CordonRestored", "NodeReady", "WorkloadsRecovered", "StorageHealthy", "QuorumHealthy"},
+		}
+		if alter != nil {
+			alter(&r)
+		}
+		err := ValidateOperationSafetyEvidence(*r.SafetyEvidence, r, p, digest)
+		if (err == nil) != want || want && (!r.ValidateForAction(action) || !r.ValidateAt(now.Time, 0)) {
+			t.Fatalf("%s %s %v accepted=%t error=%v", action, outcome, middle, err == nil, err)
+		}
+	}
+	path := []string{"RecoveryRequired", "Uncordoning"}
+	for _, outcome := range []string{"Failed", "Cancelled"} {
+		check(true, UpgradePackages, outcome, path, nil)
+	}
+	for _, action := range []string{DrainAndVerify, ValidateOnly, UpgradeNodePool, UpgradeK3s} {
+		check(false, action, "Failed", path, nil)
+	}
+	check(false, UpgradePackages, "Succeeded", path, nil)
+	for _, middle := range [][]string{nil, {"RecoveryRequired"}, {"Uncordoning"}, {"RecoveryRequired", "VerifyingNode", "VerifyingWorkloads", "Uncordoning"}} {
+		check(false, UpgradePackages, "Failed", middle, nil)
+	}
+	for _, alter := range []func(*OperationReport){
+		func(r *OperationReport) { r.UpgradeCheckpoint = nil },
+		func(r *OperationReport) { r.UpgradeCheckpoint.Sequence = 0 },
+		func(r *OperationReport) { r.UpgradeCheckpoint.NodeUID = "other" },
+		func(r *OperationReport) { r.UpgradeCheckpoint.PlanDigest = digest },
+		func(r *OperationReport) { r.UpgradeCheckpoint.Phase = UpgradeExecuting },
+		func(r *OperationReport) { r.UpgradeCheckpoint.ExecutionReference = "apply" },
+		func(r *OperationReport) { r.UpgradeCheckpoint.RebootRequested = true },
+		func(r *OperationReport) { r.SafetyEvidence.Conditions = r.SafetyEvidence.Conditions[:4] },
+		func(r *OperationReport) { r.SafetyEvidence.ReportSequence-- },
+		func(r *OperationReport) { r.Events[2].Sequence++ },
+	} {
+		check(false, UpgradePackages, "Failed", path, alter)
+	}
+}
