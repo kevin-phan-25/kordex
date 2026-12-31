@@ -113,6 +113,49 @@ func TestStaleK3sPermitCannotReachMutation(t *testing.T) {
 	}
 }
 
+func TestK3sCordoningRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		failAt    int
+		cordoned  bool
+		wantError string
+	}{
+		{"Lease protection restored after reservation", 2, false, "Lease admission protection"},
+		{"Draining status update failed", 0, true, "injected Draining failure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, protocol.UpgradeK3s)
+			f.r.K3sExecutorEnabled, f.r.K3sAdmissionEnabled = true, true
+			f.r.K3sDynamic = dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{k3sSUCPlans: "PlanList"})
+			protection := &sequencedLeaseProtection{failAt: tc.failAt}
+			f.r.LeaseProtection = protection
+			f.until("Cordoning")
+			if tc.cordoned {
+				f.r.Client = interceptor.NewClient(f.client.(client.WithWatch), interceptor.Funcs{SubResourceUpdate: func(ctx context.Context, c client.Client, name string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					if m, ok := obj.(*operations.NodeMaintenance); ok && m.Status.Phase == "Draining" {
+						return errors.New(tc.wantError)
+					}
+					return c.SubResource(name).Update(ctx, obj, opts...)
+				}})
+			}
+			f.refresh()
+			if _, err := f.r.Reconcile(f.ctx, ctrl.Request{NamespacedName: f.name}); err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("unexpected first reconcile error: %v", err)
+			}
+			f.r.Client = f.client
+			node := f.node()
+			if f.get().Status.Phase != "Cordoning" || node.Labels[lifecycle.K3sUpgradeOperationLabel] != testOperation || node.Spec.Unschedulable != tc.cordoned || protection.calls != 2 {
+				t.Fatalf("unexpected partial cordon: checks=%d node=%+v", protection.calls, node.ObjectMeta)
+			}
+			m := f.step()
+			node = f.node()
+			if m.Status.Phase != "Draining" || !node.Spec.Unschedulable || node.Annotations[execution.OwnerAnnotation] != string(m.UID) || node.Labels[lifecycle.K3sUpgradeOperationLabel] != testOperation || protection.calls != 3 || f.evictions != 0 {
+				t.Fatalf("retry failed: phase=%s checks=%d node=%+v evictions=%d", m.Status.Phase, protection.calls, node.ObjectMeta, f.evictions)
+			}
+		})
+	}
+}
+
 func TestK3sMutationBoundariesRecheckLeaseProtection(t *testing.T) {
 	t.Run("cordon is blocked when Lease protection is absent", func(t *testing.T) {
 		f := newFixture(t, protocol.UpgradeK3s)

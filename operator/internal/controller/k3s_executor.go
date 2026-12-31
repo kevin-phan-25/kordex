@@ -224,19 +224,26 @@ func (r *Reconciler) reconcileK3s(ctx context.Context, m *operations.NodeMainten
 		return retry, r.transition(ctx, m, "Cordoning", "K3sPreflightPassed")
 	}
 	if m.Status.Phase == "Cordoning" || m.Status.Phase == "Blocked" && m.Status.ResumePhase == "Cordoning" {
-		live, err := r.authorizeK3sMutationBoundary(ctx, m, permit, &policy, false, false)
+		// Either Node write may have succeeded before the Draining status was saved.
+		// Use the observed state to select the next step, then verify ownership live.
+		if node.Labels[lifecycle.K3sUpgradeOperationLabel] != permit.OperationID {
+			live, err := r.authorizeK3sMutationBoundary(ctx, m, permit, &policy, false, false)
+			if err != nil {
+				return retry, err
+			}
+			if err := reserveK3sNode(ctx, r.Client, live, permit.OperationID); err != nil {
+				return retry, err
+			}
+		}
+		cordoned := node.Spec.Unschedulable && node.Annotations[execution.OwnerAnnotation] == string(m.UID)
+		fresh, err := r.authorizeK3sMutationBoundary(ctx, m, permit, &policy, true, cordoned)
 		if err != nil {
 			return retry, err
 		}
-		if err := reserveK3sNode(ctx, r.Client, live, permit.OperationID); err != nil {
-			return retry, err
-		}
-		fresh, err := r.authorizeK3sMutationBoundary(ctx, m, permit, &policy, true, false)
-		if err != nil {
-			return retry, err
-		}
-		if err := execution.Cordon(ctx, r.Client, fresh, string(m.UID), true); err != nil {
-			return retry, err
+		if !cordoned {
+			if err := execution.Cordon(ctx, r.Client, fresh, string(m.UID), true); err != nil {
+				return retry, err
+			}
 		}
 		return retry, r.transition(ctx, m, "Draining", "K3sTargetCordonOwned")
 	}
@@ -314,8 +321,7 @@ func (r *Reconciler) verifyK3sLiveIdentity(ctx context.Context, permit protocol.
 
 // authorizeK3sMutationBoundary re-reads current authorization, policy,
 // registration fencing, target identity, and the durable local reservation
-// immediately before a new K3s mutation. `requireCordon` applies only to a
-// native Plan submission after this operation has cordoned its target.
+// before a K3s mutation or resuming from an existing cordon.
 func (r *Reconciler) authorizeK3sMutationBoundary(ctx context.Context, m *operations.NodeMaintenance, permit protocol.MaintenancePermit, previousPolicy *operations.MaintenancePolicy, requireReservation, requireCordon bool) (*corev1.Node, error) {
 	var current operations.NodeMaintenance
 	if err := r.Reader.Get(ctx, types.NamespacedName{Namespace: m.Namespace, Name: m.Name}, &current); err != nil {
@@ -367,7 +373,7 @@ func (r *Reconciler) authorizeK3sMutationBoundary(ctx context.Context, m *operat
 	}
 	if requireCordon {
 		if !node.Spec.Unschedulable || node.Annotations[execution.OwnerAnnotation] != string(m.UID) {
-			return nil, errors.New("K3s Plan submission target is not cordoned by this operation")
+			return nil, errors.New("K3s target is not cordoned by this operation")
 		}
 	} else if node.Spec.Unschedulable || node.Annotations[execution.OwnerAnnotation] != "" {
 		return nil, errors.New("K3s target scheduling state changed before mutation")
