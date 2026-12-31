@@ -36,30 +36,22 @@ class PublicProductStatusTests(unittest.TestCase):
         self.assertFalse(self.qualification["qualificationAccepted"])
         self.assertEqual(self.qualification["overallStatus"], "M3 NOT COMPLETE")
 
-    def test_public_status_separates_implementation_demo_and_qualification(self):
-        self.assertEqual(self.status["schemaVersion"], 1)
+    def test_public_status_separates_implementation_access_and_qualification(self):
+        self.assertEqual(self.status["schemaVersion"], 2)
         self.assertEqual(self.status["product"]["coreRepository"], "https://github.com/kevin-phan-25/kordex")
         self.assertEqual(
             self.status["product"]["standalonePublicWebsiteRepository"],
             "https://github.com/kevin-phan-25/kordex-dashboard",
         )
-        self.assertTrue(self.status["implementedCapabilities"])
-        self.assertTrue(self.status["demonstratedCapabilities"])
-        self.assertTrue(self.status["qualificationPendingCapabilities"])
-        self.assertIn("plannedCapabilities", self.status)
-        self.assertTrue(self.status["unsupportedCapabilities"])
-        for item in self.status["demonstratedCapabilities"]:
-            self.assertEqual(item["qualification"], "NOT_REAL_HOST_QUALIFICATION")
-        for key in (
-            "implementedCapabilities",
-            "demonstratedCapabilities",
-            "qualificationPendingCapabilities",
-            "unsupportedCapabilities",
-        ):
-            for item in self.status[key]:
-                evidence = item.get("evidence")
-                if evidence:
-                    self.assertTrue((ROOT / evidence).is_file(), evidence)
+        self.assertTrue(self.status["capabilities"])
+        required_dimensions = {
+            "implementation", "api", "cli", "dashboard", "featureGate",
+            "qualification", "releaseAuthorization", "evidence", "limitations",
+        }
+        for item in self.status["capabilities"]:
+            self.assertTrue(required_dimensions.issubset(item), item.get("id"))
+            for evidence in item["evidence"]:
+                self.assertTrue((ROOT / evidence["path"]).is_file(), evidence["path"])
         for evidence in self.status["publicEvidenceReferences"]:
             self.assertTrue((ROOT / evidence).is_file(), evidence)
 

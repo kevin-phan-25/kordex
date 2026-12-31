@@ -1,7 +1,7 @@
 import {NextResponse} from 'next/server'
 import {apiURL,appURL,clearSession,endSessionEndpoint,getSession} from '../../../../lib/auth'
 import {fetchManagementNoRedirect} from '../../../../lib/proxy'
-import {tokenRevocationConfirmed} from '../../../../lib/oidc-contract'
+import {tokenRevocationConfirmed,safeProxyErrorCode} from '../../../../lib/oidc-contract'
 import {buildOIDCLogoutURL,logoutCompletionRedirect} from '../../../../lib/logout-contract'
 
 function wantsJSON(request:Request){
@@ -46,7 +46,9 @@ export async function POST(request:Request){
   }catch(error){
     const failureType=error instanceof Error?error.name:'unknown'
     const message=error instanceof Error?error.message:''
-    const failureReason=/^fetch failed$/i.test(message)?'discovery_fetch_failed':
+    const proxyCode=safeProxyErrorCode(error)
+    const failureReason=proxyCode!=='none'?proxyCode:
+      /^fetch failed$/i.test(message)?'discovery_fetch_failed':
       /invalid url/i.test(message)?'invalid_discovery_url':
       /cannot read properties/i.test(message)?'discovery_metadata_invalid':'unclassified'
     const chain=[failureType]
@@ -61,7 +63,8 @@ export async function POST(request:Request){
       current=cause
     }
     console.error(`[auth] logout local_session_cleared=true api_token_revoked=${revoked} provider_logout=unavailable stage=${providerLogoutStage} failure_chain=${chain.join('>')} failure_reason=${failureReason}`)
-    if(json)return setLogoutResponseHeaders(NextResponse.json({error:'provider_logout_unavailable'}, {status:503}))
-    return setLogoutResponseHeaders(NextResponse.redirect(new URL('/login?error=provider_logout_unavailable',origin),303))
+    const errorCode=proxyCode==='proxy_authentication_failed'?'proxy_auth_failed':'provider_logout_unavailable'
+    if(json)return setLogoutResponseHeaders(NextResponse.json({error:errorCode}, {status:503}))
+    return setLogoutResponseHeaders(NextResponse.redirect(new URL(`/login?error=${errorCode}`,origin),303))
   }
 }

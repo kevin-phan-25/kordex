@@ -52,4 +52,5 @@ boundary-specific diagnosis. Do not repeat identity recovery when the network
 boundary has not been verified.
 
 See [Doctor](kordex-doctor.md), [installation preflight](installer-preflight.md),
-[identity recovery](agent-registration-recovery.md), and [known limitations](community-known-limitations.md).
+[identity recovery](agent-registration-recovery.md), and [known limitations](community-known-limitations.md)
+(or `docs/multi-cluster-connectivity-and-troubleshooting.md` in a full source checkout).

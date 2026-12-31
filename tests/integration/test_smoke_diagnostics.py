@@ -6,6 +6,8 @@ import unittest
 from pathlib import Path
 
 from smoke_diagnostics import (
+    admission_service_drained,
+    admission_service_snapshot,
     allocate_loopback_address,
     agent_inventory_sync_logged,
     create_private_evidence_directory,
@@ -24,6 +26,61 @@ from smoke_diagnostics import (
 
 
 class SmokeDiagnosticsTests(unittest.TestCase):
+    def test_admission_service_outage_waits_for_terminating_endpoints_to_disappear(self) -> None:
+        self.assertFalse(admission_service_drained(
+            [{'metadata': {'deletionTimestamp': 'now'}}],
+            [{'endpoints': []}],
+        ))
+        self.assertFalse(admission_service_drained(
+            [], [{'endpoints': [{'addresses': ['10.0.0.4'], 'conditions': {
+                'ready': False, 'serving': True, 'terminating': True,
+            }}]}],
+        ))
+        self.assertTrue(admission_service_drained(
+            [], [{'endpoints': [{'addresses': ['10.0.0.4'], 'conditions': {
+                'ready': False, 'serving': False, 'terminating': True,
+            }}]}],
+        ))
+        self.assertFalse(admission_service_drained(
+            [], [{'endpoints': [{'addresses': ['10.0.0.4'], 'conditions': {}}]}],
+        ))
+        self.assertTrue(admission_service_drained(
+            [], [{'endpoints': []}, {'endpoints': [{'addresses': []}]}],
+        ))
+        self.assertTrue(admission_service_drained(
+            [], [{'ports': [{'port': 9443}]}, {'endpoints': None}],
+        ))
+        self.assertFalse(admission_service_drained(
+            [], [{'endpoints': 'invalid'}],
+        ))
+
+    def test_admission_snapshot_reports_only_bounded_endpoint_conditions(self) -> None:
+        snapshot = admission_service_snapshot([], [{
+            'endpoints': [{'addresses': ['10.0.0.4'], 'conditions': {
+                'ready': False, 'serving': False, 'terminating': True,
+            }}],
+        }])
+        self.assertEqual(snapshot['podCount'], 0)
+        self.assertEqual(snapshot['endpointCount'], 1)
+        self.assertFalse(snapshot['endpointsTruncated'])
+        self.assertEqual(snapshot['endpoints'][0]['addressCount'], 1)
+        self.assertNotIn('10.0.0.4', json.dumps(snapshot))
+
+    def test_admission_snapshot_treats_omitted_endpoint_list_as_empty(self) -> None:
+        snapshot = admission_service_snapshot([], [{'ports': [{'port': 9443}]}])
+        self.assertEqual(snapshot['endpointSliceCount'], 1)
+        self.assertEqual(snapshot['endpointCount'], 0)
+        self.assertFalse(snapshot['malformed'])
+
+    def test_admission_snapshot_marks_endpoint_state_truncation(self) -> None:
+        snapshot = admission_service_snapshot([], [{
+            'endpoints': [{'addresses': [f'10.0.0.{index}'], 'conditions': {}}
+                          for index in range(1, 35)],
+        }])
+        self.assertEqual(snapshot['endpointCount'], 34)
+        self.assertEqual(len(snapshot['endpoints']), 32)
+        self.assertTrue(snapshot['endpointsTruncated'])
+
     def test_maintenance_audit_correlates_repeated_phases_by_sequence(self) -> None:
         operation_id = 'operation-1'
         expected = [

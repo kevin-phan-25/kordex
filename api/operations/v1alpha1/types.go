@@ -65,13 +65,15 @@ type NodeMaintenanceStatus struct {
 	Outcome            string `json:"outcome,omitempty"`
 	// UpgradeCheckpoint is the durable upgrade lifecycle record, independent of
 	// the shorter Kubernetes drain phase history above.
-	UpgradeCheckpoint         *protocol.UpgradeCheckpoint         `json:"upgradeCheckpoint,omitempty"`
-	K3sUpgradeCheckpoint      *protocol.K3sUpgradeCheckpoint      `json:"k3sUpgradeCheckpoint,omitempty"`
-	ProviderUpgradeCheckpoint *protocol.ProviderUpgradeCheckpoint `json:"providerUpgradeCheckpoint,omitempty"`
-	OriginalUnschedulable     *bool                               `json:"originalUnschedulable,omitempty"`
-	OriginalBootID            string                              `json:"originalBootId,omitempty"`
-	RecoverySeconds           int32                               `json:"recoverySeconds,omitempty"`
-	RecoveryStartedAt         *metav1.Time                        `json:"recoveryStartedAt,omitempty"`
+	UpgradeCheckpoint         *protocol.UpgradeCheckpoint          `json:"upgradeCheckpoint,omitempty"`
+	K3sUpgradeCheckpoint      *protocol.K3sUpgradeCheckpoint       `json:"k3sUpgradeCheckpoint,omitempty"`
+	ProviderUpgradeCheckpoint *protocol.ProviderUpgradeCheckpoint  `json:"providerUpgradeCheckpoint,omitempty"`
+	SafetyEvidence            *protocol.OperationSafetyEvidence    `json:"safetyEvidence,omitempty"`
+	OperatorAttestation       *protocol.OperationReportAttestation `json:"operatorAttestation,omitempty"`
+	OriginalUnschedulable     *bool                                `json:"originalUnschedulable,omitempty"`
+	OriginalBootID            string                               `json:"originalBootId,omitempty"`
+	RecoverySeconds           int32                                `json:"recoverySeconds,omitempty"`
+	RecoveryStartedAt         *metav1.Time                         `json:"recoveryStartedAt,omitempty"`
 	// +kubebuilder:validation:MaxItems=128
 	Evictions []EvictionRecord `json:"evictions,omitempty"`
 	// +kubebuilder:validation:MaxItems=256
