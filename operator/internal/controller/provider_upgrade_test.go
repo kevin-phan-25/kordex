@@ -253,13 +253,24 @@ func TestVerifyGKENodePoolWaitsUntilFullPoolSizeReturns(t *testing.T) {
 }
 
 func TestVerifyGKENodePoolCancellationCompletesOnlyAfterWorkloadRecovery(t *testing.T) {
-	f := newFixture(t, protocol.ValidateOnly)
+	f := newFixture(t, protocol.UpgradeNodePool)
 	configureGKENode(t, f, "worker1", "worker1-new", "new-1")
 	configureGKENode(t, f, "worker2", "worker2-new", "new-2")
 	plan, digest := gkePlanForFixture()
 	m := f.get()
-	m.Status.TargetNodeName = "worker1"
+	permit, err := protocol.DecodeMaintenance(m.Spec.Command(), f.r.Keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Status.OperationID = permit.OperationID
+	m.Status.TargetNodeName = permit.NodeName
+	m.Status.TargetNodeUID = permit.NodeUID
+	for _, phase := range []string{"Pending", "Validating", "SafetyChecking", "Executing", "VerifyingNode", "VerifyingWorkloads"} {
+		m.Status.Sequence++
+		m.Status.Events = append(m.Status.Events, protocol.PhaseEvent{Sequence: m.Status.Sequence, Phase: phase, Reason: phase, Time: metav1.NewTime(f.now)})
+	}
 	m.Status.Phase = "VerifyingWorkloads"
+	m.Status.Reason = m.Status.Phase
 	m.Status.ProviderUpgradeCheckpoint = &protocol.ProviderUpgradeCheckpoint{
 		PlanDigest: digest, Resource: plan.Resource, TargetVersion: plan.TargetVersion, InitialVersion: "1.36.4-gke.200",
 		InitialNodeIdentityDigests: gkeOldIdentityDigests(), Phase: "Verifying", Sequence: 2,
@@ -283,6 +294,54 @@ func TestVerifyGKENodePoolCancellationCompletesOnlyAfterWorkloadRecovery(t *test
 	result = f.get()
 	if result.Status.Phase != "Cancelled" || result.Status.Outcome != "Cancelled" {
 		t.Fatalf("cancel should be acknowledged only after verified recovery, got phase=%q outcome=%q reason=%q", result.Status.Phase, result.Status.Outcome, result.Status.Reason)
+	}
+	if result.Status.Reason != "GKEUpgradeFinishedAfterCancellation" {
+		t.Fatalf("unexpected terminal reason %q", result.Status.Reason)
+	}
+	if err := f.r.attestTerminalSafety(f.ctx, &result); err != nil {
+		t.Fatal(err)
+	}
+	report := reportFromMaintenance(&result)
+	if report.OperatorAttestation == nil || report.SafetyEvidence.Kind != protocol.OperationSafetyProviderVerified || !report.ValidateForAction(protocol.UpgradeNodePool) {
+		t.Fatal("missing or invalid verified provider cancellation receipt")
+	}
+	report.ProviderUpgradeCheckpoint.CancelRequested = false
+	if report.ProviderSafetyVerified() {
+		t.Fatal("accepted successful checkpoint as cancellation without cancellation request")
+	}
+}
+
+func TestGKEAlreadyAtTargetSafetyReceipt(t *testing.T) {
+	f := newFixture(t, protocol.UpgradeNodePool)
+	m := f.get()
+	permit, err := protocol.DecodeMaintenance(m.Spec.Command(), f.r.Keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, digest := gkePlanForFixture()
+	m.Status.OperationID = permit.OperationID
+	m.Status.TargetNodeName = permit.NodeName
+	m.Status.TargetNodeUID = permit.NodeUID
+	m.Status.Phase = "Succeeded"
+	m.Status.ProviderUpgradeCheckpoint = &protocol.ProviderUpgradeCheckpoint{
+		PlanDigest: digest, Resource: plan.Resource, TargetVersion: plan.TargetVersion, InitialVersion: plan.TargetVersion,
+		InitialNodeIdentityDigests: gkeOldIdentityDigests(), Phase: "Succeeded", Sequence: 3, UpdatedAt: metav1.NewTime(f.now),
+	}
+	for _, phase := range []string{"Pending", "Validating", "SafetyChecking", "VerifyingNode", "VerifyingWorkloads", "Succeeded"} {
+		m.Status.Sequence++
+		m.Status.Events = append(m.Status.Events, protocol.PhaseEvent{Sequence: m.Status.Sequence, Phase: phase, Reason: phase, Time: metav1.NewTime(f.now)})
+	}
+	m.Status.Reason = m.Status.Events[len(m.Status.Events)-1].Reason
+	if err := f.r.attestTerminalSafety(f.ctx, &m); err != nil {
+		t.Fatal(err)
+	}
+	report := reportFromMaintenance(&m)
+	if report.OperatorAttestation == nil || report.SafetyEvidence.Kind != protocol.OperationSafetyProviderVerified || !report.ValidateForAction(protocol.UpgradeNodePool) {
+		t.Fatal("missing or invalid already-at-target provider receipt")
+	}
+	report.ProviderUpgradeCheckpoint.InitialVersion = "older"
+	if report.ProviderSafetyVerified() {
+		t.Fatal("accepted changed version without execution")
 	}
 }
 

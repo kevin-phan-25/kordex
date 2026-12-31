@@ -62,6 +62,9 @@ func (r *Reconciler) reconcileK3s(ctx context.Context, m *operations.NodeMainten
 	if m.Status.OperationID != permit.OperationID || m.Status.TargetNodeName != permit.NodeName || m.Status.TargetNodeUID != permit.NodeUID {
 		return retry, r.abort(ctx, m, "PersistedIdentityMismatch", false)
 	}
+	cp := m.Status.K3sUpgradeCheckpoint
+	recovering := (m.Status.Phase == "RecoveryRequired" || m.Status.Phase == "Uncordoning") &&
+		cp != nil && !cp.MutationMayHaveStarted && (cp.Phase == protocol.K3sCheckpointReserved || cp.Phase == protocol.K3sCheckpointFailed)
 	if raw := m.Annotations[protocol.CancellationAnnotation]; raw != "" {
 		var control protocol.OperationControl
 		if json.Unmarshal([]byte(raw), &control) != nil || control.Verify(r.Keys, permit.OperationID, r.ClusterID, m.Spec.Command().Digest(), r.now()) != nil {
@@ -71,7 +74,9 @@ func (r *Reconciler) reconcileK3s(ctx context.Context, m *operations.NodeMainten
 			m.Status.Outcome, m.Status.FailureReason = "Cancelled", "CancelledBeforeK3sMutation"
 			return retry, r.transition(ctx, m, "Cancelled", "CancelledBeforeK3sMutation")
 		}
-		return retry, r.k3sRecoveryRequired(ctx, m, "CancellationAfterK3sOperationIntent")
+		if !recovering {
+			return retry, r.k3sRecoveryRequired(ctx, m, "CancellationAfterK3sOperationIntent")
+		}
 	}
 	var node corev1.Node
 	if err := r.Reader.Get(ctx, types.NamespacedName{Name: permit.NodeName}, &node); err != nil {
@@ -86,7 +91,7 @@ func (r *Reconciler) reconcileK3s(ctx context.Context, m *operations.NodeMainten
 	if string(node.UID) != permit.NodeUID {
 		return retry, r.k3sRecoveryRequired(ctx, m, "TargetNodeIdentityChanged")
 	}
-	if m.Status.Phase == "RecoveryRequired" && m.Status.K3sUpgradeCheckpoint != nil && m.Status.K3sUpgradeCheckpoint.Phase == protocol.K3sCheckpointReserved && !m.Status.K3sUpgradeCheckpoint.MutationMayHaveStarted {
+	if recovering {
 		return retry, r.recoverK3sBeforeNativeMutation(ctx, m, permit, &node)
 	}
 	if !m.DeletionTimestamp.IsZero() && m.Status.K3sUpgradeCheckpoint != nil && m.Status.K3sUpgradeCheckpoint.MutationMayHaveStarted {
@@ -742,20 +747,8 @@ func (r *Reconciler) k3sRecoveryRequired(ctx context.Context, m *operations.Node
 		cp := m.Status.K3sUpgradeCheckpoint.DeepCopy()
 		if cp.Phase != protocol.K3sCheckpointRecoveryRequired && cp.Phase != protocol.K3sCheckpointManualIntervention && cp.Phase != protocol.K3sCheckpointCompleted && cp.Phase != protocol.K3sCheckpointFailed {
 			if cp.Phase == protocol.K3sCheckpointReserved && !cp.MutationMayHaveStarted {
-				var node corev1.Node
-				if err := r.Reader.Get(ctx, types.NamespacedName{Name: m.Status.TargetNodeName}, &node); err != nil {
-					return r.transition(ctx, m, "RecoveryRequired", reason)
-				}
-				ownsCordon := string(node.UID) == cp.NodeUID && node.Spec.Unschedulable && node.Annotations[execution.OwnerAnnotation] == string(m.UID)
-				ownsReservation := string(node.UID) == cp.NodeUID && node.Labels[lifecycle.K3sUpgradeOperationLabel] == m.Status.OperationID
-				if !ownsCordon && !ownsReservation {
-					cp.Phase = protocol.K3sCheckpointFailed
-					if err := r.storeK3sCheckpoint(ctx, m, cp, reason); err != nil {
-						return err
-					}
-					m.Status.Outcome, m.Status.FailureReason = "Failed", reason
-					return r.transition(ctx, m, "Failed", reason)
-				}
+				// Original scheduling state is already durable before cordon intent.
+				// Even an untouched target must pass verified restoration.
 				m.Status.Outcome, m.Status.FailureReason = "Failed", reason
 				return r.transition(ctx, m, "RecoveryRequired", reason)
 			}
@@ -776,30 +769,107 @@ func (r *Reconciler) k3sRecoveryRequired(ctx context.Context, m *operations.Node
 	return r.transition(ctx, m, "Failed", reason)
 }
 
-// recoverK3sBeforeNativeMutation safely releases only a Kordex-owned local
-// cordon and operation label when no SUC Plan submission intent was recorded.
-// It never attempts a native upgrade or node downgrade.
-func (r *Reconciler) recoverK3sBeforeNativeMutation(ctx context.Context, m *operations.NodeMaintenance, permit protocol.MaintenancePermit, node *corev1.Node) error {
+// Reconstruct the reserved identity from the signed permit and pinned policy.
+// Recheck it after a restart and before signing, including the gap between
+// persisting Failed on the checkpoint and terminating the operation.
+func (r *Reconciler) verifyK3sPreNative(ctx context.Context, m *operations.NodeMaintenance, permit protocol.MaintenancePermit, node *corev1.Node) error {
 	cp := m.Status.K3sUpgradeCheckpoint
-	if cp == nil || cp.Phase != protocol.K3sCheckpointReserved || cp.MutationMayHaveStarted || string(node.UID) != cp.NodeUID {
+	if cp == nil || cp.Validate() != nil || m.Status.OriginalUnschedulable == nil || *m.Status.OriginalUnschedulable ||
+		r.K3sDynamic == nil || permit.K3sTransition == nil || node.Name != permit.NodeName {
 		return errors.New("pre-native K3s recovery is not proven safe")
+	}
+	if held, err := r.slot(ctx, m.UID, false); err != nil || !held {
+		return errors.New("pre-native K3s recovery requires the local slot")
 	}
 	var policy operations.MaintenancePolicy
 	if err := r.Reader.Get(ctx, types.NamespacedName{Namespace: m.Namespace, Name: permit.Policy.Name}, &policy); err != nil {
 		return err
 	}
-	plan, err := r.K3sDynamic.Resource(k3sSUCPlans).Namespace(policy.Spec.K3sUpgrade.SUCNamespace).Get(ctx, cp.PlanName, metav1.GetOptions{})
+	if string(policy.UID) != permit.Policy.UID || policy.Generation != permit.Policy.Generation || policy.Spec.Suspended ||
+		policy.Spec.K3sUpgrade == nil || policy.Spec.K3sUpgrade.TargetVersion != permit.K3sTransition.TargetVersion ||
+		!protocol.EvaluateMaintenanceAction(policy.Generation, policy.Spec.AllowedActions, protocol.UpgradeK3s).Allowed {
+		return errors.New("pre-native K3s recovery policy changed")
+	}
+	var initial operations.NodeMaintenance
+	if err := r.initializeK3sCheckpoint(&initial, permit, *policy.Spec.K3sUpgrade); err != nil {
+		return err
+	}
+	expected := initial.Status.K3sUpgradeCheckpoint
+	expected.UpdatedAt = cp.UpdatedAt
+	if cp.Phase == protocol.K3sCheckpointFailed {
+		expected.Phase, expected.Sequence = protocol.K3sCheckpointFailed, 2
+	}
+	if *cp != *expected || (protocol.TerminalPhase(m.Status.Phase) && cp.Phase != protocol.K3sCheckpointFailed) {
+		return errors.New("unexpected K3s pre-native checkpoint")
+	}
+	if err := r.verifyK3sLiveIdentity(ctx, permit, node, &policy, true); err != nil {
+		return err
+	}
+	_, reserved := node.Labels[lifecycle.K3sUpgradeOperationLabel]
+	if _, found := node.Labels[lifecycle.SUCPlanLabelPrefix+cp.PlanName]; found || (cp.Phase == protocol.K3sCheckpointFailed && reserved) {
+		return errors.New("unexpected K3s execution or reservation label")
+	}
+	namespace := policy.Spec.K3sUpgrade.SUCNamespace
+	_, err := r.K3sDynamic.Resource(k3sSUCPlans).Namespace(namespace).Get(ctx, cp.PlanName, metav1.GetOptions{})
 	if err == nil {
-		return fmt.Errorf("uncheckpointed SUC Plan %s exists; refusing automatic cleanup", plan.GetName())
+		return errors.New("uncheckpointed SUC Plan exists")
 	}
 	if !apierrors.IsNotFound(err) {
 		return err
 	}
-	if m.Status.Phase != "Uncordoning" {
-		if err := r.transition(ctx, m, "Uncordoning", "K3sPreNativeRecoveryIntent"); err != nil {
+	var jobs batchv1.JobList
+	if err := r.Reader.List(ctx, &jobs, client.InNamespace(namespace), client.MatchingLabels{lifecycle.SUCJobPlanLabel: cp.PlanName}); err != nil {
+		return err
+	}
+	if len(jobs.Items) != 0 {
+		return errors.New("uncheckpointed SUC Job exists")
+	}
+	return r.verifyNoConflictingSUCPlan(ctx, namespace, node, "")
+}
+
+func (r *Reconciler) recoverK3sBeforeNativeMutation(ctx context.Context, m *operations.NodeMaintenance, permit protocol.MaintenancePermit, node *corev1.Node) error {
+	if err := r.verifyK3sPreNative(ctx, m, permit, node); err != nil {
+		return err
+	}
+	cp := m.Status.K3sUpgradeCheckpoint
+	if cp.Phase == protocol.K3sCheckpointFailed {
+		if m.Status.Phase != "Uncordoning" || m.Status.Reason != "K3sPreNativeRecoveryVerified" {
+			return errors.New("missing durable K3s recovery proof")
+		}
+		if err := r.verifyLocalSafetyRestoration(ctx, m); err != nil {
 			return err
 		}
+		m.Status.Outcome, m.Status.FailureReason = "Failed", "K3sNativeMutationNotStarted"
+		return r.transition(ctx, m, "Failed", "K3sPreNativeRecoveryVerified")
 	}
+	if m.Status.Phase != "Uncordoning" {
+		return r.transition(ctx, m, "Uncordoning", "K3sPreNativeRecoveryIntent")
+	}
+	// Preflighting never grants authority to change the Node. Cleanup is
+	// limited to operations with a durable cordon intent.
+	cordonIntent := false
+	for _, event := range m.Status.Events {
+		if event.Phase == "Cordoning" {
+			cordonIntent = true
+			break
+		}
+	}
+	if cordonIntent {
+		if err := r.restoreK3sOwnedNode(ctx, m, permit); err != nil {
+			return err
+		}
+	} else if _, reserved := node.Labels[lifecycle.K3sUpgradeOperationLabel]; reserved || len(m.Status.Evictions) != 0 {
+		return errors.New("unexpected reservation or eviction before K3s cordon intent")
+	}
+	if err := r.verifyLocalSafetyRestoration(ctx, m); err != nil {
+		return err
+	}
+	next := cp.DeepCopy()
+	next.Phase = protocol.K3sCheckpointFailed
+	return r.storeK3sCheckpoint(ctx, m, next, "K3sPreNativeRecoveryVerified")
+}
+
+func (r *Reconciler) restoreK3sOwnedNode(ctx context.Context, m *operations.NodeMaintenance, permit protocol.MaintenancePermit) error {
 	var current corev1.Node
 	if err := r.Reader.Get(ctx, types.NamespacedName{Name: permit.NodeName}, &current); err != nil {
 		return err
@@ -824,6 +894,9 @@ func (r *Reconciler) recoverK3sBeforeNativeMutation(ctx context.Context, m *oper
 	if current.Spec.Unschedulable && owner != string(m.UID) || !current.Spec.Unschedulable && owner != "" {
 		return errors.New("pre-native K3s recovery cannot prove cordon ownership")
 	}
+	if !permit.Fresh(r.now()) {
+		return errors.New("K3s authorization expired before reservation cleanup")
+	}
 	if current.Labels[lifecycle.K3sUpgradeOperationLabel] == permit.OperationID {
 		labels := make(map[string]string, len(current.Labels))
 		for key, value := range current.Labels {
@@ -842,20 +915,14 @@ func (r *Reconciler) recoverK3sBeforeNativeMutation(ctx context.Context, m *oper
 		return errors.New("pre-native K3s node reservation removal is unverified")
 	}
 	if after.Spec.Unschedulable {
-		if after.Annotations[execution.OwnerAnnotation] != string(m.UID) {
+		if after.Annotations[execution.OwnerAnnotation] != string(m.UID) || !permit.Fresh(r.now()) {
 			return errors.New("pre-native K3s recovery will not clear a foreign cordon")
 		}
 		if err := execution.Cordon(ctx, r.Client, &after, string(m.UID), false); err != nil {
 			return err
 		}
 	}
-	next := cp.DeepCopy()
-	next.Phase = protocol.K3sCheckpointFailed
-	if err := r.storeK3sCheckpoint(ctx, m, next, "K3sPreNativeRecoveryVerified"); err != nil {
-		return err
-	}
-	m.Status.Outcome, m.Status.FailureReason = "Failed", "K3sNativeMutationNotStarted"
-	return r.transition(ctx, m, "Failed", "K3sPreNativeRecoveryVerified")
+	return nil
 }
 
 func (r *Reconciler) expectedK3sPlan(ctx context.Context, permit protocol.MaintenancePermit, policy protocol.K3sUpgradePolicy, node *corev1.Node) (lifecycle.K3sSUCPlan, error) {

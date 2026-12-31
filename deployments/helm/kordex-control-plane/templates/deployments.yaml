@@ -22,6 +22,12 @@ kind: Deployment
 metadata:
   name: {{ $.Release.Name }}-{{ $component }}
 spec:
+  {{- if eq $component "api" }}
+  # Terminal-operation report validation changed incompatibly: do not run old
+  # handlers beside handlers that require Operator safety receipts.
+  strategy:
+    type: Recreate
+  {{- end }}
   replicas: {{ if eq $component "api" }}{{ $.Values.apiReplicas }}{{ else }}{{ $.Values.schedulerReplicas }}{{ end }}
   selector:
     matchLabels:
