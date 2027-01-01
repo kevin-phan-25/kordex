@@ -326,7 +326,10 @@ func (s *Store) scheduleCampaign(ctx context.Context, tx pgx.Tx, c *Campaign, li
 	if err = tx.QueryRow(ctx, "SELECT admission_cursor FROM campaigns WHERE id=$1", c.ID).Scan(&cursor); err != nil {
 		return err
 	}
-	rows, err := tx.Query(ctx, `SELECT id,snapshot,attempts FROM campaign_targets t WHERE campaign_id=$1 AND stage=$2 AND state IN ('Pending','RetryWaiting') AND next_attempt_at<=now() AND NOT EXISTS(SELECT 1 FROM node_operations o WHERE o.cluster_id=t.cluster_id AND o.phase NOT IN ('Succeeded','Failed','Cancelled')) ORDER BY (ordinal>$3) DESC,ordinal LIMIT 128`, c.ID, c.Stage, cursor)
+	rows, err := tx.Query(ctx, `SELECT id,snapshot,attempts FROM campaign_targets t WHERE campaign_id=$1 AND stage=$2 AND state IN ('Pending','RetryWaiting') AND next_attempt_at<=now()
+		AND NOT EXISTS(SELECT 1 FROM node_operations o WHERE o.cluster_id=t.cluster_id AND o.phase NOT IN ('Succeeded','Failed','Cancelled'))
+		AND NOT EXISTS(SELECT 1 FROM operation_reservations r WHERE r.cluster_id=t.cluster_id AND r.released_at IS NULL)
+		ORDER BY (ordinal>$3) DESC,ordinal LIMIT 128`, c.ID, c.Stage, cursor)
 	if err != nil {
 		return err
 	}

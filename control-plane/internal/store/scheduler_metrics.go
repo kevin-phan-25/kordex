@@ -80,8 +80,7 @@ SELECT
 		return snapshot, err
 	}
 	if err = s.Pool.QueryRow(ctx, `SELECT count(*),COALESCE(max(greatest(extract(epoch FROM now()-r.created_at),0)),0) FROM operation_reservations r
-JOIN node_operations o ON o.id=r.operation_id
-WHERE r.released_at IS NULL AND o.phase NOT IN ('Succeeded','Failed','Cancelled')`).Scan(&snapshot.ActiveReservations, &snapshot.OldestReservationAge); err != nil {
+WHERE r.released_at IS NULL`).Scan(&snapshot.ActiveReservations, &snapshot.OldestReservationAge); err != nil {
 		return snapshot, err
 	}
 	rows, err := s.Pool.Query(ctx, `SELECT COALESCE(status->>'reason',''),count(*) FROM node_operations

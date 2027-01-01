@@ -91,7 +91,7 @@ On-demand pod logs are separately opt-in: set `logs.enabled=true` on the agent c
 
 The operator chart requires Kubernetes 1.30 or newer and a fail-closed admission endpoint for the exact `kordex-hub-connection` Lease. Before installation, provision `registrationRecoveryAdmission.tlsSecretName` (default `kordex-operator-admission`) with `ca.crt`, `tls.crt`, and `tls.key`. The serving certificate must cover `<release>-operator-admission.<namespace>.svc`; its CA must match the PEM passed through `registrationRecoveryAdmission.caBundle`. The configured `agentServiceAccount` must exactly match the independently installed agent chart's ServiceAccount (default `kordex-agent`). For example:
 
-Registration recovery also requires a dedicated local Ed25519 PKCS#8 signing key. Provision its private PEM as the `registrationRecoverySigningKey.secretName` Secret (key `private.pem` by default) before installing the operator. Register only its public PEM through the authenticated `PUT /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-key` endpoint as an organization administrator, after independently comparing the key fingerprint. The hub pins the key immutably. Operator signer rotation is not currently supported; recovery stays blocked if the local key or hub pin is missing.
+Registration recovery and terminal maintenance safety receipts require a dedicated local Ed25519 PKCS#8 signing key. Provision its private PEM as the `registrationRecoverySigningKey.secretName` Secret (key `private.pem` by default) before installing the operator. Register only its public PEM through the authenticated `PUT /v1/organizations/{organizationID}/clusters/{clusterID}/registration-recovery-operator-key` endpoint as an organization administrator, after independently comparing the key fingerprint. The Hub pins the key and requires it before admitting new maintenance operations. The existing audited Operator-key rotation workflow changes the Hub pin; deploy the corresponding local private key before resuming maintenance. A missing or mismatched local key and Hub pin blocks terminal report acceptance and keeps the reservation fenced.
 
 If an approved authorization expires before Lease transfer, the operator does not transfer or expire the database request automatically. It can publish a signed cancellation receipt only after it verifies the old Lease holder, cluster UID, fencing generation, operation snapshot and reservation state are still safe. The recovery initiator may submit that receipt to the authenticated recovery `/cancel` endpoint. Without this local proof, the request remains blocked for reconciliation.
 
@@ -141,6 +141,28 @@ dashboard chart sets `NODE_EXTRA_CA_CERTS`, which adds the bundle to Node's
 default roots. This setting is optional and disabled by default. The equivalent
 Kustomize private-CA component uses the `kordex-management-ca` Secret. Do not
 put CA private keys or other secrets in Helm values.
+
+Optional outbound HTTP proxy settings for the Hub, Agent, and Operator are
+documented in [Outbound proxy and Enterprise CA configuration](../../docs/outbound-proxy.md).
+They are disabled when `proxy.secretName` is empty; proxy credentials belong
+in a namespace-local Secret, not Helm values.
+
+For enterprise environments that require an outbound forward proxy for external
+OIDC discovery, JWKS retrieval, token exchange, or logout discovery, the
+`kordex-dashboard` chart uses the same optional Secret contract as the core
+charts: set `proxy.secretName` to a namespace-local Kubernetes Secret (for
+example `kordex-outbound-proxy`) containing required keys `http-proxy`,
+`https-proxy`, and `no-proxy` (use an empty value for an unused scheme, but
+include all three keys). Leave `proxy.secretName` empty for direct connections.
+Once `proxy.secretName` is set, missing Secret or key references fail Pod
+startup rather than silently falling back to direct egress, and
+`KORDEX_PROXY_REQUIRED=true` prevents empty proxy values from bypassing the
+proxy for non-`NO_PROXY` targets. Include internal Hub, Kubernetes cluster DNS
+suffixes, and loopback destinations in `no-proxy` (for example
+`localhost,127.0.0.1,::1,.svc,.svc.cluster.local,.cluster.local`). Never put
+proxy credentials in Helm values. If the proxy uses an enterprise CA, include
+that CA in `caSecretName`. When `networkPolicy.egress.enabled=true`, add the
+proxy peer and port to `networkPolicy.egress.dashboardTo`.
 
 The API and scheduler in `kordex-control-plane`, and the dashboard in
 `kordex-dashboard`, each default to two replicas, a `minAvailable: 1`

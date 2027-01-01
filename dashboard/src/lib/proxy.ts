@@ -1,15 +1,18 @@
 // HTTP boundary helpers shared by Next routes and security regression tests.
+import {OutboundProxyError, outboundFetch} from './outbound-http.ts'
+
 export class ProxyError extends Error {
   status: number
   constructor(status: number, message: string) { super(message); this.status = status }
 }
-export function fetchManagementNoRedirect(input: RequestInfo | URL, init: RequestInit = {}, fetcher: typeof fetch = fetch): Promise<Response> {
+export function fetchManagementNoRedirect(input: RequestInfo | URL, init: RequestInit = {}, fetcher: typeof fetch = outboundFetch): Promise<Response> {
   return fetcher(input, {...init, redirect: 'manual'})
 }
 const uuid = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}'
 const organizationID = new RegExp(`^${uuid}$`)
 const routes: Array<[RegExp, string[]]> = [
-  [/^(summary|identity|nodes|audit|lifecycle-drivers|kubernetes-compatibility|operations)$/, ['GET']],
+  [/^(summary|identity|nodes|audit|lifecycle-drivers|kubernetes-compatibility|operations|maintenance-readiness)$/, ['GET']],
+  [/^maintenance-plans\/dry-run$/, ['POST']],
   [/^audit\/export$/, ['GET']],
   [/^(sites|fleets|clusters|campaigns)$/, ['GET', 'POST']],
   [/^dashboard\/(sites|fleets|clusters)$/, ['GET']],
@@ -25,7 +28,7 @@ const routes: Array<[RegExp, string[]]> = [
   [new RegExp(`^campaigns/${uuid}/(targets|operations|events|approvals)$`), ['GET']],
   [new RegExp(`^campaigns/${uuid}/(start|approve|reject|pause|resume|cancel)$`), ['POST']],
   [new RegExp(`^campaigns/${uuid}/approvals/${uuid}/revoke$`), ['POST']],
-  [new RegExp(`^clusters/${uuid}/(nodes|maintenance-policies|workloads|workloads/pods)$`), ['GET']],
+  [new RegExp(`^clusters/${uuid}/(nodes|maintenance-policies|maintenance-readiness|workloads|workloads/pods)$`), ['GET']],
   [new RegExp(`^clusters/${uuid}/operations$`), ['GET', 'POST']],
   [new RegExp(`^clusters/${uuid}/(enrollment-tokens|revoke|abandon)$`), ['POST']],
   [new RegExp(`^clusters/${uuid}/enrollment-tokens/cancel$`), ['POST']],
@@ -41,6 +44,10 @@ const routes: Array<[RegExp, string[]]> = [
   [new RegExp(`^clusters/${uuid}/registration-recovery-candidates/retire$`), ['POST']],
   [new RegExp(`^clusters/${uuid}/registration-recoveries/${uuid}$`), ['GET']],
   [new RegExp(`^clusters/${uuid}/registration-recoveries/${uuid}/(approve|cancel)$`), ['POST']],
+  [new RegExp(`^clusters/${uuid}/hub-registration-transfers$`), ['POST']],
+  [new RegExp(`^clusters/${uuid}/hub-registration-transfers/${uuid}$`), ['GET']],
+  [new RegExp(`^clusters/${uuid}/hub-registration-transfers/${uuid}/(approve|authorize)$`), ['POST']],
+  [/^hub-registration-transfer-imports$/, ['POST']],
 ]
 export function scopedProxyTarget(origin: string, org: string, path: string[], method: string, search: string): URL {
   if (!organizationID.test(org)) throw new ProxyError(401, 'invalid_session')
@@ -156,7 +163,7 @@ export async function proxyManagementRequest(request: Request, path: string[], d
     }
     const upstream = await fetchManagementNoRedirect(target, {
       method: request.method, headers, body, cache: 'no-store', signal: AbortSignal.timeout(12000),
-    }, deps.fetch ?? fetch)
+    }, deps.fetch ?? outboundFetch)
     if (upstream.status >= 300 && upstream.status < 400) return failure(502, 'upstream_redirect_refused')
     // The API returns a short-lived signed authorization so the Agent can
     // fetch it through its authenticated recovery channel. A dashboard user
@@ -205,9 +212,15 @@ export async function proxyManagementRequest(request: Request, path: string[], d
     }})
   } catch (error) {
     if(error instanceof ProxyError)return failure(error.status,error.message)
+    const route=path.map(segment=>/^[0-9a-f-]{36}$/i.test(segment)?':id':segment).join('/')
+    if(error instanceof OutboundProxyError){
+      console.error('[proxy] management_api_proxy_error',JSON.stringify({request_id:requestID,route,code:error.code,status:error.status}))
+      if(error.code==='proxy_authentication_failed')return failure(502,'outbound_proxy_authentication_failed')
+      if(error.code==='proxy_tls_failed')return failure(502,'outbound_proxy_tls_failed')
+      return failure(503,'management_api_unavailable')
+    }
     const category=error instanceof DOMException&&error.name==='TimeoutError'?'timeout':
       error instanceof Error&&error.name==='AbortError'?'aborted':'connection'
-    const route=path.map(segment=>/^[0-9a-f-]{36}$/i.test(segment)?':id':segment).join('/')
     console.error('[proxy] management_api_unreachable',JSON.stringify({request_id:requestID,route,category}))
     return failure(503,category==='timeout'?'management_api_timeout':'management_api_unavailable')
   }

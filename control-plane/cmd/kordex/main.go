@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"kordex.local/api/outboundproxy"
 	"kordex.local/control-plane/internal/auditchain"
 	"kordex.local/control-plane/internal/config"
 	"kordex.local/control-plane/internal/httpapi"
@@ -47,6 +48,9 @@ func run(logger *slog.Logger) error {
 	cfg, err := config.Load()
 	if err != nil {
 		return err
+	}
+	if _, err = outboundproxy.ConfigureDefaultTransport(); err != nil {
+		return errors.New("required outbound proxy configuration is invalid")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

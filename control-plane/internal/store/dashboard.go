@@ -58,7 +58,7 @@ func (s *Store) DashboardSummary(ctx context.Context, org string) (DashboardSumm
  (SELECT count(*) FROM campaigns WHERE organization_id=$1 AND phase NOT IN ('Draft','Succeeded','Failed','Cancelled','CompletedWithFailures')),
  (SELECT count(*) FROM node_operations WHERE organization_id=$1 AND phase='Failed'),(SELECT count(*) FROM node_operations WHERE organization_id=$1 AND phase='Pending'),
  (SELECT count(*) FROM node_operations WHERE organization_id=$1 AND phase IN ('Blocked','RecoveryRequired')),
- (SELECT count(*) FROM operation_reservations r JOIN node_operations o ON o.id=r.operation_id WHERE r.organization_id=$1 AND r.released_at IS NULL AND o.phase NOT IN ('Succeeded','Failed','Cancelled')),
+		 (SELECT count(*) FROM operation_reservations r WHERE r.organization_id=$1 AND r.released_at IS NULL),
 		 (SELECT min(created_at) FROM node_operations WHERE organization_id=$1 AND phase='Pending'),
 		 (SELECT max(GREATEST(c.last_heartbeat_at,c.observed_at)) FROM clusters c WHERE c.organization_id=$1),now()`, org).Scan(&v.Fleets, &v.Sites, &v.Clusters, &v.ConnectedClusters, &v.Nodes, &v.HealthyNodes, &v.DegradedNodes, &v.UnhealthyNodes, &v.UnknownNodes, &v.DisconnectedClusters, &v.ExpiredIdentities, &v.ExpiringIdentities, &v.ActiveCampaigns, &v.FailedOperations, &v.PendingOperations, &v.BlockedOperations, &v.RetainedReservations, &v.OldestPendingAt, &v.LatestAgentReportAt, &v.ObservedAt)
 	return v, err

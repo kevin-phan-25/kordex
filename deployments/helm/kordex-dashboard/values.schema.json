@@ -11,6 +11,13 @@
       },
       "additionalProperties": true
     },
+    "proxy": {
+      "type": "object",
+      "properties": {
+        "secretName": {"type": "string", "maxLength": 253, "pattern": "^(|[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)$"}
+      },
+      "additionalProperties": false
+    },
     "networkPolicy": {
       "type": "object",
       "properties": {

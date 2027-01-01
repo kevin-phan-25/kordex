@@ -358,16 +358,16 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
         self.assertNotIn("pkg:pypi/setuptools@84.2.1", json.dumps(statement))
 
     def test_ansible_runtime_locks_pin_fixed_sqlite_for_both_architectures(self) -> None:
-        expected_versions = {"amd64": "3.54.1-r1", "arm64": "3.54.1-r1"}
+        expected = {
+            "amd64": "sqlite-libs 3.54.1-r2 81474c3a0f78efab97c95c3043e6fe6db4248fc5d4fac37a98c57603731b112d",
+            "arm64": "sqlite-libs 3.54.1-r2 29bcaa0def7dc8d9ccce1f0c69e6a89bf2ef5ea036b814400715a4b3e8fcb948",
+        }
         for architecture in ("amd64", "arm64"):
             lock = (ROOT / f"integrations/ansible-ee/apk-packages-{architecture}.lock").read_text(
                 encoding="utf-8")
             sqlite_lines = [line for line in lock.splitlines() if line.startswith("sqlite-libs ")]
             self.assertEqual(len(sqlite_lines), 1, architecture)
-            self.assertRegex(
-                sqlite_lines[0],
-                rf"^sqlite-libs {re.escape(expected_versions[architecture])} [a-f0-9]{{64}}$",
-            )
+            self.assertEqual(sqlite_lines[0], expected[architecture])
 
     def test_ansible_runtime_locks_pin_krb5_transitive_libraries_for_both_architectures(self) -> None:
         for architecture in ("amd64", "arm64"):
@@ -396,10 +396,10 @@ class ReleaseImageWorkflowTests(unittest.TestCase):
                     package_lock,
                 )
 
-    def test_arm64_ansible_runtime_lock_pins_available_sqlite_package(self) -> None:
+    def test_arm64_ansible_runtime_lock_pins_fixed_sqlite_package(self) -> None:
         lock = (ROOT / "integrations/ansible-ee/apk-packages-arm64.lock").read_text(encoding="utf-8")
         self.assertIn(
-            "sqlite-libs 3.54.1-r1 77338193d8602310a5b9ce34cba8c195af92831ef1aaf2edd14fb691d2da8425",
+            "sqlite-libs 3.54.1-r2 29bcaa0def7dc8d9ccce1f0c69e6a89bf2ef5ea036b814400715a4b3e8fcb948",
             lock.splitlines(),
         )
 
