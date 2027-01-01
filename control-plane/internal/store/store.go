@@ -27,6 +27,7 @@ var ErrNotFound = errors.New("resource not found")
 var ErrLastAdministrator = errors.New("organization must retain an administrator")
 var ErrUpgradeAdmission = errors.New("upgrade admission evidence unavailable")
 var ErrApprovalExpired = errors.New("campaign approval expired")
+var ErrIndependentApprovalRequired = errors.New("independent approval required for manual disruptive maintenance")
 var ErrRateLimited = errors.New("request rate limited")
 var ErrRecoveryEvidenceUnavailable = errors.New("fresh registration recovery evidence unavailable")
 var ErrRecoveryEvidenceStale = errors.New("registration recovery evidence is stale")
@@ -48,10 +49,11 @@ type Site struct {
 	CreatedAt      time.Time `json:"createdAt"`
 }
 type Store struct {
-	Pool                      *pgxpool.Pool
-	Clock                     func() time.Time
-	RequireTwoPersonRecovery  bool
-	AgentRenewalTrustLifetime time.Duration
+	Pool                                        *pgxpool.Pool
+	Clock                                       func() time.Time
+	RequireTwoPersonRecovery                    bool
+	RequireIndependentManualMaintenanceApproval bool
+	AgentRenewalTrustLifetime                   time.Duration
 }
 
 func (s *Store) now() time.Time {

@@ -2,6 +2,12 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
   - ../self-hosted
+patches:
+  - path: approval-settings.patch.yaml
+    target:
+      version: v1
+      kind: ConfigMap
+      name: kordex-hub-settings
 # Replace each example digest with the reviewed release manifest digest before
 # applying. Production rendering intentionally never falls back to a mutable tag.
 images:

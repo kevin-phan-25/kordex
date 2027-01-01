@@ -13,6 +13,7 @@ data:
   oidcAccessClientID: ""
   oidcAccessRequiredScopes: ""
   requireTwoPersonRecovery: "true"
+  requireIndependentManualMaintenanceApproval: "false"
   recoveryRequiredACR: ""
   dashboardApiTokenMode: id_token
   dashboardApiScopes: ""

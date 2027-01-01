@@ -11,6 +11,7 @@ func TestSecureDefaults(t *testing.T) {
 	t.Setenv("KORDEX_LISTEN_ADDRESS", "")
 	t.Setenv("KORDEX_LOCAL_DEVELOPMENT", "")
 	t.Setenv("KORDEX_REQUIRE_TWO_PERSON_RECOVERY", "")
+	t.Setenv("KORDEX_REQUIRE_INDEPENDENT_MANUAL_MAINTENANCE_APPROVAL", "")
 	t.Setenv("KORDEX_RECOVERY_REQUIRED_ACR", "")
 	if _, err := Load(); err != nil {
 		t.Fatal(err)
@@ -42,6 +43,32 @@ func TestSecureDefaults(t *testing.T) {
 	t.Setenv("KORDEX_ADMIN_TOKEN", "short")
 	if _, err := Load(); err == nil {
 		t.Fatal("accepted weak token")
+	}
+}
+
+func TestIndependentManualMaintenanceApprovalConfiguration(t *testing.T) {
+	for _, name := range []string{"DATABASE_URL", "KORDEX_ADMIN_TOKEN", "KORDEX_LOCAL_DEVELOPMENT", "KORDEX_LISTEN_ADDRESS", "KORDEX_REQUIRE_TWO_PERSON_RECOVERY", "KORDEX_RECOVERY_REQUIRED_ACR", "KORDEX_REQUIRE_INDEPENDENT_MANUAL_MAINTENANCE_APPROVAL", "PORT"} {
+		t.Setenv(name, "")
+	}
+	t.Setenv("DATABASE_URL", "postgres://db/kordex?sslmode=verify-full")
+	t.Setenv("KORDEX_ADMIN_TOKEN", "a-long-test-token-with-32-characters")
+	cfg, err := Load()
+	if err != nil || cfg.RequireIndependentManualMaintenanceApproval {
+		t.Fatalf("unset manual approval policy must preserve current single-admin compatibility: enabled=%v err=%v", cfg.RequireIndependentManualMaintenanceApproval, err)
+	}
+	t.Setenv("KORDEX_REQUIRE_INDEPENDENT_MANUAL_MAINTENANCE_APPROVAL", "true")
+	cfg, err = Load()
+	if err != nil || !cfg.RequireIndependentManualMaintenanceApproval {
+		t.Fatalf("enabled manual approval policy was not loaded: enabled=%v err=%v", cfg.RequireIndependentManualMaintenanceApproval, err)
+	}
+	t.Setenv("KORDEX_REQUIRE_INDEPENDENT_MANUAL_MAINTENANCE_APPROVAL", "false")
+	cfg, err = Load()
+	if err != nil || cfg.RequireIndependentManualMaintenanceApproval {
+		t.Fatalf("explicit single-admin compatibility policy was not loaded: enabled=%v err=%v", cfg.RequireIndependentManualMaintenanceApproval, err)
+	}
+	t.Setenv("KORDEX_REQUIRE_INDEPENDENT_MANUAL_MAINTENANCE_APPROVAL", "sometimes")
+	if _, err = Load(); err == nil {
+		t.Fatal("accepted ambiguous independent manual-maintenance approval configuration")
 	}
 }
 

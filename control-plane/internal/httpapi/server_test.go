@@ -136,6 +136,16 @@ func TestAPIValidationAndAuthentication(t *testing.T) {
 	}
 }
 
+func TestIndependentManualApprovalRequirementHasStableConflictCode(t *testing.T) {
+	server := &Server{logger: slog.New(slog.NewJSONHandler(io.Discard, nil))}
+	request := httptest.NewRequest(http.MethodPost, "/v1/organizations/org/clusters/cluster/operations", nil)
+	response := httptest.NewRecorder()
+	server.failure(response, request, store.ErrIndependentApprovalRequired)
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), `"error":"independent_approval_required"`) {
+		t.Fatalf("manual maintenance approval denial = %d %s", response.Code, response.Body.String())
+	}
+}
+
 func TestDashboardRequestIDIsSafelyPropagatedAcrossProxy(t *testing.T) {
 	valid := "c32c27c0-f2b8-4e33-8c09-4fbd39c71944"
 	for _, tc := range []struct {
