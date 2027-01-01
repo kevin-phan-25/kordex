@@ -224,21 +224,26 @@ func (r *Reconciler) reconcileK3s(ctx context.Context, m *operations.NodeMainten
 		return retry, r.transition(ctx, m, "Cordoning", "K3sPreflightPassed")
 	}
 	if m.Status.Phase == "Cordoning" || m.Status.Phase == "Blocked" && m.Status.ResumePhase == "Cordoning" {
-		if err := r.verifyK3sLiveIdentity(ctx, permit, &node, &policy, true); err != nil {
-			return retry, r.k3sRecoveryRequired(ctx, m, "K3sTargetReservationFailed")
+		// Either Node write may have succeeded before the Draining status was saved.
+		// Use the observed state to select the next step, then verify ownership live.
+		if node.Labels[lifecycle.K3sUpgradeOperationLabel] != permit.OperationID {
+			live, err := r.authorizeK3sMutationBoundary(ctx, m, permit, &policy, false, false)
+			if err != nil {
+				return retry, err
+			}
+			if err := reserveK3sNode(ctx, r.Client, live, permit.OperationID); err != nil {
+				return retry, err
+			}
 		}
-		if err := reserveK3sNode(ctx, r.Client, &node, permit.OperationID); err != nil {
+		cordoned := node.Spec.Unschedulable && node.Annotations[execution.OwnerAnnotation] == string(m.UID)
+		fresh, err := r.authorizeK3sMutationBoundary(ctx, m, permit, &policy, true, cordoned)
+		if err != nil {
 			return retry, err
 		}
-		var fresh corev1.Node
-		if err := r.Reader.Get(ctx, types.NamespacedName{Name: node.Name}, &fresh); err != nil {
-			return retry, err
-		}
-		if string(fresh.UID) != permit.NodeUID {
-			return retry, r.k3sRecoveryRequired(ctx, m, "TargetNodeIdentityChanged")
-		}
-		if err := execution.Cordon(ctx, r.Client, &fresh, string(m.UID), true); err != nil {
-			return retry, err
+		if !cordoned {
+			if err := execution.Cordon(ctx, r.Client, fresh, string(m.UID), true); err != nil {
+				return retry, err
+			}
 		}
 		return retry, r.transition(ctx, m, "Draining", "K3sTargetCordonOwned")
 	}
@@ -314,6 +319,74 @@ func (r *Reconciler) verifyK3sLiveIdentity(ctx context.Context, permit protocol.
 	return nil
 }
 
+// authorizeK3sMutationBoundary re-reads current authorization, policy,
+// registration fencing, target identity, and the durable local reservation
+// before a K3s mutation or resuming from an existing cordon.
+func (r *Reconciler) authorizeK3sMutationBoundary(ctx context.Context, m *operations.NodeMaintenance, permit protocol.MaintenancePermit, previousPolicy *operations.MaintenancePolicy, requireReservation, requireCordon bool) (*corev1.Node, error) {
+	var current operations.NodeMaintenance
+	if err := r.Reader.Get(ctx, types.NamespacedName{Namespace: m.Namespace, Name: m.Name}, &current); err != nil {
+		return nil, err
+	}
+	if current.UID != m.UID || current.Status.Sequence != m.Status.Sequence || !current.DeletionTimestamp.IsZero() ||
+		current.Spec.Authorization != m.Spec.Authorization || current.Spec.Signature != m.Spec.Signature || current.Annotations[protocol.CancellationAnnotation] != "" {
+		return nil, errors.New("K3s operation or authorization changed before mutation")
+	}
+	verifiedPermit, err := protocol.DecodeMaintenance(current.Spec.Command(), r.Keys)
+	if err != nil || verifiedPermit.OperationID != permit.OperationID || verifiedPermit.FencingGeneration != permit.FencingGeneration || !verifiedPermit.Fresh(r.now()) {
+		return nil, errors.New("K3s signed authorization is invalid or expired at the mutation boundary")
+	}
+	var policy operations.MaintenancePolicy
+	if err := r.Reader.Get(ctx, types.NamespacedName{Namespace: m.Namespace, Name: permit.Policy.Name}, &policy); err != nil {
+		return nil, err
+	}
+	if previousPolicy == nil || policy.Spec.K3sUpgrade == nil || policy.UID != previousPolicy.UID || policy.Generation != permit.Policy.Generation || policy.Generation != previousPolicy.Generation ||
+		policy.Spec.Suspended || !protocol.EvaluateMaintenanceAction(policy.Generation, policy.Spec.AllowedActions, protocol.UpgradeK3s).Allowed {
+		return nil, errors.New("K3s policy or action authorization changed before mutation")
+	}
+	digest, err := policy.Spec.K3sUpgrade.Digest()
+	if err != nil || digest != permit.PlanDigest {
+		return nil, errors.New("K3s plan digest changed before mutation")
+	}
+	if !r.connectedForPermit(ctx, m.Namespace, permit) {
+		return nil, errors.New("K3s registration Lease or fencing generation is not current at the mutation boundary")
+	}
+	held, err := r.slot(ctx, m.UID, false)
+	if err != nil || !held {
+		if err != nil {
+			return nil, err
+		}
+		return nil, errors.New("K3s durable maintenance reservation is not held at the mutation boundary")
+	}
+	var node corev1.Node
+	if err := r.Reader.Get(ctx, types.NamespacedName{Name: permit.NodeName}, &node); err != nil {
+		return nil, err
+	}
+	if string(node.UID) != permit.NodeUID {
+		return nil, errors.New("K3s target Node identity changed before mutation")
+	}
+	if requireReservation {
+		if node.Labels[lifecycle.K3sUpgradeOperationLabel] != permit.OperationID {
+			return nil, errors.New("K3s target reservation changed before mutation")
+		}
+	} else if node.Labels[lifecycle.K3sUpgradeOperationLabel] != "" {
+		return nil, errors.New("K3s target was reserved before this operation")
+	}
+	if requireCordon {
+		if !node.Spec.Unschedulable || node.Annotations[execution.OwnerAnnotation] != string(m.UID) {
+			return nil, errors.New("K3s target is not cordoned by this operation")
+		}
+	} else if node.Spec.Unschedulable || node.Annotations[execution.OwnerAnnotation] != "" {
+		return nil, errors.New("K3s target scheduling state changed before mutation")
+	}
+	if err := r.verifyK3sLiveIdentity(ctx, permit, &node, &policy, true); err != nil {
+		return nil, err
+	}
+	if err := r.checkLeaseProtection(ctx); err != nil {
+		return nil, err
+	}
+	return &node, nil
+}
+
 func (r *Reconciler) drainAndSubmitK3s(ctx context.Context, m *operations.NodeMaintenance, permit protocol.MaintenancePermit, policy *operations.MaintenancePolicy, node *corev1.Node) error {
 	if err := r.verifyK3sLiveIdentity(ctx, permit, node, policy, true); err != nil {
 		return r.k3sRecoveryRequired(ctx, m, "K3sPreExecutionIdentityChanged")
@@ -360,9 +433,6 @@ func (r *Reconciler) drainAndSubmitK3s(ctx context.Context, m *operations.NodeMa
 		if pod.DeletionTimestamp != nil {
 			return nil // wait for the already accepted eviction to finish
 		}
-		if _, err := r.authorizeK3sEvictionBoundary(ctx, m, permit, policy, node); err != nil {
-			return err
-		}
 		var freshPod corev1.Pod
 		if err := r.Reader.Get(ctx, types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}, &freshPod); err != nil {
 			if apierrors.IsNotFound(err) {
@@ -385,6 +455,9 @@ func (r *Reconciler) drainAndSubmitK3s(ctx context.Context, m *operations.NodeMa
 			return err
 		} else if !allowed.Allowed {
 			return r.block(ctx, m, m.Status.Phase, allowed.Reason)
+		}
+		if _, err := r.authorizeK3sEvictionBoundary(ctx, m, permit, policy, node); err != nil {
+			return err
 		}
 		if err := r.Evictor.Evict(ctx, &freshPod, max(1, policy.Spec.GracePeriodSeconds)); err != nil {
 			if apierrors.IsTooManyRequests(err) {
@@ -416,7 +489,7 @@ func (r *Reconciler) drainAndSubmitK3s(ctx context.Context, m *operations.NodeMa
 	if err != nil {
 		return r.k3sRecoveryRequired(ctx, m, "K3sPlanReconstructionFailed")
 	}
-	if err := r.createOrRecoverK3sPlan(ctx, plan); err != nil {
+	if err := r.createOrRecoverK3sPlan(ctx, m, permit, policy, plan); err != nil {
 		return err
 	}
 	gotPlan, err := r.K3sDynamic.Resource(k3sSUCPlans).Namespace(plan.Metadata.Namespace).Get(ctx, plan.Metadata.Name, metav1.GetOptions{})
@@ -440,8 +513,13 @@ func (r *Reconciler) authorizeK3sEvictionBoundary(ctx context.Context, m *operat
 	if err := r.Reader.Get(ctx, types.NamespacedName{Namespace: m.Namespace, Name: m.Name}, &current); err != nil {
 		return nil, err
 	}
-	if current.UID != m.UID || current.Status.Sequence != m.Status.Sequence || current.Annotations[protocol.CancellationAnnotation] != "" || !current.DeletionTimestamp.IsZero() {
+	if current.UID != m.UID || current.Status.Sequence != m.Status.Sequence || current.Annotations[protocol.CancellationAnnotation] != "" || !current.DeletionTimestamp.IsZero() ||
+		current.Spec.Authorization != m.Spec.Authorization || current.Spec.Signature != m.Spec.Signature {
 		return nil, errors.New("K3s eviction intent changed before the disruption boundary")
+	}
+	currentPermit, err := protocol.DecodeMaintenance(current.Spec.Command(), r.Keys)
+	if err != nil || currentPermit.OperationID != permit.OperationID || currentPermit.FencingGeneration != permit.FencingGeneration || !currentPermit.Fresh(r.now()) {
+		return nil, errors.New("K3s eviction authorization is invalid or expired at the disruption boundary")
 	}
 	var currentPolicy operations.MaintenancePolicy
 	if err := r.Reader.Get(ctx, types.NamespacedName{Namespace: m.Namespace, Name: permit.Policy.Name}, &currentPolicy); err != nil {
@@ -449,6 +527,10 @@ func (r *Reconciler) authorizeK3sEvictionBoundary(ctx context.Context, m *operat
 	}
 	if currentPolicy.UID != policy.UID || currentPolicy.Generation != policy.Generation || currentPolicy.Spec.Suspended || currentPolicy.Spec.K3sUpgrade == nil || !protocol.EvaluateMaintenanceAction(currentPolicy.Generation, currentPolicy.Spec.AllowedActions, protocol.UpgradeK3s).Allowed {
 		return nil, errors.New("K3s eviction policy changed before the disruption boundary")
+	}
+	currentPlanDigest, err := currentPolicy.Spec.K3sUpgrade.Digest()
+	if err != nil || currentPlanDigest != permit.PlanDigest {
+		return nil, errors.New("K3s eviction plan changed before the disruption boundary")
 	}
 	var live corev1.Node
 	if err := r.Reader.Get(ctx, types.NamespacedName{Name: permit.NodeName}, &live); err != nil {
@@ -484,8 +566,11 @@ func (r *Reconciler) authorizeK3sEvictionBoundary(ctx context.Context, m *operat
 	} else if !ready.Allowed {
 		return nil, fmt.Errorf("K3s eviction target is not healthy: %s", ready.Reason)
 	}
-	if !r.connectedForPermit(ctx, m.Namespace, permit) || !permit.Fresh(r.now()) {
+	if !r.connectedForPermit(ctx, m.Namespace, currentPermit) {
 		return nil, errors.New("K3s eviction requires a connected hub and fresh authorization")
+	}
+	if err := r.checkLeaseProtection(ctx); err != nil {
+		return nil, err
 	}
 	return &live, nil
 }
@@ -560,7 +645,7 @@ func (r *Reconciler) observeK3s(ctx context.Context, m *operations.NodeMaintenan
 		if err := r.verifyK3sLiveIdentity(ctx, permit, node, policy, true); err != nil {
 			return err // controller rollout/readiness is transient; do not convert it to an upgrade failure.
 		}
-		if err := r.createOrRecoverK3sPlan(ctx, plan); err != nil {
+		if err := r.createOrRecoverK3sPlan(ctx, m, permit, policy, plan); err != nil {
 			return err
 		}
 		gotPlan, err := r.K3sDynamic.Resource(k3sSUCPlans).Namespace(plan.Metadata.Namespace).Get(ctx, plan.Metadata.Name, metav1.GetOptions{})
@@ -977,13 +1062,19 @@ func (r *Reconciler) verifyNoConflictingSUCPlan(ctx context.Context, namespace s
 	return nil
 }
 
-func (r *Reconciler) createOrRecoverK3sPlan(ctx context.Context, plan lifecycle.K3sSUCPlan) error {
+func (r *Reconciler) createOrRecoverK3sPlan(ctx context.Context, m *operations.NodeMaintenance, permit protocol.MaintenancePermit, policy *operations.MaintenancePolicy, plan lifecycle.K3sSUCPlan) error {
 	resource := r.K3sDynamic.Resource(k3sSUCPlans).Namespace(plan.Metadata.Namespace)
 	gotExisting, err := resource.Get(ctx, plan.Metadata.Name, metav1.GetOptions{})
 	if err == nil {
 		return compareK3sPlan(gotExisting, plan)
 	}
 	if !apierrors.IsNotFound(err) {
+		return err
+	}
+	// Plan creation starts the native upgrade side effect. Keep this check at
+	// the API mutation boundary; deterministic Plan identity and the existing
+	// paused-Job checkpoint checks remain separate requirements.
+	if _, err := r.authorizeK3sMutationBoundary(ctx, m, permit, policy, true, true); err != nil {
 		return err
 	}
 	data, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&plan)

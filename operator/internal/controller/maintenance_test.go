@@ -113,6 +113,138 @@ func TestStaleK3sPermitCannotReachMutation(t *testing.T) {
 	}
 }
 
+func TestK3sCordoningRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		failAt    int
+		cordoned  bool
+		wantError string
+	}{
+		{"Lease protection restored after reservation", 2, false, "Lease admission protection"},
+		{"Draining status update failed", 0, true, "injected Draining failure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, protocol.UpgradeK3s)
+			f.r.K3sExecutorEnabled, f.r.K3sAdmissionEnabled = true, true
+			f.r.K3sDynamic = dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{k3sSUCPlans: "PlanList"})
+			protection := &sequencedLeaseProtection{failAt: tc.failAt}
+			f.r.LeaseProtection = protection
+			f.until("Cordoning")
+			if tc.cordoned {
+				f.r.Client = interceptor.NewClient(f.client.(client.WithWatch), interceptor.Funcs{SubResourceUpdate: func(ctx context.Context, c client.Client, name string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					if m, ok := obj.(*operations.NodeMaintenance); ok && m.Status.Phase == "Draining" {
+						return errors.New(tc.wantError)
+					}
+					return c.SubResource(name).Update(ctx, obj, opts...)
+				}})
+			}
+			f.refresh()
+			if _, err := f.r.Reconcile(f.ctx, ctrl.Request{NamespacedName: f.name}); err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("unexpected first reconcile error: %v", err)
+			}
+			f.r.Client = f.client
+			node := f.node()
+			if f.get().Status.Phase != "Cordoning" || node.Labels[lifecycle.K3sUpgradeOperationLabel] != testOperation || node.Spec.Unschedulable != tc.cordoned || protection.calls != 2 {
+				t.Fatalf("unexpected partial cordon: checks=%d node=%+v", protection.calls, node.ObjectMeta)
+			}
+			m := f.step()
+			node = f.node()
+			if m.Status.Phase != "Draining" || !node.Spec.Unschedulable || node.Annotations[execution.OwnerAnnotation] != string(m.UID) || node.Labels[lifecycle.K3sUpgradeOperationLabel] != testOperation || protection.calls != 3 || f.evictions != 0 {
+				t.Fatalf("retry failed: phase=%s checks=%d node=%+v evictions=%d", m.Status.Phase, protection.calls, node.ObjectMeta, f.evictions)
+			}
+		})
+	}
+}
+
+func TestK3sMutationBoundariesRecheckLeaseProtection(t *testing.T) {
+	t.Run("cordon is blocked when Lease protection is absent", func(t *testing.T) {
+		f := newFixture(t, protocol.UpgradeK3s)
+		f.r.K3sExecutorEnabled, f.r.K3sAdmissionEnabled = true, true
+		f.r.K3sDynamic = dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{k3sSUCPlans: "PlanList"})
+		f.r.LeaseProtection = nil
+		err := reconcileUntilError(t, f)
+		if err == nil || !strings.Contains(err.Error(), "Lease admission protection") {
+			t.Fatalf("K3s cordon boundary allowed missing Lease protection: %v", err)
+		}
+		if node := f.node(); node.Spec.Unschedulable || f.evictions != 0 {
+			t.Fatalf("K3s mutated target without Lease protection: cordoned=%t evictions=%d", node.Spec.Unschedulable, f.evictions)
+		}
+	})
+
+	t.Run("cordon is blocked before reserving the target", func(t *testing.T) {
+		f := newFixture(t, protocol.UpgradeK3s)
+		f.r.K3sExecutorEnabled, f.r.K3sAdmissionEnabled = true, true
+		f.r.K3sDynamic = dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{k3sSUCPlans: "PlanList"})
+		protection := &sequencedLeaseProtection{failAt: 1}
+		f.r.LeaseProtection = protection
+		err := reconcileUntilError(t, f)
+		if err == nil || !strings.Contains(err.Error(), "Lease admission protection") {
+			t.Fatalf("K3s cordon boundary did not fail closed: %v", err)
+		}
+		node := f.node()
+		if protection.calls != 1 || node.Spec.Unschedulable || node.Labels[lifecycle.K3sUpgradeOperationLabel] != "" || f.evictions != 0 {
+			t.Fatalf("K3s mutated the target without Lease protection: checks=%d node=%+v evictions=%d", protection.calls, node.ObjectMeta, f.evictions)
+		}
+	})
+
+	t.Run("workload eviction is blocked at the final boundary", func(t *testing.T) {
+		f := newFixture(t, protocol.UpgradeK3s)
+		f.r.K3sExecutorEnabled, f.r.K3sAdmissionEnabled = true, true
+		f.r.K3sDynamic = dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{k3sSUCPlans: "PlanList"})
+		protection := &sequencedLeaseProtection{failAt: 3}
+		f.r.LeaseProtection = protection
+		err := reconcileUntilError(t, f)
+		if err == nil || !strings.Contains(err.Error(), "Lease admission protection") {
+			t.Fatalf("K3s eviction boundary did not fail closed: %v", err)
+		}
+		node := f.node()
+		if protection.calls != 3 || !node.Spec.Unschedulable || node.Annotations[execution.OwnerAnnotation] == "" || f.evictions != 0 {
+			t.Fatalf("K3s evicted or lost its local fence without Lease protection: checks=%d node=%+v evictions=%d", protection.calls, node.ObjectMeta, f.evictions)
+		}
+	})
+
+	t.Run("native plan creation is blocked after cordon and keeps the fence", func(t *testing.T) {
+		f := newFixture(t, protocol.UpgradeK3s)
+		f.r.K3sExecutorEnabled, f.r.K3sAdmissionEnabled = true, true
+		f.r.K3sDynamic = dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{k3sSUCPlans: "PlanList"})
+		var pods corev1.PodList
+		if err := f.client.List(f.ctx, &pods); err != nil {
+			t.Fatal(err)
+		}
+		for i := range pods.Items {
+			if pods.Items[i].Spec.NodeName == "worker1" {
+				if err := f.client.Delete(f.ctx, &pods.Items[i]); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		protection := &sequencedLeaseProtection{failAt: 3}
+		f.r.LeaseProtection = protection
+		if err := reconcileUntilError(t, f); err == nil || !strings.Contains(err.Error(), "Lease admission protection") {
+			t.Fatalf("K3s native Plan creation did not fail closed: %v", err)
+		}
+		plans, err := f.r.K3sDynamic.Resource(k3sSUCPlans).Namespace("system-upgrade").List(f.ctx, metav1.ListOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := f.get()
+		node := f.node()
+		if protection.calls != 3 || len(plans.Items) != 0 || m.Status.K3sUpgradeCheckpoint == nil || m.Status.K3sUpgradeCheckpoint.Phase != protocol.K3sCheckpointPlanSubmission || !node.Spec.Unschedulable || node.Annotations[execution.OwnerAnnotation] != string(m.UID) {
+			t.Fatalf("unprotected Plan was created or K3s recovery fence was lost: checks=%d plans=%d status=%+v node=%+v", protection.calls, len(plans.Items), m.Status.K3sUpgradeCheckpoint, node.ObjectMeta)
+		}
+	})
+}
+
+func reconcileUntilError(t *testing.T, f *fixture) error {
+	t.Helper()
+	for range 40 {
+		if _, err := f.r.Reconcile(f.ctx, ctrl.Request{NamespacedName: f.name}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func TestK3sExecutorPersistsPlanIntentAndRecoversLostCreateAcknowledgement(t *testing.T) {
 	f := newFixture(t, protocol.UpgradeK3s)
 	f.r.K3sExecutorEnabled = true
@@ -211,6 +343,19 @@ type fixture struct {
 type testLeaseProtection struct{ err error }
 
 func (p testLeaseProtection) Check(context.Context) error { return p.err }
+
+type sequencedLeaseProtection struct {
+	calls  int
+	failAt int
+}
+
+func (p *sequencedLeaseProtection) Check(context.Context) error {
+	p.calls++
+	if p.calls == p.failAt {
+		return errors.New("registration Lease admission became unavailable")
+	}
+	return nil
+}
 
 type testEvictor struct{ f *fixture }
 
@@ -337,20 +482,30 @@ func newFixture(t *testing.T, action string) *fixture {
 	return f
 }
 
-func TestMaintenanceBoundaryFailsClosedWhenLeaseAdmissionIsUnavailable(t *testing.T) {
-	f := newFixture(t, protocol.DrainAndVerify)
-	f.r.LeaseProtection = testLeaseProtection{err: errors.New("admission configuration missing")}
-	m := f.get()
-	command := m.Spec.Command()
-	var permit protocol.MaintenancePermit
-	if err := json.Unmarshal([]byte(command.Authorization), &permit); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.r.authorizeBoundary(f.ctx, &m, permit, "Cordoning"); err == nil {
-		t.Fatal("maintenance boundary allowed disruption without Lease admission")
-	}
-	if f.node().Spec.Unschedulable || f.evictions != 0 {
-		t.Fatalf("missing admission protection caused a disruptive action: cordoned=%t evictions=%d", f.node().Spec.Unschedulable, f.evictions)
+func TestMaintenanceBoundaryFailsClosedWithoutLeaseAdmissionProtection(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		protection LeaseAdmissionProtection
+	}{
+		{name: "configuration missing"},
+		{name: "admission webhook unavailable", protection: testLeaseProtection{err: errors.New("admission configuration missing")}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newFixture(t, protocol.DrainAndVerify)
+			f.r.LeaseProtection = test.protection
+			m := f.get()
+			command := m.Spec.Command()
+			var permit protocol.MaintenancePermit
+			if err := json.Unmarshal([]byte(command.Authorization), &permit); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.r.authorizeBoundary(f.ctx, &m, permit, "Cordoning"); err == nil {
+				t.Fatal("maintenance boundary allowed disruption without Lease admission")
+			}
+			if f.node().Spec.Unschedulable || f.evictions != 0 {
+				t.Fatalf("missing admission protection caused a disruptive action: cordoned=%t evictions=%d", f.node().Spec.Unschedulable, f.evictions)
+			}
+		})
 	}
 }
 

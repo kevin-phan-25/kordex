@@ -408,20 +408,23 @@ func (r *Reconciler) authorizeGKEUpdateBoundary(ctx context.Context, m *operatio
 	if err := r.Reader.Get(ctx, types.NamespacedName{Namespace: m.Namespace, Name: m.Name}, &currentOperation); err != nil {
 		return gke.NodePool{}, err
 	}
-	if currentOperation.UID != m.UID || currentOperation.Status.Sequence != m.Status.Sequence || !currentOperation.DeletionTimestamp.IsZero() {
+	if currentOperation.UID != m.UID || currentOperation.Status.Sequence != m.Status.Sequence || !currentOperation.DeletionTimestamp.IsZero() ||
+		currentOperation.Spec.Authorization != m.Spec.Authorization || currentOperation.Spec.Signature != m.Spec.Signature {
 		return gke.NodePool{}, errors.New("provider operation changed before GKE update boundary")
 	}
 	if currentOperation.Annotations[protocol.CancellationAnnotation] != "" {
 		return gke.NodePool{}, errors.New("provider cancellation arrived before GKE update boundary")
 	}
-	if !permit.Fresh(r.now()) || !r.connectedForPermit(ctx, m.Namespace, permit) {
+	currentPermit, err := protocol.DecodeMaintenance(currentOperation.Spec.Command(), r.Keys)
+	if err != nil || currentPermit.OperationID != permit.OperationID || currentPermit.FencingGeneration != permit.FencingGeneration || !currentPermit.Fresh(r.now()) || !r.connectedForPermit(ctx, m.Namespace, currentPermit) {
 		return gke.NodePool{}, errors.New("authorization or hub connection expired before GKE update boundary")
 	}
 	var policy operations.MaintenancePolicy
 	if err := r.Reader.Get(ctx, types.NamespacedName{Namespace: m.Namespace, Name: permit.Policy.Name}, &policy); err != nil {
 		return gke.NodePool{}, err
 	}
-	if string(policy.UID) != permit.Policy.UID || policy.Generation != permit.Policy.Generation || policy.Spec.Suspended || policy.Spec.ProviderUpgrade == nil {
+	if string(policy.UID) != permit.Policy.UID || policy.Generation != permit.Policy.Generation || policy.Spec.Suspended || policy.Spec.ProviderUpgrade == nil ||
+		!protocol.EvaluateMaintenanceAction(policy.Generation, policy.Spec.AllowedActions, permit.Action).Allowed {
 		return gke.NodePool{}, errors.New("GKE policy changed before provider update")
 	}
 	digest, err := policy.Spec.ProviderUpgrade.Digest()
@@ -442,6 +445,13 @@ func (r *Reconciler) authorizeGKEUpdateBoundary(ctx context.Context, m *operatio
 	}
 	if err = r.ensureNoActiveGKEOperation(ctx, ref); err != nil {
 		return gke.NodePool{}, fmt.Errorf("GKE operation safety check failed: %w", err)
+	}
+	// The provider API cannot atomically evaluate the Kubernetes Lease or local
+	// admission webhook state. Check the configured, ready admission boundary
+	// immediately before returning to the single external mutation call; the
+	// caller still uses the provider ETag and durable intent for reconciliation.
+	if err = r.checkLeaseProtection(ctx); err != nil {
+		return gke.NodePool{}, err
 	}
 	return current, nil
 }
