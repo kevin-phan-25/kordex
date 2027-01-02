@@ -779,6 +779,17 @@ FROM hub_registration_transfers WHERE transfer_id=$1 AND organization_id=$2 AND 
 	if approvalMode == RecoveryApprovalTwoPerson && actor == initiatedBy {
 		return result, ErrUnauthorized
 	}
+	// Check lifecycle continuity before either issuing a new authorization or
+	// returning a previously signed authorization on exact retry. A retry must
+	// not bypass missing/revoked history after a restore or partial repair.
+	var destinationGeneration int64
+	var operatorPublic []byte
+	if err = tx.QueryRow(ctx, `SELECT fencing_generation,recovery_operator_public_key FROM clusters WHERE organization_id=$1 AND id=$2 FOR UPDATE`, org, cluster).Scan(&destinationGeneration, &operatorPublic); err != nil {
+		return result, classify(err)
+	}
+	if err = requireRecoveryOperatorKeyHistory(ctx, tx, org, cluster, operatorPublic); err != nil {
+		return result, err
+	}
 	var release protocol.SignedRegistrationTransferRelease
 	var consent protocol.SignedRegistrationTransferOperatorConsent
 	if json.Unmarshal(releaseJSON, &release) != nil || json.Unmarshal(consentJSON, &consent) != nil {
@@ -803,14 +814,6 @@ FROM hub_registration_transfers WHERE transfer_id=$1 AND organization_id=$2 AND 
 	now := s.now()
 	if err = protocol.VerifyRegistrationTransferOperatorConsent(release, consent, sourcePublic, destinationKeyID, now); err != nil {
 		return result, ErrUnauthorized
-	}
-	var destinationGeneration int64
-	var operatorPublic []byte
-	if err = tx.QueryRow(ctx, `SELECT fencing_generation,recovery_operator_public_key FROM clusters WHERE organization_id=$1 AND id=$2 FOR UPDATE`, org, cluster).Scan(&destinationGeneration, &operatorPublic); err != nil {
-		return result, classify(err)
-	}
-	if err = requireRecoveryOperatorKeyHistory(ctx, tx, org, cluster, operatorPublic); err != nil {
-		return result, err
 	}
 	issued := now
 	authorization, err := protocol.SignRegistrationTransferAuthorization(protocol.RegistrationTransferAuthorization{

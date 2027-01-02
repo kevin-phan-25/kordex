@@ -327,6 +327,50 @@ VALUES($1,$2,$3,$4,'missing-history-probe','self-managed',$5)`, missingHistoryCl
 		t.Fatal(err)
 	}
 	transferCompletionNonce := store.NewID()
+	// A database restore/partial historical import can leave a previously
+	// issued authorization paired with missing key-history rows. Its exact
+	// retry and the signed receipt must remain blocked before nonce use or Hub
+	// fencing advancement, then work again after migration 043 repairs the
+	// uniquely evidenced transfer.
+	preCompletionGapTx, err := destination.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = preCompletionGapTx.Exec(ctx, `SET LOCAL session_replication_role='replica'`); err != nil {
+		_ = preCompletionGapTx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if _, err = preCompletionGapTx.Exec(ctx, `DELETE FROM cluster_recovery_operator_keys WHERE cluster_id=$1`, sourceCluster.ID); err != nil {
+		_ = preCompletionGapTx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err = preCompletionGapTx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = destination.AuthorizeHubRegistrationTransfer(ctx, destinationOrg.ID, destinationTransfer.ID,
+		"reviewer", "oidc:reviewer", store.NewID(), destinationHubPrivate); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("exact retry returned a stored transfer authorization without key-history continuity: %v", err)
+	}
+	if err = destination.CompleteHubRegistrationTransfer(ctx, receipt, pending.NewRegistrationID, pending.NewIdentityKeyID, destinationHubPublic, transferCompletionNonce); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("Hub accepted signed transfer receipt without key-history continuity: %v", err)
+	}
+	var beforeTransferCompletionFencing int64
+	var beforeTransferCompletionState string
+	if err = destination.Pool.QueryRow(ctx, `SELECT c.fencing_generation,t.state FROM clusters c JOIN hub_registration_transfers t ON t.cluster_id=c.id WHERE c.id=$1 AND t.transfer_id=$2`, sourceCluster.ID, destinationTransfer.ID).Scan(&beforeTransferCompletionFencing, &beforeTransferCompletionState); err != nil || beforeTransferCompletionFencing != 0 || beforeTransferCompletionState != "Imported" {
+		t.Fatalf("rejected transfer receipt changed durable Hub state: fencing=%d transfer=%s err=%v", beforeTransferCompletionFencing, beforeTransferCompletionState, err)
+	}
+	if _, err = destination.Pool.Exec(ctx, `DELETE FROM schema_migrations WHERE version=43`); err != nil {
+		t.Fatal(err)
+	}
+	if err = destination.Migrate(ctx); err != nil {
+		t.Fatalf("migration 043 did not repair a uniquely verified pre-completion transfer: %v", err)
+	}
+	retriedAuthorization, err := destination.AuthorizeHubRegistrationTransfer(ctx, destinationOrg.ID, destinationTransfer.ID,
+		"reviewer", "oidc:reviewer", store.NewID(), destinationHubPrivate)
+	if err != nil || retriedAuthorization.Authorization == nil || renewed.Authorization == nil ||
+		retriedAuthorization.Authorization.Signature != renewed.Authorization.Signature {
+		t.Fatalf("exact authorization retry changed after safe key-state repair: authorization=%+v err=%v", retriedAuthorization.Authorization, err)
+	}
 	if err = destination.CompleteHubRegistrationTransfer(ctx, receipt, store.NewID(), pending.NewIdentityKeyID, destinationHubPublic, store.NewID()); !errors.Is(err, store.ErrUnauthorized) {
 		t.Fatalf("transfer receipt was accepted under a mismatched candidate registration: %v", err)
 	}
