@@ -633,6 +633,9 @@ func (s *Store) ApproveRegistrationRecovery(ctx context.Context, org, cluster, r
 	if len(operatorPublic) != ed25519.PublicKeySize {
 		return signed, result, ErrConflict
 	}
+	if err = requireRecoveryOperatorKeyHistory(ctx, tx, org, cluster, operatorPublic); err != nil {
+		return signed, result, err
+	}
 	var evidenceID string
 	var mode, initiator string
 	var state string
@@ -768,9 +771,17 @@ WHERE c.registration_retired_at IS NULL AND c.registration_abandoned_at IS NULL 
 		return result, err
 	}
 	var lockedCluster string
-	if err = tx.QueryRow(ctx, `SELECT id::text FROM clusters WHERE id=$1 AND registration_retired_at IS NULL AND registration_abandoned_at IS NULL FOR UPDATE`, cluster).Scan(&lockedCluster); errors.Is(err, pgx.ErrNoRows) {
+	var lockedOrg string
+	var pinnedOperatorKey []byte
+	if err = tx.QueryRow(ctx, `SELECT id::text,organization_id::text,recovery_operator_public_key FROM clusters WHERE id=$1 AND registration_retired_at IS NULL AND registration_abandoned_at IS NULL FOR UPDATE`, cluster).Scan(&lockedCluster, &lockedOrg, &pinnedOperatorKey); errors.Is(err, pgx.ErrNoRows) {
 		return result, ErrUnauthorized
 	} else if err != nil {
+		return result, err
+	}
+	if err = requireRecoveryOperatorKeyHistory(ctx, tx, lockedOrg, cluster, pinnedOperatorKey); err != nil {
+		// The organization is derived from the locked cluster below; do not
+		// reserve a replay nonce or disclose authorization while key state is
+		// incomplete.
 		return result, err
 	}
 	if err = reserveAgentNonceTx(ctx, tx, cluster, nonce); err != nil {
@@ -830,6 +841,9 @@ FROM clusters WHERE id=$1 FOR UPDATE`, cluster).Scan(&org, &clusterUID, &generat
 	}
 	if retiredAt != nil || abandonedAt != nil {
 		return ErrUnauthorized
+	}
+	if err = requireRecoveryOperatorKeyHistory(ctx, tx, org, cluster, operatorPublic); err != nil {
+		return err
 	}
 	if err = reserveAgentNonceTx(ctx, tx, cluster, nonce); err != nil {
 		return err
@@ -997,6 +1011,9 @@ func (s *Store) RegisterRegistrationRecoveryOperatorKey(ctx context.Context, org
 	if len(current) != 0 {
 		if !ed25519.PublicKey(current).Equal(public) {
 			return ErrConflict
+		}
+		if err = requireRecoveryOperatorKeyHistory(ctx, tx, org, cluster, current); err != nil {
+			return err
 		}
 		return tx.Commit(ctx)
 	}

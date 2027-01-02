@@ -82,6 +82,23 @@ short-lived authorization, replay checks, and old-credential rejection. The
 destination does not receive execution authority until its signed authorization
 is applied by the cluster-local Operator.
 
+The destination import persists the cluster's pinned recovery Operator key and
+its generation-one lifecycle record in one transaction. The database also
+checks this consistency at commit for both cluster insertion and later key
+updates. Historical imports are eligible for the forward-only Community
+migration 043 repair only when a single immutable destination-transfer record
+matches the cluster identity and pinned key and no recovery-key history exists.
+Conflicting, revoked, incomplete, or ambiguous history remains blocked; the
+migration does not recreate approvals, signatures, receipts, or revoked keys.
+Operators must resolve a blocked registration through the existing audited
+recovery procedure rather than editing key rows directly.
+
+Edition-specific migration histories must be reconciled by their complete
+ordered version and checksum history. A Community migration number or SQL file
+must not be copied into another edition's lineage based on the number alone;
+edition transitions remain unsupported until their lineage and retained
+authorization records are independently qualified.
+
 ## Organization decision
 
 The operator starts a recovery using the permanent managed-cluster ID and
