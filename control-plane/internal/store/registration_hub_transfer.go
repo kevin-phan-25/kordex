@@ -379,12 +379,16 @@ func (s *Store) GetHubRegistrationTransfer(ctx context.Context, org, cluster, id
 
 // Lock the transfer before its cluster, as approval and authorization do.
 func lockAgentTransferCluster(ctx context.Context, tx pgx.Tx, cluster string) error {
-	var id string
-	err := tx.QueryRow(ctx, `SELECT id::text FROM clusters WHERE id=$1 AND registration_retired_at IS NULL AND registration_abandoned_at IS NULL FOR UPDATE`, cluster).Scan(&id)
+	var id, org string
+	var pinnedOperatorPublic []byte
+	err := tx.QueryRow(ctx, `SELECT id::text,organization_id::text,recovery_operator_public_key FROM clusters WHERE id=$1 AND registration_retired_at IS NULL AND registration_abandoned_at IS NULL FOR UPDATE`, cluster).Scan(&id, &org, &pinnedOperatorPublic)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrUnauthorized
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	return requireRecoveryOperatorKeyHistory(ctx, tx, org, cluster, pinnedOperatorPublic)
 }
 
 // PendingSourceHubRegistrationTransfer exposes a relinquished source release
@@ -635,15 +639,37 @@ func (s *Store) ImportHubRegistrationTransfer(ctx context.Context, org, fleet, s
 		if err != nil {
 			return cluster, transfer, err
 		}
+		var pinnedRecoveryKey []byte
+		if err = tx.QueryRow(ctx, `SELECT recovery_operator_public_key FROM clusters WHERE organization_id=$1 AND id=$2 FOR UPDATE`, org, release.Release.ManagedClusterID).Scan(&pinnedRecoveryKey); err != nil {
+			return cluster, transfer, err
+		}
+		// An idempotent import must not turn a partially initialized legacy row
+		// into an apparently healthy transfer. Migration 043 repairs only
+		// provenance-verifiable historical imports; runtime retries fail closed.
+		if err = requireRecoveryOperatorKeyHistory(ctx, tx, org, release.Release.ManagedClusterID, pinnedRecoveryKey); err != nil {
+			return cluster, transfer, err
+		}
 		transfer, err = scanHubRegistrationTransfer(ctx, tx, release.Release.TransferID, org, release.Release.ManagedClusterID)
 		return cluster, transfer, err
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return cluster, transfer, err
 	}
 	r := release.Release
+	recoveryOperatorPublic := mustDecodeTransferPublic(r.RecoveryOperatorPublicKey)
+	if protocol.KeyID(recoveryOperatorPublic) != r.RecoveryOperatorKeyID {
+		return cluster, transfer, ErrUnauthorized
+	}
 	if _, err = tx.Exec(ctx, `INSERT INTO clusters(id,organization_id,fleet_id,site_id,name,provider,cluster_uid,fencing_generation,recovery_operator_public_key)
 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`, r.ManagedClusterID, org, fleet, site, name, provider, r.ClusterUID, r.FencingGeneration,
-		mustDecodeTransferPublic(r.RecoveryOperatorPublicKey)); err != nil {
+		recoveryOperatorPublic); err != nil {
+		return cluster, transfer, classify(err)
+	}
+	// The cluster pin and its immutable generation-one lifecycle record form
+	// one authorization state. Commit both with the transfer provenance below.
+	if _, err = tx.Exec(ctx, `INSERT INTO cluster_recovery_operator_keys (
+  cluster_id,organization_id,generation,key_id,public_key,state,registered_by,registered_at
+) VALUES ($1,$2,1,$3,$4,'Active',$5,transaction_timestamp())`, r.ManagedClusterID, org,
+		r.RecoveryOperatorKeyID, []byte(recoveryOperatorPublic), actor); err != nil {
 		return cluster, transfer, classify(err)
 	}
 	if _, err = tx.Exec(ctx, `INSERT INTO agent_identities(cluster_id,registration_id,key_id,public_key,expires_at)
@@ -779,8 +805,12 @@ FROM hub_registration_transfers WHERE transfer_id=$1 AND organization_id=$2 AND 
 		return result, ErrUnauthorized
 	}
 	var destinationGeneration int64
-	if err = tx.QueryRow(ctx, `SELECT fencing_generation FROM clusters WHERE organization_id=$1 AND id=$2 FOR UPDATE`, org, cluster).Scan(&destinationGeneration); err != nil {
+	var operatorPublic []byte
+	if err = tx.QueryRow(ctx, `SELECT fencing_generation,recovery_operator_public_key FROM clusters WHERE organization_id=$1 AND id=$2 FOR UPDATE`, org, cluster).Scan(&destinationGeneration, &operatorPublic); err != nil {
 		return result, classify(err)
+	}
+	if err = requireRecoveryOperatorKeyHistory(ctx, tx, org, cluster, operatorPublic); err != nil {
+		return result, err
 	}
 	issued := now
 	authorization, err := protocol.SignRegistrationTransferAuthorization(protocol.RegistrationTransferAuthorization{
@@ -830,13 +860,17 @@ func (s *Store) CompleteHubRegistrationTransfer(ctx context.Context, receipt pro
 		return ErrUnauthorized
 	}
 	var lockedOrg, clusterUID string
-	if err = tx.QueryRow(ctx, `SELECT organization_id::text,cluster_uid FROM clusters WHERE id=$1 AND registration_retired_at IS NULL AND registration_abandoned_at IS NULL FOR UPDATE`, cluster).Scan(&lockedOrg, &clusterUID); errors.Is(err, pgx.ErrNoRows) {
+	var pinnedOperatorPublic []byte
+	if err = tx.QueryRow(ctx, `SELECT organization_id::text,cluster_uid,recovery_operator_public_key FROM clusters WHERE id=$1 AND registration_retired_at IS NULL AND registration_abandoned_at IS NULL FOR UPDATE`, cluster).Scan(&lockedOrg, &clusterUID, &pinnedOperatorPublic); errors.Is(err, pgx.ErrNoRows) {
 		return ErrUnauthorized
 	} else if err != nil {
 		return err
 	}
 	if lockedOrg != org || clusterUID == "" {
 		return ErrUnauthorized
+	}
+	if err = requireRecoveryOperatorKeyHistory(ctx, tx, org, cluster, pinnedOperatorPublic); err != nil {
+		return err
 	}
 	if err = reserveAgentNonceTx(ctx, tx, cluster, nonce); err != nil {
 		return err
